@@ -36,26 +36,41 @@ into the stock playground, as described in the main README.
 and selected examples into `public/` before dev/build. The paired engine files
 under `public/playground-runtime/` are committed and SHA-256 checked against their
 manifest, so a clean checkout can build without Rust or downloading WASM.
-Use an unpacked release directory with the single-file engines, the extracted
-embed kit folder and `SHA256SUMS`. Verify each download first. Set
-`zippEngineRelease` in `package.json` and `EMBED_RELEASE` in `src/embed-data.mjs`
-to the same version, then refresh the Python pair and the sandbox from `landing/`.
+Use the [published release files](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50)
+and verify each download with `SHA256SUMS`. Extract the embed kit ZIP in
+the same directory. Set `zippEngineRelease` in `package.json` and
+`EMBED_RELEASE` in `src/embed-data.mjs` to the same version. Run these
+commands from `landing/` to refresh the playground, editor and sandbox.
 
 ```sh
 release=../target/release-files
-node ../crates/zipp-wasm/embed-kit/package.mjs extract "$release/zipp-0.0.49-javascript-python.wasm" ../target/python-pair
-node scripts/sync-playground.mjs --refresh-engine --engine-dir ../target/python-pair --require-release
+version=$(node -p "require('./package.json').zippEngineRelease")
+modules="$release/zipp-$version"
+engines=public/container-demo/runtime/engines
+for variant in javascript javascript-lite javascript-php javascript-python javascript-rust; do
+  node ../crates/zipp-wasm/embed-kit/package.mjs extract "$modules-$variant.wasm" "../target/pair-$variant"
+done
+cp ../target/pair-javascript/zipp_wasm* public/wasm/
+cp ../target/pair-javascript-rust/zipp_wasm* public/playground-runtime/rust/
+cp ../target/pair-javascript/zipp_wasm.js "$engines/zipp-javascript.glue.js"
+cp ../target/pair-javascript-lite/zipp_wasm.js "$engines/zipp-javascript-lite.glue.js"
+cp ../target/pair-javascript-php/zipp_wasm.js "$engines/zipp-php.glue.js"
+cp "$modules-javascript-lite.wasm" "$engines/zipp-javascript-lite.wasm"
+cp "$modules-javascript-php.wasm" "$engines/zipp-php.wasm"
+node scripts/sync-playground.mjs --refresh-engine --engine-dir ../target/pair-javascript-python --require-release
 node scripts/sync-sandbox.mjs "$release"
 ```
 
 The sync script validates the Python module’s recorded version and source
 commit. Without `--engine-dir` it reads `crates/zipp-wasm/dist/all/`.
-Extract the full JavaScript and Rust modules into `public/wasm/` and
-`public/playground-runtime/rust/` respectively, copying only `zipp_wasm.js` and
-`zipp_wasm_bg.wasm`. The container demo uses the **complete** Lite and PHP
-modules alongside their extracted glue in `public/container-demo/runtime/engines/`.
-Update the container URLs, the byte counts in `src/embed-data.mjs` and the
-release table in `site/content.json`. Finish with `npm run compress:engines`,
+The container demo uses the **complete** Lite and PHP modules alongside
+their extracted glue. The playground shares that PHP pair. Refresh the
+demo URLs in `public/container-demo/{index.html,demo.js,runtime/softn.js}`,
+the release examples in `crates/zipp-wasm/playground/playground.js`,
+the byte counts in `src/embed-data.mjs` and the release table in
+`site/content.json`. Use the published byte counts for the downloads
+and the extracted JavaScript module's size and SHA-256 for the scratchpad
+description below. Finish with `npm run compress:engines`,
 `node scripts/build-embed-starter.mjs` and `npm run build`.
 
 The landing's iframe and dedicated route load the same public files. The old
@@ -68,7 +83,7 @@ project is maintained separately at https://github.com/f2i-com/neuralautomata.co
 `/playground/`) edits JavaScript and runs it in a sandbox made by the embed kit's
 loader, `zipp.mjs`, with a switch for each permission (storage, files, network,
 host functions) and each limit (steps, time), and shows the output and any
-refusal or timeout. The checked-in sandbox uses the v0.0.49 single-file
+refusal or timeout. The checked-in sandbox uses the v0.0.50 single-file
 JavaScript engine. To refresh it, point the sync script at the release files.
 
 ```sh
@@ -129,9 +144,10 @@ npm run build
 For browser integration checks, start `npm run preview` and run
 `python scripts/smoke-browser.py http://127.0.0.1:4173` with Chrome and Python
 Playwright installed. This checks the embedded and dedicated playground, real
-Python/JavaScript execution, nested folder loading, media controls and mobile
-layout. Set `REQUIRE_GPU=1` to also require hardware WebGL2 and WebGPU; the default
-checks the portable WASM compute backend.
+JavaScript, Python, PHP and Rust execution, nested folder loading, runtime
+charts, raw downloads, media controls and mobile layout. By default the test
+checks the portable Wasm compute backend. Set `REQUIRE_GPU=1` to also require
+hardware WebGL2 and WebGPU.
 
 The tests use Node's TypeScript stripping. They cover GitHub response
 validation, caching, concurrent refreshes, stale/offline behavior, and
@@ -186,22 +202,18 @@ cannot fetch live repository facts. Normal builds work without network access.
 
 ## Evidence and engine provenance
 
-The homepage uses [Windows runtime comparisons](../bench/homepage/README.md).
-The default view is the unreleased development preview. Select **Release
-v0.0.49** for the downloadable CLI and matching plugins. The address bar
-keeps the selected suite, build, measurement, reference and workload. For
-example, `/?bench=python&build=preview&measure=wall#benchmarks` opens the
-whole-process Python comparison. The separate preview startup check times
-a script that prints one line and exits.
-The JavaScript chart measures full process time. The PHP and Python charts
-start with work time and can also show the entire process. The
-[Rust tab](../bench/rust/README.md) compares the same programs with optimized
-`rustc` executables. It reports the native build time separately. Open
-`/?bench=rust&build=preview#benchmarks` to compare the development plugin
-with the previous plugin on the same CLI. Each chart links to its raw capture.
-The [Web apps tab](../bench/comparison/0.0.49.md) shows
-first calls, warm calls and whole processes for LinkeDOM, Defuddle and WebforAI
-against Node.js. Older measurements remain in the historical comparisons.
+The [Windows comparisons](../bench/homepage/README.md) use v0.0.50 by default.
+Choose v0.0.49 to compare the previous published CLI and matching plugins on
+the same inputs. The URL saves the suite, release, measurement, reference and
+workload. For example, `/?bench=python&build=release&measure=wall#benchmarks`
+opens the whole-process Python chart. PHP and Python also show timed work
+and the startup cost of printing a single line in a fresh process.
+
+JavaScript measures full process time. The [Rust chart](../bench/rust/README.md)
+compares both releases with optimized `rustc` executables and shows native
+build time separately. The [Web apps chart](../bench/comparison/0.0.50.md)
+shows first calls, warm calls and whole processes for LinkeDOM, Defuddle
+and WebforAI against Node.js. Each chart links to its raw capture.
 
 Run `python landing/scripts/import-benchmarks.py` from the repository root to
 regenerate `src/benchmark-data.json`. Add `--check` to verify the checked-in data
@@ -209,8 +221,8 @@ without modifying it. See [the benchmark guide](../bench/README.md) for the
 underlying evidence and reproduction steps.
 
 The JavaScript editor at the top of the page and the story scratchpad share
-the same Worker implementation. The browser engine is v0.0.49, 4,244,321 raw bytes, SHA-256
-`d0d49a338ecb727673262d478e4fa6c010632c48344c302edbb85f106f03a781`.
+the same Worker implementation. The browser engine is v0.0.50, 4,245,768 raw bytes, SHA-256
+`f0ba3db3850ceefe1c23110b2185a2d3cd231e1bbc3d0d13675078bf00c25ded`.
 Its file pair is fingerprinted together in Vite configuration to avoid loading
 mismatched glue and WASM files. Each run uses a disposable Worker, a 6-second
 host deadline, and the module's instruction and heap limits.

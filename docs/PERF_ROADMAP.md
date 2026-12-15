@@ -23,25 +23,28 @@ Cold wall time is the headline. Startup-adjusted time is diagnostic, especially
 on short cases. Ratios are new/old for binary A/Bs and Zipp/competitor for engine
 tables; below `1.0×` is faster.
 
-## Current status · v0.0.49
+## Current status · v0.0.50
 
-The [published CLI comparison](../bench/comparison/0.0.49.md) measured
-lower first-call, warm and whole-process medians than v0.0.48 on all three
-apps. An [earlier local review](../bench/comparison/0.0.49-local.csv)
-recorded 534 lower and 24 higher median execution times across 558 cases.
-The [performance guide](PERFORMANCE.md) explains the different protocols.
+The [published builds](../bench/comparison/0.0.50.md) improved warm calls
+and whole-process times in all three applications compared with v0.0.49.
+LinkeDOM took 3.32% longer on the first call. The
+[paired measurements](../bench/comparison/0.0.50-pairs.csv) cover 558
+cases, including Wasm and native performance. Repeat small differences on
+a quiet machine before choosing an optimization.
 
 ### Active targets
 
-1. Profile warm WebforAI and Defuddle using 100 calls per process.
-   The v0.0.49 release medians were 61.11% and 27.15% above Node,
-   respectively. Separate parsing, property access and regular expression
-   costs before changing JIT decisions.
-2. Track LinkeDOM startup and steady-state time independently. The full
-   run took 17.12% less time than Node while the median warm call took
-   13.34% more. Keep output verification enabled.
-3. Track both raw and Brotli byte counts for Full and Lite. Check retained
-   strings and the host boundary after any change to string storage.
+1. Profile WebforAI and Defuddle with 100 warm calls per process. Both took
+   longer per warm call than Node, by 37.73% and 29.17% respectively.
+   Separate parsing, property access and regular expression costs.
+2. Keep measuring LinkeDOM startup and steady-state time separately. Its
+   whole process took 20.83% less time than Node, but its median warm
+   call took 14.44% more. Keep output verification enabled.
+3. Track raw and Brotli sizes for Full and Lite. Full grew by 1,447 bytes
+   and Lite by 274 bytes. Test retained strings and the host boundary after
+   changes to string storage.
+4. Recheck Python list appends, string methods and super calls against
+   CPython. They account for the gaps in the [runtime tests](../bench/homepage/README.md).
 
 ## Prior measurements · 24 November 2026
 

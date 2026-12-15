@@ -1,5 +1,97 @@
 # Performance
 
+## ZIPP v0.0.50 · 15 December 2026
+
+The [release comparison](../bench/comparison/0.0.50.md) uses the published
+Windows x86-64 CLIs, their matching plugins and the published Wasm files.
+Both releases ran on the same Ryzen 9 9950X3D desktop with other activity
+in progress. Some suites overlapped on different logical processors.
+Repeat small differences before treating them as changes in the engine.
+
+### JavaScript applications
+
+Each value is the median time in milliseconds per warm call, using 100
+calls in each of six fresh processes. Negative percentages mean less time.
+[Raw data](../bench/comparison/0.0.50-apps.json) includes first calls
+and launch-to-exit measurements.
+
+| Application | v0.0.49 | v0.0.50 | Node.js 24.19.0 | Time vs v0.0.49 | Time vs Node.js |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LinkeDOM | 1.410 | 1.391 | 1.215 | −1.36% | +14.44% |
+| Defuddle | 39.533 | 38.105 | 29.500 | −3.61% | +29.17% |
+| WebforAI | 64.492 | 57.394 | 41.670 | −11.00% | +37.73% |
+
+All three warm calls and all three whole processes took less time than
+v0.0.49. LinkeDOM’s first call took 3.32% longer. Node.js won on first
+and warm calls, while ZIPP took 20.83% less time for the full LinkeDOM run.
+
+### JavaScript scripts
+
+Speeds compare v0.0.50 with each reference. A speed of 2× means half the
+elapsed time. We took the geometric mean of the median ratios, giving
+each script equal weight. A win means ZIPP had the lower median.
+
+| Reference | All 13 speed | Wins | Main 10 speed | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Node.js 24.19.0 | 2.08× | 13/13 | 1.56× | 10/10 |
+| Bun 1.3.14 | 2.33× | 13/13 | 1.79× | 10/10 |
+| Deno 2.6.10 | 2.18× | 13/13 | 1.64× | 10/10 |
+| Bellard QuickJS 2026-06-04 | 13.32× | 13/13 | 9.82× | 10/10 |
+| ZIPP v0.0.49 | 1.05× | 8/13 | 1.05× | 6/10 |
+
+These are whole-process timings from the [six-engine comparison](../bench/homepage/0.0.50-javascript.json).
+The main ten exclude three diagnostics. The property-access diagnostic
+has a particularly large effect on the 13-script ratio.
+
+### Python, PHP and Rust
+
+| Language | Reference | Programs | Work speed | Work wins | Launch to exit speed | Launch to exit wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Python | CPython 3.13.14 | 36 | 2.36× | 34/36 | 1.28× | 34/36 |
+| Python | ZIPP v0.0.49 | 36 | 17.72× | 36/36 | 5.33× | 36/36 |
+| PHP | PHP 8.4.15 `-n` | 4 | 4.65× | 4/4 | 2.73× | 4/4 |
+| PHP | ZIPP v0.0.49 | 4 | 11.44× | 4/4 | 6.02× | 4/4 |
+| Rust | Native Rust 1.92.0 | 8 | 0.08× | 0/8 | 0.31× | 0/8 |
+| Rust | ZIPP v0.0.49 | 8 | 4.66× | 8/8 | 2.84× | 8/8 |
+
+[Python and PHP](../bench/homepage/README.md) ran 12 processes per
+program and engine. The 36 shared Python programs exclude Torch. CPython
+led on list appends and string methods in timed work, and on string methods
+and super calls from launch to exit. PHP used `-n`. Integer summation
+had a particularly large effect on the four-program PHP average.
+
+[Rust](../bench/rust/README.md) ran 21 processes per program and engine.
+Optimized native executables led by 12.52× on work and 3.21× including
+startup. The one-time native build is excluded.
+
+### Startup
+
+The standalone programs print `ok` and exit. These are median milliseconds
+across 36 processes per engine for PHP and Python and 21 for Rust.
+[PHP and Python samples](../bench/homepage/0.0.50-startup.json) ·
+[Rust samples](../bench/rust/0.0.50-windows.json)
+
+| Program | v0.0.49 | v0.0.50 | Native reference |
+| --- | ---: | ---: | ---: |
+| Python | 250.065 | 63.807 | 73.492 |
+| PHP | 75.444 | 32.364 | 37.522 |
+| Rust | 41.423 | 17.041 | 6.006 |
+
+### Broader comparison and memory
+
+The [558 cases](../bench/comparison/0.0.50.csv) use four matched pairs
+per case. The median paired change in elapsed time was lower in 316 cases
+and higher in 242. Of those, 146 took at least 1% longer and lost at least
+three of four pairs. They warrant a second look on a quieter host.
+The [report](../bench/comparison/0.0.50.md#broader-comparison) explains
+the mixed timing methods and the limits of this screening run.
+
+Peak memory fell by 3.69 to 7.21 MiB across six shapes of retained JavaScript
+objects. See [all six checks](../bench/comparison/0.0.50-rss.json).
+[Full and Lite downloads](PROFILES.md#browser-downloads) grew by 1,447
+and 274 raw bytes respectively. With Brotli, Full grew by 855 bytes
+and Lite shrank by 135 bytes.
+
 ## ZIPP v0.0.49 · 14 December 2026
 
 The [v0.0.49 benchmark report](../bench/comparison/0.0.49.md) compares

@@ -1,7 +1,7 @@
 # ZIPP reference
 
 Start with the [installation guide](../README.md), the
-[v0.0.49 release notes](releases/0.0.49.md) or the
+[v0.0.50 release notes](releases/0.0.50.md) or the
 [documentation index](README.md). The [performance roadmap](PERF_ROADMAP.md)
 tracks open work. The [earlier technical reference](archive/DOC-through-B252.md)
 is preserved for historical context.
@@ -397,8 +397,8 @@ complete, provenance-stamped capture.
 
 ## Performance evidence
 
-The [performance guide](PERFORMANCE.md) links to the published v0.0.49
-application measurements, the local development comparisons and the
+The [performance guide](PERFORMANCE.md) links to the published v0.0.50
+application measurements, the release comparison across 558 cases and the
 historical four-engine captures. Each uses its own executable hashes,
 workloads and sampling method. The [benchmark guide](../bench/README.md)
 explains when a new capture can replace an existing baseline.

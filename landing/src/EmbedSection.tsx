@@ -130,7 +130,7 @@ export function EmbedSection() {
             <p className="embed-note">
               Smaller: <a href={releaseAssetUrl(`${engine.file}.br`)}><code>{engine.file}.br</code></a>{' '}
               ({formatMegabytes(engine.brBytes)}) is the same engine, about a quarter of the size. Serve it
-              with <code>Content-Encoding: br</code> and the browser decodes it; <code>zipp.mjs</code> 1.2.0
+              with <code>Content-Encoding: br</code> and the browser decodes it; <code>zipp.mjs</code> 1.5.0
               also loads a <code>.wasm.br</code> URL itself, decompressing it where it can or falling back to
               the plain <code>.wasm</code> beside it.
             </p>

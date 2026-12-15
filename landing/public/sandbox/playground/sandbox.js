@@ -491,9 +491,9 @@ async function boot() {
 
   const manifest = await readManifest()
   if (!manifest) {
-    engineStatus('unavailable', 'The sandbox engine is not on this site yet.')
+    engineStatus('unavailable', 'The sandbox engine manifest could not be loaded.')
     $('unavailable').hidden = false
-    setRunState('idle', 'Not available yet')
+    setRunState('idle', 'Not available')
     return
   }
   engineStatus('loading', `Loading ZIPP ${manifest.version}…`)

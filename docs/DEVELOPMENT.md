@@ -25,7 +25,7 @@ The [release workflow](../.github/workflows/release.yml) validates a
 version tag, then runs [CI](../.github/workflows/ci.yml),
 [security and conformance tests](../.github/workflows/security.yml) and
 [release builds](../.github/workflows/release-build.yml) against that commit.
-The [v0.0.49 run](https://github.com/f2i-com/zipp.org/actions/runs/49224680726)
+The [v0.0.50 run](https://github.com/f2i-com/zipp.org/actions/runs/49437782021)
 shows the jobs for Windows, Linux, Arm and WebAssembly.
 
 Check the VM alone before running the workspace suite. A workspace build

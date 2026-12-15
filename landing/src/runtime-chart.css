@@ -42,6 +42,8 @@
 .startup-check a { color: #d3c5ff; font-weight: 600; }
 .startup-check a:hover { color: white; }
 .app-comparison { color: #cac7df; font-size: .96rem; }
+.release-plots p + p { margin-top: 6px; }
+.timing-previous i, .engine-other .speed-track span { background: #86bcdf; }
 .runtime-panel {
   --rule: #343346;
   --dim: #b6b5cc;
@@ -107,6 +109,7 @@
 .runtime-summary p { font-size: clamp(1.75rem,2.45vw,2.5rem); line-height: 1.14; letter-spacing: -.046em; font-weight: 700; }
 .runtime-summary .less-time { color: var(--highlight); }
 .runtime-summary small { color: #c0bed5; }
+.version-comparison { padding-top: 12px; border-top: 1px solid #48455d; }
 .win-grid { display: flex; gap: 3px; }
 .win-grid i { height: 10px; flex: 1; background: #5a5872; border-radius: 2px; }
 .win-grid .won { background: var(--highlight); }
@@ -138,10 +141,9 @@
 }
 .rust-overview div + div strong { color: var(--highlight); }
 .rust-chart .timings-scroll { max-height: none; }
-.rust-chart .timings-scroll table { table-layout: fixed; min-width: 650px; }
+.rust-chart .timings-scroll table { table-layout: fixed; min-width: 870px; }
 .rust-chart .timings-scroll th { white-space: normal; overflow-wrap: anywhere; }
 .rust-chart .timings-scroll th:first-child { width: 175px; }
-.rust-chart .timings-scroll .rust-preview { min-width: 870px; }
 .rust-elapsed span { display: block; margin-top: 5px; height: 4px; background: #343346; border-radius: 3px; }
 .rust-elapsed i { display: block; height: 100%; background: #b3a2ee; border-radius: inherit; }
 .rust-elapsed:first-of-type i { background: var(--highlight); }
@@ -181,8 +183,7 @@
   .rust-overview { padding-top: 18px; font-size: .82rem; gap: 12px; align-items: end; }
   .rust-overview > div { flex: 1; }
   .rust-overview p { flex-basis: 100%; }
-  .rust-chart .timings-scroll table { min-width: 410px; }
-  .rust-chart .timings-scroll .rust-preview { min-width: 560px; }
+  .rust-chart .timings-scroll table { min-width: 560px; }
   .rust-chart .timings-scroll th:first-child { width: 108px; }
 }
 @media (max-width: 369px) {

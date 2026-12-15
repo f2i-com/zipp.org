@@ -120,6 +120,8 @@ article.doc :is(h1, h2, h3, p, li, dd), .entry { overflow-wrap: anywhere; }
 .toc li { margin-bottom: 4px; }
 .toc a { color: #dcd7e6; text-decoration: none; }
 .toc a:hover { color: var(--ink); text-decoration: underline; }
+.toc details { margin-top: 10px; border-top: 1px solid var(--line); }
+.toc summary { cursor: pointer; padding-block: 8px; color: var(--lilac); font-size: .9375rem; }
 
 @media (min-width: 1080px) {
   article.doc { grid-template-columns: minmax(0, 1fr) 240px; }
@@ -161,24 +163,24 @@ td { color: #3d443f; }
 .table-scroll a { color: #5b21b6; }
 .table-scroll strong { color: var(--dark-ink); }
 
-/* Keep native results on the same scale and colour scheme as the charts. */
-:is(#preview, #runtimes, #preview-apps, #rust-native) .table-scroll {
-  background: var(--bg-raised); border-color: var(--line); line-height: 1.5;
-}
-:is(#preview, #runtimes, #preview-apps, #rust-native) caption { padding: 14px; color: #c7c1d9; }
-:is(#preview, #runtimes, #preview-apps, #rust-native) :is(td, th) { border-color: var(--line); color: #e1deee; vertical-align: middle; }
-:is(#preview, #runtimes, #preview-apps, #rust-native) thead th { color: var(--lilac); background: #272439; }
-:is(#preview, #runtimes, #preview-apps, #rust-native) tr > :nth-last-child(-n+2) { text-align: right; }
-#rust-native tr > :nth-child(n+2) { text-align: right; font-variant-numeric: tabular-nums; }
-:is(#preview, #runtimes) td:nth-last-child(2) { font-weight: 700; color: #fff; }
-:is(#preview, #runtimes, #preview-apps, #rust-native) tbody tr:is(:hover, :focus-within) { background: #262432; }
-:is(#preview, #runtimes, #preview-apps, #rust-native) td a { color: var(--lilac); text-decoration-color: #a58ce2; }
-:is(#preview, #runtimes, #preview-apps, #rust-native) td a:hover { color: white; }
+/* Align measured times and ratios with the homepage charts. */
+.results { background: var(--bg-raised); border-color: var(--line); line-height: 1.5; }
+.results caption { padding: 14px; color: #c7c1d9; }
+.results :is(td, th) { border-color: var(--line); color: #e1deee; vertical-align: middle; }
+.results thead th { color: var(--lilac); background: #272439; }
+.results tr > :nth-last-child(-n+3) { text-align: right; }
+:is(#runtimes, #runtimes-previous) tr > :nth-child(3) { text-align: left; }
+section:not(#release-sweep) .results td:nth-last-child(2),
+#release-sweep tbody tr:last-child > * { font-weight: 700; color: #fff; }
+#release-sweep tr > :nth-child(2) { text-align: right; }
+.results tbody tr:is(:hover, :focus-within) { background: #262432; }
+.results a { color: var(--lilac); text-decoration-color: #a58ce2; }
+.results a:hover { color: white; }
 @media (max-width: 540px) {
-  :is(#preview, #runtimes, #preview-apps, #rust-native) table { font-size: .8rem; }
-  :is(#preview, #runtimes, #preview-apps, #rust-native) :is(td, th) { padding: 10px 5px; }
-  :is(#preview, #runtimes, #preview-apps, #rust-native) thead th { font-size: .64rem; letter-spacing: 0; }
-  :is(#preview, #runtimes) td:last-child { white-space: nowrap; }
+  .results table { font-size: .8rem; }
+  .results :is(td, th) { padding: 10px 4px; }
+  .results thead th { font-size: .64rem; letter-spacing: 0; }
+  .results td:last-child { white-space: nowrap; }
 }
 
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin: 1.6rem 0; }

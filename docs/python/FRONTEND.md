@@ -1,6 +1,6 @@
 # Python on Zipp: scope and integration contract
 
-For the current v0.0.49 native plugin, start with
+For the current v0.0.50 native plugin, start with
 [Running Python on ZIPP](RUNNING.md). This reference also describes
 the in-tree VM frontend, the WebAssembly host API and the integration
 tests first recorded on 13 September 2026.
@@ -298,7 +298,7 @@ Rename reports deletion of the old path and a write to the new one. Reading the
 hook drains the change set. Hosts must update their parser with the engine;
 the old tab-separated protocol is no longer supported.
 
-In this checkout, `zipp py FILE` flushes project file changes at the end
+In v0.0.50, `zipp py FILE` flushes project file changes at the end
 of execution, including when the script raises an exception. It checks
 relative paths and refuses links, existing files omitted from the project
 index, and files whose size or modification time changed since indexing.

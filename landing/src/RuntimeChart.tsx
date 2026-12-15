@@ -1,20 +1,14 @@
 import data from './benchmark-data.json'
-import jsCapture from '../../bench/homepage/0.0.49-javascript.json?url&no-inline'
-import phpCapture from '../../bench/homepage/0.0.49-php.json?url&no-inline'
-import pyCapture from '../../bench/homepage/0.0.49-python.json?url&no-inline'
-import jsPreview from '../../bench/homepage/preview-2026-12-15/javascript.json?url&no-inline'
-import phpPreview from '../../bench/homepage/preview-2026-12-15/php.json?url&no-inline'
-import pyPreview from '../../bench/homepage/preview-2026-12-15/python.json?url&no-inline'
-import startupCapture from '../../bench/homepage/preview-2026-12-15/startup.json?url&no-inline'
+import jsCapture from '../../bench/homepage/0.0.50-javascript.json?url&no-inline'
+import phpCapture from '../../bench/homepage/0.0.50-php.json?url&no-inline'
+import pyCapture from '../../bench/homepage/0.0.50-python.json?url&no-inline'
+import startupCapture from '../../bench/homepage/0.0.50-startup.json?url&no-inline'
 
 const suites = data.latest.runtimes
-const downloads = {
-  release: { javascript: jsCapture, php: phpCapture, python: pyCapture },
-  preview: { javascript: jsPreview, php: phpPreview, python: pyPreview },
-}
+const downloads = { javascript: jsCapture, php: phpCapture, python: pyCapture }
 export type Language = keyof typeof suites
 export type ChartSettings = {
-  build: keyof typeof downloads
+  build: 'release' | 'previous'
   params: URLSearchParams
   changeSetting: (key: 'bench' | 'build' | 'measure' | 'workload' | 'vs', value: string) => void
 }
@@ -34,12 +28,17 @@ export const jsScripts = suites.javascript.rows.length
 export const jsWins = suites.javascript.rows.filter(row => row.wall[0] < row.wall[1]).length
 
 export function RuntimeChart({ language, build, params, changeSetting }: ChartSettings & { language: Language }) {
-  const preview = build === 'preview'
-  const suite = preview ? data.preview.runtimes[language] : suites[language]
+  const suite = suites[language]
   const { engines, rows } = suite
-  const startup = preview && language !== 'javascript' ? data.preview.startup[language] : null
+  const startup = language !== 'javascript' ? data.latest.startup[language] : null
   const metric = language === 'javascript' || params.get('measure') === 'wall' ? 'wall' : 'work'
-  const baseline = Math.max(1, engines.findIndex(e => e.id === params.get('vs')))
+  // The two ZIPP releases bookend the reference runtimes in every capture.
+  const last = engines.length - 1
+  const [selected, other] = build === 'release' ? [0, last] : [last, 0]
+  const references = engines.slice(1, last)
+  const order = [selected, other, ...references.map((_, i) => i + 1)]
+  const baseline = 1 + Math.max(0, references.findIndex(e => e.id === params.get('vs')))
+  const label = (index: number) => index === 0 || index === last ? `ZIPP v${engines[index].version}` : engines[index].name
   const workload = params.get('workload')
   const selection = workload && rows.some(r => r.id === workload || (language !== 'php' && r.group === workload)) ? workload : 'all'
   const reference = engines[baseline].name
@@ -48,9 +47,9 @@ export function RuntimeChart({ language, build, params, changeSetting }: ChartSe
   // Equal weight per script. A value of 2 means twice the speed of the selected runtime.
   const speeds = engines.map((_, i) => relativeSpeed(visible, metric, baseline, i))
   const scale = Math.max(...speeds)
-  const change = (1 / speeds[0] - 1) * 100
-  const wins = visible.filter(row => row[metric][0] < row[metric][baseline]).length
-  const comparison = change >= 100 ? `${(1 / speeds[0]).toFixed(2)}× as long` :
+  const change = (1 / speeds[selected] - 1) * 100
+  const wins = visible.filter(row => row[metric][selected] < row[metric][baseline]).length
+  const comparison = change >= 100 ? `${(1 / speeds[selected]).toFixed(2)}× as long` :
     Math.abs(change) < .05 ? 'about the same time' :
     `${Math.abs(change).toFixed(1)}% ${change < 0 ? 'less' : 'more'} time`
 
@@ -74,7 +73,7 @@ export function RuntimeChart({ language, build, params, changeSetting }: ChartSe
         {language === 'javascript' ?
           <label>Compare ZIPP with
             <select value={engines[baseline].id} onChange={event => changeSetting('vs', event.target.value)}>
-              {engines.slice(1).map(engine => <option key={engine.id} value={engine.id}>{engine.name}</option>)}
+              {references.map(engine => <option key={engine.id} value={engine.id}>{engine.name}</option>)}
             </select>
           </label> :
           <label>Measure
@@ -87,9 +86,9 @@ export function RuntimeChart({ language, build, params, changeSetting }: ChartSe
       <div className="runtime-visual">
         <div className="runtime-bars">
           <div className="speed-guide"><span>Relative speed</span><span>Higher is faster →</span></div>
-          {engines.map((engine, index) => (
-            <div key={engine.id} className={`speed-row engine-${engine.id}`}>
-              <div className="runtime-name"><b>{engine.id === 'zipp' && language !== 'javascript' ? `ZIPP ${language === 'php' ? 'PHP' : 'Python'}` : engine.name}</b><small>{engine.version}</small></div>
+          {order.map(index => (
+            <div key={engines[index].id} className={`speed-row engine-${index === selected ? 'zipp' : index === other ? 'other' : engines[index].id}`}>
+              <div className="runtime-name"><b>{engines[index].name}</b><small>{engines[index].version}</small></div>
               <div className="speed-track" aria-hidden="true"><span style={{ width: `${speeds[index] / scale * 100}%` }} /></div>
               <strong>{speedLabel(speeds[index])}</strong>
             </div>
@@ -99,17 +98,18 @@ export function RuntimeChart({ language, build, params, changeSetting }: ChartSe
           <span>ZIPP vs {reference} · {metric === 'work' ? 'Work time' : 'Whole process'}</span>
           <p className={change < 0 ? 'less-time' : 'more-time'}>{comparison}</p>
           {single ? (
-            <div>{formatMs(visible[0][metric][0])} ms for ZIPP and {formatMs(visible[0][metric][baseline])} ms for {reference}.</div>
+            <div>{formatMs(visible[0][metric][selected])} ms for {label(selected)} and {formatMs(visible[0][metric][baseline])} ms for {reference}.</div>
           ) : (
             <>
-              <div>{wins === 0 && visible.every(row => row[metric][0] > row[metric][baseline])
+              <div>{wins === 0 && visible.every(row => row[metric][selected] > row[metric][baseline])
                 ? <>{reference} was faster on <strong>all {visible.length}</strong> scripts.</>
-                : <>ZIPP was faster on <strong>{wins} of {visible.length}</strong> scripts.</>}</div>
+                : <>{label(selected)} was faster on <strong>{wins} of {visible.length}</strong> scripts.</>}</div>
               <div className="win-grid" aria-hidden="true">
-                {visible.map(row => <i key={row.id} className={row[metric][0] < row[metric][baseline] ? 'won' : ''} />)}
+                {visible.map(row => <i key={row.id} className={row[metric][selected] < row[metric][baseline] ? 'won' : ''} />)}
               </div>
             </>
           )}
+          <div className="version-comparison">v{engines[selected].version} ran at <b>{speedLabel(speeds[selected] / speeds[other])}</b> the speed of v{engines[other].version}.</div>
           <small>{single ? 'Median time' : 'Geometric mean of median ratios'} · {reference} = 1×</small>
         </div>
       </div>
@@ -118,7 +118,7 @@ export function RuntimeChart({ language, build, params, changeSetting }: ChartSe
         {metric === 'wall' ? 'Whole process includes startup, script execution and exit.' :
           'Work time covers the timed function and any JIT compilation inside it. It excludes process startup.'}
         {' '}{language === 'javascript' && selection === 'all' && <>
-          Across the ten main workloads, ZIPP ran at <strong>{speedLabel(relativeSpeed(rows.filter(r => r.group === 'main'), metric, baseline, 0))}</strong> the speed of {reference}.
+          Across the ten main workloads, {label(selected)} ran at <strong>{speedLabel(relativeSpeed(rows.filter(r => r.group === 'main'), metric, baseline, selected))}</strong> the speed of {reference}.
           The full suite adds three diagnostics, including a property access test that strongly affects the average.
         </>}
         {language === 'php' && <>The PHP CLI runs with <code>php -n</code>, without Xdebug, OPcache or JIT.</>}
@@ -126,22 +126,22 @@ export function RuntimeChart({ language, build, params, changeSetting }: ChartSe
       </p>
 
       {startup && <div className="startup-check">
-        <div><b>Startup check</b><span>Print “ok” and exit · {startup.reps} launches · separate from the suite</span></div>
-        <span>ZIPP <b>{formatMs(startup.zipp)} ms</b></span>
+        <div><b>Startup check</b><span>Print “ok” and exit · {startup.reps} launches per engine · separate from the suite</span></div>
+        {[selected, other].map(index => <span key={index}>{label(index)} <b>{formatMs(index === 0 ? startup.zipp : startup.previous)} ms</b></span>)}
         <span>{reference} <b>{formatMs(startup.reference)} ms</b></span>
-        <a href={startupCapture} download={`zipp-${suite.date}-startup.json`}>Startup data ↓</a>
+        <a href={startupCapture} download={`zipp-${data.latest.version}-startup.json`}>Startup data ↓</a>
       </div>}
 
       <details className="runtime-details" open={language === 'php'}>
         <summary>Median times in milliseconds</summary>
         <div className="timings-scroll" tabIndex={0} role="region" aria-label="Scroll to compare runtime timings">
           <table>
-            <thead><tr><th scope="col">Script</th>{engines.map(engine =>
-              <th key={engine.id} scope="col">{engine.name}</th>)}</tr></thead>
+            <thead><tr><th scope="col">Script</th>{order.map(index =>
+              <th key={index} scope="col">{label(index)}</th>)}</tr></thead>
             <tbody>{visible.map(row => <tr key={row.id}>
               <th scope="row">{row.name}</th>
-              {row[metric].map((value, i) => <td key={engines[i].id}>
-                {value === Math.min(...row[metric]) ? <strong>{formatMs(value)}</strong> : formatMs(value)}
+              {order.map(index => <td key={index}>
+                {row[metric][index] === Math.min(...row[metric]) ? <strong>{formatMs(row[metric][index])}</strong> : formatMs(row[metric][index])}
               </td>)}
             </tr>)}</tbody>
           </table>
@@ -150,8 +150,8 @@ export function RuntimeChart({ language, build, params, changeSetting }: ChartSe
       </details>
       <div className="runtime-source">
         <span>{dateLabel(suite.date)} · Windows 11 x64 · Ryzen 9 9950X3D · {suite.reps} runs per engine and script · Outputs matched</span>
-        <a href={preview ? '/benchmarks/#preview' : '/benchmarks/#runtimes'}>Method and results ↗</a>
-        <a href={downloads[build][language]} download={`zipp-${preview ? 'preview-' + suite.date : data.latest.version}-${language}.json`}>Raw timings ↓</a>
+        <a href={build === 'release' ? '/benchmarks/#runtimes' : '/benchmarks/#runtimes-previous'}>Method and results ↗</a>
+        <a href={downloads[language]} download={`zipp-${data.latest.version}-${language}.json`}>Raw timings ↓</a>
       </div>
     </div>
   )

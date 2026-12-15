@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,6 +39,8 @@ def pin(mask):
 
 
 def binary(name, args):
+    if name == "previous" and args.baseline:
+        return args.baseline.resolve(), "-V"
     if name in ZIPP_BINARIES:
         return getattr(args, name).resolve(), "-V"
     if name == "quickjs":
@@ -73,7 +76,17 @@ def capture(args):
     reps = 5 if not timed else 6
     if (args.published or args.previous) and not timed:
         raise ValueError("--published and --previous require a Python or PHP suite")
-    if args.previous:
+    if args.baseline:
+        targets = {name: name for name in engines}
+        targets["previous"] = "previous"
+        engines = list(targets)
+        if timed:
+            orders = list(permutations(engines))
+            reps = 2 * len(orders)
+        else:
+            orders = [engines[i:] + engines[:i] for i in range(len(engines))]
+            reps = len(orders)
+    elif args.previous:
         # Development comparisons use both launch directions for each starting engine.
         targets = {"local": "zipp", "previous": "previous", "native": engines[1]}
         engines = list(targets)
@@ -142,15 +155,60 @@ def capture(args):
     args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
+def startup(args):
+    """Use a dedicated folder so the Python project contains only the test script."""
+    if not args.baseline:
+        raise ValueError("startup needs --baseline")
+    pin(args.mask)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ZIPP_", "PYTHON"))}
+    env.update(ZIPP_CACHE_DIR="", PYTHONDONTWRITEBYTECODE="1")
+    results = {}
+    for suite, reference, source, suffix in [
+        ("php", "php", '<?php echo "ok", PHP_EOL;', ".php"),
+        ("python", "cpython", 'print("ok")', ".py"),
+    ]:
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / ("startup" + suffix)
+            script.write_text(source + "\n", encoding="utf-8", newline="\n")
+            commands, versions, clocks = {}, {}, {}
+            for name, target in [("zipp", "zipp"), ("previous", "previous"), ("native", reference)]:
+                exe, flag = binary(target, args)
+                flags = FLAGS.get(target, []) if name == "native" else ZIPP_FLAGS[suite]
+                probe = [exe, *flags, flag] if target == "php" else [exe, flag]
+                line = subprocess.check_output(probe, env=env, text=True).splitlines()[0]
+                versions[name] = {"version": line, "args": flags, "sha256": digest(exe)}
+                if name != "native":
+                    dll = exe.parent / "plugins" / f"zipp_lang_{suite}.dll"
+                    versions[name]["plugin"] = {dll.name: digest(dll)}
+                commands[name] = [exe, *flags, script]
+                clocks[name] = []
+            orders = list(permutations(commands)) * 6
+            started = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+            for order in orders:
+                for name in order:
+                    output, wall, _ = observe(commands[name], env, False)
+                    if output != b"ok\n":
+                        raise ValueError(f"Unexpected startup output for {name}: {output!r}")
+                    clocks[name].append(round(wall, 6))
+            results[suite] = {"source": source, "engines": versions, "wallMs": clocks,
+                              "reps": len(orders), "started": started, "mask": hex(args.mask)}
+    args.out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=SUITES)
+    parser.add_argument("suite", choices=[*SUITES, "startup"])
     parser.add_argument("--zipp", required=True, type=Path)
     compare = parser.add_mutually_exclusive_group()
+    compare.add_argument("--baseline", type=Path, help="earlier published CLI and plugins, measured in the same run")
     compare.add_argument("--published", type=Path, help="also run a released CLI and matching plugins for PHP or Python")
     compare.add_argument("--previous", type=Path, help="compare two development CLIs with PHP or Python over 12 rounds")
     parser.add_argument("--quickjs", type=Path, default=Path("qjs.exe"))
     parser.add_argument("--cpython", type=Path, default=Path(sys.base_prefix) / "python.exe")
     parser.add_argument("--mask", type=lambda value: int(value, 0), default=0xff)
     parser.add_argument("--out", required=True, type=Path)
-    capture(parser.parse_args())
+    args = parser.parse_args()
+    if args.suite == "startup":
+        startup(args)
+    else:
+        capture(args)

@@ -46,7 +46,7 @@ profile. See [execution profiles](PROFILES.md) for the differences.
 
 ## Native PHP and Python plugins
 
-In source builds after v0.0.49, both plugins enable `precompile-runtime`
+In v0.0.50, both plugins enable `precompile-runtime`
 by default. Their [build helper](../plugins/runtime_seed.rs) compiles the
 fixed JavaScript runtime into compressed bytecode. At startup the plugin
 loads the global metadata and the entry point, then compiles the user's

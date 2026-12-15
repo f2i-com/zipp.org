@@ -29,8 +29,8 @@ zipp rs examples/rust/backend_api/server.rs 127.0.0.1:8080
 
 ### Choosing startup speed or a smaller native plugin
 
-The [Rust benchmarks](../bench/rust/README.md) compare the development
-plugin and v0.0.49 with optimized native Rust. Each program uses the
+The [Rust benchmarks](../bench/rust/README.md) compare the published v0.0.50
+and v0.0.49 plugins with optimized native Rust. Each program uses the
 same source and runtime input on all engines.
 
 The default build of `zipp-lang-rust` precompiles the bundled runtime

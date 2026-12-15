@@ -1,6 +1,6 @@
 # Opt-in Python / JavaScript interoperability
 
-The `python-js-interop` feature belongs to the VM. The v0.0.49 Python
+The `python-js-interop` feature belongs to the VM. The v0.0.50 Python
 plugin and the public playground omit it. Trusted embedders can enable
 it on `zipp-vm` and run the [interop tests](../crates/zipp-vm/tests/python_javascript.rs)
 from the repository root.

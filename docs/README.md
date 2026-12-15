@@ -19,7 +19,7 @@
 | [Embed kit](../crates/zipp-wasm/embed-kit/README.md) | Loading the WebAssembly engines and sandboxing programs: permissions, limits, Workers |
 | [WebAssembly engines](../crates/zipp-wasm/README.md) | The engines' API, variants, host channels and resource limits |
 | [`PROFILES.md`](PROFILES.md) | Which build to use: the modular JIT CLI, the hardened native runner, the WebAssembly engines |
-| [`PERFORMANCE.md`](PERFORMANCE.md) | v0.0.49 application measurements, published Wasm sizes and historical comparisons with Node, Bun, Deno and QuickJS |
+| [`PERFORMANCE.md`](PERFORMANCE.md) | v0.0.50 downloads measured against v0.0.49 and native runtimes, with app timings, peak memory and Wasm sizes |
 | [`CORRECTNESS.md`](CORRECTNESS.md) | Test262 and language coverage |
 | [`GPU.md`](GPU.md) | Dynamic `zipp_plugin_gpu` (wgpu WebGPU) for native CLI, Torch on the browser GPU, the GPU lab, GPU graphs from JavaScript and Python |
 | [`NODE.md`](NODE.md) | Running Node programs: Node's globals, npm packages, CommonJS, the core modules |

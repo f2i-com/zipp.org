@@ -1,6 +1,6 @@
 # Correctness and language coverage
 
-The [v0.0.49 release checks](https://github.com/f2i-com/zipp.org/actions/runs/49224680726)
+The [v0.0.50 release checks](https://github.com/f2i-com/zipp.org/actions/runs/49437782021)
 ran the unmodified core Test262 corpus at revision
 `2e58f87d8350ad51224617a041c6e041d52f8444` (11 November 2026).
 The core run includes staging tests. It passed **96,563 of 96,564**
@@ -25,7 +25,7 @@ formatting failures are fixed in the VM without test changes. Passing the
 DateTimeFormat shard does not establish complete ECMA-402 coverage or universal
 ICU parity.
 
-## JavaScript checks for v0.0.49
+## JavaScript checks for v0.0.50
 
 Save these checks as `check.js` and run `zipp js check.js`. They also run
 inside the [Full and Lite modules](PROFILES.md#browser-downloads).

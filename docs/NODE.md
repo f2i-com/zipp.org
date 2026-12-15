@@ -1,6 +1,6 @@
 # Running Node programs
 
-The v0.0.49 CLI enables Node-compatible globals for JavaScript files.
+The v0.0.50 CLI enables Node-compatible globals for JavaScript files.
 It supports npm packages in `node_modules`, CommonJS and the core modules
 listed below. TypeScript files also need the
 [TypeScript plugin](LANGUAGES.md#try-the-native-plugins).

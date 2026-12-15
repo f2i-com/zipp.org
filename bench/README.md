@@ -1,41 +1,34 @@
 # ZIPP benchmark guide
 
-## Measurements before v0.0.50
+## Published v0.0.50 binaries
 
-The [runtime comparisons](homepage/README.md) cover JavaScript, PHP,
-Python and web apps. The [Rust comparison](rust/README.md) includes
-optimised native Rust and v0.0.49. The captures distinguish the development
-builds from the published binaries.
+The [release report](comparison/0.0.50.md) compares v0.0.50 and v0.0.49
+on Windows x86-64 on 15 December 2026. It includes [558 paired comparisons](comparison/0.0.50.csv),
+[six peak-memory tests](comparison/0.0.50-rss.json) and eight Wasm file sizes.
+The [runtime charts](homepage/README.md) cover JavaScript, PHP, Python and
+startup. The [Rust suite](rust/README.md) compares both plugins with optimized
+native Rust on identical programs.
 
-## Published v0.0.49 binaries
+### Application timings
 
-The [v0.0.49 report](comparison/0.0.49.md) compares the published Windows
-executables against v0.0.48 and Node.js v24.19.0. It includes exact Wasm
-download sizes and a separate local review of 558 execution cases.
+Median milliseconds per warm call, with 100 warm calls in each of six
+processes per app and engine. Lower times are better.
 
-| App | v0.0.48 warm call | v0.0.49 warm call | Node.js warm call | Change vs v0.0.48 |
-| --- | ---: | ---: | ---: | ---: |
-| LinkeDOM | 1.023 ms | 0.926 ms | 0.817 ms | −9.41% |
-| Defuddle | 31.389 ms | 26.753 ms | 21.041 ms | −14.77% |
-| WebforAI | 37.685 ms | 34.370 ms | 21.333 ms | −8.80% |
+| Application | v0.0.49 | v0.0.50 | Node.js 24.19.0 | Time vs v0.0.49 | Time vs Node.js |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LinkeDOM | 1.410 | 1.391 | 1.215 | −1.36% | +14.44% |
+| Defuddle | 39.533 | 38.105 | 29.500 | −3.61% | +29.17% |
+| WebforAI | 64.492 | 57.394 | 41.670 | −11.00% | +37.73% |
 
-Warm times are the median of six process medians with 100 timed calls per
-process. Node.js had lower per-call times in each app. ZIPP finished the
-whole LinkeDOM process in 393.90 ms versus 475.29 ms for Node.js.
-The [capture](comparison/0.0.49-apps.json) contains every timed call.
+Node led all three warm calls. ZIPP finished the complete LinkeDOM run
+in 498 ms versus 629 ms for Node. The [app suite](apps/README.md)
+explains first calls, warm calls and launch-to-exit timing.
+[All 54 observations](comparison/0.0.50-apps.json) and the
+[previous release report](comparison/0.0.49.md) are available separately.
 
-The [application suite](apps/README.md) measures work in npm packages.
-The separately published profile-guided (PGO) series compares smaller
-programs across Node, Bun and Deno. Each series retains its own test
-conditions and version. Keep development runs under
-`target/bench-results/` until they have been reviewed.
-
-## Rust scripts
-
-The [Rust comparison](rust/README.md) uses the same eight programs with
-`zipp rs` and optimized native `rustc` binaries. It separates function
-time, end-to-end time, a startup check and native compilation. The Windows
-capture includes v0.0.49 and three Rust plugin builds on the same development CLI.
+The release comparisons use the binaries users download. The canonical
+four-engine PGO series has separate build and sampling rules below.
+Keep development runs in `target/bench-results/` until reviewed.
 
 ## Quick start
 

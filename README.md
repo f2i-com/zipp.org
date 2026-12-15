@@ -275,50 +275,62 @@ detail.
 
 ## Performance
 
+The [15 December 2026 report](bench/comparison/0.0.50.md) compares the
+published Windows x86-64 downloads on the same desktop. Both releases
+used their own plugins. Background load varied, so small differences
+may change on another run.
+
 ### Python, PHP and Rust
 
-Our [Windows development builds](bench/homepage/README.md#development-preview)
-recorded lower median times than CPython 3.13.14 on 36 Python scripts and
-PHP 8.4.15 with `-n` on four PHP scripts, both with and without startup.
-The [Rust comparison](bench/rust/README.md) measured 4.59× the speed of
-v0.0.49 for timed work across eight programs. Optimised native Rust still
-led by 13.54×. These runs used local builds before packaging.
-See the [release notes](docs/releases/0.0.50.md) for the test conditions.
+Speeds below compare v0.0.50 with each reference. A speed of 2× means
+the program took half as long. Each program has equal weight.
 
-### Windows applications in v0.0.49
+| Language | Reference | Programs | Work speed | Work wins | Launch to exit speed | Launch to exit wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Python | CPython 3.13.14 | 36 | 2.36× | 34/36 | 1.28× | 34/36 |
+| PHP | PHP 8.4.15 `-n` | 4 | 4.65× | 4/4 | 2.73× | 4/4 |
+| Rust | ZIPP v0.0.49 | 8 | 4.66× | 8/8 | 2.84× | 8/8 |
 
-We ran the [application suite](bench/apps/README.md) on Windows 11 x86-64
-with a Ryzen 9 9950X3D. Each engine ran six fresh processes per app. Each
-process imported all three packages, ran one first call and timed **100 warm
-calls**. All three engines produced matching output.
+The [Python and PHP tests](bench/homepage/README.md) also measured startup
+separately. Python printed a line and exited in 63.8 ms versus CPython’s
+73.5 ms. PHP took 32.4 ms versus 37.5 ms in the native CLI. Integer summation
+had a large effect on the four-program PHP average. [Optimized native Rust](bench/rust/README.md)
+led ZIPP by 12.52× on timed work and 3.21× including startup.
 
-| App | v0.0.48 warm | v0.0.49 warm | Node.js 24.19.0 warm | Change vs v0.0.48 | v0.0.49 whole process | Node whole process |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| LinkeDOM | 1.023 ms | 0.926 ms | 0.817 ms | −9.41% | 393.90 ms | 475.29 ms |
-| Defuddle | 31.389 ms | 26.753 ms | 21.041 ms | −14.77% | 3,192.99 ms | 2,624.69 ms |
-| WebforAI | 37.685 ms | 34.370 ms | 21.333 ms | −8.80% | 4,295.44 ms | 2,838.25 ms |
+### JavaScript applications
 
-Warm time is the median of six per-process medians. Whole-process time includes
-startup, imports, all 101 calls and exit. ZIPP improved on v0.0.48 in every app
-for first call, warm call and whole-process time. Node led on warm calls.
-ZIPP finished the LinkeDOM process in 17.12% less time than Node.
+In the [13-script comparison](bench/homepage/README.md#javascript), ZIPP had
+lower launch-to-exit medians than Node.js on all 13. Its speed relative to
+Node was 1.56× on the ten main scripts and 2.08× including three diagnostics.
+The npm applications below do more work in each process.
 
-[First-call and full results](bench/comparison/0.0.49.md) ·
-[Raw measurements](bench/comparison/0.0.49-apps.json) ·
-[Run the comparison](bench/comparison/0.0.49.md#reproduce-the-comparison)
+Median milliseconds per warm call across six fresh processes per engine,
+each with one first call and 100 timed warm calls. Lower is better.
 
-### WebAssembly downloads in v0.0.49
+| Application | v0.0.49 | v0.0.50 | Node.js 24.19.0 | Time vs v0.0.49 | Time vs Node.js |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LinkeDOM | 1.410 | 1.391 | 1.215 | −1.36% | +14.44% |
+| Defuddle | 39.533 | 38.105 | 29.500 | −3.61% | +29.17% |
+| WebforAI | 64.492 | 57.394 | 41.670 | −11.00% | +37.73% |
 
-| JavaScript engine | v0.0.48 | v0.0.49 | Change | v0.0.49 with Brotli |
+Compared with v0.0.49, all three apps took less time per warm call and
+from launch to exit. Node led on first and warm calls. ZIPP finished the
+complete LinkeDOM process in 498 ms versus Node’s 629 ms.
+
+[First calls and whole processes](bench/comparison/0.0.50.md#web-applications) ·
+[Raw timings](bench/comparison/0.0.50-apps.json) ·
+[Node, Bun, Deno and QuickJS](bench/comparison/0.0.50.md#javascript-runtimes)
+
+### WebAssembly downloads
+
+| Engine | v0.0.49 bytes | v0.0.50 bytes | v0.0.49 Brotli | v0.0.50 Brotli |
 | --- | ---: | ---: | ---: | ---: |
-| Full | 4,912,566 B | 4,301,317 B | −12.44% | 1,242,528 B |
-| Lite | 2,875,012 B | 2,582,607 B | −10.17% | 786,666 B |
+| JavaScript Lite | 2,582,607 | 2,582,881 | 786,666 | 786,531 |
+| JavaScript Full | 4,301,317 | 4,302,764 | 1,242,528 | 1,243,383 |
 
-The [release notes](docs/releases/0.0.49.md) list all eight modules.
-In a [separate local review](bench/comparison/0.0.49.md#local-comparison-before-release),
-534 of 558 cases recorded lower median times than the v0.0.48 source build and
-24 recorded higher times. See [performance methodology and historical results](docs/PERFORMANCE.md)
-for the JIT, interpreter, Python and cross-engine suites.
+[All eight downloads](docs/PROFILES.md#browser-downloads) ·
+[Peak memory](bench/comparison/0.0.50.md#peak-memory) ·
+[558-case comparison](bench/comparison/0.0.50.md#broader-comparison)
 
 ## How it is built
 

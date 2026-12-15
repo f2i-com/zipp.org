@@ -4,6 +4,7 @@ Requires Python Playwright and Chrome. Start `npm run build` / `npm run preview`
 then run: python scripts/smoke-browser.py http://127.0.0.1:5190
 Set REQUIRE_GPU=1 to require both hardware WebGL2 and WebGPU on a GPU test host.
 """
+import json
 import os
 import re
 from pathlib import Path
@@ -14,6 +15,37 @@ from playwright.sync_api import sync_playwright, expect
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/landing-smoke'
 BASE = (sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:5190').rstrip('/')
+LATEST = json.loads((ROOT / 'landing/src/benchmark-data.json').read_text(encoding='utf-8'))['latest']
+CURRENT, PREVIOUS = LATEST['version'], LATEST['previous']
+APP_GUIDE = 'v' + CURRENT.replace('.', '-')
+PLAYGROUND_STATUS = f'zipp-wasm {CURRENT} · languages: javascript, python'
+
+
+def capture(page, section, name):
+    link = section.locator('a[download]')
+    expect(link).to_have_attribute('download', f'zipp-{CURRENT}-{name}.json')
+    response = page.request.get(link.evaluate('a => a.href'))
+    assert response.ok, response.url
+    return response.json()
+
+
+def check_app_results(plots, selected, measure):
+    other = 'previous' if selected == 'current' else 'current'
+    versions = {'current': CURRENT, 'previous': PREVIOUS}
+    cards = plots.locator('.release-plots article')
+    expect(cards).to_have_count(3)
+    for app in LATEST['apps']:
+        card = cards.filter(has_text=app['name'])
+        expect(card.locator('.timing')).to_have_count(3)
+        expect(card.locator('.timing-current')).to_contain_text(f"ZIPP v{versions[selected]}")
+        times = app[measure]
+        for reference, label in [('node', 'Node.js'), (other, f'ZIPP v{versions[other]}')]:
+            change = 100 * (times[selected] / times[reference] - 1)
+            if abs(change) < 0.005:
+                expect(card).to_contain_text(f'Same time as {label}')
+            else:
+                direction = 'less' if change < 0 else 'more'
+                expect(card).to_contain_text(f'{abs(change):.2f}% {direction} time than {label}')
 
 
 def sample(page, name, project):
@@ -69,35 +101,46 @@ def main():
         console.get_by_role('button', name='wave.js').click()
         suites = page.get_by_role('group', name='Benchmark suite')
         builds = page.get_by_role('group', name='ZIPP build')
-        development = builds.get_by_role('button', name='Development preview')
-        release = builds.get_by_role('button', name='Release v0.0.49')
-        expect(development).to_have_attribute('aria-pressed', 'true')
+        release = builds.get_by_role('button', name=f'Release v{CURRENT}')
+        previous = builds.get_by_role('button', name=f'Release v{PREVIOUS}')
+        expect(release).to_have_attribute('aria-pressed', 'true')
         panel = page.locator('.runtime-panel')
-        expect(panel.locator('.speed-row')).to_have_count(5)
+        expect(panel.locator('.speed-row')).to_have_count(6)
+        assert len(capture(page, panel.locator('.runtime-source'), 'javascript')['rows']) == 13
+        page.locator('#benchmarks').screenshot(path=str(OUT / 'release-javascript.png'), animations='disabled')
         panel.get_by_label('Compare ZIPP with').select_option(label='Bellard’s QuickJS')
         expect(panel.locator('.runtime-summary')).to_contain_text('Bellard’s QuickJS = 1×')
         panel.get_by_label('Workload').select_option('json-large')
-        expect(panel.locator('.runtime-summary')).to_contain_text('ms for ZIPP')
+        expect(panel.locator('.runtime-summary')).to_contain_text(f'ms for ZIPP v{CURRENT}')
         for language, other, count in [('PHP', 'PHP', 4), ('Python', 'CPython', 36)]:
             suites.get_by_role('button', name=language, exact=True).click()
             expect(panel.locator('.runtime-summary')).to_contain_text(f'ZIPP vs {other}')
-            expect(panel.locator('.runtime-summary')).to_contain_text(f'{count} of {count}')
-            expect(panel.locator('.startup-check')).to_contain_text('36 launches')
-            panel.get_by_label('Measure').select_option('wall')
-            expect(panel.locator('.runtime-notes')).to_contain_text('startup')
+            source = panel.locator('.runtime-source')
+            raw = capture(page, source, language.lower())
+            assert len(raw['rows']) == count and raw['reps'] == 12
+            startup = panel.locator('.startup-check')
+            assert capture(page, startup, 'startup')[language.lower()]['reps'] == 36
             if not panel.locator('.runtime-details').evaluate('details => details.open'):
                 panel.locator('summary').click()
             expect(panel.locator('tbody tr')).to_have_count(count)
-            response = page.request.get(panel.locator('.runtime-source a[download]').evaluate('a => a.href'))
-            assert response.ok and len(response.json()['rows']) == count and response.json()['reps'] == 12
+            for engine, button, version, anchor in [
+                ('zipp', release, CURRENT, 'runtimes'), ('previous', previous, PREVIOUS, 'runtimes-previous')
+            ]:
+                button.click()
+                expect(source.locator('a').first).to_have_attribute('href', f'/benchmarks/#{anchor}')
+                expect(panel.locator('.speed-row').first).to_contain_text(version)
+                expect(startup).to_contain_text('36 launches')
+                for measure in ('work', 'wall'):
+                    panel.get_by_label('Measure').select_option(measure)
+                    times = [row[measure + 'Ms'] for row in raw['rows']]
+                    wins = sum(median(t[engine]) < median(t[other.lower()]) for t in times)
+                    expect(panel.locator('.win-grid i.won')).to_have_count(wins)
+                expect(panel.locator('.runtime-notes')).to_contain_text('startup')
             release.click()
             expect(panel.get_by_label('Measure')).to_have_value('wall')
-            expect(panel.locator('.startup-check')).to_have_count(0)
-            expect(panel.locator('.runtime-source')).to_contain_text('6 runs')
-            development.click()
         panel.get_by_label('Workload').select_option('macro')
         expect(panel.locator('tbody tr')).to_have_count(6)
-        assert 'build=preview' in page.url and 'workload=macro' in page.url and 'measure=wall' in page.url
+        assert 'build=release' in page.url and 'workload=macro' in page.url and 'measure=wall' in page.url
         page.reload()
         expect(panel.get_by_label('Measure')).to_have_value('wall')
         expect(panel.get_by_label('Workload')).to_have_value('macro')
@@ -105,45 +148,47 @@ def main():
         rust = page.locator('.rust-chart')
         expect(rust.get_by_label('Measure')).to_have_value('work')
         expect(rust.locator('tbody tr')).to_have_count(8)
-        expect(rust.locator('.startup-check')).to_contain_text('20 launches')
+        raw = capture(page, rust, 'rust')
+        expect(rust.locator('.startup-check')).to_contain_text(f"{raw['reps']} launches")
         expect(rust.locator('thead')).to_contain_text('rustc build')
         expect(rust.locator('.runtime-source a').first).to_have_attribute('href', '/benchmarks/#rust-native')
-        response = page.request.get(rust.locator('a[download]').evaluate('a => a.href'))
-        assert response.ok
-        programs = [row for row in response.json()['rows'] if row['id'] != 'startup']
+        programs = [row for row in raw['rows'] if row['id'] != 'startup']
         assert len(programs) == 8
         ratios = rust.locator('.rust-overview strong')
-        for build, measure in [('preview', 'work'), ('preview', 'wall'), ('release', 'wall')]:
-            if build == 'release':
-                release.click()
-                expect(rust.locator('thead')).to_contain_text('ZIPP v0.0.49')
+        for build, measure in [('release', 'work'), ('release', 'wall'), ('previous', 'wall')]:
+            if build == 'previous':
+                previous.click()
+                expect(rust.locator('thead th').nth(1)).to_have_text(f'ZIPP v{PREVIOUS}')
             elif measure == 'wall':
                 rust.get_by_label('Measure').select_option(measure)
             expect(rust.get_by_label('Measure')).to_have_value(measure)
             assert 'bench=rust' in page.url and f'build={build}' in page.url
             assert ('measure=wall' in page.url) == (measure == 'wall')
-            pairs = [(build, 'native')]
-            if build == 'preview':
-                pairs.append(('before', 'preview'))
+            selected, other = ('current', 'previous') if build == 'release' else ('previous', 'current')
+            pairs = [(selected, 'native'), (other, selected)]
             expect(ratios).to_have_count(len(pairs))
             times = [row[measure + 'Ms'] for row in programs]
             for i, (a, b) in enumerate(pairs):
                 expected = geometric_mean(median(t[a]) / median(t[b]) for t in times)
                 assert abs(float(ratios.nth(i).inner_text().removesuffix('×')) - expected) < 0.0051
-        development.click()
+        release.click()
         suites.get_by_role('button', name='Web apps').click()
         plots = page.locator('.release-bench')
+        expect(plots.locator('.bench-method a').first).to_have_attribute('href', f'/benchmarks/#{APP_GUIDE}')
+        assert capture(page, plots, 'apps')['iters'] == 100
         plots.get_by_role('button', name='Whole process').click()
-        expect(plots.locator('.release-plots article').first).to_contain_text('6.61% less time')
+        check_app_results(plots, 'current', 'wall')
+        previous.click()
+        check_app_results(plots, 'previous', 'wall')
         release.click()
-        expect(plots.locator('.release-plots article').first).to_contain_text('17.12% less time')
         plots.get_by_role('button', name='Warm call').click()
-        expect(plots.locator('.more-time')).to_have_count(3)
+        check_app_results(plots, 'current', 'warm')
+        page.locator('#benchmarks').screenshot(path=str(OUT / 'release-apps.png'), animations='disabled')
         plots.get_by_role('button', name='First call').click()
-        expect(plots.locator('.chart-note')).to_contain_text('first call')
+        check_app_results(plots, 'current', 'first')
         page.locator('#playground').scroll_into_view_if_needed()
         frame = page.locator('iframe.project-playground-frame').content_frame
-        frame.locator('#status').filter(has_text='languages: javascript, python').wait_for(timeout=60000)
+        frame.locator('#status').filter(has_text=PLAYGROUND_STATUS).wait_for(timeout=60000)
         frame.locator('#sample-button').click()
         frame.locator('[data-sample="python-hello"]').click()
         frame.locator('#project-name').filter(has_text='python-hello').wait_for()
@@ -160,19 +205,20 @@ def main():
         page.locator('#playground').screenshot(path=str(OUT / 'embedded-mobile.png'))
         print('Landing page, embedded Python, desktop/mobile layout passed.', flush=True)
 
-        page.goto(BASE + '/benchmarks/#preview')
+        page.goto(BASE + '/benchmarks/#runtimes')
         for width in (375, 1024, 1440):
             page.set_viewport_size(dict(width=width, height=844))
             assert page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), (
                 f'benchmark guide overflow at {width}px')
-            for table in ('preview', 'runtimes', 'preview-apps'):
+            for table in ('runtimes', 'runtimes-previous', APP_GUIDE):
                 assert page.locator(f'#{table} .table-scroll').evaluate('el => el.scrollWidth <= el.clientWidth'), (
                     f'{table} table overflow at {width}px')
         page.set_viewport_size(dict(width=390, height=844))
-        page.locator('#preview tr').filter(has_text='CPython').get_by_role('link', name='Whole process').click()
-        expect(development).to_have_attribute('aria-pressed', 'true')
+        page.locator('#runtimes tr').filter(has_text='CPython').get_by_role('link', name='Whole process').click()
+        expect(release).to_have_attribute('aria-pressed', 'true')
         expect(panel.get_by_label('Measure')).to_have_value('wall')
-        expect(panel.locator('.runtime-summary')).to_contain_text('36 of 36')
+        expect(panel.locator('.runtime-summary')).to_contain_text('ZIPP vs CPython')
+        expect(panel.locator('.win-grid i')).to_have_count(36)
         assert page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), 'mobile chart overflow'
         suites.get_by_role('button', name='Rust', exact=True).click()
         expect(rust.locator('tbody tr')).to_have_count(8)
@@ -184,7 +230,7 @@ def main():
         print('Benchmark tables, mobile guide links and chart selection passed.', flush=True)
 
         page.goto(BASE + '/playground')
-        expect(page.locator('#status')).to_contain_text('languages:', timeout=60000)
+        expect(page.locator('#status')).to_contain_text(PLAYGROUND_STATUS, timeout=60000)
         assert page.url.endswith('/playground/'), page.url
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'mobile playground overflow'
         picker = page.locator('#sample-button')
@@ -207,6 +253,10 @@ def main():
         page.set_viewport_size(dict(width=1400, height=960))
         sample(page, 'javascript-hello', 'js-hello')
         run(page, 'fib(20) = 6765')
+        sample(page, 'php-restock', 'php-restock')
+        run(page, 'Total units 14')
+        sample(page, 'rust-runs', 'rust-run-length')
+        run(page, '12 bytes to 6 bytes')
         for name, project in [('python', 'python-balls'), ('javascript', 'js-balls'), ('ant', 'langtons-ant')]:
             sample(page, name, project)
             run(page, 'running frames')
@@ -219,7 +269,7 @@ def main():
         run(page, 'folder-result 42 uploaded')
         assert 'config.json' in page.locator('#file-list').inner_text()
         page.reload()
-        expect(page.locator('#status')).to_contain_text('languages:', timeout=60000)
+        expect(page.locator('#status')).to_contain_text(PLAYGROUND_STATUS, timeout=60000)
         page.locator('#program-args').fill('uploaded')
         run(page, 'folder-result 42 uploaded')
         assert not posts, f'Unexpected upload requests: {posts}'

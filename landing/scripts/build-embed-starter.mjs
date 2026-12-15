@@ -185,13 +185,12 @@ ${EMBED_CSP}
 
 ## A smaller download: \`.wasm.br\`
 
-The release also has \`${engine.file}.br\`: the same engine compressed with
-Brotli, about a quarter of the size (${engine.brBytes.toLocaleString('en-US')} bytes against
-${engine.bytes.toLocaleString('en-US')}). Serve it with \`Content-Encoding: br\` and
-\`Content-Type: application/wasm\` and the browser decodes it; \`zipp.mjs\` 1.2.0,
-in the kit as published now, also loads a \`.wasm.br\` URL itself, decompressing
-it where the runtime can (Node, Firefox) or falling back to the plain \`.wasm\`
-beside it. Simple servers such as \`python3 -m http.server\` send no
+The release also offers \`${engine.file}.br\` compressed with Brotli
+(${engine.brBytes.toLocaleString('en-US')} bytes versus ${engine.bytes.toLocaleString('en-US')} bytes).
+Serve it with \`Content-Encoding: br\` and \`Content-Type: application/wasm\`
+so the browser decodes it. If you load a \`.wasm.br\` URL directly,
+\`zipp.mjs\` uses the runtime's Brotli decoder when available and otherwise
+loads the plain \`.wasm\` beside it. Simple servers such as \`python3 -m http.server\` send no
 \`Content-Encoding\`, so this starter loads the plain \`.wasm\`.
 
 ## Other engines

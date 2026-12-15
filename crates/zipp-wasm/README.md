@@ -2,12 +2,13 @@
 
 A persistent ZIPP VM for browser hosts, over `wasm-bindgen`.
 
-For [ZIPP v0.0.49](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49),
-download the [embed kit](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-wasm-embed-kit.zip)
+For [ZIPP v0.0.50](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50),
+download the [embed kit](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-wasm-embed-kit.zip)
 and [choose a module](#release-downloads). Start with JavaScript Lite
 for a small script that needs neither `Intl` nor `Temporal`. The Full
 JavaScript engine includes both APIs. The kit's `modules.json` records
-the exact byte counts and SHA-256 digests of the published files.
+the exact byte counts and SHA-256 digests of the published files. See the
+[download sizes](../../docs/PROFILES.md#browser-downloads) for all eight modules.
 
 ## Building from source
 

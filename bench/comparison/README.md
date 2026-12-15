@@ -1,5 +1,13 @@
 # ZIPP benchmark comparisons
 
+## v0.0.50 against v0.0.49 and reference runtimes
+
+The [15 December 2026 report](0.0.50.md) covers both published Windows
+builds, [three npm applications](0.0.50-apps.json), [runtime comparisons](../homepage/README.md),
+[eight Rust programs](../rust/README.md), [558 cases](0.0.50.csv),
+[peak memory](0.0.50-rss.json) and eight Wasm downloads. The
+[paired timings](0.0.50-pairs.csv) retain both sides of every observation.
+
 ## v0.0.49 against v0.0.48 and Node.js
 
 The [14 December 2026 report](0.0.49.md) covers the shipped Windows

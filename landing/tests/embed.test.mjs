@@ -9,13 +9,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assetName, kitName } from '../../crates/zipp-wasm/embed-kit/package.mjs'
 import {
-  DEFAULT_ENGINE, EMBED_CSP, EMBED_RELEASE, ENGINES, KIT, PYTHON_BASE, RELEASE_TAG_URL, STARTER, TORCH_PACKAGE,
+  DEFAULT_ENGINE, EMBED_CSP, EMBED_RELEASE, ENGINES, KIT, PHP_ENGINE, PYTHON_BASE, RELEASE_TAG_URL,
+  RUST_ENGINE, STARTER, TORCH_PACKAGE, TYPESCRIPT_ENGINE,
   capabilityExample, capabilityOutput, defaultExample, defaultOutput, defaultProgram, releaseAssetUrl,
 } from '../src/embed-data.mjs'
 import { STARTER_ZIP, readZip, starterEntries } from '../scripts/build-embed-starter.mjs'
@@ -33,6 +35,9 @@ test('the embed section names the release the site serves, by its published file
   for (const engine of ENGINES) assert.equal(engine.file, assetName(EMBED_RELEASE, variants[engine.id]))
   assert.equal(PYTHON_BASE.file, assetName(EMBED_RELEASE, 'javascript-python-base'))
   assert.equal(TORCH_PACKAGE.file, assetName(EMBED_RELEASE, 'torch-package'))
+  assert.equal(TYPESCRIPT_ENGINE.file, assetName(EMBED_RELEASE, 'javascript-typescript'))
+  assert.equal(PHP_ENGINE.file, assetName(EMBED_RELEASE, 'javascript-php'))
+  assert.equal(RUST_ENGINE.file, assetName(EMBED_RELEASE, 'javascript-rust'))
   assert.equal(KIT.folder, kitName(EMBED_RELEASE))
   assert.equal(KIT.file, `${kitName(EMBED_RELEASE)}.zip`)
   assert.equal(releaseAssetUrl(KIT.file), `https://github.com/f2i-com/zipp.org/releases/download/v${EMBED_RELEASE}/${KIT.file}`)
@@ -42,11 +47,40 @@ test('the embed section names the release the site serves, by its published file
   const releases = content.pages.find((page) => page.slug === 'releases')
   const table = releases.sections[0].blocks.find((block) => block.type === 'table')
   const bytes = Object.fromEntries(table.rows.map(([name, size]) => [name.replace(/`/g, ''), Number(size.replace(/,/g, ''))]))
-  for (const asset of [...ENGINES, PYTHON_BASE, TORCH_PACKAGE]) {
+  for (const asset of [...ENGINES, PYTHON_BASE, TORCH_PACKAGE, TYPESCRIPT_ENGINE, PHP_ENGINE, RUST_ENGINE]) {
     assert.equal(bytes[asset.file], asset.bytes, `${asset.file} size`)
     assert.equal(bytes[`${asset.file}.br`], asset.brBytes, `${asset.file}.br size`)
   }
   assert.equal(bytes[KIT.file], KIT.bytes, `${KIT.file} size`)
+})
+
+test('the sandbox, container demo and optional playground engines share one release', async () => {
+  const { profile } = JSON.parse(read('public/playground-runtime/manifest.json'))
+  assert.equal(profile.version, EMBED_RELEASE)
+  const rust = await import('../public/playground-runtime/rust/zipp_wasm.js')
+  await rust.default({ module_or_path: readFileSync(path.join(landing, 'public/playground-runtime/rust/zipp_wasm_bg.wasm')) })
+  const rustProfile = JSON.parse(rust.zippProfile())
+  assert.equal(rustProfile.version, EMBED_RELEASE)
+  assert.equal(rustProfile.source.sha, profile.source.sha)
+  assert.ok(rustProfile.languages.includes('rust'))
+
+  const engines = path.join(landing, 'public/container-demo/runtime/engines')
+  const sandbox = path.join(landing, 'public/sandbox', DEFAULT_ENGINE.file)
+  for (const [name, variant, wasm] of [
+    ['javascript-lite', 'lite', path.join(engines, 'zipp-javascript-lite.wasm')],
+    ['php', 'javascript-php', path.join(engines, 'zipp-php.wasm')],
+    ['javascript', 'javascript', sandbox],
+  ]) {
+    if (wasm === sandbox && !existsSync(wasm)) continue // sync-sandbox permits an empty directory
+    const module = new WebAssembly.Module(readFileSync(wasm))
+    const [section] = WebAssembly.Module.customSections(module, 'zipp.meta')
+    const meta = JSON.parse(new TextDecoder().decode(section))
+    assert.equal(meta.variant, variant)
+    assert.equal(meta.version, EMBED_RELEASE)
+    assert.equal(meta.commit, profile.source.sha)
+    const glue = readFileSync(path.join(engines, `zipp-${name}.glue.js`))
+    assert.equal(createHash('sha256').update(glue).digest('hex'), meta.glueSha256, name)
+  }
 })
 
 test('every example loads, creates, runs and closes a sandbox on the chosen engine', () => {

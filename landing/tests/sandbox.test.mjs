@@ -108,7 +108,7 @@ test('the sandbox playground page loads the engine through the loader under a st
   assert.ok(!/<style[\s>]/.test(page) && !/<script(?![^>]*src=)/.test(page), 'no inline style or script')
   assert.ok(page.includes('<script type="module" src="/sandbox/playground/sandbox.js"></script>'))
   assert.ok(page.includes('<link rel="canonical" href="https://www.zipp.org/sandbox/playground/">'))
-  assert.ok(page.includes('Available once ZIPP 0.0.26 is published.'))
+  assert.ok(page.includes('Sandbox engine unavailable.'))
   assert.equal((page.match(/<h1[\s>]/g) || []).length, 1)
   const script = readFileSync(new URL('../public/sandbox/playground/sandbox.js', import.meta.url), 'utf8')
   assert.ok(script.includes("`${ASSETS}manifest.json`") && script.includes('loader.loadZipp('), 'reads the manifest, then loads through zipp.mjs')

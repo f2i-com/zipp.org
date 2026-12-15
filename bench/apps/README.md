@@ -14,16 +14,16 @@ can be ahead on every one of them and several times behind here.
 
 ## Windows release comparison
 
-On 14 December 2026, the published v0.0.49 binaries took less time than
-v0.0.48 for the first call, warm calls and the whole process on all three
-apps. Warm call time fell by 9.41% for LinkeDOM, 14.77% for Defuddle and
-8.80% for WebforAI. Node.js v24.19.0 was faster for each warm call.
-ZIPP took 17.12% less time than Node to complete the full LinkeDOM process.
+On 15 December 2026, v0.0.50 reduced warm-call time from v0.0.49 by
+1.36% for LinkeDOM, 3.61% for Defuddle and 11.00% for WebforAI.
+All three whole processes also finished sooner. LinkeDOM’s first call
+took 3.32% longer. Node.js 24.19.0 won all three first and warm calls.
+ZIPP finished the full LinkeDOM process in 498 ms versus Node’s 629 ms.
 
-See the [report and reproduction steps](../comparison/0.0.49.md) and
-[all 54 observations](../comparison/0.0.49-apps.json). Each app ran in six
-fresh processes per engine, with 100 warm calls after the first call.
-Each engine’s full output matched Node’s in a separate check.
+The [release report](../comparison/0.0.50.md) and [54 observations](../comparison/0.0.50-apps.json)
+cover six fresh processes per app and engine, each with 100 warm calls after
+the first. Full outputs matched Node in a separate check. The shared desktop
+had variable load. Compare timings within this capture.
 
 ## Running it
 

@@ -2,17 +2,12 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import data from './benchmark-data.json'
 import { RuntimeChart, type ChartSettings, type Language } from './RuntimeChart'
 import { RustChart } from './RustChart'
-import appRelease from '../../bench/comparison/0.0.49-apps.json?url&no-inline'
-import appPreview from '../../bench/homepage/preview-2026-12-15/apps.json?url&no-inline'
+import appRelease from '../../bench/comparison/0.0.50-apps.json?url&no-inline'
 import releaseData from './release-comparison.json'
 
 /*
- * The measured-performance section. Every figure comes from
- * benchmark-data.json, which scripts/import-benchmarks.py writes from the
- * capture artifacts under bench/; the prose below states only what those
- * numbers say (counts and directions are computed, not typed). The one
- * exception is the release tab: release-comparison.json holds the latest
- * release notes' comparison of the published binaries, labelled as such.
+ * scripts/import-benchmarks.py derives the charts from raw captures under
+ * bench/. The archive also includes v0.0.40 and v0.0.31 release note tables.
  */
 
 const GITHUB_URL = 'https://github.com/f2i-com/zipp.org'
@@ -63,8 +58,7 @@ const longDate = (iso: string) =>
 const below = (rows: { ratio: number }[]) => rows.filter((row) => row.ratio < 1).length
 const geomean = (values: number[]) => Math.exp(values.reduce((sum, value) => sum + Math.log(value), 0) / values.length)
 
-// The release tab: the published binaries of the latest release, its
-// predecessor and QuickJS, per bundled application and per L3 die.
+// Archived v0.0.31 and v0.0.30 binaries and QuickJS, per bundled application and L3 die.
 const rel = releaseData
 type Timing = { previous: number; current: number; warm: number; pgo: number; quickjs: number | null }
 const relRows = (die: Die) => rel.bundles.map((bundle) => ({ ...bundle, t: bundle[die] as Timing }))
@@ -72,16 +66,6 @@ const relVsQuickjs = (die: Die, engine: 'current' | 'pgo') =>
   geomean(relRows(die).filter((row) => row.t.quickjs !== null).map((row) => row.t[engine] / row.t.quickjs!))
 const relVsPrevious = geomean(relRows('large').map((row) => row.t.current / row.t.previous))
 const relFaster = relRows('large').filter((row) => row.t.current < row.t.previous).length
-
-/** The home page's proof band reads these: the JIT capture's own headline facts. */
-export const benchmarkFacts = {
-  nodeWins: jit.nodeWins,
-  all30: jit.all30.node,
-  startupMs: jit.startupMs.zipp,
-  capturedAt: jit.capturedAt,
-  version: jit.zipp.version.replace(/^zipp /, ''),
-  engines: jit.engines,
-}
 
 const ENGINE_LABEL: Record<string, string> = {
   node: 'Node', bun: 'Bun', deno: 'Deno',
@@ -153,9 +137,9 @@ function RatioCell({ ratio, label, versus }: { ratio: number; label: string; ver
 
 const READING: Record<Mode, { title: string; copy: string }[]> = {
   v040: [
-    { title: 'Latest v0.0.40 measurements', copy: 'Captured on native Windows x86-64 comparing a non-PGO fat-LTO v0.0.40 build against published PGO v0.0.39, Node.js v24.19.0, Bun, Deno, and CPython 3.13. Release PGO binaries widen these gains further.' },
-    { title: 'Official suites & real-world apps', copy: 'ZIPP v0.0.40 wins 29/30 canonical JS rows vs Node (0.583× geomean, 11.1 ms startup), jumps to 0.626× CPython across Python benchmarks (26/36 wins), and speeds up real-world Python and DOM apps 1.55×–2.88× over v0.0.39.' },
-    { title: 'Honest warm-app comparisons', copy: 'Steady-state warm DOM & Python HTML apps still trail V8 TurboFan and CPython’s C-extension parsers on warm loops — both the v0.0.39 → v0.0.40 gains and the remaining warm/wall gaps against Node.js and CPython are shown side by side.' },
+    { title: 'v0.0.40 measurements', copy: 'The Windows x86-64 comparison used a non-PGO fat-LTO v0.0.40 build, published PGO v0.0.39, Node.js v24.19.0, Bun, Deno and CPython 3.13.' },
+    { title: 'Applications', copy: 'Warm calls ranged from close to parity with v0.0.39 on WebforAI to 2.88× its speed on html2text. Node.js and CPython finished sooner on all six apps.' },
+    { title: 'Other workloads', copy: 'The release notes report lower median cold times than Node.js on all 13 JavaScript scripts and lower work times than CPython on 26 of the 36 comparable Python programs.' },
   ],
   jit: [
     { title: 'JIT against JIT', copy: 'Every engine runs as it ships: ZIPP with its native x86-64 JIT, Node and Deno with V8, Bun with JavaScriptCore. The ratio is ZIPP’s time divided by Node’s, so 0.72× means ZIPP needed 72% of Node’s time; above 1× is a gap still owed.' },
@@ -182,48 +166,52 @@ const READING: Record<Mode, { title: string; copy: string }[]> = {
 type Metric = 'first' | 'warm' | 'wall'
 const latest = data.latest
 function AppChart({ build, params, changeSetting }: ChartSettings) {
-  const preview = build === 'preview'
-  const results = preview ? data.preview : latest
+  const selected = build === 'release' ? 'current' : 'previous'
+  const other = selected === 'current' ? 'previous' : 'current'
   const measure = params.get('measure')
   const metric = measure === 'wall' || measure === 'first' ? measure : 'warm'
-  const comparedWith = `Node.js ${results.node}`
-  const engineLabels = { current: preview ? 'ZIPP preview' : `ZIPP ${latest.version}`, node: comparedWith }
+  const engineLabels = { current: `ZIPP v${latest.version}`, previous: `ZIPP v${latest.previous}`, node: `Node.js ${latest.node}` }
   const metricDescriptions = {
     first: 'Time for the first call after all packages have loaded.',
-    warm: `Median time for a single call across ${results.iters} warm calls per process.`,
-    wall: `Time to start a process, import the packages, run ${results.iters + 1} calls and exit.`,
+    warm: `Median time for a single call across ${latest.iters} warm calls per process.`,
+    wall: `Time to start a process, import the packages, run ${latest.iters + 1} calls and exit.`,
   }
   return (
     <div className="release-bench">
       <div className="chart-settings">
         <Tabs<Metric> label="Measurement" options={[[ 'first', 'First call' ], ['warm', 'Warm call'], ['wall', 'Whole process']]} value={metric} onChange={value => changeSetting('measure', value)} />
-        <span className="app-comparison">ZIPP vs {comparedWith}</span>
+        <span className="app-comparison">{engineLabels[selected]} vs {engineLabels.node} and {engineLabels[other]}</span>
       </div>
       <p className="chart-note">{metricDescriptions[metric]} Each app has its own scale. Shorter bars mean less time.</p>
       <div className="release-plots" aria-live="polite">
-        {results.apps.map(app => {
+        {latest.apps.map(app => {
           const result = app[metric]
-          const change = result.vsNode
-          const max = Math.max(result.current, result.node)
+          const max = Math.max(result.current, result.node, result.previous)
           return (
             <article key={app.id}>
               <h3>{app.name}</h3>
-              {(['current', 'node'] as const).map(key =>
-                <div key={key} className={`timing timing-${key}`}>
+              {([selected, 'node', other] as const).map(key =>
+                <div key={key} className={`timing timing-${key === selected ? 'current' : key === other ? 'previous' : 'node'}`}>
                   <div><span>{engineLabels[key]}</span>
                     <strong>{Number(result[key].toFixed(metric === 'wall' ? 2 : 3)).toLocaleString('en-US')} ms</strong></div>
                   <div aria-hidden="true"><i style={{ width: `${100 * result[key] / max}%` }} /></div>
                 </div>
               )}
-              <p className={change < 0 ? 'less-time' : 'more-time'}>{Math.abs(change).toFixed(2)}% {change < 0 ? 'less' : 'more'} time than {comparedWith}</p>
+              {(['node', other] as const).map(key => {
+                const change = 100 * (result[selected] / result[key] - 1)
+                if (Math.abs(change) < .005) return <p key={key}>Same time as {engineLabels[key]} to 0.01%</p>
+                return <p key={key} className={change < 0 ? 'less-time' : 'more-time'}>
+                  {Math.abs(change).toFixed(2)}% {change < 0 ? 'less' : 'more'} time than {engineLabels[key]}
+                </p>
+              })}
             </article>
           )
         })}
       </div>
       <div className="bench-method">
-        <p>Windows 11 x64 · Ryzen 9 9950X3D · {results.reps} runs per app and engine · Outputs matched</p>
-        <a href={preview ? '/benchmarks/#preview-apps' : '/benchmarks/#v0-0-49'}>Method and results <Arrow /></a>
-        <a href={preview ? appPreview : appRelease} download={`zipp-${preview ? 'preview-' + results.measuredAt : latest.version}-apps.json`}>Raw timings ↓</a>
+        <p>Windows 11 x64 · Ryzen 9 9950X3D · {latest.reps} runs per app and engine · Outputs matched</p>
+        <a href="/benchmarks/#v0-0-50">Method and results <Arrow /></a>
+        <a href={appRelease} download={`zipp-${latest.version}-apps.json`}>Raw timings ↓</a>
       </div>
     </div>
   )
@@ -234,9 +222,8 @@ export function BenchmarkSection() {
   const [params, setParams] = useState(() => new URLSearchParams(window.location.search))
   const tab = params.get('bench')
   const view = tab === 'php' || tab === 'python' || tab === 'rust' || tab === 'apps' ? tab : 'javascript'
-  const build = params.get('build') === 'release' ? 'release' : 'preview'
-  const preview = build === 'preview'
-  const measuredAt = view === 'rust' ? data.preview.rust.date : preview ? data.preview.measuredAt : latest.measuredAt
+  const build = params.get('build') === 'previous' ? 'previous' : 'release'
+  const measuredAt = view === 'rust' ? latest.rust.date : view === 'apps' ? latest.measuredAt : latest.runtimes[view].date
   // Keep the selected comparison shareable without adding a history entry for every filter.
   useEffect(() => {
     const sync = () => setParams(new URLSearchParams(window.location.search))
@@ -271,10 +258,9 @@ export function BenchmarkSection() {
       </div>
       <div className="build-choice">
         <Tabs<ChartSettings['build']> label="ZIPP build" className="build-tabs"
-          options={[[ 'preview', 'Development preview' ], ['release', `Release v${latest.version}`]]}
+          options={[[ 'release', `Release v${latest.version}` ], ['previous', `Release v${latest.previous}`]]}
           value={build} onChange={value => changeSetting('build', value)} />
-        <p>{preview ? `Unreleased Windows build. Downloads and the playground use v${latest.version}.`
-          : `Published Windows CLI and plugins from v${latest.version}.`}</p>
+        <p>Both published releases ran on the same Windows PC. Choose a version to highlight its results.</p>
       </div>
       {view === 'apps' ? <AppChart {...settings} /> :
         view === 'rust' ? <RustChart {...settings} /> :
@@ -327,11 +313,15 @@ function HistoricalBenchmarks() {
           Measured {longDate(rel.measuredAt)} on native Windows x86-64 · the published ZIPP {rel.version} and {rel.previous} Windows binaries, as published
           {' '}· Bellard’s QuickJS {rel.quickjs}. A release comparison from the {rel.version} notes, not a stamped capture. Native CLI results, not the browser build.
         </p>
+      ) : mode === 'python' ? (
+        <p className="benchmark-capture-note">
+          Measured {longDate(python.capturedAt)} on native Windows x86-64 · Published ZIPP {versionOf(python.zipp.version)} vs CPython {python.cpython}.
+        </p>
       ) : (
         <p className="benchmark-capture-note">
-          Measured {longDate(jit.capturedAt)} on native Windows x86-64 · ZIPP {benchmarkFacts.version}, canonical PGO build (source <code>{jit.zipp.source}</code>)
+          Measured {longDate(jit.capturedAt)} on native Windows x86-64 · ZIPP {versionOf(jit.zipp.version)}, canonical PGO build (source <code>{jit.zipp.source}</code>)
           {' '}· Node {jit.engines.node} · Bun {jit.engines.bun} · Deno {jit.engines.deno}
-          {' '}· QuickJS {interp.normal.engines.quickjs} · QuickJS-NG {interp.normal.engines['quickjs-ng']} · CPython {python.cpython}. Native CLI results, not the browser build.
+          {' '}· QuickJS {interp.normal.engines.quickjs} · QuickJS-NG {interp.normal.engines['quickjs-ng']}.
         </p>
       )}
 
@@ -348,8 +338,8 @@ function HistoricalBenchmarks() {
           <article className="headline-result">
             <div>
               <span>v0.0.40 · unmodified real-world apps</span>
-              <strong>1.55–2.88×</strong>
-              <p>faster than v0.0.39 across DOM &amp; Python HTML extraction · byte-identical output</p>
+              <strong>1.00–2.88×</strong>
+              <p>the speed of v0.0.39 across DOM &amp; Python HTML extraction · byte-identical output</p>
             </div>
             <div className="confidence-pill">linkedom · defuddle · webforai · html2text · bs4_css · markdownify</div>
           </article>
@@ -366,9 +356,8 @@ function HistoricalBenchmarks() {
           <article className="ratio-card suite-card">
             <span>Extra suites in v0.0.40</span>
             <RatioRows rows={[
-              { label: 'Python / CPython', value: pyWorkJit.all },
+              { label: 'Python / CPython', value: 0.62 },
               { label: 'JS bench/regex', value: 1.90 },
-              { label: 'All 30 JIT / Node', value: jit.all30.node },
             ]} />
             <small>JS regex cut from 2.44× to 1.90× Node (literal-utf16 4.0× → 0.82×); PHP &amp; Rust O(N²) paths sped up 8.6×–180×.</small>
           </article>
@@ -720,7 +709,7 @@ function HistoricalBenchmarks() {
               <p className="gap-list">
                 <strong>Where gaps remain:</strong> warm steady-state DOM extraction (<code>linkedom</code>, <code>defuddle</code>, <code>webforai</code>)
                 still trails V8 TurboFan by 4.7–6.1× warm (1.4–2.8× 8-run wall), and warm BeautifulSoup/<code>html2text</code> loops trail CPython’s C-extension parsers by 2.6–7.2× warm (1.4–2.8× wall).
-                Use the Canonical JIT tab for the 15-rep provenance-stamped PGO capture.
+                See JIT vs JIT for the separate {jit.reps}-run PGO comparison.
               </p>
             </>
           )}
@@ -734,7 +723,7 @@ function HistoricalBenchmarks() {
                 Node {jit.startupMs.node.toFixed(1)} ms, Bun {jit.startupMs.bun.toFixed(1)} ms, Deno {jit.startupMs.deno.toFixed(1)} ms.
               </p>
               <p>
-                <strong>The download is the release build:</strong> profile-guided since 0.0.31, but with the release’s features and its own training run. The published <code>zipp-{versionOf(release.zipp.version)}-windows-x86_64-portable.exe</code> runs
+                <strong>The archived release build</strong> used its own profile-guided training run. The published <code>zipp-{versionOf(release.zipp.version)}-windows-x86_64-portable.exe</code> runs
                 the normal 13 rows at {x(release.normalVsNode.all_measured.value)} Node ({range(release.normalVsNode.all_measured.ci)}); the canonical PGO build takes{' '}
                 {release.pgoOverRelease.all_measured ? x(release.pgoOverRelease.all_measured.value) : '—'} of its time on the same rows. That compares the two
                 builds, not profile guidance alone: the PGO build also leaves out the GPU and Python features and has its own CPU target and linker.

@@ -102,7 +102,7 @@ const renderers = {
       block.title ? `<strong class="callout-title">${inline(block.title)}</strong>` : ''
     }<p>${inline(block.text)}</p></aside>`,
   table: block =>
-    `<div class="table-scroll"><table>${block.caption ? `<caption>${inline(block.caption)}</caption>` : ''}<thead><tr>${block.head
+    `<div class="table-scroll${block.results ? ' results' : ''}"><table>${block.caption ? `<caption>${inline(block.caption)}</caption>` : ''}<thead><tr>${block.head
       .map(cell => `<th scope="col">${inline(cell)}</th>`)
       .join('')}</tr></thead><tbody>${block.rows
       .map(row => `<tr>${row.map((cell, index) => (index === 0 ? `<th scope="row">${inline(cell)}</th>` : `<td>${inline(cell)}</td>`)).join('')}</tr>`)
@@ -153,12 +153,19 @@ const renderSections = sections =>
     })
     .join('\n')
 
-const renderToc = sections =>
-  sections.length < 3
-    ? ''
-    : `<nav class="toc" aria-label="On this page"><strong>On this page</strong><ol>${sections
-        .map(section => `<li><a href="#${escapeAttr(section.id || slugify(section.heading))}">${inline(section.heading)}</a></li>`)
-        .join('')}</ol></nav>`
+const tocList = sections =>
+  `<ol>${sections.map(section =>
+    `<li><a href="#${escapeAttr(section.id || slugify(section.heading))}">${inline(section.heading)}</a></li>`
+  ).join('')}</ol>`
+
+const renderToc = sections => {
+  if (sections.length < 3) return ''
+  // Keep older measurements reachable without pushing the latest results off a phone screen.
+  const archive = sections.findIndex(section => section.archiveTitle)
+  const links = archive < 0 ? tocList(sections) :
+    `${tocList(sections.slice(0, archive))}<details><summary>${escapeHtml(sections[archive].archiveTitle)}</summary>${tocList(sections.slice(archive))}</details>`
+  return `<nav class="toc" aria-label="On this page"><strong>On this page</strong>${links}</nav>`
+}
 
 // ---------------------------------------------------------------------------
 // Document shell

@@ -170,11 +170,11 @@
   "pages": [
     {
       "slug": "javascript-engine",
-      "title": "Zipp: A JavaScript Engine Written in Rust",
-      "description": "Zipp is an embeddable JavaScript engine written in Rust with a register VM, x86-64 and ARM64 JITs, a WebAssembly build, and 99.999% unmodified Test262 conformance.",
+      "title": "ZIPP v0.0.50 · A JavaScript engine written in Rust",
+      "description": "Explore ZIPP v0.0.50, a JavaScript engine written in Rust. Try the WebAssembly playground, check Test262 results and compare the native CLI with Node.js.",
       "h1": "A JavaScript engine written in Rust",
       "breadcrumb": "JavaScript engine",
-      "lede": "ZIPP v0.0.49 runs JavaScript on a Rust register VM. Use the native CLI for local scripts, embed the VM in a Rust application or run it inside a browser Worker.",
+      "lede": "ZIPP v0.0.50 runs JavaScript on a Rust register VM. Use the native CLI for local scripts, embed the VM in a Rust application or run it inside a browser Worker.",
       "keywords": [
         "Rust JavaScript engine",
         "JavaScript engine written in Rust",
@@ -184,7 +184,7 @@
         "ECMAScript Test262 engine"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "priority": "0.9",
       "sections": [
         {
@@ -211,19 +211,19 @@
                   "note": "One documented expected failure. Corpus pinned to tc39/test262 2e58f87d83."
                 },
                 {
-                  "value": "0.583×",
-                  "label": "Zipp/Node wall time, all 30 native benchmark rows",
-                  "note": "Geometric mean, 24 November 2026 v0.0.40 capture (29/30 wins). Lower is faster."
+                  "value": "1.56×",
+                  "label": "ZIPP speed relative to Node.js",
+                  "note": "Geometric mean across ten main JavaScript workloads, including startup. Windows x86-64, v0.0.50."
                 },
                 {
-                  "value": "11.1 ms",
-                  "label": "Median native process launch",
-                  "note": "Historical v0.0.40 capture on 24 November 2026. Node took 36.3 ms on the same machine."
+                  "value": "13 of 13",
+                  "label": "Scripts that ran faster in ZIPP than Node.js",
+                  "note": "All 13 scripts, including three diagnostics. Each median covers six fresh processes."
                 },
                 {
                   "value": "1.24 MB",
                   "label": "JavaScript engine after Brotli",
-                  "note": "ZIPP v0.0.49 with bindings. Full is 4.30 MB raw and Lite is 0.79 MB after Brotli."
+                  "note": "ZIPP v0.0.50 with bindings. Full is 4.30 MB raw and Lite is 0.79 MB after Brotli."
                 }
               ]
             },
@@ -340,7 +340,7 @@
             },
             {
               "type": "p",
-              "text": "The [v0.0.49 downloads](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49) include native CLIs for Windows x86-64 and Linux x86-64, Arm64 and Armv7. Run scripts with `zipp js` and modules with `zipp mjs`. For additional languages, put the matching archive’s inner `plugins/` directory beside the executable. Run `zipp --strict-plugins plugin list` to check discovery, then use `zipp ts`, `zipp py`, `zipp php`, `zipp rs` or `zipp lua` with an entry file."
+              "text": "The [v0.0.50 downloads](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50) include native CLIs for Windows x86-64 and Linux x86-64, Arm64 and Armv7. Run scripts with `zipp js` and modules with `zipp mjs`. For additional languages, put the matching archive’s inner `plugins/` directory beside the executable. Run `zipp --strict-plugins plugin list` to check discovery, then use `zipp ts`, `zipp py`, `zipp php`, `zipp rs` or `zipp lua` with an entry file."
             }
           ]
         },
@@ -372,7 +372,7 @@
             },
             {
               "type": "p",
-              "text": "The v0.0.49 Full engine is 4,301,317 bytes raw and 1,242,528 bytes after Brotli. Lite omits `Intl` and `Temporal` and weighs 2,582,607 bytes raw or 786,666 after Brotli. The [WebAssembly guide](/wasm/) compares all the downloads and shows how to load the versioned module with `zipp.mjs`."
+              "text": "The v0.0.50 Full engine is 4,302,764 bytes raw and 1,243,383 bytes after Brotli. Lite omits `Intl` and `Temporal` and weighs 2,582,881 bytes raw or 786,531 after Brotli. The [WebAssembly guide](/wasm/) compares all the downloads and shows how to load the versioned module with `zipp.mjs`."
             },
             {
               "type": "code",
@@ -391,7 +391,7 @@
             },
             {
               "type": "p",
-              "text": "In the [published Windows CLI comparison](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.49.md), v0.0.49 took 8.80% to 14.77% less time per warm call than v0.0.48 across LinkeDOM, Defuddle and WebforAI. Node.js v24.19.0 had lower warm medians in all three. The entire LinkeDOM process finished 17.12% sooner with ZIPP. The [benchmarks page](/benchmarks/) explains what each timing includes."
+              "text": "The [Windows benchmark guide](/benchmarks/) compares published CLI builds. [Web applications](/benchmarks/#v0-0-50) show how results change with repeated calls. Node.js had lower warm medians on LinkeDOM, Defuddle and WebforAI. Including startup and imports, ZIPP finished LinkeDOM sooner."
             }
           ]
         },
@@ -403,7 +403,7 @@
               "items": [
                 {
                   "q": "Is Zipp production-ready?",
-                  "a": "ZIPP is a 0.0.x project. The [v0.0.49 release](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49) shipped on 14 December 2026. Check the [Test262 results](/test262/) for JavaScript coverage and the [sandbox guide](/sandbox/) for deployment constraints. Test the APIs and workload that your application needs."
+                  "a": "ZIPP is a 0.0.x project. The [v0.0.50 release](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50) shipped on 15 December 2026. Check the [Test262 results](/test262/) for JavaScript coverage and the [sandbox guide](/sandbox/) for deployment constraints. Test the APIs and workload that your application needs."
                 },
                 {
                   "q": "Does Zipp have a JIT?",
@@ -466,14 +466,18 @@
         "generational garbage collector Rust"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "sections": [
         {
           "heading": "The pipeline",
           "blocks": [
             {
               "type": "p",
-              "text": "In v0.0.49, JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust and Lua 5.4 all compile to `zipp-bytecode`. The `zipp-vm` crate executes the instructions. The native CLI loads extra language plugins on demand. The [WebAssembly engines](/wasm/) include their frontends at build time."
+              "text": "In v0.0.50, JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust and Lua 5.4 all compile to `zipp-bytecode`. The `zipp-vm` crate executes the instructions. The native CLI loads extra language plugins on demand. The [WebAssembly engines](/wasm/) include their frontends at build time."
+            },
+            {
+              "type": "p",
+              "text": "The native PHP, Python and Rust plugins include precompiled bytecode for their bundled runtimes. The CLI still compiles each user script. On hosts with the optional `PYTHON_OPS` capability, the [Python plugin](/python/) emits specialised instructions. Older C ABI v2 hosts receive standard bytecode."
             },
             {
               "type": "p",
@@ -669,7 +673,11 @@
             },
             {
               "type": "p",
-              "text": "Repeated string concatenation can keep many intermediate fragments alive. In v0.0.49, the VM compacts short fragments during repeated appends and prepends. The [retained-string example](https://github.com/f2i-com/zipp.org/blob/main/docs/CORRECTNESS.md#retaining-strings) builds 440 strings of 10,000 characters each without forcing a character read before storing them."
+              "text": "Repeated string concatenation can keep many intermediate fragments alive. Since v0.0.49, the VM has compacted short fragments during repeated appends and prepends. The [retained-string example](https://github.com/f2i-com/zipp.org/blob/main/docs/CORRECTNESS.md#retaining-strings) builds 440 strings of 10,000 characters each without forcing a character read before storing them."
+            },
+            {
+              "type": "p",
+              "text": "The [native memory test](/benchmarks/#peak-memory) retained 250,000 objects per process. Windows measured a lower peak working set in v0.0.50 than in v0.0.49 across all six object layouts."
             }
           ]
         },
@@ -721,7 +729,7 @@
       "description": "ZIPP compiles Python 3.13 directly to its shared register bytecode with async/await, except*, PEP 695 generics, JIT fast paths and WebAssembly torch.",
       "h1": "Python on the Zipp VM",
       "breadcrumb": "Python",
-      "lede": "The v0.0.49 Python plugin compiles Python 3.13 syntax to the same register bytecode as JavaScript. Use a script on the command line or pass a project and its data to a WebAssembly host.",
+      "lede": "The v0.0.50 Python plugin compiles Python 3.13 syntax to the same register bytecode as JavaScript. Use a script on the command line or pass a project and its data to a WebAssembly host.",
       "keywords": [
         "Python in WebAssembly",
         "Python interpreter in Rust",
@@ -737,7 +745,15 @@
           "blocks": [
             {
               "type": "p",
-              "text": "There is no second interpreter and no transpilation to JavaScript source. Zipp's own parser (`zipp-pyparse`) produces a syntax tree; Zipp's own compiler (`symtable.rs` for CPython scoping rules, `emitter.rs` for code generation) lowers it to the same `FuncProto` bytecode the JavaScript compiler produces. Python's object model lives in a fixed JavaScript-shaped runtime that the VM compiles once per program, and guest Python never sees the host's JavaScript globals."
+              "text": "The `zipp-pyparse` parser reads Python source into a syntax tree. The compiler resolves names and emits register bytecode. The native plugin ships its Python runtime already compiled and decompresses standard library modules as they are imported. Guest code cannot access the host’s JavaScript globals."
+            },
+            {
+              "type": "p",
+              "text": "The [v0.0.50 parser fix](https://github.com/f2i-com/zipp.org/commit/2de2263b) accepts a newline before the closing brace of an f-string format field. The mutation tests normalise line endings so the same edited source runs on Windows and Linux."
+            },
+            {
+              "type": "p",
+              "text": "The v0.0.50 CLI now enables `python-ops` by default. This lets the plugin emit Python instructions for operations such as dictionary lookups. Earlier ABI v2 hosts still work through the standard bytecode path. Compare the [native plugin builds](https://github.com/f2i-com/zipp.org/blob/v0.0.50/docs/python/FRONTEND.md#native-plugin-execution)."
             },
             {
               "type": "p",
@@ -745,9 +761,29 @@
             },
             {
               "type": "code",
-              "caption": "Run an entry file with the v0.0.49 native plugins",
+              "caption": "Run an entry file with the v0.0.50 native plugins",
               "lang": "shell",
               "code": "zipp --strict-plugins plugin info python\nzipp py examples/python/fibonacci.py      # 832040\nzipp py examples/python/project/main.py   # balls ready: 1\nzipp run --lang=python -                  # read standard input"
+            }
+          ]
+        },
+        {
+          "id": "project-files",
+          "heading": "Python project files",
+          "blocks": [
+            {
+              "type": "callout",
+              "title": "A project script can change files on disk",
+              "text": "Run trusted scripts in a dedicated project directory. With `zipp py FILE`, the CLI saves changes to the script’s directory when execution ends, even after an uncaught exception. A failure can leave some files updated and others unchanged.",
+              "tone": "warning"
+            },
+            {
+              "type": "p",
+              "text": "The [native plugin](https://github.com/f2i-com/zipp.org/blob/v0.0.50/plugins/zipp-lang-python/src/project.rs) discovers sibling `.py` and `.pyw` modules and reads sibling data files on demand. The file index allows 8 MiB per file and 64 MiB in total, with Python sources taking priority. Extra command-line arguments reach `sys.argv`."
+            },
+            {
+              "type": "p",
+              "text": "Use `zipp py -` for standard input or `zipp py -c CODE` for inline code. Both keep file changes in memory. Browser hosts can supply nested packages and data files through `initPythonProject`. The [playground](/playground/) shows changes in its virtual file tree."
             }
           ]
         },
@@ -756,7 +792,7 @@
           "blocks": [
             {
               "type": "p",
-              "text": "The frontend is validated differentially: the programs in `tests/python_corpus` run under CPython and under Zipp, and standard output must match byte for byte. The recorded CPython outputs are committed, so continuous integration needs no CPython."
+              "text": "ZIPP runs the Python corpus against recorded CPython outputs, comparing standard output byte for byte. The [parser conformance tests](https://github.com/f2i-com/zipp.org/blob/v0.0.50/crates/zipp-vm/src/lang/python/parser/tests/conformance.rs) also compare syntax trees directly with CPython. The release fixes a newline inside a single-quoted f-string format specifier that CPython 3.12 accepts."
             },
             {
               "type": "ul",
@@ -771,10 +807,6 @@
               ]
             },
             {
-              "type": "p",
-              "text": "The [v0.0.49 native plugin](https://github.com/f2i-com/zipp.org/blob/v0.0.49/plugins/zipp-lang-python/src/lib.rs) takes an entry file and discovers sibling `.py` modules in the same directory. For a project with nested packages or binary files, the browser host can use `initPythonProject`. The [playground](/playground/) displays changes in its virtual file tree."
-            },
-            {
               "type": "callout",
               "tone": "warning",
               "title": "Not yet supported",
@@ -787,11 +819,19 @@
           "blocks": [
             {
               "type": "p",
-              "text": "The [development preview](/?bench=python&build=preview#benchmarks) ran at 2.28× the speed of CPython 3.13.14 for the timed work and 1.62× [including startup](/?bench=python&build=preview&measure=wall#benchmarks). It had a lower median on all 36 scripts in both measures. These Windows results cover 30 microbenchmarks and six larger programs, with 12 runs per engine and script. Torch workloads are excluded."
+              "text": "On Windows x86-64, ZIPP v0.0.50 ran at 2.36× the speed of CPython 3.13.14 for the [timed work](/?bench=python&build=release&measure=work#benchmarks) and 1.28× for the [whole process](/?bench=python&build=release&measure=wall#benchmarks). ZIPP had the lower median on 34 of 36 scripts in each measure. Each engine ran each script in 12 fresh processes."
             },
             {
               "type": "p",
-              "text": "The [v0.0.49 download](/?bench=python&build=release#benchmarks) uses an earlier plugin. CPython led on all 36 scripts in that six-run comparison. The [published plugin](https://github.com/f2i-com/zipp.org/blob/v0.0.49/plugins/zipp-lang-python/src/lib.rs) disables several Python-specific optimisations while keeping the core JIT enabled. The preview results apply only to the unreleased native build."
+              "text": "The suite covers 30 microbenchmarks and six larger programs. It excludes Torch. For [word count](/?bench=python&build=release&workload=word_count#benchmarks), the timed work took 18.30 ms in ZIPP and 24.45 ms in CPython."
+            },
+            {
+              "type": "p",
+              "text": "CPython finished list appends and string methods sooner for the timed work. Including startup, CPython led on string methods and calls through `super()`. ZIPP v0.0.50 had lower medians than v0.0.49 on all 36 scripts in both measures."
+            },
+            {
+              "type": "p",
+              "text": "The separate [startup check](/benchmarks/#startup) timed a script that prints `ok` and exits. The median of 36 launches was 63.81 ms on v0.0.50, 250.06 ms on [v0.0.49](/?bench=python&build=previous&measure=wall#benchmarks) and 73.49 ms on CPython 3.13.14."
             },
             {
               "type": "p",
@@ -810,13 +850,13 @@
           "blocks": [
             {
               "type": "p",
-              "text": "Choose the [v0.0.49 engine](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49) that fits your project. `javascript-python-base` is 1,822,993 bytes after Brotli. Use `addPythonPackage` or `loadZipp({ engine, packages })` to add the 403,265-byte torch package on demand. If every request needs torch, the combined `javascript-python` engine is 2,198,615 bytes after Brotli."
+              "text": "Choose the [v0.0.50 engine](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50) that fits your project. `javascript-python-base` is 1,844,503 bytes after Brotli. Use `addPythonPackage` or `loadZipp({ engine, packages })` to add the 403,436-byte torch package on demand. If every request needs torch, the combined `javascript-python` engine is 2,220,801 bytes after Brotli."
             },
             {
               "type": "code",
               "caption": "Run a Python script in a Web Worker",
               "lang": "javascript",
-              "code": "import { loadZipp } from \"./zipp.mjs\";\n\nconst zipp = await loadZipp(\"./zipp-0.0.49-javascript-python.wasm\");\nconst engine = new zipp.Engine();\ntry {\n  engine.initSource(\"print(sum(range(10)))\", \"python\");\n  console.log(engine.takeOutput());\n} finally {\n  engine.dispose();\n}"
+              "code": "import { loadZipp } from \"./zipp.mjs\";\n\nconst zipp = await loadZipp(\"./zipp-0.0.50-javascript-python.wasm\");\nconst engine = new zipp.Engine();\ntry {\n  engine.initSource(\"print(sum(range(10)))\", \"python\");\n  console.log(engine.takeOutput());\n} finally {\n  engine.dispose();\n  engine.free();\n}"
             },
             {
               "type": "p",
@@ -908,10 +948,10 @@
     {
       "slug": "php",
       "title": "Zipp PHP: PHP 8.x on a Rust Register VM and WebAssembly",
-      "description": "Run PHP 8.x templates and scripts with the ZIPP v0.0.49 plugin, or host an application in WebAssembly with PhpApp, virtual files and a SQL bridge.",
+      "description": "Run PHP 8.x templates and scripts with the ZIPP v0.0.50 plugin, or host an application in WebAssembly with PhpApp, virtual files and a SQL bridge.",
       "h1": "PHP 8.x on the Zipp register VM",
       "breadcrumb": "PHP",
-      "lede": "The v0.0.49 PHP plugin runs templates and scripts on ZIPP’s shared VM. In a browser, the PHP Wasm module gives an application a virtual filesystem and host-provided services.",
+      "lede": "The v0.0.50 PHP plugin runs templates and scripts on ZIPP’s shared VM. In a browser, the PHP Wasm module gives an application a virtual filesystem and host-provided services.",
       "keywords": [
         "PHP in WebAssembly",
         "PHP runtime in Rust",
@@ -928,11 +968,11 @@
           "blocks": [
             {
               "type": "p",
-              "text": "Install the matching native plugin archive from the [v0.0.49 downloads](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49). The PHP plugin uses `zipp-phpparse` to parse PHP and inline HTML. The frontend compiles the resulting syntax tree to register bytecode. The VM provides the stack, garbage collector and native JIT."
+              "text": "Install the matching native plugin archive from the [v0.0.50 downloads](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50). The PHP plugin uses `zipp-phpparse` to parse PHP and inline HTML. The frontend compiles the resulting syntax tree to register bytecode. The VM provides the stack, garbage collector and native JIT."
             },
             {
               "type": "p",
-              "text": "PHP semantics live in a memoized and disk-cached runtime seed (`__zipp_php`): exact 64-bit integers (unboxed in `Value` for ±2^46, auto-promoting to `float` on overflow), binary-safe byte strings (`strlen(\"café\") === 5`, `mb_strlen(\"café\") === 4`), ordered-map arrays with O(1) sticky-`shared` copy-on-write and zero-copy `foreach`, `&$x` references, plain-object OOP instances, and lazily materialized Reflection, SPL, DateTime and Intl builtins."
+              "text": "The native plugin includes its precompiled runtime. It supports 64-bit integers, binary strings, ordered arrays with copy-on-write semantics, references and objects. For example, `strlen(\"café\")` counts five UTF-8 bytes and `mb_strlen(\"café\")` counts four characters. Reflection, SPL, DateTime and Intl builtins load on demand."
             },
             {
               "type": "code",
@@ -945,6 +985,10 @@
               "lang": "php",
               "caption": "Save this template as app.php",
               "code": "<p><?= 6 * 7 ?></p>"
+            },
+            {
+              "type": "p",
+              "text": "The v0.0.50 compiler fixes a global variable allocation error in the [PHP demo](https://github.com/f2i-com/zipp.org/blob/v0.0.50/examples/php/demo.php). From the repository root, run `zipp php examples/php/demo.php` with the matching plugins installed."
             }
           ]
         },
@@ -953,7 +997,7 @@
           "blocks": [
             {
               "type": "p",
-              "text": "Earlier framework checks used PHP 8.4.15 and Composer 2 with Laravel 11, Slim 4 and CakePHP 5. The v0.0.49 native plugin runs files and inline code. Its command parser treats `-S` and `--worker` as filenames. Browser hosts can dispatch requests through `PhpApp`."
+              "text": "Earlier framework checks used PHP 8.4.15 and Composer 2 with Laravel 11, Slim 4 and CakePHP 5. The v0.0.50 native plugin runs files and inline code. Its command parser treats `-S` and `--worker` as filenames. Browser hosts can dispatch requests through `PhpApp`."
             },
             {
               "type": "ul",
@@ -970,11 +1014,15 @@
           "blocks": [
             {
               "type": "p",
-              "text": "The [development preview](/?bench=php&build=preview#benchmarks) ran at 5.26× the speed of PHP 8.4.15 for the timed work and 2.95× [including startup](/?bench=php&build=preview&measure=wall#benchmarks). It had a lower median across 12 runs on each of the four scripts. The integer sum had the largest effect on the average. For [text scanning](/?bench=php&build=preview&workload=words#benchmarks), the preview took 9.59 ms and PHP took 19.12 ms."
+              "text": "On Windows x86-64, ZIPP v0.0.50 ran at 4.65× the speed of PHP 8.4.15 for the [timed work](/?bench=php&build=release&measure=work#benchmarks) and 2.73× for the [whole process](/?bench=php&build=release&measure=wall#benchmarks). It had the lower median on all four scripts in both measures. Each engine ran each script in 12 fresh processes."
             },
             {
               "type": "p",
-              "text": "The [v0.0.49 download](/?bench=php&build=release#benchmarks) led only on the integer sum in the six-run release test. PHP finished recursive Fibonacci, order aggregation and text scanning sooner. Both comparisons ran PHP CLI with `php -n` to exclude Xdebug. OPcache and the PHP JIT were off."
+              "text": "The four scripts test an integer sum, recursive Fibonacci, order aggregation and text scanning. The integer sum contributes the largest speedup. For [text scanning](/?bench=php&build=release&workload=words#benchmarks), ZIPP took 18.81 ms and PHP took 28.91 ms. PHP ran with `php -n` and Xdebug, OPcache and the PHP JIT off."
+            },
+            {
+              "type": "p",
+              "text": "The separate [startup check](/benchmarks/#startup) timed a script that prints `ok` and exits. The median of 36 launches was 32.36 ms on v0.0.50, 75.44 ms on [v0.0.49](/?bench=php&build=previous&measure=wall#benchmarks) and 37.52 ms on PHP 8.4.15."
             }
           ]
         },
@@ -1057,7 +1105,7 @@
           "blocks": [
             {
               "type": "p",
-              "text": "`zipp-0.0.49-javascript-php.wasm` is 5,784,600 bytes raw and 1,559,774 bytes after Brotli. A host supplies the virtual filesystem. The browser build excludes native filesystem and process environment access."
+              "text": "`zipp-0.0.50-javascript-php.wasm` is 5,801,940 bytes raw and 1,564,636 bytes after Brotli. A host supplies the virtual filesystem. The browser build excludes native filesystem and process environment access."
             },
             {
               "type": "p",
@@ -1092,7 +1140,7 @@
     {
       "slug": "rust",
       "title": "Zipp Rust: Rust Scripts, Cargo Backends and WASM on One VM",
-      "description": "Use ZIPP v0.0.49 to run Rust scripts and Cargo projects, execute unit tests, serve an HTTP application or embed the Rust engine in a browser.",
+      "description": "Use ZIPP v0.0.50 to run Rust scripts and Cargo projects, execute unit tests, serve an HTTP application or embed the Rust engine in a browser.",
       "h1": "Rust on the Zipp register VM",
       "breadcrumb": "Rust",
       "lede": "The native Rust plugin compiles supported Rust scripts and Cargo projects to register bytecode. It can run a file, inspect its bytecode or execute tests without invoking rustc.",
@@ -1122,7 +1170,11 @@
             },
             {
               "type": "p",
-              "text": "The [v0.0.49 plugin](https://github.com/f2i-com/zipp.org/blob/v0.0.49/plugins/zipp-lang-rust/src/lib.rs) takes `--test` or `--bc` before the entry path. Application arguments go after it. In the [backend example](https://github.com/f2i-com/zipp.org/blob/v0.0.49/examples/rust/backend_api/server.rs), the application reads the network address from its arguments."
+              "text": "The [v0.0.50 plugin](https://github.com/f2i-com/zipp.org/blob/v0.0.50/plugins/zipp-lang-rust/src/lib.rs) takes `--test` or `--bc` before the entry path. Application arguments go after it. In the [backend example](https://github.com/f2i-com/zipp.org/blob/v0.0.50/examples/rust/backend_api/server.rs), the application reads the network address from its arguments."
+            },
+            {
+              "type": "p",
+              "text": "In v0.0.50 the compiler specialises operations on vectors, queues and maps. The runtime preserves wide integer bits and distinguishes compound map keys, including nested strings. Iteration over `split_whitespace()` follows Unicode whitespace rules."
             }
           ]
         },
@@ -1132,11 +1184,11 @@
           "blocks": [
             {
               "type": "p",
-              "text": "Explore [eight Rust programs](/benchmarks/#rust-native) running on ZIPP and as optimized native executables. Switch between [work time](/?bench=rust&build=preview&measure=work#benchmarks) and [whole-process time](/?bench=rust&build=preview&measure=wall#benchmarks) to see how much startup costs for short scripts."
+              "text": "On Windows x86-64, ZIPP v0.0.50 ran [eight Rust programs](/benchmarks/#rust-native) 4.66× as fast as v0.0.49 for the [timed work](/?bench=rust&build=release&measure=work#benchmarks) and 2.84× as fast for the [whole process](/?bench=rust&build=release&measure=wall#benchmarks). Optimized native Rust was faster on all eight. Native compilation time is listed separately."
             },
             {
               "type": "p",
-              "text": "The unreleased native plugin precompiles the bundled runtime when you build ZIPP. Your script still compiles to bytecode at launch. To build the smaller plugin with runtime compilation at first use, run `cargo build --locked --release -p zipp-lang-rust --no-default-features`."
+              "text": "The v0.0.50 native plugin precompiles the bundled runtime when you build ZIPP. Your script still compiles to bytecode at launch. To build the smaller plugin with runtime compilation at first use, run `cargo build --locked --release -p zipp-lang-rust --no-default-features`."
             }
           ]
         },
@@ -1166,7 +1218,7 @@
             },
             {
               "type": "p",
-              "text": "The [v0.0.49 Rust engine](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49), `zipp-0.0.49-javascript-rust.wasm`, is 5,279,560 bytes raw and 1,442,167 bytes after Brotli. Use `initRustProject` for a virtual project. The host exposes services through `addAppBridge`. The browser build excludes native filesystem, process and TCP access."
+              "text": "The [v0.0.50 Rust engine](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50), `zipp-0.0.50-javascript-rust.wasm`, is 5,305,232 bytes raw and 1,449,082 bytes after Brotli. Use `initRustProject` for a virtual project. The host exposes services through `addAppBridge`. The browser build excludes native filesystem, process and TCP access."
             },
             {
               "type": "p",
@@ -1197,10 +1249,10 @@
     {
       "slug": "wasm",
       "title": "Zipp WebAssembly: Polyglot Sandbox Engine in the Browser",
-      "description": "Zipp compiles to WebAssembly as a persistent, interpreter-only sandbox for JS, TS, Python, PHP and Rust: sizes, Engine API, addAppBridge plugins and limits.",
+      "description": "Choose a ZIPP v0.0.50 WebAssembly engine for JavaScript, TypeScript, Python, PHP or Rust. Compare downloads and set up the loader, permissions and limits.",
       "h1": "The Zipp WebAssembly runtime",
       "breadcrumb": "WebAssembly",
-      "lede": "The v0.0.49 WebAssembly engines run JavaScript, TypeScript, Python, PHP and Rust in browsers and server hosts. Choose a module, load it with the matching embed kit and decide which capabilities the host will grant.",
+      "lede": "The v0.0.50 WebAssembly engines run JavaScript, TypeScript, Python, PHP and Rust in browsers and server hosts. Choose a module, load it with the matching embed kit and decide which capabilities the host will grant.",
       "keywords": [
         "JavaScript engine WebAssembly",
         "JavaScript sandbox in the browser",
@@ -1209,7 +1261,7 @@
         "wasm-bindgen Rust engine"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "sections": [
         {
           "heading": "Why a JavaScript engine inside JavaScript",
@@ -1229,7 +1281,7 @@
             },
             {
               "type": "table",
-              "caption": "Published v0.0.49 assets with the older QuickJS-NG reactor for scale",
+              "caption": "Published v0.0.50 assets with the older QuickJS-NG reactor for scale",
               "head": [
                 "Variant",
                 "Languages",
@@ -1240,50 +1292,50 @@
                 [
                   "`javascript` (default)",
                   "JavaScript",
-                  "4,301,317",
-                  "1,242,528"
+                  "4,302,764",
+                  "1,243,383"
                 ],
                 [
                   "`javascript-lite`",
                   "JavaScript core without `Intl` and `Temporal`, built for size",
-                  "2,582,607",
-                  "786,666"
+                  "2,582,881",
+                  "786,531"
                 ],
                 [
                   "`javascript-typescript`",
                   "JavaScript + TypeScript and TSX",
-                  "4,652,000",
-                  "1,324,316"
+                  "4,653,429",
+                  "1,325,017"
                 ],
                 [
                   "`javascript-php`",
                   "JavaScript + PHP 8.x (`PhpApp` SAPI & SQL bridge)",
-                  "5,784,600",
-                  "1,559,774"
+                  "5,801,940",
+                  "1,564,636"
                 ],
                 [
                   "`javascript-rust`",
                   "JavaScript + Rust (Axum/SQLx worker-boot)",
-                  "5,279,560",
-                  "1,442,167"
+                  "5,305,232",
+                  "1,449,082"
                 ],
                 [
                   "`javascript-python-base`",
                   "JavaScript + Python 3.13, torch as a package",
-                  "6,973,844",
-                  "1,822,993"
+                  "7,059,718",
+                  "1,844,503"
                 ],
                 [
                   "`torch-package`",
                   "The torch package for `javascript-python-base`",
                   "2,163,109",
-                  "403,265"
+                  "403,436"
                 ],
                 [
                   "`javascript-python`",
                   "JavaScript + Python 3.13 with torch built in",
-                  "8,995,928",
-                  "2,198,615"
+                  "9,081,690",
+                  "2,220,801"
                 ],
                 [
                   "QuickJS-NG v0.16.2 reactor, for scale",
@@ -1295,7 +1347,11 @@
             },
             {
               "type": "p",
-              "text": "Compared with v0.0.48, the [published JavaScript downloads](https://github.com/f2i-com/zipp.org/blob/main/docs/PERFORMANCE.md#published-wasm-sizes) shrank by 12.44% for Full and 10.17% for Lite before compression. Their Brotli downloads shrank by 2.64% and 1.72% respectively. For Python, the base engine lets a page defer the torch download until a program needs it."
+              "text": "The Full JavaScript download grew by 1,447 bytes and Lite by 274 bytes compared with v0.0.49. With Brotli, Full grew by 855 bytes and Lite shrank by 135 bytes. The Python base module saves 376,298 bytes on the first compressed download if your page can defer loading Torch. [Compare all eight modules with v0.0.49](/benchmarks/#wasm-downloads)."
+            },
+            {
+              "type": "p",
+              "text": "Why do the sizes in developer tools differ? The [project playground](/playground/) loads the 9,016,918-byte JavaScript + Python engine with separate bindings. The Rust engine uses the same packaging and weighs 5,244,059 bytes. PHP uses the 5,801,940-byte module. The JavaScript scratchpad on the [home page](/#playground) loads the 4,245,768-byte JavaScript engine with separate bindings."
             }
           ]
         },
@@ -1306,7 +1362,11 @@
               "type": "code",
               "caption": "Keep the same Engine across calls inside a Worker",
               "lang": "javascript",
-              "code": "import { loadZipp } from \"./zipp.mjs\";\n\nconst { Engine } = await loadZipp(\"./zipp-0.0.49-javascript.wasm\");\nconst engine = new Engine();\ntry {\n  engine.setInstructionBudget(200_000_000);\n  engine.initScript(\"const xs = [3, 1, 2]; console.log(xs.sort())\");\n  console.log(engine.takeOutput());\n  console.log(engine.evalInContext(\"xs.length\")); // 3\n} finally {\n  engine.dispose();\n}"
+              "code": "import { loadZipp } from \"./zipp.mjs\";\n\nconst { Engine } = await loadZipp(\"./zipp-0.0.50-javascript.wasm\");\nconst engine = new Engine();\ntry {\n  engine.setInstructionBudget(200_000_000);\n  engine.initScript(\"const xs = [3, 1, 2]; console.log(xs.sort())\");\n  console.log(engine.takeOutput());\n  console.log(engine.evalInContext(\"xs.length\")); // 3\n} finally {\n  engine.dispose();\n  engine.free();\n}"
+            },
+            {
+              "type": "p",
+              "text": "Reuse the engine while the script is active. On shutdown, `dispose()` tears down the VM and `free()` releases the remaining WebAssembly allocation. After `free()`, discard the engine."
             },
             {
               "type": "p",
@@ -1409,6 +1469,10 @@
           "blocks": [
             {
               "type": "p",
+              "text": "The [v0.0.50 comparison](/benchmarks/#release-sweep) tested Full and Lite against the corresponding v0.0.49 releases. Full took less time in 74 of 145 cases and Lite in 65 of 143. Four paired runs per case flagged 39 Full and 41 Lite cases for further checks."
+            },
+            {
+              "type": "p",
               "text": "The WebAssembly build is an interpreter, so the native benchmark tables do not apply to it. The only cross-engine WebAssembly comparison in the repository is explicitly marked not publishable: on the five rows that could be compared, QuickJS-NG led four. Interpreter cliffs found in September 2026 were closed with measured before-and-after numbers, for example a 64K non-ASCII `charCodeAt` loop from 4,462 ms to 3.2 ms and a `join` with 300K retained strings from 8,423 ms to 138 ms. In October the size passes profiled the modules themselves: four workloads that were quadratic in a string's length became linear (a sticky-regex tokenizer over 190 KB from 17.8 s to 164 ms), Lite stopped making every register access a call, and the JavaScript module ran the size pass's corpus in 0.84 to 0.86 of v0.0.22's time in v0.0.23, level again in v0.0.24 while 4% smaller. Details are on the [benchmarks page](/benchmarks/)."
             },
             {
@@ -1422,54 +1486,54 @@
           "blocks": [
             {
               "type": "p",
-              "text": "Download the [v0.0.49 embed kit](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-wasm-embed-kit.zip) and one [engine module](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49). Put `zipp.mjs` beside your page and serve the module over HTTP. Each engine contains the bindings generated for that build, plus its version, commit and variant."
+              "text": "Download the [v0.0.50 embed kit](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-wasm-embed-kit.zip) and one [engine module](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50). Put `zipp.mjs` beside your page and serve the module over HTTP. Each engine contains the bindings generated for that build, plus its version, commit and variant. The kit contains `zipp.mjs` 1.5.0 and host SDK 1.4.0."
             },
             {
               "type": "table",
-              "caption": "Files in the v0.0.49 release",
+              "caption": "Files in the v0.0.50 release",
               "head": [
                 "Asset",
                 "Contents"
               ],
               "rows": [
                 [
-                  "`zipp-0.0.49-javascript.wasm`",
+                  "`zipp-0.0.50-javascript.wasm`",
                   "JavaScript, with `Intl` and `Temporal`"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-lite.wasm`",
+                  "`zipp-0.0.50-javascript-lite.wasm`",
                   "ZIPP Lite: JavaScript without `Intl` and `Temporal`, built for size"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-typescript.wasm`",
+                  "`zipp-0.0.50-javascript-typescript.wasm`",
                   "JavaScript and TypeScript (with TSX), the types dropped as the parser reads them (from v0.0.31)"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-php.wasm`",
+                  "`zipp-0.0.50-javascript-php.wasm`",
                   "JavaScript and PHP 8.x, with `PhpApp` SAPI/Worker Mode and `PDO`/`mysqli` SQL bridge (from v0.0.37)"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-rust.wasm`",
+                  "`zipp-0.0.50-javascript-rust.wasm`",
                   "JavaScript and Rust, with binary VFS overlay and Axum/SQLx worker-boot (from v0.0.37)"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-python.wasm`",
+                  "`zipp-0.0.50-javascript-python.wasm`",
                   "JavaScript and Python 3.13, torch built in"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-python-base.wasm`",
+                  "`zipp-0.0.50-javascript-python-base.wasm`",
                   "JavaScript and Python 3.13 without torch"
                 ],
                 [
-                  "`zipp-0.0.49-torch-package.wasm`",
+                  "`zipp-0.0.50-torch-package.wasm`",
                   "torch, added to the `-javascript-python-base` engine when a program needs it"
                 ],
                 [
-                  "`zipp-0.0.49-<engine>.wasm.br`",
+                  "`zipp-0.0.50-<engine>.wasm.br`",
                   "Each module above compressed with Brotli (from v0.0.26): the same engine at about a quarter of the size, for a server that sends it with `Content-Encoding: br`"
                 ],
                 [
-                  "`zipp-0.0.49-wasm-embed-kit.zip`",
+                  "`zipp-0.0.50-wasm-embed-kit.zip`",
                   "The loader `zipp.mjs`, the one file a page needs beside an engine, with its TypeScript types, the engine API types, the host SDK, the GPU lab, the docs and examples"
                 ]
               ]
@@ -1477,6 +1541,10 @@
             {
               "type": "p",
               "text": "Use `SHA256SUMS` to verify downloads. The kit’s `modules.json` records the raw and Brotli file hashes. For compressed delivery, serve the corresponding `.wasm.br` bytes at the Wasm URL with `Content-Encoding: br` and `Content-Type: application/wasm`. The browser decompresses the response. Choose the torch package from the same release as the Python base engine."
+            },
+            {
+              "type": "p",
+              "text": "The [playground](/playground/) uses the bindings and engine extracted from the same release. The JavaScript and Python module there is 9,016,918 bytes before HTTP compression. The single-file download above also includes its bindings and release metadata."
             }
           ]
         },
@@ -1488,11 +1556,11 @@
               "type": "code",
               "caption": "Run a script in a dedicated sandbox",
               "lang": "javascript",
-              "code": "import { loadZipp } from \"./zipp.mjs\";\n\nconst zipp = await loadZipp(\"./zipp-0.0.49-javascript.wasm\");\nconst sandbox = await zipp.createSandbox({\n  limits: { instructions: 50_000_000, timeoutMs: 5000 },\n  permissions: { storage: { initial: { theme: \"dark\" } } }\n});\ntry {\n  const result = await sandbox.run('console.log(localStorage.getItem(\"theme\"))');\n  console.log(result.output[0]); // dark\n} finally {\n  await sandbox.close();\n}"
+              "code": "import { loadZipp } from \"./zipp.mjs\";\n\nconst zipp = await loadZipp(\"./zipp-0.0.50-javascript.wasm\");\nconst sandbox = await zipp.createSandbox({\n  limits: { instructions: 50_000_000, timeoutMs: 5000 },\n  permissions: { storage: { initial: { theme: \"dark\" } } }\n});\ntry {\n  const result = await sandbox.run('console.log(localStorage.getItem(\"theme\"))');\n  console.log(result.output[0]); // dark\n} finally {\n  await sandbox.close();\n}"
             },
             {
               "type": "p",
-              "text": "A sandbox is default-deny. It starts with no storage, no files, no network and no host functions: without a grant, `localStorage` and the file calls throw an `Error` whose message begins `SecurityError:`, `fetch` does not exist, and `host.call` answers `denied`. Each permission opens one door: `storage` a private in-memory `localStorage`; `files` a map of paths to text, read-only unless `writable`; `network` a `fetch` that reaches only the listed origins or URL prefixes, with no cookies or credentials and redirects refused unless allowed; `host` the named functions. `limits.instructions` is a step budget the engine enforces, and `limits.timeoutMs` bounds each `run` or `call`: by default every sandbox runs in its own Worker, which is terminated when that time runs out. A failure is a `ZippSandboxError` whose `category` is `guest`, `source`, `resource`, `timeout`, `host` or `usage`, with whatever the program printed before it. The [sandbox playground](/sandbox/playground/) runs the v0.0.49 JavaScript engine this way and lets you switch each permission and limit and see the result."
+              "text": "A sandbox is default-deny. It starts with no storage, no files, no network and no host functions: without a grant, `localStorage` and the file calls throw an `Error` whose message begins `SecurityError:`, `fetch` does not exist, and `host.call` answers `denied`. Each permission opens one door: `storage` a private in-memory `localStorage`; `files` a map of paths to text, read-only unless `writable`; `network` a `fetch` that reaches only the listed origins or URL prefixes, with no cookies or credentials and redirects refused unless allowed; `host` the named functions. `limits.instructions` is a step budget the engine enforces, and `limits.timeoutMs` bounds each `run` or `call`: by default every sandbox runs in its own Worker, which is terminated when that time runs out. A failure is a `ZippSandboxError` whose `category` is `guest`, `source`, `resource`, `timeout`, `host` or `usage`, with whatever the program printed before it. The [sandbox playground](/sandbox/playground/) runs the v0.0.50 JavaScript engine this way and lets you switch each permission and limit and see the result."
             },
             {
               "type": "p",
@@ -1548,7 +1616,7 @@
         "WebAssembly GPU compute"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "sections": [
         {
           "heading": "What the GPU Lab is",
@@ -1559,7 +1627,7 @@
             },
             {
               "type": "p",
-              "text": "For native use, install the [v0.0.49 plugin bundle](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49) for Windows x86-64, Linux x86-64 or Linux Arm64. The Armv7 bundle omits the GPU plugin. Run `zipp --strict-plugins plugin info gpu` to check the installed plugin, then `zipp gpu probe` to check the adapter. See the [GPU guide](https://github.com/f2i-com/zipp.org/blob/main/docs/GPU.md) for supported graphs and CPU execution."
+              "text": "For native use, install the [v0.0.50 plugin bundle](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50) for Windows x86-64, Linux x86-64 or Linux Arm64. The Armv7 bundle omits the GPU plugin. Run `zipp --strict-plugins plugin info gpu` to check the installed plugin, then `zipp gpu probe` to check the adapter. See the [GPU guide](https://github.com/f2i-com/zipp.org/blob/main/docs/GPU.md) for supported graphs and CPU execution."
             }
           ]
         },
@@ -1762,7 +1830,7 @@
       "description": "How Zipp scores the pinned tc39/test262 corpus: 96,564 executions, zero skips, 96,563 passing unmodified and one documented expected failure, gated in CI.",
       "h1": "JavaScript Test262 conformance",
       "breadcrumb": "Test262",
-      "lede": "The v0.0.49 release passed 96,563 of 96,564 pinned Test262 executions, with one documented expected failure and zero skips. The separate DateTimeFormat suite passed all 492 tests.",
+      "lede": "The v0.0.50 release passed 96,563 of 96,564 pinned Test262 executions, with one documented expected failure and zero skips. The separate DateTimeFormat suite passed all 492 tests.",
       "keywords": [
         "Test262 conformance",
         "ECMAScript Test262 engine",
@@ -1771,13 +1839,13 @@
         "Rust JavaScript engine Test262"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "priority": "0.9",
       "extraStructuredData": [
         {
           "@context": "https://schema.org",
           "@type": "Dataset",
-          "name": "ZIPP v0.0.49 Test262 results at tc39/test262 2e58f87d83",
+          "name": "ZIPP v0.0.50 Test262 results at tc39/test262 2e58f87d83",
           "description": "Pass, fail and skip counts for the Zipp JavaScript engine against the unmodified tc39/test262 corpus at commit 2e58f87d8350ad51224617a041c6e041d52f8444, plus the ECMA-402 DateTimeFormat shard.",
           "url": "https://www.zipp.org/test262/",
           "license": "https://www.apache.org/licenses/LICENSE-2.0",
@@ -1787,7 +1855,7 @@
             "url": "https://f2i.com"
           },
           "datePublished": "2026-11-20",
-          "dateModified": "2026-12-14"
+          "dateModified": "2026-12-15"
         }
       ],
       "sections": [
@@ -1796,7 +1864,7 @@
           "blocks": [
             {
               "type": "table",
-              "caption": "ZIPP v0.0.49, unmodified upstream commit 2e58f87d83",
+              "caption": "ZIPP v0.0.50, unmodified upstream commit 2e58f87d83",
               "head": [
                 "Suite",
                 "Pass",
@@ -1898,7 +1966,7 @@
             },
             {
               "type": "p",
-              "text": "The [v0.0.49 release workflow](https://github.com/f2i-com/zipp.org/actions/runs/49224680726) ran the conformance checks on [commit 46fb2881](https://github.com/f2i-com/zipp.org/commit/46fb2881eb147c877e2c19291e5e17cfca5e6d4d). The [expected failure manifest](https://github.com/f2i-com/zipp.org/blob/v0.0.49/tools/test262-expected-failures.txt) names the only allowed exception. The release gate also rejects stale expectations and skipped tests."
+              "text": "The [v0.0.50 Test262 job](https://github.com/f2i-com/zipp.org/actions/runs/49437782021/job/152179374376) checked [commit b23bfba9](https://github.com/f2i-com/zipp.org/commit/b23bfba9d31c5bf7e9259a56fd26bde795ad6e9c). The [expected failure manifest](https://github.com/f2i-com/zipp.org/blob/v0.0.50/tools/test262-expected-failures.txt) names the only allowed exception. The release gate also rejects stale expectations and skipped tests."
             }
           ]
         },
@@ -2031,11 +2099,11 @@
     },
     {
       "slug": "benchmarks",
-      "title": "ZIPP benchmarks · Node.js, Bun, Deno, QuickJS, PHP and CPython",
-      "description": "Compare ZIPP with Node.js, Bun, Deno, QuickJS, PHP, CPython and optimized native Rust on Windows. Explore the preview and v0.0.49 release.",
+      "title": "ZIPP v0.0.50 benchmarks · JavaScript, PHP, Python and Rust",
+      "description": "Compare ZIPP v0.0.50 with Node.js, Bun, Deno, QuickJS, PHP, CPython and native Rust on Windows. See startup, script timings and WebAssembly sizes.",
       "h1": "ZIPP benchmarks",
       "breadcrumb": "Benchmarks",
-      "lede": "Compare the native Windows development build with other runtimes, then check the published v0.0.49 results. Downloads and the browser playground still use v0.0.49. All timings below are specific to their workloads and machines.",
+      "lede": "We tested the published Windows releases of ZIPP v0.0.50 and v0.0.49 side by side on 15 December 2026. Select a measurement to see individual scripts, switch releases or download the raw timings.",
       "keywords": [
         "JavaScript engine benchmarks",
         "Rust JavaScript engine performance",
@@ -2045,7 +2113,9 @@
         "JavaScript startup time",
         "Zipp vs QuickJS",
         "JavaScript interpreter benchmark",
-        "Python vs CPython benchmark"
+        "Python vs CPython benchmark",
+        "PHP CLI benchmarks",
+        "Rust benchmarks"
       ],
       "datePublished": "2026-09-14",
       "dateModified": "2026-12-15",
@@ -2054,8 +2124,8 @@
         {
           "@context": "https://schema.org",
           "@type": "Dataset",
-          "name": "Zipp native benchmark captures fcfb1934, 2026-10-29",
-          "description": "Cold wall-clock timings of the Zipp 0.0.31 engine: with its JIT against Node v24.19.0, Bun 1.3.14 and Deno 2.6.10 on 30 rows (13 normal, 17 hostile, 15 counterbalanced repetitions, 10,000-sample bootstrap intervals); as an interpreter against QuickJS 2026-06-04, QuickJS-NG 0.17.0 and the JIT-off modes of Node, Deno and Bun; and its Python frontend against CPython 3.13.14.",
+          "name": "ZIPP v0.0.50 and v0.0.49 Windows benchmarks",
+          "description": "Paired Windows x86-64 measurements of the published ZIPP binaries. Tests cover 13 JavaScript scripts, 3 web applications, 4 PHP scripts, 36 Python scripts, 8 Rust programs and separate startup checks. A separate comparison includes 558 execution cases and six memory checks.",
           "url": "https://www.zipp.org/benchmarks/",
           "license": "https://www.apache.org/licenses/LICENSE-2.0",
           "creator": {
@@ -2063,337 +2133,69 @@
             "name": "f2i",
             "url": "https://f2i.com"
           },
-          "datePublished": "2026-10-29",
+          "datePublished": "2026-12-15",
           "distribution": [
             {
               "@type": "DataDownload",
               "encodingFormat": "application/json",
-              "contentUrl": "https://github.com/f2i-com/zipp.org/blob/main/bench/real13_fcfb1934_pgo_2026-10-29.json"
+              "contentUrl": "https://raw.githubusercontent.com/f2i-com/zipp.org/main/bench/homepage/0.0.50-javascript.json"
             },
             {
               "@type": "DataDownload",
               "encodingFormat": "application/json",
-              "contentUrl": "https://github.com/f2i-com/zipp.org/blob/main/bench/hostile/head_clean_fcfb1934_pgo_2026-10-29.json"
+              "contentUrl": "https://raw.githubusercontent.com/f2i-com/zipp.org/main/bench/homepage/0.0.50-php.json"
             },
             {
               "@type": "DataDownload",
               "encodingFormat": "application/json",
-              "contentUrl": "https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/interp_real13_fcfb1934_2026-10-29.json"
+              "contentUrl": "https://raw.githubusercontent.com/f2i-com/zipp.org/main/bench/homepage/0.0.50-python.json"
             },
             {
               "@type": "DataDownload",
               "encodingFormat": "application/json",
-              "contentUrl": "https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/interp_hostile17_fcfb1934_2026-10-29.json"
+              "contentUrl": "https://raw.githubusercontent.com/f2i-com/zipp.org/main/bench/homepage/0.0.50-startup.json"
             },
             {
               "@type": "DataDownload",
               "encodingFormat": "application/json",
-              "contentUrl": "https://github.com/f2i-com/zipp.org/blob/main/bench/python/cpython_fcfb1934_2026-10-29.json"
+              "contentUrl": "https://raw.githubusercontent.com/f2i-com/zipp.org/main/bench/comparison/0.0.50-apps.json"
             },
             {
               "@type": "DataDownload",
               "encodingFormat": "application/json",
-              "contentUrl": "https://github.com/f2i-com/zipp.org/blob/main/bench/python/cpython_nojit_fcfb1934_2026-10-29.json"
+              "contentUrl": "https://raw.githubusercontent.com/f2i-com/zipp.org/main/bench/rust/0.0.50-windows.json"
             },
             {
               "@type": "DataDownload",
               "encodingFormat": "application/json",
-              "contentUrl": "https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/release_real13_fcfb1934_2026-10-29.json"
+              "contentUrl": "https://raw.githubusercontent.com/f2i-com/zipp.org/main/bench/comparison/0.0.50-rss.json"
             },
             {
               "@type": "DataDownload",
-              "encodingFormat": "application/json",
-              "contentUrl": "https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/pgo_ab_real13_fcfb1934_fcfb1934_2026-10-29.json"
+              "encodingFormat": "text/csv",
+              "contentUrl": "https://raw.githubusercontent.com/f2i-com/zipp.org/main/bench/comparison/0.0.50.csv"
+            },
+            {
+              "@type": "DataDownload",
+              "encodingFormat": "text/csv",
+              "contentUrl": "https://raw.githubusercontent.com/f2i-com/zipp.org/main/bench/comparison/0.0.50-pairs.csv"
             }
           ]
         }
       ],
       "sections": [
         {
-          "id": "preview",
-          "heading": "Development preview · 15 December 2026",
-          "blocks": [
-            {
-              "type": "p",
-              "text": "This unreleased Windows CLI has different executable and plugin hashes from the [v0.0.49 download](#runtimes). Choose a measurement to see the individual scripts, switch builds or download the raw timings."
-            },
-            {
-              "type": "p",
-              "text": "**Higher is faster.** A speed of 2× means ZIPP took half the time. Each score is the geometric mean of the per-script median speed ratios, with equal weight for each script. A win means ZIPP had the lower median. Individual runs can vary."
-            },
-            {
-              "type": "table",
-              "caption": "Windows 11 x86-64 · Ryzen 9 9950X3D · 15 December 2026",
-              "head": [
-                "Language",
-                "Reference",
-                "Measure",
-                "ZIPP speed",
-                "ZIPP wins"
-              ],
-              "rows": [
-                [
-                  "JavaScript",
-                  "Node.js 24.19.0",
-                  "[Whole process](/?bench=javascript&build=preview&vs=node#benchmarks)",
-                  "1.82×",
-                  "13 of 13"
-                ],
-                [
-                  "JavaScript",
-                  "Bun 1.3.14",
-                  "[Whole process](/?bench=javascript&build=preview&vs=bun#benchmarks)",
-                  "2.02×",
-                  "11 of 13"
-                ],
-                [
-                  "JavaScript",
-                  "Deno 2.6.10",
-                  "[Whole process](/?bench=javascript&build=preview&vs=deno#benchmarks)",
-                  "1.81×",
-                  "12 of 13"
-                ],
-                [
-                  "JavaScript",
-                  "Bellard’s QuickJS 2026-06-04",
-                  "[Whole process](/?bench=javascript&build=preview&vs=quickjs#benchmarks)",
-                  "12.66×",
-                  "13 of 13"
-                ],
-                [
-                  "PHP",
-                  "PHP 8.4.15",
-                  "[Work time](/?bench=php&build=preview&measure=work#benchmarks)",
-                  "5.26×",
-                  "4 of 4"
-                ],
-                [
-                  "PHP",
-                  "PHP 8.4.15",
-                  "[Whole process](/?bench=php&build=preview&measure=wall#benchmarks)",
-                  "2.95×",
-                  "4 of 4"
-                ],
-                [
-                  "Python",
-                  "CPython 3.13.14",
-                  "[Work time](/?bench=python&build=preview&measure=work#benchmarks)",
-                  "2.28×",
-                  "36 of 36"
-                ],
-                [
-                  "Python",
-                  "CPython 3.13.14",
-                  "[Whole process](/?bench=python&build=preview&measure=wall#benchmarks)",
-                  "1.62×",
-                  "36 of 36"
-                ]
-              ]
-            },
-            {
-              "type": "p",
-              "text": "Across [ten main JavaScript workloads](/?bench=javascript&build=preview&workload=main#benchmarks), ZIPP ran at 1.33× Node’s speed. The 13-script suite also includes three diagnostics. The [property access test](/?bench=javascript&build=preview&workload=property-ic-shapes#benchmarks) has a large effect on the average. Each engine ran each script in five fresh processes. QuickJS used its interpreter."
-            },
-            {
-              "type": "p",
-              "text": "For PHP and Python, each script ran 12 times per engine. Work time includes any JIT compilation inside the timed function. Whole process also covers startup, imports, output and exit. PHP ran with `php -n`, with Xdebug, OPcache and JIT off. Python includes 30 microbenchmarks and six larger programs. The eight Torch-specific scripts are excluded."
-            },
-            {
-              "type": "p",
-              "text": "A separate check timed a script that prints `ok` and exits. Across 36 launches, the median was 18.87 ms for ZIPP PHP and 22.46 ms for PHP CLI. ZIPP Python took 29.89 ms and CPython took 45.36 ms. These launch checks are excluded from the scores."
-            },
-            {
-              "type": "p",
-              "text": "Both the preview and release script comparisons used the same eight logical processors and rotated engine order with ZIPP’s disk cache disabled. Script outputs matched after normalising line endings. The two builds were measured in separate sessions, so small differences between them may reflect background activity."
-            }
-          ]
-        },
-        {
-          "id": "preview-apps",
-          "heading": "Web applications · development preview",
-          "blocks": [
-            {
-              "type": "p",
-              "text": "Each process imports all three packages before the first call, then runs the same app 100 more times. We took the median of each process’s warm calls, then the median across six processes. Whole process includes startup, imports and all 101 calls. Full output matched Node.js for each application."
-            },
-            {
-              "type": "table",
-              "caption": "Median milliseconds · Windows 11 x86-64 · 15 December 2026 · lower is faster",
-              "head": [
-                "Application",
-                "Measure",
-                "ZIPP preview",
-                "Node.js 24.19.0"
-              ],
-              "rows": [
-                [
-                  "LinkeDOM",
-                  "[First call](/?bench=apps&build=preview&measure=first#benchmarks)",
-                  "9.637",
-                  "5.783"
-                ],
-                [
-                  "LinkeDOM",
-                  "[Warm call](/?bench=apps&build=preview&measure=warm#benchmarks)",
-                  "0.935",
-                  "0.795"
-                ],
-                [
-                  "LinkeDOM",
-                  "[Whole process](/?bench=apps&build=preview&measure=wall#benchmarks)",
-                  "379.922",
-                  "406.795"
-                ],
-                [
-                  "Defuddle",
-                  "[First call](/?bench=apps&build=preview&measure=first#benchmarks)",
-                  "95.066",
-                  "67.589"
-                ],
-                [
-                  "Defuddle",
-                  "[Warm call](/?bench=apps&build=preview&measure=warm#benchmarks)",
-                  "24.447",
-                  "19.416"
-                ],
-                [
-                  "Defuddle",
-                  "[Whole process](/?bench=apps&build=preview&measure=wall#benchmarks)",
-                  "2,908.729",
-                  "2,373.571"
-                ],
-                [
-                  "WebforAI",
-                  "[First call](/?bench=apps&build=preview&measure=first#benchmarks)",
-                  "92.767",
-                  "56.871"
-                ],
-                [
-                  "WebforAI",
-                  "[Warm call](/?bench=apps&build=preview&measure=warm#benchmarks)",
-                  "18.040",
-                  "13.857"
-                ],
-                [
-                  "WebforAI",
-                  "[Whole process](/?bench=apps&build=preview&measure=wall#benchmarks)",
-                  "2,267.897",
-                  "1,765.299"
-                ]
-              ]
-            },
-            {
-              "type": "p",
-              "text": "Node.js led on first and warm calls for all three applications. The preview finished the entire LinkeDOM process in 6.61% less time than Node. Node finished Defuddle and WebforAI sooner. The preview run used an updated npm dependency lockfile, so compare each build with Node in its own session."
-            }
-          ]
-        },
-        {
-          "id": "rust-native",
-          "heading": "Rust scripts and native Rust",
-          "blocks": [
-            {
-              "type": "p",
-              "text": "Across eight Rust programs, the development plugin ran the timed work 4.71× as fast as the earlier plugin on the same CLI. Optimized native Rust ran the work 13.54× as fast as the preview. These are geometric means of per-program median speed ratios."
-            },
-            {
-              "type": "table",
-              "caption": "Work time in milliseconds · Windows 11 x64 · Ryzen 9 9950X3D · 15 December 2026",
-              "head": [
-                "Program",
-                "v0.0.49",
-                "Earlier plugin",
-                "Preview",
-                "Native Rust"
-              ],
-              "rows": [
-                [
-                  "Integer recurrence",
-                  "29.584",
-                  "29.397",
-                  "5.595",
-                  "2.422"
-                ],
-                [
-                  "Fibonacci (30)",
-                  "9.421",
-                  "9.833",
-                  "5.843",
-                  "1.509"
-                ],
-                [
-                  "Mandelbrot",
-                  "8.406",
-                  "8.666",
-                  "4.473",
-                  "0.402"
-                ],
-                [
-                  "Vector indexing",
-                  "35.772",
-                  "34.685",
-                  "4.917",
-                  "0.508"
-                ],
-                [
-                  "Prime sieve",
-                  "11.170",
-                  "11.401",
-                  "3.164",
-                  "0.107"
-                ],
-                [
-                  "Histogram",
-                  "47.253",
-                  "51.071",
-                  "6.409",
-                  "0.216"
-                ],
-                [
-                  "Word count",
-                  "35.508",
-                  "38.114",
-                  "5.529",
-                  "0.283"
-                ],
-                [
-                  "Rolling sum",
-                  "29.064",
-                  "29.046",
-                  "2.864",
-                  "0.042"
-                ]
-              ]
-            },
-            {
-              "type": "p",
-              "text": "All five configurations ran the same source with identical arguments and matching output. The table shows medians of 20 fresh processes per program after one untimed check with a smaller input. Launch order rotated each round. ZIPP’s disk cache was disabled. All five configurations used the same eight logical processors and Windows Above Normal priority to reduce interference from other work. Background load varied during this run, so small differences may be noise."
-            },
-            {
-              "type": "p",
-              "text": "[Work time](/?bench=rust&build=preview&measure=work#benchmarks) starts after argument parsing and includes any JIT compilation inside the function. [Whole process](/?bench=rust&build=preview&measure=wall#benchmarks) includes startup, output and exit. ZIPP reads source on each launch. Native Rust runs an executable built once with `rustc 1.92.0 --edition=2021 -C opt-level=3`. The chart lists that separate build time alongside each program."
-            },
-            {
-              "type": "p",
-              "text": "A separate program that prints `ok` and exits took 58.49 ms with the earlier plugin, 29.96 ms in the preview and 11.81 ms as a native executable. This check is excluded from the averages."
-            },
-            {
-              "type": "p",
-              "text": "The raw data also includes an intermediate plugin build labelled `prior`. Use the [v0.0.49 view](/?bench=rust&build=release#benchmarks) to compare the published CLI and plugin with native Rust. The preview precompiles the bundled runtime, which increases the native plugin size. The browser playground still runs v0.0.49."
-            }
-          ]
-        },
-        {
           "id": "runtimes",
-          "heading": "ZIPP v0.0.49 against other runtimes",
+          "heading": "ZIPP v0.0.50 against other runtimes",
           "blocks": [
             {
               "type": "p",
-              "text": "These results use the [published Windows CLI and plugins](/releases/). Each JavaScript engine ran each script in five fresh processes. PHP and Python used six. The table uses the same speed scale as the [development preview](#preview)."
+              "text": "**Higher is faster.** At 2×, ZIPP took half the time. Each score is the geometric mean of the per-script median speed ratios. Every script counts equally, and a win means ZIPP had the lower median."
             },
             {
+              "results": true,
               "type": "table",
-              "caption": "Windows 11 x86-64 · Ryzen 9 9950X3D · 14 December 2026",
+              "caption": "Windows 11 x86-64 · AMD Ryzen 9 9950X3D · 15 December 2026",
               "head": [
                 "Language",
                 "Reference",
@@ -2406,73 +2208,674 @@
                   "JavaScript",
                   "Node.js 24.19.0",
                   "[Whole process](/?bench=javascript&build=release&vs=node#benchmarks)",
-                  "1.96×",
+                  "2.08×",
                   "13 of 13"
                 ],
                 [
                   "JavaScript",
                   "Bun 1.3.14",
                   "[Whole process](/?bench=javascript&build=release&vs=bun#benchmarks)",
-                  "2.17×",
-                  "11 of 13"
+                  "2.33×",
+                  "13 of 13"
                 ],
                 [
                   "JavaScript",
                   "Deno 2.6.10",
                   "[Whole process](/?bench=javascript&build=release&vs=deno#benchmarks)",
-                  "1.98×",
-                  "12 of 13"
+                  "2.18×",
+                  "13 of 13"
                 ],
                 [
                   "JavaScript",
                   "Bellard’s QuickJS 2026-06-04",
                   "[Whole process](/?bench=javascript&build=release&vs=quickjs#benchmarks)",
-                  "13.44×",
+                  "13.32×",
                   "13 of 13"
                 ],
                 [
                   "PHP",
                   "PHP 8.4.15",
                   "[Work time](/?bench=php&build=release&measure=work#benchmarks)",
-                  "0.45×",
-                  "1 of 4"
+                  "4.65×",
+                  "4 of 4"
                 ],
                 [
                   "PHP",
                   "PHP 8.4.15",
                   "[Whole process](/?bench=php&build=release&measure=wall#benchmarks)",
-                  "0.50×",
-                  "1 of 4"
+                  "2.73×",
+                  "4 of 4"
                 ],
                 [
                   "Python",
                   "CPython 3.13.14",
                   "[Work time](/?bench=python&build=release&measure=work#benchmarks)",
+                  "2.36×",
+                  "34 of 36"
+                ],
+                [
+                  "Python",
+                  "CPython 3.13.14",
+                  "[Whole process](/?bench=python&build=release&measure=wall#benchmarks)",
+                  "1.28×",
+                  "34 of 36"
+                ]
+              ]
+            },
+            {
+              "type": "p",
+              "text": "The [ten main JavaScript workloads](/?bench=javascript&build=release&workload=main#benchmarks) put ZIPP at 1.56× the speed of Node.js. The 13-script result includes three additional diagnostics. The [property access diagnostic](/?bench=javascript&build=release&workload=property-ic-shapes#benchmarks) alone measured 23.05× Node.js speed. Each engine ran each script in six fresh processes. QuickJS used its interpreter."
+            },
+            {
+              "type": "p",
+              "text": "PHP and Python ran each script 12 times per engine. **Work time** includes any JIT compilation during the timed function. **Whole process** also covers startup, imports, output and exit. PHP CLI ran with `php -n` and Xdebug, OPcache and JIT off. Python includes 30 microbenchmarks and six larger programs. The eight Torch scripts are excluded."
+            },
+            {
+              "type": "p",
+              "text": "ZIPP led PHP on all four scripts. CPython had the lower median for list appends and string methods in the timed work, and for string methods and calls through `super()` in whole-process time. See the [Python breakdown](/python/#python-performance-on-windows) and the separate [startup check](#startup)."
+            },
+            {
+              "type": "p",
+              "text": "Both [published releases](/releases/) ran in the same sessions with the same eight logical processors. The runner varied launch order, disabled ZIPP’s disk cache and checked that outputs matched after normalising line endings. These tests used a shared desktop. Small differences can change on another run. [See v0.0.49 on the same tests](#runtimes-previous)."
+            }
+          ]
+        },
+        {
+          "id": "v0-0-50",
+          "heading": "Web applications · 100 warm calls",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Node.js 24.19.0 had the lowest median for every [first call](/?bench=apps&build=release&measure=first#benchmarks) and [warm call](/?bench=apps&build=release&measure=warm#benchmarks). Including startup, imports and exit, ZIPP v0.0.50 finished LinkeDOM in 20.83% less time than Node. Node finished Defuddle and WebforAI sooner."
+            },
+            {
+              "results": true,
+              "type": "table",
+              "caption": "Median time in milliseconds · lower is faster",
+              "head": [
+                "App",
+                "Measure",
+                "v0.0.49",
+                "v0.0.50",
+                "Node.js"
+              ],
+              "rows": [
+                [
+                  "LinkeDOM",
+                  "First call",
+                  "11.222",
+                  "11.595",
+                  "8.440"
+                ],
+                [
+                  "LinkeDOM",
+                  "Warm call",
+                  "1.410",
+                  "1.391",
+                  "1.215"
+                ],
+                [
+                  "LinkeDOM",
+                  "Whole process",
+                  "506.216",
+                  "497.986",
+                  "629.032"
+                ],
+                [
+                  "Defuddle",
+                  "First call",
+                  "138.897",
+                  "120.865",
+                  "113.189"
+                ],
+                [
+                  "Defuddle",
+                  "Warm call",
+                  "39.533",
+                  "38.105",
+                  "29.500"
+                ],
+                [
+                  "Defuddle",
+                  "Whole process",
+                  "4,654.095",
+                  "4,448.363",
+                  "3,750.990"
+                ],
+                [
+                  "WebforAI",
+                  "First call",
+                  "254.090",
+                  "194.983",
+                  "151.636"
+                ],
+                [
+                  "WebforAI",
+                  "Warm call",
+                  "64.492",
+                  "57.394",
+                  "41.670"
+                ],
+                [
+                  "WebforAI",
+                  "Whole process",
+                  "7,672.397",
+                  "6,967.246",
+                  "5,350.090"
+                ]
+              ]
+            },
+            {
+              "type": "p",
+              "text": "All three warm calls took less time in v0.0.50 than in v0.0.49. WebforAI improved the most, from 64.49 to 57.39 ms per call. LinkeDOM’s first call took 3.32% longer. Small differences may reflect run-to-run variation."
+            },
+            {
+              "type": "p",
+              "text": "The [suite](https://github.com/f2i-com/zipp.org/tree/v0.0.50/bench/apps) parses the same article with LinkeDOM, extracts it with Defuddle and converts it with WebforAI. Each of six fresh processes per app imported all packages, ran one first call and then repeated the work 100 times. The warm figure is the median of six within-process medians. The [whole process](/?bench=apps&build=release&measure=wall#benchmarks) includes all 101 calls. All outputs matched. [Inspect the raw timings](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.50-apps.json)."
+            }
+          ]
+        },
+        {
+          "id": "rust-native",
+          "heading": "Rust scripts and native Rust",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "ZIPP v0.0.50 ran the timed work 4.66× as fast as v0.0.49, or 2.84× as fast [including startup](/?bench=rust&build=release&measure=wall#benchmarks). Native Rust led on every program and ran the timed work 12.52× as fast as v0.0.50. These are geometric means across eight programs."
+            },
+            {
+              "results": true,
+              "type": "table",
+              "caption": "Median work time in milliseconds · lower is faster",
+              "head": [
+                "Program",
+                "v0.0.49",
+                "v0.0.50",
+                "Native Rust"
+              ],
+              "rows": [
+                [
+                  "Integer recurrence",
+                  "42.803",
+                  "6.990",
+                  "2.500"
+                ],
+                [
+                  "Fibonacci (30)",
+                  "13.224",
+                  "9.622",
+                  "2.086"
+                ],
+                [
+                  "Mandelbrot",
+                  "9.337",
+                  "5.624",
+                  "0.417"
+                ],
+                [
+                  "Vector indexing",
+                  "29.154",
+                  "4.527",
+                  "0.392"
+                ],
+                [
+                  "Prime sieve",
+                  "9.583",
+                  "2.966",
+                  "0.079"
+                ],
+                [
+                  "Histogram",
+                  "40.509",
+                  "4.220",
+                  "0.235"
+                ],
+                [
+                  "Word count",
+                  "27.784",
+                  "3.110",
+                  "0.353"
+                ],
+                [
+                  "Rolling sum",
+                  "21.896",
+                  "2.438",
+                  "0.048"
+                ]
+              ]
+            },
+            {
+              "type": "p",
+              "text": "Each engine ran the same source and arguments in 21 fresh processes per program, after an untimed check with a smaller input. Launch order rotated each round and outputs matched. [Work time](/?bench=rust&build=release&measure=work#benchmarks) starts after argument parsing and includes any JIT compilation inside the function."
+            },
+            {
+              "type": "p",
+              "text": "ZIPP reads each script at launch. Native Rust runs an executable built once with `rustc 1.92.0 --edition=2021 -C opt-level=3`. The chart lists that build time separately. A program that just prints `ok` took 41.42 ms in v0.0.49, 17.04 ms in v0.0.50 and 6.01 ms in native Rust. The averages exclude this check. [Inspect the Rust measurements](https://github.com/f2i-com/zipp.org/blob/main/bench/rust/0.0.50-windows.json)."
+            }
+          ]
+        },
+        {
+          "id": "startup",
+          "heading": "Starting a short script",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Each [PHP](/?bench=php&build=release#benchmarks) and [Python](/?bench=python&build=release#benchmarks) script prints `ok` and exits. This measures the whole process, including the time to read a file, prepare its runtime and print the result. Each launch order ran six times."
+            },
+            {
+              "results": true,
+              "type": "table",
+              "caption": "Median milliseconds across 36 launches per engine",
+              "head": [
+                "Language",
+                "v0.0.49",
+                "v0.0.50",
+                "Reference"
+              ],
+              "rows": [
+                [
+                  "PHP",
+                  "75.444",
+                  "32.364",
+                  "37.522"
+                ],
+                [
+                  "Python",
+                  "250.065",
+                  "63.807",
+                  "73.492"
+                ]
+              ]
+            },
+            {
+              "type": "p",
+              "text": "The reference column uses PHP 8.4.15 CLI with `-n` and CPython 3.13.14. Python ran from a directory containing only the script. We exclude these [launch checks](https://github.com/f2i-com/zipp.org/blob/main/bench/homepage/0.0.50-startup.json) from the suite averages."
+            }
+          ]
+        },
+        {
+          "id": "wasm-downloads",
+          "heading": "WebAssembly download sizes",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "The [release files](/releases/) include both raw and Brotli-compressed modules. Compared with v0.0.49, Full grew by 855 bytes after compression and Lite shrank by 135 bytes. Python base saves 376,298 compressed bytes if you do not load Torch."
+            },
+            {
+              "results": true,
+              "type": "table",
+              "caption": "Brotli-compressed files · bytes",
+              "head": [
+                "Module",
+                "v0.0.49",
+                "v0.0.50",
+                "Change"
+              ],
+              "rows": [
+                [
+                  "Full",
+                  "1,242,528",
+                  "1,243,383",
+                  "+855"
+                ],
+                [
+                  "Lite",
+                  "786,666",
+                  "786,531",
+                  "−135"
+                ],
+                [
+                  "TypeScript",
+                  "1,324,316",
+                  "1,325,017",
+                  "+701"
+                ],
+                [
+                  "PHP",
+                  "1,559,774",
+                  "1,564,636",
+                  "+4,862"
+                ],
+                [
+                  "Python",
+                  "2,198,615",
+                  "2,220,801",
+                  "+22,186"
+                ],
+                [
+                  "Python base",
+                  "1,822,993",
+                  "1,844,503",
+                  "+21,510"
+                ],
+                [
+                  "Torch",
+                  "403,265",
+                  "403,436",
+                  "+171"
+                ],
+                [
+                  "Rust",
+                  "1,442,167",
+                  "1,449,082",
+                  "+6,915"
+                ]
+              ]
+            },
+            {
+              "results": true,
+              "type": "table",
+              "caption": "Uncompressed files · bytes",
+              "head": [
+                "Module",
+                "v0.0.49",
+                "v0.0.50",
+                "Change"
+              ],
+              "rows": [
+                [
+                  "Full",
+                  "4,301,317",
+                  "4,302,764",
+                  "+1,447"
+                ],
+                [
+                  "Lite",
+                  "2,582,607",
+                  "2,582,881",
+                  "+274"
+                ],
+                [
+                  "TypeScript",
+                  "4,652,000",
+                  "4,653,429",
+                  "+1,429"
+                ],
+                [
+                  "PHP",
+                  "5,784,600",
+                  "5,801,940",
+                  "+17,340"
+                ],
+                [
+                  "Python",
+                  "8,995,928",
+                  "9,081,690",
+                  "+85,762"
+                ],
+                [
+                  "Python base",
+                  "6,973,844",
+                  "7,059,718",
+                  "+85,874"
+                ],
+                [
+                  "Torch",
+                  "2,163,109",
+                  "2,163,109",
+                  "0"
+                ],
+                [
+                  "Rust",
+                  "5,279,560",
+                  "5,305,232",
+                  "+25,672"
+                ]
+              ]
+            },
+            {
+              "type": "p",
+              "text": "The [playground](/playground/) also uses split engines with separate JavaScript bindings. Its network transfer depends on the assets in the browser cache. See [builds and sizes](/wasm/#build-and-size) to choose an engine."
+            }
+          ]
+        },
+        {
+          "id": "runtimes-previous",
+          "heading": "ZIPP v0.0.49 on the same tests",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "These are new measurements of the previous download, taken alongside [v0.0.50](#runtimes). Each score compares v0.0.49 with the reference engine named on that row."
+            },
+            {
+              "results": true,
+              "type": "table",
+              "caption": "Windows 11 x86-64 · AMD Ryzen 9 9950X3D · 15 December 2026",
+              "head": [
+                "Language",
+                "Reference",
+                "Measure",
+                "ZIPP speed",
+                "ZIPP wins"
+              ],
+              "rows": [
+                [
+                  "JavaScript",
+                  "Node.js 24.19.0",
+                  "[Whole process](/?bench=javascript&build=previous&vs=node#benchmarks)",
+                  "1.98×",
+                  "13 of 13"
+                ],
+                [
+                  "JavaScript",
+                  "Bun 1.3.14",
+                  "[Whole process](/?bench=javascript&build=previous&vs=bun#benchmarks)",
+                  "2.23×",
+                  "12 of 13"
+                ],
+                [
+                  "JavaScript",
+                  "Deno 2.6.10",
+                  "[Whole process](/?bench=javascript&build=previous&vs=deno#benchmarks)",
+                  "2.08×",
+                  "12 of 13"
+                ],
+                [
+                  "JavaScript",
+                  "Bellard’s QuickJS 2026-06-04",
+                  "[Whole process](/?bench=javascript&build=previous&vs=quickjs#benchmarks)",
+                  "12.73×",
+                  "13 of 13"
+                ],
+                [
+                  "PHP",
+                  "PHP 8.4.15",
+                  "[Work time](/?bench=php&build=previous&measure=work#benchmarks)",
+                  "0.41×",
+                  "1 of 4"
+                ],
+                [
+                  "PHP",
+                  "PHP 8.4.15",
+                  "[Whole process](/?bench=php&build=previous&measure=wall#benchmarks)",
+                  "0.45×",
+                  "1 of 4"
+                ],
+                [
+                  "Python",
+                  "CPython 3.13.14",
+                  "[Work time](/?bench=python&build=previous&measure=work#benchmarks)",
                   "0.13×",
                   "0 of 36"
                 ],
                 [
                   "Python",
                   "CPython 3.13.14",
-                  "[Whole process](/?bench=python&build=release&measure=wall#benchmarks)",
-                  "0.22×",
+                  "[Whole process](/?bench=python&build=previous&measure=wall#benchmarks)",
+                  "0.24×",
                   "0 of 36"
                 ]
               ]
             },
             {
               "type": "p",
-              "text": "In the [release JavaScript chart](/?bench=javascript&build=release#benchmarks), the three diagnostics bring the speed relative to Node.js up to 1.96× from 1.39× on the [ten main workloads](/?bench=javascript&build=release&workload=main#benchmarks). The [PHP](/?bench=php&build=release#benchmarks) and [Python](/?bench=python&build=release#benchmarks) results reflect the plugins shipped in v0.0.49."
+              "text": "Across the 13 JavaScript scripts, v0.0.50 ran at 1.05× the speed of v0.0.49. Eight scripts took less time. The promise chain, class prototype test, large JSON script and both polymorphic object tests took longer."
+            },
+            {
+              "type": "p",
+              "text": "For the same timed work, v0.0.50 ran at 11.44× the speed of v0.0.49 on PHP and 17.72× on Python."
+            },
+            {
+              "type": "p",
+              "text": "Check the [measurement method](https://github.com/f2i-com/zipp.org/blob/main/bench/homepage/README.md) and raw results for [JavaScript](https://github.com/f2i-com/zipp.org/blob/main/bench/homepage/0.0.50-javascript.json), [PHP](https://github.com/f2i-com/zipp.org/blob/main/bench/homepage/0.0.50-php.json) and [Python](https://github.com/f2i-com/zipp.org/blob/main/bench/homepage/0.0.50-python.json)."
             }
           ]
         },
         {
-          "heading": "Applications · v0.0.49 release",
+          "id": "release-sweep",
+          "heading": "558 cases across both releases",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "We ran four matched pairs per case using the published v0.0.49 and v0.0.50 builds. The median percentage change in time favoured v0.0.50 in **316 cases** and v0.0.49 in **242**. Each case counts once regardless of its duration."
+            },
+            {
+              "results": true,
+              "type": "table",
+              "caption": "v0.0.50 compared with v0.0.49 · counts of cases",
+              "head": [
+                "Suite",
+                "Cases",
+                "Faster",
+                "Slower",
+                "Flagged"
+              ],
+              "rows": [
+                [
+                  "Full Wasm",
+                  "145",
+                  "74",
+                  "71",
+                  "39"
+                ],
+                [
+                  "Lite Wasm",
+                  "143",
+                  "65",
+                  "78",
+                  "41"
+                ],
+                [
+                  "Native JS and TS",
+                  "147",
+                  "67",
+                  "80",
+                  "59"
+                ],
+                [
+                  "JS interpreter",
+                  "35",
+                  "22",
+                  "13",
+                  "7"
+                ],
+                [
+                  "Python JIT",
+                  "44",
+                  "44",
+                  "0",
+                  "0"
+                ],
+                [
+                  "Python interpreter",
+                  "44",
+                  "44",
+                  "0",
+                  "0"
+                ],
+                [
+                  "All suites",
+                  "558",
+                  "316",
+                  "242",
+                  "146"
+                ]
+              ]
+            },
+            {
+              "type": "p",
+              "text": "Of the 242 slower cases, **146** took at least 1% longer by median paired change and were slower in at least three of four pairs. These flags identify cases to retest. They do not establish statistical significance. Some tests overlapped on separate cores of a busy desktop."
+            },
+            {
+              "type": "p",
+              "text": "The [runtime charts](#runtimes) use separate runs with more repetitions and compare each engine’s median time. The Python rows here cover 44 scripts in each execution mode, including eight Torch workloads. The [earlier v0.0.49 review](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.49.md#local-comparison-before-release) used local builds and a different number of pairs."
+            },
+            {
+              "type": "p",
+              "text": "[Release report](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.50.md) · [558 case summaries](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.50.csv) · [2,232 individual pairs](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.50-pairs.csv)"
+            }
+          ]
+        },
+        {
+          "id": "peak-memory",
+          "heading": "Peak memory in the native CLI",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Each process created and retained 250,000 JavaScript objects. Windows reported a lower median peak working set for v0.0.50 at every object size tested. The median reduction across paired runs ranged from 3.69 to 7.21 MiB."
+            },
+            {
+              "results": true,
+              "type": "table",
+              "caption": "Peak working set · MiB · six runs per release",
+              "head": [
+                "Keys per object",
+                "v0.0.49",
+                "v0.0.50",
+                "Paired change"
+              ],
+              "rows": [
+                [
+                  "0",
+                  "94.78",
+                  "88.80",
+                  "−5.69"
+                ],
+                [
+                  "1",
+                  "93.46",
+                  "86.15",
+                  "−7.21"
+                ],
+                [
+                  "2",
+                  "93.27",
+                  "88.34",
+                  "−3.69"
+                ],
+                [
+                  "4",
+                  "96.14",
+                  "91.06",
+                  "−4.10"
+                ],
+                [
+                  "5",
+                  "94.55",
+                  "87.86",
+                  "−6.69"
+                ],
+                [
+                  "12",
+                  "107.37",
+                  "102.41",
+                  "−3.70"
+                ]
+              ]
+            },
+            {
+              "type": "p",
+              "text": "The first two figures are the median peaks for each release. The final column takes the median of the six paired differences, so it can differ from subtracting those two figures. This [memory test](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.50-rss.json) measures the whole native process, including memory outside the JavaScript heap."
+            }
+          ]
+        },
+        {
+          "heading": "Earlier app comparison · v0.0.49",
           "id": "v0-0-49",
           "blocks": [
             {
               "type": "p",
-              "text": "The [application suite](https://github.com/f2i-com/zipp.org/tree/v0.0.49/bench/apps) parses the same article with LinkeDOM, extracts it with Defuddle and converts it with WebforAI. All three apps produced matching output."
+              "text": "This earlier run compared v0.0.49 with v0.0.48 on 14 December. Use the [paired v0.0.50 run](#v0-0-50) above to compare the latest releases. Timings for the same binary can vary between sessions."
             },
             {
               "type": "table",
@@ -2566,89 +2969,14 @@
             },
             {
               "type": "p",
-              "text": "Node.js led on first and warm calls. ZIPP finished the LinkeDOM process in 17.12% less time than Node. Node finished Defuddle and WebforAI sooner. [Switch between measurements](/?bench=apps&build=release#benchmarks) or [inspect the raw timings](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.49-apps.json)."
+              "text": "Node.js led on first and warm calls. ZIPP finished the LinkeDOM process in 17.12% less time than Node. Node finished Defuddle and WebforAI sooner. See the [v0.0.49 report](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.49.md) or [inspect the raw timings](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.49-apps.json)."
             }
-          ]
-        },
-        {
-          "heading": "WebAssembly downloads",
-          "blocks": [
-            {
-              "type": "table",
-              "caption": "Published JavaScript modules in bytes",
-              "head": [
-                "Engine",
-                "v0.0.48",
-                "v0.0.49",
-                "Change",
-                "v0.0.49 Brotli"
-              ],
-              "rows": [
-                [
-                  "Full",
-                  "4,912,566",
-                  "4,301,317",
-                  "−12.44%",
-                  "1,242,528"
-                ],
-                [
-                  "Lite",
-                  "2,875,012",
-                  "2,582,607",
-                  "−10.17%",
-                  "786,666"
-                ]
-              ]
-            },
-            {
-              "type": "p",
-              "text": "The [release page](/releases/) lists the sizes of every module. In a separate [local review](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.49.md#local-comparison-before-release), 534 of 558 execution cases took less time than the v0.0.48 source build. The remaining 24 had higher medians."
-            }
-          ]
-        },
-        {
-          "heading": "Historical baseline · v0.0.40",
-          "blocks": [
-            {
-              "type": "stats",
-              "items": [
-                {
-                  "value": "0.583×",
-                  "label": "Zipp/Node, all 30 rows, geometric mean",
-                  "note": "normal 13 0.532×, hostile 17 0.624×"
-                },
-                {
-                  "value": "0.461×",
-                  "label": "Zipp/Bun, all 30 rows",
-                  "note": "normal 0.457×, hostile 0.464×"
-                },
-                {
-                  "value": "0.389×",
-                  "label": "Zipp/Deno, all 30 rows",
-                  "note": "normal 0.445×, hostile 0.351×"
-                },
-                {
-                  "value": "29 / 30",
-                  "label": "Rows where Zipp's median beats Node's",
-                  "note": "1 row is slower (allocation-survival); listed below"
-                }
-              ]
-            },
-            {
-              "type": "p",
-              "text": "Capture: 24 November 2026, the 0.0.40 engine as a clean profile-guided-optimization build recorded as `zipp 0.0.40` from source `0cd3eab8` (the release tag). Native Windows x86-64, four engines, 15 repetitions per row, exact byte-for-byte output on every observation, and both artifacts record `publishable:true`. Every engine runs with its production JIT; [Interpreter versus interpreter](#interpreter-versus-interpreter) compares Zipp's interpreter with QuickJS (0.430×, 30/30) and the JIT-off modes, and [Python versus CPython](#python-versus-cpython) its Python frontend (0.626× CPython 3.13, 26/36 wins). The all-30 figures weight the 30 rows equally, `exp((13 ln G13 + 17 ln G17) / 30)` of the two suites' geometric means, whose intervals are given with each suite. The downloaded release binary (`zipp-0.0.40-windows-x86_64-portable.exe`) runs the normal 13 rows at 0.533× Node ([0.530, 0.538]); a paired A/B against the canonical PGO build measures 0.997×."
-            },
-            {
-              "type": "callout",
-              "tone": "warning",
-              "title": "One row left to beat Node everywhere",
-              "text": "The stated goal is to be faster than Node, Bun and Deno on every maintained row with exact output. Zipp 0.0.40 beats Node on all 13 normal rows and 16 of 17 hostile rows (up from 25/30 in v0.0.31), leaving one Node gap (`allocation-survival` at 1.141×, down from 1.344×); see Where Zipp loses."
-            }
-          ]
+          ],
+          "archiveTitle": "Earlier measurements"
         },
         {
           "id": "v0-0-44-highlights",
-          "heading": "Release v0.0.44: real-world apps, 4-way interpreter vs V8 --jitless, and PGO+PGSO",
+          "heading": "Applications and interpreters · v0.0.44",
           "blocks": [
             {
               "type": "p",
@@ -2737,8 +3065,54 @@
           ]
         },
         {
+          "heading": "Historical baseline · v0.0.40",
+          "blocks": [
+            {
+              "type": "callout",
+              "title": "How to read the older tables",
+              "text": "From this point the historical tables report ZIPP time divided by reference time. A lower ratio means a faster run. The [current charts](#runtimes) use the inverse, so a higher score means a faster run.",
+              "tone": "note"
+            },
+            {
+              "type": "stats",
+              "items": [
+                {
+                  "value": "0.583×",
+                  "label": "Zipp/Node, all 30 rows, geometric mean",
+                  "note": "normal 13 0.532×, hostile 17 0.624×"
+                },
+                {
+                  "value": "0.461×",
+                  "label": "Zipp/Bun, all 30 rows",
+                  "note": "normal 0.457×, hostile 0.464×"
+                },
+                {
+                  "value": "0.389×",
+                  "label": "Zipp/Deno, all 30 rows",
+                  "note": "normal 0.445×, hostile 0.351×"
+                },
+                {
+                  "value": "29 / 30",
+                  "label": "Rows where Zipp's median beats Node's",
+                  "note": "1 row is slower (allocation-survival); listed below"
+                }
+              ]
+            },
+            {
+              "type": "p",
+              "text": "Capture: 24 November 2026, the 0.0.40 engine as a clean profile-guided-optimization build recorded as `zipp 0.0.40` from source `0cd3eab8` (the release tag). Native Windows x86-64, four engines, 15 repetitions per row, exact byte-for-byte output on every observation, and both artifacts record `publishable:true`. Every engine runs with its production JIT; [Interpreter versus interpreter](#interpreter-versus-interpreter) compares Zipp's interpreter with QuickJS (0.430×, 30/30) and the JIT-off modes, and [Python versus CPython](#python-versus-cpython) its Python frontend (0.626× CPython 3.13, 26/36 wins). The all-30 figures weight the 30 rows equally, `exp((13 ln G13 + 17 ln G17) / 30)` of the two suites' geometric means, whose intervals are given with each suite. The downloaded release binary (`zipp-0.0.40-windows-x86_64-portable.exe`) runs the normal 13 rows at 0.533× Node ([0.530, 0.538]); a paired A/B against the canonical PGO build measures 0.997×."
+            },
+            {
+              "type": "callout",
+              "tone": "warning",
+              "title": "One row left to beat Node everywhere",
+              "text": "The stated goal is to be faster than Node, Bun and Deno on every maintained row with exact output. Zipp 0.0.40 beats Node on all 13 normal rows and 16 of 17 hostile rows (up from 25/30 in v0.0.31), leaving one Node gap (`allocation-survival` at 1.141×, down from 1.344×); see Where Zipp loses."
+            }
+          ]
+        },
+        {
           "id": "v0-0-40-highlights",
-          "heading": "Real-world applications & extra suites in v0.0.40",
+          "heading": "Applications · v0.0.40",
           "blocks": [
             {
               "type": "p",
@@ -2844,7 +3218,7 @@
           ]
         },
         {
-          "heading": "Methodology",
+          "heading": "Methodology · v0.0.40",
           "blocks": [
             {
               "type": "ul",
@@ -2899,10 +3273,11 @@
                 ]
               ]
             }
-          ]
+          ],
+          "id": "methodology"
         },
         {
-          "heading": "Startup",
+          "heading": "Startup · v0.0.40",
           "blocks": [
             {
               "type": "p",
@@ -2937,7 +3312,7 @@
           ]
         },
         {
-          "heading": "Normal suite: 13 rows",
+          "heading": "Normal suite · v0.0.40",
           "blocks": [
             {
               "type": "p",
@@ -3119,10 +3494,11 @@
               "type": "p",
               "text": "Note what `parse-large-js` measures: a hand-written userland tokenizer over two megabytes of synthetic source. It does not benchmark Zipp's own parser. The diagnostic rows isolate the inline-cache cliff at nine receiver shapes and the sparse-array gap-size axes; they are useful for engineering and would flatter the headline, which is why they are excluded from it."
             }
-          ]
+          ],
+          "id": "normal-suite-13-rows"
         },
         {
-          "heading": "Hostile suite: 17 rows",
+          "heading": "Hostile suite · v0.0.40",
           "blocks": [
             {
               "type": "p",
@@ -3198,10 +3574,11 @@
               "type": "p",
               "text": "Ordinary geometric mean 0.624× Node [0.619, 0.630], 0.464× Bun, 0.351× Deno; category-balanced 0.652× Node (up from 0.704× ordinary / 0.738× balanced in v0.0.31, with four hostile rows flipping to beat Node). The suite's aspirational gate (category-balanced at most 1.05×, no category above 1.15×, no row above 1.50×) now passes on all three criteria."
             }
-          ]
+          ],
+          "id": "hostile-suite-17-rows"
         },
         {
-          "heading": "Where Zipp loses",
+          "heading": "Where ZIPP was slower · v0.0.40",
           "blocks": [
             {
               "type": "p",
@@ -3211,10 +3588,11 @@
               "type": "p",
               "text": "Against Bun, Zipp loses `json-large` (1.094×). Against Deno, Zipp loses no row. On the normal suite Bun is the fastest engine on `json-large`; Zipp is fastest on every other normal row."
             }
-          ]
+          ],
+          "id": "where-zipp-loses"
         },
         {
-          "heading": "Interpreter versus interpreter",
+          "heading": "Interpreter comparisons · v0.0.40",
           "id": "interpreter-versus-interpreter",
           "blocks": [
             {
@@ -3608,7 +3986,7 @@
           ]
         },
         {
-          "heading": "Python versus CPython",
+          "heading": "Python versus CPython · v0.0.40",
           "id": "python-versus-cpython",
           "blocks": [
             {
@@ -3992,7 +4370,7 @@
           ]
         },
         {
-          "heading": "WebAssembly and GPU",
+          "heading": "WebAssembly and GPU history",
           "blocks": [
             {
               "type": "p",
@@ -4006,10 +4384,11 @@
               "type": "p",
               "text": "The Python frontend's measurements are in [Python versus CPython](#python-versus-cpython) above. There are no GPU performance numbers at all; the GPU work is validated for correctness only."
             }
-          ]
+          ],
+          "id": "webassembly-and-gpu"
         },
         {
-          "heading": "The 11 September capture, and why it is slower",
+          "heading": "September 2026 results",
           "blocks": [
             {
               "type": "p",
@@ -4085,10 +4464,11 @@
                 }
               ]
             }
-          ]
+          ],
+          "id": "the-11-september-capture-and-why-it-is-slower"
         },
         {
-          "heading": "A release measurement for v0.0.31",
+          "heading": "Release binary · v0.0.31",
           "blocks": [
             {
               "type": "p",
@@ -4188,11 +4568,16 @@
               "type": "p",
               "text": "The geometric mean is 0.757× Node over the ten headline rows [0.753, 0.759] and 0.549× over all 13 [0.546, 0.553]; Zipp's median is below Node's on every row. A paired A/B of the same 13 rows puts the profile-guided build at 0.996× the release build's time [0.991, 1.003] (the two differ in features and build flags as well as in their profiles): the download is within 1% of the canonical figures. The [release](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/release_real13_fcfb1934_2026-10-29.json) and [A/B](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/pgo_ab_real13_fcfb1934_fcfb1934_2026-10-29.json) artifacts hold the observations."
             }
-          ]
+          ],
+          "id": "a-release-measurement-for-v0-0-31"
         },
         {
-          "heading": "Reproduce it",
+          "heading": "Reproducing earlier measurements",
           "blocks": [
+            {
+              "type": "p",
+              "text": "The commands and links below describe the older PGO runs. To repeat the v0.0.50 tests on Windows, use the [published binaries](/releases/) and the [runtime comparison instructions](https://github.com/f2i-com/zipp.org/blob/main/bench/homepage/README.md)."
+            },
             {
               "type": "code",
               "caption": "From the repository root, PowerShell, x64 developer prompt",
@@ -4216,7 +4601,8 @@
                 "[docs/PERF_ROADMAP.md](https://github.com/f2i-com/zipp.org/blob/main/docs/PERF_ROADMAP.md), the checkable roadmap, and the [archived performance ledger](https://github.com/f2i-com/zipp.org/blob/main/docs/archive/PERF_LEDGER-B001-B252.md), 881 KB of experiments including the refuted ones."
               ]
             }
-          ]
+          ],
+          "id": "reproduce-it"
         }
       ],
       "related": [
@@ -4244,7 +4630,7 @@
       "description": "How to embed the Zipp engine in Rust or a browser: compile once, keep the VM alive, call by slot, marshal host values, grant capabilities, and run Python projects.",
       "h1": "Embedding Zipp",
       "breadcrumb": "Embedding",
-      "lede": "Embed ZIPP v0.0.49 in Rust or load a JavaScript engine inside a browser Worker. Compile the script once and keep the VM alive for later calls.",
+      "lede": "Embed ZIPP v0.0.50 in Rust or load a JavaScript engine inside a browser Worker. Compile the script once and keep the VM alive for later calls.",
       "keywords": [
         "embeddable JavaScript engine",
         "embed JavaScript engine in Rust",
@@ -4253,7 +4639,7 @@
         "sandboxed scripting"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "sections": [
         {
           "heading": "The embedding model",
@@ -4266,7 +4652,7 @@
               "type": "code",
               "caption": "Cargo.toml",
               "lang": "toml",
-              "code": "[dependencies]\nzipp-vm = { git = \"https://github.com/f2i-com/zipp.org\", tag = \"v0.0.49\" }"
+              "code": "[dependencies]\nzipp-vm = { git = \"https://github.com/f2i-com/zipp.org\", tag = \"v0.0.50\" }"
             },
             {
               "type": "code",
@@ -4306,7 +4692,7 @@
               "type": "code",
               "caption": "Call a persistent function inside a dedicated Worker",
               "lang": "javascript",
-              "code": "import { loadZipp } from \"./zipp.mjs\";\n\nconst { Engine } = await loadZipp(\"./zipp-0.0.49-javascript.wasm\");\nconst engine = new Engine();\ntry {\n  engine.setInstructionBudget(500_000);\n  engine.initScript(\"let total = 0; function add(n) { total += n; return total; }\");\n  console.log(engine.callFunction(\"add\", [21])); // 21\n  console.log(engine.callFunction(\"add\", [21])); // 42\n} finally {\n  engine.dispose();\n}"
+              "code": "import { loadZipp } from \"./zipp.mjs\";\n\nconst { Engine } = await loadZipp(\"./zipp-0.0.50-javascript.wasm\");\nconst engine = new Engine();\ntry {\n  engine.setInstructionBudget(500_000);\n  engine.initScript(\"let total = 0; function add(n) { total += n; return total; }\");\n  console.log(engine.callFunction(\"add\", [21])); // 21\n  console.log(engine.callFunction(\"add\", [21])); // 42\n} finally {\n  engine.dispose();\n  engine.free();\n}"
             },
             {
               "type": "p",
@@ -4314,7 +4700,7 @@
             },
             {
               "type": "p",
-              "text": "Take `zipp.mjs` from the [v0.0.49 embed kit](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-wasm-embed-kit.zip) and a module from the [matching release](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49). For guest scripts with a wall deadline, use [the loader’s sandbox API](/wasm/#from-0-0-26). Try switching permissions in the [sandbox playground](/sandbox/playground/)."
+              "text": "Take `zipp.mjs` from the [v0.0.50 embed kit](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-wasm-embed-kit.zip) and a module from the [matching release](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50). For guest scripts with a wall deadline, use [the loader’s sandbox API](/wasm/#from-0-0-26). Try switching permissions in the [sandbox playground](/sandbox/playground/)."
             }
           ]
         },
@@ -4323,7 +4709,7 @@
           "blocks": [
             {
               "type": "code",
-              "caption": "CLI examples for v0.0.49",
+              "caption": "CLI examples for v0.0.50",
               "lang": "text",
               "code": "zipp --version --json\nzipp --strict-plugins plugin list\nzipp js examples/hello.js\nzipp ts examples/ts/demo.ts\nzipp py examples/python/project/main.py\nzipp php -r 'echo 6 * 7;'\nzipp rs --test examples/rust/hello.rs\nzipp lua examples/lua/demo.lua"
             },
@@ -4398,7 +4784,7 @@
         "capability-based scripting"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "sections": [
         {
           "heading": "Three profiles",
@@ -4437,7 +4823,7 @@
               "type": "callout",
               "tone": "note",
               "title": "Choosing a native executable",
-              "text": "The ordinary CLI’s `zipp sandbox` command supervises a script, but the executable still contains native JIT code. For compile-time exclusions, build [the separate v0.0.49 runner](https://github.com/f2i-com/zipp.org/tree/v0.0.49/crates/zipp-sandbox) and use `zipp-sandbox`."
+              "text": "The ordinary CLI’s `zipp sandbox` command supervises a script, but the executable still contains native JIT code. For compile-time exclusions, build [the separate v0.0.50 runner](https://github.com/f2i-com/zipp.org/tree/v0.0.50/crates/zipp-sandbox) and use `zipp-sandbox`."
             }
           ]
         },
@@ -4455,7 +4841,7 @@
           "blocks": [
             {
               "type": "p",
-              "text": "The [sandbox playground](/sandbox/playground/) uses the v0.0.49 JavaScript engine and `zipp.mjs`. Try a storage read with permission off, then grant storage and rerun it. The controls also cover files, network, host functions, steps and wall time. The [embedding guide](/embedding/) shows how to load the same engine."
+              "text": "The [sandbox playground](/sandbox/playground/) uses the v0.0.50 JavaScript engine and `zipp.mjs`. Try a storage read with permission off, then grant storage and rerun it. The controls also cover files, network, host functions, steps and wall time. The [embedding guide](/embedding/) shows how to load the same engine."
             }
           ]
         },
@@ -4490,7 +4876,7 @@
             },
             {
               "type": "p",
-              "text": "Try two real FormLogic apps — **Kiln & Wheel Pottery Studio** (HTML/JS + PHP 8 PDO + SQLite 3) and **BrewDesk Café Ops** (Slim 4 + PHP 8 + SQLite 3) — live inside SoftN containers on ZIPP v0.0.49 WASM in the [FormLogic × SoftN container demo](/container-demo/), complete with an inspector showing the bundle manifest, PHP source, SQLite schema, and bridge events."
+              "text": "Try two real FormLogic apps — **Kiln & Wheel Pottery Studio** (HTML/JS + PHP 8 PDO + SQLite 3) and **BrewDesk Café Ops** (Slim 4 + PHP 8 + SQLite 3) — live inside SoftN containers on ZIPP v0.0.50 WASM in the [FormLogic × SoftN container demo](/container-demo/), complete with an inspector showing the bundle manifest, PHP source, SQLite schema, and bridge events."
             }
           ]
         },
@@ -4595,11 +4981,11 @@
     },
     {
       "slug": "comparisons",
-      "title": "Zipp vs QuickJS, Boa, Hermes and V8: JavaScript Engines Compared",
-      "description": "A fair comparison of Zipp with QuickJS, Boa, Hermes, V8 and JavaScriptCore: architecture, size, JIT, Test262, WebAssembly, Python, and where each is the better choice.",
+      "title": "ZIPP v0.0.50 vs QuickJS, Boa, Hermes and V8",
+      "description": "Compare the JavaScript engines behind ZIPP, Node.js, Deno and Bun with QuickJS, Boa and Hermes. See how they run code, which languages they support and how they perform.",
       "h1": "Zipp compared with other JavaScript engines",
       "breadcrumb": "Comparisons",
-      "lede": "Compare native script timings, repeated web application calls and the size of the v0.0.49 WebAssembly downloads. The native development preview is measured separately from the released CLI.",
+      "lede": "Compare the published v0.0.50 Windows CLI with other runtimes, inspect repeated calls in web applications and check how much each WebAssembly engine adds to a download.",
       "keywords": [
         "Rust JavaScript engines",
         "Zipp vs QuickJS",
@@ -4616,10 +5002,10 @@
           "blocks": [
             {
               "type": "table",
-              "caption": "ZIPP v0.0.49 with historical comparison data from September 2026",
+              "caption": "ZIPP v0.0.50 with historical comparison data from September 2026",
               "head": [
-                "",
-                "Zipp",
+                "Feature",
+                "ZIPP",
                 "QuickJS / QuickJS-NG",
                 "Boa",
                 "Hermes",
@@ -4699,11 +5085,11 @@
           "blocks": [
             {
               "type": "p",
-              "text": "The measured QuickJS-NG v0.16.2 WebAssembly reactor was 1,528,293 bytes raw and 417,087 bytes after Brotli. ZIPP v0.0.49 Full is 2.81× the raw size and 2.98× the compressed size. Lite is 1.69× and 1.89× respectively. The [ZIPP downloads](/wasm/) include bindings and expose different APIs, so these figures compare file sizes only."
+              "text": "The measured QuickJS-NG v0.16.2 WebAssembly reactor was 1,528,293 bytes raw and 417,087 bytes after Brotli. ZIPP v0.0.50 Full is 2.82× the raw size and 2.98× the compressed size. Lite is 1.69× and 1.89× respectively. The [ZIPP downloads](/wasm/) include bindings and expose different APIs, so these figures compare file sizes only."
             },
             {
               "type": "p",
-              "text": "Where Zipp is different: on native x86-64 it has a JIT and QuickJS does not. Run as a pure interpreter (`ZIPP_NOJIT=1 ZIPP_NO_RX_JIT=1`, no native code), natively, Zipp measures 0.574× Bellard's QuickJS and 0.326× QuickJS-NG over 30 rows on 29 October 2026; QuickJS is faster on 0 of them (the [benchmark page](/benchmarks/#interpreter-versus-interpreter) lists them). In WebAssembly the only comparison in the repository is marked not publishable: only five hostile rows were comparable, and QuickJS-NG led four of those five. Zipp also carries a Python frontend, spec-strict call ordering with an audited host boundary, and a conformance result reported per execution with zero skips. Choose QuickJS for size and maturity; choose Zipp for native speed, two languages, or a Rust-native embedding."
+              "text": "On Windows x86-64, the [13-script comparison](/?bench=javascript&build=release&vs=quickjs#benchmarks) measured ZIPP v0.0.50 at 13.32× the speed of Bellard’s QuickJS 2026-06-04. This compares ZIPP with its JIT enabled against the QuickJS interpreter, including startup. See the [historical interpreter comparison](/benchmarks/#interpreter-versus-interpreter) for a v0.0.40 run with native code generation disabled."
             }
           ]
         },
@@ -4738,11 +5124,11 @@
           "blocks": [
             {
               "type": "p",
-              "text": "In the [15 December Windows preview](/benchmarks/#preview), the native ZIPP CLI finished all 13 JavaScript scripts sooner than Node.js and 11 sooner than Bun. These tests include startup. Across the [ten main workloads](/?bench=javascript&build=preview&workload=main#benchmarks), ZIPP ran at 1.33× the speed of Node.js. Three additional diagnostics raised the combined score to 1.82×."
+              "text": "In the [Windows v0.0.50 run](/benchmarks/#runtimes), ZIPP had lower whole-process medians than Node.js on 13 of 13 scripts and Bun on 13 of 13. Across the [ten main workloads](/?bench=javascript&build=release&workload=main#benchmarks), ZIPP ran at 1.56× the speed of Node.js. Adding three diagnostics changed the result to 2.08×."
             },
             {
               "type": "p",
-              "text": "For [repeated web application calls](/benchmarks/#preview-apps), Node.js led on LinkeDOM, Defuddle and WebforAI. The ZIPP preview finished the entire LinkeDOM process in 6.61% less time. Node.js finished the other two sooner. See the separate [v0.0.49 tests](/benchmarks/#v0-0-49) for the released CLI."
+              "text": "Node.js led on first and warm calls for all [three web applications](/benchmarks/#v0-0-50). Including startup, imports and 101 calls, ZIPP v0.0.50 finished LinkeDOM in 20.83% less time than Node. Node finished Defuddle and WebforAI sooner."
             },
             {
               "type": "p",
@@ -4793,11 +5179,11 @@
     },
     {
       "slug": "releases",
-      "title": "ZIPP releases and downloads · v0.0.49",
-      "description": "Download ZIPP v0.0.49 for Windows, Linux or WebAssembly. Compare engine sizes, verify checksums and explore the release history from v0.0.1.",
+      "title": "ZIPP releases and downloads · v0.0.50",
+      "description": "Download ZIPP v0.0.50 for Windows, Linux or WebAssembly. Compare engine sizes, verify checksums and explore the release history from v0.0.1.",
       "h1": "ZIPP releases",
       "breadcrumb": "Releases",
-      "lede": "[Download v0.0.49](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49) for Windows, Linux or WebAssembly. Pick a CLI and the plugins you need, or pair a single browser engine with the embed kit. The release includes SHA-256 checksums for every download.",
+      "lede": "[Download v0.0.50](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50) for Windows, Linux or WebAssembly. Pick a CLI and the plugins you need, or pair a single browser engine with the embed kit. The release includes SHA-256 checksums for every download.",
       "keywords": [
         "Zipp releases",
         "Zipp download",
@@ -4806,28 +5192,40 @@
         "Zipp changelog"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "sections": [
         {
-          "heading": "What changed in v0.0.49",
+          "heading": "What changed in v0.0.50",
           "blocks": [
             {
               "type": "callout",
-              "tone": "note",
-              "title": "Faster applications and smaller engines",
-              "text": "All three [application benchmarks](/benchmarks/) took less time than v0.0.48. The Full JavaScript module is 12.44% smaller and Lite is 10.17% smaller. [Read the complete release notes](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49)."
+              "title": "The runtime is ready at launch",
+              "text": "The native Python, PHP and Rust plugins now include a precompiled runtime. The plugins are larger, and the CLI does less work when a script starts. Compare the [published Windows binaries](/benchmarks/) and the [558-case comparison](/benchmarks/#release-sweep), or read the [release notes](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.50.md).",
+              "tone": "note"
             },
             {
               "type": "ul",
               "items": [
-                "Repeated appends and prepends now compact string fragments. The [440-string example](/journal/2026-12-14-long-strings/) runs on JavaScript Lite without forcing a character read.",
-                "Sorting a single Symbol no longer attempts a string conversion. Regex replacement preserves the pattern when execution returns to the interpreter.",
-                "The Python plugin handles integer ranges more efficiently when resuming generators."
+                "**Python** improves dictionary updates, instance creation, sorting, method calls and exception handling. The CLI can now read and write project files.",
+                "**PHP** speeds up integer recursion, trimming, ASCII case conversion and loops over `explode()` results. The bundled PHP demo now runs on Windows.",
+                "**Rust** improves vectors, queues, iterators and map updates. The release also fixes wide integer arithmetic, Unicode whitespace and nested function scope.",
+                "**Python parsing** now accepts a line break before the closing brace of an f-string format field, as CPython 3.12 does.",
+                "**Dependencies** include Wasmi 2.0.6 and updated SQLite bindings. CI checks both npm lockfiles. [See the full changes](https://github.com/f2i-com/zipp.org/compare/v0.0.49...v0.0.50)."
               ]
             },
             {
+              "type": "callout",
+              "title": "Before running a Python project",
+              "text": "`zipp py FILE` can change files on disk, including after an uncaught exception. Run trusted scripts in their own directory. See [Python project files](/python/#project-files) for the in-memory alternatives.",
+              "tone": "warning"
+            },
+            {
+              "type": "p",
+              "text": "[Skip to installation](#install) · [Compare module sizes](/wasm/#build-and-size) · [SHA-256 checksums](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/SHA256SUMS)"
+            },
+            {
               "type": "table",
-              "caption": "v0.0.49 downloads · 14 December 2026",
+              "caption": "v0.0.50 downloads · 15 December 2026",
               "head": [
                 "Asset",
                 "Bytes",
@@ -4835,145 +5233,145 @@
               ],
               "rows": [
                 [
-                  "`zipp-0.0.49-windows-x86_64-portable.exe`",
-                  "24,398,336",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-windows-x86_64-portable.exe) · Portable Windows CLI"
+                  "`zipp-0.0.50-windows-x86_64-portable.exe`",
+                  "25,647,616",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-windows-x86_64-portable.exe) · Portable Windows CLI"
                 ],
                 [
-                  "`zipp-0.0.49-windows-x86_64-installer.msi`",
-                  "8,081,408",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-windows-x86_64-installer.msi) · Windows per-user installer"
+                  "`zipp-0.0.50-windows-x86_64-installer.msi`",
+                  "8,568,832",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-windows-x86_64-installer.msi) · Windows per-user installer"
                 ],
                 [
-                  "`zipp-0.0.49-windows-x86_64-plugins.zip`",
-                  "11,021,793",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-windows-x86_64-plugins.zip) · Windows plugins with checksums"
+                  "`zipp-0.0.50-windows-x86_64-plugins.zip`",
+                  "12,249,476",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-windows-x86_64-plugins.zip) · Windows plugins with checksums"
                 ],
                 [
-                  "`zipp-0.0.49-linux-x86_64`",
-                  "29,758,872",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-linux-x86_64) · Linux CLI"
+                  "`zipp-0.0.50-linux-x86_64`",
+                  "31,202,376",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-linux-x86_64) · Linux CLI"
                 ],
                 [
-                  "`zipp-0.0.49-linux-x86_64-plugins.tar.gz`",
-                  "11,782,559",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-linux-x86_64-plugins.tar.gz) · Linux plugins"
+                  "`zipp-0.0.50-linux-x86_64-plugins.tar.gz`",
+                  "12,995,609",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-linux-x86_64-plugins.tar.gz) · Linux plugins"
                 ],
                 [
-                  "`zipp-0.0.49-linux-arm64`",
-                  "16,788,704",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-linux-arm64) · Linux CLI"
+                  "`zipp-0.0.50-linux-arm64`",
+                  "17,818,640",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-linux-arm64) · Linux CLI"
                 ],
                 [
-                  "`zipp-0.0.49-linux-arm64-plugins.tar.gz`",
-                  "9,015,257",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-linux-arm64-plugins.tar.gz) · Linux plugins"
+                  "`zipp-0.0.50-linux-arm64-plugins.tar.gz`",
+                  "10,227,405",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-linux-arm64-plugins.tar.gz) · Linux plugins"
                 ],
                 [
-                  "`zipp-0.0.49-linux-armv7`",
-                  "10,008,980",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-linux-armv7) · Linux CLI"
+                  "`zipp-0.0.50-linux-armv7`",
+                  "11,129,520",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-linux-armv7) · Linux CLI"
                 ],
                 [
-                  "`zipp-0.0.49-linux-armv7-plugins.tar.gz`",
-                  "4,010,836",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-linux-armv7-plugins.tar.gz) · Linux plugins"
+                  "`zipp-0.0.50-linux-armv7-plugins.tar.gz`",
+                  "5,217,404",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-linux-armv7-plugins.tar.gz) · Linux plugins without GPU support"
                 ],
                 [
-                  "`zipp-0.0.49-javascript.wasm`",
-                  "4,301,317",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript.wasm) · Full JavaScript"
+                  "`zipp-0.0.50-javascript.wasm`",
+                  "4,302,764",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript.wasm) · Full JavaScript"
                 ],
                 [
-                  "`zipp-0.0.49-javascript.wasm.br`",
-                  "1,242,528",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript.wasm.br) · Full JavaScript · Brotli"
+                  "`zipp-0.0.50-javascript.wasm.br`",
+                  "1,243,383",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript.wasm.br) · Full JavaScript · Brotli"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-lite.wasm`",
-                  "2,582,607",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-lite.wasm) · JavaScript without Intl and Temporal"
+                  "`zipp-0.0.50-javascript-lite.wasm`",
+                  "2,582,881",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-lite.wasm) · JavaScript without Intl and Temporal"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-lite.wasm.br`",
-                  "786,666",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-lite.wasm.br) · JavaScript without Intl and Temporal · Brotli"
+                  "`zipp-0.0.50-javascript-lite.wasm.br`",
+                  "786,531",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-lite.wasm.br) · JavaScript without Intl and Temporal · Brotli"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-typescript.wasm`",
-                  "4,652,000",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-typescript.wasm) · JavaScript, TypeScript and TSX"
+                  "`zipp-0.0.50-javascript-typescript.wasm`",
+                  "4,653,429",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-typescript.wasm) · JavaScript, TypeScript and TSX"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-typescript.wasm.br`",
-                  "1,324,316",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-typescript.wasm.br) · JavaScript, TypeScript and TSX · Brotli"
+                  "`zipp-0.0.50-javascript-typescript.wasm.br`",
+                  "1,325,017",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-typescript.wasm.br) · JavaScript, TypeScript and TSX · Brotli"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-php.wasm`",
-                  "5,784,600",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-php.wasm) · JavaScript and PHP"
+                  "`zipp-0.0.50-javascript-php.wasm`",
+                  "5,801,940",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-php.wasm) · JavaScript and PHP"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-php.wasm.br`",
-                  "1,559,774",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-php.wasm.br) · JavaScript and PHP · Brotli"
+                  "`zipp-0.0.50-javascript-php.wasm.br`",
+                  "1,564,636",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-php.wasm.br) · JavaScript and PHP · Brotli"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-rust.wasm`",
-                  "5,279,560",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-rust.wasm) · JavaScript and Rust"
+                  "`zipp-0.0.50-javascript-rust.wasm`",
+                  "5,305,232",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-rust.wasm) · JavaScript and Rust"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-rust.wasm.br`",
-                  "1,442,167",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-rust.wasm.br) · JavaScript and Rust · Brotli"
+                  "`zipp-0.0.50-javascript-rust.wasm.br`",
+                  "1,449,082",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-rust.wasm.br) · JavaScript and Rust · Brotli"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-python-base.wasm`",
-                  "6,973,844",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-python-base.wasm) · JavaScript and Python without torch"
+                  "`zipp-0.0.50-javascript-python-base.wasm`",
+                  "7,059,718",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-python-base.wasm) · JavaScript and Python without torch"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-python-base.wasm.br`",
-                  "1,822,993",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-python-base.wasm.br) · JavaScript and Python without torch · Brotli"
+                  "`zipp-0.0.50-javascript-python-base.wasm.br`",
+                  "1,844,503",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-python-base.wasm.br) · JavaScript and Python without torch · Brotli"
                 ],
                 [
-                  "`zipp-0.0.49-torch-package.wasm`",
+                  "`zipp-0.0.50-torch-package.wasm`",
                   "2,163,109",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-torch-package.wasm) · Optional torch module for Python base"
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-torch-package.wasm) · Optional torch module for Python base"
                 ],
                 [
-                  "`zipp-0.0.49-torch-package.wasm.br`",
-                  "403,265",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-torch-package.wasm.br) · Optional torch module for Python base · Brotli"
+                  "`zipp-0.0.50-torch-package.wasm.br`",
+                  "403,436",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-torch-package.wasm.br) · Optional torch module for Python base · Brotli"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-python.wasm`",
-                  "8,995,928",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-python.wasm) · JavaScript and Python with torch"
+                  "`zipp-0.0.50-javascript-python.wasm`",
+                  "9,081,690",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-python.wasm) · JavaScript and Python with torch"
                 ],
                 [
-                  "`zipp-0.0.49-javascript-python.wasm.br`",
-                  "2,198,615",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript-python.wasm.br) · JavaScript and Python with torch · Brotli"
+                  "`zipp-0.0.50-javascript-python.wasm.br`",
+                  "2,220,801",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-javascript-python.wasm.br) · JavaScript and Python with torch · Brotli"
                 ],
                 [
-                  "`zipp-0.0.49-wasm-embed-kit.zip`",
-                  "221,855",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-wasm-embed-kit.zip) · Browser loader, SDK, examples and types"
+                  "`zipp-0.0.50-wasm-embed-kit.zip`",
+                  "222,115",
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/zipp-0.0.50-wasm-embed-kit.zip) · Browser loader, SDK, examples and types"
                 ],
                 [
                   "`SHA256SUMS`",
                   "2,624",
-                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/SHA256SUMS) · Checksums for all 26 files"
+                  "[Download](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/SHA256SUMS) · Checksums for all 26 files"
                 ]
               ]
             },
             {
               "type": "p",
-              "text": "[Download the files](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49) and [verify the checksums](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/SHA256SUMS) before installation."
+              "text": "[Download the files](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50) and [verify the checksums](https://github.com/f2i-com/zipp.org/releases/download/v0.0.50/SHA256SUMS) before installation."
             }
           ]
         },
@@ -4981,10 +5379,32 @@
           "heading": "Install",
           "blocks": [
             {
+              "type": "p",
+              "text": "Use the CLI and plugin archive for the same release and architecture. Start in a new directory. The Windows installer adds `zipp` to your user PATH. For a portable setup, download the Windows executable and plugin archive into the new directory."
+            },
+            {
               "type": "code",
-              "caption": "From a release download",
+              "caption": "Windows x86-64 · PowerShell",
+              "lang": "powershell",
+              "code": "Expand-Archive zipp-0.0.50-windows-x86_64-plugins.zip -DestinationPath .\nCopy-Item .\\zipp-0.0.50-windows-x86_64-portable.exe .\\zipp-0.0.50-windows-x86_64-plugins\\zipp.exe\nSet-Location .\\zipp-0.0.50-windows-x86_64-plugins\n.\\zipp.exe --version\n.\\zipp.exe --strict-plugins plugin list"
+            },
+            {
+              "type": "code",
+              "caption": "Linux · glibc 2.35 or newer",
               "lang": "shell",
-              "code": "# Windows: the portable .exe runs from wherever you saved it\n.\\zipp-0.0.49-windows-x86_64-portable.exe js app.js\n# optional plugins (Lua, TS, Node, PHP, Rust, Python, WebGPU): unpack beside zipp\nExpand-Archive zipp-0.0.49-windows-x86_64-plugins.zip -DestinationPath .\n# or install zipp-0.0.49-windows-x86_64-installer.msi, which adds zipp to\n# your PATH without administrator rights\nzipp js app.js\n\n# Linux x86-64 (zipp-0.0.49-linux-arm64 or -linux-armv7 on Arm), glibc 2.35+\ncurl -fL -o zipp https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-linux-x86_64\nchmod +x zipp\n# optional plugins: unpack plugins/ beside the binary\ncurl -fLO https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-linux-x86_64-plugins.tar.gz\ntar xzf zipp-0.0.49-linux-x86_64-plugins.tar.gz\n./zipp js app.js\n\n# WebAssembly, for a web page: the loader zipp.mjs from the embed kit, and one\n# engine (or its .wasm.br: the same engine, about a quarter of the size)\ncurl -fLO https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-wasm-embed-kit.zip\nunzip -j zipp-0.0.49-wasm-embed-kit.zip zipp-0.0.49-wasm-embed-kit/zipp.mjs\ncurl -fLO https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-javascript.wasm\n\n# From source, any platform with Rust 1.92\ngit clone https://github.com/f2i-com/zipp.org && cd zipp.org\ncargo build --locked --release\n./target/release/zipp --version --json"
+              "code": "arch=x86_64  # or arm64 or armv7\nbase=https://github.com/f2i-com/zipp.org/releases/download/v0.0.50\nbundle=zipp-0.0.50-linux-$arch\ncurl -fLO \"$base/$bundle\"\ncurl -fLO \"$base/$bundle-plugins.tar.gz\"\ncurl -fLO \"$base/SHA256SUMS\"\nsha256sum -c SHA256SUMS --ignore-missing\ntar xzf \"$bundle-plugins.tar.gz\"\ncd \"$bundle-plugins\"\ncp \"../$bundle\" zipp\nchmod +x zipp\n./zipp --strict-plugins plugin list"
+            },
+            {
+              "type": "code",
+              "caption": "WebAssembly · JavaScript engine and loader",
+              "lang": "shell",
+              "code": "base=https://github.com/f2i-com/zipp.org/releases/download/v0.0.50\ncurl -fLO \"$base/zipp-0.0.50-wasm-embed-kit.zip\"\ncurl -fLO \"$base/zipp-0.0.50-javascript.wasm\"\nunzip -j zipp-0.0.50-wasm-embed-kit.zip zipp-0.0.50-wasm-embed-kit/zipp.mjs"
+            },
+            {
+              "type": "code",
+              "caption": "Build from the release tag · Rust 1.92.0",
+              "lang": "shell",
+              "code": "git clone --branch v0.0.50 --depth 1 https://github.com/f2i-com/zipp.org\ncd zipp.org\ncargo build --locked --release\n./target/release/zipp --version --json"
             },
             {
               "type": "p",
@@ -5001,7 +5421,11 @@
           "blocks": [
             {
               "type": "p",
-              "text": "The [release workflow](https://github.com/f2i-com/zipp.org/actions/runs/49224680726) checks the tag against the package versions and builds the tagged commit. It runs the native tests, security audit, Test262 conformance suite and browser checks before it publishes any files. The build verifies that each Brotli file expands to the matching WebAssembly binary and generates `SHA256SUMS`."
+              "text": "The [release workflow](https://github.com/f2i-com/zipp.org/actions/runs/49437782021) checks the tag against the package versions and builds the tagged commit. It runs the native tests, security audit, Test262 conformance suite and browser checks before it publishes any files. The build verifies that each Brotli file expands to the matching WebAssembly binary and generates `SHA256SUMS`."
+            },
+            {
+              "type": "p",
+              "text": "All 26 release files matched their published checksums. The tag points to [commit b23bfba9](https://github.com/f2i-com/zipp.org/commit/b23bfba9d31c5bf7e9259a56fd26bde795ad6e9c). See the [Test262 report](/test262/) for the JavaScript results."
             }
           ]
         },
@@ -5017,6 +5441,11 @@
                 "Headline"
               ],
               "rows": [
+                [
+                  "[v0.0.50](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50)",
+                  "2026-12-15",
+                  "Precompiled runtimes for Python, PHP and Rust, Python project file writes and fixes for Rust collections and PHP globals."
+                ],
                 [
                   "[v0.0.49](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49)",
                   "2026-12-14",
@@ -5305,12 +5734,18 @@
         "solo compiler project"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-11-24",
+      "dateModified": "2026-12-15",
       "schemaType": "Article",
       "sections": [
         {
           "heading": "By the numbers",
           "blocks": [
+            {
+              "type": "callout",
+              "title": "After the first 180 days",
+              "text": "The story below ends at v0.0.40. The [release history](/releases/#all-releases) continues through v0.0.50. Read how [precompiling plugin runtimes](/journal/2026-12-15-plugin-startup/) changed the cost of launching a script.",
+              "tone": "note"
+            },
             {
               "type": "stats",
               "items": [
@@ -5747,7 +6182,7 @@
         "WebGPU from Python"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-09-14",
+      "dateModified": "2026-12-15",
       "schemaType": "CollectionPage",
       "sections": [
         {
@@ -5759,12 +6194,12 @@
                 {
                   "title": "Building a JavaScript engine in Rust to full Test262 conformance",
                   "href": "/articles/building-a-javascript-engine-in-rust-to-test262-conformance/",
-                  "text": "From a pivot on 30 May to 95,680 of 95,680 on 14 September, including the day the runner was found to be lying."
+                  "text": "How a scoring error changed the way ZIPP tests JavaScript and what the corrected September results showed."
                 },
                 {
                   "title": "How Python and JavaScript run on the same register VM",
                   "href": "/articles/python-and-javascript-on-one-register-vm/",
-                  "text": "Why an explicit-frame register VM made a second language a frontend problem rather than a runtime problem."
+                  "text": "How a shared register VM made it possible to add Python, and how the first version performed."
                 },
                 {
                   "title": "Running Python compute on WebGPU through WebAssembly",
@@ -5776,6 +6211,10 @@
             {
               "type": "p",
               "text": "Shorter, dated notes live in the [engineering journal](/journal/), which also has an [RSS feed](/journal/feed.xml)."
+            },
+            {
+              "type": "p",
+              "text": "For changes since these articles first appeared, see the [engineering journal](/journal/) and [v0.0.50 benchmarks](/benchmarks/)."
             }
           ]
         }
@@ -5801,11 +6240,17 @@
         "Temporal implementation"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-09-14",
+      "dateModified": "2026-12-15",
       "sections": [
         {
           "heading": "Why Test262 first",
           "blocks": [
+            {
+              "type": "callout",
+              "title": "Test262 in v0.0.50",
+              "text": "This article covers the September corpus. The [v0.0.50 CI run](/test262/) passed 96,563 of 96,564 executions on the later, unmodified corpus. One documented expected failure remains.",
+              "tone": "note"
+            },
             {
               "type": "p",
               "text": "A JavaScript engine that is fast and wrong is a fast way to be wrong. Test262 is the ECMAScript specification's own conformance suite, maintained by TC39, and it is large enough (tens of thousands of files, most run in two modes) that passing it means the language is actually implemented rather than demonstrated. Zipp's runner landed on 1 June 2026, one day after the pivot to JavaScript, and from then on every feature was judged by executions passed."
@@ -6026,7 +6471,7 @@
       "description": "How Zipp compiles Python 3 to the same register bytecode as JavaScript: the fixed ABI, a JavaScript-shaped object model, CPython-differential validation, and the cost.",
       "h1": "How Python and JavaScript run on the same register VM",
       "breadcrumb": "One VM, two languages",
-      "lede": "On 13 September 2026 Zipp gained a Python 3 frontend that compiles straight to the bytecode its JavaScript engine already executes. No second interpreter, no transpiling to JavaScript source. This article explains what in the VM's design made that possible, how the frontend is built, and what it currently costs.",
+      "lede": "On 13 September 2026 ZIPP gained a Python frontend that compiles to the same bytecode as JavaScript. This article explains which parts of the VM made that possible and how the first version performed.",
       "keywords": [
         "Python on a JavaScript VM",
         "multi-language virtual machine",
@@ -6036,11 +6481,17 @@
         "Python in WebAssembly"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-10-18",
+      "dateModified": "2026-12-15",
       "sections": [
         {
           "heading": "The VM was already language-agnostic",
           "blocks": [
+            {
+              "type": "callout",
+              "title": "Python in v0.0.50",
+              "text": "The timings below describe an earlier build. The [published Python plugin](/python/) now includes a precompiled runtime and can save project files on disk. Compare its [work time](/?bench=python&build=release&measure=work#benchmarks) and [whole-process time](/?bench=python&build=release&measure=wall#benchmarks) with CPython.",
+              "tone": "note"
+            },
             {
               "type": "p",
               "text": "Zipp's VM executes `FuncProto` objects: a flat vector of three-address instructions over a fixed register file, with an explicit frame stack in the heap. Calls, exceptions, generators, closures and module state are runtime data structures. The bytecode does not know what a `var` is or that `this` exists; the JavaScript compiler lowers those concepts into registers, cells and property operations. Any language whose semantics can be expressed as registers, cells, property access on heap objects and a call convention can target it."
@@ -6338,6 +6789,48 @@
     "searchPlaceholder": "nursery, Annex B, PGO, WebGPU…",
     "intro": [],
     "entries": [
+      {
+        "slug": "2026-12-15-plugin-startup",
+        "date": "2026-12-15",
+        "title": "What happens before a script starts",
+        "summary": "ZIPP v0.0.50 precompiles three plugin runtimes. A tiny script helps separate the time it takes to launch Python, PHP or Rust from the work in a larger program.",
+        "tags": [
+          "performance",
+          "python",
+          "php",
+          "rust",
+          "release"
+        ],
+        "commits": [
+          "60720ad1",
+          "2de2263b",
+          "b23bfba9"
+        ],
+        "blocks": [
+          {
+            "type": "p",
+            "text": "How long does it take to print two letters? For a short command-line program, loading the language runtime can take longer than the task itself. In [ZIPP v0.0.50](/releases/), the Python, PHP and Rust plugins ship the bytecode for their own runtimes. Each invocation still compiles your script."
+          },
+          {
+            "type": "code",
+            "caption": "Three short programs for checking startup",
+            "lang": "shell",
+            "code": "zipp py -c 'print(\"ok\")'\nzipp php -r 'echo \"ok\\n\";'\n# Save fn main() { println!(\"ok\"); } as hello.rs\nzipp rs hello.rs"
+          },
+          {
+            "type": "p",
+            "text": "This moves some compilation work to the plugin build and increases the size of the native downloads. If you build a plugin yourself and prefer a smaller file, disable `precompile-runtime`. For example, run `cargo build --locked --release -p zipp-lang-rust --no-default-features`."
+          },
+          {
+            "type": "p",
+            "text": "We timed short files that print `ok` and exit. Across 36 fresh processes on Windows, the median fell from 250.06 to 63.81 ms for Python and from 75.44 to 32.36 ms for PHP. A [separate Rust test](/benchmarks/#rust-native) with 21 processes went from 41.42 to 17.04 ms. See the [startup results](/benchmarks/#startup) for the native comparisons and test setup."
+          },
+          {
+            "type": "p",
+            "text": "Python users should also review [project file writes](/python/#project-files). The inline Python command above uses an in-memory filesystem. Running an entry file can save changes to disk, including when a script raises an exception."
+          }
+        ]
+      },
       {
         "slug": "2026-12-14-long-strings",
         "date": "2026-12-14",

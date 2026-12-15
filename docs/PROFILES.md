@@ -29,16 +29,18 @@ and one [engine from the same release](https://github.com/f2i-com/zipp.org/relea
 The archive contains the loader, host SDK, examples and `modules.json`.
 That manifest lists the exact size and SHA-256 digest for each file.
 
-| Use case | File | v0.0.49 bytes for reference | v0.0.49 Brotli bytes |
+| Use case | File | v0.0.50 bytes | v0.0.50 Brotli bytes |
 | --- | --- | ---: | ---: |
-| JavaScript without `Intl` or `Temporal` | `zipp-0.0.50-javascript-lite.wasm` | 2,582,607 | 786,666 |
-| JavaScript including `Intl` and `Temporal` | `zipp-0.0.50-javascript.wasm` | 4,301,317 | 1,242,528 |
-| JavaScript and TypeScript | `zipp-0.0.50-javascript-typescript.wasm` | 4,652,000 | 1,324,316 |
-| JavaScript and Python with torch | `zipp-0.0.50-javascript-python.wasm` | 8,995,928 | 2,198,615 |
-| JavaScript and Python with optional torch | `zipp-0.0.50-javascript-python-base.wasm` | 6,973,844 | 1,822,993 |
-| [Torch package](../crates/zipp-wasm/README.md#adding-torch-to-python) for the Python base engine | `zipp-0.0.50-torch-package.wasm` | 2,163,109 | 403,265 |
-| JavaScript and PHP | `zipp-0.0.50-javascript-php.wasm` | 5,784,600 | 1,559,774 |
-| JavaScript and Rust | `zipp-0.0.50-javascript-rust.wasm` | 5,279,560 | 1,442,167 |
+| JavaScript without `Intl` or `Temporal` | `zipp-0.0.50-javascript-lite.wasm` | 2,582,881 | 786,531 |
+| JavaScript including `Intl` and `Temporal` | `zipp-0.0.50-javascript.wasm` | 4,302,764 | 1,243,383 |
+| JavaScript and TypeScript | `zipp-0.0.50-javascript-typescript.wasm` | 4,653,429 | 1,325,017 |
+| JavaScript and Python with torch | `zipp-0.0.50-javascript-python.wasm` | 9,081,690 | 2,220,801 |
+| JavaScript and Python with optional torch | `zipp-0.0.50-javascript-python-base.wasm` | 7,059,718 | 1,844,503 |
+| [Torch package](../crates/zipp-wasm/README.md#adding-torch-to-python) for the Python base engine | `zipp-0.0.50-torch-package.wasm` | 2,163,109 | 403,436 |
+| JavaScript and PHP | `zipp-0.0.50-javascript-php.wasm` | 5,801,940 | 1,564,636 |
+| JavaScript and Rust | `zipp-0.0.50-javascript-rust.wasm` | 5,305,232 | 1,449,082 |
+
+The [release comparison](../bench/comparison/0.0.50.md#webassembly-downloads) shows the change in each download since v0.0.49. The playground loads extracted modules with separate JavaScript glue, so its file sizes differ.
 
 ### Try Lite
 
