@@ -6,6 +6,12 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # Both direct dependencies update the same set of Wasmi crates.
+    groups:
+      wasmi:
+        patterns:
+          - "wasmi"
+          - "wasmi_*"
     # Wasmtime stays on its long-term-support line, and wasmparser on the
     # version that line uses (see crates/zipp-vm/Cargo.toml). Patch releases
     # of the line, which carry its security fixes, still arrive.
