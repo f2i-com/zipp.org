@@ -3961,6 +3961,54 @@ env_off_switch! {
     fn native_call_own_fast_enabled() = "ZIPP_NO_NATIVE_CALL_OWN_FAST"
 }
 
+/// A captured map followed by a proven short-array exit (Tier O).
+/// The member name is only a hint. Check the captured function itself, and
+/// leave custom receivers, realms and pending GC to the ordinary call.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_map_length_exit(
+    vm: *mut core::ffi::c_void,
+    caller_base_ptr: *const u64,
+    packed_fip: u64,
+    packed_args: u64,
+    argc: u32,
+) -> u64 {
+    #[cfg(not(feature = "safe-sandbox"))]
+    if argc == 1 && arr_callback_direct_enabled() {
+        // SAFETY: same ABI and pinned register window as jit_call_with_this_cross.
+        let result = catch_effectful_jit_u64(|| unsafe {
+            use crate::codegen::SELF_CALL_DEOPT as DECLINE;
+            let recv = Value::from_bits(*caller_base_ptr.add((packed_args >> 32) as u16 as usize));
+            let callee = Value::from_bits(*caller_base_ptr.add((packed_args >> 16) as u16 as usize));
+            let cb = Value::from_bits(*caller_base_ptr.add(packed_args as u16 as usize));
+            let vm = &mut *(vm as *mut Vm);
+            if !recv.is_heap() || !callee.is_heap() || vm.heap.gc_requested() || vm.gc_stress
+                || vm.at_call_cap() || vm.jit.metered()
+            {
+                return DECLINE;
+            }
+            let idx = recv.heap_index();
+            if !vm.heap.arr_mirror_live(idx) || vm.proto_of.has(idx)
+                || (!vm.arguments_objs.is_empty() && vm.arguments_objs.contains_key(&idx))
+                || !matches!(*vm.heap.get(callee.heap_index()),
+                    HeapObj::Native(id) if vm.captured_own_method(id, true) == Some("map"))
+                || vm.array_cb_lane(idx, "map").is_none()
+            {
+                return DECLINE;
+            }
+            super::builtins::builtin_stats_count(vm, recv, "map");
+            match vm.array_each_plain::<true>(idx, cb, super::EachMode::Map, Value::UNDEFINED) {
+                Ok(Some(v)) => v.bits(),
+                Ok(None) => DECLINE,
+                Err(t) => vm.jit_thrown_to_sentinel(t),
+            }
+        });
+        if result != crate::codegen::SELF_CALL_DEOPT {
+            return result;
+        }
+    }
+    jit_call_with_this_cross(vm, caller_base_ptr, packed_fip, packed_args, argc)
+}
+
 /// [`jit_call_with_this_ic`] that first makes the call native to native
 /// (`jit_cross_call_impl`, the B83 route, with the captured receiver as
 /// `this`), for the general route of a compiled `CallWithThis` site: the

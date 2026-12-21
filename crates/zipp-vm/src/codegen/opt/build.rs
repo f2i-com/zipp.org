@@ -6338,6 +6338,39 @@ fn field_string_append(b: &Builder, f: &Fn, ip: usize, defs: &[V], dst: u16, lef
         if o == defs[obj as usize] && sh == shape)
 }
 
+env_off_switch! {
+    fn map_length_exit_enabled() = "ZIPP_NO_MAP_LENGTH_EXIT"
+}
+
+/// A loop starting at index one can skip its entire body, e.g.
+/// `let keys = xs.map(key); for (let i = 1; i < xs.length; ++i) ...`.
+/// Prove the short path in bytecode so it also holds if we leave optimized
+/// code immediately after the call. The helper must check the *live* length
+/// after invoking the callback before discarding the result.
+fn map_length_exit(p: &FuncProto, ip: usize, defs: &[V]) -> bool {
+    use Instr::*;
+    let Some(&[
+        CallWithThis { dst, this_v, argc: 1, name, .. },
+        LoadInt { dst: start, val: 1 },
+        GetProp { dst: len, obj, name: length },
+        JumpIfNotLt { a, b, target },
+    ]) = p.code.get(ip..ip + 4) else {
+        return false;
+    };
+    // The receiver can have been copied into a temporary for the call.
+    // Only accept the same SSA value, still intact at the length load.
+    a == start && b == len && start != len && obj != start && obj != dst
+        && dst > p.param_count && defs.get(obj as usize).is_some_and(|&v| {
+            v != 0 && defs.get(this_v as usize) == Some(&v)
+        })
+        && p.string_constants.get(name as usize).is_some_and(|s| s == "map")
+        && p.string_constants.get(length as usize).is_some_and(|s| s == "length")
+        && target as usize > ip + 3
+        && matches!(p.code.get(target as usize), Some(ReturnUndefined))
+        && p.arguments_reg.is_none() && p.eval_sites.is_empty()
+        && !p.is_generator && !p.is_async && map_length_exit_enabled()
+}
+
 /// One op of `f` at `ip` into the current block. `inline`: the call site's
 /// callee(s), inlined. `None` when the op is not one Tier O builds.
 fn translate(
@@ -7761,8 +7794,13 @@ fn translate(
                         .any(|arm| !f.opt_non_d3.is_some_and(|nd| nd.contains(&arm.fid))),
                     _ => true,
                 };
+            let call_helper = if f.is_top && argc == 1 && map_length_exit(f.p, ip, defs) {
+                crate::vm::jit_map_length_exit as *const ()
+            } else {
+                crate::vm::jit_call_with_this_cross as *const ()
+            };
             let fallback_op = || Op::CallOut {
-                helper: helper(crate::vm::jit_call_with_this_cross as *const ()),
+                helper: helper(call_helper),
                 ip: ip as u32,
                 packed: ((this_v as u64) << 32) | ((callee as u64) << 16) | arg_base as u64,
                 argc,

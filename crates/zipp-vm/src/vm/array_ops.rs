@@ -1416,7 +1416,7 @@ impl<'p> Vm<'p> {
         self.array_each_inner(idx, cb, mode, this_arg, false, false)
     }
 
-    pub(crate) fn array_each_plain(
+    pub(crate) fn array_each_plain<const SHORT_EXIT: bool>(
         &mut self,
         idx: u32,
         cb: Value,
@@ -1433,7 +1433,9 @@ impl<'p> Vm<'p> {
             // non-observable species proof and D3 guards may use this copy.
             // Warm the output slot without reserving it across the callback.
             let first = if map_one_prefetch_enabled() {
-                self.heap.prefetch_ready_array();
+                if !SHORT_EXIT {
+                    self.heap.prefetch_ready_array();
+                }
                 self.heap.arr_mirror_get_fast(idx, 0)
             } else {
                 None
@@ -1442,8 +1444,14 @@ impl<'p> Vm<'p> {
                 // A compiled D3 entry also proves the callback is callable.
                 let _gc = self.gc_lock_guard();
                 let mut deopted = false;
-                if let Some(mapped) = self.map_one_d3(idx, cb, this_arg, first, &mut deopted) {
-                    return Ok(Some(mapped));
+                if let Some(value) = self.map_one_d3(idx, cb, this_arg, first, &mut deopted) {
+                    // Only the proven length-exit caller can discard the array.
+                    // A callback can grow its input. If it did, or the mirror
+                    // went stale, publish its result without replaying the call.
+                    if SHORT_EXIT && self.heap.arr_mirror_len_fast(idx) == Some(1) {
+                        return Ok(Some(Value::UNDEFINED));
+                    }
+                    return Ok(Some(Value::heap(self.heap.alloc_array_single_thin(value))));
                 }
                 drop(_gc);
                 return self.array_each_inner(idx, cb, mode, this_arg, true, deopted);
@@ -1452,7 +1460,8 @@ impl<'p> Vm<'p> {
         self.array_each_inner(idx, cb, mode, this_arg, plain, false)
     }
 
-    /// Caller holds the GC lock and proved a one-element default-species map.
+    /// Return the single mapped element. The caller holds the GC lock and
+    /// proved a one-element default-species map.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline(always)]
     fn map_one_d3(
@@ -1481,7 +1490,7 @@ impl<'p> Vm<'p> {
             *deopted = true;
             return None;
         }
-        Some(Value::heap(self.heap.alloc_array_single_thin(Value::from_bits(bits))))
+        Some(Value::from_bits(bits))
     }
 
     fn array_each_inner(
@@ -1637,8 +1646,8 @@ impl<'p> Vm<'p> {
             && species_target.is_none()
             && species_sub_proto.is_none()
         {
-            if let Some(mapped) = self.map_one_d3(idx, cb, this_arg, None, &mut single_d3_deopted) {
-                return Ok(Some(mapped));
+            if let Some(value) = self.map_one_d3(idx, cb, this_arg, None, &mut single_d3_deopted) {
+                return Ok(Some(Value::heap(self.heap.alloc_array_single_thin(value))));
             }
         }
         // The fused kernels inline the callback over (element, index) only and run
@@ -4150,7 +4159,7 @@ impl<'p> Vm<'p> {
         match lane {
             CbLane::Reduce => self.array_reduce(idx, args),
             CbLane::Scan(kind) => self.array_scan(idx, kind, args),
-            CbLane::Each(mode) => self.array_each_plain(
+            CbLane::Each(mode) => self.array_each_plain::<false>(
                 idx,
                 args.first().copied().unwrap_or(Value::UNDEFINED),
                 mode,
