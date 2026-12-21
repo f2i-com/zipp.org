@@ -1834,6 +1834,11 @@ pub(crate) fn activation_free(proto: &FuncProto) -> bool {
                 | Instr::CallMethod { .. }
                 | Instr::CallWithThis { .. }
                 | Instr::TailCall { .. }
+                // New gets the constructor and arguments from the window.
+                // Its error site comes from the packed caller fid and IP.
+                // Throw only publishes the pending value and exits the body.
+                | Instr::New { .. }
+                | Instr::Throw { .. }
                 | Instr::MathOp { .. }
                 | Instr::Jump { .. }
                 | Instr::JumpIfFalse { .. }
@@ -9881,7 +9886,22 @@ pub(crate) fn compile_proto_mem(
                     dynasm!(ops ; => done);
                 }
             }
-            Instr::ArrayAppend { arr, val, spread } if !py || spread => {
+            Instr::ArrayAppend { arr, val, spread: false } if !py => {
+                // A literal's plain element cannot invoke an iterator. As in
+                // the loop tier the helper only grows the backing buffer,
+                // keeps the same array register and declines before mutation.
+                dynasm!(ops
+                    ; mov rcx, rdi
+                    ; mov rdx, [rbx + dreg(arr)]
+                    ; mov r8, [rbx + dreg(val)]
+                    ; mov rax, QWORD crate::vm::jit_array_append_plain as *const () as i64
+                    ; call rax
+                    ; .bytes crate::codegen::CMP_DEOPT
+                    ; je => bail
+                );
+                emit_region_bail(&mut ops, ip, bail, epilogue);
+            }
+            Instr::ArrayAppend { arr, val, spread: true } => {
                 let packed_fip = ((func_id as u64) << 32) | ip as u64;
                 emit_region_call_ic(
                     &mut ops,
@@ -9890,7 +9910,7 @@ pub(crate) fn compile_proto_mem(
                     epilogue,
                     crate::vm::jit_array_append_ic as *const () as usize,
                     packed_fip,
-                    arr as u64 | (val as u64) << 16 | (spread as u64) << 32,
+                    arr as u64 | (val as u64) << 16 | 1u64 << 32,
                     0,
                     arr,
                     refetch,
@@ -14388,6 +14408,18 @@ fn emit_cross_dyn_fill(
     );
 }
 
+env_off_switch! {
+    fn cross3_direct_root_enabled() = "ZIPP_NO_CROSS3_DIRECT_ROOT"
+}
+
+env_off_switch! {
+    fn cross3_root_reuse_enabled() = "ZIPP_NO_CROSS3_ROOT_REUSE"
+}
+
+env_off_switch! {
+    fn cross3_single_arg_enabled() = "ZIPP_NO_CROSS3_SINGLE_ARG"
+}
+
 /// Shared per-function dynamic native-to-native `CROSS3` trampoline for
 /// polymorphic `Call`, `CallWithThis`, and `CallMethod` sites.
 ///
@@ -14439,7 +14471,8 @@ pub(crate) fn emit_cross3_dyn_stub(
     let this_ready = ops.new_dynamic_label();
     let inline_noroot = ops.new_dynamic_label();
     let inline_act_free = ops.new_dynamic_label();
-    let not_act_free = ops.new_dynamic_label();
+    let act_free_rooted = ops.new_dynamic_label();
+    let pop_if_rooted = ops.new_dynamic_label();
     let inline_fill_done = ops.new_dynamic_label();
     let grow = ops.new_dynamic_label();
     let entered_fast = ops.new_dynamic_label();
@@ -14458,7 +14491,7 @@ pub(crate) fn emit_cross3_dyn_stub(
     // With the return address, 88 bytes keeps the stack 16-byte aligned.
     // [0..32] Win64 shadow space
     // [32]    argument pointer, already in place as finish's fifth arg
-    // [40..64] saved prior activation, or just callee index when act-free
+    // [40..64] saved prior activation, or act-free callee index if not using its root
     // [64]    this during growth, then window | flags (fresh=1, rooted=2, act-free=4)
     // [72]    caller's register length for a clean return
     // [80]    finish's packed fid (24 bits), argc (8 bits) and bail ip (32 bits)
@@ -14648,11 +14681,8 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; add r8, rax
         ; cmp r8, [rdi + JIT_REGS_HW_OFFSET as i32]
         ; ja => grow
-        ; test ch, 2
-        ; jz BYTE => not_act_free
         ; test BYTE [r11 + 12], CROSS_DYN_ACT_FREE as i8
         ; jnz => inline_act_free
-        ; => not_act_free
 
         // Both install and restore write the same 16-byte payload. Nested
         // calls can forward that store directly to the save below. The low
@@ -14691,11 +14721,76 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; movdqu [rdi + act + 8], xmm1
         ; jmp BYTE => inline_fill_done
 
-        // Activation-free callee: caller's activation stays installed (bit 2
-        // marks skip so exit jumps straight to `noroot`).
+        // An activation-free callee never consumes the upvalue pointer or
+        // current function metadata. Leave the caller installed (bit 2).
+        // A resolved method can be detached during the call: unless the
+        // caller already roots it in its window, push the callee itself
+        // as the closure/callee pair (bit 1), including for a nested call.
         ; => inline_act_free
-        ; mov DWORD [rsp + 40], r10d
-        ; lea rax, [r9 + 4]
+    );
+    let direct_root = cross3_direct_root_enabled();
+    let save_caller_root = (direct_root && cross3_root_reuse_enabled())
+        .then(|| ops.new_dynamic_label());
+    if let Some(save) = save_caller_root {
+        // Only a bail needs the callee index. The push below already
+        // saves it. Keep a separate copy only for caller-rooted calls.
+        dynasm!(ops
+            ; mov eax, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
+            ; test ch, 2
+            ; jnz => save
+        );
+    } else {
+        dynasm!(ops ; mov DWORD [rsp + 40], r10d);
+        if direct_root {
+            dynasm!(ops ; lea rax, [r9 + 4]);
+        }
+        dynasm!(ops
+            ; test ch, 2
+            ; jnz BYTE => act_free_rooted
+            ; mov eax, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
+        );
+    }
+    dynasm!(ops
+        ; cmp eax, crate::vm::native_call_cap() as i32 - 2
+        ; jae => decline_pop
+    );
+    if direct_root {
+        // Both indices are the same. Write them from the live GPR before
+        // publishing the new root depth, with no intervening safepoint.
+        let slots = JIT_ROOT_SLOTS_OFFSET as i32;
+        dynasm!(ops
+            ; mov DWORD [rdi + rax * 8 + slots], r10d
+            ; mov DWORD [rdi + rax * 8 + slots + 4], r10d
+        );
+    } else {
+        dynasm!(ops
+            ; movd xmm0, r10d
+            ; punpckldq xmm0, xmm0
+            ; movq [rdi + rax * 8 + JIT_ROOT_SLOTS_OFFSET as i32], xmm0
+        );
+    }
+    dynasm!(ops
+        ; inc eax
+        ; mov DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32], eax
+    );
+    if let Some(addr) = root_counter {
+        dynasm!(ops
+            ; mov rax, QWORD addr as i64
+            ; lock inc QWORD [rax]
+        );
+    }
+    dynasm!(ops ; lea rax, [r9 + 6]);
+    if direct_root {
+        dynasm!(ops ; => act_free_rooted);
+    } else {
+        dynasm!(ops
+            ; jmp BYTE >save_free
+            ; => act_free_rooted
+            ; lea rax, [r9 + 4]
+            ; save_free:
+        );
+    }
+    dynasm!(ops
         ; mov [rsp + 64], rax
         ; => inline_fill_done
         ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
@@ -14712,10 +14807,36 @@ pub(crate) fn emit_cross3_dyn_stub(
         //    and `(uninit_mask | param_all_mask) & !written_mask` undefined fill.
         ; => entered_fast
         ; mov [r9], rdx
-        ; movzx ecx, cl
-        ; mov r8, [rsp + 32]
     );
+    // A one-argument callback with exactly one formal can copy straight
+    // into the window. EXTRA_INIT excludes rest, wide fills and any live
+    // uninitialized locals. Leave rax's fresh-window flag intact on misses.
+    let single = (fast_fill && cross3_single_arg_enabled()).then(|| ops.new_dynamic_label());
+    if let Some(ready) = single {
+        dynasm!(ops
+            ; mov r8, [rsp + 32]
+            ; cmp cl, 1
+            ; jne BYTE >general_args
+            ; cmp WORD [BYTE r11 + 26], 1
+            ; jne BYTE >general_args
+            ; test BYTE [BYTE r11 + 12], crate::codegen::CROSS_DYN_EXTRA_INIT as i8
+            ; jnz BYTE >general_args
+            ; mov r10, [r8]
+            ; mov [r9 + 8], r10
+            ; jmp => ready
+            ; general_args:
+            ; movzx ecx, cl
+        );
+    } else {
+        dynasm!(ops
+            ; movzx ecx, cl
+            ; mov r8, [rsp + 32]
+        );
+    }
     let fill = emit_cross_dyn_args(ops, fast_fill);
+    if let Some(ready) = single {
+        dynasm!(ops ; => ready);
+    }
     let rest_apply_cold = ops.new_dynamic_label();
     let rest_empty = ops.new_dynamic_label();
     let rest_alloc = ops.new_dynamic_label();
@@ -14734,11 +14855,12 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; cmp DWORD [rsp + 84], crate::codegen::NO_BAIL as i32
         ; jne BYTE => slow_finish
         ; test dl, 4
-        ; jnz BYTE => noroot
+        ; jnz BYTE => pop_if_rooted
         ; mov r11, [rsp + 40]
         ; mov [rdi + act], r11
         ; movdqu xmm0, [rsp + 48]
         ; movdqu [rdi + act + 8], xmm0
+        ; => pop_if_rooted
         ; test dl, 2
         ; jz BYTE => noroot
         ; dec DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
@@ -14766,6 +14888,7 @@ pub(crate) fn emit_cross3_dyn_stub(
         }
     }
     let slow_act_done = ops.new_dynamic_label();
+    let slow_pop_if_rooted = ops.new_dynamic_label();
     dynasm!(ops
         ; add rsp, STUB_FRAME
         ; ret
@@ -14773,14 +14896,39 @@ pub(crate) fn emit_cross3_dyn_stub(
         // Mid-body bail: capture live callee (may differ after a self-tail
         // call), restore caller activation, then complete through `jit_cross3_finish`.
         ; => slow_finish
-        ; mov r9d, DWORD [rsp + 40]
-        ; test dl, 4
-        ; jnz => slow_act_done
+    );
+    if save_caller_root.is_some() {
+        // Flags 4|2 uniquely identify our act-free callee push. Nested
+        // calls have unwound their roots, so read ours before popping.
+        // Growth always installs an activation and never sets bit 2.
+        let top_callee = JIT_ROOT_SLOTS_OFFSET as i32 - 8 + 4;
+        dynasm!(ops
+            ; test dl, 4
+            ; jz BYTE >restore_activation
+            ; test dl, 2
+            ; jz BYTE >from_caller
+            ; mov eax, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
+            ; mov r9d, DWORD [rdi + rax * 8 + top_callee]
+            ; jmp BYTE => slow_pop_if_rooted
+            ; from_caller:
+            ; mov r9d, DWORD [rsp + 40]
+            ; jmp BYTE => slow_act_done
+            ; restore_activation:
+        );
+    } else {
+        dynasm!(ops
+            ; mov r9d, DWORD [rsp + 40]
+            ; test dl, 4
+            ; jnz => slow_pop_if_rooted
+        );
+    }
+    dynasm!(ops
         ; mov r9d, DWORD [rdi + act + 12]
         ; mov r11, [rsp + 40]
         ; mov [rdi + act], r11
         ; movdqu xmm0, [rsp + 48]
         ; movdqu [rdi + act + 8], xmm0
+        ; => slow_pop_if_rooted
         ; test dl, 2
         ; jz => slow_act_done
         ; dec DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
@@ -14794,7 +14942,16 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov rax, QWORD heap.cross3_finish as i64
         ; call rax
         ; jmp => return_value
-
+    );
+    if let Some(save) = save_caller_root {
+        dynasm!(ops
+            ; => save
+            ; mov DWORD [rsp + 40], r10d
+            ; lea rax, [r9 + 4]
+            ; jmp => act_free_rooted
+        );
+    }
+    dynasm!(ops
         ; => decline_pop
         ; add rsp, STUB_FRAME
         ; jmp => fast_decline
@@ -16551,7 +16708,6 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
     let route_ok = ops.new_dynamic_label();
     let depth_ok = ops.new_dynamic_label();
     let no_upvals = ops.new_dynamic_label();
-    let set_upvals = ops.new_dynamic_label();
     let skip_derived_push = ops.new_dynamic_label();
     let fast_fill = crate::vm::cross3_dyn_fast_fill_enabled();
     let check_ret_undef = ops.new_dynamic_label();
@@ -16686,29 +16842,25 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
         ; mov rax, [rdi + act]
         ; mov [rsp + 40], rax
-        ; mov rax, [rdi + act + 8]
-        ; mov [rsp + 48], rax
-        ; mov rcx, [rdi + act + 16]
-        ; mov [rsp + 56], rcx
+        // Match the dynamic call stub's 16-byte activation payload on
+        // install, save and restore. The low half is the caller's GC root.
+        ; movdqu xmm0, [rdi + act + 8]
+        ; movdqu [rsp + 48], xmm0
         ; mov ecx, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
-        ; mov [rdi + rcx * 8 + JIT_ROOT_SLOTS_OFFSET as i32], rax
+        ; movq [rdi + rcx * 8 + JIT_ROOT_SLOTS_OFFSET as i32], xmm0
         ; inc ecx
         ; mov DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32], ecx
 
         ; mov QWORD [rdi + act], 0x0101
         // The adjacent closure and callee words already match the activation.
-        ; mov r8, [rdx + 40]
-        ; mov eax, r8d
-        ; mov [rdi + act + 8], r8
+        ; movq xmm1, [rdx + 40]
+        ; movd eax, xmm1
         ; cmp eax, -1
-        ; je => no_upvals
+        ; je BYTE => no_upvals
         ; mov r8, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-        ; mov rax, [r8 + rax * 8]
-        ; jmp => set_upvals
+        ; movhps xmm1, [r8 + rax * 8]
         ; => no_upvals
-        ; xor eax, eax
-        ; => set_upvals
-        ; mov [rdi + act + 16], rax
+        ; movdqu [rdi + act + 8], xmm1
 
         // 4. For derived parents, push child DerivedCtorState at caller_top + 64.
         ; cmp BYTE [rsp + 111], 0
@@ -16750,10 +16902,8 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
 
         ; mov r11, [rsp + 40]
         ; mov [rdi + act], r11
-        ; mov r11, [rsp + 48]
-        ; mov [rdi + act + 8], r11
-        ; mov r11, [rsp + 56]
-        ; mov [rdi + act + 16], r11
+        ; movdqu xmm0, [rsp + 48]
+        ; movdqu [rdi + act + 8], xmm0
         ; dec DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
         ; dec DWORD [rdi + depth]
 
@@ -16900,7 +17050,6 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
         let decline_pop = ops.new_dynamic_label();
         let caller_noroot = ops.new_dynamic_label();
         let no_upvals = ops.new_dynamic_label();
-        let set_upvals = ops.new_dynamic_label();
         let skip_derived_push = ops.new_dynamic_label();
         let fast_fill = crate::vm::cross3_dyn_fast_fill_enabled();
         let restore_noroot = ops.new_dynamic_label();
@@ -17032,14 +17181,12 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             // 4. Save caller activation (pushing root only if frame-free) and install callee's.
             ; mov rax, [rdi + act]
             ; mov [rsp + 48], rax
-            ; mov rax, [rdi + act + 8]
-            ; mov [rsp + 56], rax
-            ; mov rcx, [rdi + act + 16]
-            ; mov [rsp + 64], rcx
-            ; cmp WORD [rdi + act], 0x0101
-            ; jne => caller_noroot
+            ; movdqu xmm0, [rdi + act + 8]
+            ; movdqu [rsp + 56], xmm0
+            ; cmp ax, 0x0101
+            ; jne BYTE => caller_noroot
             ; mov ecx, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
-            ; mov [rdi + rcx * 8 + JIT_ROOT_SLOTS_OFFSET as i32], rax
+            ; movq [rdi + rcx * 8 + JIT_ROOT_SLOTS_OFFSET as i32], xmm0
             ; inc ecx
             ; mov DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32], ecx
             ; => caller_noroot
@@ -17055,16 +17202,14 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; mov r8d, DWORD [rdx + 40]
             ; shl r8, 32
             ; or r8, rax
-            ; mov [rdi + act + 8], r8
+            // MOVQ also clears the high half for a closure without upvalues.
+            ; movq xmm1, r8
             ; cmp eax, -1
-            ; je => no_upvals
+            ; je BYTE => no_upvals
             ; mov r8, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-            ; mov rax, [r8 + rax * 8]
-            ; jmp => set_upvals
+            ; movhps xmm1, [r8 + rax * 8]
             ; => no_upvals
-            ; xor eax, eax
-            ; => set_upvals
-            ; mov [rdi + act + 16], rax
+            ; movdqu [rdi + act + 8], xmm1
 
             // 5. For derived constructors (`kind == 2`), push `DerivedCtorState`.
             ; cmp BYTE [rsp + 111], 2
@@ -17109,13 +17254,11 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
 
             ; mov r11, [rsp + 48]
             ; mov [rdi + act], r11
-            ; mov r11, [rsp + 56]
-            ; mov [rdi + act + 8], r11
-            ; mov r11, [rsp + 64]
-            ; mov [rdi + act + 16], r11
+            ; movdqu xmm0, [rsp + 56]
+            ; movdqu [rdi + act + 8], xmm0
             // The saved caller's frame-free flag is exactly the push predicate.
-            ; cmp WORD [rsp + 48], 0x0101
-            ; jne => restore_noroot
+            ; cmp r11w, 0x0101
+            ; jne BYTE => restore_noroot
             ; dec DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
             ; => restore_noroot
             ; dec DWORD [rdi + depth]
@@ -18289,10 +18432,12 @@ pub(crate) fn emit_class_read_guard(
     miss: dynasmrt::DynamicLabel,
 ) {
     dynasm!(ops ; mov rax, [rbx + dreg(obj)]);
-    emit_class_guard(ops, 0, lane.recv_shape, lane.class, lane.ver, lane.epoch, miss);
+    emit_class_guard(ops, 0, lane.recv_shape, lane.class, lane.ver, Some(lane.epoch), miss);
 }
 
 /// Shared class-method proof for windowed and register-resident receivers.
+/// Only a clean parentless class can omit the global epoch. Its version
+/// covers all member mutations (`Vm::note_class_member_change`).
 /// HotMirror starts with adjacent shape and fid words (layout checked in
 /// host_api), so one x86-64 comparison proves both the absence of an own
 /// shadow and the receiver's class. On success [r11 + rcx*8] still names
@@ -18303,7 +18448,7 @@ pub(crate) fn emit_class_guard(
     shape: u32,
     class: u32,
     ver: u32,
-    epoch: u32,
+    epoch: Option<u32>,
     miss: dynasmrt::DynamicLabel,
 ) {
     debug_assert!(!matches!(ro, 1 | 10 | 11));
@@ -18329,9 +18474,13 @@ pub(crate) fn emit_class_guard(
         ; mov r10, [rdi + versions_raw]
         ; cmp DWORD [r10 + class_off], ver as i32
         ; jne => miss
-        ; cmp DWORD [rdi + epoch_off], epoch as i32
-        ; jne => miss
     );
+    if let Some(epoch) = epoch {
+        dynasm!(ops
+            ; cmp DWORD [rdi + epoch_off], epoch as i32
+            ; jne => miss
+        );
+    }
 }
 
 /// Inline stamped prototype-method read guard for ES5 `Foo.prototype.m()`

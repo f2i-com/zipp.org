@@ -31,6 +31,7 @@ fn object_spread_inline_child() {
             r#"proto []| [["__proto__",5]]|__proto__"#,
             r#"attrs truetruetrue [["a",1],["b",2]]|a,b"#,
             r#"throw x"#,
+            r#"copies 44850 0"#,
         ]
     );
     // A falsy OBJECT (`IsHTMLDDA`) as the `&&` operand is spread itself:
@@ -136,6 +137,20 @@ out.push("attrs " + d.writable + d.enumerable + d.configurable + " " + show(o10)
 let thrown = "none";
 try { ({ a: 1, ...{ b: (() => { throw new Error("x"); })() } }); } catch (e) { thrown = e.message; }
 out.push("throw " + thrown);
+
+// 12. A spread of a variable copies the visible keys, then publishes the
+// destination's own slots. Alternate layouts and append after that copy.
+let total = 0, wrong = 0;
+function copy(src) { return { ...src, after: 1 }; }
+for (let i = 0; i < N; i++) {
+  const src = i % 2 ? { value: i, tag: "a" } : { tag: "b", value: i, extra: 2 };
+  const dest = copy(src);
+  total += dest.value;
+  dest.value = -1;
+  if (src.value !== i || dest.tag !== src.tag || dest.extra !== src.extra ||
+      dest.value !== -1 || dest.after !== 1 || "after" in src) wrong++;
+}
+out.push("copies " + total + " " + wrong);
 
 console.log(out.join("\n"));
 "####;

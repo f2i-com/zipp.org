@@ -12,6 +12,12 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// Send Set spreads through the generic array append helper.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn jit_set_spread_enabled() = "ZIPP_NO_JIT_SET_SPREAD"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_JIT_CTOR_CALL=1`: a compiled call of a built-in constructor
     /// as a function deopts, as before `jit_native_like_callee`.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -3185,8 +3191,27 @@ impl<'p> Vm<'p> {
             1 => {
                 let arr = self.get(base, a);
                 let vv = self.get(base, b);
-                self.array_append_op(arr.heap_index(), vv, (packed_args >> 32) & 1 != 0)
-                    .map(|()| arr)
+                let spread = (packed_args >> 32) & 1 != 0;
+                // A Set cannot have mapped arguments or indexed array
+                // overlays. Use the same iterator proof as array_append_op,
+                // including subclass overrides and %SetIteratorPrototype%.next.
+                // The bulk copy skips tombstones, marks old destinations and
+                // invalidates array mirrors. No iterator is read on a decline.
+                if spread
+                    && jit_set_spread_enabled()
+                    && vv.is_heap()
+                    && matches!(self.heap.get(vv.heap_index()), HeapObj::Set(_))
+                    && self.builtin_iter_fast(vv, false)
+                    && self.heap.array_extend_from_set(
+                        arr.heap_index(),
+                        vv.heap_index(),
+                        self.coll_dead_prefix(vv.heap_index()),
+                    )
+                {
+                    Ok(arr)
+                } else {
+                    self.array_append_op(arr.heap_index(), vv, spread).map(|()| arr)
+                }
             }
             _ => {
                 let callee = self.get(base, a);

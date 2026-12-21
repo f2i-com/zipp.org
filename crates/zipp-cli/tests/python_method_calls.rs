@@ -30,6 +30,43 @@ fn check(source: &str, expected: &str) {
 }
 
 #[test]
+fn append_preserves_method_resolution_results_and_growing_lists() {
+    check(
+        r#"
+def fill(obj, n):
+    for i in range(n):
+        value = [i]
+        result = obj.append(value)
+        if result is not None:
+            print("override", result)
+        else:
+            assert len(obj) > 0 and obj[-1] is value
+
+items = []
+fill(items, 2000)
+print(len(items), items[0], items[999], items[-1])
+try:
+    fill(bytearray(), 1)
+except TypeError:
+    print("bad element")
+
+class Custom(list):
+    def append(self, value):
+        return value[0] + 10
+
+custom = Custom()
+fill(custom, 2)
+custom.append = lambda value: value[0] + 20
+fill(custom, 2)
+print(len(custom))
+fill(items, 3)
+print(len(items), items[-3:])
+"#,
+        "2000 [0] [999] [1999]\nbad element\noverride 10\noverride 11\noverride 20\noverride 21\n0\n2003 [[0], [1], [2]]\n",
+    );
+}
+
+#[test]
 fn field_updates_preserve_layout_changes_overflow_and_descriptors() {
     check(
         r#"

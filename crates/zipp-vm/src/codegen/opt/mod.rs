@@ -81,6 +81,8 @@ pub(crate) struct HasPropPlan {
 /// One inlinable callee's bytecode and cached feedback (`OptCallees::bodies`).
 pub(crate) struct OptCallee<'a> {
     pub(crate) fid: u32,
+    /// A Tier O body means this callee has already had its warmup period.
+    pub(crate) warmed: bool,
     pub(crate) proto: &'a FuncProto,
     pub(crate) prop_shape: PropShapePlan,
     pub(crate) const_strs: FxHashMap<u32, u64>,
@@ -93,8 +95,7 @@ pub(crate) struct OptCallee<'a> {
     pub(crate) keyed_get: FxHashMap<usize, KeyedGetPlan>,
     /// Constant-string `HasProp` inline shape IC plans for this callee (`ip -> HasPropPlan`).
     pub(crate) has_prop: FxHashMap<usize, HasPropPlan>,
-    /// Monomorphic `Call` / `CallWithThis` / `CallMethod` sites inside this callee
-    /// for depth-2 inlining (`ip -> Site`).
+    /// Nested call targets and guarded class-method reads (`ip -> Site`).
     pub(crate) sites: FxHashMap<usize, build::Site>,
     /// Plain `Upvals::Vals` `MakeClosure` / `MakeArrow` plans inside this callee
     /// for closure-factory inlining (`ip -> PlainClosurePlan`).
@@ -109,9 +110,13 @@ pub(crate) struct OptCallee<'a> {
 /// What the VM supplies for Tier O's inlining, from the caches.
 #[derive(Default)]
 pub(crate) struct OptCallees<'a> {
+    /// Existing CallWithThis plans for calls forwarded through an inline.
+    pub(crate) tail_calls: FxHashMap<(u32, u16), super::SameProtoCross3Plan>,
     /// The bodies Tier O may inline, by function id, each with its own
     /// property plan, rooted string constants, and polymorphic read ways.
     pub(crate) bodies: FxHashMap<u32, OptCallee<'a>>,
+    /// Clean parentless classes, keyed by heap index and slot version.
+    pub(crate) local_class_versions: rustc_hash::FxHashSet<(u32, u32)>,
     /// The `GetProp` sites whose cache found a class getter
     /// (`Vm::ic_class_getter_read`), by position.
     pub(crate) getters: ClassReadPlan,
@@ -325,7 +330,94 @@ pub(crate) fn plan_callee_ids(
     ids
 }
 
-/// Depth-1 nested monomorphic call/method sites inside a callee (`OptCallee::sites`),
+env_off_switch! {
+    /// Check a partially inlined receiver and its observed shape in one branch.
+    fn opt_truthy_shape_enabled() = "ZIPP_NO_OPT_TRUTHY_SHAPE"
+}
+
+env_off_switch! {
+    /// Share a guarded field and its length along a pure control-flow edge.
+    fn opt_array_length_reuse_enabled() = "ZIPP_NO_OPT_ARRAY_LENGTH_REUSE"
+}
+
+env_off_switch! {
+    /// Specialize a string addition immediately stored back to its source field.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn opt_field_string_append_enabled() = "ZIPP_NO_OPT_FIELD_STRING_APPEND"
+}
+
+env_off_switch! {
+    /// Share the owner's field storage across a guarded callback lookup.
+    fn opt_field_callback_enabled() = "ZIPP_NO_OPT_FIELD_CALLBACK"
+}
+
+env_off_switch! {
+    /// Reuse the guarded windowed call for a forwarded, known method.
+    fn opt_tail_cross_enabled() = "ZIPP_NO_OPT_TAIL_CROSS"
+}
+
+env_off_switch! {
+    /// Prefer the windowed call on the cold edge of a partial inline.
+    fn opt_cold_cross_enabled() = "ZIPP_NO_OPT_COLD_CROSS"
+}
+
+env_off_switch! {
+    /// Retain only paths leading to an inlined return, including early exits before loops.
+    fn opt_inline_returns_enabled() = "ZIPP_NO_OPT_INLINE_RETURNS"
+}
+
+env_off_switch! {
+    /// Forward void tail calls when all of the leaf's paths require a call.
+    fn opt_forward_leaf_enabled() = "ZIPP_NO_OPT_FORWARD_LEAF"
+}
+
+env_off_switch! {
+    /// Inline small methods assigning a freshly created record to this.
+    fn opt_record_store_enabled() = "ZIPP_NO_OPT_RECORD_STORE"
+}
+
+env_off_switch! {
+    /// Disable partial inlining through the first arm of a state dispatcher.
+    fn opt_dispatch_inline_enabled() = "ZIPP_NO_OPT_DISPATCH_INLINE"
+}
+
+pub(crate) fn opt_dispatch_site(c: &FuncProto) -> Option<usize> {
+    if opt_dispatch_inline_enabled() && opt_partial_inline_enabled() && opt_nested_partial_inline_enabled() {
+        build::dispatch_site(c)
+    } else {
+        None
+    }
+}
+
+/// Counter methods have one small hot path even if cold arms make the
+/// full function larger than the normal callee budget.
+pub(crate) fn opt_counter_candidate(c: &FuncProto) -> bool {
+    opt_partial_inline_enabled() && opt_counter_inline_enabled() && build::counter_candidate(c)
+}
+
+env_off_switch! {
+    /// Disable forwarding of guarded receiver updates through a hot path.
+    fn opt_counter_inline_enabled() = "ZIPP_NO_OPT_COUNTER_INLINE"
+}
+
+env_off_switch! {
+    /// Call the guarded leaf directly on a nested partial inline's cold edges.
+    fn opt_inline_tail_enabled() = "ZIPP_NO_OPT_INLINE_TAIL"
+}
+
+/// Gather the extra call feedback only for a small forwarding method
+/// that may itself end in a partial inline.
+pub(crate) fn has_partial_tail(callee: &FuncProto) -> bool {
+    use crate::bytecode::Instr;
+    opt_partial_inline_enabled()
+        && opt_nested_partial_inline_enabled()
+        && callee.code.iter().enumerate().any(|(ip, i)| {
+            matches!(i, Instr::CallMethod { .. } | Instr::CallWithThis { .. })
+                && build::void_tail(&callee.code, ip)
+        })
+}
+
+/// Nested call targets and class-method reads inside a callee (`OptCallee::sites`),
 /// excluding recursion (`self_fid` / `top_fid`) and polymorphic sites.
 pub(crate) fn plan_nested_sites(
     proto: &FuncProto,
@@ -364,6 +456,14 @@ pub(crate) fn plan_nested_sites(
             continue;
         };
         if sub_fid == self_fid || sub_fid == top_fid {
+            continue;
+        }
+        // Preserve a resolved method read before argument evaluation, e.g.
+        // obj.m(String.fromCodePoint(cp)). It does not enqueue another body.
+        if matches!(proto.code.get(ip), Some(Instr::GetProp { .. }))
+            && matches!(site, build::Site::ClassMethod { .. })
+        {
+            sites.insert(ip, site);
             continue;
         }
         let ok = match (proto.code.get(ip), site) {
@@ -439,6 +539,11 @@ env_off_switch! {
     /// branch specialization (`if (typeof x === 'string') x = [x]; for (...) arr.includes(x[i])`)
     /// (same-binary A/B).
     fn opt_singleton_arr_peel_enabled() = "ZIPP_NO_OPT_SINGLETON_ARR_PEEL"
+}
+
+env_off_switch! {
+    /// Disable batched includes probes on a verified membership loop.
+    fn opt_arr_intersect_enabled() = "ZIPP_NO_OPT_ARR_INTERSECT"
 }
 
 env_off_switch! {
@@ -587,6 +692,18 @@ env_off_switch! {
     /// `ZIPP_NO_OPT_BIGRAM_FAST=1`: skip the zero-FFI 1+1 ASCII bigram
     /// `packed_ascii_slots` probe in `ColdTask::AddTSlow` (same-binary A/B, Step 46K).
     fn opt_bigram_fast_enabled() = "ZIPP_NO_OPT_BIGRAM_FAST"
+}
+
+env_off_switch! {
+    /// Route every pure string append through the regular concat helper.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn opt_packed_append_enabled() = "ZIPP_NO_OPT_PACKED_APPEND"
+}
+
+env_off_switch! {
+    /// Send non-flat prefixes back through the boxed concat helper.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn opt_rope_append_enabled() = "ZIPP_NO_OPT_ROPE_APPEND"
 }
 
 env_off_switch! {
@@ -828,6 +945,16 @@ env_off_switch! {
 #[inline]
 pub(crate) fn opt_partial_inline_enabled() -> bool {
     opt_partial_inline_on()
+}
+
+env_off_switch! {
+    /// Require the global prototype epoch even on clean parentless classes.
+    fn opt_local_class_version_enabled() = "ZIPP_NO_OPT_LOCAL_CLASS_VERSION"
+}
+
+env_off_switch! {
+    /// Keep direct partial inlining but require nested calls to inline whole.
+    fn opt_nested_partial_inline_enabled() = "ZIPP_NO_OPT_NESTED_PARTIAL_INLINE"
 }
 
 env_off_switch! {
@@ -1075,6 +1202,10 @@ fn ir_wanted(func_id: u32) -> bool {
 fn print_ir(f: &build::Func, stage: &str) {
     use build::Term;
     eprintln!("[opt-ir] fn{} {stage}: {} blocks, {} values", f.func_id, f.blocks.len(), f.insts.len());
+    #[cfg(not(feature = "safe-sandbox"))]
+    if !f.split_summary.is_empty() {
+        eprintln!("  split summaries {:?}, materialize {:?}", f.split_summary, f.split_materialize);
+    }
     for (b, block) in f.blocks.iter().enumerate() {
         eprintln!("  b{b}: preds {:?}", block.preds);
         for &v in &block.insts {
@@ -1273,19 +1404,25 @@ pub(crate) fn compile(
     };
     let mut func = build::build(proto, func_id, &inputs)?;
     func.class_read = class_read.iter().map(|(&ip, &l)| (ip as u32, l)).collect();
+    if opt_local_class_version_enabled() {
+        func.local_class_versions.clone_from(&callees.local_class_versions);
+    }
     func.heap = Some(env.heap);
     hoist::optimize_regexp_exec(&mut func, proto, env.generic);
     let show_ir = ir_wanted(func_id);
     if show_ir {
         print_ir(&func, "built");
     }
-    hoist::optimize(&mut func);
+    hoist::optimize(&mut func, env.generic);
     if crate::vm::opt_range_fold_enabled() {
         hoist::fold_int_ranges(&mut func);
     }
     if crate::vm::opt_bitmask_fold_enabled() {
         hoist::fold_int_bitmasks(&mut func);
     }
+    // Folding turns chains of equality tests into the short diamond
+    // that the guarded load scheduler can prove safe to cross.
+    hoist::schedule_join_loads(&mut func);
     #[cfg(not(feature = "safe-sandbox"))]
     if opt_match_count_fuse_enabled() {
         hoist::fuse_match_count(&mut func, env.generic);
@@ -1326,7 +1463,7 @@ pub(crate) fn compile(
     }
     #[cfg(not(feature = "safe-sandbox"))]
     if crate::vm::opt_rx_lit_elide_enabled() {
-        hoist::elide_regexp_literals(&mut func, proto);
+        hoist::elide_regexp_literals(&mut func, proto, env.generic);
     }
     #[cfg(not(feature = "safe-sandbox"))]
     if opt_stack_lit_sroa_enabled() {
@@ -1344,6 +1481,7 @@ pub(crate) fn compile(
     func.route_epoch = env.route_epoch;
     func.d3_mut_callees = callees.mut_callees.clone();
     func.d3_void_callees = callees.void_callees.clone();
+    func.tail_calls = callees.tail_calls.clone();
     func.cross = cross_plan
         .iter()
         .filter(|(_, s)| !s.cross3.is_empty() || s.cross3m.is_some() || s.proto_read.is_some() || s.class_method)
@@ -1596,6 +1734,10 @@ impl super::Jit {
     /// parked one an array builtin still runs from the entry it took.
     fn opt_body_current(&self, func_id: u32, body_gen: u32) -> bool {
         self.opt_gen.get(&func_id) == Some(&body_gen)
+    }
+
+    pub(crate) fn has_opt_body(&self, func_id: u32) -> bool {
+        self.opt_gen.contains_key(&func_id)
     }
 
     /// The number the next Tier O body of any function takes.

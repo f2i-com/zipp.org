@@ -98,6 +98,111 @@ fn repeated_exec_misses_preserve_statics_and_strict_last_index_writes() {
 }
 
 #[test]
+fn hot_exec_cached_misses_keep_result_identity_and_observe_late_overrides() {
+    let out = run_ok(
+        r#"
+        function scan(re, text) { return re.exec(text); }
+        const open = /\[/g, line = /([\r\n][\t ]*)#/g, sticky = /\[/y;
+        for (let i = 0; i < 4000; ++i) {
+          if (scan(i & 1 ? open : line, 'plain text') !== null) throw 'miss';
+        }
+        const first = scan(open, '😀[a]');
+        const end = open.lastIndex;
+        const miss = scan(open, 'no bracket');
+        const second = scan(open, '[b]');
+        console.log([first.index, end, miss, second.index, open.lastIndex,
+                     first !== second, first.input].join('|'));
+        console.log([scan(sticky, 'x['), sticky.lastIndex, scan(sticky, '[')[0],
+                     sticky.lastIndex, scan(sticky, 'x'), sticky.lastIndex].join('|'));
+        const match = scan(line, 'a\n #');
+        console.log([match.index, match[1].length, line.lastIndex].join('|'));
+        let calls = 0;
+        open.exec = function (s) { ++calls; return this.source + s; };
+        console.log(scan(open, 'late') + '|' + calls);
+        delete open.exec;
+        Object.defineProperty(open, 'lastIndex', {value: 0, writable: false});
+        for (const text of ['none', '[']) {
+          try { scan(open, text); } catch (e) { console.log(e instanceof TypeError); }
+        }
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "2|3||0|1|true|😀[a]",
+            "|0|[|1||0",
+            "1|2|4",
+            r"\[late|1",
+            "true",
+            "true"
+        ]
+    );
+}
+
+#[test]
+fn resumed_exec_preserves_fresh_arrays_and_match_properties() {
+    let out = run_ok(
+        r#"
+        function scan(re, text) { return re.exec(text); }
+        const literal = /::/g, digits = /[0-9]+/g;
+        const text = "a::12::345!";
+        let saved, total = 0;
+        for (let i = 0; i < 1500; ++i) {
+            const re = i & 1 ? literal : digits;
+            const first = scan(re, text);
+            const second = scan(re, text);
+            if (first === second || first === saved || scan(re, text) !== null) throw "identity";
+            if (re.lastIndex !== 0 || second.input !== text) throw "state";
+            total += first.index + second.index + second[0].length;
+            if (i === 0) saved = second;
+        }
+        console.log([total, saved.index, saved[0], saved.input, saved.length,
+                     saved.groups === undefined, Object.keys(saved)].join("|"));
+        saved[0] = "edit";
+        saved.index = -1;
+        const fresh = scan(digits, text);
+        console.log([fresh.index, fresh[0], digits.lastIndex, saved[0], saved.index,
+                     RegExp.leftContext, RegExp.rightContext].join("|"));
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "15750|7|345|a::12::345!|1|true|0,index,input,groups",
+            "3|12|5|edit|-1|a::|::345!"
+        ]
+    );
+}
+
+#[test]
+fn resumed_exec_distinguishes_sticky_global_and_stateless_searches() {
+    let out = run_ok(
+        r#"
+        function scan(re, text) { return re.exec(text); }
+        const text = "a::12::345!";
+        const sticky = /::/y, plain = /::/, captures = /([0-9]+)!/g;
+        for (let i = 0; i < 1500; ++i) {
+            sticky.lastIndex = 1;
+            if (scan(sticky, text)[0] !== "::" || scan(sticky, text) !== null) throw "sticky";
+            if (sticky.lastIndex !== 0) throw "reset";
+        }
+        plain.lastIndex = 90;
+        console.log([scan(plain, text).index, plain.lastIndex, scan(plain, "none"), plain.lastIndex].join("|"));
+        sticky.lastIndex = -1;
+        console.log([scan(sticky, "::").index, sticky.lastIndex, scan(sticky, text), sticky.lastIndex].join("|"));
+        captures.lastIndex = 2;
+        const match = scan(captures, text);
+        console.log([match.index, match[1], captures.lastIndex, scan(captures, text),
+                     captures.lastIndex, RegExp.$1].join("|"));
+        const indexed = /::/dg;
+        indexed.lastIndex = 3;
+        console.log([scan(indexed, text).indices[0], indexed.lastIndex].join("|"));
+        "#,
+    );
+    assert_eq!(out, ["1|90||90", "0|2||0", "7|345|11||0|345", "5,7|7"]);
+}
+
+#[test]
 fn escaping_exec_keeps_live_values_when_a_hot_call_needs_coercion() {
     let out = run_ok(
         r#"

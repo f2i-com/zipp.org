@@ -1281,7 +1281,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 if matches!(kind, 0 | 1 | 2) {
-                    self.class_proto_epoch = self.class_proto_epoch.wrapping_add(1);
+                    self.note_class_member_change(cv.heap_index());
                 }
                 if let Some(stored) = stored_member {
                     // The store is committed and the mutable ClassData
@@ -6559,6 +6559,13 @@ impl<'p> Vm<'p> {
                 }
             }
             opt_callees.class_epoch = self.mi_class_epoch;
+            for lane in class_read.values() {
+                if matches!(self.heap.get(lane.class), HeapObj::Class(c)
+                    if c.parent.is_none() && !c.proto_dirty && !c.reproto_instances)
+                {
+                    opt_callees.local_class_versions.insert((lane.class, lane.ver));
+                }
+            }
             // A body is planned once, and deeper calls admit fewer nested
             // sites. Visit the shallowest occurrence first, even when the
             // same function is also called through a wrapper.
@@ -6600,7 +6607,9 @@ impl<'p> Vm<'p> {
                     continue;
                 }
                 let callee: &'p crate::bytecode::FuncProto = self.func(fid as usize);
-                if callee.code.len() <= 64
+                let counter = crate::codegen::opt_counter_candidate(callee);
+                let dispatch = (depth == 0).then(|| crate::codegen::opt_dispatch_site(callee)).flatten();
+                if (callee.code.len() <= 64 || counter || dispatch.is_some())
                     && !callee.is_generator
                     && !callee.is_async
                     && callee.rest_reg.is_none()
@@ -6614,9 +6623,30 @@ impl<'p> Vm<'p> {
                         _ => true,
                     })
                 {
-                    let mut c_prop = self.build_prop_shape_plan(fid);
-                    let c_strs = self.jit_build_const_strs(fid);
-                    let c_const_props = self.build_const_prop_plan(fid);
+                    // dispatch_arm can inline only the entry test and its first
+                    // class method. All property reads in that test are at
+                    // offsets 0 and (for a global enum) 2. Avoid propagating
+                    // register hints across every cold switch arm.
+                    let dispatch_lane = if let Some(ip) = dispatch {
+                        let Some(lane) = self.ic_class_method_read(fid, ip) else {
+                            continue;
+                        };
+                        Some((ip, lane))
+                    } else {
+                        None
+                    };
+                    let feedback = if dispatch.is_some() {
+                        &callee.code[..3]
+                    } else {
+                        &callee.code[..]
+                    };
+                    let mut c_prop = self.build_prop_shape_plan_for(fid, feedback);
+                    let c_strs = if dispatch.is_some() {
+                        Default::default()
+                    } else {
+                        self.jit_build_const_strs(fid)
+                    };
+                    let c_const_props = self.build_const_prop_plan_for(fid, feedback);
                     if crate::vm::opt_const_prop_func_enabled() {
                         for &(_, _, bits) in c_const_props.values() {
                             let v = Value::from_bits(bits);
@@ -6634,9 +6664,26 @@ impl<'p> Vm<'p> {
                             }
                         }
                     }
-                    let c_prop_key_ids = self.build_prop_key_ids(fid);
-                    let c_keyed_get = self.build_keyed_get_plan(fid);
-                    let c_has_prop = self.build_has_prop_plan(fid, &c_strs);
+                    let (c_prop_key_ids, c_keyed_get, c_has_prop) = if dispatch.is_some() {
+                        // Retain the canonical key for each inlined read's
+                        // slow path without interning the cold arms' names.
+                        let mut keys = Vec::new();
+                        for ins in feedback {
+                            if let Instr::GetProp { name, .. } = *ins {
+                                if keys.len() <= name as usize {
+                                    keys.resize(name as usize + 1, 0);
+                                }
+                                keys[name as usize] = self.prop_key_id(fid, name);
+                            }
+                        }
+                        (keys, Default::default(), Default::default())
+                    } else {
+                        (
+                            self.build_prop_key_ids(fid),
+                            self.build_keyed_get_plan(fid),
+                            self.build_has_prop_plan(fid, &c_strs),
+                        )
+                    };
                     let mut c_poly = rustc_hash::FxHashMap::default();
                     #[cfg(not(feature = "safe-sandbox"))]
                     let mut c_addt = rustc_hash::FxHashSet::default();
@@ -6646,9 +6693,10 @@ impl<'p> Vm<'p> {
                         .arith_fb
                         .get(fid as usize)
                         .and_then(|o| o.as_deref());
-                    let mut has_call = false;
+                    let mut has_call = dispatch.is_some();
+                    let mut has_register_call = false;
                     let mut has_closure = false;
-                    for (cip, cinstr) in callee.code.iter().enumerate() {
+                    for (cip, cinstr) in feedback.iter().enumerate() {
                         match cinstr {
                             Instr::GetProp { .. } => {
                                 let ways = self.ic_own_data_ways(fid, cip);
@@ -6698,9 +6746,11 @@ impl<'p> Vm<'p> {
                                     c_addt.insert(cip);
                                 }
                             }
-                            Instr::Call { .. }
-                            | Instr::CallWithThis { .. }
-                            | Instr::CallMethod { .. } => has_call = true,
+                            Instr::Call { .. } | Instr::CallWithThis { .. } => {
+                                has_register_call = true;
+                                has_call = true;
+                            }
+                            Instr::CallMethod { .. } => has_call = true,
                             Instr::MakeClosure { .. } | Instr::MakeArrow { .. } => {
                                 has_closure = true;
                             }
@@ -6718,11 +6768,24 @@ impl<'p> Vm<'p> {
                     };
                     let allow_nested_sites = depth == 0
                         || (depth == 1
-                            && callee.code.len() <= 16
-                            && crate::codegen::opt_closure_inline_enabled());
+                            && (counter
+                                || (callee.code.len() <= 16 && crate::codegen::opt_closure_inline_enabled())
+                                || (has_call && crate::codegen::opt_has_partial_tail(callee))));
                     let c_sites = if allow_nested_sites && has_call {
-                        let (c_cross, _, _) = self.build_cross_call_plan(fid, None, false);
-                        let c_class_read = self.build_class_read_plan(fid);
+                        // Supply only the first handler, without recursively
+                        // gathering the other arms of a large dispatcher.
+                        let (c_cross, c_class_read) = if let Some((ip, lane)) = dispatch_lane {
+                            let mut reads = crate::codegen::ClassReadPlan::default();
+                            reads.insert(ip, lane);
+                            (Default::default(), reads)
+                        } else {
+                            let cross = if has_register_call {
+                                self.build_nested_cross_call_plan(fid)
+                            } else {
+                                Default::default()
+                            };
+                            (cross, self.build_class_read_plan(fid))
+                        };
                         let (sites, sub_fids) = crate::codegen::opt_plan_nested_sites(
                             callee,
                             &c_cross,
@@ -6732,9 +6795,27 @@ impl<'p> Vm<'p> {
                             fid,
                             func_id,
                         );
+                        // A forwarded method's operands are SSA values in
+                        // the outer caller. Keep the already validated method
+                        // plan, never a plain call's sloppy-this policy.
+                        for (&ip, site) in &c_cross {
+                            if matches!(callee.code[ip], Instr::CallWithThis { .. }) {
+                                for arm in site.cross3.iter() {
+                                    if arm.act_free && (1..=3).contains(&arm.argc)
+                                        && arm.fid != func_id && sub_fids.contains(&arm.fid)
+                                    {
+                                        opt_callees.tail_calls.insert((arm.fid, arm.argc), arm);
+                                    }
+                                }
+                            }
+                        }
                         for sub_fid in sub_fids {
                             if !opt_callees.bodies.contains_key(&sub_fid) {
-                                queue.push_back((sub_fid, depth + 1));
+                                // A forwarded arm receives the regular handler
+                                // budget. Never expand another large dispatcher.
+                                if dispatch.is_none() || self.func(sub_fid as usize).code.len() <= 64 {
+                                    queue.push_back((sub_fid, if dispatch.is_some() { 0 } else { depth + 1 }));
+                                }
                             }
                         }
                         sites
@@ -6745,6 +6826,7 @@ impl<'p> Vm<'p> {
                         fid,
                         crate::codegen::OptCallee {
                             fid,
+                            warmed: self.jit.has_opt_body(fid),
                             proto: callee,
                             prop_shape: c_prop,
                             const_strs: c_strs,
@@ -6913,6 +6995,10 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
+        }
+        // The outer body now uses the callee's mask generation too.
+        for arm in opt_callees.tail_calls.values() {
+            self.jit.note_cross_baked(func_id, &[(arm.fid, arm.mask_gen)]);
         }
         opt_callees
     }

@@ -421,6 +421,12 @@ env_off_switch! {
     fn opt_split_direct_enabled() = "ZIPP_NO_OPT_SPLIT_DIRECT"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// Keep the full result array for split calls using only count and tail.
+    fn split_summary_enabled() = "ZIPP_NO_SPLIT_SUMMARY"
+}
+
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 env_off_switch! {
     /// `ZIPP_NO_OPT_RANGE_FOLD=1`: disable Tier O unsigned integer range-check

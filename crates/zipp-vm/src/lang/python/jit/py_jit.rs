@@ -1946,23 +1946,55 @@ impl<'p> Vm<'p> {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) extern "win64" fn jit_py_array_append(vm: *mut core::ffi::c_void, arr_bits: u64, val_bits: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
-        let arr = Value::from_bits(arr_bits);
-        if !arr.is_heap() || !matches!(vm.heap.get(arr.heap_index()), HeapObj::Array(_)) {
-            return crate::codegen::SELF_CALL_DEOPT;
+        match vm.py_push_array(Value::from_bits(arr_bits), Value::from_bits(val_bits), usize::MAX) {
+            Some(_) => 0,
+            None => crate::codegen::SELF_CALL_DEOPT,
+        }
+    }
+
+    /// Push on an internal array and return its previous length. The backing
+    /// Vec may move, so repair any live mirror after the push.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn py_push_array(&mut self, arr: Value, val: Value, limit: usize) -> Option<usize> {
+        if !arr.is_heap() {
+            return None;
         }
         let aidx = arr.heap_index();
-        let was_live = vm.heap.arr_mirror_live(aidx);
-        let val = Value::from_bits(val_bits);
-        if val.is_heap() {
-            vm.heap.write_barrier_val(aidx, val);
+        let HeapObj::Array(items) = self.heap.get(aidx) else { return None };
+        let len = items.len();
+        if len >= limit {
+            return None;
         }
-        if let HeapObj::Array(items) = vm.heap.get_mut(aidx) {
+        let was_live = self.heap.arr_mirror_live(aidx);
+        if val.is_heap() {
+            self.heap.write_barrier_val(aidx, val);
+        }
+        if let HeapObj::Array(items) = self.heap.get_mut(aidx) {
             items.push(val);
         }
         if was_live {
-            vm.heap.repair_arr_mirror(aidx);
+            self.heap.repair_arr_mirror(aidx);
         }
-        0
+        Some(len)
+    }
+
+    /// Push on the guarded list's backing array. A virtual length or a
+    /// full list falls through to the original append before any mutation.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) extern "win64" fn jit_py_list_append(
+        vm: *mut core::ffi::c_void, arr: u64, val: u64, limit: u32,
+    ) -> u64 {
+        let vm = unsafe { &mut *(vm as *mut Vm) };
+        let arr = Value::from_bits(arr);
+        if vm.instr_rec.is_none() && arr.is_heap()
+            && (vm.array_js_len.is_empty() || !vm.array_js_len.has(arr.heap_index()))
+        {
+            if let Some(len) = vm.py_push_array(arr, Value::from_bits(val), limit as usize) {
+                return Value::int(len as i32).bits();
+            }
+        }
+        crate::codegen::SELF_CALL_DEOPT
     }
 
     /// The interpreter's own step for a fused Python instruction the native

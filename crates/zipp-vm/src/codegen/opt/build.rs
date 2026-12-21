@@ -166,6 +166,7 @@ pub(crate) enum PropSlow {
     /// Inlined callee `GetProp`: out-of-line `mega_prop_full(r8d = -1)` then pure
     /// `jit_inline_mega_get_prop`, deopting to `call_fs` only on getters/Proxy/non-heap.
     InlineMega {
+        allow_getter: bool,
         key_id: u32,
         callee_fid: u32,
         callee_ip: u32,
@@ -247,6 +248,14 @@ pub(crate) struct Inputs<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CallLane {
     None,
+    /// A guarded, nested method call in void tail position. Its arguments
+    /// exist in SSA only. A decline resumes the original outer call.
+    InlineTail {
+        fid: u32,
+        callee_v: V,
+        this_v: V,
+        args_v: [Option<V>; 3],
+    },
     /// `Call` (no `this`) or `CallWithThis`: the site's arms.
     Plain {
         callee: u16,
@@ -257,6 +266,8 @@ pub(crate) enum CallLane {
         args_v: [Option<V>; 3],
         dst: u16,
         d3_probe: bool,
+        /// The pure prefix of this callee was already inlined.
+        partial_fallback: bool,
         /// Optional loop-hoisted `(TryD3Target(callee_v), ReadD3EvictGen)` pair
         /// validated against `JitHotTables::d3_evict_gen` in one L1 compare.
         d3_cached: Option<(V, V)>,
@@ -463,6 +474,12 @@ fn helper(f: *const ()) -> u64 {
     f as u64
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StrAddMode {
+    Inline,
+    Field,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
     ConstI32(i32),
@@ -537,6 +554,7 @@ pub(crate) enum Op {
     /// a ready object filled directly from SSA `vals` (deferring window flush
     /// to cold `jit_finalize_object_thin` on ready-pool miss).
     Literal {
+        inlined: bool,
         plan_ptr: u64,
         shape: u32,
         val_base: u16,
@@ -608,10 +626,9 @@ pub(crate) enum Op {
     /// `a + b`, the whole operator (`jit_concat`: strings, coercions), with
     /// the frame state written first; a boxed result.
     AddT(V, V),
-    /// Side-effect-free string-only `a + b` (`jit_d3_str_concat`) for inlined
-    /// callees: deopts on non-strings before any `ToPrimitive` hook or store,
-    /// and plain-bails when GC is requested (Step 39B).
-    AddStrPure(V, V),
+    /// String-only `a + b` for inlined callees or a field update. Both
+    /// helpers bail before any coercion, collection, or observable store.
+    AddStrPure(V, V, StrAddMode),
     /// In-place string append (`StrAppendInPlace`), calling `heap.str_append`
     /// and falling back to `jit_concat` on `SELF_CALL_DEOPT`.
     StrAppend(V, V),
@@ -851,6 +868,12 @@ pub(crate) enum Op {
         ver: u32,
         epoch: u32,
     },
+    /// In a partial inline, a shape miss can take the same original call
+    /// as a falsy receiver. Only the successful edge proves the shape.
+    TruthyShape { obj: V, shape: u32 },
+    /// Complete a TruthyShape check after a speculative TryShapeVals.
+    /// Only the true edge can dereference the nullable backing pointer.
+    TruthyVals { obj: V, vals: V },
     /// Pure non-deopting polymorphic class check: true iff `obj` is a heap
     /// object matching one of `ways` `(recv_shape, class, ver)` while
     /// `class_proto_epoch == epoch` (branch-fused into `Term::Branch`).
@@ -1086,8 +1109,9 @@ pub(crate) enum Op {
     /// returns the JS result (`TRUE`/`FALSE` or `Int`) on fast-path hit, or
     /// `Value::UNINITIALIZED` on miss (non-Array, sparse/hole, patched proto) so
     /// the caller can branch to an exact unspecialized fallback. Never deopts,
-    /// allocates, or throws.
-    TryArrSearch { arr: V, needle: V, is_includes: bool },
+    /// allocates, or throws. With `any`, test whether the receiver includes
+    /// any element of the needle array (only for short arrays of atoms).
+    TryArrSearch { arr: V, needle: V, is_includes: bool, any: bool },
     /// `LenOf` via `heap.len_of` (pure, total).
     LenOf { obj: V },
     /// `ForInKeys` via `heap.forin_keys` (allocates; frame state written first).
@@ -1490,6 +1514,16 @@ impl Op {
                 }
             }
             Op::CallOut {
+                lane: CallLane::InlineTail { callee_v, this_v, args_v, .. },
+                ..
+            } => {
+                f(callee_v);
+                f(this_v);
+                for a in args_v.into_iter().flatten() {
+                    f(a);
+                }
+            }
+            Op::CallOut {
                 lane: CallLane::Method { obj_v, args_v, .. },
                 ..
             } => {
@@ -1585,6 +1619,7 @@ impl Op {
             | Op::CalleeThis { callee: a }
             | Op::GuardConstObj { obj: a, .. }
             | Op::GuardClass { obj: a, .. }
+            | Op::TruthyShape { obj: a, .. }
             | Op::IsClassPoly { obj: a, .. }
             | Op::NewEmptyColl { callee: a, .. }
             | Op::ToNum { src: a, .. }
@@ -1601,6 +1636,7 @@ impl Op {
                 lane: CallLane::SetProp { obj_v: a, val_v: b, .. },
                 ..
             }
+            | Op::TruthyVals { obj: a, vals: b }
             | Op::StrictEqAtom { a, atom_ok: b, .. }
             | Op::SetPropShape { obj: a, val: b, .. }
             | Op::LoadSlotOrSlow { vals: a, obj: b, .. }
@@ -1611,7 +1647,7 @@ impl Op {
             | Op::ImulI(a, b)
             | Op::ModF(a, b)
             | Op::AddT(a, b)
-            | Op::AddStrPure(a, b)
+            | Op::AddStrPure(a, b, _)
             | Op::StrAppend(a, b)
             | Op::StrictEqH(_, a, b)
             | Op::LooseEq { a, b, .. }
@@ -1761,6 +1797,16 @@ impl Op {
                 }
             }
             Op::CallOut {
+                lane: CallLane::InlineTail { callee_v, this_v, args_v, .. },
+                ..
+            } => {
+                *callee_v = f(*callee_v);
+                *this_v = f(*this_v);
+                for a in args_v.iter_mut().flatten() {
+                    *a = f(*a);
+                }
+            }
+            Op::CallOut {
                 lane: CallLane::Method { obj_v, args_v, .. },
                 ..
             } => {
@@ -1856,6 +1902,7 @@ impl Op {
             | Op::CalleeThis { callee: a }
             | Op::GuardConstObj { obj: a, .. }
             | Op::GuardClass { obj: a, .. }
+            | Op::TruthyShape { obj: a, .. }
             | Op::IsClassPoly { obj: a, .. }
             | Op::NewEmptyColl { callee: a, .. }
             | Op::ToNum { src: a, .. }
@@ -1874,6 +1921,7 @@ impl Op {
                 lane: CallLane::SetProp { obj_v: a, val_v: b, .. },
                 ..
             }
+            | Op::TruthyVals { obj: a, vals: b }
             | Op::StrictEqAtom { a, atom_ok: b, .. }
             | Op::SetPropShape { obj: a, val: b, .. }
             | Op::LoadSlotOrSlow { vals: a, obj: b, .. }
@@ -1884,7 +1932,7 @@ impl Op {
             | Op::ImulI(a, b)
             | Op::ModF(a, b)
             | Op::AddT(a, b)
-            | Op::AddStrPure(a, b)
+            | Op::AddStrPure(a, b, _)
             | Op::StrAppend(a, b)
             | Op::StrictEqH(_, a, b)
             | Op::LooseEq { a, b, .. }
@@ -2146,6 +2194,7 @@ pub(crate) struct Func {
     /// The call sites with Tier C's emitted cross-call lanes (`CallLane`),
     /// the helpers they call, and the function's register count.
     pub(crate) cross: FxHashMap<u32, super::super::CrossCallSitePlan>,
+    pub(crate) tail_calls: FxHashMap<(u32, u16), super::super::SameProtoCross3Plan>,
     pub(crate) heap: Option<super::super::HeapHelpers>,
     pub(crate) reg_count: u16,
     /// The `CallWithThis` sites whose callee may be an intrinsic Tier C
@@ -2158,6 +2207,7 @@ pub(crate) struct Func {
     pub(crate) ic_sites: FxHashMap<u32, (u32, bool)>,
     /// Class-method inline read guards (`ClassReadPlan`), keyed by `ip`.
     pub(crate) class_read: FxHashMap<u32, super::super::ClassReadLane>,
+    pub(crate) local_class_versions: rustc_hash::FxHashSet<(u32, u32)>,
     /// Per-bytecode-register flag: true for `0..=param_count` never written in
     /// the function, so `Op::Param(r)` can spill to `Loc::Param(r)` (`[rbx+8*r]`).
     pub(crate) readonly_param: Vec<bool>,
@@ -2214,6 +2264,14 @@ pub(crate) struct Func {
     /// zero-`write_state` register-arg lane (`jit_str_split_direct_reg`, Step 37B).
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) split_sites: rustc_hash::FxHashSet<u32>,
+    /// These nonescaping split calls produce (count, tail string index)
+    /// instead of a JS value. Only length and last-element reads consume it.
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) split_summary: rustc_hash::FxHashSet<V>,
+    /// A deopt state stores the original subject in this register until
+    /// materialization reconstructs the split array without repeating JS.
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) split_materialize: FxHashMap<u32, u16>,
 }
 
 impl Func {
@@ -3157,7 +3215,9 @@ fn inlinable_ops(
                 break;
             }
         }
-        let is_inline_str_case = matches!(
+        // A resolved JS method wins over the string intrinsic in translate.
+        // Even a method called toLowerCase can have observable writes.
+        let is_inline_str_case = !callee.sites.contains_key(&ip) && matches!(
             *i,
             Instr::CallMethod { name, argc: 0, .. }
                 if c.string_constants
@@ -3231,6 +3291,423 @@ fn inlinable_ops(
 /// until the block that makes the call exists (`Builder::patch_cold_exits`).
 const COLD_EXIT: B = B::MAX - 1;
 
+/// A child partial inline shares its outermost call's frame state and
+/// fallback block. Index children by the call IP in *this* callee.
+#[derive(Clone)]
+struct PartialPlan {
+    cold: Vec<bool>,
+    children: Vec<(usize, PartialPlan)>,
+    defer_stores: bool,
+    // A nested void tail call with no inlinable return. The parent can
+    // still forward the computed arguments to the guarded callee.
+    forward_leaf: bool,
+}
+
+type PartialSite<'a> = (&'a PartialPlan, &'a mut Vec<B>);
+
+env_off_switch! {
+    fn predicate_getter_enabled() = "ZIPP_NO_OPT_PREDICATE_GETTER"
+}
+
+/// A getter can call a predicate before picking its result. Only the first
+/// call may use a non-void partial plan. Both cold paths restart the getter,
+/// so check the entire emitted hot path before accepting the inline.
+fn predicate_getter(callee: &super::OptCallee) -> bool {
+    predicate_getter_enabled()
+        && matches!(callee.sites.get(&0), Some(Site::ClassMethod { .. }))
+        && matches!(callee.proto.code.as_slice(), [
+            Instr::CallMethod { obj: 0, argc: 0, dst, .. },
+            Instr::JumpIfFalse { cond, .. } | Instr::JumpIfTrue { cond, .. }, ..
+        ] if dst == cond)
+}
+
+fn guard_pure_getter(insts: &mut [Inst]) -> Option<()> {
+    for inst in insts {
+        match &mut inst.op {
+            // A miss must leave before an accessor can run. The guard's
+            // frame state is the original GetProp, shared by both callees.
+            Op::GetPropShape { slow, .. } => *slow = PropSlow::Deopt,
+            Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::CalleeUpvalGet { .. }
+            | Op::ShapeVals { .. } | Op::LoadSlot { .. } | Op::Box(_) | Op::Phi(_)
+            | Op::ConstTagged(_) | Op::ConstI32(_) | Op::ConstBool(_) | Op::ConstF64(_)
+            | Op::StrictEqBits(..) | Op::StrictEqH(..) | Op::TaggedTruthy(_) | Op::NotB(_) => {}
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+/// After a nested partial inline we can have committed a terminal slot
+/// write. No enclosing guard, cold edge or second call may replay it.
+pub(super) fn void_tail(code: &[Instr], ip: usize) -> bool {
+    match code.get(ip + 1) {
+        Some(Instr::ReturnUndefined) => true,
+        Some(Instr::Jump { target }) if (*target as usize) > ip + 1 => {
+            matches!(code.get(*target as usize), Some(Instr::ReturnUndefined))
+        }
+        _ => false,
+    }
+}
+
+/// A short straight-line method assigning a new data record. There is no
+/// callee window for an allocation helper. A pool miss must resume the outer
+/// call, so only plain guarded reads may precede the literal and its store.
+#[cfg(not(feature = "safe-sandbox"))]
+fn record_store_path(callee: &super::OptCallee, shape: u32) -> Option<(usize, PartialPlan)> {
+    use Instr::*;
+    let c = callee.proto;
+    let [prefix @ .., FinalizeObject { dst, plan, val_base, count },
+        SetProp { obj: 0, name, val, .. }, ReturnUndefined] = c.code.as_slice() else {
+        return None;
+    };
+    if !super::opt_record_store_enabled() || !super::super::finalize_baked_enabled()
+        || !crate::heap::thin_alloc_enabled() || !crate::heap::ready_objects_enabled()
+        || !crate::bytecode::plan_borrow_enabled() || !c.is_strict || c.lexical_this
+        || c.is_generator || c.is_async || c.rest_reg.is_some() || c.arguments_reg.is_some()
+        || !c.eval_sites.is_empty() || c.param_count >= c.reg_count || c.reg_count > 64
+        || !(1..=6).contains(count) || prefix.len() != *count as usize
+        || crate::heap::val_slab_class(*count as usize).is_none()
+        || *val_base <= c.param_count || val_base.checked_add(*count)? > c.reg_count
+        || *dst == 0 || *dst >= c.reg_count || dst != val || is_private(c, *name)
+        || !callee.poly.is_empty() || callee.prop_shape.get(&(prefix.len() + 1))?.0 != shape
+    {
+        return None;
+    }
+    let keys = c.static_key_plans.get(*plan as usize)?;
+    if !keys.runtime_valid() || keys.len() != *count as usize || keys.has_element_key() {
+        return None;
+    }
+    for (ip, ins) in prefix.iter().enumerate() {
+        let reg = *val_base + ip as u16;
+        match *ins {
+            Move { dst, src } if dst == reg && src <= c.param_count => {}
+            GetProp { obj: 0, dst, name } if dst == reg && !is_private(c, name)
+                && callee.prop_shape.get(&ip)?.0 == shape && !callee.sites.contains_key(&ip) => {}
+            _ => return None,
+        }
+    }
+    Some((c.code.len(), PartialPlan {
+        cold: vec![false], children: Vec::new(), defer_stores: false, forward_leaf: false,
+    }))
+}
+
+/// Look for `if (value) value.field` or the equivalent repeated receiver
+/// read in `if (this.value) this.value.field`. Feedback is a prediction
+/// only. The guard checks the actual value, and GVN must independently
+/// prove that any later read uses that same object.
+fn inline_truthy_shape(callee: &super::OptCallee, branch: usize, yes: usize) -> Option<u32> {
+    use Instr::*;
+    let code = &callee.proto.code;
+    let (JumpIfTrue { cond, .. } | JumpIfFalse { cond, .. }) = code[branch] else {
+        return None;
+    };
+    let site = match code.get(yes..)? {
+        [GetProp { obj, .. }, ..] if *obj == cond => yes,
+        [GetProp { obj: 0, name, dst }, GetProp { obj, .. }, ..]
+            if dst == obj && branch > 0 && matches!(code[branch - 1],
+                GetProp { obj: 0, name: prev, dst: r } if prev == *name && r == cond) => yes + 1,
+        _ => return None,
+    };
+    let &(shape, _) = callee.prop_shape.get(&site)?;
+    (shape != crate::shape::EMPTY && shape != crate::shape::DICT
+        && !callee.poly.contains_key(&site)).then_some(shape)
+}
+
+/// The first test of a large switch and the void method call it selects.
+/// Inspect only this prefix, leaving other states to the original method.
+struct DispatchArm {
+    branch: usize,
+    call: usize,
+    ret: usize,
+}
+
+fn dispatch_arm(c: &FuncProto) -> Option<DispatchArm> {
+    use Instr::*;
+    if !(MAX_INLINE_OPS + 1..=1024).contains(&c.code.len())
+        || !(2..=512).contains(&c.reg_count)
+        || !c.is_strict || c.param_count != 1 || c.lexical_this
+        || c.is_generator || c.is_async || c.rest_reg.is_some()
+        || c.arguments_reg.is_some() || !c.eval_sites.is_empty()
+    {
+        return None;
+    }
+    let [GetProp { obj: 0, name, dst: state }, rest @ ..] = c.code.as_slice() else {
+        return None;
+    };
+    let temp = |r: u16| (2..c.reg_count).contains(&r);
+    if !temp(*state) || is_private(c, *name) {
+        return None;
+    }
+    let (branch, key) = match rest {
+        [LoadGlobal { dst, .. }, GetProp { dst: key, obj, name }, ..]
+            if dst == obj && temp(*dst) && dst != state && !is_private(c, *name) => (4, *key),
+        [LoadInt { dst, .. }, ..] => (3, *dst),
+        _ => return None,
+    };
+    let [Eq { a, b, dst }, JumpIfTrue { cond, target }] = &c.code[branch - 1..=branch] else {
+        return None;
+    };
+    if a != state || *b != key || !temp(key) || key == *state || dst != cond || !temp(*cond) {
+        return None;
+    }
+    let first = *target as usize;
+    if first <= branch + 1 {
+        return None;
+    }
+    let [Move { src: 1, dst: arg }, CallMethod { obj: 0, name, dst, arg_base, argc: 1 }, tail, ..]
+        = c.code.get(first..)? else { return None };
+    if arg != arg_base || !temp(*arg) || !temp(*dst) || is_private(c, *name) {
+        return None;
+    }
+    let ret = match *tail {
+        ReturnUndefined => first + 2,
+        Jump { target } if target as usize > first + 2
+            && matches!(c.code.get(target as usize), Some(ReturnUndefined)) => target as usize,
+        _ => return None,
+    };
+    Some(DispatchArm { branch, call: first + 1, ret })
+}
+
+pub(super) fn dispatch_site(c: &FuncProto) -> Option<usize> {
+    dispatch_arm(c).map(|arm| arm.call)
+}
+
+/// Keep the receiver and enum guards, then splice in the first handler's
+/// existing inline plan. A different state is an ordinary call, not a
+/// deoptimization. Only a void tail can follow a handler that commits writes.
+fn dispatch_path(
+    callee: &super::OptCallee,
+    shape: u32,
+    inputs: &Inputs,
+    caller: u32,
+    has_bool_fn: bool,
+    has_str_from_char: bool,
+) -> Option<(usize, PartialPlan)> {
+    let c = callee.proto;
+    let arm = dispatch_arm(c)?;
+    if callee.fid == caller || callee.prop_shape.get(&0)?.0 != shape
+        || callee.poly.contains_key(&0)
+        || (arm.branch == 4 && !Value::from_bits(callee.const_props.get(&2)?.2).is_int())
+    {
+        return None;
+    }
+    let Site::ClassMethod { recv_shape, fid, .. } = *callee.sites.get(&arm.call)? else {
+        return None;
+    };
+    if recv_shape != shape || fid == caller || fid == callee.fid {
+        return None;
+    }
+    let handler = inputs.callees.get(&fid)?;
+    let mut stack = vec![caller];
+    let mut children = Vec::new();
+    let cost = inlinable_ops(
+        handler, fid, true, true, inputs.math.as_ref(), has_bool_fn,
+        has_str_from_char, inputs.callees, 0, &mut stack,
+    ).or_else(|| {
+        let (cost, plan) = partial_inline_cold(
+            handler, fid, true, true, false, inputs.math.as_ref(), has_bool_fn,
+            has_str_from_char, inputs.callees, &mut stack,
+        )?;
+        children.push((arm.call, plan));
+        Some(cost)
+    })?;
+    // Use the same block numbering as inline_cfg. Ignore entries reachable
+    // only through the cold switch arms, including a possible throwing default.
+    let n = c.code.len();
+    let mut leader = vec![false; n];
+    leader[0] = true;
+    for (ip, ins) in c.code.iter().enumerate() {
+        let (ft, t) = flow(ins, ip);
+        if let Some(target) = t {
+            if target <= ip || target >= n {
+                return None;
+            }
+            leader[target] = true;
+        }
+        if ft.is_some_and(|next| next >= n) {
+            return None;
+        }
+        if (ft.is_none() || t.is_some()) && ip + 1 < n {
+            leader[ip + 1] = true;
+        }
+    }
+    let cold = (0..n).filter(|&ip| leader[ip]).map(|ip| {
+        ip > arm.branch && !(arm.call - 1..=arm.call + 1).contains(&ip) && ip != arm.ret
+    }).collect();
+    Some((cost + arm.branch + 5, PartialPlan { cold, children, defer_stores: false, forward_leaf: false }))
+}
+
+
+/// A zero-argument method that starts with an update to an own field.
+/// Bound the extra feedback collected even for a body with many cold arms.
+pub(super) fn counter_candidate(c: &FuncProto) -> bool {
+    c.param_count == 0
+        && !c.lexical_this
+        && c.code.len() <= 112
+        && (1..=128).contains(&c.reg_count)
+        && matches!(c.code.as_slice(), [
+            Instr::GetProp { obj: 0, dst: old, name, .. },
+            Instr::AddInt { a, dst, upd: true, .. },
+            Instr::SetProp { obj: 0, name: field, val, .. }, ..
+        ] if old == a && name == field && dst == val)
+}
+
+/// Follow the forward jumps over exceptional arms of a counter method.
+/// Only the selected path is emitted. Keep plain field writes in SSA until
+/// the path returns, so any guard or cold branch can restart the whole call.
+/// A second method can participate only as a tail call on a different shape.
+/// No indirect read may observe a buffered property, even via an alias.
+#[cfg(not(feature = "safe-sandbox"))]
+fn counter_path(
+    callee: &super::OptCallee,
+    shape: u32,
+    parent: Option<&str>,
+    inputs: &Inputs,
+    caller: u32,
+) -> Option<(usize, PartialPlan)> {
+    use Instr::*;
+    let c = callee.proto;
+    if !counter_candidate(c) || callee.fid == caller || !c.is_strict
+        || c.is_generator || c.is_async || c.rest_reg.is_some()
+        || c.arguments_reg.is_some() || !c.eval_sites.is_empty()
+        || matches!(shape, crate::shape::DICT | crate::shape::EMPTY)
+    {
+        return None;
+    }
+    // Check register ranges even for the operations lowered directly here.
+    // The whitelist below restricts the ordinary top-level operand forms.
+    let reads = FxHashMap::default();
+    let admit = Admit {
+        p: c,
+        plan: &callee.prop_shape,
+        top: Some(&callee.sites),
+        strs: &callee.const_strs,
+        poly: &callee.poly,
+        const_props: &callee.const_props,
+        callee_sites: Some(&callee.sites),
+        callee_has_obj: true,
+        math: None,
+        math_reads: &reads,
+        cell_regs: &[],
+        has_bool_fn: false,
+        has_str_from_char: false,
+        plain_closures: None,
+    };
+    let mut leader = vec![false; c.code.len()];
+    leader[0] = true;
+    for (ip, i) in c.code.iter().enumerate() {
+        let (ft, t) = flow(i, ip);
+        if let Some(t) = t {
+            if t <= ip || t >= c.code.len() {
+                return None;
+            }
+            leader[t] = true;
+        }
+        if (ft.is_none() || t.is_some()) && ip + 1 < c.code.len() {
+            leader[ip + 1] = true;
+        }
+    }
+    let mut hot = vec![false; c.code.len()];
+    let mut writes = Vec::new();
+    let mut children = Vec::new();
+    let mut cost = 0;
+    let mut ip = 0;
+    let mut has_exit = false;
+    loop {
+        let instr = c.code.get(ip)?;
+        let (uses, def) = uses_def(instr, ip, &admit)?;
+        if def == Some(0) || uses.iter().chain(def.iter()).any(|&r| r >= c.reg_count) {
+            return None;
+        }
+        hot[ip] = true;
+        cost += 1;
+        let key = |idx: u32| c.string_constants.get(idx as usize).map(String::as_str);
+        match *instr {
+            GetProp { obj, name, .. } => {
+                let k = key(name)?;
+                if is_private(c, name) || parent.is_some_and(|field| k == field)
+                    || callee.poly.contains_key(&ip) || callee.sites.contains_key(&ip)
+                    || callee.const_props.get(&ip).is_some_and(|&(_, _, bits)| {
+                        inputs.const_global_fids.contains_key(&bits)
+                    })
+                {
+                    return None;
+                }
+                if obj == 0 {
+                    if callee.prop_shape.get(&ip)?.0 != shape {
+                        return None;
+                    }
+                } else if writes.contains(&k)
+                    || !(callee.prop_shape.contains_key(&ip)
+                        || callee.const_props.contains_key(&ip)
+                        || k == "length"
+                        || (k == "charCodeAt" && inputs.heap.char_code_at_intrinsic_bits != 0))
+                {
+                    return None;
+                }
+            }
+            SetProp { obj: 0, name, .. } if !is_private(c, name) => {
+                if writes.len() >= 2 || callee.prop_shape.get(&ip)?.0 != shape
+                    || callee.poly.contains_key(&ip)
+                {
+                    return None;
+                }
+                writes.push(key(name)?);
+            }
+            JumpIfTrue { target, .. } | JumpIfFalse { target, .. } => {
+                has_exit |= target as usize > ip + 1;
+                ip = target as usize;
+                continue;
+            }
+            CallWithThis { name, argc: 1, .. }
+                if key(name)? == "charCodeAt" && !callee.sites.contains_key(&ip)
+                    && inputs.heap.char_code_at_intrinsic_bits != 0 => {}
+            Call { .. } => {
+                // A numeric predicate can neither inspect the receiver nor
+                // observe its aliases. Its ordinary identity guard still runs.
+                let Site::Call { fid } = *callee.sites.get(&ip)? else { return None };
+                let sub = inputs.callees.get(&fid)?;
+                if !sub.proto.code.iter().all(|i| matches!(i,
+                    LoadInt { .. } | Ge { .. } | Gt { .. } | Lt { .. } | Le { .. }
+                    | JumpIfFalse { .. } | JumpIfTrue { .. } | Return { .. } | ReturnUndefined
+                )) {
+                    return None;
+                }
+                cost += inlinable_ops(sub, fid, false, true, None, false, false,
+                    inputs.callees, 2, &mut vec![caller, callee.fid])?;
+            }
+            CallMethod { dst, argc: 0, name, .. }
+                if parent.is_none() && writes.len() == 1 && !writes.contains(&key(name)?)
+                    && matches!(c.code.get(ip + 1), Some(Return { src }) if *src == dst) =>
+            {
+                let Site::ClassMethod { recv_shape, fid, .. } = *callee.sites.get(&ip)? else {
+                    return None;
+                };
+                if recv_shape == shape || fid == callee.fid {
+                    return None;
+                }
+                let (n, plan) = counter_path(
+                    inputs.callees.get(&fid)?, recv_shape, Some(writes[0]), inputs, caller,
+                )?;
+                children.push((ip, plan));
+                cost += n;
+                has_exit = true;
+            }
+            AddInt { .. } | LoadGlobal { .. } | LoadBool { .. } | LoadNull { .. }
+            | LoadInt { .. } | Move { .. } | Eq { .. } | Ge { .. } | Gt { .. }
+            | Lt { .. } | Le { .. } | Not { .. } => {}
+            Return { .. } => break,
+            _ => return None,
+        }
+        ip += 1;
+    }
+    if !has_exit || cost > MAX_INLINE_OPS {
+        return None;
+    }
+    let cold = (0..leader.len()).filter(|&i| leader[i]).map(|i| !hot[i]).collect();
+    Some((cost, PartialPlan { cold, children, defer_stores: true, forward_leaf: false }))
+}
+
 /// For a callee `inlinable_ops` turns down: which of its basic blocks (in
 /// `inline_cfg`'s numbering) are left to the call, and how many ops the
 /// others hold. `stateText(c) { if (c === Lt) { ...calls and stores... } }`
@@ -3243,24 +3720,25 @@ const COLD_EXIT: B = B::MAX - 1;
 /// edge into a cold block goes to the site's ordinary call of the callee,
 /// which runs it from its first op. That is sound for the reason a guard of
 /// an inlined body may resume the interpreter at the call: what an inlined
-/// body does before it returns has no effect anyone can see (the one write
-/// `inlinable_ops` allows, a captured variable's in the last ops of a body,
-/// makes its block cold here).
+/// body does before an exit has no effect anyone can see. A guarded slot
+/// write can commit only on a path that goes straight to a return through
+/// all enclosing inlined bodies. Captured-variable writes remain cold.
 ///
-/// `None` unless the entry is inlined, some `return` is reached through
-/// inlined blocks alone and some cold block is reached from them, and for a
-/// callee that holds a loop.
+/// Keep a prefix when it reaches both a return and a cold edge. A loop
+/// beyond the prefix stays in the original call. A guarded leaf in void
+/// tail position can also be called directly when all paths are cold.
 fn partial_inline_cold(
     callee: &super::OptCallee,
     fid: u32,
     method: bool,
     allow_terminal_set: bool,
+    predicate_getter: bool,
     math: Option<&MathIntrinsicGuard>,
     has_bool_fn: bool,
     has_str_from_char: bool,
     callees: &FxHashMap<u32, super::OptCallee>,
     stack: &mut Vec<u32>,
-) -> Option<(usize, Vec<bool>)> {
+) -> Option<(usize, PartialPlan)> {
     #[cfg(feature = "safe-sandbox")]
     let _ = allow_terminal_set;
     if !super::opt_partial_inline_enabled() || stack.contains(&fid) {
@@ -3304,9 +3782,9 @@ fn partial_inline_cold(
     for (ip, i) in c.code.iter().enumerate() {
         let (ft, t) = flow(i, ip);
         if let Some(t) = t {
-            // A callee with a loop spends its time in the loop, which no
-            // prefix of it reaches: it is called.
-            if t >= n || t <= ip {
+            // A loop can follow an early return. The block scan below
+            // rejects the backedge source, keeping the emitted CFG acyclic.
+            if t >= n || (t <= ip && !super::opt_inline_returns_enabled()) {
                 return None;
             }
             leader[t] = true;
@@ -3324,6 +3802,10 @@ fn partial_inline_cold(
     let block_of = |ip: usize| starts.partition_point(|&s| s <= ip) - 1;
     stack.push(fid);
     let mut cold = vec![false; nb];
+    let mut children = Vec::new();
+    // The stack starts with the caller. Bound partial inlining to three
+    // nested bodies, including the direct callee.
+    let depth = stack.len() - 2;
     let mut ops = vec![0usize; nb];
     let mut reads_this = vec![false; nb];
     // The op that made each cold block cold, for the log.
@@ -3383,7 +3865,7 @@ fn partial_inline_cold(
                 cold[b] = true;
                 break;
             }
-            let is_inline_str_case = matches!(
+            let is_inline_str_case = !callee.sites.contains_key(&ip) && matches!(
                 *i,
                 Instr::CallMethod { name, argc: 0, .. }
                     if c.string_constants
@@ -3405,9 +3887,37 @@ fn partial_inline_cold(
                         has_bool_fn,
                         has_str_from_char,
                         callees,
-                        1,
+                        (depth + 1) as u8,
                         stack,
                     )
+                    .or_else(|| {
+                        if depth >= 2
+                            || !matches!(i, Instr::CallMethod { .. } | Instr::CallWithThis { .. })
+                            || !(void_tail(&c.code, ip) || (predicate_getter && ip == 0))
+                            || !super::opt_nested_partial_inline_enabled()
+                        {
+                            return None;
+                        }
+                        let (cost, plan) = partial_inline_cold(
+                            sub_callee,
+                            sub_fid,
+                            sub_site.method(),
+                            allow_terminal_set,
+                            false,
+                            math,
+                            has_bool_fn,
+                            has_str_from_char,
+                            callees,
+                            stack,
+                        )?;
+                        if plan.forward_leaf && !matches!(i,
+                            Instr::CallMethod { argc: 1..=3, .. } | Instr::CallWithThis { argc: 1..=3, .. })
+                        {
+                            return None;
+                        }
+                        children.push((ip, plan));
+                        Some(cost)
+                    })
                 });
                 match nested {
                     Some(k) => ops[b] += k,
@@ -3422,6 +3932,28 @@ fn partial_inline_cold(
         }
     }
     stack.pop();
+    if super::opt_inline_returns_enabled() && !cold[0] {
+        // Don't repeat a chain of checks whose every exit restarts the
+        // original call. Backedges already end in cold blocks, so a
+        // reverse walk visits all remaining successors before their uses.
+        for b in (0..nb).rev() {
+            let last = end_of(b) - 1;
+            if cold[b] || matches!(c.code[last], Instr::Return { .. } | Instr::ReturnUndefined) {
+                continue;
+            }
+            let (ft, target) = flow(&c.code[last], last);
+            cold[b] = [ft, target].into_iter().flatten()
+                .all(|s| s >= n || cold[block_of(s)]);
+        }
+        if cold[0] && depth == 2 && allow_terminal_set && c.is_strict && !c.lexical_this
+            && (1..=3).contains(&c.param_count) && nb > 1
+            && super::opt_inline_tail_enabled() && super::opt_forward_leaf_enabled()
+        {
+            return Some((1, PartialPlan {
+                cold, children: Vec::new(), defer_stores: false, forward_leaf: true,
+            }));
+        }
+    }
     let log = |verdict: &str, hot_ops: usize| {
         if crate::jitlog_enabled() {
             let at: Vec<String> = (0..nb)
@@ -3472,7 +4004,19 @@ fn partial_inline_cold(
             }
         }
     }
-    if !hot_return || !cold_edge || hot_ops > MAX_INLINE_OPS {
+    children.retain(|(ip, _)| {
+        let b = block_of(*ip);
+        reach[b] && !cold[b]
+    });
+    // A wrapper can be entirely hot itself while its child still needs
+    // the fallback. Charge the whole chain to the caller's inline budget.
+    cold_edge |= !children.is_empty();
+    let limit = if children.is_empty() {
+        MAX_INLINE_OPS
+    } else {
+        MAX_INLINE_OPS * 2
+    };
+    if !hot_return || !cold_edge || hot_ops > limit {
         log(
             if !hot_return {
                 "no (no return without a cold block)"
@@ -3490,7 +4034,7 @@ fn partial_inline_cold(
         return None;
     }
     log("yes", hot_ops);
-    Some((hot_ops, cold))
+    Some((hot_ops, PartialPlan { cold, children, defer_stores: false, forward_leaf: false }))
 }
 
 /// Whether `callee` reads register `0` (`this`) anywhere in its bytecode.
@@ -4023,6 +4567,8 @@ struct Fn<'a> {
     callees: &'a FxHashMap<u32, super::OptCallee<'a>>,
     /// Current inline nesting depth (0 = top-level, 1 = depth-1 callee, 2 = leaf).
     inline_depth: u8,
+    // A getter could observe a counter update still buffered in SSA.
+    allow_inline_getter: bool,
     /// Tier C arithmetic type feedback (none in a callee).
     arith_fb: Option<&'a [u8]>,
     /// Statically proven plain closure plans (none in a callee).
@@ -4030,7 +4576,8 @@ struct Fn<'a> {
     /// Per-ip flag: true when the shaped `GetProp`/`SetProp` at `ip` shares
     /// its receiver & shape with another shaped access in the same block (so
     /// `ShapeVals` CSE pays off; single-use sites emit non-deopting `GetPropShape`/
-    /// `SetPropShape` instead).
+    /// `SetPropShape` instead). Also marks the intervening class method
+    /// read of a split callback, which must be guarded for this reuse.
     multi_prop: &'a [bool],
     /// Helper addresses + compile-time `atoms` snapshot.
     heap: &'a super::super::HeapHelpers,
@@ -4143,6 +4690,28 @@ pub(crate) fn admits(p: &FuncProto, const_strs: &FxHashMap<u32, u64>, math: Opti
     })
 }
 
+/// A split method call whose argument can share a guard with an earlier
+/// field read or with the method receiver. Stay within one basic block.
+fn field_callback(code: &[Instr], ip: usize, inputs: &Inputs, seen: &[(u16, u32, usize)]) -> bool {
+    let [
+        Instr::GetProp { obj, dst, .. },
+        Instr::GetProp { obj: owner, dst: arg, .. },
+        Instr::CallWithThis { callee, this_v, arg_base, argc: 1, .. },
+        ..
+    ] = code else {
+        return false;
+    };
+    let Some(&(shape, _)) = inputs.prop_shape.get(&(ip + 1)) else {
+        return false;
+    };
+    callee == dst && this_v == obj && arg_base == arg
+        && owner != dst && arg != dst && arg != obj && obj != dst
+        && !is_generic(inputs.generic, ip as u32)
+        && !is_generic(inputs.generic, (ip + 1) as u32)
+        && !inputs.poly.contains_key(&(ip + 1))
+        && (owner == obj || seen.iter().any(|&(r, sh, _)| r == *owner && sh == shape))
+}
+
 /// The IR of `proto`, or `None` when Tier O does not admit it.
 #[cold]
 pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func> {
@@ -4225,7 +4794,7 @@ fn build_with(
     const MAX_INLINE_BUDGET: usize = 384;
     let mut inline_stack = vec![func_id];
     // The sites whose callee is inlined in part: its cold blocks.
-    let mut partial_at: FxHashMap<usize, Vec<bool>> = FxHashMap::default();
+    let mut partial_at: FxHashMap<usize, PartialPlan> = FxHashMap::default();
     let all_generic = inputs.generic.is_some_and(|g| g.contains(&ALL_SITES));
     // Avoid demoting pure acyclic D3 callers to `no-d3(StoreSlot(pre-deopt))`
     // by admitting terminal-`SetProp` partial inlines only at caller tail sites
@@ -4296,7 +4865,7 @@ fn build_with(
                     }
                 } else if let (Some(used), false) = (partial, deopted_fid) {
                     if let Some((cost, cold)) =
-                        partial_inline_cold(callee, fid, false, allow_tset(ip), math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
+                        partial_inline_cold(callee, fid, false, allow_tset(ip), false, math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
                     {
                         if inline_budget + cost <= MAX_INLINE_BUDGET {
                             inline_budget += cost;
@@ -4383,9 +4952,35 @@ fn build_with(
                         }
                     }
                 } else if let Some(used) = partial {
-                    if let Some((cost, cold)) =
-                        partial_inline_cold(callee, fid, true, allow_tset(ip), math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
-                    {
+                    let plan = partial_inline_cold(
+                        callee, fid, true, allow_tset(ip), false, math, has_bool_fn, has_str_from_char,
+                        inputs.callees, &mut inline_stack,
+                    );
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    let plan = plan.or_else(|| {
+                        if allow_tset(ip) && super::opt_counter_candidate(callee.proto)
+                            && crate::vm::opt_partial_inline_setprop_enabled()
+                        {
+                            counter_path(callee, recv_shape, None, inputs, func_id)
+                        } else {
+                            None
+                        }
+                    });
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    let plan = plan.or_else(|| {
+                        if allow_tset(ip) && crate::vm::opt_partial_inline_setprop_enabled() {
+                            record_store_path(callee, recv_shape)
+                        } else {
+                            None
+                        }
+                    });
+                    let plan = plan.or_else(|| {
+                        if !allow_tset(ip) || super::opt_dispatch_site(callee.proto).is_none() {
+                            return None;
+                        }
+                        dispatch_path(callee, recv_shape, inputs, func_id, has_bool_fn, has_str_from_char)
+                    });
+                    if let Some((cost, cold)) = plan {
                         if inline_budget + cost <= MAX_INLINE_BUDGET {
                             inline_budget += cost;
                             inline_at.insert(
@@ -4432,7 +5027,7 @@ fn build_with(
                     }
                 } else if let Some(used) = partial {
                     if let Some((cost, cold)) =
-                        partial_inline_cold(callee, fid, true, allow_tset(ip), math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
+                        partial_inline_cold(callee, fid, true, allow_tset(ip), false, math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
                     {
                         if inline_budget + cost <= MAX_INLINE_BUDGET {
                             inline_budget += cost;
@@ -4484,6 +5079,22 @@ fn build_with(
                             );
                         } else {
                             inline_at.insert(ip, InlinePlan::Single(callee, site));
+                        }
+                    }
+                } else if let Some(used) = partial.filter(|_| predicate_getter(callee)) {
+                    if let Some((cost, cold)) = partial_inline_cold(
+                        callee, fid, true, false, true, math, has_bool_fn, has_str_from_char,
+                        inputs.callees, &mut inline_stack,
+                    ) {
+                        if inline_budget + cost <= MAX_INLINE_BUDGET {
+                            inline_budget += cost;
+                            inline_at.insert(ip, InlinePlan::ClassPoly {
+                                callee, fid, value, epoch,
+                                ways: vec![(recv_shape, class, ver)],
+                                is_getter: true,
+                            });
+                            partial_at.insert(ip, cold);
+                            used.set(true);
                         }
                     }
                 }
@@ -5120,6 +5731,15 @@ fn build_with(
                         } else {
                             seen.push((obj, shape, ip));
                         }
+                    } else if inputs.class_read.contains_key(&ip)
+                        && super::opt_field_callback_enabled()
+                        && field_callback(&code[ip..end_of(bb)], ip, inputs, &seen)
+                    {
+                        // owner.handler.method(owner.data) or obj.method(obj.data).
+                        // A guarded class read cannot run JS. Keep the earlier
+                        // field proof and let the argument read share it.
+                        multi_prop[ip] = true;
+                        multi_prop[ip + 1] = true;
                     } else if !is_generic(inputs.generic, ip as u32)
                         && p.string_constants.get(name as usize).is_some_and(|k| k == "length")
                     {
@@ -5249,6 +5869,7 @@ fn build_with(
         prop_key_ids: &[],
         callees: inputs.callees,
         inline_depth: 0,
+        allow_inline_getter: true,
         arith_fb: inputs.arith_fb,
         plain_closures: Some(inputs.plain_closures),
         multi_prop: &multi_prop,
@@ -5429,7 +6050,7 @@ fn build_with(
                 break;
             }
             let inline = inline_at.get(&ip);
-            match translate(&mut b, &top, ip, &code[ip], &mut defs, &mut fs, inline)? {
+            match translate(&mut b, &top, ip, &code[ip], &mut defs, &mut fs, inline, None)? {
                 Flow::Next => {}
                 Flow::Jump(t) => term = Some(TopTerm::Jump(block_of_ip(t))),
                 Flow::Branch { cond, t, f } => {
@@ -5580,11 +6201,13 @@ fn build_with(
         body_gen: 0,
         ta_records: b.ta_count,
         cross: FxHashMap::default(),
+        tail_calls: FxHashMap::default(),
         heap: None,
         reg_count: p.reg_count.max(1),
         captured: FxHashMap::default(),
         ic_sites: FxHashMap::default(),
         class_read: FxHashMap::default(),
+        local_class_versions: Default::default(),
         readonly_param,
         inlined_callees: b.inlined_callees,
         plain_closures,
@@ -5614,6 +6237,10 @@ fn build_with(
         rx_lit_ips: rustc_hash::FxHashSet::default(),
         #[cfg(not(feature = "safe-sandbox"))]
         split_sites: rustc_hash::FxHashSet::default(),
+        #[cfg(not(feature = "safe-sandbox"))]
+        split_summary: rustc_hash::FxHashSet::default(),
+        #[cfg(not(feature = "safe-sandbox"))]
+        split_materialize: FxHashMap::default(),
     })
 }
 
@@ -5694,6 +6321,23 @@ fn keyed_literal_baked(b: &Builder, f: &Fn, ip: usize, defs: &[V], key_base: u16
     None
 }
 
+/// Only speculate on a read/add/write of the same monomorphic data slot.
+/// AddT feedback alone also covers coercions. A failed string guard must
+/// resume at the addition with the already evaluated left operand.
+#[cfg(not(feature = "safe-sandbox"))]
+fn field_string_append(b: &Builder, f: &Fn, ip: usize, defs: &[V], dst: u16, left: V) -> bool {
+    let Some(&Instr::SetProp { obj, val, .. }) = f.p.code.get(ip + 1) else { return false };
+    if val != dst || obj == dst || f.generic(ip) || f.generic(ip + 1)
+        || f.poly.is_some_and(|p| p.contains_key(&(ip + 1)))
+    {
+        return false;
+    }
+    let Some(&(shape, slot)) = f.plan.get(&(ip + 1)) else { return false };
+    let Op::LoadSlot { vals, slot: read } = b.insts[left as usize].op else { return false };
+    read == slot && matches!(b.insts[vals as usize].op, Op::ShapeVals { obj: o, shape: sh }
+        if o == defs[obj as usize] && sh == shape)
+}
+
 /// One op of `f` at `ip` into the current block. `inline`: the call site's
 /// callee(s), inlined. `None` when the op is not one Tier O builds.
 fn translate(
@@ -5704,6 +6348,7 @@ fn translate(
     defs: &mut [V],
     fs: &mut FsCtx,
     inline: Option<&InlinePlan>,
+    partial: Option<PartialSite<'_>>,
 ) -> Option<Flow> {
     let undefined_bits = Value::UNDEFINED.bits();
     match *ins {
@@ -6024,13 +6669,22 @@ fn translate(
             let x = b.tagged(defs[a as usize]);
             let y = b.tagged(defs[c as usize]);
             let s = fs.id(b, defs);
-            defs[dst as usize] = b.push_out(Op::AddStrPure(x, y), Rep::Tagged, Some(s));
+            defs[dst as usize] = b.push_out(Op::AddStrPure(x, y, StrAddMode::Inline), Rep::Tagged, Some(s));
         }
         Instr::Add { dst, a, b: c } if f.addt.is_some_and(|s| s.contains(&ip)) => {
             let x = b.tagged(defs[a as usize]);
             let y = b.tagged(defs[c as usize]);
             let s = fs.id(b, defs);
-            defs[dst as usize] = b.push_out(Op::AddT(x, y), Rep::Tagged, Some(s));
+            let op = Op::AddT(x, y);
+            #[cfg(not(feature = "safe-sandbox"))]
+            let op = if f.is_top && super::opt_field_string_append_enabled()
+                && field_string_append(b, f, ip, defs, dst, x)
+            {
+                Op::AddStrPure(x, y, StrAddMode::Field)
+            } else {
+                op
+            };
+            defs[dst as usize] = b.push_out(op, Rep::Tagged, Some(s));
         }
         Instr::UpvalSet { idx, src } => {
             let x = b.tagged(defs[src as usize]);
@@ -6162,9 +6816,13 @@ fn translate(
                 for key in pl.keys() {
                     shape = crate::shape::add(shape, key, data);
                 }
+                if !f.is_top && shape == crate::shape::DICT {
+                    return None;
+                }
                 let vals: Vec<V> = (0..count).map(|k| defs[(val_base + k) as usize]).collect();
                 defs[dst as usize] = b.push_out(
                     Op::Literal {
+                        inlined: !f.is_top,
                         plan_ptr: pl as *const crate::bytecode::StaticKeyPlan as u64,
                         shape,
                         val_base,
@@ -6176,6 +6834,10 @@ fn translate(
                     Some(s),
                 );
                 return Some(Flow::Next);
+            }
+            if !f.is_top {
+                // Only the root frame owns the contiguous staging registers.
+                return None;
             }
             defs[dst as usize] = b.push_out(
                 Op::AllocOut {
@@ -6528,7 +7190,7 @@ fn translate(
                     Some(s_guard),
                 );
                 let cv = b.konst(Op::ConstTagged(value), Rep::Tagged);
-                b.inline_call(callee, fid, Some(cv), o, &[], s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                b.inline_call(callee, fid, Some(cv), o, &[], s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
             } else if let Some(InlinePlan::ClassPoly {
                 callee,
                 fid,
@@ -6540,7 +7202,36 @@ fn translate(
             {
                 let o = b.tagged(defs[obj as usize]);
                 let fb = make_top_prop_slow(false);
+                if f.is_top {
+                    b.partial_cold = b.partial_at.get(&ip).cloned();
+                }
                 b.inline_class_poly(callee, *fid, *value, *epoch, ways, o, &[], s, f.i32_spec_for_inline(ip), fb, f.callees)?
+            } else if let Some(&super::super::ClassReadLane {
+                recv_shape, class, ver, epoch, value, ..
+            }) = f.class_read.and_then(|m| m.get(&ip)).filter(|_| {
+                f.multi_prop.get(ip).copied().unwrap_or(false) && !f.plan.contains_key(&ip)
+            }) {
+                // Preserve evaluation order: a miss resumes at the method
+                // read, before the argument. This covers shadowing, changed
+                // prototypes and receivers with user-defined accessors.
+                let o = b.tagged(defs[obj as usize]);
+                b.push_out(
+                    Op::GuardClass { obj: o, recv_shape, class, ver, epoch },
+                    Rep::Void,
+                    Some(s),
+                );
+                b.konst(Op::ConstTagged(value), Rep::Tagged)
+            } else if let Some(&Site::ClassMethod {
+                recv_shape, class, ver, epoch, value, ..
+            }) = f.callee_sites.and_then(|sites| sites.get(&ip))
+            {
+                let o = b.tagged(defs[obj as usize]);
+                b.push_out(
+                    Op::GuardClass { obj: o, recv_shape, class, ver, epoch },
+                    Rep::Void,
+                    Some(s),
+                );
+                b.konst(Op::ConstTagged(value), Rep::Tagged)
             } else if let Some(&op) = f.math_reads.get(&ip) {
                 // `Math.<op>` for a `MathOp`: the receiver is the intrinsic
                 // `Math` holding its intrinsic method, a constant then.
@@ -6630,6 +7321,7 @@ fn translate(
                         }
                     } else {
                         PropSlow::InlineMega {
+                            allow_getter: f.allow_inline_getter,
                             key_id: inline_key_id,
                             callee_fid: f.func_id as u32,
                             callee_ip: ip as u32,
@@ -6660,6 +7352,7 @@ fn translate(
                     }
                 } else {
                     PropSlow::InlineMega {
+                        allow_getter: f.allow_inline_getter,
                         key_id: inline_key_id,
                         callee_fid: f.func_id as u32,
                         callee_ip: ip as u32,
@@ -6754,6 +7447,7 @@ fn translate(
                     },
                     dst,
                     d3_probe,
+                    partial_fallback: false,
                     d3_cached: None,
                 },
             };
@@ -6770,7 +7464,7 @@ fn translate(
                     }
                     let this = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
                 }
                 Some(InlinePlan::Poly(arms)) => {
                     let cv = b.tagged(defs[callee as usize]);
@@ -6793,7 +7487,7 @@ fn translate(
                     }
                     let this = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
                 }
                 _ => {
                     if !f.is_top {
@@ -6940,7 +7634,7 @@ fn translate(
                         b.guard_const_obj(o, oidx, ver, s);
                         let m = b.konst(Op::ConstTagged(bits), Rep::Tagged);
                         let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                        b.inline_call(callee_info, fid, Some(m), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                        b.inline_call(callee_info, fid, Some(m), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
                     } else if shape == crate::shape::DICT {
                         if !f.is_top {
                             return None;
@@ -6959,7 +7653,7 @@ fn translate(
                         );
                         b.push_out(Op::GuardFid { v: m, fid }, Rep::Void, Some(s));
                         let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                        b.inline_call(callee_info, fid, Some(m), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                        b.inline_call(callee_info, fid, Some(m), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
                     }
                 }
                 Some((
@@ -6992,7 +7686,7 @@ fn translate(
                     );
                     let cv = b.konst(Op::ConstTagged(value), Rep::Tagged);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(cv), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                    b.inline_call(callee_info, fid, Some(cv), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
                 }
                 _ if (!f.is_top || !f.generic.is_some_and(|g| g.contains(&ALL_SITES)))
                     && argc == 1
@@ -7089,6 +7783,7 @@ fn translate(
                     },
                     dst,
                     d3_probe,
+                    partial_fallback: false,
                     d3_cached: None,
                 },
             };
@@ -7105,7 +7800,7 @@ fn translate(
                     }
                     let this = b.tagged(defs[this_v as usize]);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
                 }
                 Some(InlinePlan::Poly(arms)) => {
                     let cv = b.tagged(defs[callee as usize]);
@@ -7128,7 +7823,7 @@ fn translate(
                     }
                     let this = b.tagged(defs[this_v as usize]);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
                 }
                 _ if (!f.is_top || !f.generic.is_some_and(|g| g.contains(&ALL_SITES)))
                     && argc == 1
@@ -7785,6 +8480,7 @@ fn translate(
                 let vals: Vec<V> = (0..count).map(|k| defs[(val_base + k) as usize]).collect();
                 defs[dst as usize] = b.push_out(
                     Op::Literal {
+                        inlined: false,
                         plan_ptr,
                         shape,
                         val_base,
@@ -8564,10 +9260,10 @@ struct Builder<'a> {
     inlined_callees: Vec<u32>,
     /// The top-level call sites whose callee is inlined in part, each with
     /// the callee's cold blocks (`partial_inline_cold`).
-    partial_at: FxHashMap<usize, Vec<bool>>,
+    partial_at: FxHashMap<usize, PartialPlan>,
     /// The cold blocks of the callee the next `inline_class_poly` or
     /// `inline_poly_call` inlines, which takes them.
-    partial_cold: Option<Vec<bool>>,
+    partial_cold: Option<PartialPlan>,
     /// The intrinsic `Math` (`Inputs::math`), for inlined callees.
     math: Option<MathIntrinsicGuard>,
     /// Helper addresses + compile-time `atoms` snapshot, for inlined callees.
@@ -8882,6 +9578,22 @@ impl Builder<'_> {
         inline_sim(callee, reps, args.len(), self.const_globals).map(|(_, path)| path)
     }
 
+    fn inline_tail_op(&self, fid: u32, callee_v: V, this_v: V, args: &[V], fs: u32) -> Op {
+        debug_assert!((1..=3).contains(&args.len()));
+        Op::CallOut {
+            helper: 0,
+            ip: self.states[fs as usize].ip,
+            packed: 0,
+            argc: args.len() as u16,
+            lane: CallLane::InlineTail {
+                fid,
+                callee_v,
+                this_v,
+                args_v: std::array::from_fn(|k| args.get(k).copied()),
+            },
+        }
+    }
+
     /// Inline `callee` at the current call site: straight-line when `inline_sim`
     /// folds every branch, else multi-block forward-DAG inlining (`inline_cfg`).
     #[allow(clippy::too_many_arguments)]
@@ -8896,36 +9608,22 @@ impl Builder<'_> {
         i32_spec_blame: Option<u32>,
         callees: &FxHashMap<u32, super::OptCallee>,
         depth: u8,
+        partial: Option<PartialSite<'_>>,
     ) -> Option<V> {
-        let res = if let Some(path) = self.inline_path(callee, args) {
+        if partial.as_ref().is_some_and(|(plan, _)| plan.forward_leaf) {
+            // The caller has already guarded the callee identity and
+            // evaluated the arguments. It immediately returns undefined.
+            let op = self.inline_tail_op(callee_fid, callee_v?, this, args, call_fs);
+            self.push_out(op, Rep::Void, Some(call_fs));
+            return Some(self.konst(Op::ConstTagged(Value::UNDEFINED.bits()), Rep::Tagged));
+        }
+        let res = if let Some(site) = partial {
+            self.inline_cfg(callee, callee_v, this, args, call_fs, i32_spec_blame, callees, depth, Some(site))
+        } else if let Some(path) = self.inline_path(callee, args) {
             self.inline(callee, callee_v, this, args, call_fs, i32_spec_blame, &path, callees, depth)
         } else {
             self.inline_cfg(callee, callee_v, this, args, call_fs, i32_spec_blame, callees, depth, None)
         };
-        if res.is_some() && !self.inlined_callees.contains(&callee_fid) {
-            self.inlined_callees.push(callee_fid);
-        }
-        res
-    }
-
-    /// [`Self::inline_call`] for a callee inlined in part: its blocks that
-    /// are not `cold`, with the blocks whose edges into a cold one wait for
-    /// the fallback block pushed onto `cold_exits`.
-    #[allow(clippy::too_many_arguments)]
-    fn inline_call_partial(
-        &mut self,
-        callee: &super::OptCallee,
-        callee_fid: u32,
-        callee_v: Option<V>,
-        this: V,
-        args: &[V],
-        call_fs: u32,
-        i32_spec_blame: Option<u32>,
-        callees: &FxHashMap<u32, super::OptCallee>,
-        cold: &[bool],
-        cold_exits: &mut Vec<B>,
-    ) -> Option<V> {
-        let res = self.inline_cfg(callee, callee_v, this, args, call_fs, i32_spec_blame, callees, 1, Some((cold, cold_exits)));
         if res.is_some() && !self.inlined_callees.contains(&callee_fid) {
             self.inlined_callees.push(callee_fid);
         }
@@ -8999,21 +9697,10 @@ impl Builder<'_> {
             self.const_obj_memo = entry_const_objs.clone();
             self.global_memo = entry_globals.clone();
             self.cur_preds = vec![check_blk];
-            let rv = match &cold {
-                Some(cold) => self.inline_call_partial(
-                    callee_info,
-                    fid,
-                    Some(callee_v),
-                    this,
-                    args,
-                    call_fs,
-                    i32_spec_blame,
-                    callees,
-                    cold,
-                    &mut cold_exits,
-                )?,
-                None => self.inline_call(callee_info, fid, Some(callee_v), this, args, call_fs, i32_spec_blame, callees, 1)?,
-            };
+            let rv = self.inline_call(
+                callee_info, fid, Some(callee_v), this, args, call_fs, i32_spec_blame, callees, 1,
+                cold.as_ref().map(|plan| (plan, &mut cold_exits)),
+            )?;
             let rv_t = self.tagged(rv);
             let arm_exit = self.cur_block;
             debug_assert_eq!(arm_exit as usize, self.blocks.len());
@@ -9049,6 +9736,12 @@ impl Builder<'_> {
             self.atom_memo.clear();
             self.const_obj_memo.clear();
             self.global_memo.clear();
+        }
+        let mut fallback_op = fallback_op;
+        if let Op::CallOut {
+            lane: CallLane::Plain { partial_fallback, this: Some(_), .. }, ..
+        } = &mut fallback_op {
+            *partial_fallback = !cold_exits.is_empty();
         }
         let fb_v = self.push_out(fallback_op, Rep::Tagged, Some(call_fs));
         self.blocks.push(Block {
@@ -9131,21 +9824,14 @@ impl Builder<'_> {
         // miss arm's call below.
         let cold = self.partial_cold.take();
         let mut cold_exits: Vec<B> = Vec::new();
-        let rv = match &cold {
-            Some(cold) => self.inline_call_partial(
-                callee_info,
-                fid,
-                Some(cv),
-                this,
-                args,
-                call_fs,
-                i32_spec_blame,
-                callees,
-                cold,
-                &mut cold_exits,
-            )?,
-            None => self.inline_call(callee_info, fid, Some(cv), this, args, call_fs, i32_spec_blame, callees, 1)?,
-        };
+        let first = self.insts.len();
+        let rv = self.inline_call(
+            callee_info, fid, Some(cv), this, args, call_fs, i32_spec_blame, callees, 1,
+            cold.as_ref().map(|plan| (plan, &mut cold_exits)),
+        )?;
+        if cold.is_some() && matches!(fallback_op, Op::CallOut { lane: CallLane::Prop { .. }, .. }) {
+            guard_pure_getter(&mut self.insts[first..])?;
+        }
         let rv_t = self.tagged(rv);
         let arm_exit = self.cur_block;
         debug_assert_eq!(arm_exit as usize, self.blocks.len());
@@ -9270,6 +9956,7 @@ impl Builder<'_> {
             prop_key_ids: &callee_info.prop_key_ids,
             callees,
             inline_depth: depth,
+            allow_inline_getter: true,
             arith_fb: None,
             plain_closures: Some(&callee_info.plain_closures),
             multi_prop: &[],
@@ -9289,7 +9976,7 @@ impl Builder<'_> {
             id: Some(call_fs),
         };
         for &ip in path {
-            match translate(self, &callee, ip, &c.code[ip], &mut defs, &mut fs, None)? {
+            match translate(self, &callee, ip, &c.code[ip], &mut defs, &mut fs, None, None)? {
                 Flow::Next => {}
                 Flow::Ret(v) => {
                     self.inlined += 1;
@@ -9318,7 +10005,7 @@ impl Builder<'_> {
         i32_spec_blame: Option<u32>,
         callees: &FxHashMap<u32, super::OptCallee>,
         depth: u8,
-        cold: Option<(&[bool], &mut Vec<B>)>,
+        cold: Option<PartialSite<'_>>,
     ) -> Option<V> {
         let c = callee_info.proto;
         let code = &c.code;
@@ -9362,10 +10049,11 @@ impl Builder<'_> {
         }
         // The blocks left to the call (`partial_inline_cold`) are not built,
         // and nothing is reached through one.
-        let (cold_map, mut cold_exits) = match cold {
+        let (partial_plan, mut cold_exits) = match cold {
             Some((m, e)) => (Some(m), Some(e)),
             None => (None, None),
         };
+        let cold_map = partial_plan.map(|p| p.cold.as_slice());
         if cold_map.is_some_and(|m| m.len() != c_nb || m[0]) {
             return None;
         }
@@ -9428,13 +10116,14 @@ impl Builder<'_> {
             const_key_texts: None,
             keyed_lits: None,
             slow_global_loads: None,
-            callee_sites: (depth == 1
+            callee_sites: (partial_plan.is_some() || depth == 1
                 || (depth == 2 && c.code.len() <= 16 && super::opt_closure_inline_enabled()))
                 .then_some(&callee_info.sites),
             callee_v,
             prop_key_ids: &callee_info.prop_key_ids,
             callees,
             inline_depth: depth,
+            allow_inline_getter: !partial_plan.is_some_and(|p| p.defer_stores),
             arith_fb: None,
             plain_closures: Some(&callee_info.plain_closures),
             multi_prop: &[],
@@ -9474,6 +10163,10 @@ impl Builder<'_> {
         let mut c_exit_const_objs: Vec<Vec<(V, u32, u32)>> = vec![Vec::new(); c_nb];
         let mut c_exit_globals: Vec<Vec<(u32, V)>> = vec![Vec::new(); c_nb];
         let mut returns: Vec<(B, V)> = Vec::new();
+        // A counter trace has one hot successor per block, no merges.
+        // Save the checked base and SSA value, never a mutable register.
+        let defer_stores = partial_plan.is_some_and(|p| p.defer_stores);
+        let mut pending_stores = Vec::new();
         for (j, &cb) in reach_list.iter().enumerate() {
             let mut c_defs: Vec<V>;
             if j == 0 {
@@ -9540,15 +10233,58 @@ impl Builder<'_> {
             }
             let mut term: Option<InlineTerm> = None;
             for ip in c_starts[cb]..c_end_of(cb) {
-                match translate(self, &callee, ip, &code[ip], &mut c_defs, &mut fs, None)? {
+                if defer_stores {
+                    match code[ip] {
+                        Instr::SetProp { obj: 0, val, .. } => {
+                            let &(shape, slot) = callee_info.prop_shape.get(&ip)?;
+                            let vals = self.shape_vals(this, shape, call_fs);
+                            let value = self.tagged(c_defs[val as usize]);
+                            pending_stores.push((slot, vals, value));
+                            continue;
+                        }
+                        Instr::GetProp { obj: 0, dst, .. } => {
+                            let &(shape, slot) = callee_info.prop_shape.get(&ip)?;
+                            c_defs[dst as usize] = match pending_stores.iter().rev()
+                                .find(|(field, _, _)| *field == slot)
+                            {
+                                Some(&(_, _, value)) => value,
+                                None => {
+                                    let vals = self.shape_vals(this, shape, call_fs);
+                                    self.emit(Op::LoadSlot { vals, slot }, Rep::Tagged)
+                                }
+                            };
+                            continue;
+                        }
+                        Instr::Return { .. } => {
+                            for &(slot, vals, val) in &pending_stores {
+                                self.emit(Op::StoreSlot { vals, obj: this, val, slot }, Rep::Void);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let child = partial_plan
+                    .and_then(|p| p.children.iter().find(|(site, _)| *site == ip))
+                    .map(|(_, plan)| plan)
+                    .zip(cold_exits.as_deref_mut());
+                match translate(self, &callee, ip, &code[ip], &mut c_defs, &mut fs, None, child)? {
                     Flow::Next => {}
                     Flow::Jump(t) => term = Some(InlineTerm::Jump(c_block_of_ip(t))),
                     Flow::Branch { cond, t, f } => {
-                        term = Some(InlineTerm::Branch {
-                            cond,
-                            t: c_block_of_ip(t),
-                            f: c_block_of_ip(f),
-                        });
+                        let (yes, no) = (c_block_of_ip(t), c_block_of_ip(f));
+                        // An unrecognized receiver may be truthy. Only use this
+                        // stronger test if a miss calls the original method, so
+                        // different shapes and accessor lookups run normally.
+                        if is_cold(no) && !is_cold(yes) && c_preds[yes].len() == 1
+                            && self.out.last() == Some(&cond) && super::opt_truthy_shape_enabled()
+                        {
+                            if let Op::TaggedTruthy(obj) = self.insts[cond as usize].op {
+                                if let Some(shape) = inline_truthy_shape(callee_info, ip, t) {
+                                    self.insts[cond as usize].op = Op::TruthyShape { obj, shape };
+                                }
+                            }
+                        }
+                        term = Some(InlineTerm::Branch { cond, t: yes, f: no });
                     }
                     Flow::Ret(rv) => {
                         returns.push((self.cur_block, rv));
@@ -9574,7 +10310,29 @@ impl Builder<'_> {
                 entry_state: None,
             });
         }
-        let cont_id = self.blocks.len() as B;
+        // A nested partial plan with arguments is admitted only at a void tail call.
+        // Its leaf's cold arms can reuse the already checked callee and
+        // computed arguments. A deferred counter must restart at the root.
+        let tail = callee_v.filter(|_| {
+            if depth <= 1 || !partial_plan.is_some_and(|p| !p.defer_stores && p.children.is_empty())
+                || args.is_empty() || args.len() > 3 || !c.is_strict || c.lexical_this
+                || c.rest_reg.is_some() || c.arguments_reg.is_some()
+                || !super::opt_inline_tail_enabled()
+            {
+                return false;
+            }
+            // Keeping the arguments live can cause spills on every hot
+            // return. Once the callee has warmed up, require evidence that
+            // the cold code actually runs. An early caller compilation may
+            // predate the first cache entry in the callee.
+            !callee_info.warmed || callee_info.prop_shape.keys()
+                .chain(callee_info.poly.keys())
+                .chain(callee_info.const_props.keys())
+                .chain(callee_info.sites.keys())
+                .any(|&ip| is_cold(c_block_of_ip(ip)))
+        });
+        let mut tail_exits = Vec::new();
+        let cont_id = self.blocks.len() as B + u32::from(tail.is_some());
         let entry_of = |t: usize| if is_cold(t) { COLD_EXIT } else { c_entry_ir[t] };
         for (exit_id, iterm) in pending_c_terms {
             let (term, to_cold) = match iterm {
@@ -9593,10 +10351,29 @@ impl Builder<'_> {
             };
             self.blocks[exit_id as usize].term = term;
             if to_cold {
-                if let Some(exits) = cold_exits.as_mut() {
+                if tail.is_some() {
+                    tail_exits.push(exit_id);
+                } else if let Some(exits) = cold_exits.as_mut() {
                     exits.push(exit_id);
                 }
             }
+        }
+        if let Some(callee_v) = tail {
+            let fallback = self.blocks.len() as B;
+            self.patch_cold_exits(&tail_exits, fallback);
+            self.cur_block = fallback;
+            let call = self.push(
+                self.inline_tail_op(callee_info.fid, callee_v, this, args, call_fs),
+                Rep::Void,
+                Some(call_fs),
+            );
+            self.blocks.push(Block {
+                insts: vec![call],
+                term: Term::Jump(cont_id),
+                preds: tail_exits,
+                entry_state: None,
+            });
+            returns.push((fallback, undef));
         }
 
         // Open the continuation block for the caller's remaining ops.

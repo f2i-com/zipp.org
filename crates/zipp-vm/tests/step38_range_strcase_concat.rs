@@ -243,6 +243,45 @@ fn step38_answers_as_node() {
 }
 
 #[test]
+fn inlined_boolean_ranges_keep_signed_bounds_and_short_circuit_effects() {
+    let out = run_ok(
+        r#"
+        "use strict";
+        function upper(cp) { return cp >= 65 && cp <= 90; }
+        function lower(cp) { return upper(cp) ? cp + 32 : cp; }
+        function inside(n) { return 2000000001 > n && -2000000001 < n; }
+        function sign(n) { return inside(n) ? 1 : -1; }
+        let sum = 0;
+        for (let i = 0; i < 2000; i++) {
+            sum += lower(64 + i % 28);
+            sum += sign(i & 1 ? 2000000001 : -2000000000);
+        }
+        console.log(sum, lower(64), lower(65), lower(90), lower(91));
+        console.log(sign(-2147483648), sign(-2000000001), sign(-2000000000),
+                    sign(2000000000), sign(2000000001), sign(2147483647));
+        console.log(lower(89.5), lower(90.5), lower("65"), lower(NaN));
+        let reads = 0;
+        const skip = { valueOf() { if (++reads > 1) throw "unexpected"; return 64; } };
+        console.log(lower(skip) === skip, reads);
+        const signal = {};
+        const fail = { valueOf() { if (++reads === 3) throw signal; return 65; } };
+        try { lower(fail); }
+        catch (e) { console.log(e === signal, reads); }
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "214328 64 97 122 91",
+            "-1 -1 1 1 -1 -1",
+            "121.5 90.5 6532 NaN",
+            "true 1",
+            "true 3",
+        ]
+    );
+}
+
+#[test]
 fn step38_all_modes_answer_identically() {
     let exe = std::env::current_exe().expect("test exe path");
     let modes: &[(&str, &[(&str, &str)])] = &[

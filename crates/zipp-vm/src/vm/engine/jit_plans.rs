@@ -1697,11 +1697,20 @@ impl<'p> Vm<'p> {
     /// (`Vm::ic_cell_own_pair`). Empty under `ZIPP_NO_PROP_SHAPE_LANE=1`.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) fn build_prop_shape_plan(&self, func_id: u32) -> crate::codegen::PropShapePlan {
+        self.build_prop_shape_plan_for(func_id, &self.func(func_id as usize).code)
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn build_prop_shape_plan_for(
+        &self,
+        func_id: u32,
+        code: &[Instr],
+    ) -> crate::codegen::PropShapePlan {
         let mut plan = crate::codegen::PropShapePlan::default();
         if !crate::codegen::prop_shape_lane_enabled() || self.py_plans_skipped(func_id) {
             return plan;
         }
-        for (ip, instr) in self.func(func_id as usize).code.iter().enumerate() {
+        for (ip, instr) in code.iter().enumerate() {
             let set = match instr {
                 Instr::GetProp { .. } => false,
                 Instr::SetProp { .. } => true,
@@ -2140,20 +2149,34 @@ impl<'p> Vm<'p> {
         &mut self,
         func_id: u32,
     ) -> rustc_hash::FxHashMap<usize, (u32, u32, u64)> {
+        self.build_const_prop_plan_for(func_id, &self.func(func_id as usize).code)
+    }
+
+    /// Accept the complete body or its straight-line entry prefix. The latter
+    /// is only for partial inlines that reject backedges into the prefix.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn build_const_prop_plan_for(
+        &mut self,
+        func_id: u32,
+        code: &[Instr],
+    ) -> rustc_hash::FxHashMap<usize, (u32, u32, u64)> {
         const MAX_CONST_WATCHED: usize = 256;
         let mut out = rustc_hash::FxHashMap::default();
         if self.py_plans_skipped(func_id) || self.jit.metered() {
             return out;
         }
         let proto = self.func(func_id as usize);
-        let code = &proto.code;
         let n = code.len();
         let nregs = proto.reg_count as usize;
         if n == 0 || nregs == 0 {
             return out;
         }
+        let mut reads_prop = false;
+        let mut loads_global = false;
         let mut targeted = vec![false; n];
         for instr in code {
+            reads_prop |= matches!(instr, Instr::GetProp { .. } | Instr::CallMethod { .. });
+            loads_global |= matches!(instr, Instr::LoadGlobal { .. });
             if let Some(t) = crate::codegen::bytecode_control_target(instr) {
                 if (t as usize) < n {
                     targeted[t as usize] = true;
@@ -2166,6 +2189,11 @@ impl<'p> Vm<'p> {
             .rev()
             .find(|f| f.func == func_id);
         let active_frame_base = active_frame.map(|f| f.base);
+        // Only globals, active parameters and active closure captures can
+        // seed the watched-object analysis. Most nested methods have none.
+        if !reads_prop || (!loads_global && active_frame.is_none()) {
+            return out;
+        }
         let active_upvals: Option<Vec<Value>> = self
             .frames
             .iter()
@@ -4286,6 +4314,22 @@ impl<'p> Vm<'p> {
         exemplar_base: Option<usize>,
         whole_body: bool,
     ) -> (crate::codegen::CrossCallPlan, Vec<u32>, Vec<(u32, u32)>) {
+        self.build_cross_call_plan_inner(func_id, exemplar_base, whole_body, false)
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn build_nested_cross_call_plan(&self, func_id: u32) -> crate::codegen::CrossCallPlan {
+        self.build_cross_call_plan_inner(func_id, None, false, true).0
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn build_cross_call_plan_inner(
+        &self,
+        func_id: u32,
+        exemplar_base: Option<usize>,
+        whole_body: bool,
+        nested: bool,
+    ) -> (crate::codegen::CrossCallPlan, Vec<u32>, Vec<(u32, u32)>) {
         // A Python program's own bodies take none of these plans (see
         // `Vm::py_plans_skipped`).
         if self.py_plans_skipped(func_id) {
@@ -4553,6 +4597,11 @@ impl<'p> Vm<'p> {
                     .or_insert_with(crate::codegen::CrossCallSitePlan::default)
                     .cross3 = cross3;
             }
+        }
+        // Nested Tier O sites have no live receiver exemplar. They consume
+        // register calls above and use the separate class-read IC for methods.
+        if nested {
+            return (plan, pending, baked);
         }
         // -- B193: the CallMethod lane -- admitted only with a LIVE receiver
         // exemplar (an in-flight frame at `exemplar_base`): a settled

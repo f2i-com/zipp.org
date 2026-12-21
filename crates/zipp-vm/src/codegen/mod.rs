@@ -1586,8 +1586,8 @@ pub(crate) const CROSS_DYN_NO_GLOBALS: u32 = 1 << 5;
 /// this callee's direct global accesses were validated.
 pub(crate) const CROSS_DYN_EPOCH_OK: u32 = 1 << 6;
 /// Callee never reads `Vm::jit_tierc_activation` (`activation_free`), so
-/// `cross3_dyn_stub` can leave the caller's activation installed inline
-/// without saving/installing/restoring it or pushing to the root stack.
+/// `cross3_dyn_stub` can leave the caller's activation installed. A callee
+/// outside the caller's register window still needs its own GC root.
 pub(crate) const CROSS_DYN_ACT_FREE: u32 = 1 << 7;
 /// Callee has a rest parameter (`rest_reg == param_count + 1`) whose ONLY
 /// reads feed as the 2nd argument of `CallMethod("apply", 2)`. `cross3_dyn_stub`
@@ -8718,7 +8718,7 @@ mod opt;
 pub(crate) use opt::{
     admits as opt_admits, opt_builtin_const_prop_enabled, opt_call_computed_stub_enabled,
     opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,
-    opt_keyed_harvest_enabled,
+    has_partial_tail as opt_has_partial_tail, opt_counter_candidate, opt_dispatch_site, opt_keyed_harvest_enabled,
     opt_str_from_char_enabled, plan_callee_ids as opt_plan_callee_ids,
     plan_nested_sites as opt_plan_nested_sites, HasPropPlan, HasPropWay, KeyedGetPlan, OptCallee,
     OptCallees,

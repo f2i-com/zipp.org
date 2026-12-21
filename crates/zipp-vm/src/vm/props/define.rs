@@ -1141,9 +1141,8 @@ impl<'p> Vm<'p> {
             .heap
             .alloc_side_table_single_planned_with_attr(val, attr, plan);
         self.heap.clear_leaf(idx);
-        self.heap.mark_has_side_props(idx);
         self.fn_props.insert_fresh(idx, m);
-        self.heap.bump_version(idx);
+        self.publish_fresh_fn_props(idx);
         true
     }
 

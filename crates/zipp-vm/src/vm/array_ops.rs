@@ -43,6 +43,18 @@ env_off_switch! {
     fn int_sub_sort_enabled() = "ZIPP_NO_INT_SUB_SORT"
 }
 
+env_off_switch! {
+    /// Use the buffered join routine even when there is nothing to concatenate.
+    #[cfg(not(feature = "meter-only"))]
+    fn short_array_join_enabled() = "ZIPP_NO_SHORT_ARRAY_JOIN"
+}
+
+env_off_switch! {
+    /// Defer the one-element map read and result-slot fetch until needed.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    fn map_one_prefetch_enabled() = "ZIPP_NO_MAP_ONE_PREFETCH"
+}
+
 /// A callback method `Vm::array_cb_lane` sends straight to its driver.
 #[derive(Clone, Copy)]
 pub(crate) enum CbLane {
@@ -778,10 +790,32 @@ impl<'p> Vm<'p> {
             return None;
         }
         if name == "join" && crate::vm::array_join_fast_enabled() {
-            if !self.array_is_virtual(idx) {
-                return self.array_join_dense_fast(idx, args);
+            if self.array_is_virtual(idx) {
+                return None;
             }
-            return None;
+            // No separator bytes are needed for zero or one element. Its
+            // ToString still precedes any element read, so only skip it for
+            // undefined and primitive strings. Keep conversions, throws and
+            // larger joins on their existing paths.
+            if short_array_join_enabled() {
+                let HeapObj::Array(items) = self.heap.get(idx) else { return None };
+                if items.len() <= 1 {
+                    let sep = args.first().copied().unwrap_or(Value::UNDEFINED);
+                    if sep != Value::UNDEFINED
+                        && !(sep.is_heap() && self.heap.is_str_like(sep.heap_index()))
+                    {
+                        return None;
+                    }
+                    let v = items.first().copied().unwrap_or(Value::UNDEFINED);
+                    if v.is_nullish() || v.is_hole() {
+                        return Some(Value::heap(crate::heap::INTERN_EMPTY));
+                    }
+                    if v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Str(_)) {
+                        return Some(v);
+                    }
+                }
+            }
+            return self.array_join_dense_fast(idx, args);
         }
         let numeric = |v: &Value| v.is_number() || *v == Value::UNDEFINED;
         let ok = match name {
@@ -1279,6 +1313,12 @@ impl<'p> Vm<'p> {
         };
         let start = pos(args.first(), 0.0) as usize;
         let end = pos(args.get(1), len) as usize;
+        // Full slices can clone directly into a recycled array. A foreign
+        // callee still needs alloc_array_current_realm to install its prototype.
+        #[cfg(not(target_arch = "wasm32"))]
+        if start == 0 && end == items.len() && self.native_callee_realm.is_none() {
+            return self.heap.clone_dense_array_pooled(idx).map(Value::heap);
+        }
         let slice_len = end.saturating_sub(start);
         if slice_len > 0 && Value::any_hole(&items[start..end]) {
             return None;
@@ -1388,17 +1428,26 @@ impl<'p> Vm<'p> {
         if plain
             && matches!(mode, EachMode::Map)
             && self.heap.arr_mirror_len_fast(idx) == Some(1)
-            && self.array_species_proto_is_default()
         {
-            // This proof performs no observable constructor or species Get.
-            // A compiled D3 entry also proves the callback is callable.
-            let _gc = self.gc_lock_guard();
-            let mut deopted = false;
-            if let Some(mapped) = self.map_one_d3(idx, cb, this_arg, &mut deopted) {
-                return Ok(Some(mapped));
+            // Read from the same live mirror as the length check. Only the
+            // non-observable species proof and D3 guards may use this copy.
+            // Warm the output slot without reserving it across the callback.
+            let first = if map_one_prefetch_enabled() {
+                self.heap.prefetch_ready_array();
+                self.heap.arr_mirror_get_fast(idx, 0)
+            } else {
+                None
+            };
+            if self.array_species_proto_is_default() {
+                // A compiled D3 entry also proves the callback is callable.
+                let _gc = self.gc_lock_guard();
+                let mut deopted = false;
+                if let Some(mapped) = self.map_one_d3(idx, cb, this_arg, first, &mut deopted) {
+                    return Ok(Some(mapped));
+                }
+                drop(_gc);
+                return self.array_each_inner(idx, cb, mode, this_arg, true, deopted);
             }
-            drop(_gc);
-            return self.array_each_inner(idx, cb, mode, this_arg, true, deopted);
         }
         self.array_each_inner(idx, cb, mode, this_arg, plain, false)
     }
@@ -1411,13 +1460,14 @@ impl<'p> Vm<'p> {
         idx: u32,
         cb: Value,
         this_arg: Value,
+        first: Option<Value>,
         deopted: &mut bool,
     ) -> Option<Value> {
         if self.native_callee_realm.is_some() || !crate::vm::array_arm_plain_fast_enabled() {
             return None;
         }
         let (bridge, entry, cb_idx) = self.d3_cb_target(cb)?;
-        let elem = self.array_live_element(idx, 0)?;
+        let elem = first.or_else(|| self.array_live_element(idx, 0))?;
         let bits = bridge(
             entry,
             self as *mut Vm as *mut core::ffi::c_void,
@@ -1587,7 +1637,7 @@ impl<'p> Vm<'p> {
             && species_target.is_none()
             && species_sub_proto.is_none()
         {
-            if let Some(mapped) = self.map_one_d3(idx, cb, this_arg, &mut single_d3_deopted) {
+            if let Some(mapped) = self.map_one_d3(idx, cb, this_arg, None, &mut single_d3_deopted) {
                 return Ok(Some(mapped));
             }
         }

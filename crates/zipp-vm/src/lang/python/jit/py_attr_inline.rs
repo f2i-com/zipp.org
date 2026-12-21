@@ -72,6 +72,7 @@ pub(crate) struct PyRegionExtras {
     pub dict_shape: u32,
     pub dict_size_slot: u16,
     pub t_list_bits: u64,
+    pub list_append: Option<(u64, u64, i32)>,
     pub t_tuple_bits: u64,
     pub t_dict_bits: u64,
     pub t_set_bits: u64,
@@ -250,6 +251,19 @@ pub(crate) fn with_py_attr_plan<R>(plan: Option<PyCompilePlan>, f: impl FnOnce()
 fn plan_at(ip: usize) -> Option<PyAttrInline> {
     let ip = u32::try_from(ip).ok()?;
     PLAN.with(|p| p.borrow().as_ref().and_then(|m| m.attrs.get(&ip).copied()))
+}
+
+/// The method guard must prove that this is exactly the builtin list
+/// method. Its successful record guard leaves the sequence slots in r8.
+pub(super) fn list_append_plan_at(ip: usize) -> Option<(u64, i32)> {
+    let p = plan_at(ip)?;
+    PLAN.with(|plan| {
+        let plan = plan.borrow();
+        let e = &plan.as_ref()?.extras;
+        let (rt, append, limit) = e.list_append?;
+        (p.layout == 0 && p.inst_shape != crate::shape::DICT && p.inst_shape == e.seq_shape
+            && p.cls_bits == e.t_list_bits && p.method == append).then_some((rt, limit))
+    })
 }
 
 pub(super) fn seq_plan() -> Option<(u32, u64, u64, bool)> {
@@ -678,7 +692,9 @@ env_off_switch! {
 /// (as an attribute site checks it), and, for a user class's instance, whose
 /// storage has the layout the plan proved to lack the name; then `dst` takes
 /// the planned method, the one the class's table holds for as long as the
-/// stamp holds. On success it jumps to `done`; a cleared class mirror jumps
+/// stamp holds. For dict-less builtins r8 still points at the record slots
+/// on success (used by `emit_py_list_append`).
+/// On success it jumps to `done`; a cleared class mirror jumps
 /// to `settle`, any other failed guard to `miss`. `false` (nothing emitted)
 /// without a method plan for the site.
 pub(crate) fn emit_py_method_inline(

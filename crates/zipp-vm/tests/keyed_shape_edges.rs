@@ -73,6 +73,25 @@ Object.defineProperty(boxes[1], link, {
     set(v) { calls += 's'; saved = v; }
 });
 console.log(put(boxes[1], {i: 42}), calls, saved.i, boxes[0][link].i, boxes[5].value.i);
+
+// Several shapes share a link slot. Exercise both the threaded edge and
+// the ordinary guard through the exceptional layout, then change a shape.
+function follow(n) {
+    if (n.kind === 1 && n.skip) return -1;
+    return n[link];
+}
+const nodes = [
+    {kind: 0, [link]: 11, a: 1},
+    {kind: 2, [link]: 12, b: 1},
+    {kind: 1, [link]: 13, skip: false},
+    {[link]: 14, kind: 0},
+    {kind: 3, [link]: 15, c: 1}
+];
+let total = 0;
+for (let i = 0; i < 15000; ++i) total += follow(nodes[i % 5]);
+nodes[2].skip = true;
+Object.defineProperty(nodes[3], link, {get() { ++reads; return 99; }});
+console.log(total, follow(nodes[2]), follow(nodes[3]), reads, follow(nodes[4]));
 "#;
 
 #[test]
@@ -81,7 +100,8 @@ fn keyed_edge_effects() {
     assert!(run.error.is_none(), "{:?}", run.error);
     assert_eq!(
         run.output.join("\n").lines().collect::<Vec<_>>(),
-        ["444000", "70 2", "10 KKL", "81", "90 3", "stop 4", "10", "true sg 42 11994 11999"]
+        ["444000", "70 2", "10 KKL", "81", "90 3", "stop 4", "10",
+         "true sg 42 11994 11999", "195000 -1 99 5 15"]
     );
 }
 

@@ -535,6 +535,11 @@ var __zipp_rs = (function () {
         if (typeof idx === "number" && recv && recv.__rs === 7 && idx >= 0 && idx < recv.items.length) {
             return recv.items[idx];
         }
+        if (typeof idx === "number" && (idx | 0) === idx && recv && recv.__rs === 10) {
+            const pair = recv.map.get(idx);
+            if (!pair) rsPanic("no entry found for key: " + fmtDebug(idx));
+            return pair[1];
+        }
         const v = deref(recv);
         const k = deref(idx);
         if (k && typeof k === "object" && k.__rs === 9) {

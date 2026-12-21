@@ -308,6 +308,11 @@ pub(crate) fn emit_load_upval_val(
     );
 }
 
+env_off_switch! {
+    /// Restore the full-width guards and stores for short local captures.
+    fn compact_local_closure_enabled() = "ZIPP_NO_COMPACT_LOCAL_CLOSURE"
+}
+
 /// Inline `MakeClosure` / `MakeArrow` for a statically proven plain closure
 /// (no private brands / `super` / `eval`, and for arrows no `new.target`;
 /// either `Upvals::Vals` with `1..=3` direct values or `Upvals::Inline` with
@@ -335,6 +340,14 @@ pub(crate) fn emit_ready_make_closure(
         .iter()
         .any(|s| matches!(s, UpvalSource::ParentUpval(_) | UpvalSource::ParentUpvalVal(_)));
     let heap_tag_hi16 = (crate::value::Value::heap(0).bits() >> 48) as i32;
+    // A local capture in the first 16 registers fits a signed byte
+    // displacement even at the upper word of the last slot (15*8+6).
+    let n = plan.upvalues.len();
+    let compact = !plan.is_vals
+        && matches!(n, 1 | 2)
+        && crate::codegen::ready_closure_nop_reload_enabled()
+        && compact_local_closure_enabled()
+        && plan.upvalues.iter().all(|s| matches!(*s, UpvalSource::ParentLocal(r) if r < 16));
 
     // Step 1: all guards BEFORE advancing `ready_closures.next` (pure prefix).
     const CLOSURE_MASK: i8 = (crate::heap::JIT_SLOW_GC_STRESS
@@ -354,6 +367,16 @@ pub(crate) fn emit_ready_make_closure(
     if !plan.is_vals {
         for src in &plan.upvalues {
             if let UpvalSource::ParentLocal(reg) = *src {
+                if compact {
+                    // x86-64 is little endian. Compare exactly the bits the
+                    // shift below extracts, before consuming any ready slot.
+                    let tag = (dreg(reg) + 6) as i8;
+                    dynasm!(ops
+                        ; cmp WORD [BYTE rbx + tag], heap_tag_hi16 as i16
+                        ; jne =>miss
+                    );
+                    continue;
+                }
                 dynasm!(ops
                     ; mov r8, [rbx + dreg(reg)]
                     ; shr r8, 48
@@ -367,7 +390,6 @@ pub(crate) fn emit_ready_make_closure(
     // all 3 cells into registers (`rcx`, `rdx`, `r10`) and verify `< 2^20`
     // BEFORE advancing `ready_closures.next`, then commit in one pass with
     // zero memory reloads for `upvals_mirror`.
-    let n = plan.upvalues.len();
     if !plan.is_vals && n == 3 {
         let cell_regs: [u8; 3] = [1, 2, 10]; // rcx, rdx, r10
         for (k, src) in plan.upvalues.iter().enumerate() {
@@ -473,6 +495,26 @@ pub(crate) fn emit_ready_make_closure(
                 }
             }
         }
+    } else if compact {
+        // The checked layout is a 64-byte HeapObj. Keep the untagged
+        // cell pair in rcx after writing it for the mirror below.
+        let UpvalSource::ParentLocal(first) = plan.upvalues[0] else { unreachable!() };
+        dynasm!(ops
+            ; mov DWORD [BYTE rdx + cl.func_off as i8], plan.child as i32
+            ; mov BYTE [BYTE rdx + cl.inline_len_off as i8], n as i8
+            ; mov ecx, DWORD [BYTE rbx + dreg(first) as i8]
+        );
+        if n == 1 {
+            dynasm!(ops ; mov DWORD [BYTE rdx + cl.inline_slots_off as i8], ecx);
+        } else {
+            let UpvalSource::ParentLocal(second) = plan.upvalues[1] else { unreachable!() };
+            dynasm!(ops
+                ; mov r8d, DWORD [BYTE rbx + dreg(second) as i8]
+                ; shl r8, 32
+                ; or rcx, r8
+                ; mov QWORD [BYTE rdx + cl.inline_slots_off as i8], rcx
+            );
+        }
     } else {
         dynasm!(ops
             ; mov DWORD [rdx + cl.func_off], plan.child as i32
@@ -544,19 +586,34 @@ pub(crate) fn emit_ready_make_closure(
     }
     // Step 4: settle the three mirrors (`hot_mirror` is already CLEAR,
     // `this_mirror` is already UNDEFINED, `upvals_mirror` is already 0).
-    dynasm!(ops
-        ; mov r8, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; mov r10, rax
-        ; shl r10, 4
-        ; mov DWORD [r8 + r10 + JIT_HOT_FID_OFF as i32], plan.child as i32
-    );
+    if compact {
+        dynasm!(ops
+            ; mov r8, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; lea r8, [r8 + rax * 8]
+            ; mov DWORD [BYTE r8 + rax * 8 + JIT_HOT_FID_OFF as i8], plan.child as i32
+        );
+    } else {
+        dynasm!(ops
+            ; mov r8, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; mov r10, rax
+            ; shl r10, 4
+            ; mov DWORD [r8 + r10 + JIT_HOT_FID_OFF as i32], plan.child as i32
+        );
+    }
     if plan.this_reg.is_some() {
         dynasm!(ops
             ; mov r8, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
             ; mov [r8 + rax * 8], r9
         );
     }
-    if plan.is_vals {
+    if compact {
+        const _: () = assert!(UPVAL_MIRROR_PACKED_BIT == 1u64 << 63);
+        dynasm!(ops
+            ; bts rcx, 63
+            ; mov r8, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+            ; mov [r8 + rax * 8], rcx
+        );
+    } else if plan.is_vals {
         dynasm!(ops
             ; mov r8, QWORD UPVAL_MIRROR_PACKED_BIT as i64
             ; or r8, rax

@@ -618,6 +618,83 @@ fn float_cond_jump(ops: &mut crate::codegen::X64Asm, op: crate::bytecode::PyCmpO
     dynasm!(ops ; => skip);
 }
 
+/// Recognise the guarded list append emitted immediately after PyMethod.
+/// Keep method resolution (including overrides) and every fallback intact.
+pub(crate) fn py_list_append_plan(p: &crate::bytecode::FuncProto, ip: usize) -> Option<(usize, [u16; 8])> {
+    use Instr::*;
+    let [PyMethod { dst: f, obj, rt, .. },
+         GetProp { dst: expected, obj: r1, name: n1 },
+         Eq { dst: same, a, b }, JumpIfFalse { cond, .. },
+         GetProp { dst: items, obj: recv, name: n2 },
+         GetProp { dst: len, obj: seq, name: n3 },
+         GetProp { dst: limit, obj: r2, name: n4 },
+         JumpIfNotLt { a: left, b: right, .. },
+         ArrayAppend { arr, val, spread: false }, LoadNull { dst }, ..] = p.code.get(ip..)? else {
+        return None;
+    };
+    if r1 != rt || r2 != rt || a != f || b != expected || cond != same || recv != obj
+        || seq != items || left != len || right != limit || arr != items
+        || p.string_constants.get(*n1 as usize)? != "LAPPEND"
+        || p.string_constants.get(*n2 as usize)? != "items"
+        || p.string_constants.get(*n3 as usize)? != "length"
+        || p.string_constants.get(*n4 as usize)? != "MAX_ITEMS"
+    {
+        return None;
+    }
+    let regs = [*rt, *obj, *val, *f, *expected, *same, *items, *len, *limit, *dst];
+    for i in 3..regs.len() {
+        if regs[..i].contains(&regs[i]) {
+            return None;
+        }
+    }
+    Some((ip + 10, [*rt, *val, *expected, *same, *items, *len, *limit, *dst]))
+}
+
+pub(crate) fn emit_py_list_append(
+    ops: &mut crate::codegen::X64Asm, ip: usize, instr: &Instr, regs: [u16; 8], done: dynasmrt::DynamicLabel,
+) {
+    use crate::value::Value;
+    let Some((runtime, max)) = list_append_plan_at(ip) else { return };
+    let Instr::PyMethod { dst: f, .. } = *instr else { return };
+    let [rt, val, expected, same, items, len, limit, dst] = regs;
+    let miss = ops.new_dynamic_label();
+    let found = ops.new_dynamic_label();
+    // Use the normal method guards, including the class stamp. A miss
+    // leaves the original PyMethod available to settle a cleared mirror.
+    if !emit_py_method_inline(ops, ip, instr, miss, miss, miss, found) {
+        return;
+    }
+    dynasm!(ops
+        ; => found
+        ; mov rcx, QWORD runtime as i64
+        ; cmp [rbx + dreg(rt)], rcx
+        ; jne => miss
+        ; mov rdx, [r8 + 8]
+        ; mov [rsp + 32], rdx
+        ; mov rcx, rdi
+        ; mov r8, [rbx + dreg(val)]
+        ; mov r9d, max
+        ; mov rax, QWORD crate::vm::Vm::jit_py_list_append as *const () as usize as i64
+        ; call rax
+        ; mov rcx, QWORD SELF_CALL_DEOPT as i64
+        ; cmp rax, rcx
+        ; je => miss
+        ; mov [rbx + dreg(len)], rax
+        ; mov rax, [rbx + dreg(f)]
+        ; mov [rbx + dreg(expected)], rax
+        ; mov rax, [rsp + 32]
+        ; mov [rbx + dreg(items)], rax
+        ; mov rax, QWORD Value::bool(true).bits() as i64
+        ; mov [rbx + dreg(same)], rax
+        ; mov rax, QWORD Value::int(max).bits() as i64
+        ; mov [rbx + dreg(limit)], rax
+        ; mov rax, QWORD Value::NULL.bits() as i64
+        ; mov [rbx + dreg(dst)], rax
+        ; jmp => done
+        ; => miss
+    );
+}
+
 pub(crate) struct DictAddRegs {
     packed: u64,
     subscript: bool,

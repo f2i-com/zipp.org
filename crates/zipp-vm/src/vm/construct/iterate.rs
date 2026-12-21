@@ -65,6 +65,12 @@ env_off_switch! {
     fn array_iter_witness_enabled() = "ZIPP_NO_ARRAY_ITER_WITNESS"
 }
 
+env_off_switch! {
+    /// Copy a spread onto a nonempty literal one property at a time.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn spread_append_enabled() = "ZIPP_NO_SPREAD_APPEND"
+}
+
 impl<'p> Vm<'p> {
     /// `Object.assign(target, ...sources)`: copy each source's own enumerable
     /// keys (object keys, or an array's index strings) onto `target`; returns
@@ -87,16 +93,42 @@ impl<'p> Vm<'p> {
         let ti = target.heap_index();
         if src.is_heap() && src.heap_index() != ti {
             let si = src.heap_index();
+            // Fetch both slots while the namespace and receiver guards run.
+            #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            if crate::heap::small_spread_enabled() {
+                self.heap.prefetch_slot(si);
+                self.heap.prefetch_slot(ti);
+            }
             let plain_src = !(si == self.global_this && self.global_this != 0)
                 && (self.module_namespaces.is_empty() || !self.module_namespaces.contains_key(&si))
                 && (self.deferred_ns_state.is_empty() || !self.deferred_ns_state.contains_key(&si));
             if plain_src {
                 #[cfg(not(feature = "safe-sandbox"))]
-                if self.heap.spread_copy_into_empty(ti, si) {
-                    if self.ic_obj_ok(ti) {
-                        self.heap.refresh_mirror(ti);
+                if self.ic_obj_ok(ti) {
+                    let cache = &self.init_prop_cache;
+                    let plans = &self.shape_key_plans;
+                    if self.heap.spread_copy_into_plain(ti, si, |mut shape, keys| {
+                        if !spread_append_enabled() || !crate::bytecode::plan_borrow_enabled() {
+                            return None;
+                        }
+                        // Probe the entire chain before copying. Each hit adds one
+                        // absent key to the current shape. The heap's final
+                        // suffix rejects any hash collision in the chain, including
+                        // a source key that should overwrite an existing property.
+                        for key in keys {
+                            let slot = crate::vm::helpers_misc::init_prop_cache_slot(shape, key);
+                            let (before, after) = cache[slot];
+                            if before != shape || after == crate::shape::DICT {
+                                return None;
+                            }
+                            shape = after;
+                        }
+                        let plan = plans.get(shape as usize)?.as_ref()?;
+                        // SAFETY: the VM's shape plans outlive its heap maps.
+                        Some((shape, unsafe { crate::bytecode::PlanHandle::borrowed(plan) }))
+                    }) {
+                        return Ok(());
                     }
-                    return Ok(());
                 }
                 let copy = match (self.heap.get(si), self.heap.get(ti)) {
                     (HeapObj::Object(sm), HeapObj::Object(tm))

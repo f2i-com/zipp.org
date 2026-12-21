@@ -1512,7 +1512,15 @@ impl<'p> Vm<'p> {
             "bind" => self.fn_props_has_bind = 1,
             _ => {}
         }
-        let new_ver = if crate::vm::mega_set_fn_guard_enabled() {
+        Some((vals_ptr, 0, self.publish_fresh_fn_props(oi)))
+    }
+
+    /// A plain function or closure has no object shape or values pointer
+    /// to invalidate. Record the first property and advance the version
+    /// together, preserving dependent prototype guards.
+    #[inline]
+    pub(crate) fn publish_fresh_fn_props(&mut self, oi: u32) -> u32 {
+        if crate::vm::mega_set_fn_guard_enabled() {
             #[cfg(feature = "jit")]
             {
                 debug_assert_eq!(self.heap.hot_mirror_of(oi).shape, crate::shape::DICT);
@@ -1529,8 +1537,7 @@ impl<'p> Vm<'p> {
             self.heap.mark_has_side_props(oi);
             self.heap.bump_version(oi);
             self.heap.version_of(oi)
-        };
-        Some((vals_ptr, 0, new_ver))
+        }
     }
 
     /// Build a single-property default-data side-table `ObjMap`, sharing a

@@ -6226,8 +6226,14 @@ impl<'p> Vm<'p> {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             if vv.is_heap() && crate::vm::spread_array_fast_enabled() {
                 let sidx = vv.heap_index();
+                // Pushes invalidate the array mirror. The backing array can
+                // still be copied when no side table changes its elements,
+                // length or argument bindings. The bulk copy rejects holes.
                 if sidx != aidx
-                    && self.heap.arr_mirror_live(sidx)
+                    && (self.heap.arr_mirror_live(sidx)
+                        || (matches!(self.heap.get(sidx), HeapObj::Array(_))
+                            && (self.array_js_len.is_empty() || !self.array_js_len.has(sidx))
+                            && (self.arguments_objs.is_empty() || !self.arguments_objs.has(sidx))))
                     && self.proto_of.raw_bits(sidx) == 0
                     && (self.arr_props.is_empty() || !self.arr_props.has_bloom(sidx))
                     && self.builtin_array_iter_pristine()

@@ -454,7 +454,9 @@ impl<'a> RsEmitter<'a> {
             self.helper("mkRef", &[val_reg])?
         } else {
             let r = self.alloc()?;
-            self.emit(Instr::Move { dst: r, src: val_reg })?;
+            if r != val_reg {
+                self.emit(Instr::Move { dst: r, src: val_reg })?;
+            }
             r
         };
         self.scopes.last_mut().unwrap().insert(

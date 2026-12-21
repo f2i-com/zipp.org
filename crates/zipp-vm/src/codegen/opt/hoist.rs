@@ -21,16 +21,19 @@ use crate::value::Value;
 /// Run trivial-phi elimination, short-circuit threading, dominance-based GVN
 /// (including dominated `GetPropShape`/`SetPropShape` lowering), natural-loop
 /// LICM, and pure DCE in place on `f`.
-pub(crate) fn optimize(f: &mut Func) {
+pub(crate) fn optimize(f: &mut Func, generic: Option<&FxHashSet<u32>>) {
     if f.blocks.is_empty() || f.insts.len() < 2 {
         return;
     }
     simplify_phis(f);
     thread_short_circuit(f);
     simplify_phis(f);
-    let lowered = dom_gvn(f);
+    if dispatch_field_reuse_enabled() {
+        guard_dispatch_reads(f, generic);
+    }
+    let lowered = dom_gvn(f, false);
     if lowered {
-        dom_gvn(f);
+        dom_gvn(f, false);
     }
     if fold_implied_branches(f) {
         simplify_phis(f);
@@ -47,7 +50,13 @@ pub(crate) fn optimize(f: &mut Func) {
         }
         simplify_phis(f);
     }
-    dom_gvn(f);
+    if super::opt_array_length_reuse_enabled() {
+        guard_repeated_length_reads(f, generic);
+    }
+    // A class test proves its receiver's shape only on the success edge.
+    // Introduce dependent HotVals after LICM so it cannot lift the raw
+    // pointer above that branch.
+    dom_gvn(f, true);
     simplify_phis(f);
     if implied_struct_branch_enabled() && fold_implied_branches(f) {
         simplify_phis(f);
@@ -76,6 +85,198 @@ pub(crate) fn optimize(f: &mut Func) {
     }
     if super::opt_const_key_no_ta_enabled() && f.ta_records > 0 {
         compact_const_key_ta_records(f);
+    }
+    if early_dispatch_load_enabled() {
+        schedule_dispatch_loads(f);
+    }
+    if f.inlined != 0 && inline_predicate_shape_enabled() {
+        share_predicate_shape(f);
+    }
+}
+
+env_off_switch! {
+    fn inline_predicate_shape_enabled() = "ZIPP_NO_OPT_INLINE_PREDICATE_SHAPE"
+}
+
+/// For an inlined `x.kind === literal` followed by a guarded read of x,
+/// probe the shape once. A miss must still execute the predicate's own
+/// slow path: objects of another shape can legitimately test false.
+/// Run last so the checked load stays ahead of every other use of vals.
+fn share_predicate_shape(f: &mut Func) {
+    for bi in 0..f.blocks.len() {
+        let block = &f.blocks[bi];
+        let Term::Branch { cond, t, f: miss } = block.term else { continue };
+        let &[.., read, atom, cmp] = block.insts.as_slice() else { continue };
+        if t == miss || t as usize <= bi || cond != cmp
+            || !matches!(f.insts[cmp as usize].op, Op::StrictEqAtom { eq: true, a, atom_ok, .. }
+                if a == read && atom_ok == atom)
+            || !matches!(f.insts[atom as usize].op, Op::IsAtomOrPrim(a) if a == read)
+        {
+            continue;
+        }
+        let Op::GetPropShape { obj, shape, slot, slow: slow @ PropSlow::InlineMega { .. } } =
+            f.insts[read as usize].op else { continue };
+        let next = &f.blocks[t as usize];
+        let &[vals, load, ..] = next.insts.as_slice() else { continue };
+        let Some(fs) = f.insts[vals as usize].fs else { continue };
+        let Op::LoadSlot { vals: base, slot: field } = f.insts[load as usize].op else { continue };
+        if next.preds.as_slice() != [bi as B] || base != vals || f.insts[load as usize].fs.is_some()
+            || shape == crate::shape::DICT || shape == crate::shape::EMPTY
+            || !matches!(f.insts[vals as usize].op, Op::ShapeVals { obj: o, shape: s }
+                if o == obj && s == shape)
+        {
+            continue;
+        }
+
+        // On a hit the only intervening operations are a plain slot read
+        // and a strict string comparison. On a miss vals stays null, even
+        // if a getter changed x. Resume at the second read in that case.
+        let pos = block.insts.len() - 3;
+        f.blocks[t as usize].insts.remove(0);
+        f.blocks[bi].insts.insert(pos, vals);
+        f.insts[vals as usize] = Inst {
+            op: Op::TryShapeVals { obj, shape },
+            rep: Rep::Raw,
+            fs: None,
+            block: bi as B,
+        };
+        f.insts[read as usize].op = Op::LoadSlotOrSlow { vals, obj, slot, slow };
+        f.insts[load as usize].op = Op::LoadSlotOrSlow { vals, obj, slot: field, slow: PropSlow::Deopt };
+        f.insts[load as usize].fs = Some(fs);
+    }
+}
+
+env_off_switch! {
+    fn dispatch_join_load_enabled() = "ZIPP_NO_OPT_DISPATCH_JOIN_LOAD"
+}
+
+env_off_switch! {
+    fn dispatch_vals_enabled() = "ZIPP_NO_OPT_DISPATCH_VALS"
+}
+
+/// Find the checked base common to both arms of a small dispatch diamond.
+/// Follow only forward edges. Every path must preserve the backing storage
+/// and the value in the slot, including paths which take an uncommon arm.
+fn dispatch_base(f: &Func, block: usize, end: usize, vals: V, budget: &mut usize) -> Option<usize> {
+    *budget = budget.checked_sub(1)?;
+    let b = &f.blocks[block];
+    for &v in b.insts[..end].iter().rev() {
+        if v == vals {
+            return Some(block);
+        }
+        if !matches!(f.insts[v as usize].op,
+            Op::Phi(_) | Op::LoadSlot { .. } | Op::GuardConstObj { .. }
+            | Op::InBitmaskI(..) | Op::StrictEqBits(..) | Op::InRangeI(..))
+        {
+            return None;
+        }
+    }
+    if b.entry_state.is_some() || b.preds.is_empty() {
+        return None;
+    }
+    let mut found = None;
+    for &pred in &b.preds {
+        let p = pred as usize;
+        if p >= block {
+            return None;
+        }
+        found = Some(dispatch_base(f, p, f.blocks[p].insts.len(), vals, budget)?);
+    }
+    found
+}
+
+/// Overlap a dependent object read with the comparisons that select an
+/// argument. Start the nullable shape probe too when the path up to the
+/// branch cannot run user code. The truthiness test and all slot accesses
+/// through the nested receiver stay at their original program points.
+pub(crate) fn schedule_join_loads(f: &mut Func) {
+    if !early_dispatch_load_enabled() || !dispatch_join_load_enabled() {
+        return;
+    }
+    for bi in 0..f.blocks.len() {
+        let b = &f.blocks[bi];
+        let Some(&test) = b.insts.last() else { continue };
+        let Op::TruthyShape { obj, shape } = f.insts[test as usize].op else { continue };
+        let read = &f.insts[obj as usize];
+        let Op::LoadSlot { vals, .. } = read.op else { continue };
+        if b.preds.len() != 2 || read.fs.is_some() || read.block as usize != bi
+            || !matches!(f.insts[vals as usize].op, Op::HotVals(_))
+        {
+            continue;
+        }
+        let Some(pos) = b.insts.iter().position(|&v| v == obj) else { continue };
+        let Some(src) = dispatch_base(f, bi, pos, vals, &mut 16) else { continue };
+        if src == bi {
+            continue;
+        }
+        let Some(at) = f.blocks[src].insts.iter().position(|&v| v == vals) else { continue };
+        f.blocks[bi].insts.remove(pos);
+        f.insts[obj as usize].block = src as B;
+        f.blocks[src].insts.insert(at + 1, obj);
+
+        // dispatch_base checked all paths up to the original read. Check
+        // the remainder separately. Inlined StringFromChar either produces
+        // a pinned ASCII string or exits. Its non-inlined form can call out.
+        let b = &f.blocks[bi];
+        let Term::Branch { cond, t, f: miss } = b.term else { continue };
+        if !dispatch_vals_enabled() || cond != test || t == miss || t as usize <= bi
+            || shape == crate::shape::EMPTY || shape == crate::shape::DICT
+            || !b.insts[pos..b.insts.len() - 1].iter().all(|&v| matches!(
+                f.insts[v as usize].op, Op::GuardConstObj { .. } | Op::GuardFid { .. }
+                | Op::LoadGlobal(_) | Op::StringFromChar { inlined: true, .. }
+            ))
+        {
+            continue;
+        }
+        let hit = &f.blocks[t as usize];
+        let Some(&ptr) = hit.insts.first() else { continue };
+        if hit.preds.as_slice() != [bi as B] || hit.entry_state.is_some()
+            || f.insts[ptr as usize].fs.is_some()
+            || !matches!(f.insts[ptr as usize].op, Op::HotVals(o) if o == obj)
+        {
+            continue;
+        }
+        // An early miss leaves a null pointer. Keep the original call
+        // edge even when the receiver is truthy but has another layout.
+        f.blocks[t as usize].insts.remove(0);
+        f.insts[ptr as usize].block = src as B;
+        f.insts[ptr as usize].op = Op::TryShapeVals { obj, shape };
+        f.blocks[src].insts.insert(at + 2, ptr);
+        f.insts[test as usize].op = Op::TruthyVals { obj, vals: ptr };
+    }
+}
+
+env_off_switch! {
+    fn early_dispatch_load_enabled() = "ZIPP_NO_OPT_EARLY_DISPATCH_LOAD"
+}
+
+/// Start the dependent field read while independent method and argument
+/// checks are still in flight. Only ordinary slots on an already proven
+/// layout qualify. The crossed operations either succeed without calling
+/// out or bail with their original frame state. Do not move the shape
+/// test itself, or speculate a read through a nullable TryShapeVals.
+fn schedule_dispatch_loads(f: &mut Func) {
+    for b in &mut f.blocks {
+        let [.., load, test] = *b.insts.as_slice() else { continue };
+        if !matches!(f.insts[test as usize].op, Op::TruthyShape { obj, .. } if obj == load) {
+            continue;
+        }
+        let read = &f.insts[load as usize];
+        let Op::LoadSlot { vals, .. } = read.op else { continue };
+        if read.fs.is_some() || !matches!(f.insts[vals as usize].op, Op::HotVals(_) | Op::ShapeVals { .. }) {
+            continue;
+        }
+        let end = b.insts.len() - 2;
+        let mut start = end;
+        while start > 0 && matches!(f.insts[b.insts[start - 1] as usize].op,
+            Op::GuardFid { .. } | Op::GuardConstObj { .. } | Op::LoadGlobal(_)
+            | Op::StringFromChar { inlined: true, .. })
+        {
+            start -= 1;
+        }
+        if start < end {
+            b.insts[start..=end].rotate_right(1);
+        }
     }
 }
 
@@ -2269,7 +2470,7 @@ struct GvnEnv {
     // Reshape-sensitive expressions.
     shapes: FxHashMap<(V, u32), V>,
     try_shapes: FxHashMap<(V, u32), V>,
-    /// Shapes proven by a dominating `ShapeVals` (`Some(vals_v)`) or `GuardClass`
+    /// Shapes proven by a dominating `ShapeVals` (`Some(vals_v)`) or class guard
     /// (`None` until lazily materialized as `Op::HotVals(obj)`).
     proven_shapes: FxHashMap<(V, u32), Option<V>>,
     const_objs: FxHashSet<(V, u32, u32)>,
@@ -2378,7 +2579,174 @@ fn between_effects(
     (any_reshape, any_global, any_slot, any_priv)
 }
 
-fn dom_gvn(f: &mut Func) -> bool {
+/// A truthy shape guard or single-way class test proves a receiver shape.
+struct EdgeShape {
+    obj: V,
+    shape: u32,
+    class: Option<(u32, u32, u32)>,
+}
+
+/// Require the test to end the predecessor, with no intervening operation
+/// that could change the receiver, and no other way to enter the true arm.
+fn shape_on_true_edge(f: &Func, from: B, to: B) -> Option<EdgeShape> {
+    let pred = &f.blocks[from as usize];
+    let Term::Branch { cond, t, f: miss } = pred.term else {
+        return None;
+    };
+    if t != to
+        || t == miss
+        || pred.insts.last() != Some(&cond)
+        || f.blocks[to as usize].preds.as_slice() != [from]
+    {
+        return None;
+    }
+    match f.insts[cond as usize].op {
+        Op::TruthyShape { obj, shape } => Some(EdgeShape { obj, shape, class: None }),
+        Op::IsClassPoly { obj, ref ways, epoch } => {
+            let &[(shape, class, ver)] = ways.as_slice() else { return None };
+            Some(EdgeShape { obj, shape, class: Some((class, ver, epoch)) })
+        }
+        _ => None,
+    }
+}
+
+env_off_switch! {
+    fn dispatch_field_reuse_enabled() = "ZIPP_NO_OPT_DISPATCH_FIELD_REUSE"
+}
+
+env_off_switch! {
+    fn inline_literal_reuse_enabled() = "ZIPP_NO_OPT_INLINE_LITERAL_REUSE"
+}
+
+env_off_switch! {
+    fn store_slot_forward_enabled() = "ZIPP_NO_OPT_STORE_SLOT_FORWARD"
+}
+
+/// Turn a monomorphic top-level read into a guard at the very same bytecode.
+/// A getter or a different shape must resume *before* this access. Only the
+/// success path can supply a stable value to GVN.
+fn guard_slot_read(f: &mut Func, bi: usize, pos: usize, generic: Option<&FxHashSet<u32>>) {
+    let read = f.blocks[bi].insts[pos];
+    let first = &f.insts[read as usize];
+    let Op::GetPropShape { obj, shape, slot, slow: PropSlow::Top { ip, .. } } = first.op else {
+        return;
+    };
+    let Some(fs) = first.fs else { return };
+    if shape == crate::shape::DICT || shape == crate::shape::EMPTY
+        || f.states[fs as usize].ip != ip
+        || generic.is_some_and(|g| g.contains(&ip) || g.contains(&super::build::ALL_SITES))
+    {
+        return;
+    }
+    let vals = f.insts.len() as V;
+    f.insts.push(Inst {
+        op: Op::ShapeVals { obj, shape },
+        rep: Rep::Raw,
+        fs: Some(fs),
+        block: bi as B,
+    });
+    f.blocks[bi].insts.insert(pos, vals);
+    f.insts[read as usize].op = Op::LoadSlot { vals, slot };
+    f.insts[read as usize].fs = None;
+}
+
+/// Two common dispatch idioms read the same field again on the taken edge:
+/// `if (p.item) p.item.kind` and `if (p.item.kind === k) cb(p.item)`.
+/// In the latter case the kind read can itself be a getter. Guard it at
+/// its own resume point too. GVN independently checks dominance, aliasing
+/// and intervening effects before eliminating any actual read.
+fn guard_dispatch_reads(f: &mut Func, generic: Option<&FxHashSet<u32>>) {
+    for bi in 0..f.blocks.len() {
+        let block = &f.blocks[bi];
+        let Term::Branch { cond, t, f: other } = block.term else { continue };
+        if t == other || t as usize <= bi || block.insts.last() != Some(&cond) {
+            continue;
+        }
+        let next = &f.blocks[t as usize];
+        if next.preds.as_slice() != [bi as B] {
+            continue;
+        }
+        let ids = &block.insts;
+        let (pos, nested) = match f.insts[cond as usize].op {
+            Op::TaggedTruthy(a) if ids.len() >= 2 && ids[ids.len() - 2] == a => (ids.len() - 2, false),
+            Op::StrictEqBits(true, kind, _) | Op::StrictEqH(true, kind, _) => {
+                let Some(i) = ids[..ids.len() - 1].iter().rposition(|&v| v == kind) else { continue };
+                if i == 0 || !ids[i + 1..ids.len() - 1].iter().all(|&v| {
+                    matches!(f.insts[v as usize].op, Op::GuardConstObj { .. })
+                }) {
+                    continue;
+                }
+                let Op::GetPropShape { obj, slow: PropSlow::Top { .. }, .. } = f.insts[kind as usize].op else {
+                    continue;
+                };
+                if obj != ids[i - 1] {
+                    continue;
+                }
+                (i - 1, true)
+            }
+            _ => continue,
+        };
+        let Op::GetPropShape { obj, shape, slot, slow: PropSlow::Top { .. } } =
+            f.insts[ids[pos] as usize].op else { continue };
+        let Some((&first, rest)) = next.insts.split_first() else { continue };
+        let repeated = match f.insts[first as usize].op {
+            Op::GetPropShape { obj: o, shape: sh, slot: s, .. } => o == obj && sh == shape && s == slot,
+            Op::ShapeVals { obj: o, shape: sh } if o == obj && sh == shape => rest.iter()
+                .take_while(|&&v| matches!(f.insts[v as usize].op, Op::LoadSlot { .. } | Op::GuardClass { .. }))
+                .any(|&v| matches!(f.insts[v as usize].op, Op::LoadSlot { vals, slot: s } if vals == first && s == slot)),
+            _ => false,
+        };
+        if repeated {
+            if nested {
+                guard_slot_read(f, bi, pos + 1, generic);
+            }
+            guard_slot_read(f, bi, pos, generic);
+        }
+    }
+}
+
+/// For `if (p.items.length > 0) ... p.items[p.items.length - 1]`, the
+/// isolated first read normally has a slow path that can call a getter.
+/// Guard that read at its own bytecode position instead. On a miss the
+/// interpreter performs both reads, even if the first getter changes p's
+/// shape. On success ordinary GVN can reuse the slot and its pure length.
+fn guard_repeated_length_reads(f: &mut Func, generic: Option<&FxHashSet<u32>>) {
+    for bi in 0..f.blocks.len() {
+        let block = &f.blocks[bi];
+        let Term::Branch { cond, t, f: miss } = block.term else { continue };
+        let &[.., read, len, cmp] = block.insts.as_slice() else { continue };
+        if cmp != cond || t == miss
+            || !matches!(f.insts[cmp as usize].op, Op::CmpI(_, a, b) if a == len || b == len)
+            || !matches!(f.insts[len as usize].op, Op::Length { obj, pure_deopt: true, .. } if obj == read)
+        {
+            continue;
+        }
+        let Op::GetPropShape { obj, shape, slot, .. } = f.insts[read as usize].op else {
+            continue;
+        };
+        let repeated = [t, miss].into_iter().any(|to| {
+            let next = &f.blocks[to as usize];
+            let &[vals, load, length, ..] = next.insts.as_slice() else { return false };
+            to as usize > bi && next.preds.as_slice() == [bi as B]
+                && matches!(f.insts[vals as usize].op, Op::ShapeVals { obj: o, shape: sh }
+                    if o == obj && sh == shape)
+                && matches!(f.insts[load as usize].op, Op::LoadSlot { vals: v, slot: s }
+                    if v == vals && s == slot)
+                && matches!(f.insts[length as usize].op, Op::Length { obj: o, pure_deopt: true, .. }
+                    if o == load)
+        });
+        if repeated {
+            let pos = block.insts.len() - 3;
+            guard_slot_read(f, bi, pos, generic);
+        }
+    }
+}
+
+env_off_switch! {
+    fn proven_poly_slot_enabled() = "ZIPP_NO_OPT_PROVEN_POLY_SLOT"
+}
+
+fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
     let nb = f.blocks.len();
     let idom = compute_idom(f);
     let mut children = vec![Vec::new(); nb];
@@ -2388,6 +2756,8 @@ fn dom_gvn(f: &mut Func) -> bool {
             children[d].push(b);
         }
     }
+    let forward_slots = use_class_edges && store_slot_forward_enabled();
+    let proven_poly = use_class_edges && proven_poly_slot_enabled();
     let priv_gvn = super::opt_priv_gvn_enabled();
     let priv_lane_at = |f: &Func, ip: u32| -> Option<crate::codegen::PrivLane> {
         if !priv_gvn {
@@ -2557,7 +2927,15 @@ fn dom_gvn(f: &mut Func) -> bool {
                         Some(Some(prev))
                     } else {
                         env.shapes.insert((obj, shape), v);
-                        env.proven_shapes.insert((obj, shape), Some(v));
+                        let proof = env.proven_shapes.insert((obj, shape), Some(v));
+                        // Only a class guard leaves a proof without a values
+                        // pointer. It already checked the heap tag and the
+                        // exact shape alongside the class. Wait until after
+                        // LICM so the load stays below the guard.
+                        if use_class_edges && proof == Some(None) {
+                            rewrites.push((v, Op::HotVals(obj)));
+                            any_changed = true;
+                        }
                         None
                     }
                 }
@@ -2625,9 +3003,26 @@ fn dom_gvn(f: &mut Func) -> bool {
                         None
                     }
                 }
-                Op::GetPropShape { obj, shape, slot, .. } => {
+                Op::GetPropShape { obj, .. } | Op::GetPropPoly { obj, .. } => {
                     let obj = resolve(&subst, obj);
-                    if let Some(&opt_vals) = env.proven_shapes.get(&(obj, shape)) {
+                    // A callee's IC may cover several receiver layouts even
+                    // when this inlined call has already checked one. Only
+                    // reuse a concrete own slot. Absence needs prototype checks.
+                    let proven = match *op {
+                        Op::GetPropShape { shape, slot, .. } => env.proven_shapes
+                            .get(&(obj, shape)).map(|&vals| (shape, slot, vals)),
+                        Op::GetPropPoly { ref ways, slow: PropSlow::InlineMega { .. }, .. }
+                            if proven_poly => ways.iter().find_map(|&(shape, slot)| {
+                                if slot == crate::codegen::SHAPE_PAIR_ABSENT_SLOT
+                                    || shape == crate::shape::EMPTY || shape == crate::shape::DICT
+                                {
+                                    return None;
+                                }
+                                env.proven_shapes.get(&(obj, shape)).map(|&vals| (shape, slot, vals))
+                            }),
+                        _ => None,
+                    };
+                    if let Some((shape, slot, opt_vals)) = proven {
                         let vals_v = if let Some(vv) = opt_vals {
                             vv
                         } else {
@@ -2754,7 +3149,26 @@ fn dom_gvn(f: &mut Func) -> bool {
                 }
                 Op::LoadSlot { vals, slot } => {
                     let vals = resolve(&subst, vals);
-                    if let Some(&prev) = env.slots.get(&(vals, slot)) {
+                    // A direct store writes the tagged bits unchanged. A class
+                    // guard can exit before the reload but cannot change them.
+                    // Look only in this block, stopping at every other op.
+                    let stored = if forward_slots && f.insts[v as usize].fs.is_none() {
+                        let prior = f.blocks[b].insts[..idx].iter().rev().find(|&&u| {
+                            !matches!(f.insts[u as usize].op, Op::GuardClass { .. })
+                        });
+                        prior.and_then(|&u| match f.insts[u as usize].op {
+                            Op::StoreSlot { vals: base, slot: s, val, .. }
+                                if s == slot && resolve(&subst, base) == vals
+                                    && f.insts[val as usize].rep == Rep::Tagged =>
+                            {
+                                Some(resolve(&subst, val))
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(prev) = stored.or_else(|| env.slots.get(&(vals, slot)).copied()) {
                         Some(Some(prev))
                     } else {
                         env.slots.insert((vals, slot), v);
@@ -2844,6 +3258,29 @@ fn dom_gvn(f: &mut Func) -> bool {
                     }
                     None
                 }
+                Op::AddStrPure(..) | Op::Literal { inlined: true, .. }
+                    if use_class_edges
+                        && (matches!(op, Op::AddStrPure(..)) || inline_literal_reuse_enabled()) =>
+                {
+                    // Inline literals take a fresh ready object or bail before
+                    // any refill. Like successful string addition, they cannot
+                    // run JS, collect, or resize an existing holder's slots.
+                    // Keep just the next access's values pointer. A top-level
+                    // literal can resume after a helper and must clear it.
+                    let proof = f.blocks[b].insts.get(idx + 1).and_then(|&next| {
+                        let Op::ShapeVals { obj, shape } = f.insts[next as usize].op else {
+                            return None;
+                        };
+                        let key = (resolve(&subst, obj), shape);
+                        env.shapes.get(&key).copied().map(|vals| (key, vals))
+                    });
+                    env.clear_reshape();
+                    if let Some((key, vals)) = proof {
+                        env.shapes.insert(key, vals);
+                        env.proven_shapes.insert(key, Some(vals));
+                    }
+                    None
+                }
                 _ => {
                     if op.may_reshape() {
                         env.clear_reshape();
@@ -2887,6 +3324,17 @@ fn dom_gvn(f: &mut Func) -> bool {
                 }
                 if p {
                     child_env.clear_priv();
+                }
+            }
+            if use_class_edges {
+                if let Some(EdgeShape { obj, shape, class }) = shape_on_true_edge(f, b as B, c as B) {
+                    let obj = resolve(&subst, obj);
+                    if shape != crate::shape::DICT && shape != crate::shape::EMPTY {
+                        child_env.proven_shapes.entry((obj, shape)).or_insert(None);
+                    }
+                    if let Some((class, ver, epoch)) = class {
+                        child_env.classes.insert((obj, shape, class, ver, epoch));
+                    }
                 }
             }
             stack.push((c, child_env));
@@ -3041,6 +3489,15 @@ fn try_shape_cse(f: &mut Func) {
             _ => continue,
         };
         let blk = f.insts[v0 as usize].block;
+        // Leave matching loads for the post-LICM edge proof. Introducing
+        // a nullable pointer here would force every use to check it again.
+        if let &[pred] = f.blocks[blk as usize].preds.as_slice() {
+            if shape_on_true_edge(f, pred, blk).is_some_and(|edge| {
+                edge.obj == obj && edge.shape == shape && edge.class.is_none()
+            }) {
+                continue;
+            }
+        }
         let tsv = f.insts.len() as V;
         f.insts.push(Inst {
             op: Op::TryShapeVals { obj, shape },
@@ -8608,6 +9065,9 @@ fn specialize_singleton_array_phi(f: &mut Func) {
                         break;
                     }
                 }
+                // A standalone property read before a direct method call
+                // could invoke an unrelated getter. Only a split call above
+                // can consume a preceding property read.
                 Op::CallOut {
                     argc: 1,
                     lane:
@@ -8618,7 +9078,7 @@ fn specialize_singleton_array_phi(f: &mut Func) {
                             ..
                         },
                     ..
-                } if v_call_opt.is_none() && v_get_opt == Some(a0) => {
+                } if v_prop_opt.is_none() && v_call_opt.is_none() && v_get_opt == Some(a0) => {
                     let is_inc = match m {
                         MethodIntr::IndexOf if has_idx => Some(false),
                         MethodIntr::StrArrBuiltin(p) => match ((p >> 16) & 0xff) as u8 {
@@ -8716,6 +9176,7 @@ fn specialize_singleton_array_phi(f: &mut Func) {
                 arr: v_recv,
                 needle: v_elem,
                 is_includes,
+                any: false,
             },
             rep: Rep::Tagged,
             fs: None,
@@ -8785,6 +9246,46 @@ fn specialize_singleton_array_phi(f: &mut Func) {
             f: b_fast_hit,
         };
         changed = true;
+
+        // The actual array arm can also skip the entire membership loop.
+        // Probe at its preheader, *after* the original empty checks. The
+        // singleton analysis above can substitute phis and assume length 1,
+        // neither of which is valid here. Require the actual length bound,
+        // constant initial index, and no such substitutions.
+        if direct_bool_ret
+            && super::opt_arr_intersect_enabled()
+            && val_map.is_empty()
+            && f.insts[v_phi as usize].rep == Rep::Tagged
+            && matches!(f.blocks[b_pre].term, Term::Jump(t) if t as usize == b_hdr)
+            && matches!(&f.insts[v_iv as usize].op, Op::Phi(ins)
+                if matches!(f.insts[ins[pre_pi] as usize].op, Op::ConstI32(k) if k == init_k))
+            && matches!(f.insts[v_cmp as usize].op,
+                Op::CmpI(Cmp::Lt, _, len) | Op::CmpI(Cmp::Gt, len, _) if Some(len) == v_len_opt)
+        {
+            let result = f.insts.len() as V;
+            f.insts.push(Inst {
+                op: Op::TryArrSearch { arr: v_recv, needle: v_phi, is_includes: true, any: true },
+                rep: Rep::Tagged,
+                fs: None,
+                block: b_pre as B,
+            });
+            let decline = f.insts.len() as V;
+            f.insts.push(Inst {
+                op: Op::StrictEqBits(true, result, Value::UNINITIALIZED.bits()),
+                rep: Rep::Bool,
+                fs: None,
+                block: b_pre as B,
+            });
+            let done = f.blocks.len() as B;
+            f.blocks.push(Block {
+                insts: Vec::new(),
+                term: Term::Return(result),
+                preds: vec![b_pre as B],
+                entry_state: None,
+            });
+            f.blocks[b_pre].insts.extend([result, decline]);
+            f.blocks[b_pre].term = Term::Branch { cond: decline, t: b_hdr as B, f: done };
+        }
     }
 
     if changed {
@@ -9708,6 +10209,116 @@ env_off_switch! {
     fn rx_lit_arrow_enabled() = "ZIPP_NO_RX_LIT_ARROW"
 }
 
+#[cfg(not(feature = "safe-sandbox"))]
+struct SplitSummary {
+    subject: V,
+    restore: Vec<(u32, u16)>,
+}
+
+/// Prove that only the count and final string of a line split are observed.
+/// An exit with the array live reconstructs it from the original subject.
+/// Never expose the packed result to an ordinary operand or frame write.
+#[cfg(not(feature = "safe-sandbox"))]
+fn split_summary_plan(
+    f: &Func,
+    proto: &crate::bytecode::FuncProto,
+    bi: usize,
+    call: V,
+    pattern: u32,
+    flags: u32,
+) -> Option<SplitSummary> {
+    let Op::CallOut {
+        argc: 1,
+        lane: CallLane::Plain { this_v: Some(subject), args_v: [Some(_), None, None], .. },
+        ..
+    } = f.insts[call as usize].op else { return None };
+    let literal = |slot: u32| {
+        let value = *proto.constants.get(slot as usize)?;
+        let bit = crate::vm::STRING_CONST_BIT;
+        if !value.is_heap() || value.heap_index() & bit == 0 {
+            return None;
+        }
+        proto.string_constants.get((value.heap_index() & !bit) as usize).map(String::as_str)
+    };
+    if !matches!(literal(pattern)?, r"\r?\n|\r" | r"\r\n|\n|\r")
+        || !literal(flags)?.bytes().all(|b| b"gimsuy".contains(&b))
+        || !proto.val_capture_regs.is_empty()
+        || super::stress_every() != 0
+    {
+        return None;
+    }
+    let block = &f.blocks[bi];
+    let start = block.insts.iter().position(|&v| v == call)?;
+    let mut last = start;
+    let mut tail = false;
+    let mut restore = Vec::new();
+    for (other, blk) in f.blocks.iter().enumerate() {
+        if blk.term.succs().any(|to| to as usize <= other)
+            || matches!(blk.term, Term::Branch { cond: v, .. } | Term::Switch { val: v, .. }
+                | Term::Return(v) if v == call)
+            || blk.entry_state.as_ref().is_some_and(|(_, regs)| regs.iter().any(|&(_, v)| v == call))
+        {
+            return None;
+        }
+        for (pos, &v) in blk.insts.iter().enumerate() {
+            let inst = &f.insts[v as usize];
+            if matches!(&inst.op, Op::Phi(inputs) if inputs.contains(&call)) {
+                return None;
+            }
+            let mut reads = false;
+            inst.op.for_each_operand(|u| reads |= u == call);
+            if reads {
+                match inst.op {
+                    Op::Length { obj, pure_deopt: true, .. } if obj == call && inst.rep == Rep::I32 => {}
+                    Op::GetIndex { obj, key, .. } if obj == call && !tail && inst.rep == Rep::Tagged => {
+                        let Op::AddIK(len, -1, _) = f.insts[key as usize].op else { return None };
+                        if !matches!(f.insts[len as usize].op, Op::Length { obj, pure_deopt: true, .. }
+                            if obj == call)
+                        {
+                            return None;
+                        }
+                        tail = true;
+                    }
+                    _ => return None,
+                }
+            }
+            if let Some(sid) = inst.fs {
+                let state = &f.states[sid as usize];
+                let mut count = 0;
+                state.for_each_val(|u| count += usize::from(u == call));
+                if count != 0 {
+                    if count != 1 || !state.virt_cells.is_empty() || !state.virt_closures.is_empty() {
+                        return None;
+                    }
+                    let &(reg, _) = state.regs.iter().find(|&&(_, u)| u == call)?;
+                    restore.push((sid, reg));
+                    reads = true;
+                }
+            }
+            if reads {
+                if other != bi || pos <= start {
+                    return None;
+                }
+                last = pos;
+            }
+        }
+    }
+    if !tail {
+        return None;
+    }
+    // The final captured write can bail before committing. The array must
+    // already be dead at every subsequent guard, even on a sibling edge.
+    for &v in &block.insts[start + 1..=last] {
+        match f.insts[v as usize].op {
+            Op::Length { obj, .. } | Op::GetIndex { obj, .. } if obj == call => {}
+            Op::AddIK(..) | Op::AddI(..) | Op::UpvalGet(_) | Op::TaggedToI32Exact(_) | Op::Box(_) => {}
+            Op::UpvalSet(..) if v == block.insts[last] => {}
+            _ => return None,
+        }
+    }
+    Some(SplitSummary { subject, restore })
+}
+
 /// Elide single-use non-escaping inline `NewRegExp` literals (`/pat/flags`)
 /// passed directly as `arg0` to `str.replace`, `str.match` (all exec modes,
 /// including `slice_from`), `str.matchAll` (`CountOnly`), or `str.split`
@@ -9716,7 +10327,11 @@ env_off_switch! {
 /// a fresh `RegExp` is materialized lazily via `jit_materialize_regexp_lit`
 /// or (`CountOnly`/`Spans`) the guard bails cleanly to `NewRegExp`'s `ip`.
 #[cfg(not(feature = "safe-sandbox"))]
-pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncProto) {
+pub(crate) fn elide_regexp_literals(
+    f: &mut Func,
+    proto: &crate::bytecode::FuncProto,
+    generic: Option<&FxHashSet<u32>>,
+) {
     use crate::bytecode::{Instr, RegExpMethod as R};
     let new_re_helper = crate::vm::jit_new_regexp_ic as *const () as u64;
     let code = &proto.code;
@@ -9787,6 +10402,7 @@ pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncP
         lit_packed: u64,
         re_fs: Option<u32>,
         arrow: Option<(V, u32)>,
+        split: Option<SplitSummary>,
     }
     let mut plans: Vec<ElidePlan> = Vec::new();
     let mut claimed_calls: rustc_hash::FxHashSet<V> = rustc_hash::FxHashSet::default();
@@ -10008,6 +10624,15 @@ pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncP
             let Some(s_call) = f.insts[v_call as usize].fs else {
                 continue;
             };
+            let split = if f.split_sites.contains(&call_ip) && call_ip == ip_re + 1
+                && !generic.is_some_and(|g| g.contains(&call_ip) || g.contains(&super::build::ALL_SITES))
+                && crate::vm::split_summary_enabled()
+            {
+                split_summary_plan(f, proto, bi, v_call, pat_c, flg_c)
+            } else {
+                None
+            };
+            let use_re_fs = use_re_fs || split.is_some();
             // A forced deopt runs before the call's slow path can materialize
             // the literal. Keep it live if the interpreter would resume after
             // NewRegExp with the elided argument still set to undefined.
@@ -10085,11 +10710,23 @@ pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncP
                 lit_packed,
                 re_fs: use_re_fs.then_some(s_re),
                 arrow: arrow.map(|v| (v, s_re)),
+                split,
             });
         }
     }
 
     for p in plans {
+        if let Some(split) = p.split {
+            f.split_summary.insert(p.v_call);
+            for (sid, reg) in split.restore {
+                for (r, value) in &mut f.states[sid as usize].regs {
+                    if *r == reg {
+                        *value = split.subject;
+                    }
+                }
+                f.split_materialize.insert(sid, reg);
+            }
+        }
         if let Some((cb, s_re)) = p.arrow {
             // Use the same no-helper allocation and pre-effect bail as an
             // inlined callback. The normal call fallback materializes a fresh
@@ -10163,6 +10800,13 @@ fn count_ssa_and_fs_uses(f: &Func) -> Vec<u32> {
         }
         for &iv in &b.insts {
             let inst = &f.insts[iv as usize];
+            // for_each_operand excludes phi inputs, which are read on the
+            // predecessor edges. A comparison feeding a phi is still live.
+            if let Op::Phi(ins) = &inst.op {
+                for &u in ins {
+                    uses[u as usize] = uses[u as usize].saturating_add(1);
+                }
+            }
             inst.op.for_each_operand(|u| {
                 if let Some(c) = uses.get_mut(u as usize) {
                     *c = c.saturating_add(1);
@@ -10225,6 +10869,50 @@ pub(crate) fn fold_int_ranges(f: &mut Func) {
         if uses[c2 as usize] != 1 {
             continue;
         }
+        let Some((x2, is_lo2, k2)) = norm_i32_bound(f, c2) else {
+            continue;
+        };
+        if x1 != x2 || is_lo1 == is_lo2 || f.insts[x1 as usize].rep != Rep::I32 {
+            continue;
+        }
+        let (lo, hi) = if is_lo1 { (k1, k2) } else { (k2, k1) };
+        if lo > hi {
+            continue;
+        }
+        // An inlined predicate can return the short-circuit boolean itself:
+        //   branch c1 ? mid : join    mid: c2; jump join
+        //   join: phi(false, c2)
+        // Keep the phi's SSA id for all its consumers. Only remove the two
+        // pure comparisons, never a conversion, guard or other effect.
+        if let Term::Jump(to) = f.blocks[mi].term {
+            let join = &f.blocks[miss_i];
+            if to != b_miss || !(bi < mi && mi < miss_i)
+                || join.entry_state.is_some() || join.preds.len() != 2
+                || f.blocks[bi].insts.last() != Some(&c1)
+                || f.insts[c1 as usize].fs.is_some() || f.insts[c2 as usize].fs.is_some()
+            {
+                continue;
+            }
+            let &[phi] = join.insts.as_slice() else { continue };
+            let inst = &f.insts[phi as usize];
+            let Op::Phi(ins) = &inst.op else { continue };
+            let Some(skip) = join.preds.iter().position(|&p| p == bi as B) else { continue };
+            if join.preds[1 - skip] != b_mid || inst.rep != Rep::Bool || inst.fs.is_some()
+                || ins.len() != 2 || ins[1 - skip] != c2
+                || !matches!(f.insts[ins[skip] as usize].op, Op::ConstBool(false))
+            {
+                continue;
+            }
+            f.insts[phi as usize].op = Op::InRangeI(x1, lo, hi);
+            f.blocks[bi].insts.pop();
+            f.blocks[bi].term = Term::Jump(b_miss);
+            f.blocks[miss_i].preds.remove(1 - skip);
+            f.blocks[mi].preds.clear();
+            f.blocks[mi].insts.clear();
+            f.blocks[mi].term = Term::Exit;
+            folded_any = true;
+            continue;
+        }
         let Term::Branch {
             cond: c2_term,
             t: b_hit,
@@ -10235,16 +10923,6 @@ pub(crate) fn fold_int_ranges(f: &mut Func) {
         };
         let hit_i = b_hit as usize;
         if c2_term != c2 || b_miss2 != b_miss || hit_i == mi || hit_i == miss_i {
-            continue;
-        }
-        let Some((x2, is_lo2, k2)) = norm_i32_bound(f, c2) else {
-            continue;
-        };
-        if x1 != x2 || is_lo1 == is_lo2 {
-            continue;
-        }
-        let (lo, hi) = if is_lo1 { (k1, k2) } else { (k2, k1) };
-        if lo > hi {
             continue;
         }
         if f.blocks[hit_i].preds.contains(&(bi as u32)) {

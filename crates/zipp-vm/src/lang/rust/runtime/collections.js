@@ -1959,7 +1959,10 @@
         if (!m || m.__rs !== 10 || typeof rhs !== "number") {
             return R.addAssignRef(R.entryOrInsert(m, key, value), rhs);
         }
-        const mk = mapKeyOf(key);
+        // These keys already have mapKeyOf's canonical representation.
+        // Keep wider numbers, escaped strings and references on that path.
+        const mk = (typeof key === "number" && (key | 0) === key)
+            || (typeof key === "string" && key.charCodeAt(0) !== 0) ? key : mapKeyOf(key);
         const pair = m.map.get(mk);
         const current = pair ? pair[1] : value;
         if (typeof current === "number") {

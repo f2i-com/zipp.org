@@ -451,6 +451,12 @@ pub(crate) const JIT_PACKED_ASCII_SLOTS_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap)
         + core::mem::offset_of!(crate::heap::Heap, packed_ascii_slots_raw);
 
+/// While a builder allocates directly into the old generation, leave the
+/// young-string exclusion to the heap's packed-ASCII lookup.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) const JIT_PRETENURE_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, pretenure);
+
 /// VM-relative offsets of the heap's array mirror base and entry count (see
 /// `Heap::arr_mirror`): loaded through the VM on every access, as the shape
 /// mirror's are, since a helper's allocation can move the mirror.

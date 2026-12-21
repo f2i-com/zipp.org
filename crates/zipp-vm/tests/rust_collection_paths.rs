@@ -62,6 +62,30 @@ fn native_string_keys_avoid_collisions_with_serialized_keys() {
 }
 
 #[test]
+fn entry_counters_share_canonical_keys_with_index_and_get() {
+    let out = run(r#"
+        use std::collections::HashMap;
+        use std::panic::catch_unwind;
+        fn main() {
+            let mut words = HashMap::new();
+            for key in ["", "a", "\0a", "\0\0a", "a", "🍁", "\0a"] {
+                *words.entry(key).or_insert(0) += 1;
+            }
+            println!("{} {} {} {} {}", words[""], words["a"], words["\0a"],
+                     words["\0\0a"], words["🍁"]);
+            let mut numbers = HashMap::new();
+            for key in [-1i64, 4294967295i64, -1i64, 9007199254740993i64] {
+                *numbers.entry(key).or_insert(0) += 1;
+            }
+            println!("{} {} {} {}", numbers[&-1i64], numbers[&4294967295i64],
+                     numbers.get(&9007199254740993i64).unwrap(),
+                     catch_unwind(|| numbers[&-2i64]).is_err());
+        }
+    "#);
+    assert_eq!(out, "1 2 2 1 1\n2 1 1 true\n");
+}
+
+#[test]
 fn entry_refs_and_typed_keys() {
     let out = run(r#"
         use std::collections::{HashMap, HashSet};

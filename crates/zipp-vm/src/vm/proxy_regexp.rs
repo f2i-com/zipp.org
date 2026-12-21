@@ -372,6 +372,65 @@ fn byte_hits(byte: u8, hay: &[u8]) -> (usize, usize) {
     hits.next_back().map_or((0, 0), |last| (hits.count() + 1, last))
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// Use the general ASCII range collector even for short line splits.
+    fn split_lines_enabled() = "ZIPP_NO_SPLIT_LINES"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// Leave the next ready array slot cold until the split is complete.
+    fn split_array_prefetch_enabled() = "ZIPP_NO_SPLIT_ARRAY_PREFETCH"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// Decline the count-and-tail shortcut on non-ASCII subjects.
+    fn split_unicode_summary_enabled() = "ZIPP_NO_SPLIT_UNICODE_SUMMARY"
+}
+
+/// CR and LF cannot occur inside a multibyte WTF-8 sequence. Both offsets
+/// are safe byte boundaries even when adjacent code points are lone surrogates.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[inline]
+fn next_line_cut(hay: &[u8], p: usize) -> Option<(usize, usize)> {
+    let rest = &hay[p..];
+    let start = p + if rest.len() <= 8 {
+        rest.iter().position(|&b| b == b'\r' || b == b'\n')
+    } else {
+        memchr::memchr2(b'\r', b'\n', rest)
+    }?;
+    let end = start + 1 + usize::from(hay[start] == b'\r' && hay.get(start + 1) == Some(&b'\n'));
+    Some((start, end))
+}
+
+/// Collect just enough complete CRLF, CR or LF separators to fill a small
+/// result. A limit reached on a separator suppresses the trailing piece.
+/// Overflow declines before publishing any matches or allocating strings.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[inline]
+fn short_line_cuts(
+    hay: &[u8],
+    limit: u64,
+    cuts: &mut [(usize, usize); crate::heap::READY_ARRAY_CAP],
+) -> Option<(usize, bool)> {
+    let mut p = 0;
+    let mut n = 0;
+    while let Some((start, end)) = next_line_cut(hay, p) {
+        p = end;
+        cuts[n] = (start, end);
+        n += 1;
+        if n as u64 == limit {
+            return Some((n, true));
+        }
+        if n == cuts.len() {
+            return None;
+        }
+    }
+    Some((n, false))
+}
+
 /// Match ranges for one ASCII scan. Most calls stay in the inline array.
 /// On overflow keep all ranges together so consumers need only one loop.
 #[cfg(not(feature = "safe-sandbox"))]
@@ -1809,6 +1868,11 @@ env_off_switch! {
     fn regexp_replace_ok_inline_enabled() = "ZIPP_NO_REGEXP_REPLACE_OK_INLINE"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    fn regexp_replace_warm_enabled() = "ZIPP_NO_OPT_REPLACE_WARM"
+}
+
 /// `ZIPP_NO_MATCHALL_BATCH=1` disables the fused matchAll DRAIN (one
 /// host-side scan serving up to [`MATCHALL_BATCH_CAP`] steps): every fused
 /// step goes back to the one-shot B124 slim exec, re-paying the per-step
@@ -2025,11 +2089,47 @@ fn regex_code_point_start(units: &[u16], start: usize) -> usize {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ExecOutput {
+pub(super) enum ExecOutput {
     Array,
     Test,
     #[cfg(feature = "safe-sandbox")]
     MatchedString,
+}
+
+/// Both callers have a flat subject and an in-bounds byte offset. Only an
+/// exact literal can search UTF-8 directly. Non-literal plans require ASCII.
+#[cfg(not(feature = "safe-sandbox"))]
+#[inline(always)]
+pub(super) fn regexp_byte_search(
+    dispatch: &crate::heap::RegExpAsciiDispatch,
+    hay: &[u8],
+    start: usize,
+    sticky: bool,
+    is_ascii: bool,
+) -> crate::heap::AsciiPlanMatch {
+    use crate::heap::{AsciiPlanMatch, RegExpAsciiDispatch};
+    match dispatch {
+        RegExpAsciiDispatch::PureLiteral(lit) => {
+            let needle = lit.finder.needle();
+            let at = if sticky {
+                hay[start..].starts_with(needle).then_some(start)
+            } else if let [b] = needle {
+                crate::heap::regex_find_byte(*b, &hay[start..]).map(|rel| start + rel)
+            } else {
+                lit.finder.find(&hay[start..]).map(|rel| start + rel)
+            };
+            at.map_or(AsciiPlanMatch::Miss, |st| {
+                AsciiPlanMatch::Found(st, st + needle.len())
+            })
+        }
+        RegExpAsciiDispatch::AsciiPlan(plan) if is_ascii => {
+            plan.find_next_checked(hay, start, sticky)
+        }
+        RegExpAsciiDispatch::Prefilter(pf) if is_ascii && !pf.may_match(hay, start, sticky) => {
+            AsciiPlanMatch::Miss
+        }
+        _ => AsciiPlanMatch::Fallback,
+    }
 }
 
 impl<'p> Vm<'p> {
@@ -3594,6 +3694,61 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// The monotonic latch rules out both custom prototypes and own
+    /// properties. The memo validates descriptors, including the flags
+    /// accessors. Writable methods still need their current values checked.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    fn regexp_protocol_warm(&self, re: u32, replace: bool) -> bool {
+        if self.regexp_custom_state != 0 || !regexp_pristine_latch_enabled() {
+            return false;
+        }
+        debug_assert_eq!(self.proto_of.raw_bits(re), 0);
+        debug_assert!(!self.arr_props.has(re));
+        let HeapObj::Object(map) = self.heap.get(self.regexp_proto) else { return false };
+        let Some(c) = self.regexp_proto_fast_slots_warm(map) else { return false };
+        let vals = map.vals_slice();
+        let (slot, bits) = if replace {
+            (c.replace_slot, c.replace_bits)
+        } else {
+            (c.match_slot, c.match_bits)
+        };
+        vals.get(slot as usize).is_some_and(|v| v.bits() == bits)
+            && vals.get(c.exec_slot as usize).is_some_and(|v| v.bits() == c.exec_bits)
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(super) fn regexp_match_proto_warm(&self, re: u32) -> bool {
+        self.regexp_protocol_warm(re, false)
+    }
+
+    /// A no-match replacement can leave lastIndex untouched only when the
+    /// global reset is unobservable. The pristine-instance proof also
+    /// excludes a frozen lastIndex. Keep -0 and sticky patterns on the
+    /// ordinary guard, which handles their different reset rules.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(super) fn regexp_replace_nomatch_ok(&self, re: u32, data: &crate::heap::RegExpData) -> bool {
+        if !regexp_replace_warm_enabled() || !regexp_replace_ok_inline_enabled() {
+            return !self.regexp_has_own_props(re) && self.regexp_replace_fast_ok_checked(re, false);
+        }
+        if data.last_index.bits() == Value::int(0).bits()
+            && data.core.flag_bits & ITFB_STICKY == 0
+            && self.regexp_protocol_warm(re, true)
+        {
+            return true;
+        }
+        self.regexp_replace_nomatch_slow(re)
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cold]
+    #[inline(never)]
+    fn regexp_replace_nomatch_slow(&self, re: u32) -> bool {
+        !self.regexp_has_own_props(re) && self.regexp_replace_fast_ok_checked(re, false)
+    }
+
     /// are all still intrinsic.
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
@@ -3938,6 +4093,130 @@ impl<'p> Vm<'p> {
         Ok(result)
     }
 
+    /// A guarded, unlimited split used only for its length and last part.
+    /// Return the count in the high word and the actual tail string index
+    /// in the low word. The split array stays virtual even on multi-line input.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    pub(super) fn split_line_summary(&mut self, re: u32, input: Value) -> Result<Option<u64>, Thrown> {
+        use crate::heap::{RegExpAsciiDispatch, RegExpAsciiPlan};
+        if !regexp_match_fast_enabled() || !self.regexp_split_fast_ok(re)
+            || !self.regexp_matchall_fast_ok_cached(re)
+        {
+            return Ok(None);
+        }
+        let HeapObj::RegExp(r) = self.heap.get(re) else { return Ok(None) };
+        if !matches!(r.core.ascii_dispatch_cached(), RegExpAsciiDispatch::AsciiPlan(RegExpAsciiPlan::Newline)) {
+            return Ok(None);
+        }
+        let idx = input.heap_index();
+        self.heap.flatten(idx);
+        let HeapObj::Str(js) = self.heap.get(idx) else { return Ok(None) };
+        let bytes = js.as_bytes();
+        let len = bytes.len();
+        let ascii = js.is_ascii();
+        if len >= i32::MAX as usize || (!ascii && !split_unicode_summary_enabled()) {
+            return Ok(None);
+        }
+        let mut pieces = 1u64;
+        let (mut start, mut end) = (0, 0);
+        while let Some((st, en)) = next_line_cut(bytes, end) {
+            pieces += 1;
+            start = st;
+            end = en;
+        }
+        self.preflight_native_iteration_work(pieces)?;
+        let tail = if pieces == 1 {
+            input
+        } else {
+            let units = js.units();
+            let _gc = self.gc_lock_guard();
+            let tail = self.ascii_slice_value(idx, end..len);
+            if !ascii {
+                // Both lengths are cached in UTF-16 units. Only the last
+                // separator needs coordinates for RegExp statics, and its
+                // width in units is exactly its width in bytes.
+                let width = end - start;
+                end = units - self.heap.str_units(tail.heap_index()).expect("split tail is a string");
+                start = end - width;
+            }
+            self.regexp_record_statics_literal(input, idx, start, end, units, ascii);
+            tail
+        };
+        Ok(Some((pieces << 32) | u64::from(tail.heap_index())))
+    }
+
+    /// Reconstruct only the array for a frame leaving optimized code. The
+    /// original split charged the work and set RegExp statics. Repeating the
+    /// RegExp protocol here could perform observable calls a second time.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cold]
+    pub(super) fn materialize_split_lines(&mut self, input: Value) -> Value {
+        let _gc = self.gc_lock_guard();
+        let idx = input.heap_index();
+        let HeapObj::Str(js) = self.heap.get(idx) else { unreachable!("flat split subject") };
+        let bytes = js.as_bytes();
+        let len = bytes.len();
+        let mut cuts = AsciiSpans::default();
+        let mut p = 0;
+        while let Some((st, en)) = next_line_cut(bytes, p) {
+            cuts.push(st, en);
+            p = en;
+        }
+        if cuts.len == 0 {
+            return Value::heap(self.heap.alloc_array_single_thin(input));
+        }
+        let mut parts = self.heap.take_arr_buf(cuts.len + 1);
+        let mut p = 0;
+        // Keep every range in byte coordinates. ascii_slice_value copies
+        // non-ASCII subjects via from_wtf8, preserving lone surrogates.
+        for &(st, en) in cuts.ranges() {
+            parts.push(self.ascii_slice_value(idx, p..st));
+            p = en;
+        }
+        parts.push(self.ascii_slice_value(idx, p..len));
+        Value::heap(self.heap.alloc_array_settled(parts))
+    }
+
+    /// Publish a small capture-free split after its work has been charged.
+    /// Zero-width attempts can change the statics without emitting a cut.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    fn regexp_ready_split(
+        &mut self,
+        input: Value,
+        units: usize,
+        spans: &[(usize, usize)],
+        hit_limit: bool,
+        last: Option<(usize, usize)>,
+    ) -> Value {
+        let idx = input.heap_index();
+        if spans.is_empty() {
+            if let Some((st, en)) = last {
+                self.regexp_record_statics_literal(input, idx, st, en, units, true);
+            }
+            return Value::heap(self.heap.alloc_array_single_thin(input));
+        }
+        let mut parts = [Value::UNDEFINED; crate::heap::READY_ARRAY_CAP];
+        let mut p = 0;
+        for (dst, &(st, en)) in parts.iter_mut().zip(spans) {
+            *dst = self.ascii_slice_value(idx, p..st);
+            p = en;
+        }
+        if !hit_limit {
+            parts[spans.len()] = self.ascii_slice_value(idx, p..units);
+        }
+        if let Some((st, en)) = last.filter(|_| units <= u32::MAX as usize) {
+            self.regexp_record_statics_literal(input, idx, st, en, units, true);
+        }
+        let len = spans.len() + usize::from(!hit_limit);
+        let arr = self.heap.alloc_array_ready(&parts[..len]).unwrap_or_else(|| {
+            let mut a = self.heap.take_arr_buf(len);
+            a.extend_from_slice(&parts[..len]);
+            self.heap.alloc_array_settled(a)
+        });
+        Value::heap(arr)
+    }
+
     /// `@@split` in one engine scan, when nothing in it is observable: the
     /// receiver passes `regexp_matchall_fast_ok` (so SpeciesConstructor finds
     /// %RegExp%, the `flags` reads are the intrinsics, IsRegExp inside the
@@ -3959,6 +4238,10 @@ impl<'p> Vm<'p> {
         input: Value,
         limit: Value,
     ) -> Result<Option<Value>, Thrown> {
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if split_array_prefetch_enabled() {
+            self.heap.prefetch_ready_array();
+        }
         if !regexp_match_fast_enabled()
             || !(limit.is_undefined() || limit.is_number())
             || !input.is_heap()
@@ -3994,13 +4277,27 @@ impl<'p> Vm<'p> {
         // When separators have no captures, both scan paths can keep just
         // their ranges, then build the result once after preflight.
         if is_ascii && matches!(self.heap.get(re), HeapObj::RegExp(r) if r.regex.capture_count() == 0) {
-            let mut cuts = AsciiSpans::default();
-            let planned = match (self.heap.get(re), self.heap.get(s_idx)) {
-                (HeapObj::RegExp(r), HeapObj::Str(js)) => {
-                    cuts.split_plan(r.core.ascii_dispatch_cached(), js.as_bytes(), lim)
-                }
-                _ => None,
+            let (HeapObj::RegExp(r), HeapObj::Str(js)) = (self.heap.get(re), self.heap.get(s_idx)) else {
+                unreachable!("checked flat ASCII subject and RegExp")
             };
+            let dispatch = r.core.ascii_dispatch_cached();
+            // Avoid the general collector and per-match plan dispatch for
+            // short line splits. Bound the rescan cost on overflow.
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            if matches!(dispatch, crate::heap::RegExpAsciiDispatch::AsciiPlan(crate::heap::RegExpAsciiPlan::Newline))
+                && ascii_units <= 512 && split_lines_enabled() && crate::vm::split_single_ready_enabled()
+            {
+                let mut cuts = [(0, 0); crate::heap::READY_ARRAY_CAP];
+                if let Some((n, hit)) = short_line_cuts(js.as_bytes(), lim, &mut cuts) {
+                    self.preflight_native_iteration_work(n as u64 + 1)?;
+                    let spans = &cuts[..n];
+                    return Ok(Some(self.regexp_ready_split(
+                        input, ascii_units, spans, hit, spans.last().copied(),
+                    )));
+                }
+            }
+            let mut cuts = AsciiSpans::default();
+            let planned = cuts.split_plan(dispatch, js.as_bytes(), lim);
             let scanned = if let Some(hit_lim) = planned {
                 Some((hit_lim, cuts.len as u64, cuts.ranges().last().copied()))
             } else if ascii_units != 0 && ascii_units <= u32::MAX as usize {
@@ -4040,14 +4337,11 @@ impl<'p> Vm<'p> {
             if let Some((hit_lim, attempts, last)) = scanned {
                 self.preflight_native_iteration_work(attempts + 1)?;
                 let spans = cuts.ranges();
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                if spans.is_empty() && crate::vm::split_single_ready_enabled() {
-                    if let Some((st, en)) = last {
-                        self.regexp_record_statics_literal(input, s_idx, st, en, ascii_units, true);
-                    }
-                    return Ok(Some(Value::heap(self.heap.alloc_array_single_thin(input))));
-                }
                 let est = spans.len() + usize::from(!hit_lim);
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                if est <= crate::heap::READY_ARRAY_CAP && crate::vm::split_single_ready_enabled() {
+                    return Ok(Some(self.regexp_ready_split(input, ascii_units, spans, hit_lim, last)));
+                }
                 let mut a = if est <= crate::heap::ARR_POOL_MAX_CAP {
                     self.heap.take_arr_buf(est)
                 } else {
@@ -4629,8 +4923,7 @@ impl<'p> Vm<'p> {
         };
         #[cfg(not(feature = "safe-sandbox"))]
         if b & ITFB_INDICES == 0 && (!stateful || is_ascii) {
-            use crate::heap::{AsciiPlanMatch, RegExpAsciiDispatch};
-            let s_idx = input_val.heap_index();
+            use crate::heap::AsciiPlanMatch;
             let sticky = b & ITFB_STICKY != 0;
             if let Some((re, js)) = pair {
                 let hay = js.as_bytes();
@@ -4642,30 +4935,7 @@ impl<'p> Vm<'p> {
                 } else if start > units {
                     AsciiPlanMatch::Miss
                 } else {
-                    match re.core.ascii_dispatch_cached() {
-                        RegExpAsciiDispatch::PureLiteral(lit) => {
-                            let needle = lit.finder.needle();
-                            let at = if sticky {
-                                hay[start..].starts_with(needle).then_some(start)
-                            } else if let [b] = needle {
-                                memchr::memchr(*b, &hay[start..]).map(|rel| start + rel)
-                            } else {
-                                lit.finder.find(&hay[start..]).map(|rel| start + rel)
-                            };
-                            at.map_or(AsciiPlanMatch::Miss, |st| {
-                                AsciiPlanMatch::Found(st, st + needle.len())
-                            })
-                        }
-                        RegExpAsciiDispatch::AsciiPlan(plan) if is_ascii => {
-                            plan.find_next_checked(hay, start, sticky)
-                        }
-                        RegExpAsciiDispatch::Prefilter(pf)
-                            if is_ascii && !pf.may_match(hay, start, sticky) =>
-                        {
-                            AsciiPlanMatch::Miss
-                        }
-                        _ => AsciiPlanMatch::Fallback,
-                    }
+                    regexp_byte_search(re.core.ascii_dispatch_cached(), hay, start, sticky, is_ascii)
                 };
                 match span {
                     AsciiPlanMatch::Miss => {
@@ -4681,38 +4951,9 @@ impl<'p> Vm<'p> {
                         }
                         return Ok(Value::NULL);
                     }
-                    AsciiPlanMatch::Found(st, en) => {
-                        let (mstart, mend) = if is_ascii {
-                            (st, en)
-                        } else {
-                            let pos = utf16_len_of_utf8(&hay[..st]);
-                            let lit = re.core.pure_literal_finder().expect("non-ASCII literal");
-                            (pos, pos + lit.utf16_len)
-                        };
-                        let _gc = self.gc_lock_guard();
-                        if stateful {
-                            self.regexp_write_last_index(re_idx, Value::num(mend as f64))?;
-                        }
-                        self.regexp_record_statics_literal(
-                            input_val, s_idx, mstart, mend, units, is_ascii,
-                        );
-                        if output == ExecOutput::Test {
-                            return Ok(Value::TRUE);
-                        }
-                        let whole = if is_ascii {
-                            self.ascii_slice_value(s_idx, st..en)
-                        } else {
-                            let HeapObj::Str(js) = self.heap.get(s_idx) else { unreachable!() };
-                            let needle = crate::heap::JsStr::from_wtf8(js.as_bytes()[st..en].to_vec());
-                            Value::heap(self.heap.alloc_js(needle))
-                        };
-                        let mut elems = self.heap.take_arr_buf(1);
-                        elems.push(whole);
-                        return Ok(self.regexp_compact_result(
-                            elems, mstart, input_val, Value::UNDEFINED,
-                        ));
-                    }
-                    AsciiPlanMatch::Fallback => {}
+                    _ => return self.regexp_finish_search(
+                        re_idx, input_val, output, b, start, is_ascii, units, span,
+                    ),
                 }
             }
         }
@@ -4721,6 +4962,66 @@ impl<'p> Vm<'p> {
             #[cfg(feature = "safe-sandbox")]
             twin_ready,
         )
+    }
+
+    /// Complete an already-probed flat search. A positive prefilter isn't a
+    /// match, but needn't probe the same bytes again in the general executor.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn regexp_finish_search(
+        &mut self,
+        re_idx: u32,
+        input_val: Value,
+        output: ExecOutput,
+        b: u8,
+        start: usize,
+        is_ascii: bool,
+        units: usize,
+        span: crate::heap::AsciiPlanMatch,
+    ) -> Result<Value, Thrown> {
+        let crate::heap::AsciiPlanMatch::Found(st, en) = span else {
+            debug_assert_eq!(span, crate::heap::AsciiPlanMatch::Fallback);
+            return self.regexp_exec_general(re_idx, input_val, output, b, start, is_ascii, units);
+        };
+        let stateful = b & (ITFB_GLOBAL | ITFB_STICKY) != 0;
+        let s_idx = input_val.heap_index();
+        let (mstart, mend) = if is_ascii {
+            (st, en)
+        } else {
+            let HeapObj::Str(js) = self.heap.get(s_idx) else { unreachable!() };
+            let HeapObj::RegExp(re) = self.heap.get(re_idx) else { unreachable!() };
+            let pos = utf16_len_of_utf8(&js.as_bytes()[..st]);
+            let lit = re.core.pure_literal_finder().expect("non-ASCII literal");
+            (pos, pos + lit.utf16_len)
+        };
+        let _gc = self.gc_lock_guard();
+        if stateful {
+            self.regexp_write_last_index(re_idx, Value::num(mend as f64))?;
+        }
+        self.regexp_record_statics_literal(
+            input_val, s_idx, mstart, mend, units, is_ascii,
+        );
+        if output == ExecOutput::Test {
+            return Ok(Value::TRUE);
+        }
+        let whole = if is_ascii {
+            self.ascii_slice_value(s_idx, st..en)
+        } else {
+            let HeapObj::Str(js) = self.heap.get(s_idx) else { unreachable!() };
+            let needle = crate::heap::JsStr::from_wtf8(js.as_bytes()[st..en].to_vec());
+            Value::heap(self.heap.alloc_js(needle))
+        };
+        // Preserve the intrinsic array prototype for foreign-realm calls.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if self.native_callee_realm.is_none() {
+            let arr = self.heap.alloc_array_single_thin(whole);
+            return Ok(self.regexp_publish_result(
+                arr, mstart, input_val, Value::UNDEFINED, Value::UNDEFINED,
+            ));
+        }
+        let mut elems = self.heap.take_arr_buf(1);
+        elems.push(whole);
+        Ok(self.regexp_compact_result(elems, mstart, input_val, Value::UNDEFINED))
     }
 
     /// Perform the observable ToString and ToLength steps in specification

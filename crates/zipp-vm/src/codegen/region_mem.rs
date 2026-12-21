@@ -5857,6 +5857,13 @@ pub(crate) fn compile_region_mem(
                 let mut did_fused_new = false;
                 #[cfg(feature = "python")]
                 if meter.is_none() && !crate::vm::prof_py::on() {
+                    if matches!(instr, Instr::PyMethod { .. }) {
+                        if let Some((after, regs)) = py_list_append_plan(proto, ip) {
+                            if after <= e && emitted(after) {
+                                emit_py_list_append(&mut ops, ip, instr, regs, in_region[after - s]);
+                            }
+                        }
+                    }
                     if matches!(instr, Instr::PyDictLookup { .. } | Instr::PyGetItem { .. }) {
                         if let Some((after, regs, imm)) = py_dict_add_plan(proto, ip) {
                             if after <= e && emitted(after) {
@@ -6616,6 +6623,9 @@ pub(crate) enum Cross3Callee {
     /// The same rooted register on a Tier O direct-call miss. The caller
     /// already tried D3 and wants the windowed entry on this edge.
     RegAfterD3(u16),
+    /// Same root and entry as RegAfterD3. RAX still holds the value just
+    /// stored there, with its heap tag and plan.fid proved on every path.
+    GuardedRegAfterD3(u16),
     /// The scratch's callee-bits word (`c3 + 48`), where the class-method
     /// lane leaves the method its lookup helper resolved; the invoke stores
     /// the same bits there again.
@@ -6654,6 +6664,7 @@ pub(crate) fn emit_cross3_call(
     use crate::vm::host_api::{JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET};
     let fb = ops.new_dynamic_label();
     match callee {
+        Cross3Callee::GuardedRegAfterD3(_) => {}
         Cross3Callee::Reg(r) | Cross3Callee::RegAfterD3(r) => {
             dynasm!(ops ; mov rax, [rbx + dreg(r)]);
         }
@@ -6665,17 +6676,21 @@ pub(crate) fn emit_cross3_call(
     // r10d and the callee BITS in rax (the invoke stashes them). B195: the
     // fid lives in the hot record — one lea doubles the scale-8 index so
     // [r11 + r10*8 + 4] addresses base + idx*16 + fid. --
-    dynasm!(ops
-        ; mov r10, rax
-        ; shr r10, 48
-        ; cmp r10d, TAG_HEAP_HI as i32
-        ; jne => fb
-        ; mov r10d, eax
-        ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r11, [r11 + r10 * 8]
-        ; cmp DWORD [r11 + r10 * 8 + JIT_HOT_FID_OFF as i32], plan.fid as i32
-        ; jne => fb
-    );
+    if matches!(callee, Cross3Callee::GuardedRegAfterD3(_)) {
+        dynasm!(ops ; mov r10d, eax);
+    } else {
+        dynasm!(ops
+            ; mov r10, rax
+            ; shr r10, 48
+            ; cmp r10d, TAG_HEAP_HI as i32
+            ; jne => fb
+            ; mov r10d, eax
+            ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; lea r11, [r11 + r10 * 8]
+            ; cmp DWORD [r11 + r10 * 8 + JIT_HOT_FID_OFF as i32], plan.fid as i32
+            ; jne => fb
+        );
+    }
     if let Cross3Callee::StashWithKnown(known_lbl) = callee {
         dynasm!(ops ; => known_lbl);
     }
@@ -6729,8 +6744,9 @@ pub(crate) fn emit_cross3_call(
             // stashed callee, or one in a scratch window above the caller's,
             // has no such root.
             act_free: plan.act_free && matches!(callee,
-                Cross3Callee::Reg(r) | Cross3Callee::RegAfterD3(r) if r < caller_regs),
-            skip_d3: matches!(callee, Cross3Callee::RegAfterD3(_)),
+                Cross3Callee::Reg(r) | Cross3Callee::RegAfterD3(r)
+                | Cross3Callee::GuardedRegAfterD3(r) if r < caller_regs),
+            skip_d3: matches!(callee, Cross3Callee::RegAfterD3(_) | Cross3Callee::GuardedRegAfterD3(_)),
             direct_target: None,
             no_globals: false,
         },

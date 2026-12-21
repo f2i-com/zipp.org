@@ -471,6 +471,9 @@ pub(crate) struct PyRt {
     pub(super) mself_slot: Option<usize>,
     /// `R.SMFNATIVE` (cached for O(1) `super()` lookup inside `py_leaf`).
     pub(super) smfnative: Value,
+    /// Constants published alongside the list type for the append intrinsic.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(super) list_append: (Value, Value),
     /// Heap versions of `seq_tmpl` / `inst_tmpl` / `exc_tmpl` when validated
     /// plain for `py_alloc_like_ready` (`u32::MAX` when unvalidated).
     pub(super) seq_tmpl_hver: u32,
@@ -914,6 +917,8 @@ impl PyRt {
             ty: None,
             mself_slot: None,
             smfnative: Value::UNDEFINED,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            list_append: (Value::UNDEFINED, Value::UNDEFINED),
             seq_tmpl_hver: u32::MAX,
             inst_tmpl_hver: u32::MAX,
             exc_tmpl_hver: u32::MAX,
@@ -1437,6 +1442,11 @@ impl<'p> Vm<'p> {
             rt.t_list, rt.t_tuple, rt.t_dict, rt.t_set, rt.t_frozenset, rt.t_str, rt.t_slice, rt.t_module, rt.t_method, rt.t_list_iter, rt.t_type, rt.stop, rt.ebase, rt.builtins, rt.excstack,
             rt.ctors, rt.seq_tmpl, rt.exc_tmpl, rt.inst_tmpl, rt.files, rt.frame_tmpl, rt.exc_entries, rt.gen_entries, rt.make_gen, rt.gen_tmpl, rt.smfnative,
         ];
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            rt.list_append = (own(self, "LAPPEND"), own(self, "MAX_ITEMS"));
+            keep.extend([rt.list_append.0, rt.list_append.1]);
+        }
         keep.extend_from_slice(&rt.istypes);
         let pi = pins.heap_index();
         for v in keep {

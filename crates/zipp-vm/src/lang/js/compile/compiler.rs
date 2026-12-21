@@ -94,21 +94,172 @@ pub(super) fn copy_box_enabled() -> bool {
     }
 }
 
+env_off_switch! {
+    /// Allocate a separate copy of the same parameter cell for each sibling.
+    fn shared_param_cell_enabled() = "ZIPP_NO_SHARED_PARAM_CELL"
+}
+
+env_off_switch! {
+    /// Initialize every hoisted function cell before creating its closure.
+    fn hoisted_cell_init_enabled() = "ZIPP_NO_HOISTED_CELL_INIT"
+}
+
+/// A captured declaration normally starts with an undefined cell and
+/// installs its function later. If nothing has seen the cell, make it
+/// directly from the function. No branch or call-site offsets exist yet.
+fn fold_hoisted_cells(fc: &mut FnCompiler<'_>, params: usize, scratch: Reg, mut start: usize) {
+    if fc.code.len() < start + 2
+        || fc.code.len() > 128
+        || !fc.cx.in_strict
+        || fc.box_all_locals
+        || fc.is_script
+        || fc.spill_reg.is_some()
+        || !fc.call_sites.is_empty()
+        || !hoisted_cell_init_enabled()
+        || !fc.code.iter().all(|i| matches!(i,
+            Instr::MakeCell { .. } | Instr::MakeCellTdz { .. } | Instr::Move { .. }
+            | Instr::MakeClosure { .. } | Instr::CellSet { .. }
+        ))
+    {
+        return;
+    }
+    let mut end = fc.code.len();
+    while end >= start + 2 {
+        end -= 1;
+        let Instr::CellSet { cell, src } = fc.code[end] else { continue };
+        let Instr::MakeClosure { dst, func_id } = fc.code[end - 1] else { continue };
+        // Only the scratch result of a declaration, never a parameter,
+        // a persistent destination or a temporary copy of an upvalue.
+        if dst != src || src < scratch || cell >= scratch || cell as usize <= params
+            || !fc.cell_regs.contains(&cell) || fc.arguments_reg == Some(cell)
+        {
+            continue;
+        }
+        let mut init = None;
+        let unseen = fc.code[..end].iter().enumerate().all(|(ip, op)| match *op {
+            Instr::MakeCell { reg } if reg == cell => init.replace(ip).is_none(),
+            Instr::MakeCell { .. } => true,
+            Instr::MakeCellTdz { reg } => reg != cell,
+            Instr::Move { dst, src } => dst != cell && src != cell,
+            Instr::CellSet { cell: other, src } => other != cell && src != cell,
+            // Includes the function being initialized: self-recursion and
+            // a forward reference by an earlier sibling need the old cell.
+            Instr::MakeClosure { dst, func_id } => dst != cell
+                && fc.cx.functions[func_id as usize].upvalues.iter().all(|s| {
+                    !matches!(*s, UpvalSource::ParentLocal(r) | UpvalSource::ParentLocalVal(r) if r == cell)
+                }),
+            _ => false,
+        });
+        if let Some(ip) = init.filter(|&ip| unseen && ip < start) {
+            fc.code[end - 1] = Instr::MakeClosure { dst: cell, func_id };
+            fc.code[end] = Instr::MakeCell { reg: cell };
+            fc.code.remove(ip);
+            start -= 1;
+            end -= 1;
+        }
+    }
+}
+
+/// Several declarations hoisted together can need the same immutable
+/// parameter alongside mutable cells. The mixed representation ordinarily
+/// boxes its copy once per closure. Share one box for this activation only.
+fn shared_param_cell(
+    fc: &FnCompiler<'_>,
+    params: &[String],
+    body: &[ast::Stmt],
+) -> Option<(String, Reg)> {
+    // copy_box_names already excluded writes (including in nested functions),
+    // shadowing and dynamic access. Require strict mode as well so a mapped
+    // arguments object cannot alias the parameter.
+    if fc.copy_boxed.is_empty()
+        || !fc.cx.in_strict
+        || fc.is_script
+        || fc.box_all_locals
+        || fc.spill_reg.is_some()
+        || !fc.with_stack.is_empty()
+        || !fc.inherited_with_shadows.is_empty()
+        || !shared_param_cell_enabled()
+        || body.iter().filter(|s| matches!(s, ast::Stmt::FnDecl(_))).nth(1).is_none()
+    {
+        return None;
+    }
+    let (index, name) = params.iter().enumerate().find(|(_, n)| fc.copy_boxed.contains(*n))?;
+    let Binding::Local(src) = fc.resolve_existing(name)? else { return None };
+    if src as usize != index + 1 || fc.const_regs.contains(&src) {
+        return None;
+    }
+    let mut users = 0;
+    for stmt in body {
+        let ast::Stmt::FnDecl(f) = stmt else { continue };
+        // Every destination must already be bound outside the scratch scope.
+        if !matches!(
+            fc.resolve_existing(f.name.as_deref()?),
+            Some(Binding::Local(_) | Binding::LocalCell(_))
+        ) {
+            return None;
+        }
+        let free = capture::function_free_matching(f, |n| {
+            n == name || matches!(fc.resolve_existing(n), Some(Binding::LocalCell(_)))
+        });
+        if free.contains(name) {
+            // Do not turn a direct-value closure into a cell consumer.
+            if !free.iter().any(|n| n != name) {
+                return None;
+            }
+            users += 1;
+        }
+    }
+    (users >= 2).then(|| (name.clone(), src))
+}
+
 #[inline(never)]
 fn emit_body_stmts(
     fc: &mut FnCompiler<'_>,
+    params: &[String],
     body: &[ast::Stmt],
     entry_fns: bool,
     has_top_using: bool,
     deferred_fns: &[(u32, u32)],
 ) -> R<()> {
+    let mut defer_start = None;
     if entry_fns {
+        let shared = if deferred_fns.is_empty() && !has_top_using && !params.is_empty() {
+            shared_param_cell(fc, params, body)
+        } else {
+            None
+        };
+        if let Some((name, src)) = &shared {
+            fc.push_scope();
+            let reg = fc.alloc_reg();
+            fc.emit(Instr::Move { dst: reg, src: *src });
+            fc.emit(Instr::MakeCell { reg });
+            fc.scopes.last_mut().unwrap().push((name.clone(), reg));
+            fc.cell_regs.insert(reg);
+        }
+        let scratch = fc.next_reg;
+        let start = fc.code.len();
         for (fi, s) in body.iter().enumerate() {
             if let ast::Stmt::FnDecl(f) = s {
                 if !deferred_fns.iter().any(|&(df, _)| df == fi as u32) {
                     fc.func_decl(f)?;
                 }
             }
+        }
+        if !params.is_empty() && deferred_fns.is_empty() && fc.next_reg == scratch {
+            fold_hoisted_cells(fc, params.len(), scratch, start);
+        }
+        let defer = !params.is_empty() && deferred_fns.is_empty() && !has_top_using
+            && fc.next_reg == scratch && defer::eligible(fc);
+        // Keep parameter reads on the original register. A closure created
+        // later still needs its shared cell, so reserve that slot anonymously.
+        if shared.is_some() {
+            fc.pop_scope();
+            if defer {
+                fc.alloc_reg();
+            }
+        }
+        if defer {
+            defer_start = Some((fc.code.len(), scratch));
         }
     }
     if has_top_using {
@@ -131,6 +282,9 @@ fn emit_body_stmts(
             }
             fc.stmt(s)?;
         }
+    }
+    if let Some((start, scratch)) = defer_start {
+        defer::local_calls(fc, params.len(), start, scratch);
     }
     Ok(())
 }
@@ -1181,7 +1335,7 @@ impl Compiler {
         // before the body): `eval('initial = f; function f(){}')` reads the
         // function, not the caller's prior var value.
         let entry_fns = !is_script || !fc.cx.script_binds_globals || fc.cx.eval_mode;
-        emit_body_stmts(&mut fc, body, entry_fns, has_top_using, &deferred_fns)?;
+        emit_body_stmts(&mut fc, params, body, entry_fns, has_top_using, &deferred_fns)?;
         fc.cx.in_strict = parent_strict; // restore: nested compiles are done
         fc.cx.new_target_ok = parent_nt;
         // An eval script returns its accumulated completion value; everything else
@@ -1800,7 +1954,7 @@ impl Compiler {
                 // function body: a reference textually above the declaration
                 // (`const t = [g]; function g() {}`) already sees the function.
                 let arrow_has_using = FnCompiler::block_has_using(&b.stmts);
-                emit_body_stmts(&mut fc, &b.stmts, true, arrow_has_using, &arrow_deferred_fns)?;
+                emit_body_stmts(&mut fc, &[], &b.stmts, true, arrow_has_using, &arrow_deferred_fns)?;
                 fc.emit(Instr::ReturnUndefined);
             }
         }

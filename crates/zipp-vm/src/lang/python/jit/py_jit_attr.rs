@@ -99,6 +99,11 @@ impl<'p> Vm<'p> {
             dict_shape: rt.dict_shape,
             dict_size_slot: rt.dict_slots[1] as u16,
             t_list_bits: rt.t_list.bits(),
+            list_append: {
+                let (append, limit) = rt.list_append;
+                (append.is_heap() && limit.is_int() && limit.as_int() > 0)
+                    .then(|| (rt.r.bits(), append.bits(), limit.as_int()))
+            },
             t_tuple_bits: rt.t_tuple.bits(),
             t_dict_bits: rt.t_dict.bits(),
             t_set_bits: rt.t_set.bits(),

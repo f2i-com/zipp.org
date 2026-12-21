@@ -837,10 +837,97 @@ impl NumIndex {
         }
     }
 
+    fn resident_bytes(&self) -> usize {
+        vec_capacity_bytes(&self.idx).saturating_add(vec_capacity_bytes(&self.slots))
+    }
+}
+
+env_off_switch! {
+    /// Start every numeric index with a full hash table.
+    fn tiny_numeric_keys_enabled() = "ZIPP_NO_TINY_NUMERIC_KEYS"
+}
+
+/// Keep up to three parsed numeric keys and their actual property slots
+/// in the existing box. Named keys can be interspersed arbitrarily. Both
+/// columns use PROP_EMPTY for an unused pair: u32::MAX is a named property.
+#[derive(Clone, Debug)]
+enum NumericIndex {
+    Small { keys: [u32; 3], slots: [u32; 3] },
+    Full(NumIndex),
+}
+
+impl NumericIndex {
+    fn new(shape: u32) -> Self {
+        // Sparse array side tables start in dictionary mode.
+        if shape != crate::shape::DICT && tiny_numeric_keys_enabled() {
+            Self::Small { keys: [PROP_EMPTY; 3], slots: [PROP_EMPTY; 3] }
+        } else {
+            Self::Full(NumIndex::new())
+        }
+    }
+
+    #[inline]
+    fn get(&self, n: u32) -> Option<u32> {
+        debug_assert_ne!(n, PROP_EMPTY);
+        match self {
+            Self::Small { keys, slots } => keys.iter().position(|&k| k == n).map(|i| slots[i]),
+            Self::Full(table) => table.get(n),
+        }
+    }
+
+    fn insert(&mut self, n: u32, slot: u32) {
+        debug_assert_ne!(n, PROP_EMPTY);
+        match self {
+            Self::Small { keys, slots } => {
+                // A deletion can leave an empty pair before an existing key.
+                if let Some(i) = keys.iter().position(|&k| k == n)
+                    .or_else(|| keys.iter().position(|&k| k == PROP_EMPTY))
+                {
+                    keys[i] = n;
+                    slots[i] = slot;
+                    return;
+                }
+                let mut full = NumIndex::new();
+                for i in 0..3 {
+                    full.insert(keys[i], slots[i]);
+                }
+                full.insert(n, slot);
+                *self = Self::Full(full);
+            }
+            Self::Full(table) => table.insert(n, slot),
+        }
+    }
+
+    fn remove(&mut self, n: u32) {
+        match self {
+            Self::Small { keys, slots } => {
+                if let Some(i) = keys.iter().position(|&k| k == n) {
+                    keys[i] = PROP_EMPTY;
+                    slots[i] = PROP_EMPTY;
+                }
+            }
+            Self::Full(table) => table.remove(n),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Small { keys, .. } => *keys == [PROP_EMPTY; 3],
+            Self::Full(table) => table.len == 0,
+        }
+    }
+
+    fn slots_mut(&mut self) -> &mut [u32] {
+        match self {
+            Self::Small { slots, .. } => slots,
+            Self::Full(table) => &mut table.slots,
+        }
+    }
+
     /// The owning map moved each slot `s` to `to[s]` (see `PropIndex::remap`).
     #[cfg_attr(feature = "safe-sandbox", allow(dead_code))]
     fn remap(&mut self, to: &[u32]) {
-        for s in self.slots.iter_mut() {
+        for s in self.slots_mut() {
             if *s != PROP_EMPTY {
                 *s = to[*s as usize];
             }
@@ -848,7 +935,10 @@ impl NumIndex {
     }
 
     fn resident_bytes(&self) -> usize {
-        vec_capacity_bytes(&self.idx).saturating_add(vec_capacity_bytes(&self.slots))
+        match self {
+            Self::Small { .. } => 0,
+            Self::Full(table) => table.resident_bytes(),
+        }
     }
 }
 
@@ -2006,6 +2096,16 @@ impl<'a> IntoIterator for &'a PropKeys {
 }
 
 impl PropKeys {
+    /// Counting slots needs only the visible prefix length. Going through
+    /// `Deref` also reads the shared plan and bounds-checks its key slice.
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(keys) => keys.len(),
+            Self::Planned { visible_len, .. } => *visible_len,
+        }
+    }
+
     /// The list's own buffer plus `string_bytes`, the caller's count of the
     /// key strings it owns (see [`ObjMap::key_bytes`]).
     #[inline]
@@ -2295,7 +2395,7 @@ pub struct ObjMap {
     /// created lazily only for maps that actually acquire an Array index, so an
     /// ordinary named-property object pays one nullable pointer and no heap
     /// allocation. Slots point into the authoritative parallel vectors.
-    numeric_index: Option<Box<NumIndex>>,
+    numeric_index: Option<Box<NumericIndex>>,
     /// The capacity of the key strings `keys` owns, kept in step by every
     /// change to the list, so a heap audit sizes the map without visiting
     /// each key. That visit was most of an audit: a sandbox embedding with
@@ -3420,10 +3520,22 @@ pub(crate) fn small_cons_concat_enabled() -> bool {
 }
 
 env_off_switch! {
+    /// Extend an existing string field rope before probing packed ASCII data.
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    fn field_rope_append_enabled() = "ZIPP_NO_FIELD_ROPE_APPEND"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_READY_BATCH_FAST=1`: disable batched prefetched ready-pool refills
     /// and cap-8 `arr_pool` reuse in `ready_arrays_refill` (same-binary A/B).
     #[cfg(not(feature = "safe-sandbox"))]
     fn ready_batch_fast_enabled() = "ZIPP_NO_READY_BATCH_FAST"
+}
+
+env_off_switch! {
+    /// Refill capture cells one at a time, including recycled slots.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn ready_cell_batch_enabled() = "ZIPP_NO_READY_CELL_BATCH"
 }
 
 env_off_switch! {
@@ -3438,6 +3550,23 @@ env_off_switch! {
     /// with `ValStore::Vec` instead of `val_slab[0]` (same-binary A/B).
     #[cfg(not(feature = "safe-sandbox"))]
     fn fn_prop_slab_enabled() = "ZIPP_NO_FN_PROP_SLAB"
+}
+
+env_off_switch! {
+    /// Use the general slab copy even for a small literal and two borrowed plans.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn small_spread_enabled() = "ZIPP_NO_SMALL_SPREAD"
+}
+
+env_off_switch! {
+    /// Send small spreads that overwrite existing keys to the per-key path.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn spread_merge_enabled() = "ZIPP_NO_SPREAD_MERGE"
+}
+
+env_off_switch! {
+    /// Invalidate the property mirror even on value-only literal overwrites.
+    fn init_overwrite_mirror_enabled() = "ZIPP_NO_INIT_OVERWRITE_MIRROR"
 }
 
 env_off_switch! {
@@ -3457,6 +3586,12 @@ env_off_switch! {
 #[cfg(all(not(target_arch = "x86_64"), not(feature = "safe-sandbox")))]
 const fn ready_map_prefetch_enabled() -> bool {
     false
+}
+
+env_off_switch! {
+    /// Retain the shorter slot and map lookahead for large minor collections.
+    #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    fn sweep_pipeline_enabled() = "ZIPP_NO_SWEEP_PIPELINE"
 }
 
 env_off_switch! {
@@ -3488,6 +3623,12 @@ env_off_switch! {
     /// `defineProperty`, pooled `chain_reseat`/`chain_trim`/`push_known`, and
     /// extended `byte_pool`/`arr_pool` demand tracking (same-binary A/B).
     fn pool_and_chain_fast_enabled() = "ZIPP_NO_POOL_AND_CHAIN_FAST"
+}
+
+env_off_switch! {
+    /// Keep the 24-byte capacity estimate even for a result that fits inline.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn short_chain_inline_enabled() = "ZIPP_NO_SHORT_CHAIN_INLINE"
 }
 
 env_off_switch! {
@@ -3987,15 +4128,29 @@ impl ObjMap {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline(always)]
     unsafe fn ready_fill(&mut self, plan: &StaticKeyPlan, n: usize, shape: u32) {
+        // SAFETY: the caller supplies a ready object, initialized slots and
+        // a plan that outlives the object.
+        unsafe { self.fill_borrowed_plan(PlanHandle::borrowed(plan), n, shape) };
+    }
+
+    /// Publish the first `n` initialized slots of a borrowed-plan slab.
+    ///
+    /// # Safety
+    /// The map owns a cell with at least `n` initialized values. The
+    /// replacement plan is borrowed for the map's lifetime, and its visible
+    /// prefix of `n` keys describes `shape` with default data attributes.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    unsafe fn fill_borrowed_plan(&mut self, plan: PlanHandle, n: usize, shape: u32) {
+        debug_assert!(plan.is_borrowed());
         if let PropKeys::Planned { all, visible_len } = &mut self.keys {
-            // The handle replaced is the empty plan's, borrowed: no count to
-            // give back.
-            // SAFETY: this function's contract.
-            unsafe { std::ptr::write(all, PlanHandle::borrowed(plan)) };
+            debug_assert!(all.is_borrowed() && *visible_len <= n);
+            // SAFETY: the replaced handle is borrowed and owns no refcount.
+            unsafe { std::ptr::write(all, plan) };
             *visible_len = n;
         }
         if let ValStore::Slab { owner_and_len, .. } = &mut self.vals {
-            *owner_and_len |= n;
+            *owner_and_len = (*owner_and_len & !VAL_SLAB_OWNER_LEN_MASK) | n;
         }
         self.attrs = PropAttrs::AllData {
             len: n as u32,
@@ -4738,7 +4893,7 @@ impl ObjMap {
         // The same cold tails `finalized_from_store` builds, on the same
         // conditions.
         if self.has_element_key && sparse_num_index_enabled() {
-            let mut numeric = Box::new(NumIndex::new());
+            let mut numeric = Box::new(NumericIndex::new(self.shape));
             for (slot, key) in self.keys.as_ref().iter().enumerate() {
                 if let Some(idx) = canonical_array_index_key(key) {
                     numeric.insert(idx, slot as u32);
@@ -4799,7 +4954,7 @@ impl ObjMap {
         self.class_proto = false;
         self.shape = shape;
         if has_element_key && sparse_num_index_enabled() {
-            let mut numeric = Box::new(NumIndex::new());
+            let mut numeric = Box::new(NumericIndex::new(self.shape));
             for (slot, key) in self.keys.as_ref().iter().enumerate() {
                 if let Some(idx) = canonical_array_index_key(key) {
                     numeric.insert(idx, slot as u32);
@@ -4912,7 +5067,7 @@ impl ObjMap {
         // numeric side index for element-naming keys, and the key index past
         // the probe threshold. Both are rare for finalize-eligible literals.
         if has_element_key && sparse_num_index_enabled() {
-            let mut numeric = Box::new(NumIndex::new());
+            let mut numeric = Box::new(NumericIndex::new(m.shape));
             for (slot, key) in m.keys.as_ref().iter().enumerate() {
                 if let Some(idx) = canonical_array_index_key(key) {
                     numeric.insert(idx, slot as u32);
@@ -5045,17 +5200,22 @@ impl ObjMap {
     /// `OBJ_FLAG_INLINE_ADD` directly without a throwaway `ObjMap::new()` +
     /// `ready_keys()` overwrite.
     #[cfg(not(feature = "safe-sandbox"))]
-    #[inline]
-    fn new_ready(vals: ValStore, class: Option<u32>, empty: &'static StaticKeyPlan) -> ObjMap {
+    #[inline(always)]
+    fn new_ready(
+        vals: ValStore,
+        class: Option<u32>,
+        empty: &'static StaticKeyPlan,
+        elide_attrs: bool,
+    ) -> ObjMap {
         let handle = PlanHandle::of_static(empty);
-        let inline_ok = handle.is_borrowed() && attrs_elide_enabled() && vals.is_slab();
+        let inline_ok = handle.is_borrowed() && elide_attrs && vals.is_slab();
         ObjMap {
             keys: PropKeys::Planned {
                 all: handle,
                 visible_len: 0,
             },
             vals,
-            attrs: if attrs_elide_enabled() {
+            attrs: if elide_attrs {
                 PropAttrs::AllData {
                     len: 0,
                     flags: PropAttrs::DEFAULT_FLAGS,
@@ -5461,8 +5621,9 @@ impl ObjMap {
         let slot = self.keys.len() - 1;
         if sparse_num_index_enabled() {
             if let Some(n) = canonical_array_index_key(&self.keys[slot]) {
+                let shape = self.shape;
                 self.numeric_index
-                    .get_or_insert_with(|| Box::new(NumIndex::new()))
+                    .get_or_insert_with(|| Box::new(NumericIndex::new(shape)))
                     .insert(n, slot as u32);
             }
         }
@@ -5840,7 +6001,7 @@ impl ObjMap {
                 numeric.remove(n);
             }
             // `Vec::remove` shifted every later property down by one.
-            renumber_above(&mut numeric.slots, i as u32);
+            renumber_above(numeric.slots_mut(), i as u32);
         }
         if let Some(ix) = &mut self.index {
             if self.keys.len() < PROP_INDEX_THRESHOLD / 2 {
@@ -6035,7 +6196,7 @@ impl ObjMap {
     fn element_key_removed(&mut self, key: &str) {
         if self.has_element_key && key_names_element(key) {
             self.has_element_key = if sparse_num_index_enabled() {
-                self.numeric_index.as_ref().is_some_and(|n| n.len > 0) || self.pos("length").is_some()
+                self.numeric_index.as_ref().is_some_and(|n| !n.is_empty()) || self.pos("length").is_some()
             } else {
                 self.keys_iter().any(|k| key_names_element(k))
             };
@@ -9449,9 +9610,9 @@ pub enum RegExpAsciiPlan {
     EndLiteral { bytes: Box<[u8]>, ci: bool },
     /// Exact ASCII newline alternation `\r?\n|\r` or `\r\n|\n|\r`.
     Newline,
-    /// Non-multiline `css-what` `reName` (`/^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+/`):
-    /// deterministic on ASCII without `\`, returns `AsciiPlanMatch::Fallback` if `\` is encountered.
-    CssNameNoEscape,
+    /// Anchored token with optional first atom and a repeated choice of
+    /// escape sequence or single byte. Delegate escapes to the full engine.
+    StartEscapedRun { prefix: [u64; 2], escape: u8, body: [u64; 2] },
     /// Non-empty `prefix` + greedy `min..=max` of `lut` + optional 1-byte `suffix`
     /// where `suffix` (if any) is disjoint from `lut` (zero backtracking, O(n)).
     PrefixClassSuffix {
@@ -9786,39 +9947,25 @@ impl RegExpAsciiPlan {
         }
         match self {
             RegExpAsciiPlan::None => AsciiPlanMatch::Fallback,
-            RegExpAsciiPlan::CssNameNoEscape => {
+            RegExpAsciiPlan::StartEscapedRun { prefix, escape, body } => {
                 if pos != 0 || len == 0 {
                     return AsciiPlanMatch::Miss;
                 }
-                let b0 = hay[0];
-                if b0 == b'\\' {
+                if hay[0] == *escape {
                     return AsciiPlanMatch::Fallback;
                 }
-                if b0 == b'#' {
-                    return AsciiPlanMatch::Miss;
+                let start = usize::from(Self::lut_has(*prefix, hay[0]));
+                let mut end = start;
+                while end < len && Self::lut_has(*body, hay[end]) {
+                    end += 1;
                 }
-                #[inline(always)]
-                fn is_wd(b: u8) -> bool {
-                    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+                if hay.get(end) == Some(escape) {
+                    return AsciiPlanMatch::Fallback;
                 }
-                if len > 1 {
-                    let b1 = hay[1];
-                    if b1 == b'\\' {
-                        return AsciiPlanMatch::Fallback;
-                    }
-                    if is_wd(b1) {
-                        let mut i = 2usize;
-                        while i < len && is_wd(hay[i]) {
-                            i += 1;
-                        }
-                        if i < len && hay[i] == b'\\' {
-                            return AsciiPlanMatch::Fallback;
-                        }
-                        return AsciiPlanMatch::Found(0, i);
-                    }
-                }
-                if is_wd(b0) {
-                    AsciiPlanMatch::Found(0, 1)
+                // If the greedy prefix left no body, backtrack once. Only
+                // that prefix byte can match before the same stopping byte.
+                if end > start || (start == 1 && Self::lut_has(*body, hay[0])) {
+                    AsciiPlanMatch::Found(0, end)
                 } else {
                     AsciiPlanMatch::Miss
                 }
@@ -10526,8 +10673,9 @@ impl RegExpAsciiPlan {
             return None;
         }
         match self {
-            RegExpAsciiPlan::None | RegExpAsciiPlan::CssNameNoEscape => None,
-            RegExpAsciiPlan::Newline
+            RegExpAsciiPlan::None => None,
+            RegExpAsciiPlan::StartEscapedRun { .. }
+            | RegExpAsciiPlan::Newline
             | RegExpAsciiPlan::FullClass { .. }
             | RegExpAsciiPlan::FullLiteralClass { .. } => match self.find_next_checked(hay, pos, sticky) {
                 AsciiPlanMatch::Found(st, en) => Some((st, en)),
@@ -11343,7 +11491,8 @@ impl RegExpAsciiPlan {
                 match b {
                     b'[' => in_class = true,
                     b'(' => depth += 1,
-                    b')' => depth = depth.saturating_sub(1),
+                    // A search inside a group must stop at its closing ')'.
+                    b')' => depth = depth.checked_sub(1)?,
                     b'|' if depth == 0 => return Some(i),
                     _ => {}
                 }
@@ -11351,6 +11500,41 @@ impl RegExpAsciiPlan {
             i += 1;
         }
         None
+    }
+
+    /// Recognize `^P?(?:E...|B)+`. P is optional, E is one mandatory
+    /// literal byte, and B is a single atom disjoint from E. The rest of
+    /// the first arm can be arbitrary since seeing E always falls back.
+    fn compile_start_escaped_run(
+        source: &str,
+        ci: bool,
+        dot_all: bool,
+        unicode: bool,
+    ) -> Option<Self> {
+        let token = source.strip_prefix('^')?.strip_suffix(")+")?;
+        let (prefix, arms) = if let Some(arms) = token.strip_prefix("(?:") {
+            ([0, 0], arms)
+        } else {
+            let (first, next) = Self::parse_single_atom(token, 0, ci, dot_all, unicode)?;
+            (first.to_lut(ci), token[next..].strip_prefix("?(?:")?)
+        };
+        let (AsciiPiece::Byte(escape), next) =
+            Self::parse_single_atom(arms, 0, ci, dot_all, unicode)?
+        else {
+            return None;
+        };
+        if (ci && escape.is_ascii_alphabetic())
+            || matches!(arms.as_bytes().get(next), Some(b'?' | b'*' | b'+' | b'{'))
+        {
+            return None;
+        }
+        let pipe = Self::find_top_level_pipe(arms.as_bytes())?;
+        let (atom, end) = Self::parse_single_atom(arms, pipe + 1, ci, dot_all, unicode)?;
+        let body = atom.to_lut(ci);
+        if end != arms.len() || Self::lut_has(body, escape) {
+            return None;
+        }
+        Some(Self::StartEscapedRun { prefix, escape, body })
     }
 
     fn compile_det_seq(
@@ -11707,14 +11891,10 @@ impl RegExpAsciiPlan {
         if source == r"\r?\n|\r" || source == r"\r\n|\n|\r" {
             return Some(RegExpAsciiPlan::Newline);
         }
-        //    - `css-what` `reName` (`/^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+/`):
-        //      deterministic on ASCII without `\` (15k calls/doc in defuddle).
-        if !multiline
-            && !ci
-            && (source == r"^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+"
-                || source == "^[^#\\\\]?(?:\\\\(?:[\\da-f]{1,6}\\s?|.)|[\\w\u{00B0}-\u{FFFF}-])+")
-        {
-            return Some(RegExpAsciiPlan::CssNameNoEscape);
+        if !multiline && bytes[0] == b'^' && source.ends_with(")+") {
+            if let Some(plan) = Self::compile_start_escaped_run(source, ci, dot_all, unicode) {
+                return Some(plan);
+            }
         }
 
         // 1. Check `^C+|C+$` (TrimBoth) when !multiline.
@@ -12023,6 +12203,8 @@ pub enum RegExpAsciiPrefilter {
     MustContainByte(u8),
     /// Every match at/after `pos` MUST contain this exact byte somewhere in `hay[pos..]`.
     MustContainAnywhere(u8),
+    /// A required captured byte class immediately precedes a literal.
+    ClassBeforeByte([u64; 2], u8),
     /// Every match at/after `pos` MUST contain `lo` or `hi` somewhere in `hay[pos..]`.
     MustContainAnywhereCi(u8, u8),
     /// Every match at/after `pos` MUST contain this multi-byte literal somewhere in `hay[pos..]`.
@@ -12046,6 +12228,77 @@ env_off_switch! {
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
+env_off_switch! {
+    /// Limit the preceding-byte filter to a single captured atom.
+    fn regex_capture_prefix_enabled() = "ZIPP_NO_REGEX_CAPTURE_PREFIX"
+}
+
+#[cfg(all(not(feature = "safe-sandbox"), target_arch = "x86_64"))]
+env_off_switch! {
+    /// Probe both ends of a short regex subject in registers.
+    fn regex_short_probe_enabled() = "ZIPP_NO_REGEX_SHORT_PROBE"
+}
+
+#[cfg(all(not(feature = "safe-sandbox"), target_arch = "x86_64"))]
+env_off_switch! {
+    /// Use bounded SIMD for the ranges outside the two-window short probe.
+    fn regex_byte_miss_enabled() = "ZIPP_NO_REGEX_BYTE_MISS"
+}
+
+/// Multiple expressions often probe the same short string. Keep mandatory
+/// byte tests inline, using one branch per pair of vectors on a miss. Return
+/// the first offset as well, so a successful literal search never rescans.
+#[cfg(not(feature = "safe-sandbox"))]
+#[inline(always)]
+pub(crate) fn regex_find_byte(byte: u8, hay: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if (8..=256).contains(&hay.len())
+        && if (16..=32).contains(&hay.len()) {
+            regex_short_probe_enabled()
+        } else {
+            regex_byte_miss_enabled()
+        }
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: x86-64 guarantees SSE2. Below 16 bytes, both overlapping
+        // eight-byte loads fit. Otherwise each full pair covers 32 bytes,
+        // and the last two loads are inside the original slice. A final
+        // overlap can only revisit bytes already proved not to match.
+        unsafe {
+            let p = hay.as_ptr();
+            let b = _mm_set1_epi8(byte as i8);
+            if hay.len() < 16 {
+                let tail = hay.len() - 8;
+                let pair = _mm_unpacklo_epi64(
+                    _mm_loadl_epi64(p.cast()),
+                    _mm_loadl_epi64(p.add(tail).cast()),
+                );
+                let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(pair, b)) as u32;
+                let hits = (mask & 255) | ((mask >> 8) << tail);
+                return (hits != 0).then(|| hits.trailing_zeros() as usize);
+            }
+            let eq = |i: usize| _mm_cmpeq_epi8(_mm_loadu_si128(p.add(i).cast()), b);
+            let mut pos = 0;
+            while hay.len() - pos > 32 {
+                let lo = eq(pos);
+                let hi = eq(pos + 16);
+                if _mm_movemask_epi8(_mm_or_si128(lo, hi)) != 0 {
+                    let hits = _mm_movemask_epi8(lo) as u32 | ((_mm_movemask_epi8(hi) as u32) << 16);
+                    return Some(pos + hits.trailing_zeros() as usize);
+                }
+                pos += 32;
+            }
+            let tail = hay.len() - 16;
+            let head = pos.min(tail);
+            let hits = _mm_movemask_epi8(eq(head)) as u32
+                | ((_mm_movemask_epi8(eq(tail)) as u32) << (tail - head));
+            return (hits != 0).then(|| head + hits.trailing_zeros() as usize);
+        }
+    }
+    memchr::memchr(byte, hay)
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
 impl RegExpAsciiPrefilter {
     #[inline]
     pub fn may_match(&self, hay: &[u8], pos: usize, sticky: bool) -> bool {
@@ -12057,11 +12310,28 @@ impl RegExpAsciiPrefilter {
                 } else if sticky {
                     hay[pos] == *b
                 } else {
-                    memchr::memchr(*b, &hay[pos..]).is_some()
+                    regex_find_byte(*b, &hay[pos..]).is_some()
                 }
             }
             RegExpAsciiPrefilter::MustContainAnywhere(b) => {
-                pos < hay.len() && memchr::memchr(*b, &hay[pos..]).is_some()
+                pos < hay.len() && regex_find_byte(*b, &hay[pos..]).is_some()
+            }
+            Self::ClassBeforeByte(lut, b) => {
+                // A positive probe still goes through the normal executor
+                // to check the whole expression and construct the captures.
+                let Some(mut rest) = hay.get(pos..) else { return false };
+                // Bound repeated searches on very common delimiters.
+                for _ in 0..4 {
+                    if rest.len() < 2 {
+                        return false;
+                    }
+                    let Some(i) = regex_find_byte(*b, &rest[1..]) else { return false };
+                    if RegExpAsciiPlan::lut_has(*lut, rest[i]) {
+                        return true;
+                    }
+                    rest = &rest[i + 1..];
+                }
+                true
             }
             RegExpAsciiPrefilter::MustContainAnywhereCi(lo, hi) => {
                 pos < hay.len() && memchr::memchr2(*lo, *hi, &hay[pos..]).is_some()
@@ -12385,6 +12655,57 @@ impl RegExpAsciiPrefilter {
         ))
     }
 
+    /// Find possible final bytes of a required capture before a literal.
+    /// For example, `([A-Z][ \t]*):` needs a capital or whitespace before
+    /// the colon. The executor still checks the full prefix and captures.
+    fn class_before_byte(source: &str, unicode: bool) -> Option<Self> {
+        let bytes = source.as_bytes();
+        let inner = source.strip_prefix('(')?;
+        let wrapped = inner.starts_with("(?:");
+        let i = if wrapped { 4 } else { 1 };
+        let (first, end) = RegExpAsciiPlan::parse_single_atom(source, i, false, false, unicode)?;
+        let (min, _, mut end) = Self::skip_quant_min(bytes, end)?;
+        let close = if wrapped { "))" } else { ")" };
+        if min == 0 {
+            return None;
+        }
+        let mut last = first.to_lut(false);
+        if bytes.get(end) == Some(&b'[') && regex_capture_prefix_enabled() && source.is_ascii() {
+            let (tail, next) = RegExpAsciiPlan::parse_class(source, end, false, unicode)?;
+            let (min, _, next) = Self::skip_quant_min(bytes, next)?;
+            // A nullable tail may contribute no bytes. Include both sets
+            // even if its maximum is zero: a false positive just falls back.
+            last = if min == 0 {
+                [last[0] | tail[0], last[1] | tail[1]]
+            } else {
+                tail
+            };
+            end = next;
+            // A final non-capturing group such as (?:\d+) can determine
+            // the adjacent byte alone. Require one non-nullable atom and
+            // an immediate close. No alternatives or group quantifiers.
+            if bytes[end..].starts_with(b"(?:") {
+                let (atom, next) = RegExpAsciiPlan::parse_single_atom(
+                    source, end + 3, false, false, unicode,
+                )?;
+                let (min, _, next) = Self::skip_quant_min(bytes, next)?;
+                if min == 0 || bytes.get(next) != Some(&b')') {
+                    return None;
+                }
+                last = atom.to_lut(false);
+                end = next + 1;
+            }
+        }
+        if !bytes[end..].starts_with(close.as_bytes()) {
+            return None;
+        }
+        let (AsciiPiece::Byte(b), end) = RegExpAsciiPlan::parse_single_atom(
+            source, end + close.len(), false, false, unicode,
+        )? else { return None };
+        let (min, _, _) = Self::skip_quant_min(bytes, end)?;
+        (min != 0).then_some(Self::ClassBeforeByte(last, b))
+    }
+
     pub fn compile(source: &str, flags: &str) -> Self {
         if flags.contains('v') || source.is_empty() {
             return RegExpAsciiPrefilter::None;
@@ -12403,6 +12724,11 @@ impl RegExpAsciiPrefilter {
         let multiline = flags.contains('m');
         let dot_all = flags.contains('s');
         let unicode = flags.contains('u');
+        if !ci && !dot_all && regex_prefilter_scan_enabled() {
+            if let Some(filter) = Self::class_before_byte(source, unicode) {
+                return filter;
+            }
+        }
         // Case A: non-multiline `^` anchored required literal prefix (allowing one
         // non-optional outer `(...)` / `(?:...)` group with no depth-1 `|`).
         if !multiline && bytes[0] == b'^' && bytes.len() > 1 {
@@ -14394,7 +14720,7 @@ pub struct Heap {
     /// wholesale (JSON.parse's tree, String.prototype.split's parts). A depth,
     /// not a bool: scopes nest. Stays 0 (and the mechanism inert) under
     /// `ZIPP_NO_PRETENURE=1` or when the nursery is dark.
-    pretenure: u32,
+    pub(crate) pretenure: u32,
     /// Latched absence of `ZIPP_NO_PRETENURE` — the escape hatch that keeps
     /// the nursery trial one-binary.
     pretenure_on: bool,
@@ -15456,7 +15782,58 @@ impl Heap {
         let mut buf = std::mem::take(&mut rc.buf);
         buf.clear();
         buf.reserve(want);
-        for _ in 0..want {
+        // Only the recycled prefix can skip per-cell allocation checks. As
+        // in ready_closures_refill, reserve before taking free slots so the
+        // batch needs no allocation or safe point between its first and last
+        // writes. Keep pop order and the original batch growth policy.
+        let recycled = if self.thin_alloc && ready_batch_fast_enabled() && ready_cell_batch_enabled() {
+            want.min(self.free.len())
+        } else {
+            0
+        };
+        if recycled != 0 {
+            let nursery = self.nursery;
+            // Charge the first slot before the footprint check, as on the
+            // single-slot path. The remaining charge precedes any fallback
+            // allocation and the return to the next GC safe point.
+            self.reuse_slot_begin();
+            if nursery {
+                self.young.reserve(recycled);
+            }
+            let end = self.free.len();
+            let start = end - recycled;
+            for k in (start..end).rev() {
+                if k >= start + 8 {
+                    let ahead = self.free[k - 8] as usize;
+                    prefetch_line(self.objs.as_ptr().wrapping_add(ahead));
+                    prefetch_line(self.versions.as_ptr().wrapping_add(ahead));
+                    prefetch_line(self.cell_vals_mirror.as_ptr().wrapping_add(ahead));
+                    if nursery {
+                        prefetch_line(self.gen.as_ptr().wrapping_add(ahead));
+                    }
+                }
+                let idx = self.free[k];
+                let i = idx as usize;
+                #[cfg(feature = "jit")]
+                debug_assert_eq!(self.hot_mirror[i], HotMirror::CLEAR);
+                self.reuse_slot_write(idx, HeapObj::Cell);
+                // The entry guards exclude oracle and pretenured allocations.
+                // A cell can contain a heap reference, so it is never a leaf.
+                self.version_reuse(idx);
+                if nursery {
+                    self.gen[i] = GEN_YOUNG;
+                    self.young.push(idx);
+                }
+                self.cell_vals_mirror[i] = Value::UNDEFINED.bits();
+                buf.push(idx);
+            }
+            self.free.truncate(start);
+            self.live += recycled - 1;
+            if self.live >= self.gc_threshold {
+                self.set_gc_requested(true);
+            }
+        }
+        for _ in recycled..want {
             let idx = self.alloc_cell_new(Value::UNDEFINED);
             buf.push(idx);
         }
@@ -15706,6 +16083,21 @@ impl Heap {
             #[cfg(not(feature = "jit"))]
             no_hot_mirror(),
         )
+    }
+
+    /// Warm the next array slot while scanning a prospective short result.
+    /// This is only a hint. A scan can decline or allocate a larger array.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn prefetch_ready_array(&self) {
+        let ra = &self.ready_arrays;
+        if ra.next != ra.end {
+            let pos = (ra.next - ra.start) / std::mem::size_of::<u32>();
+            if let Some(&idx) = ra.buf.get(pos) {
+                self.prefetch_slot(idx);
+                prefetch_line(self.arr_mirror.as_ptr().wrapping_add(idx as usize));
+            }
+        }
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
@@ -16682,33 +17074,182 @@ impl Heap {
         self.alloc_array_settled(buf)
     }
 
-    /// Fast in-place `{ ...src }` copy into an empty plain target object `dst`,
+    /// Fast in-place `{ ...src }` copy into a plain target object `dst`,
     /// keeping `dst` on `ValStore::Slab` (zero `Vec::to_vec` malloc when `n` fits
     /// a slab class) and preserving `PropKeys::Planned` and shape.
+    /// The caller has checked `ic_obj_ok(dst)` so the settled copy can publish
+    /// its mirror immediately. For a nonempty target, `extend` must resolve the
+    /// shape and its borrowed plan via append-only transitions from that target.
     /// Returns `true` if handled, `false` to fall back to `spread_copy` / general path.
     #[cfg(not(feature = "safe-sandbox"))]
-    pub(crate) fn spread_copy_into_empty(&mut self, dst: u32, src: u32) -> bool {
+    pub(crate) fn spread_copy_into_plain(
+        &mut self,
+        dst: u32,
+        src: u32,
+        extend: impl Fn(u32, &[String]) -> Option<(u32, PlanHandle)>,
+    ) -> bool {
         if dst == src || !self.thin_alloc {
             return false;
         }
+        if small_spread_enabled() && self.try_small_spread(dst, src, extend) {
+            return true;
+        }
+        self.spread_copy_slab(dst, src)
+    }
+
+    /// For a young literal, reuse its existing cell and keep inline appends
+    /// available for the next property. Both INLINE_ADD flags prove borrowed
+    /// plans, default data, no holes or element keys, and slab storage.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn try_small_spread(
+        &mut self,
+        dst: u32,
+        src: u32,
+        extend: impl Fn(u32, &[String]) -> Option<(u32, PlanHandle)>,
+    ) -> bool {
+        let (di, si) = (dst as usize, src as usize);
+        if self.nursery && self.gen[di] & GEN_STATE == GEN_OLD {
+            return false;
+        }
+        let (target, source) = if di < si {
+            let (left, right) = self.objs.split_at_mut(si);
+            (&mut left[di], &right[0])
+        } else {
+            let (left, right) = self.objs.split_at_mut(di);
+            (&mut right[0], &left[si])
+        };
+        let (HeapObj::Object(tm), HeapObj::Object(sm)) = (target, source) else {
+            return false;
+        };
+        if tm.extra_flags != OBJ_FLAG_INLINE_ADD || sm.extra_flags != OBJ_FLAG_INLINE_ADD
+            || !tm.extensible || tm.class.is_some()
+            || tm.class_proto || tm.is_ctor || sm.is_ctor
+        {
+            return false;
+        }
+        let PropKeys::Planned { all, visible_len: n } = &sm.keys else {
+            return false;
+        };
+        let ValStore::Slab { base, .. } = &tm.vals else {
+            return false;
+        };
+        let old = tm.slot_len();
+        if *n == 0 || *n > VAL_SLAB_CAPS[0] || old > VAL_SLAB_CAPS[0] || all.has_sym_key() {
+            return false;
+        }
+        let contiguous = if old == 0 {
+            // SAFETY: both maps belong to this heap.
+            Some((sm.shape, unsafe { all.copy_in_heap() }))
+        } else if old + *n <= VAL_SLAB_CAPS[0] {
+            let keys = &all.keys()[..*n];
+            extend(tm.shape, keys).filter(|(_, plan)| {
+                plan.is_borrowed() && !plan.has_sym_key() && !plan.has_element_key()
+                    && plan.keys().get(old..) == Some(keys)
+            })
+        } else {
+            None
+        };
+        if let Some((shape, plan)) = contiguous {
+            debug_assert_eq!(&plan.keys()[..old], tm.keys.as_ref());
+            // SAFETY: every slab class has room for these values, the cells are
+            // distinct, and the borrowed plan remains in the same heap. Copy now,
+            // before any following initializer can run code or collect.
+            unsafe {
+                let out = std::ptr::with_exposed_provenance_mut::<Value>(*base);
+                copy_vals_by_word(sm.vals_slice().as_ptr(), out.add(old), *n);
+                tm.fill_borrowed_plan(plan, old + *n, shape);
+            }
+        } else if !spread_merge_enabled() || !Self::merge_small_spread(tm, sm, extend) {
+            return false;
+        }
+        #[cfg(feature = "jit")]
+        if let Some(hot) = object_hot_mirror(tm, tm.shape()) {
+            self.hot_mirror[di] = hot;
+        }
+        self.version_step(dst);
+        true
+    }
+
+    /// Both maps have the small-spread proofs above. An overwritten property
+    /// keeps its slot, and only new names consume append transitions. Resolve
+    /// every destination before writing anything so a miss can replay safely.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(never)]
+    fn merge_small_spread(
+        target: &mut ObjMap,
+        source: &ObjMap,
+        extend: impl Fn(u32, &[String]) -> Option<(u32, PlanHandle)>,
+    ) -> bool {
+        let old = target.slot_len();
+        let mut len = old;
+        let mut slots = [0; VAL_SLAB_CAPS[0]];
+        for (i, key) in source.keys.iter().enumerate() {
+            if let Some(slot) = target.pos(key) {
+                slots[i] = slot;
+            } else if len < slots.len() {
+                slots[i] = len;
+                len += 1;
+            } else {
+                return false;
+            }
+        }
+        if len == old + source.slot_len() {
+            // Disjoint but the original transition probe missed.
+            return false;
+        }
+        let mut shape = target.shape;
+        let mut plan = None;
+        for (&slot, key) in slots.iter().zip(source.keys.iter()) {
+            if slot < old {
+                continue;
+            }
+            let key = std::slice::from_ref(key);
+            let Some((after, next)) = extend(shape, key) else {
+                return false;
+            };
+            if !next.is_borrowed() || next.has_sym_key() || next.has_element_key()
+                || next.keys().get(slot..) != Some(key)
+            {
+                return false;
+            }
+            shape = after;
+            plan = Some(next);
+        }
+        for (&slot, &value) in slots.iter().zip(source.vals_slice()) {
+            if slot < old {
+                target.set_val_at(slot, value);
+            } else {
+                debug_assert_eq!(target.vals_len(), slot);
+                target.vals.push(value);
+            }
+        }
+        if let Some(plan) = plan {
+            // SAFETY: the existing prefix is unchanged, the appends above
+            // fit the smallest slab, and each new key was checked against its
+            // borrowed default-data transition in the same VM.
+            unsafe { target.fill_borrowed_plan(plan, len, shape) };
+        }
+        true
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn spread_copy_slab(&mut self, dst: u32, src: u32) -> bool {
         let (di, si) = (dst as usize, src as usize);
         let n = match (&self.objs[si], &self.objs[di]) {
             (HeapObj::Object(sm), HeapObj::Object(tm))
-                if !sm.is_ctor
+                if tm.is_empty()
+                    && !sm.is_ctor
                     && sm.attrs.is_all_default()
                     && !sm.has_holes()
                     && !sm.has_element_key
                     && !sm.keys.has_sym_key()
-                    && tm.is_empty()
                     && tm.extensible
                     && tm.class.is_none()
                     && !tm.class_proto
                     && !tm.is_ctor =>
             {
-                match &sm.keys {
-                    PropKeys::Planned { visible_len, .. } => *visible_len,
-                    PropKeys::Owned(keys) => keys.len(),
-                }
+                sm.keys.len()
             }
             _ => return false,
         };
@@ -16805,7 +17346,14 @@ impl Heap {
         tm.numeric_index = sm.numeric_index.clone();
         tm.has_element_key = sm.has_element_key;
         tm.extra_flags = sm.extra_flags & OBJ_FLAG_PLANNED_FAILED;
-        self.bump_version(dst);
+        // The target is a settled object. Publish its new shape and storage
+        // directly instead of invalidating them and reloading the object to
+        // refresh the mirror. Keep the normal version and chain guards.
+        #[cfg(feature = "jit")]
+        if let Some(hot) = object_hot_mirror(tm, tm.shape()) {
+            self.hot_mirror[di] = hot;
+        }
+        self.version_step(dst);
         true
     }
 
@@ -16884,13 +17432,22 @@ impl Heap {
     /// heap slot (`self.objs` does not move).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline]
-    pub(crate) fn reseat_str_buf(&mut self, ai: u32, cap: usize, last: bool) -> bool {
+    pub(crate) fn reseat_str_buf(&mut self, ai: u32, cap: usize, last: bool, extra: usize) -> bool {
         if last || cap == 0 {
             return false;
         }
         let need = match self.objs.get(ai as usize) {
             Some(HeapObj::Str(js)) => {
                 let len = js.as_bytes().len();
+                // A single StrConcatChain link estimates two additions at
+                // 12 bytes each, one byte more than inline storage. Skip
+                // the pooled allocation when the actual append fits. A
+                // misclassified chain can still grow normally on later links.
+                if cap == 24 && js.is_inline() && len.saturating_add(extra) <= STR_INLINE_CAP
+                    && short_chain_inline_enabled()
+                {
+                    return false;
+                }
                 len < cap && js.bytes.capacity() < cap
             }
             _ => false,
@@ -17310,6 +17867,41 @@ impl Heap {
         Some(e)
     }
 
+    /// Both refill loops share the shell search. Once it fails, keep the
+    /// fresh slab-cell allocation inline with the rest of the batch.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    fn next_ready_map(
+        &mut self,
+        class: usize,
+        cap: usize,
+        owner_addr: usize,
+        empty: &'static StaticKeyPlan,
+        exhausted: &mut bool,
+    ) -> (Box<ObjMap>, usize) {
+        debug_assert!(self.ready_on);
+        let (shell, base) = if *exhausted {
+            (None, self.val_slab[class].alloc_cell(cap))
+        } else {
+            let pair = self.take_shell_and_slab_cell(class as u8, owner_addr);
+            *exhausted = pair.0.is_none();
+            pair
+        };
+        let vals = ValStore::Slab {
+            base,
+            owner_and_len: owner_addr,
+        };
+        let map = match shell {
+            Some(mut map) => {
+                map.reset_for_ready(vals, None, empty);
+                map
+            }
+            // ready_on requires elided attributes.
+            None => Box::new(ObjMap::new_ready(vals, None, empty, true)),
+        };
+        (map, base)
+    }
+
     /// Make the next batch of ready objects of `class`. The allocating path
     /// makes each, so its accounting, its collection trigger and its growth
     /// are the ordinary ones; `false` when a heap is in a mode that must see
@@ -17339,6 +17931,11 @@ impl Heap {
         buf.reserve(want);
         let empty = empty_key_plan();
         if self.thin_alloc && ready_batch_fast_enabled() {
+            let owner_addr = std::ptr::from_mut(&mut self.val_slab[class]).expose_provenance();
+            // A failed shell search exhausted every bucket. No collection
+            // or object retirement can replenish a bucket during this batch,
+            // even when we run out of free heap slots partway through.
+            let mut exhausted = false;
             let n_free = want.min(self.free.len());
             if n_free > 0 {
                 if footprint_bytes() >= self.footprint_gc_at {
@@ -17348,7 +17945,6 @@ impl Heap {
                 if nursery {
                     self.young.reserve(n_free);
                 }
-                let owner_addr = std::ptr::from_mut(&mut self.val_slab[class]).expose_provenance();
                 let free_end = self.free.len();
                 let free_start = free_end - n_free;
                 let prefetch_maps = ready_map_prefetch_enabled();
@@ -17413,21 +18009,7 @@ impl Heap {
                         }
                         (b, base)
                     } else {
-                        let (shell, vals) = self.take_shell_and_empty_slab(class as u8);
-                        let base = match vals {
-                            ValStore::Slab { base, .. } => base,
-                            ValStore::Vec(_) => {
-                                unreachable!("take_shell_and_empty_slab returns Slab")
-                            }
-                        };
-                        let b = match shell {
-                            Some(mut b) => {
-                                b.reset_for_ready(vals, None, empty);
-                                b
-                            }
-                            None => Box::new(ObjMap::new_ready(vals, None, empty)),
-                        };
-                        (b, base)
+                        self.next_ready_map(class, cap, owner_addr, empty, &mut exhausted)
                     };
                     let map_ptr = std::ptr::from_mut::<ObjMap>(&mut *boxed).expose_provenance();
                     let i = idx as usize;
@@ -17466,13 +18048,15 @@ impl Heap {
                 }
             }
             for _ in n_free..want {
-                let idx = self.alloc_ctor_object_new_with_empty(cap, None, empty);
+                let (boxed, base) =
+                    self.next_ready_map(class, cap, owner_addr, empty, &mut exhausted);
+                let idx = self.alloc_object_settled_thin(boxed, crate::shape::EMPTY);
                 let HeapObj::Object(m) = &mut self.objs[idx as usize] else {
-                    unreachable!("alloc_ctor_object_new made an object")
+                    unreachable!("alloc_object_settled_thin made an object")
                 };
                 buf.push(ReadyObj {
                     map: std::ptr::from_mut::<ObjMap>(&mut **m).expose_provenance(),
-                    vals: m.vals.as_ptr().expose_provenance(),
+                    vals: base,
                     idx,
                 });
             }
@@ -17741,7 +18325,7 @@ impl Heap {
                 b.reset_for_ready(vals, class, empty);
                 b
             }
-            None => Box::new(ObjMap::new_ready(vals, class, empty)),
+            None => Box::new(ObjMap::new_ready(vals, class, empty, attrs_elide_enabled())),
         };
         self.alloc_object_settled_thin(boxed, crate::shape::EMPTY)
     }
@@ -18987,9 +19571,21 @@ impl Heap {
     /// a drop of the placeholder on every `s += t`, half of what a loop of
     /// appends cost.
     pub(crate) fn append_str_slot(&mut self, to: u32, from: u32) -> bool {
+        if let Some((js, vs)) = self.str_pair_mut(to, from) {
+            js.push_js(vs);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Borrow different flat strings together, including when the source's
+    /// bytes reside directly inside its heap slot.
+    #[inline]
+    pub(crate) fn str_pair_mut(&mut self, to: u32, from: u32) -> Option<(&mut JsStr, &JsStr)> {
         let (to, from) = (to as usize, from as usize);
         if to == from || to >= self.objs.len() || from >= self.objs.len() {
-            return false;
+            return None;
         }
         let (dst, src) = if to < from {
             let (lo, hi) = self.objs.split_at_mut(from);
@@ -18999,11 +19595,8 @@ impl Heap {
             (&mut hi[0], &lo[from])
         };
         match (dst, src) {
-            (HeapObj::Str(js), HeapObj::Str(vs)) => {
-                js.push_js(vs);
-                true
-            }
-            _ => false,
+            (HeapObj::Str(js), HeapObj::Str(vs)) => Some((js, vs)),
+            _ => None,
         }
     }
 
@@ -20021,9 +20614,16 @@ impl Heap {
         let (slot_ahead, map_ahead) = if tune_pf {
             (12, 6)
         } else if prefetch_maps {
-            // Give the independent slot load 24 iterations before chasing
-            // its map pointer, then allow 16 for that second cache miss.
-            (40, 16)
+            // Large young logs can scatter both the slot tag and the boxed
+            // map across many pages. Double the lead for both reads, giving
+            // the slot 48 iterations before chasing its pointer, then the
+            // map another 32 before ready_reset. Keep the same hints and
+            // sweep order, and the shorter lead on small collections.
+            #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            let wide = log.len() >= NURSERY_YOUNG_BUDGET && sweep_pipeline_enabled();
+            #[cfg(any(not(target_arch = "x86_64"), feature = "safe-sandbox"))]
+            let wide = false;
+            if wide { (80, 32) } else { (40, 16) }
         } else {
             (20, 8)
         };
@@ -20144,17 +20744,6 @@ impl Heap {
             if !alive {
                 #[cfg(not(feature = "safe-sandbox"))]
                 {
-                    if kept >= ready_cap {
-                        ready_obj_mask = 0;
-                        ready_cell_want = 0;
-                        ready_clo_want = 0;
-                        ready_func_want = 0;
-                        ready_arr_want = 0;
-                        #[cfg(feature = "python")]
-                        {
-                            ready_attrs_want = 0;
-                        }
-                    }
                     let res = self.sweep_dead_young_slot(
                         idx,
                         accounting,
@@ -20176,6 +20765,20 @@ impl Heap {
                     if res == 2 {
                         log[kept] = idx;
                         kept += 1;
+                        // Only a recycled slot consumes the shared budget.
+                        // prepare() already caps each demand at that budget,
+                        // so a zero budget starts with every window closed.
+                        if kept == ready_cap {
+                            ready_obj_mask = 0;
+                            ready_cell_want = 0;
+                            ready_clo_want = 0;
+                            ready_func_want = 0;
+                            ready_arr_want = 0;
+                            #[cfg(feature = "python")]
+                            {
+                                ready_attrs_want = 0;
+                            }
+                        }
                     } else if res == 1 {
                         swept_class = true;
                     }
@@ -20597,6 +21200,14 @@ impl Heap {
             return self.gen_nonyoung_marks();
         }
         let mut marks = std::mem::take(&mut self.nonyoung_cache);
+        // With many recycled slots the young log scatters writes across
+        // most cache lines. A contiguous generation scan can vectorize
+        // and reuse the same allocation. Keep sparse minors O(young).
+        if self.young.len() >= self.gen.len().div_ceil(8) {
+            marks.clear();
+            marks.extend(self.gen.iter().map(|&g| g & GEN_STATE != GEN_YOUNG));
+            return marks;
+        }
         marks.resize(self.gen.len(), true);
         for &i in &self.young {
             marks[i as usize] = false;
@@ -22444,6 +23055,18 @@ impl Heap {
         m.vals.strip_slab();
     }
 
+    /// An object literal can overwrite a default data property copied by
+    /// spread. The key, attributes, and value storage stay put, so preserve
+    /// the mirror while still advancing the version and prototype guards.
+    #[inline]
+    pub(crate) fn init_overwrite_version(&mut self, idx: u32) {
+        if init_overwrite_mirror_enabled() {
+            self.version_step(idx);
+        } else {
+            self.bump_version(idx);
+        }
+    }
+
     /// Bump object `idx`'s version (call after a key-add reallocates its `vals`).
     ///
     /// The counter is `u32`. A false inline-cache hit would require it to wrap
@@ -22902,6 +23525,8 @@ impl Heap {
         if let Some(table) = &self.ascii_pieces {
             let (idx, version) = table[slot];
             if self.versions.get(idx as usize).is_some_and(|v| v.get() == version)
+                // A pretenured split result can be born old without a barrier.
+                && (!self.is_pretenuring() || !self.is_young(idx))
                 && matches!(self.objs.get(idx as usize), Some(HeapObj::Str(s)) if s.as_bytes() == bytes)
             {
                 return Ok(idx);
@@ -23262,6 +23887,19 @@ impl Heap {
                 return node;
             }
         }
+        // A nonempty rope has no payload or mirror. Keep both children
+        // traceable by stamping the slot as a non-leaf, unlike a flat Str.
+        #[cfg(not(feature = "safe-sandbox"))]
+        if self.thin_alloc && !self.payload_accounting_enabled() && ALLOCATOR_REPORTS.load(Ordering::Relaxed) {
+            if let Some(idx) = self.pop_free() {
+                #[cfg(feature = "jit")]
+                debug_assert_eq!(self.hot_mirror[idx as usize], HotMirror::CLEAR);
+                self.reuse_slot_begin();
+                self.reuse_slot_write(idx, HeapObj::Cons { left, right, len });
+                self.reuse_slot_stamp(idx);
+                return idx;
+            }
+        }
         self.alloc(HeapObj::Cons { left, right, len })
     }
 
@@ -23394,15 +24032,108 @@ impl Heap {
         self.alloc_str_settled_packed_ascii_known(js, packed, slot)
     }
 
-    /// Extend a packed ASCII prefix by one byte without allocating on a hit.
+    /// Extend a packed ASCII prefix without allocating on a hit. The
+    /// suffix's own inline tag, if present, shifts out of the word.
     #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-    #[inline]
-    fn append_packed_ascii(&mut self, prefix: u64, len: usize, byte: u32) -> u32 {
-        debug_assert!(byte < 128 && (1..8).contains(&len));
-        let packed = prefix | (u64::from(byte) << (len * 8));
-        match self.packed_ascii_word_probe(packed, len + 1) {
+    #[inline(always)]
+    fn append_packed_ascii(&mut self, prefix: u64, len: usize, suffix: u64, total: usize) -> u32 {
+        debug_assert!(0 < len && len < total && total <= 8);
+        let packed = prefix | (suffix << (len * 8));
+        match self.packed_ascii_word_probe(packed, total) {
             Ok(idx) => idx,
-            Err((_, slot)) => self.alloc_packed_ascii_word(packed, len + 1, slot),
+            Err((_, slot)) => self.alloc_packed_ascii_word(packed, total, slot),
+        }
+    }
+
+    /// A guarded field append can keep growing the same accumulator even
+    /// when the suffix is a whole token. Keep existing ropes intact and
+    /// stop copying a flat prefix once it outgrows inline storage.
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn try_concat_field_strings(&mut self, left: u32, right: u32) -> Option<u32> {
+        let small_cons = small_cons_concat_enabled();
+        if small_cons && field_rope_append_enabled() {
+            // A rope has no packed prefix. Read its length directly and keep
+            // both children immutable, including when they share a subtree.
+            if let HeapObj::Cons { len, .. } = *self.get_for_ic(left) {
+                if len != 0 {
+                    let suffix = if right < INTERN_EMPTY {
+                        1 // pinned ASCII
+                    } else {
+                        match self.get_for_ic(right) {
+                            HeapObj::Str(s) => s.units(),
+                            HeapObj::Cons { len, .. } => *len,
+                            _ => return None,
+                        }
+                    };
+                    if suffix == 0 {
+                        return Some(left);
+                    }
+                    let total = len.checked_add(suffix)?;
+                    if total > crate::vm::MAX_STRING_UNITS {
+                        return None;
+                    }
+                    return Some(self.alloc_cons(left, right, total));
+                }
+            }
+        }
+        self.concat_field_fallback(left, right, small_cons)
+    }
+
+    // Keep the packed word probe and flat-string allocation off the rope path.
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[inline(never)]
+    fn concat_field_fallback(&mut self, left: u32, right: u32, small_cons: bool) -> Option<u32> {
+        let limit = if small_cons { STR_INLINE_CAP } else { crate::vm::SMALL_CONCAT_FLAT_UNITS };
+        if let Some(idx) = self.try_concat_flat_wellformed(
+            left, right, limit, crate::vm::MAX_STRING_UNITS, true,
+        ) {
+            return Some(idx);
+        }
+        // Small flat pairs with lone surrogates need WTF-8 seam repair.
+        // With small ropes disabled, a rope input can also reach here.
+        let llen = self.str_units(left)?;
+        let rlen = self.str_units(right)?;
+        let total = llen.checked_add(rlen)?;
+        if total > crate::vm::MAX_STRING_UNITS {
+            return None;
+        }
+        if total <= limit || llen == 0 || rlen == 0 {
+            Some(self.alloc_concat_flat(left, right, total))
+        } else {
+            Some(self.alloc_cons(left, right, total))
+        }
+    }
+
+    /// Extend a rope by a pinned ASCII character without falling back to
+    /// the general string helper. A character run can already be a rope
+    /// below the normal flat-string cutoff.
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn try_concat_d3_strings(&mut self, left: u32, right: u32) -> Option<u32> {
+        if right < INTERN_EMPTY && left > INTERN_PINNED_END && !self.is_flat_str_mirror(left as usize) {
+            return self.try_append_ascii_to_rope(left, right);
+        }
+        self.try_concat_flat_wellformed(
+            left, right, crate::vm::SMALL_CONCAT_FLAT_UNITS, crate::vm::MAX_STRING_UNITS, true,
+        )
+    }
+
+    /// A failed flat-string mirror check still allows a rope, an empty
+    /// string, or a non-string. Only the pinned ASCII suffix is known.
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn try_append_ascii_to_rope(&mut self, left: u32, right: u32) -> Option<u32> {
+        debug_assert!(right < INTERN_EMPTY);
+        match *self.get_for_ic(left) {
+            HeapObj::Cons { len, .. }
+                if len != 0 && len < crate::vm::MAX_STRING_UNITS
+                    && (len >= crate::vm::SMALL_CONCAT_FLAT_UNITS || small_cons_concat_enabled()) =>
+            {
+                Some(self.alloc_cons(left, right, len + 1))
+            }
+            HeapObj::Str(ref s) if s.units() == 0 => Some(right),
+            _ => None,
         }
     }
 
@@ -23410,7 +24141,7 @@ impl Heap {
     /// flat well-formed `HeapObj::Str`s within `max_units` (the dominant case in
     /// `jit_concat` / `add_values`). Returns `None` for ropes, non-strings,
     /// lone-surrogate strings, or overflow past `max_units`.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn try_concat_flat_wellformed(
         &mut self,
         left: u32,
@@ -23429,7 +24160,7 @@ impl Heap {
                 );
             }
             #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-            return Some(self.append_packed_ascii(STR_MIRROR_INLINE_BIT | u64::from(left), 1, right));
+            return Some(self.append_packed_ascii(STR_MIRROR_INLINE_BIT | u64::from(left), 1, u64::from(right), 2));
             #[cfg(not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))))]
             return Some(
                 self.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(&[b0, b1])),
@@ -23442,10 +24173,24 @@ impl Heap {
             if prefix & STR_MIRROR_INLINE_BIT != 0 && self.hot_mirror[i].fid == FID_MIRROR_STR {
                 let len = self.this_mirror[i] as usize;
                 if (1..8).contains(&len) && len < max_units {
-                    return Some(self.append_packed_ascii(prefix, len, right));
+                    return Some(self.append_packed_ascii(prefix, len, u64::from(right), len + 1));
                 }
             }
         }
+        self.concat_flat_or_rope(left, right, small_limit, max_units, allow_empty_identity)
+    }
+
+    // Keep the general path's frame and allocation branches out of the
+    // common packed-prefix + ASCII-character hit in the JIT helpers.
+    #[inline(never)]
+    fn concat_flat_or_rope(
+        &mut self,
+        left: u32,
+        right: u32,
+        small_limit: usize,
+        max_units: usize,
+        allow_empty_identity: bool,
+    ) -> Option<u32> {
         let small_cons = small_cons_concat_enabled();
         match (&self.objs[left as usize], &self.objs[right as usize]) {
             (HeapObj::Str(l), HeapObj::Str(r)) => {
@@ -23474,6 +24219,15 @@ impl Heap {
                 }
                 if units == 0 {
                     return Some(INTERN_EMPTY);
+                }
+                // A small pair can start an incremental token even when
+                // neither input has been pinned for a JIT string read.
+                // The interpreter's builder path needs a fresh result.
+                #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                if allow_empty_identity && units <= 8 && llen != 0 && rlen != 0 && l.is_ascii() && r.is_ascii() {
+                    let prefix = Self::pack_ascii_le8(l.as_bytes());
+                    let suffix = Self::pack_ascii_le8(r.as_bytes());
+                    return Some(self.append_packed_ascii(prefix, llen, suffix, units));
                 }
                 let char_acc = if crate::vm::concat_chain_small_flat_enabled() {
                     // Single Unicode code point (BMP char or non-ASCII surrogate pair):
@@ -24666,6 +25420,81 @@ mod tests {
 
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     #[test]
+    fn field_concat_preserves_utf16_seams_and_input_aliases() {
+        let mut heap = Heap::new();
+        let high = heap.alloc_js(JsStr::from_code_point(0xd83d));
+        let low = heap.alloc_js(JsStr::from_code_point(0xde00));
+        let head = heap.alloc_cons(u32::from(b'a'), high, 2);
+        let tail = heap.alloc_cons(low, u32::from(b'b'), 2);
+        for (left, right, text) in [
+            (high, low, "\u{1f600}"),
+            (head, low, "a\u{1f600}"),
+            (high, tail, "\u{1f600}b"),
+            (head, tail, "a\u{1f600}b"),
+        ] {
+            let joined = heap.try_concat_field_strings(left, right).unwrap();
+            assert_eq!(heap.str_units(joined), Some(text.encode_utf16().count()));
+            let mut bytes = Vec::new();
+            heap.write_wtf8(joined, &mut bytes);
+            assert_eq!(bytes, text.as_bytes());
+        }
+        assert_eq!(heap.str_units(head), Some(2));
+        assert_eq!(heap.str_units(tail), Some(2));
+        let empty = heap.try_concat_field_strings(INTERN_EMPTY, high).unwrap();
+        assert_eq!(heap.str_units(empty), Some(1));
+        assert!(empty != high || matches!(heap.get(high), HeapObj::Str(s) if s.frozen()));
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn field_concat_declines_non_strings_and_overflow() {
+        let mut heap = Heap::new();
+        let unit = u32::from(b'x');
+        let array = heap.alloc_array_settled(vec![]);
+        assert_eq!(heap.try_concat_field_strings(unit, array), None);
+        assert_eq!(heap.try_concat_field_strings(array, unit), None);
+        let rope = heap.alloc_cons(unit, unit, 2);
+        assert_eq!(heap.try_concat_field_strings(rope, array), None);
+        let unchanged = heap.try_concat_field_strings(rope, INTERN_EMPTY).unwrap();
+        assert_eq!(heap.str_units(unchanged), Some(2));
+        if small_cons_concat_enabled() {
+            assert_eq!(unchanged, rope);
+        }
+
+        // Share subtrees so testing the length limit takes logarithmic space.
+        let mut text = unit;
+        let mut len = 1;
+        while len < crate::vm::MAX_STRING_UNITS / 2 {
+            len *= 2;
+            text = heap.alloc_cons(text, text, len);
+        }
+        let full = heap.try_concat_field_strings(text, text).unwrap();
+        assert_eq!(heap.str_units(full), Some(crate::vm::MAX_STRING_UNITS));
+        assert_eq!(heap.try_concat_field_strings(full, unit), None);
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn d3_ascii_append_extends_short_and_long_ropes() {
+        let mut heap = Heap::new();
+        let unit = u32::from(b'x');
+        assert_eq!(heap.try_append_ascii_to_rope(INTERN_EMPTY, 0), Some(0));
+        let array = heap.alloc_array_settled(vec![]);
+        assert_eq!(heap.try_append_ascii_to_rope(array, unit), None);
+        let short = heap.alloc_cons(unit, unit, 2);
+        let extended = heap.try_concat_d3_strings(short, unit);
+        assert_eq!(extended.map(|i| heap.str_units(i).unwrap()), small_cons_concat_enabled().then_some(3));
+        let n = crate::vm::SMALL_CONCAT_FLAT_UNITS;
+        let piece = heap.alloc_js(JsStr::from_ascii_slice(&vec![b'a'; n]));
+        let rope = heap.alloc_cons(piece, unit, n + 1);
+        let next = heap.try_concat_d3_strings(rope, 0).unwrap();
+        assert_eq!(heap.str_units(rope), Some(n + 1));
+        assert_eq!(heap.str_units(next), Some(n + 2));
+        assert!(matches!(heap.get(next), HeapObj::Cons { left, right: 0, .. } if *left == rope));
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
     fn packed_ascii_append_checks_length_tag_and_operand_kind() {
         let mut heap = Heap::new();
         let text = b"ab\0de\0g\x7fx";
@@ -24690,6 +25519,50 @@ mod tests {
 
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     #[test]
+    fn short_flat_pairs_reuse_only_matching_frozen_ascii() {
+        let mut heap = Heap::new();
+        let text = b"a\0bcde\x7f\0";
+        for cut in 1..text.len() {
+            let left = heap.alloc_str_settled(JsStr::from_ascii_slice(&text[..cut]));
+            let right = heap.alloc_str_settled(JsStr::from_ascii_slice(&text[cut..]));
+            assert_eq!(heap.try_concat_flat_wellformed(left, right, 256, 7, true), None);
+            let idx = heap.try_concat_flat_wellformed(left, right, 256, 8, true).unwrap();
+            assert!(matches!(heap.get(idx), HeapObj::Str(s) if s.as_bytes() == text && s.frozen()));
+            assert_eq!(heap.try_concat_flat_wellformed(left, right, 256, 8, true), Some(idx));
+            assert_eq!(heap.packed_ascii_hit(text), Some(idx));
+            assert_eq!(heap.packed_ascii_hit(&text[..7]), None);
+            let fresh = heap.try_concat_flat_wellformed(left, right, 256, 8, false).unwrap();
+            assert_ne!(idx, fresh);
+            assert!(matches!(heap.get(fresh), HeapObj::Str(s) if s.as_bytes() == text && !s.frozen()));
+        }
+        let non_ascii = heap.alloc_str("é".into());
+        let joined = heap.try_concat_flat_wellformed(non_ascii, 97, 256, 2, true).unwrap();
+        assert!(matches!(heap.get(joined), HeapObj::Str(s) if s.as_bytes() == "éa".as_bytes()));
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn recycled_rope_clears_the_old_packed_identity_and_traces_children() {
+        let mut heap = Heap::new();
+        let left = heap.alloc_str("abc".into());
+        let right = heap.alloc_str("def".into());
+        let dead = heap.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(b"old"));
+        let version = heap.version_of(dead);
+        heap.free_slot(dead);
+        heap.set_nursery(true);
+        let rope = heap.alloc_cons(left, right, 6);
+        assert_eq!(rope, dead);
+        assert_ne!(heap.version_of(rope), version);
+        assert_eq!(heap.packed_ascii_hit(b"old"), None);
+        assert_eq!(heap.hot_mirror[rope as usize], HotMirror::CLEAR);
+        assert_eq!(heap.gen[rope as usize], GEN_YOUNG);
+        assert_eq!(heap.young.last(), Some(&rope));
+        heap.flatten(rope);
+        assert!(matches!(heap.get(rope), HeapObj::Str(s) if s.as_bytes() == b"abcdef" && s.frozen()));
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
     fn short_ascii_results_share_only_identical_live_strings() {
         let mut heap = Heap::new();
         let key = b"first123Aend45678";
@@ -24706,6 +25579,26 @@ mod tests {
         let reused = heap.alloc_js(JsStr::from_ascii_slice(same_hash));
         assert_eq!(reused, other);
         assert_ne!(heap.alloc_short_ascii_result(same_hash), reused);
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn pretenured_ascii_pieces_reject_young_results() {
+        let mut heap = Heap::new();
+        heap.set_nursery(true);
+        heap.pretenure_on = true;
+        let young = heap.alloc_short_ascii_result(b"abcdefghi");
+        assert!(heap.is_young(young));
+        heap.pretenure_begin();
+        let old = heap.alloc_short_ascii_result(b"abcdefghi");
+        let repeated = heap.alloc_short_ascii_result(b"abcdefghi");
+        heap.pretenure_end();
+        assert_ne!(old, young);
+        assert!(!heap.is_young(old));
+        assert!(!heap.is_young(repeated));
+        if ascii_piece_memo_enabled() && !heap.payload_accounting_enabled() {
+            assert_eq!(repeated, old);
+        }
     }
 
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
@@ -25314,6 +26207,150 @@ mod tests {
             panic!("finalized fixture did not use the slab")
         };
         (*base, *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK)
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn small_spread_reuses_the_target_cell_and_defers_old_targets_to_the_barrier() {
+        let (plan, mut vals, shape) = slab_fixture();
+        let mut heap = Heap::new();
+        if !crate::bytecode::plan_borrow_enabled() || !heap.thin_alloc() || shape == crate::shape::DICT {
+            return;
+        }
+        heap.set_nursery(true);
+        let old = heap.alloc_ctor_object_new(4, None);
+        heap.young_reset();
+        let young = heap.alloc(HeapObj::Date(0.0));
+        vals[1] = Value::heap(young);
+        // SAFETY: plan is declared before the heap and outlives every map.
+        let src = unsafe { heap.alloc_finalized_borrowed(&plan, &vals, shape) };
+        // A larger initial capacity distinguishes reuse from a fresh class-0 cell.
+        let dst = heap.alloc_ctor_object_new(5, None);
+        let cell = object_slab_identity(&heap, dst);
+        let version = heap.version_of(dst);
+        assert!(heap.try_small_spread(dst, src, |_, _| None));
+        assert_ne!(heap.version_of(dst), version);
+        assert_eq!(object_slab_identity(&heap, dst), cell);
+        let HeapObj::Object(map) = heap.get(dst) else { unreachable!() };
+        map.verify_shape().unwrap();
+        assert_eq!(map.extra_flags, OBJ_FLAG_INLINE_ADD);
+        assert_eq!(map.vals_slice(), &vals);
+        // Repeating the copy overwrites the same four slots without growing.
+        assert_eq!(heap.try_small_spread(dst, src, |_, _| None), spread_merge_enabled());
+
+        let HeapObj::Object(map) = heap.get_mut(dst) else { unreachable!() };
+        map.set_val_at(1, Value::int(9));
+        heap.init_overwrite_version(dst);
+        let HeapObj::Object(original) = heap.get(src) else { unreachable!() };
+        assert_eq!(original.val_at(1), Value::heap(young));
+        #[cfg(feature = "jit")]
+        if init_overwrite_mirror_enabled() {
+            let mirror = heap.hot_mirror[dst as usize];
+            assert_eq!((mirror.shape, mirror.vals), (shape, cell.0 as u64));
+        }
+
+        assert!(!heap.try_small_spread(old, src, |_, _| None));
+        assert!(heap.spread_copy_into_plain(old, src, |_, _| None));
+        assert!(heap.dirty_for_trace().contains(&old) || heap.vremset.contains(&young));
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn small_spread_preflights_every_transition_before_overwriting() {
+        let (complete, _, final_shape) = slab_fixture();
+        let prefix = StaticKeyPlan::new(complete.keys()[..2].to_vec());
+        let step = StaticKeyPlan::new(complete.keys()[..3].to_vec());
+        let incoming = StaticKeyPlan::new(vec!["b".into(), "c".into(), "a".into(), "d".into()]);
+        let shape = |plan: &StaticKeyPlan| {
+            let data = crate::shape::attr_bits(true, true, true, false);
+            plan.keys().iter().fold(crate::shape::EMPTY, |s, k| crate::shape::add(s, k, data))
+        };
+        let (start, middle, src_shape) = (shape(&prefix), shape(&step), shape(&incoming));
+        let mut heap = Heap::new();
+        if !spread_merge_enabled() || !crate::bytecode::plan_borrow_enabled() || !heap.thin_alloc()
+            || [start, middle, final_shape, src_shape].contains(&crate::shape::DICT)
+        {
+            return;
+        }
+        let before = [Value::int(1), Value::int(2)];
+        let updates = [Value::int(20), Value::int(30), Value::int(10), Value::int(40)];
+        // SAFETY: all four plans are declared before the heap and outlive it.
+        let dst = unsafe { heap.alloc_finalized_borrowed(&prefix, &before, start) };
+        let src = unsafe { heap.alloc_finalized_borrowed(&incoming, &updates, src_shape) };
+        let cell = object_slab_identity(&heap, dst);
+        let version = heap.version_of(dst);
+        for allow_last in [false, true] {
+            let ok = heap.try_small_spread(dst, src, |s, keys| {
+                let (after, plan) = if s == start && keys == ["c"] {
+                    (middle, &step)
+                } else if allow_last && s == middle && keys == ["d"] {
+                    (final_shape, &complete)
+                } else {
+                    return None;
+                };
+                // SAFETY: the selected plan outlives the heap.
+                Some((after, unsafe { PlanHandle::borrowed(plan) }))
+            });
+            assert_eq!(ok, allow_last);
+            assert_eq!(object_slab_identity(&heap, dst), cell);
+            let HeapObj::Object(map) = heap.get(dst) else { unreachable!() };
+            map.verify_shape().unwrap();
+            if allow_last {
+                assert_eq!(map.shape(), final_shape);
+                assert_eq!(map.vals_slice(), &[updates[2], updates[0], updates[1], updates[3]]);
+                assert_ne!(heap.version_of(dst), version);
+            } else {
+                assert_eq!(map.shape(), start);
+                assert_eq!(map.vals_slice(), &before);
+                assert_eq!(heap.version_of(dst), version);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn ready_refill_exhausts_shells_before_slots_and_grows_the_batch() {
+        let mut heap = Heap::new();
+        if !heap.can_recycle_ready() || !heap.shell_cell || !obj_pool_enabled()
+            || !ready_batch_fast_enabled()
+        {
+            return;
+        }
+        heap.set_nursery(true);
+        let free = heap.alloc(HeapObj::Date(0.0));
+        let other = heap.alloc_ctor_object_new(5, None);
+        let exact = heap.alloc_ctor_object_new(4, None);
+        let (exact_cell, owner) = object_slab_identity(&heap, exact);
+        let (other_cell, _) = object_slab_identity(&heap, other);
+        heap.young_reset();
+        heap.obj_pool_refill_scope(true);
+        for idx in [free, other, exact] {
+            heap.free_slot(idx);
+        }
+        heap.obj_pool_refill_scope(false);
+
+        // First reuse a matching cell, then steal a different class's shell.
+        // The next empty slot and all new slots need fresh maps.
+        let mut cells = Vec::new();
+        for n in 0..READY_BATCH_MIN {
+            let ready = heap.ready_take(0).unwrap();
+            if n == 0 {
+                assert_eq!(ready.vals, exact_cell);
+            }
+            assert_eq!(heap.young[n], ready.idx);
+            assert!(heap.is_young(ready.idx));
+            assert_eq!(object_slab_identity(&heap, ready.idx), (ready.vals, owner));
+            assert!(!cells.contains(&ready.vals));
+            cells.push(ready.vals);
+            let HeapObj::Object(map) = heap.get(ready.idx) else { unreachable!() };
+            assert!(map.is_empty() && map.extensible && map.class.is_none());
+            map.verify_shape().unwrap();
+            #[cfg(feature = "jit")]
+            assert_eq!(heap.hot_mirror[ready.idx as usize].vals, ready.vals as u64);
+        }
+        assert_eq!(heap.young[..3], [exact, other, free]);
+        assert!(heap.obj_pool.iter().all(Vec::is_empty));
+        assert_eq!(heap.val_slab[1].free, [other_cell]);
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
@@ -26021,6 +27058,68 @@ mod tests {
     }
 
     #[test]
+    fn tiny_numeric_keys_promote_on_growth_and_survive_deletion() {
+        let mut m = ObjMap::new();
+        m.push_data("07".into(), Value::int(1));
+        m.push_data("7".into(), Value::int(2));
+        m.define("4294967294", Value::int(3), PropAttr::data());
+        let small = tiny_numeric_keys_enabled() && sparse_num_index_enabled()
+            && m.shape != crate::shape::DICT;
+        assert_eq!(m.element_pos(7), Some(1));
+        assert_eq!(m.element_pos(0), None);
+        assert_eq!(m.element_pos(4_294_967_294), Some(2));
+        let mut clone = m.clone();
+        // Named properties do not consume space in the numeric key array.
+        m.set("named", Value::int(4));
+        assert_eq!(m.element_pos(7), Some(1));
+        assert_eq!(m.element_pos(4_294_967_294), Some(2));
+        m.remove("07");
+        assert_eq!(m.element_pos(7), m.pos("7"));
+        m.set("9", Value::int(5));
+        assert_eq!(m.element_pos(9), m.pos("9"));
+        if small {
+            assert!(matches!(m.numeric_index.as_deref(), Some(NumericIndex::Small { .. })));
+        }
+        m.set("0", Value::int(6));
+        if sparse_num_index_enabled() {
+            assert!(matches!(m.numeric_index.as_deref(), Some(NumericIndex::Full(_))));
+        }
+        for key in [0, 7, 9, 4_294_967_294usize] {
+            assert_eq!(m.element_pos(key), m.pos(&key.to_string()));
+        }
+
+        clone.remove("7");
+        assert!(clone.has_element_key());
+        assert_eq!(clone.element_pos(7), None);
+        assert_eq!(clone.element_pos(4_294_967_294), Some(1));
+        clone.set("0", Value::int(8));
+        assert_eq!(clone.element_pos(0), Some(2));
+        assert_eq!(clone.element_pos(4_294_967_294), Some(1));
+        clone.remove("0");
+        clone.remove("4294967294");
+        assert!(!clone.has_element_key());
+
+        let mut side = ObjMap::new_side_table();
+        side.set("42", Value::int(9));
+        assert_eq!(side.element_pos(42), Some(0));
+        if sparse_num_index_enabled() {
+            assert!(matches!(side.numeric_index.as_deref(), Some(NumericIndex::Full(_))));
+        }
+
+        // Compaction skips holes in the numeric index. An update must find
+        // an existing key even when an earlier pair was deleted.
+        let mut ix = NumericIndex::new(crate::shape::EMPTY);
+        ix.insert(7, 0);
+        ix.insert(42, 2);
+        ix.remove(7);
+        ix.insert(42, 3);
+        ix.remap(&[PROP_EMPTY, 0, 1, 2]);
+        assert_eq!(ix.get(42), Some(2));
+        ix.remove(42);
+        assert!(ix.is_empty());
+    }
+
+    #[test]
     fn numeric_side_index_tracks_canonical_keys_and_shifted_slots() {
         assert_eq!(canonical_array_index_key("0"), Some(0));
         assert_eq!(canonical_array_index_key("4294967294"), Some(u32::MAX - 1));
@@ -26717,9 +27816,15 @@ mod tests {
         assert!(h.nonyoung_cache_valid);
         assert!(h.nonyoung_cache.iter().all(|&mark| mark));
 
-        for _ in 0..2 {
+        // Alternate sparse updates and a dense refill from the free list.
+        for batch in [1, count / 2, 1] {
+            for _ in 1..batch {
+                h.alloc(HeapObj::Str(JsStr::new("reused".into())));
+            }
             let next = h.alloc(HeapObj::Str(JsStr::new("new".into())));
+            let cached = h.nonyoung_cache.as_ptr();
             let marks = h.take_nonyoung_marks();
+            assert_eq!(marks.as_ptr(), cached);
             assert_eq!(marks, h.gen_nonyoung_marks());
             assert!(marks[live as usize]);
             assert!(!marks[next as usize]);
@@ -26965,6 +28070,54 @@ mod tests {
 
         h.audit_resident_bytes();
         assert_eq!(h.resident_payload_current.get(), baseline + charge);
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn ready_cells_reuse_slots_in_order_and_request_gc_before_return() {
+        for nursery in [false, true] {
+            for available in [3, READY_BATCH_MIN, READY_BATCH_MIN + 2] {
+                let mut h = Heap::new();
+                if !h.ready_on || h.oracle || h.payload_accounting_enabled() {
+                    return;
+                }
+                h.set_nursery(nursery);
+                let slots: Vec<_> = (0..available)
+                    .map(|n| h.alloc_cell_new(Value::int(n as i32)))
+                    .collect();
+                if nursery {
+                    h.young_reset();
+                }
+                for &idx in &slots {
+                    h.free_slot(idx);
+                }
+                let versions: Vec<_> = slots.iter().map(|&idx| h.version_of(idx)).collect();
+                let live = h.live;
+                h.gc_threshold = live + 2;
+                h.set_gc_requested(false);
+                assert!(h.ready_cells_refill());
+                assert!(h.gc_requested);
+                assert_eq!(h.live, live + READY_BATCH_MIN);
+                let reused = available.min(READY_BATCH_MIN);
+                assert_eq!(h.free.as_slice(), &slots[..available - reused]);
+                if nursery {
+                    assert_eq!(h.young, h.ready_cells.buf);
+                }
+                for k in 0..READY_BATCH_MIN {
+                    let idx = h.ready_cells_take().unwrap();
+                    if k < reused {
+                        let prior = available - 1 - k;
+                        assert_eq!(idx, slots[prior]);
+                        assert_ne!(h.version_of(idx), versions[prior]);
+                    }
+                    assert!(matches!(h.get(idx), HeapObj::Cell));
+                    assert_eq!(h.cell_get(idx), Value::UNDEFINED);
+                    if nursery {
+                        assert_eq!(h.gen[idx as usize], GEN_YOUNG);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -27546,6 +28699,97 @@ mod birth_payload_tests {
 
     #[cfg(not(feature = "safe-sandbox"))]
     #[test]
+    fn anchored_escaped_run_backtracks_prefix_and_delegates_escapes() {
+        use AsciiPlanMatch::{Fallback, Found, Miss};
+        let plan = RegExpAsciiPlan::compile(r"^[^#\\{}@(]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+", "");
+        assert!(matches!(plan, RegExpAsciiPlan::StartEscapedRun { .. }));
+        for (hay, expected) in [
+            (".class-2#id", Found(0, 8)),
+            ("a", Found(0, 1)),
+            ("a!", Found(0, 1)),
+            ("!", Miss),
+            ("@media", Miss),
+            ("{name", Miss),
+            (r"\61 bc", Fallback),
+            (r".\61 bc", Fallback),
+            (r"ab\61 bc", Fallback),
+            (r"abc:\61", Found(0, 3)),
+        ] {
+            assert_eq!(plan.find_next_checked(hay.as_bytes(), 0, false), expected, "{hay}");
+        }
+        // Optional escape markers, overlapping classes, and a top-level
+        // alternation outside the repeated group all need the full engine.
+        for pat in [r"^(?:%?.|[a-z])+", r"^(?:%.|[^0-9])+", r"^(?:%.)|(?:x|[a-z])+"] {
+            assert!(!matches!(RegExpAsciiPlan::compile(pat, ""), RegExpAsciiPlan::StartEscapedRun { .. }));
+        }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn regex_byte_probe_keeps_first_match_and_respects_slice_bounds() {
+        for len in (0..=97).chain([127, 128, 129, 223, 224, 225, 255, 256, 257]) {
+            for at in 0..=len {
+                let mut bytes = vec![b'x'; len + 2];
+                bytes[1..=len].fill(b'.');
+                if at < len {
+                    bytes[1 + at] = b'x';
+                    bytes[len] = b'x';
+                }
+                let slice = &bytes[1..=len];
+                for start in 0..=len {
+                    let rest = &slice[start..];
+                    assert_eq!(regex_find_byte(b'x', rest), rest.iter().position(|&b| b == b'x'));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn regex_byte_probe_only_rejects_mandatory_adjacent_atoms() {
+        for pat in [r"([a-z]?)!", r"(a)*!", r"(a)!?", r"(a|b)!", r"(?=a)!", r"(a)!|c"] {
+            let pf = RegExpAsciiPrefilter::compile(pat, "g");
+            assert!(!matches!(pf, RegExpAsciiPrefilter::ClassBeforeByte(..)), "{pat}");
+        }
+        if regex_prefilter_scan_enabled() {
+            for pat in [r"([ab])!", r"((?:[ab]))!", r"([ab]{2})!"] {
+                let pf = RegExpAsciiPrefilter::compile(pat, "g");
+                assert!(matches!(pf, RegExpAsciiPrefilter::ClassBeforeByte(..)));
+                assert!(!pf.may_match(b"ab.!", 0, false));
+                assert!(pf.may_match(b"ab.!ba!", 0, false));
+                assert!(pf.may_match(b"ab.!ba!", 4, true));
+                assert!(!pf.may_match(b"ab.!ba!", 6, false));
+                assert!(pf.may_match(b"!!!!!ba!", 0, false));
+            }
+        }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn regex_byte_probe_keeps_optional_capture_tails() {
+        use RegExpAsciiPrefilter as Filter;
+        for pat in [
+            r"([AB]?[ ]*):", r"([AB][ ]*)?:", r"([AB][ ]*):?", r"([AB][ ]*|C):",
+            r"([AB][ ]*(?:\d* )):", r"([AB][ ]*(?:\d+)?):", r"([AB][ ]*):|X",
+        ] {
+            assert!(!matches!(Filter::compile(pat, "g"), Filter::ClassBeforeByte(..)), "{pat}");
+        }
+        if !regex_prefilter_scan_enabled() || !regex_capture_prefix_enabled() {
+            return;
+        }
+        let optional = Filter::compile(r"([AB][ \t]*):", "g");
+        assert!(matches!(optional, Filter::ClassBeforeByte(..)));
+        assert!(optional.may_match(b"A:", 0, false));
+        assert!(optional.may_match(b"B \t:", 0, false));
+        assert!(!optional.may_match(b"A:x:", 1, false));
+        let numbers = Filter::compile(r"([AB][ \t]*(?:\d+))\.", "g");
+        assert!(matches!(numbers, Filter::ClassBeforeByte(..)));
+        assert!(!numbers.may_match(b"A. B. 5x.", 0, false));
+        assert!(numbers.may_match(b"A. B 42.", 3, true));
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
     fn regexp_ascii_plan_matches_regress_across_edge_cases() {
         let cases: &[(&str, &str, bool)] = &[
             // (pattern, flags, expect_plan_some)
@@ -27580,6 +28824,10 @@ mod birth_payload_tests {
             (r"\r?\n|\r", "g", true),
             (r"\r\n|\n|\r", "g", true),
             (r"^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+", "", true),
+            (r"^[^#\\{}@(]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+", "", true),
+            (r"^[A-Z]?(?:%[0-9a-f]{2}|[a-z\d])+", "iy", true),
+            (r"^(?:\\.|[\w-])+", "g", true),
+            (r"^[a]?(?:\\.|[a-z])+", "m", false),
             (r"^\s*$", "i", true),
             (r"^[\n\r\t\u200C\u200D\uFEFF ]*$", "", true),
             (r"^h[1-6]$", "", true),
@@ -27633,6 +28881,10 @@ mod birth_payload_tests {
             "#\\a",
             "!#\\a",
             "div-name_1.cls",
+            "@name",
+            "{name",
+            "123abc!",
+            "xx%3f",
             "foo,bar:baz-qux",
         ];
         for &(pat, flags, expect_some) in cases {

@@ -89,6 +89,74 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// Repeat a class check on every incoming edge of a shared join.
+    fn class_guard_edge_enabled() = "ZIPP_NO_OPT_CLASS_GUARD_EDGE"
+}
+
+env_off_switch! {
+    /// Rejoin the fallback after an inlined method returns false.
+    fn class_false_edge_enabled() = "ZIPP_NO_OPT_CLASS_FALSE_EDGE"
+}
+
+env_off_switch! {
+    /// Stage split class method reads through the bytecode window.
+    fn class_read_ssa_enabled() = "ZIPP_NO_CLASS_READ_SSA"
+}
+
+env_off_switch! {
+    /// Recompute the receiver's mirror address after a single-way class test.
+    fn class_vals_reuse_enabled() = "ZIPP_NO_OPT_CLASS_VALS_REUSE"
+}
+
+env_off_switch! {
+    /// Recheck the callee identity at a guarded inline tail.
+    fn tail_guard_reuse_enabled() = "ZIPP_NO_OPT_TAIL_GUARD_REUSE"
+}
+
+env_off_switch! {
+    /// Copy the receiver and stage all arguments through scratch registers.
+    fn tail_window_reuse_enabled() = "ZIPP_NO_OPT_TAIL_WINDOW_REUSE"
+}
+
+env_off_switch! {
+    /// Materialize even constant heap references before testing a function ID.
+    fn constant_fid_enabled() = "ZIPP_NO_OPT_CONSTANT_FID"
+}
+
+env_off_switch! {
+    fn d3_const_closure_enabled() = "ZIPP_NO_OPT_D3_CONST_CLOSURE"
+}
+
+env_off_switch! {
+    fn slot_int_branch_enabled() = "ZIPP_NO_OPT_SLOT_INT_BRANCH"
+}
+
+env_off_switch! {
+    fn slot_int_miss_enabled() = "ZIPP_NO_OPT_SLOT_INT_MISS"
+}
+
+env_off_switch! {
+    /// Emit the global's uninitialized check separately from the identity check.
+    fn global_object_guard_enabled() = "ZIPP_NO_OPT_GLOBAL_OBJECT_GUARD"
+}
+
+env_off_switch! {
+    fn nested_mask_range_enabled() = "ZIPP_NO_OPT_NESTED_MASK_RANGE"
+}
+
+env_off_switch! {
+    fn nested_mask_bits_enabled() = "ZIPP_NO_OPT_NESTED_MASK_BITS"
+}
+
+env_off_switch! {
+    fn slot_carry_miss_enabled() = "ZIPP_NO_OPT_SLOT_CARRY_MISS"
+}
+
+env_off_switch! {
+    fn append_ascii_proof_enabled() = "ZIPP_NO_OPT_APPEND_ASCII_PROOF"
+}
+
+env_off_switch! {
     /// Materialize the full target address at every shared helper call.
     fn opt_call_literals() = "ZIPP_NO_OPT_CALL_LITERALS"
 }
@@ -234,7 +302,80 @@ enum D3UpvalMode {
     DirectPtr,
 }
 
+env_off_switch! {
+    fn slot_carry_enabled() = "ZIPP_NO_OPT_SLOT_CARRY"
+}
+
+/// One loop-local fact: the integer last matched by a nested field of
+/// an invariant parameter. Keep only the boxed integer, never a heap pointer.
+#[derive(Clone, Copy)]
+struct SlotCarry {
+    cmp: V,
+    owner_slot: u32,
+    value_slot: u32,
+    off: i32,
+}
+
+impl SlotCarry {
+    fn plan(f: &Func, off: i32) -> Option<Self> {
+        if !slot_carry_enabled() || !slot_int_branch_enabled() || super::stress_every() != 0
+            || !f.lazy_plan.tries.is_empty()
+        {
+            return None;
+        }
+        f.blocks.iter().enumerate().find_map(|(bi, b)| {
+            let Term::Branch { cond, t, f: miss } = b.term else { return None };
+            let &[load, boxed, cmp] = b.insts.as_slice() else { return None };
+            let &[pred] = b.preds.as_slice() else { return None };
+            if cmp != cond || t == miss || b.entry_state.is_some()
+                || !matches!(f.insts[cmp as usize].op, Op::StrictEqH(true, a, b) if a == load && b == boxed)
+            {
+                return None;
+            }
+            let Op::LoadSlot { vals, slot: value_slot } = f.insts[load as usize].op else { return None };
+            let Op::TryShapeVals { obj, .. } = f.insts[vals as usize].op else { return None };
+            let Op::LoadSlot { vals: outer, slot: owner_slot } = f.insts[obj as usize].op else { return None };
+            let Op::HotVals(owner) = f.insts[outer as usize].op else { return None };
+            let Op::Param(r) = f.insts[owner as usize].op else { return None };
+            // TruthyVals is scheduled only across effect-free dispatch arms.
+            // Both misses go directly to the same invalidating call block.
+            let Term::Branch { cond: check, t: hit, f: fail } = f.blocks[pred as usize].term else { return None };
+            if !f.readonly_param[r as usize] || hit as usize != bi || fail != miss
+                || !matches!(f.insts[check as usize].op, Op::TruthyVals { obj: x, vals: y } if x == obj && y == vals)
+                || !f.blocks[miss as usize].insts.first().is_some_and(|&v| matches!(
+                    f.insts[v as usize].op, Op::CallOut { lane: CallLane::InlineTail { .. }, .. }))
+                || !f.blocks.iter().skip(bi).any(|blk| matches!(blk.term, Term::Jump(dst) if (dst as usize) < bi))
+            {
+                return None;
+            }
+            Some(Self { cmp, owner_slot, value_slot, off })
+        })
+    }
+
+    // Direct stores may alias either object. A property miss which can
+    // call user code clears the fact in the out-of-line handler instead.
+    fn preserves(self, op: &Op) -> bool {
+        match op {
+            Op::StoreSlot { slot, .. } | Op::StoreSlotOrSlow { slot, .. } =>
+                *slot != self.owner_slot && *slot != self.value_slot,
+            Op::LoadSlotOrSlow { .. } | Op::GetPropShape { .. }
+            | Op::AddStrPure(_, _, super::build::StrAddMode::Inline)
+            | Op::Param(_) | Op::Phi(_) | Op::Box(_) | Op::AddIK(..)
+            | Op::CharCodeAt { .. } | Op::CmpI(..) | Op::GuardCharCodeStr(_)
+            | Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::GuardFid { .. }
+            | Op::HotVals(_) | Op::InBitmaskI(..) | Op::InRangeI(..)
+            | Op::IsClassPoly { .. } | Op::Length { pure_deopt: true, .. }
+            | Op::LoadGlobal(_) | Op::LoadSlot { .. } | Op::StrictEqBits(..)
+            | Op::StrictEqH(..) | Op::StringFromChar { inlined: true, .. }
+            | Op::TaggedToI32Exact(_) | Op::TaggedTruthy(_)
+            | Op::TruthyVals { .. } | Op::TryShapeVals { .. } => true,
+            _ => false,
+        }
+    }
+}
+
 struct Em<'a> {
+    slot_carry: Option<SlotCarry>,
     ops: Asm,
     f: &'a Func,
     a: &'a Alloc,
@@ -353,13 +494,13 @@ struct Em<'a> {
     d3_in_switch_arm: bool,
     /// Pre-scaled `Upvals::Vals` addressing mode pinned in `rbx` during D3 emission.
     d3_upval_mode: D3UpvalMode,
-    /// Undoable non-heap `(inst_v, slot)` stores in D3 mode (empty in windowed mode).
+    /// Undoable non-heap stores in D3 mode (empty in windowed mode).
     /// Each entry `k` owns a 16-byte stack slot at `[rsp + d3_undo_base + 16*k]`:
     /// `[+0..+4] = obj_idx (i32, -1 when unexecuted)`, `[+8..+16] = old_val (u64)`.
-    d3_undo_stores: &'a [(V, u32)],
+    d3_undo_stores: &'a [D3UndoStore],
     d3_undo_base: i32,
     /// When fast-way-only `GetPropPoly`/`GetPropShape` branch edge threading is
-    /// active for the immediately following fused `StrictEqBits`, slow-path cold
+    /// active for a fused equality or truth test, slow-path cold
     /// tasks jump here instead of `done` so side-effecting getters still execute
     /// the un-bypassed successor block.
     poly_slow_done: Option<DynamicLabel>,
@@ -603,6 +744,9 @@ enum ColdTask {
         argc: u16,
     },
     LengthSlow {
+        // Alternate receivers at a string-first length site. Both labels
+        // receive the heap index doubled in rcx.
+        string_misses: Option<(DynamicLabel, DynamicLabel)>,
         lbl: DynamicLabel,
         done: DynamicLabel,
         obj: V,
@@ -813,10 +957,28 @@ enum ColdTask {
 }
 
 impl Em<'_> {
+    /// Set CF for a truthy double in rax. Removing the sign puts both
+    /// zeros at 0, infinities at ABS2_INF and all NaNs above it. Subtract
+    /// one so zero wraps above the range and one unsigned test suffices.
+    fn emit_f64_truthy_cf(&mut self) {
+        dynasm!(self.ops
+            ; shl rax, 1
+            ; dec rax
+            ; mov rcx, QWORD ABS2_INF as i64
+            ; cmp rax, rcx
+        );
+    }
+
     // Explicit BYTE displacement keeps the compact encoding even though the
     // slot index is a JIT-time variable. Check the range before narrowing it.
     fn emit_load_slot_disp(&mut self, dst: u8, base: u8, off: i32) {
         match i8::try_from(off).ok().filter(|_| super::opt_disp8_loads_enabled()) {
+            // A dynamic base needs a SIB byte in case it is rsp/r12.
+            // The fixed scratch registers used for property walks do not.
+            Some(0) if base == R10 => dynasm!(self.ops ; mov Rq(dst), [r10]),
+            Some(disp) if base == R10 => dynasm!(self.ops ; mov Rq(dst), [BYTE r10 + disp]),
+            Some(0) if base == R11 => dynasm!(self.ops ; mov Rq(dst), [r11]),
+            Some(disp) if base == R11 => dynasm!(self.ops ; mov Rq(dst), [BYTE r11 + disp]),
             Some(0) => dynasm!(self.ops ; mov Rq(dst), [Rq(base)]),
             Some(disp) => dynasm!(self.ops ; mov Rq(dst), [BYTE Rq(base) + disp]),
             None => dynasm!(self.ops ; mov Rq(dst), [Rq(base) + off]),
@@ -1165,13 +1327,13 @@ impl Em<'_> {
         dynasm!(self.ops ; jmp => done);
     }
 
+    fn d3_undo_slot(&self, v: V) -> Option<usize> {
+        self.d3_undo_stores.iter().position(|u| u.store == v)
+    }
+
     /// True when SSA value `v` is statically guaranteed NOT to be a NaN-boxed
     /// heap pointer (`0x7FFD`), so storing it into a heap object/array/cell
     /// never needs the nursery write-barrier tag check (`shr rcx, 48; cmp 0x7FFD`).
-    fn d3_undo_slot(&self, v: V) -> Option<usize> {
-        self.d3_undo_stores.iter().position(|&(uv, _)| uv == v)
-    }
-
     fn is_known_non_heap_atom(&self, v: V) -> bool {
         if matches!(self.rep(v), Rep::I32 | Rep::F64 | Rep::Bool) {
             return true;
@@ -1627,7 +1789,7 @@ impl Em<'_> {
                     ; => lookup_miss
                 );
             }
-            CallLane::None | CallLane::Prop { .. } | CallLane::SetProp { .. } => unreachable!(),
+            CallLane::None | CallLane::InlineTail { .. } | CallLane::Prop { .. } | CallLane::SetProp { .. } => unreachable!(),
         }
         Some((cross_done, dst))
     }
@@ -2453,6 +2615,24 @@ impl Em<'_> {
     fn materialize_virtuals(&mut self, s: u32, invalidate_window: bool) {
         let f = self.f;
         let st = &f.states[s as usize];
+        #[cfg(not(feature = "safe-sandbox"))]
+        if let Some(&reg) = f.split_materialize.get(&s) {
+            // The frame state kept the subject live instead of the packed
+            // summary. Rebuild the dense array only on an actual bailout.
+            let off = 8 * i32::from(reg);
+            self.save_vol();
+            frame_mov!(self.ops, rbx, off, RDX, load);
+            dynasm!(self.ops
+                ; mov rcx, rdi
+                ; mov rax, QWORD crate::vm::jit_materialize_split_lines as *const () as i64
+                ; call rax
+            );
+            frame_mov!(self.ops, rbx, off, RAX, store);
+            self.restore_vol();
+            if invalidate_window {
+                self.invalidate_window_reg(reg);
+            }
+        }
         if st.virt_cells.is_empty() && st.virt_closures.is_empty() {
             return;
         }
@@ -2605,6 +2785,261 @@ impl Em<'_> {
         self.inst(v, guarded_obj);
         // Deferred cold tasks still use the full frame's save set.
         (self.uses_r8, self.uses_r9, self.uses_x4, self.uses_x5) = saved;
+    }
+
+    /// A partially inlined method may reach its fallback from several
+    /// tests. Require the same SSA callee and fid on *every* path. Stop at
+    /// any possible call, alternate entry or back edge. Bound the search
+    /// even for a DAG of overlapping diamonds.
+    fn guarded_tail(&self, call: V, callee: V, fid: u32) -> bool {
+        fn check(f: &Func, bi: usize, end: usize, callee: V, fid: u32, budget: &mut usize) -> bool {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            let b = &f.blocks[bi];
+            for &v in b.insts[..end].iter().rev() {
+                match f.insts[v as usize].op {
+                    Op::GuardFid { v, fid: id } => return v == callee && id == fid,
+                    Op::LoadSlot { .. } | Op::HotVals(_) | Op::Box(_) | Op::TruthyShape { .. }
+                    | Op::TruthyVals { .. }
+                    | Op::StrictEqH(..) | Op::StrictEqBits(..) | Op::TaggedTruthy(_) => {}
+                    _ => return false,
+                }
+            }
+            b.entry_state.is_none() && !b.preds.is_empty() && b.preds.iter().all(|&p| {
+                let pred = p as usize;
+                pred < bi && check(f, pred, f.blocks[pred].insts.len(), callee, fid, budget)
+            })
+        }
+        let f = self.f;
+        let bi = f.insts[call as usize].block as usize;
+        let Some(end) = f.blocks[bi].insts.iter().position(|&v| v == call) else { return false };
+        check(f, bi, end, callee, fid, &mut 16)
+    }
+
+    /// Invoke a checked leaf without rebuilding the inlined caller frames.
+    /// Cross3 copies the scratch arguments to the callee window before any
+    /// collection. Leave the activation-root bit clear for the SSA callee.
+    fn inline_tail(&mut self, call: V, state: u32, ip: u32, fid: u32, callee: V, this: V, args: [Option<V>; 3]) {
+        let f = self.f;
+        let fs = &f.states[state as usize];
+        // D3 must decline before effects. Likewise if publishing the caller
+        // could allocate while intermediate arguments are still unrooted.
+        if self.d3_deopt.is_some() || !Self::can_cross3_dyn()
+            || !fs.virt_cells.is_empty() || !fs.virt_closures.is_empty()
+            || fs.regs.iter().any(|&(_, v)| f.span_vals.contains(&v)
+                || matches!(f.insts[v as usize].op,
+                    Op::RegExpMethod { exec_mode: RegExpExecMode::Spans { .. }, .. }
+                    | Op::RegExpSpanIter { .. } | Op::RegExpSpanGroups { .. }))
+        {
+            let bail = self.add_plain_bail(state, ip);
+            dynasm!(self.ops ; jmp => bail);
+            return;
+        }
+        self.write_state(state);
+        let c3 = self.c3;
+        let count = args.iter().flatten().count() as u16;
+        // The standard direct call lane takes bytecode registers. Only use
+        // temporaries absent from the suspended frame and never overwrite
+        // parameters (SSA can still read them from the window). This also
+        // roots a method that a callback can detach during the call.
+        let direct = f.tail_calls.get(&(fid, count)).copied().and_then(|arm| {
+            if !super::opt_tail_cross_enabled() {
+                return None;
+            }
+            let heap = f.heap.as_ref()?;
+            // Both the native call and its dynamic fallback take the
+            // receiver separately. A read-only parameter is already rooted
+            // and retains its original bits across publication and GC.
+            let receiver = match f.insts[this as usize].op {
+                Op::Param(r) if tail_window_reuse_enabled() && !self.stress
+                    && f.readonly_param[r as usize]
+                    && !fs.regs.iter().any(|&(k, v)| k == r && v != this) => Some(r),
+                _ => None,
+            };
+            let width = count + 1 + u16::from(receiver.is_none());
+            let last = f.reg_count.checked_sub(width)?;
+            let mut slots = f.param_count.saturating_add(1)..=last;
+            let free = |&r: &u16| {
+                (r..r + width).all(|k| !f.readonly_param[k as usize]
+                    && !fs.regs.iter().any(|&(live, _)| live == k))
+            };
+            // Prefer short frame offsets on the compact path.
+            let base = if receiver.is_some() { slots.find(free) } else { slots.rfind(free) }?;
+            let arg_base = base + width - count;
+            Some((arm, heap, base, receiver, arg_base))
+        });
+        let reuse = matches!(direct, Some((_, _, _, Some(_), _)));
+        let mut argc = 0;
+        for u in args.into_iter().flatten() {
+            // An already boxed value can go straight from its assigned
+            // register to the rooted argument slot.
+            let src = if let (true, Rep::Tagged, Loc::Gpr(src)) = (reuse, self.rep(u), self.a.loc[u as usize]) {
+                src
+            } else if self.rep(u) == Rep::F64 {
+                let x = self.xmm(u, X1);
+                self.box_f64(x, RDX);
+                RDX
+            } else {
+                self.emit_d3_load_arg_non_f64(Some(u), RDX);
+                RDX
+            };
+            if let Some((_, _, _, _, arg_base)) = direct {
+                frame_mov!(self.ops, rbx, 8 * (arg_base as i32 + argc), src, store);
+            } else {
+                dynasm!(self.ops ; mov [rsp + c3 + 8 * argc], rdx);
+            }
+            argc += 1;
+        }
+        if !reuse {
+            self.emit_d3_load_arg_non_f64(Some(this), RDX);
+        }
+        self.emit_d3_load_arg_non_f64(Some(callee), RAX);
+        let bail = self.add_raw_bail(ip);
+        if let Some((arm, heap, base, receiver, arg_base)) = direct {
+            let done = self.ops.new_dynamic_label();
+            let off = 8 * base as i32;
+            for reg in base..arg_base + count {
+                self.invalidate_window_reg(reg);
+            }
+            frame_mov!(self.ops, rbx, off, RAX, store);
+            let receiver = receiver.unwrap_or(base + 1);
+            if !reuse {
+                dynasm!(self.ops ; mov [rbx + off + 8], rdx);
+            } else if super::ir_wanted(f.func_id) {
+                eprintln!("[opt-tail-window] fn{} reuses r{receiver} for fn{fid} at ip{ip}", f.func_id);
+            }
+            // Reuse the live entry, mask generation, and exception/GC
+            // handling of an ordinary CallWithThis. Only a pure decline
+            // falls through. Its result is discarded in this void tail.
+            use super::super::Cross3Callee;
+            let source = if tail_guard_reuse_enabled() && !self.stress
+                && arm.fid == fid && self.guarded_tail(call, callee, fid)
+            {
+                if super::ir_wanted(f.func_id) {
+                    eprintln!("[opt-tail] fn{} reuses guard for fn{fid} at ip{ip}", f.func_id);
+                }
+                Cross3Callee::GuardedRegAfterD3(base)
+            } else {
+                Cross3Callee::RegAfterD3(base)
+            };
+            super::super::emit_cross3_call(
+                &mut self.ops, arm, source,
+                Some(receiver), arg_base, base, f.reg_count, c3, heap, bail, done, false, None,
+            );
+            let flags = self.reg_hi() | 0x100 | 0x200 | 0x400 | argc;
+            dynasm!(self.ops
+                ; mov rax, [rbx + off]
+                ; mov rdx, [rbx + 8 * receiver as i32]
+                ; lea r8, [rbx + 8 * arg_base as i32]
+                ; mov ecx, flags
+            );
+            self.call_cross3_dyn(bail, bail);
+            dynasm!(self.ops ; => done);
+            return;
+        }
+        // This is already the cold arm. Skip a second speculative D3
+        // attempt, but preserve the ordinary activation and unwind path.
+        let flags = self.reg_hi() | 0x100 | 0x400 | argc;
+        dynasm!(self.ops
+            ; lea r8, [rsp + c3]
+            ; mov ecx, flags
+        );
+        // The caller window is complete. A pure decline resumes at ip,
+        // and a pending exception unwinds instead of replaying the call.
+        self.call_cross3_dyn(bail, bail);
+    }
+
+    /// After AddStrPure's GC check, try a 1..=7 byte prefix plus a pinned
+    /// ASCII character. Use only scratch registers so a miss can reload
+    /// either operand and call the usual pure helper. A hit leaves rax boxed.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn probe_packed_append(&mut self, a: V, b: V, hit: DynamicLabel, rope: Option<DynamicLabel>) {
+        use crate::vm::host_api::{
+            JIT_HOT_MIRROR_LEN_OFFSET, JIT_HOT_MIRROR_RAW_OFFSET,
+            JIT_PACKED_ASCII_SLOTS_RAW_OFFSET, JIT_PRETENURE_OFFSET,
+            JIT_THIS_MIRROR_RAW_OFFSET, JIT_UPVALS_MIRROR_RAW_OFFSET,
+        };
+        let miss = self.ops.new_dynamic_label();
+        let nonflat = rope.unwrap_or(miss);
+        let ra = self.gpr(a, RDX);
+        let rb = self.gpr(b, R11);
+        dynasm!(self.ops ; mov rax, Rq(ra));
+        // An inlined conversion exits on every non-ASCII input. Unlike
+        // a top-level conversion it has no generic result joining here.
+        if matches!(self.f.insts[b as usize].op, Op::StringFromChar { inlined: true, .. })
+            && append_ascii_proof_enabled()
+        {
+            if super::ir_wanted(self.f.func_id) {
+                eprintln!("[opt-ascii] fn{} reuses conversion v{b}", self.f.func_id);
+            }
+            dynasm!(self.ops
+                ; mov r10d, Rd(rb)
+                ; mov rdx, QWORD crate::codegen::HEAP_TAG as i64
+            );
+        } else {
+            dynasm!(self.ops
+                ; mov r10, Rq(rb)
+                ; mov rdx, QWORD crate::codegen::HEAP_TAG as i64
+                ; xor r10, rdx
+                ; cmp r10, crate::heap::INTERN_EMPTY as i32
+                ; jae => miss
+            );
+        }
+        dynasm!(self.ops
+            ; xor rax, rdx
+            ; mov ecx, DWORD [rdi + JIT_HOT_MIRROR_LEN_OFFSET as i32]
+            ; cmp rax, rcx
+            ; jae => miss
+            // On a non-flat prefix rax and r10 are still the checked
+            // indices. Only packed hits need the pretenuring guard.
+            ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; lea r11, [r11 + rax * 8]
+            ; cmp DWORD [BYTE r11 + rax * 8 + HOT_FID_DISP], crate::heap::FID_MIRROR_STR as i32
+            ; jne => nonflat
+            ; cmp DWORD [rdi + JIT_PRETENURE_OFFSET as i32], 0
+            ; jne => miss
+            ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+            ; mov r11, [r11 + rax * 8]
+            ; test r11, r11
+            ; jns => miss
+            ; mov rcx, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+            ; mov rcx, [rcx + rax * 8]
+            ; lea rdx, [rcx - 1]
+            ; cmp rdx, 6
+            ; ja => miss
+            ; lea rdx, [rcx + 1]
+            ; shl ecx, 3
+            ; shl r10, cl
+            ; or r11, r10
+            // Match Heap::packed_ascii_word_probe. Retirement clears the
+            // mirrors. Reuse is valid only for the identical frozen string,
+            // including its length (an appended NUL leaves the word unchanged).
+            ; mov rax, QWORD 0x9e37_79b9_7f4a_7c15u64 as i64
+            ; imul rax, r11
+            ; shr rax, crate::heap::PACKED_ASCII_SLOTS_SHIFT as i8
+            ; mov r10, [rdi + JIT_PACKED_ASCII_SLOTS_RAW_OFFSET as i32]
+            ; test r10, r10
+            ; jz => miss
+            ; mov eax, DWORD [r10 + rax * 4]
+            ; cmp eax, DWORD [rdi + JIT_HOT_MIRROR_LEN_OFFSET as i32]
+            ; jae => miss
+            ; mov r10, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+            ; cmp [r10 + rax * 8], r11
+            ; jne => miss
+            ; mov rcx, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+            ; cmp [rcx + rax * 8], rdx
+            ; jne => miss
+            ; mov rdx, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; lea rdx, [rdx + rax * 8]
+            ; cmp DWORD [BYTE rdx + rax * 8 + HOT_FID_DISP], crate::heap::FID_MIRROR_STR as i32
+            ; jne => miss
+            ; mov r10, QWORD crate::codegen::HEAP_TAG as i64
+            ; or rax, r10
+            ; jmp => hit
+            ; => miss
+        );
     }
 
     fn inst(&mut self, v: V, guarded_obj: Option<V>) {
@@ -2817,19 +3252,11 @@ impl Em<'_> {
             Op::F64Truthy(a) => {
                 let xa = self.xmm(a, X1);
                 let (d, st) = self.dst_gpr(v);
-                let (falsy, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                dynasm!(self.ops ; movq rax, Rx(xa));
+                self.emit_f64_truthy_cf();
                 dynasm!(self.ops
-                    ; movq rax, Rx(xa)
-                    ; shl rax, 1
-                    ; jz => falsy
-                    ; mov rcx, QWORD ABS2_INF as i64
-                    ; cmp rax, rcx
-                    ; ja => falsy
-                    ; mov Rd(d), 1
-                    ; jmp => done
-                    ; => falsy
-                    ; mov Rd(d), 0
-                    ; => done
+                    ; setb al
+                    ; movzx Rd(d), al
                 );
                 self.done_gpr(d, st);
             }
@@ -3115,35 +3542,15 @@ impl Em<'_> {
             }
             Op::GuardFid { v: x, fid } => {
                 let stub = self.use_stub(fs);
-                let rx = self.gpr(x, RDX);
-                let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
-                dynasm!(self.ops
-                    ; mov rax, Rq(rx)
-                    ; shr rax, 48
-                    ; cmp eax, 0x7FFD
-                    ; jne => stub
-                    ; mov ecx, Rd(rx)
-                    ; mov r11, [rdi + hot_off]
-                    ; add rcx, rcx
-                    ; cmp DWORD [BYTE r11 + rcx*8 + HOT_FID_DISP], fid as i32
-                    ; jne => stub
-                );
+                self.cmp_fid(x, fid, stub);
+                dynasm!(self.ops ; jne => stub);
             }
             Op::IsFid { v: x, fid } => {
-                let rx = self.gpr(x, RDX);
                 let (d, st) = self.dst_gpr(v);
-                let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
                 let not_fid = self.ops.new_dynamic_label();
                 let done = self.ops.new_dynamic_label();
+                self.cmp_fid(x, fid, not_fid);
                 dynasm!(self.ops
-                    ; mov rax, Rq(rx)
-                    ; shr rax, 48
-                    ; cmp eax, 0x7FFD
-                    ; jne => not_fid
-                    ; mov ecx, Rd(rx)
-                    ; mov r11, [rdi + hot_off]
-                    ; add rcx, rcx
-                    ; cmp DWORD [BYTE r11 + rcx*8 + HOT_FID_DISP], fid as i32
                     ; sete al
                     ; movzx eax, al
                     ; mov Rd(d), eax
@@ -3269,7 +3676,7 @@ impl Em<'_> {
             } => {
                 let stub = self.use_stub(fs);
                 let ro = self.gpr(obj, RDX);
-                emit_class_guard(&mut self.ops, ro, recv_shape, class, ver, epoch, stub);
+                self.guard_class(ro, recv_shape, class, ver, epoch, stub);
             }
             Op::AddRun { obj, vals, site } => {
                 let lt = self.ops.new_dynamic_label();
@@ -3282,6 +3689,34 @@ impl Em<'_> {
                     ; mov Rd(d), 1
                     ; jmp => done
                     ; => lf
+                    ; xor Rd(d), Rd(d)
+                    ; => done
+                );
+                self.done_gpr(d, st);
+            }
+            Op::TruthyVals { obj, vals } => {
+                let miss = self.ops.new_dynamic_label();
+                let done = self.ops.new_dynamic_label();
+                self.guard_truthy_vals(obj, vals, miss);
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops
+                    ; mov Rd(d), 1
+                    ; jmp => done
+                    ; => miss
+                    ; xor Rd(d), Rd(d)
+                    ; => done
+                );
+                self.done_gpr(d, st);
+            }
+            Op::TruthyShape { obj, shape } => {
+                let miss = self.ops.new_dynamic_label();
+                let done = self.ops.new_dynamic_label();
+                self.guard_truthy_shape(obj, shape, miss);
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops
+                    ; mov Rd(d), 1
+                    ; jmp => done
+                    ; => miss
                     ; xor Rd(d), Rd(d)
                     ; => done
                 );
@@ -3307,6 +3742,11 @@ impl Em<'_> {
                 );
                 self.done_gpr(d, st);
             }
+            Op::CallOut {
+                ip,
+                lane: CallLane::InlineTail { fid, callee_v, this_v, args_v },
+                ..
+            } => self.inline_tail(v, fs.unwrap(), ip, fid, callee_v, this_v, args_v),
             Op::CallOut {
                 helper,
                 ip,
@@ -3377,9 +3817,7 @@ impl Em<'_> {
                             }
                             if let Some(cl) = self.f.class_read.get(&ip).copied() {
                                 let next = self.ops.new_dynamic_label();
-                                emit_class_guard(
-                                    &mut self.ops, RDX, cl.recv_shape, cl.class, cl.ver, cl.epoch, next,
-                                );
+                                self.guard_class(RDX, cl.recv_shape, cl.class, cl.ver, cl.epoch, next);
                                 dynasm!(self.ops
                                     ; mov rax, QWORD cl.value as i64
                                     ; jmp => prop_done
@@ -4476,7 +4914,7 @@ impl Em<'_> {
                             }
                             return;
                         }
-                        CallLane::None | CallLane::SetProp { .. } | CallLane::Computed { .. } => unreachable!("non-D3 CallLane in d3_mode"),
+                        CallLane::None | CallLane::InlineTail { .. } | CallLane::SetProp { .. } | CallLane::Computed { .. } => unreachable!("non-D3 CallLane in d3_mode"),
                     }
                 }
                 let s = i.fs.expect("a call-out has a frame state");
@@ -4521,6 +4959,31 @@ impl Em<'_> {
                         "rx_lit_arg0 on split site must satisfy split_info guards"
                     );
                     if let Some((tv, callee_opt, arg_base, a0, a1_opt)) = split_info {
+                        if self.f.split_summary.contains(&v) {
+                            // Like the other elided-literal probes, a decline
+                            // resumes before NewRegExp. The allocator keeps this
+                            // split site's frame state live across the call.
+                            let miss = self.use_stub(Some(s));
+                            let exit = self.add_raw_bail(ip);
+                            debug_assert!(lit_packed.is_some());
+                            self.regexp_args(tv, a0, callee_opt.expect("captured split"), lit_packed);
+                            let done = self.ops.new_dynamic_label();
+                            dynasm!(self.ops
+                                ; mov rcx, rdi
+                                ; mov rax, QWORD crate::vm::jit_str_split_summary as *const () as i64
+                                ; call rax
+                                ; .bytes crate::codegen::CMP_DEOPT
+                                ; je => miss
+                                ; .bytes crate::codegen::CMP_THREW
+                                ; jne => done
+                            );
+                            self.write_state_cond(s);
+                            dynasm!(self.ops ; jmp => exit ; => done);
+                            let (d, st) = self.dst_gpr(v);
+                            dynasm!(self.ops ; mov Rq(d), rax);
+                            self.done_gpr(d, st);
+                            return;
+                        }
                         let done = self.ops.new_dynamic_label();
                         let slow_flush = self.ops.new_dynamic_label();
                         let exit = self.add_raw_bail(ip);
@@ -4608,7 +5071,14 @@ impl Em<'_> {
                         return;
                     }
                 }
-                if super::opt_d3_enabled() && argc <= 3 {
+                // The partial inline handled the cheap return already. A
+                // single windowed arm can go straight to the full method
+                // instead of probing its speculative register entry again.
+                let cold_cross = matches!(lane, CallLane::Plain { partial_fallback: true, .. })
+                    && self.window_predicate.is_none()
+                    && f.cross.get(&ip).is_some_and(|site| site.cross3.len() == 1)
+                    && super::opt_cold_cross_enabled();
+                if !cold_cross && super::opt_d3_enabled() && argc <= 3 {
                     match lane {
                         CallLane::Plain {
                             callee_v,
@@ -4887,6 +5357,26 @@ impl Em<'_> {
                                 &mut self.ops, heap.arr_proto_ver, arr_slot_ptr, None, join,
                             );
                         }
+                        // Capture the method before argument evaluation. Class
+                        // hits need neither window slot until a later safepoint
+                        // or exit publishes its frame state. On a guard miss
+                        // materialize the receiver for the remaining probes.
+                        let class_read = self.f.class_read.get(&ip).copied();
+                        let class_ssa = class_read.is_some()
+                            && self.rep(obj_v) == Rep::Tagged
+                            && class_read_ssa_enabled();
+                        if let Some(cl) = class_read.filter(|_| class_ssa) {
+                            let next = self.ops.new_dynamic_label();
+                            let ro = self.gpr(obj_v, RAX);
+                            emit_class_guard(
+                                &mut self.ops, ro, cl.recv_shape, cl.class, cl.ver, Some(cl.epoch), next,
+                            );
+                            dynasm!(self.ops
+                                ; mov rax, QWORD cl.value as i64
+                                ; jmp => join
+                                ; => next
+                            );
+                        }
                         self.ensure_window_reg(obj, obj_v);
                         // Only legacy prototype probes materialize a window
                         // result. Avoid a store/load pair on normal IC hits.
@@ -4895,7 +5385,7 @@ impl Em<'_> {
                             reload = true;
                             done
                         };
-                        if let Some(clane) = self.f.class_read.get(&ip).copied() {
+                        if let Some(clane) = class_read.filter(|_| !class_ssa) {
                             super::super::proto_mem::emit_class_read_get(&mut self.ops, obj, dst, &clane, window_hit());
                         }
                         if str_char_code_at {
@@ -4967,7 +5457,7 @@ impl Em<'_> {
                         self.invalidate_window_state(s);
                         self.invalidate_window_reg(dst);
                         // The fast paths can bypass ensure_window_reg above.
-                        if array_first || (is_last_index && self.rep(obj_v) == Rep::Tagged) {
+                        if class_ssa || array_first || (is_last_index && self.rep(obj_v) == Rep::Tagged) {
                             self.invalidate_window_reg(obj);
                         }
                         if i.rep != Rep::Void {
@@ -5631,7 +6121,7 @@ impl Em<'_> {
                         };
                         made.push((l, dst));
                     }
-                    made.extend(self.cross_lanes(lane, ip, packed, argc, false, join));
+                    made.extend(self.cross_lanes(lane, ip, packed, argc, cold_cross, join));
                 }
                 if let Some(&(_, dst)) = made.first() {
                     let miss = self.ops.new_dynamic_label();
@@ -5676,6 +6166,7 @@ impl Em<'_> {
                 }
             }
             Op::Literal {
+                inlined,
                 plan_ptr,
                 shape,
                 val_base,
@@ -5683,10 +6174,15 @@ impl Em<'_> {
                 ip,
                 vals,
             } => {
-                let d3_miss = self.d3_deopt_transient.or(self.d3_deopt);
                 let s = i.fs.expect("a literal has a frame state");
-                // SAFETY: a root function's plan, which outlives the VM (the
-                // address Tier C bakes for the same literal).
+                // The inlinee's staged registers do not exist in the caller.
+                // Decline before acquiring an object, just as D3 does. The
+                // original call can refill the pool on its normal path.
+                let literal_miss = self.d3_deopt_transient.or(self.d3_deopt).or_else(|| {
+                    inlined.then(|| self.add_plain_bail(s, f.states[s as usize].ip))
+                });
+                // SAFETY: the main program and installed module prototypes
+                // retain these plans for the VM's lifetime, including inlinees.
                 let plan = unsafe { &*(plan_ptr as *const crate::bytecode::StaticKeyPlan) };
                 let packed = (u64::from(shape) << 32) | (u64::from(val_base) << 16) | u64::from(count);
                 #[cfg(not(feature = "safe-sandbox"))]
@@ -5704,11 +6200,11 @@ impl Em<'_> {
                         let next_off = (JIT_READY_OFFSET
                             + (class as usize) * std::mem::size_of::<ReadyClass>())
                             as i32;
-                        let miss = d3_miss.unwrap_or_else(|| self.ops.new_dynamic_label());
-                        let join = d3_miss.is_none().then(|| self.ops.new_dynamic_label());
+                        let miss = literal_miss.unwrap_or_else(|| self.ops.new_dynamic_label());
+                        let join = literal_miss.is_none().then(|| self.ops.new_dynamic_label());
                         // Pure prefix using ONLY `rax` before `miss` so live
                         // allocator regs remain intact for `write_state_full(s)`.
-                        let ready_mask: i8 = if d3_miss.is_some() {
+                        let ready_mask: i8 = if literal_miss.is_some() {
                             (crate::heap::JIT_SLOW_GC_REQUESTED
                                 | crate::heap::JIT_SLOW_GC_STRESS
                                 | crate::heap::JIT_SLOW_OBJ_REALM) as i8
@@ -5788,7 +6284,10 @@ impl Em<'_> {
                         return;
                     }
                 }
-                debug_assert!(d3_miss.is_none(), "d3_literal_ok verified fast path");
+                if let Some(miss) = literal_miss {
+                    dynasm!(self.ops ; jmp => miss);
+                    return;
+                }
                 let _ = &vals;
                 self.write_state(s);
                 dynasm!(self.ops
@@ -7386,8 +7885,8 @@ impl Em<'_> {
             }
             Op::HotVals(obj) => {
                 let (d, st) = self.dst_gpr(v);
-                // Only an immediately preceding GuardClass in this block leaves
-                // the exact mirror address live. A stress check may use scratch.
+                // A preceding GuardClass or a fused guard's fallthrough
+                // can leave this mirror address live. Stress checks use scratch.
                 if guarded_obj != Some(obj) || fs.is_some() {
                     let ro = self.gpr(obj, RDX);
                     let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
@@ -7404,6 +7903,12 @@ impl Em<'_> {
                 let rv = self.gpr(vals, RDX);
                 let (d, st) = self.dst_gpr(v);
                 self.emit_load_slot_disp(d, rv, 8 * slot as i32);
+                if let Some(uk) = self.d3_undo_stores.iter().position(|u| u.counter_load == Some(v)) {
+                    // Save the original bits before the increment reuses the register.
+                    // A failed guard still sees the unexecuted receiver ID (-1).
+                    let uoff = self.d3_undo_base + 16 * uk as i32;
+                    dynasm!(self.ops ; mov [rsp + uoff + 8], Rq(d));
+                }
                 self.done_gpr(d, st);
             }
             Op::LoadSlotOrSlow { vals, obj, slot, slow } => {
@@ -7459,6 +7964,7 @@ impl Em<'_> {
                         }
                     }
                     PropSlow::InlineMega {
+                        allow_getter,
                         key_id,
                         callee_fid,
                         callee_ip,
@@ -7475,7 +7981,7 @@ impl Em<'_> {
                             d,
                             stub,
                             try_mega: true,
-                            d3_getter: super::opt_d3_enabled(),
+                            d3_getter: allow_getter && super::opt_d3_enabled(),
                             getter_lbl: None,
                             key_id,
                             callee_fid,
@@ -7493,18 +7999,32 @@ impl Em<'_> {
                 if let Some(uk) = self.d3_undo_slot(v) {
                     let ro = self.gpr(obj, R10);
                     let uoff = self.d3_undo_base + 16 * uk as i32;
-                    let undo_deopt = self.d3_deopt_transient.expect("D3 undo requires transient deopt");
-                    self.emit_load_slot_disp(RAX, rv, 8 * slot as i32);
-                    dynasm!(self.ops
-                        ; mov [rsp + uoff + 8], rax
-                        ; shr rax, 48
-                        ; cmp eax, 0x7FFD
-                        ; je => undo_deopt
-                        ; mov DWORD [rsp + uoff], Rd(ro)
-                    );
+                    if self.d3_undo_stores[uk].counter_load.is_none() {
+                        let undo_deopt = self.d3_deopt_transient.expect("D3 undo requires transient deopt");
+                        self.emit_load_slot_disp(RAX, rv, 8 * slot as i32);
+                        dynasm!(self.ops
+                            ; mov [rsp + uoff + 8], rax
+                            ; shr rax, 48
+                            ; cmp eax, 0x7FFD
+                            ; je => undo_deopt
+                        );
+                    }
+                    dynasm!(self.ops ; mov DWORD [rsp + uoff], Rd(ro));
                 }
                 self.emit_store_slot_disp(rv, 8 * slot as i32, rx);
-                if !self.is_known_non_heap(val) {
+                if matches!(f.insts[val as usize].op, Op::AddStrPure(..))
+                    || (super::hoist::inline_literal_reuse_enabled()
+                        && matches!(f.insts[val as usize].op, Op::Literal { inlined: true, .. }))
+                {
+                    // String addition and a successful literal pop produce heap values.
+                    // Still filter the nursery edge and remember old holders.
+                    let done = self.ops.new_dynamic_label();
+                    dynasm!(self.ops ; mov rax, Rq(rx));
+                    let ro = self.gpr(obj, 1);
+                    dynasm!(self.ops ; mov edx, Rd(ro));
+                    self.emit_store_barrier_no_vol(done);
+                    dynasm!(self.ops ; => done);
+                } else if !self.is_known_non_heap(val) {
                     let barrier = self.ops.new_dynamic_label();
                     let done = self.ops.new_dynamic_label();
                     dynasm!(self.ops
@@ -7647,6 +8167,7 @@ impl Em<'_> {
                         }
                     }
                     PropSlow::InlineMega {
+                        allow_getter,
                         key_id,
                         callee_fid,
                         callee_ip,
@@ -7663,7 +8184,7 @@ impl Em<'_> {
                             d,
                             stub,
                             try_mega: true,
-                            d3_getter: super::opt_d3_enabled(),
+                            d3_getter: allow_getter && super::opt_d3_enabled(),
                             getter_lbl: None,
                             key_id,
                             callee_fid,
@@ -7680,6 +8201,13 @@ impl Em<'_> {
                 let is_i32 = self.rep(v) == Rep::I32;
                 let ro = self.gpr(obj, RDX);
                 let (d, st) = self.dst_gpr(v);
+                #[cfg(not(feature = "safe-sandbox"))]
+                if f.split_summary.contains(&obj) {
+                    debug_assert!(pure_deopt && is_i32);
+                    dynasm!(self.ops ; mov Rq(d), Rq(ro) ; shr Rq(d), 32);
+                    self.done_gpr(d, st);
+                    return;
+                }
                 let arr_raw = crate::vm::host_api::JIT_ARR_MIRROR_RAW_OFFSET as i32;
                 let arr_len = crate::vm::host_api::JIT_ARR_MIRROR_LEN_OFFSET as i32;
                 let hot_raw = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
@@ -7688,86 +8216,40 @@ impl Em<'_> {
                 let this_raw = crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32;
                 let slow = self.ops.new_dynamic_label();
                 let done = self.ops.new_dynamic_label();
+                let mut string_misses = None;
                 if super::opt_str_len_fast_enabled() && self.is_str_hinted(obj) {
                     let arr_chk = self.ops.new_dynamic_label();
                     let empty_or_slow = self.ops.new_dynamic_label();
+                    string_misses = Some((arr_chk, empty_or_slow));
+                    // Read the flat string length on the fall-through path.
+                    // Scale the index independently of the mirror base loads.
                     dynasm!(self.ops
-                        // String-first inline `.length` (for `str` receivers also
-                        // used by charCodeAt / string ops): zero taken branches and
-                        // no `arr_mirror` touch on flat non-empty strings.
                         ; mov rax, Rq(ro)
                         ; shr rax, 48
                         ; cmp eax, 0x7FFD
                         ; jne => slow
                         ; mov ecx, Rd(ro)
+                        ; add rcx, rcx
                         ; mov r10, [rdi + hot_raw]
-                        ; lea r10, [r10 + rcx * 8]
                         ; cmp DWORD [BYTE r10 + rcx * 8 + HOT_FID_DISP], crate::heap::FID_MIRROR_STR as i32
                         ; jne => arr_chk
                         ; mov r10, [rdi + upvals_raw]
-                        ; cmp QWORD [r10 + rcx * 8], 0
+                        ; cmp QWORD [r10 + rcx * 4], 0
                         ; je => empty_or_slow
                         ; mov r10, [rdi + this_raw]
-                        ; mov r10, [r10 + rcx * 8]
                     );
+                    // pin_ascii_str_mirror only publishes lengths in 1..=i32::MAX.
+                    // The packed ASCII constructors publish at most eight.
                     if is_i32 {
-                        dynasm!(self.ops
-                            ; cmp r10, i32::MAX
-                            ; ja => slow
-                            ; mov Rd(d), r10d
-                            ; jmp => done
-                        );
+                        dynasm!(self.ops ; mov Rd(d), [r10 + rcx * 4]);
                     } else {
                         dynasm!(self.ops
                             ; mov rax, QWORD TAG_INT as i64
-                            ; or rax, r10
+                            ; or rax, [r10 + rcx * 4]
                             ; mov Rq(d), rax
-                            ; jmp => done
                         );
                     }
-                    dynasm!(self.ops
-                        ; => empty_or_slow
-                        ; cmp ecx, crate::heap::INTERN_EMPTY as i32
-                        ; jne => slow
-                    );
-                    if is_i32 {
-                        dynasm!(self.ops
-                            ; xor Rd(d), Rd(d)
-                            ; jmp => done
-                        );
-                    } else {
-                        dynasm!(self.ops
-                            ; mov Rq(d), QWORD TAG_INT as i64
-                            ; jmp => done
-                        );
-                    }
-                    dynasm!(self.ops
-                        ; => arr_chk
-                        ; cmp ecx, [rdi + arr_len]
-                        ; jae => slow
-                        ; mov r10, [rdi + arr_raw]
-                        ; mov r11d, ecx
-                        ; shl r11, 4
-                        ; add r10, r11
-                        ; cmp QWORD [r10], 0
-                        ; je => slow
-                        ; mov r10, [r10 + 8]
-                        ; cmp r10, i32::MAX
-                        ; ja => slow
-                    );
-                    if is_i32 {
-                        dynasm!(self.ops
-                            ; mov Rd(d), r10d
-                            ; => done
-                        );
-                    } else {
-                        dynasm!(self.ops
-                            ; mov rax, QWORD TAG_INT as i64
-                            ; or rax, r10
-                            ; mov Rq(d), rax
-                            ; => done
-                        );
-                    }
+                    dynasm!(self.ops ; => done);
                 } else {
                     let (str_chk, empty_str) = (
                         self.ops.new_dynamic_label(),
@@ -7888,6 +8370,7 @@ impl Em<'_> {
                 }
                 let pure_deopt = pure_deopt || self.d3_deopt.is_some();
                 self.deferred_cold.push(ColdTask::LengthSlow {
+                    string_misses,
                     lbl: slow,
                     done,
                     obj,
@@ -7931,12 +8414,12 @@ impl Em<'_> {
                     ; mov r10, [r11]
                     ; cmp r10, [rdi + JIT_STR_PROTO_CCA_FN_BITS_OFFSET as i32]
                     ; jne => fail
+                    ; add rcx, rcx
                     ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-                    ; lea r10, [r10 + rcx * 8]
                     ; cmp DWORD [BYTE r10 + rcx * 8 + HOT_FID_DISP], crate::heap::FID_MIRROR_STR as i32
                     ; jne => pin
                     ; mov r10, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-                    ; mov Rq(d), [r10 + rcx * 8]
+                    ; mov Rq(d), [r10 + rcx * 4]
                     ; cmp Rq(d), 1
                     ; jbe => pin
                     ; => done
@@ -7959,7 +8442,19 @@ impl Em<'_> {
                 let slow = self.ops.new_dynamic_label();
                 let chk_packed = self.ops.new_dynamic_label();
                 let done = self.ops.new_dynamic_label();
-                self.index_to_rax(idx, slow);
+                if !is_tagged && self.rep(idx) == Rep::Tagged {
+                    // XOR leaves an Int's zero-extended payload. Any other
+                    // tag leaves a high bit set, so the unsigned length
+                    // checks below and in the packed path go slow. Only
+                    // fuse when out-of-bounds also goes to the helper.
+                    let rk = self.gpr(idx, R11);
+                    dynasm!(self.ops
+                        ; mov rax, QWORD TAG_INT as i64
+                        ; xor rax, Rq(rk)
+                    );
+                } else {
+                    self.index_to_rax(idx, slow);
+                }
                 let rp = self.gpr(ptr, R11);
                 dynasm!(self.ops
                     ; cmp Rq(rp), 1
@@ -8295,6 +8790,7 @@ impl Em<'_> {
                         }
                     }
                     PropSlow::InlineMega {
+                        allow_getter,
                         key_id,
                         callee_fid,
                         callee_ip,
@@ -8308,7 +8804,7 @@ impl Em<'_> {
                             d,
                             stub,
                             try_mega: true,
-                            d3_getter: super::opt_d3_enabled(),
+                            d3_getter: allow_getter && super::opt_d3_enabled(),
                             getter_lbl: None,
                             key_id,
                             callee_fid,
@@ -8427,10 +8923,10 @@ impl Em<'_> {
                     self.done_gpr(d, st);
                 }
             }
-            Op::AddStrPure(a, b) => {
+            Op::AddStrPure(a, b, mode) => {
                 #[cfg(feature = "safe-sandbox")]
                 {
-                    let _ = (a, b);
+                    let _ = (a, b, mode);
                     unreachable!("AddStrPure is never built under safe-sandbox");
                 }
                 #[cfg(not(feature = "safe-sandbox"))]
@@ -8447,36 +8943,50 @@ impl Em<'_> {
                     ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], GC_MASK
                     ; jnz => gc_miss
                 );
+                // A field update can append a complete string or another
+                // rope. Skip the probes specialized for a single character.
+                let field = mode == super::build::StrAddMode::Field;
+                let packed_hit = (!field && super::opt_packed_append_enabled())
+                    .then(|| self.ops.new_dynamic_label());
+                let rope = (packed_hit.is_some() && super::opt_rope_append_enabled())
+                    .then(|| self.ops.new_dynamic_label());
+                if let Some(hit) = packed_hit {
+                    self.probe_packed_append(a, b, hit, rope);
+                }
+                // All other misses must recheck the boxed operands. Neither
+                // scratch register is allocatable, so staging in rdx/r10
+                // preserves any live r8/r9 until save_vol.
                 let ra = self.gpr(a, RDX);
-                let rb = self.gpr(b, R11);
-                dynasm!(self.ops
-                    ; mov rax, Rq(ra)
-                    ; shr rax, 48
-                    ; cmp eax, 0x7FFD
-                    ; jne => type_miss
-                    ; mov r10, Rq(rb)
-                    ; shr r10, 48
-                    ; cmp r10d, 0x7FFD
-                    ; jne => type_miss
-                );
-                self.save_vol();
-                if ra == RDX && rb == 8 {
-                    // already in rdx, r8
-                } else if ra == 8 && rb == RDX {
-                    dynasm!(self.ops ; xchg rdx, r8);
-                } else if rb == RDX {
-                    dynasm!(self.ops ; mov r8, rdx ; mov rdx, Rq(ra));
+                let mut rb = self.gpr(b, R10);
+                if ra != RDX {
+                    dynasm!(self.ops ; mov rdx, Rq(ra));
+                }
+                let helper = if field {
+                    crate::vm::jit_field_str_concat as *const ()
                 } else {
-                    if ra != RDX {
-                        dynasm!(self.ops ; mov rdx, Rq(ra));
+                    crate::vm::jit_d3_str_concat as *const ()
+                };
+                dynasm!(self.ops ; mov rax, QWORD helper as i64);
+                if let Some(nonflat) = rope {
+                    let call = self.ops.new_dynamic_label();
+                    if rb != R10 {
+                        dynasm!(self.ops ; mov r10, Rq(rb));
+                        rb = R10;
                     }
-                    if rb != 8 {
-                        dynasm!(self.ops ; mov r8, Rq(rb));
-                    }
+                    dynasm!(self.ops
+                        ; jmp => call
+                        ; => nonflat
+                        ; mov edx, eax
+                        ; mov rax, QWORD crate::vm::jit_d3_rope_append as *const () as i64
+                        ; => call
+                    );
+                }
+                self.save_vol();
+                if rb != 8 {
+                    dynasm!(self.ops ; mov r8, Rq(rb));
                 }
                 dynasm!(self.ops
                     ; mov rcx, rdi
-                    ; mov rax, QWORD crate::vm::jit_d3_str_concat as *const () as i64
                     ; call rax
                 );
                 self.restore_vol();
@@ -8484,6 +8994,9 @@ impl Em<'_> {
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; je => type_miss
                 );
+                if let Some(hit) = packed_hit {
+                    dynasm!(self.ops ; => hit);
+                }
                 if let Some((d, st)) = dst_reg {
                     dynasm!(self.ops ; mov Rq(d), rax);
                     self.done_gpr(d, st);
@@ -8500,7 +9013,7 @@ impl Em<'_> {
                         JIT_SLOW_FLAGS_OFFSET, JIT_VERSIONS_RAW_OFFSET,
                     };
                     let d3_miss = self.d3_deopt_transient.or(self.d3_deopt);
-                    if let Some(miss) = d3_miss.filter(|_| !d3_add_t_is_int(f, b)) {
+                    if let Some(miss) = d3_miss.filter(|_| !is_tagged_int(f, b)) {
                         let dst_reg = (i.rep != Rep::Void).then(|| self.dst_gpr(v));
                         const GC_MASK: i8 =
                             (crate::heap::JIT_SLOW_GC_REQUESTED | crate::heap::JIT_SLOW_GC_STRESS) as i8;
@@ -8684,7 +9197,14 @@ impl Em<'_> {
                     );
                 } else {
                     let s = i.fs.expect("a captured write has a frame state");
-                    let slow = self.ops.new_dynamic_label();
+                    // A virtual split may still be live before the write.
+                    // Exit before committing instead of materializing in a
+                    // helper that could resume the optimized activation.
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    let virtual_split = f.split_materialize.contains_key(&s);
+                    #[cfg(feature = "safe-sandbox")]
+                    let virtual_split = false;
+                    let slow = if virtual_split { self.use_stub(Some(s)) } else { self.ops.new_dynamic_label() };
                     let done = self.ops.new_dynamic_label();
                     let act = crate::vm::host_api::JIT_ACT_UPVALS_OFFSET as i32;
                     dynasm!(self.ops
@@ -8719,6 +9239,9 @@ impl Em<'_> {
                         ; mov [r10 + rcx * 8], rax
                         ; => done
                     );
+                    if virtual_split {
+                        return;
+                    }
                     self.deferred_cold.push(ColdTask::UpvalSetSlow {
                         lbl: slow,
                         done,
@@ -8739,6 +9262,19 @@ impl Em<'_> {
                 keyed,
                 ..
             } => {
+                #[cfg(not(feature = "safe-sandbox"))]
+                if f.split_summary.contains(&obj) {
+                    debug_assert_eq!(i.rep, Rep::Tagged);
+                    let ro = self.gpr(obj, RDX);
+                    let (d, st) = self.dst_gpr(v);
+                    dynasm!(self.ops
+                        ; mov eax, Rd(ro)
+                        ; mov Rq(d), QWORD Value::heap(0).bits() as i64
+                        ; or Rq(d), rax
+                    );
+                    self.done_gpr(d, st);
+                    return;
+                }
                 let s = i.fs.expect("a read has a frame state");
                 let slow = self.ops.new_dynamic_label();
                 let done = self.ops.new_dynamic_label();
@@ -9067,7 +9603,24 @@ impl Em<'_> {
                     );
                     let known = self.keyed_edges.iter().find(|&&(u, _)| u == v).map(|&(_, l)| l);
                     dynasm!(self.ops ; mov r10, [BYTE r11 + rcx * 8 + HOT_VALS_DISP]);
-                    let arms = self.emit_slot_arms(&kg.ways, slow, known.is_some());
+                    let mut arms = self.emit_slot_arms(&kg.ways, slow, known.is_some());
+                    if known.is_some() && arms.len() > 1 {
+                        // The threaded edge has already proved membership.
+                        // Fall through to the slot shared by the most shapes
+                        // so this edge only compares the exceptions.
+                        let common = arms.iter().enumerate()
+                            .max_by_key(|&(_, &(slot, _))| {
+                                kg.ways.iter().filter(|&&(_, s)| s == slot).count()
+                            })
+                            .unwrap().0;
+                        if common == 0 {
+                            // Preserve the ordinary guard's fallthrough target.
+                            let first = arms[0].1;
+                            dynasm!(self.ops ; jmp => first);
+                        }
+                        let last = arms.len() - 1;
+                        arms.swap(common, last);
+                    }
                     let loaded = self.ops.new_dynamic_label();
                     for (idx, &(slot, arm)) in arms.iter().enumerate() {
                         let last = idx + 1 == arms.len();
@@ -10986,7 +11539,7 @@ impl Em<'_> {
                 self.emit_has_prop(key, obj, ip, inlined, plan, fs, Some(d), None);
                 self.done_gpr(d, st);
             }
-            Op::TryArrSearch { arr, needle, is_includes } => {
+            Op::TryArrSearch { arr, needle, is_includes, any } => {
                 let (d, st) = self.dst_gpr(v);
                 let arr_ok = self.f.heap.as_ref().and_then(|heap| {
                     if heap.arr_proto_ver == u32::MAX
@@ -11031,9 +11584,20 @@ impl Em<'_> {
                         self.emit_d3_load_arg_non_f64(Some(needle), 8);
                         self.emit_d3_load_arg_non_f64(Some(arr), RDX);
                     }
+                    if any {
+                        debug_assert!(is_includes);
+                        dynasm!(self.ops
+                            ; mov rcx, rdi
+                            ; mov rax, QWORD crate::vm::jit_arr_intersect as *const () as i64
+                            ; call rax
+                        );
+                    } else {
+                        dynasm!(self.ops
+                            ; mov ecx, is_includes as i32
+                            ;; self.stub_calls.call(&mut self.ops, self.shared.arr_search as i64, RAX)
+                        );
+                    }
                     dynasm!(self.ops
-                        ; mov ecx, is_includes as i32
-                        ;; self.stub_calls.call(&mut self.ops, self.shared.arr_search as i64, RAX)
                         ; .bytes crate::codegen::CMP_DEOPT
                         ; jne => done
                         ; => miss
@@ -11419,6 +11983,10 @@ impl Em<'_> {
                         (R::Exec, RegExpExecMode::BoolOnly) => {
                             Some((crate::vm::jit_regexp_exec_bool_reg as *const () as i64, false))
                         }
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        (R::Exec, RegExpExecMode::Normal) => {
+                            Some((crate::vm::jit_regexp_exec_reg as *const () as i64, true))
+                        }
                         (R::Match, RegExpExecMode::BoolOnly) => {
                             #[cfg(not(feature = "safe-sandbox"))]
                             let h = if lit_reg.is_some() {
@@ -11733,14 +12301,12 @@ impl Em<'_> {
                     }
                     Rep::Tagged => {
                         let ra = self.gpr(arg, RDX);
+                        // Only the 128 tagged ASCII integers can pass this
+                        // unsigned comparison after removing the Int tag.
                         dynasm!(self.ops
-                            ; mov rax, Rq(ra)
-                            ; mov r10, rax
-                            ; shr r10, 48
-                            ; cmp r10d, 0x7FF9
-                            ; jne => slow
-                            ; mov eax, eax
-                            ; cmp eax, 127
+                            ; mov rax, QWORD TAG_INT as i64
+                            ; xor rax, Rq(ra)
+                            ; cmp rax, 127
                             ; ja => slow
                         );
                     }
@@ -12401,6 +12967,12 @@ impl Em<'_> {
         }
     }
 
+    fn clear_slot_carry(&mut self) {
+        if let Some(plan) = self.slot_carry {
+            dynasm!(self.ops ; mov QWORD [rsp + plan.off], 0);
+        }
+    }
+
     fn emit_cold_task(&mut self, task: ColdTask) {
         let f = self.f;
         match task {
@@ -12785,12 +13357,8 @@ impl Em<'_> {
                     ; jz => falsy
                     ; jmp => truthy
                     ; tt_double:
-                    // Double: falsy iff +-0 or NaN.
-                    ; shl rax, 1
-                    ; jz => falsy
-                    ; mov rcx, QWORD ABS2_INF as i64
-                    ; cmp rax, rcx
-                    ; ja => falsy
+                    ;; self.emit_f64_truthy_cf()
+                    ; jae => falsy
                     ; jmp => truthy
                     ; tt_heap_stub:
                 );
@@ -12860,6 +13428,7 @@ impl Em<'_> {
                 let slow_written = self.ops.new_dynamic_label();
                 let got_vol = self.ops.new_dynamic_label();
                 dynasm!(self.ops ; => lbl);
+                self.clear_slot_carry();
                 let name = (packed >> 32) as u32;
                 let key_id = self.prop_key_id(name);
                 if let Some(&(ic_site, _)) = self
@@ -12962,6 +13531,7 @@ impl Em<'_> {
             } => {
                 let got = self.ops.new_dynamic_label();
                 dynasm!(self.ops ; => lbl);
+                self.clear_slot_carry();
                 let mut emit_cg = getter_lbl;
                 if try_mega && key_id != 0 {
                     let slow_vol = self.ops.new_dynamic_label();
@@ -13035,6 +13605,7 @@ impl Em<'_> {
                 ways_len,
             } => {
                 dynasm!(self.ops ; => lbl);
+                self.clear_slot_carry();
                 let name = (packed >> 32) as u32;
                 let key_id = self.prop_key_id(name);
                 if let Some(&(ic_site, _)) = self
@@ -13388,6 +13959,7 @@ impl Em<'_> {
                 }
             }
             ColdTask::LengthSlow {
+                string_misses,
                 lbl,
                 done,
                 obj,
@@ -13399,6 +13971,40 @@ impl Em<'_> {
                 is_i32,
             } => {
                 let heap = f.heap.expect("Tier O bodies have their helpers");
+                if let Some((array, empty)) = string_misses {
+                    let arr_raw = crate::vm::host_api::JIT_ARR_MIRROR_RAW_OFFSET as i32;
+                    let arr_len = crate::vm::host_api::JIT_ARR_MIRROR_LEN_OFFSET as i32;
+                    let box_len = self.ops.new_dynamic_label();
+                    dynasm!(self.ops
+                        ; => empty
+                        ; cmp rcx, (crate::heap::INTERN_EMPTY * 2) as i32
+                        ; jne => lbl
+                        ; xor r10d, r10d
+                        ; jmp => box_len
+                        ; => array
+                        ; shr rcx, 1
+                        ; cmp ecx, [rdi + arr_len]
+                        ; jae => lbl
+                        ; mov r10, [rdi + arr_raw]
+                        ; shl rcx, 4
+                        ; cmp QWORD [r10 + rcx], 0
+                        ; je => lbl
+                        ; mov r10, [r10 + rcx + 8]
+                        ; cmp r10, i32::MAX
+                        ; ja => lbl
+                        ; => box_len
+                    );
+                    if is_i32 {
+                        dynasm!(self.ops ; mov Rd(d), r10d ; jmp => done);
+                    } else {
+                        dynasm!(self.ops
+                            ; mov rax, QWORD TAG_INT as i64
+                            ; or rax, r10
+                            ; mov Rq(d), rax
+                            ; jmp => done
+                        );
+                    }
+                }
                 let got = self.ops.new_dynamic_label();
                 dynasm!(self.ops ; => lbl);
                 self.save_vol();
@@ -14743,6 +15349,45 @@ impl Em<'_> {
     ) {
         let ra = self.gpr(x, RDX);
         let rb = self.gpr(y, R11);
+        // Inlining can expose a computed integer (e.g. a token kind)
+        // compared with a field read. Its boxed bits match another Int
+        // directly. Only a double can also compare equal, including -0.
+        // Every non-number tag is a NaN in the double representation.
+        if let Some((lt, lf)) = branch {
+            let int_pair = if is_tagged_int(self.f, y) {
+                Some((rb, ra))
+            } else if is_tagged_int(self.f, x) {
+                Some((ra, rb))
+            } else {
+                None
+            };
+            if let Some((int, other)) = int_pair {
+                let (equal, unequal) = if eq { (lt, lf) } else { (lf, lt) };
+                // If only the low 32 bits differ, both are tagged integers.
+                // Settle the mismatch before converting either operand to
+                // double. Keep the original operands for mixed numeric tags.
+                dynasm!(self.ops
+                    ; mov rax, Rq(int)
+                    ; xor rax, Rq(other)
+                    ; je => equal
+                    ; shr rax, 32
+                    ; je => unequal
+                    ; movq xmm0, Rq(other)
+                    ; cvtsi2sd xmm1, Rd(int)
+                    ; ucomisd xmm0, xmm1
+                    ; jp => unequal
+                );
+                if fallthrough == Some(unequal) {
+                    dynasm!(self.ops ; je => equal);
+                } else {
+                    dynasm!(self.ops ; jne => unequal);
+                    if fallthrough != Some(equal) {
+                        dynasm!(self.ops ; jmp => equal);
+                    }
+                }
+                return;
+            }
+        }
         let non_heap = self.ops.new_dynamic_label();
         let chk_other = self.ops.new_dynamic_label();
         let chk_atoms = self.ops.new_dynamic_label();
@@ -14922,8 +15567,8 @@ impl Em<'_> {
             ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
             ; jnz => slow
             ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-            ; lea r10, [r10 + rcx * 8]
-            ; lea r10, [r10 + rcx * 8]
+            ; lea r11, [rcx + rcx]
+            ; lea r10, [r10 + r11 * 8]
             ; mov rdx, [r10]
             ; test rdx, rdx
             ; jns => slow
@@ -14931,20 +15576,20 @@ impl Em<'_> {
         let f = self.f;
         let ways = &f.has_prop_plans[pi as usize].ways;
         // 1. Own data ways (neither `JIT_SLOW_REALM_GLOBALS` nor `proto_of` needed).
+        // Shapes with the same layout can share the TDZ check. Keep the
+        // packed shape/fid in rdx for the inherited-property probes.
+        let mut own_slots = Vec::new();
         for &way in ways {
             if let HasPropWay::Own { shape, slot } = way {
-                let next = self.ops.new_dynamic_label();
-                let off = (slot * 8) as i32;
-                dynasm!(self.ops
-                    ; cmp edx, shape as i32
-                    ; jne => next
-                    ; mov r11, [BYTE r10 + HOT_VALS_DISP]
-                    ; mov rax, QWORD Value::UNINITIALIZED.bits() as i64
-                    ; cmp [r11 + off], rax
-                    ; je => slow
-                    ; jmp => true_lbl
-                    ; => next
-                );
+                let arm = match own_slots.iter().find(|&&(s, _)| s == slot) {
+                    Some(&(_, arm)) => arm,
+                    None => {
+                        let arm = self.ops.new_dynamic_label();
+                        own_slots.push((slot, arm));
+                        arm
+                    }
+                };
+                dynasm!(self.ops ; cmp edx, shape as i32 ; je => arm);
             }
         }
         // 2. Shared non-own prologue for `Class` and `PlainAbsentDefault` ways:
@@ -15012,7 +15657,7 @@ impl Em<'_> {
                     dynasm!(self.ops
                         ; mov rax, QWORD packed as i64
                         ; cmp rdx, rax
-                        ; jne => next
+                        ; jne BYTE => next
                         ; cmp DWORD [r11 + cidx_off], cidx_ver as i32
                         ; je => out_lbl
                         ; jmp => slow
@@ -15053,6 +15698,20 @@ impl Em<'_> {
             }
         }
         dynasm!(self.ops ; jmp => slow);
+        for (slot, arm) in own_slots {
+            dynasm!(self.ops
+                ; => arm
+                ; mov r11, [BYTE r10 + HOT_VALS_DISP]
+                ; mov rax, QWORD Value::UNINITIALIZED.bits() as i64
+            );
+            let off = (slot * 8) as i32;
+            if let Ok(disp) = i8::try_from(off) {
+                dynasm!(self.ops ; cmp [BYTE r11 + disp], rax);
+            } else {
+                dynasm!(self.ops ; cmp [r11 + off], rax);
+            }
+            dynasm!(self.ops ; je => slow ; jmp => true_lbl);
+        }
         if let Some(d) = dst {
             let done = done_opt.expect("dst mode allocates done label");
             dynasm!(self.ops
@@ -15117,22 +15776,19 @@ impl Em<'_> {
         dynasm!(self.ops ; mov rax, Rq(ra));
         match lit {
             Some("number") => {
+                // The four tags above TAG_INT are the only non-numbers.
                 dynasm!(self.ops
-                    ; mov rdx, rax
-                    ; shr rdx, 48
-                    ; sub edx, 0x7FF9
-                    ; cmp edx, 4
+                    ; shr rax, 48
+                    ; sub eax, 0x7FFA
+                    ; cmp eax, BYTE 3
                     ; ja => on_match
-                    ; test edx, edx
-                    ; jz => on_match
                     ; jmp => on_miss
                 );
             }
             Some("boolean") => {
                 dynasm!(self.ops
-                    ; mov rdx, rax
-                    ; shr rdx, 48
-                    ; cmp edx, 0x7FFA
+                    ; shr rax, 48
+                    ; cmp eax, 0x7FFA
                     ; je => on_match
                     ; jmp => on_miss
                 );
@@ -15166,12 +15822,13 @@ impl Em<'_> {
                     ; jne => on_miss
                     ; mov ecx, eax
                     ; mov r10, [rdi + hot_off]
-                    ; lea r10, [r10 + rcx * 8]
-                    ; cmp DWORD [r10 + rcx * 8], 0
+                    ; lea r11, [rcx + rcx]
+                    ; lea r10, [r10 + r11 * 8]
+                    ; cmp DWORD [r10], 0
                     ; jne => on_miss
-                    ; mov r11d, DWORD [BYTE r10 + rcx * 8 + HOT_FID_DISP]
+                    ; mov r11d, DWORD [BYTE r10 + HOT_FID_DISP]
                     ; cmp r11d, crate::heap::FID_MIRROR_STR as i32
-                    ; ja => chk_none
+                    ; ja BYTE => chk_none
                     ; jb => on_miss
                     ; cmp DWORD [rdi + special_max], -1
                     ; je => helper_call
@@ -15179,7 +15836,7 @@ impl Em<'_> {
                     // `shape == 0 && fid > FID_MIRROR_STR`: dict objects (`vals != 0`)
                     // and dense Arrays (`arr_mirror[idx].ptr != 0`) are never strings.
                     ; => chk_none
-                    ; cmp QWORD [BYTE r10 + rcx * 8 + HOT_VALS_DISP], 0
+                    ; cmp QWORD [BYTE r10 + HOT_VALS_DISP], 0
                     ; jne => on_miss
                     ; cmp ecx, DWORD [rdi + arr_len]
                     ; jae => helper_call
@@ -15210,11 +15867,11 @@ impl Em<'_> {
                     ; jne => immediate
                     ; mov ecx, eax
                     ; mov r10, [rdi + hot_off]
-                    ; lea r10, [r10 + rcx * 8]
-                    ; mov edx, DWORD [r10 + rcx * 8]
-                    ; mov r11d, DWORD [BYTE r10 + rcx * 8 + HOT_FID_DISP]
+                    ; lea r11, [rcx + rcx]
+                    ; mov edx, DWORD [r10 + r11 * 8]
+                    ; mov r11d, DWORD [BYTE r10 + r11 * 8 + HOT_FID_DISP]
                     ; test edx, edx
-                    ; jz => dict
+                    ; jz BYTE => dict
                     ; js => helper_call
                     ; test r11d, r11d
                     ; jns => helper_call
@@ -15223,8 +15880,8 @@ impl Em<'_> {
                     ; jmp => helper_call
                     ; => dict
                     ; cmp r11d, crate::heap::FID_MIRROR_STR as i32
-                    ; ja => chk_arr
-                    ; je => is_str_check
+                    ; ja BYTE => chk_arr
+                    ; je BYTE => is_str_check
                     ; cmp ecx, DWORD [rdi + special_max]
                     ; jbe => helper_call
                     ; cmp r11d, crate::heap::FID_MIRROR_FUNC_MAX as i32
@@ -15437,7 +16094,7 @@ impl Em<'_> {
                 miss
             };
             let ro = self.gpr(obj_v, RDX);
-            emit_class_guard(&mut self.ops, ro, cl.recv_shape, cl.class, cl.ver, cl.epoch, next);
+            self.guard_class(ro, cl.recv_shape, cl.class, cl.ver, cl.epoch, next);
             dynasm!(self.ops
                 ; mov rax, QWORD cl.value as i64
             );
@@ -16198,6 +16855,33 @@ impl Em<'_> {
                 );
                 return;
             }
+            if d3_const_closure_enabled() && !self.window_predicate.is_some_and(|p| p.1 == callee_v) {
+                if let Some((idx, disp)) = self.const_fid_address(callee_v) {
+                    use crate::vm::host_api::{JIT_D3_TAINTED_OFFSET, JIT_HOT_MIRROR_RAW_OFFSET};
+                    if super::ir_wanted(self.f.func_id) {
+                        eprintln!("[opt-d3-const] fn{} probes v{callee_v}", self.f.func_id);
+                    }
+                    // A tainted windowed call takes the same pure miss before
+                    // reading the entry. D3 callers do not consult this table.
+                    if self.d3_deopt.is_none() && super::opt_d3_self_tail_enabled() {
+                        let taint = JIT_D3_TAINTED_OFFSET as i32 + 4 * (idx & 255) as i32;
+                        dynasm!(self.ops
+                            ; cmp DWORD [rdi + taint], idx as i32
+                            ; je => miss
+                        );
+                    }
+                    dynasm!(self.ops
+                        ; mov ecx, idx as i32
+                        ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                        ; mov r10d, DWORD [r11 + disp]
+                    );
+                    self.emit_d3_invoke_known_fid_opt(
+                        this_v, args_v, argc, check_rare_flags, miss, call_deopt_miss,
+                        false, true,
+                    );
+                    return;
+                }
+            }
         }
         if self.rep(callee_v) != Rep::Tagged {
             dynasm!(self.ops ; jmp => miss);
@@ -16466,9 +17150,7 @@ impl Em<'_> {
                         return;
                     }
                     let ro = self.gpr(obj_v, RDX);
-                    emit_class_guard(
-                        &mut self.ops, ro, cl.recv_shape, cl.class, cl.ver, cl.epoch, d3_deopt,
-                    );
+                    self.guard_class(ro, cl.recv_shape, cl.class, cl.ver, cl.epoch, d3_deopt);
                 }
                 dynasm!(self.ops
                     ; mov ecx, (cl.value as u32) as i32
@@ -16686,7 +17368,7 @@ impl Em<'_> {
                 ; cmp edx, DWORD [rdi + JIT_OBJ_PROTO_IDX_OFFSET as i32]
                 ; je => lf
                 ; cmp rdx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
-                ; jae => proto_ok
+                ; jae BYTE => proto_ok
                 ; mov r11, [rdi + JIT_PROTO_RAW_OFFSET as i32]
                 ; cmp QWORD [r11 + rdx * 8], 0
                 ; jne => lf
@@ -16694,8 +17376,8 @@ impl Em<'_> {
                 // The mirror word: the shape, and above it the fid word,
                 // which names the class of a class's instance.
                 ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-                ; lea r10, [r10 + rdx * 8]
-                ; mov rcx, [r10 + rdx * 8]
+                ; lea r11, [rdx + rdx]
+                ; mov rcx, [r10 + r11 * 8]
                 ; test ecx, ecx
                 ; jz => lf
                 ; mov rax, rcx
@@ -16718,9 +17400,9 @@ impl Em<'_> {
                 ; add r11, rax
                 ; mov rax, QWORD site as i64
                 ; cmp [r11], rax
-                ; jne => way1
+                ; jne BYTE => way1
                 ; cmp [r11 + 8], rcx
-                ; je => found
+                ; je BYTE => found
                 ; => way1
                 ; add r11, 64
                 ; cmp [r11], rax
@@ -16739,7 +17421,7 @@ impl Em<'_> {
                 ; cmp DWORD [r11 + 20], eax
                 ; jne => prove
                 ; test BYTE [r11 + 44], 1
-                ; jz => chain_ok
+                ; jz BYTE => chain_ok
                 ; mov eax, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
                 ; cmp DWORD [r11 + 28], eax
                 ; jne => prove
@@ -16807,8 +17489,23 @@ impl Em<'_> {
                 ; mov rax, [r10 + rl.vals_base]
                 ; lea rax, [rax + rcx * 8]
             );
+            // Adjacent fields are often initialized to the same null or
+            // undefined. A store leaves its source intact, including rdx.
+            let mut previous = None;
             for (k, &u) in vals.iter().enumerate() {
-                let rv = self.gpr(u, RDX);
+                let rv = if let Op::ConstTagged(bits) = self.f.insts[u as usize].op {
+                    match previous {
+                        Some((last, reg)) if last == bits => reg,
+                        _ => {
+                            let reg = self.gpr(u, RDX);
+                            previous = Some((bits, reg));
+                            reg
+                        }
+                    }
+                } else {
+                    previous = None;
+                    self.gpr(u, RDX)
+                };
                 self.emit_store_slot_disp(RAX, (k as i32) * 8, rv);
             }
             let ro = self.gpr(obj, RDX);
@@ -16823,9 +17520,8 @@ impl Em<'_> {
                 ; mov DWORD [r10 + rl.shape], eax
                 ; mov ecx, Rd(ro)
                 ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-                ; mov rdx, rcx
-                ; shl rdx, 4
-                ; mov DWORD [r10 + rdx], eax
+                ; lea rdx, [rcx + rcx]
+                ; mov DWORD [r10 + rdx * 8], eax
                 ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
                 ; add DWORD [r10 + rcx * 4], n
                 ; jmp => lt
@@ -16840,6 +17536,91 @@ impl Em<'_> {
         }
     }
 
+    fn guard_class(&mut self, ro: u8, shape: u32, class: u32, ver: u32, epoch: u32, miss: DynamicLabel) {
+        let local = self.f.local_class_versions.contains(&(class, ver));
+        emit_class_guard(&mut self.ops, ro, shape, class, ver, (!local).then_some(epoch), miss);
+    }
+
+    /// A constant heap value proves the tag and index only. Both users
+    /// reload the current mirror base and read the live ID on each call.
+    fn const_fid_address(&self, x: V) -> Option<(u32, i32)> {
+        let Op::ConstTagged(bits) = self.f.insts[x as usize].op else { return None };
+        let value = Value::from_bits(bits);
+        if !value.is_heap() {
+            return None;
+        }
+        let idx = value.heap_index();
+        let offset = idx as usize * std::mem::size_of::<crate::heap::HotMirror>()
+            + crate::vm::host_api::JIT_HOT_FID_OFF;
+        Some((idx, i32::try_from(offset).ok()?))
+    }
+
+    /// Branch on a non-heap callee. Otherwise leave flags for the caller's
+    /// function ID test.
+    fn cmp_fid(&mut self, x: V, fid: u32, non_heap: DynamicLabel) {
+        let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
+        if constant_fid_enabled() {
+            if let Some((_, disp)) = self.const_fid_address(x) {
+                if super::ir_wanted(self.f.func_id) {
+                    eprintln!("[opt-fid] fn{} constant v{x} checks fn{fid}", self.f.func_id);
+                }
+                dynasm!(self.ops
+                    ; mov r11, [rdi + hot_off]
+                    ; cmp DWORD [r11 + disp], fid as i32
+                );
+                return;
+            }
+        }
+        let rx = self.gpr(x, RDX);
+        dynasm!(self.ops
+            ; mov rax, Rq(rx)
+            ; shr rax, 48
+            ; cmp eax, 0x7FFD
+            ; jne => non_heap
+            ; mov ecx, Rd(rx)
+            ; mov r11, [rdi + hot_off]
+            ; add rcx, rcx
+            ; cmp DWORD [BYTE r11 + rcx*8 + HOT_FID_DISP], fid as i32
+        );
+    }
+
+    /// Only an exact, non-empty data shape may reach the inlined loads.
+    /// TryShapeVals already checked the tag and shape. A hit is still
+    /// subject to the same special falsy heap cases as TruthyShape.
+    fn guard_truthy_vals(&mut self, obj: V, vals: V, miss: DynamicLabel) {
+        use crate::vm::host_api::{JIT_HTMLDDA_IDX_OFFSET, JIT_SLOW_FLAGS_OFFSET};
+        let rv = self.gpr(vals, RDX);
+        dynasm!(self.ops ; test Rq(rv), Rq(rv) ; jz => miss);
+        let ro = self.gpr(obj, RDX);
+        dynasm!(self.ops
+            ; cmp Rd(ro), DWORD [rdi + JIT_HTMLDDA_IDX_OFFSET as i32]
+            ; je => miss
+            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_TRUTHY_HEAP as i8
+            ; jnz => miss
+        );
+    }
+
+    /// Preserve the runtime's special falsy heap cases on the call path.
+    fn guard_truthy_shape(&mut self, obj: V, shape: u32, miss: DynamicLabel) {
+        use crate::vm::host_api::{JIT_HOT_MIRROR_RAW_OFFSET, JIT_HTMLDDA_IDX_OFFSET, JIT_SLOW_FLAGS_OFFSET};
+        let ro = self.gpr(obj, RDX);
+        dynasm!(self.ops
+            ; mov rax, Rq(ro)
+            ; shr rax, 48
+            ; cmp eax, 0x7FFD
+            ; jne => miss
+            ; mov ecx, Rd(ro)
+            ; cmp ecx, DWORD [rdi + JIT_HTMLDDA_IDX_OFFSET as i32]
+            ; je => miss
+            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_TRUTHY_HEAP as i8
+            ; jnz => miss
+            ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; add rcx, rcx
+            ; cmp DWORD [r11 + rcx*8], shape as i32
+            ; jne => miss
+        );
+    }
+
     fn emit_is_class_poly(
         &mut self,
         obj: V,
@@ -16852,7 +17633,7 @@ impl Em<'_> {
         let ro = self.gpr(obj, RDX);
         // One way can fall through to the inlined body on success.
         if let &[(shape, class, ver)] = ways {
-            emit_class_guard(&mut self.ops, ro, shape, class, ver, epoch, lf);
+            self.guard_class(ro, shape, class, ver, epoch, lf);
             return;
         }
         let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
@@ -16887,6 +17668,193 @@ impl Em<'_> {
             );
         }
         dynasm!(self.ops ; jmp => lf);
+    }
+
+    /// A partial inline rejoins a fallback that can run arbitrary code. Only
+    /// the successful path may already prove the next method's class guard.
+    /// Keep the join's phi moves and leave every other entry unchanged.
+    fn proven_class_edge(&self, mut from: usize, join: usize, uses: &[u32]) -> Option<usize> {
+        let f = self.f;
+        let b = &f.blocks[join];
+        let Term::Branch { cond, t, f: miss } = b.term else { return None };
+        let Op::IsClassPoly { obj, ref ways, epoch } = f.insts[cond as usize].op else {
+            return None;
+        };
+        if from >= join || t as usize <= join || t == miss || b.preds.len() < 2
+            || self.d3_deopt.is_some() || self.stress || ways.len() != 1
+            || uses[cond as usize] != 1 || f.insts[cond as usize].fs.is_some()
+            || b.insts.last() != Some(&cond) || b.entry_state.is_some()
+            || !b.insts[..b.insts.len() - 1].iter().all(|&v| matches!(f.insts[v as usize].op, Op::Phi(_)))
+            || self.has_edge_moves(join, t as usize)
+        {
+            return None;
+        }
+        // A single forward predecessor chain excludes alternate entries
+        // and loop-carried receivers. Allow only checks and direct data
+        // accesses. An inline property miss must not invoke a getter.
+        for _ in 0..16 {
+            let arm = &f.blocks[from];
+            let &[prev] = arm.preds.as_slice() else { return None };
+            if prev as usize >= from || !arm.insts.iter().all(|&v| matches!(f.insts[v as usize].op,
+                Op::HotVals(_) | Op::LoadSlot { .. } | Op::StoreSlot { .. }
+                | Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::GuardCharCodeStr(_)
+                | Op::TaggedToI32Exact(_) | Op::AddIK(..) | Op::Box(_) | Op::TaggedTruthy(_)
+                | Op::CmpI(..) | Op::InRangeI(..) | Op::StrictEqBits(..)
+                | Op::Length { pure_deopt: true, .. } | Op::CharCodeAt { .. }
+                | Op::GetPropShape { slow: PropSlow::InlineMega { allow_getter: false, .. }, .. }
+            )) {
+                return None;
+            }
+            let pred = &f.blocks[prev as usize];
+            if let Term::Branch { cond: test, t: yes, f: no } = pred.term {
+                if yes as usize == from && yes != no && pred.insts.last() == Some(&test)
+                    && matches!(&f.insts[test as usize].op,
+                        Op::IsClassPoly { obj: o, ways: w, epoch: e }
+                        if *o == obj && w == ways && *e == epoch)
+                {
+                    return Some(t as usize);
+                }
+            }
+            from = prev as usize;
+        }
+        None
+    }
+
+    /// A partial inline can return false after a single own-data probe.
+    /// On this edge a subsequent method call still has the original class
+    /// proof. A getter returning exactly the same value has no such proof.
+    fn class_false_edge(&self, bi: usize, test: V, uses: &[u32]) -> Option<(V, usize, usize, usize)> {
+        let f = self.f;
+        let b = &f.blocks[bi];
+        let Op::TaggedTruthy(prop) = f.insts[test as usize].op else { return None };
+        let [.., read, _] = b.insts.as_slice() else { return None };
+        if *read != prop || self.stress || self.d3_deopt.is_some() || !class_false_edge_enabled()
+            || !matches!(f.insts[prop as usize].op, Op::GetPropShape { slow: PropSlow::InlineMega { .. }, .. })
+            // The out-of-line getter will rejoin after the fast result's spill.
+            || !matches!(self.a.loc[prop as usize], Loc::Gpr(_))
+            || !b.insts[..b.insts.len() - 2].iter().all(|&v|
+                matches!(f.insts[v as usize].op, Op::HotVals(_) | Op::LoadSlot { .. }))
+        {
+            return None;
+        }
+        let &[prev] = b.preds.as_slice() else { return None };
+        let before = &f.blocks[prev as usize];
+        let Term::Branch { cond, t, f: miss } = before.term else { return None };
+        let Op::IsClassPoly { obj, ref ways, epoch } = f.insts[cond as usize].op else { return None };
+        if t as usize != bi || t == miss || prev >= t || ways.len() != 1 || before.insts.last() != Some(&cond) {
+            return None;
+        }
+        // The empty return arm contributes a constant false to a single
+        // phi. Preserve its edge move even if the phi is live after the test.
+        let Term::Branch { t: other, f: arm, .. } = b.term else { return None };
+        let ret = &f.blocks[arm as usize];
+        let Term::Jump(join) = ret.term else { return None };
+        let merge = &f.blocks[join as usize];
+        let &[phi, check] = merge.insts.as_slice() else { return None };
+        let Op::Phi(ref inputs) = f.insts[phi as usize].op else { return None };
+        let k = merge.preds.iter().position(|&p| p == arm)?;
+        let Term::Branch { cond: branch, t: yes, f: guard } = merge.term else { return None };
+        if arm == other || arm as usize <= bi || join <= arm || !ret.insts.is_empty()
+            || ret.entry_state.is_some() || merge.entry_state.is_some()
+            || self.ta_hoist_preheaders.iter().any(|(p, _)| *p == arm as usize)
+            || self.imm_boxed_bits(inputs[k]) != Some(Value::FALSE.bits())
+            || check != branch || uses[check as usize] != 1 || yes == guard || guard <= join
+            || !matches!(f.insts[check as usize].op, Op::TaggedTruthy(v) if v == phi)
+        {
+            return None;
+        }
+        let next = &f.blocks[guard as usize];
+        let Term::Branch { cond: c, t: hit, f: fail } = next.term else { return None };
+        if next.insts.as_slice() != [c] || next.entry_state.is_some() || hit <= guard || hit == fail
+            || uses[c as usize] != 1 || f.insts[c as usize].fs.is_some()
+            || self.has_edge_moves(guard as usize, hit as usize)
+            || !matches!(&f.insts[c as usize].op, Op::IsClassPoly { obj: o, ways: w, epoch: e }
+                if *o == obj && w == ways && *e == epoch)
+        {
+            return None;
+        }
+        Some((obj, arm as usize, join as usize, hit as usize))
+    }
+
+    /// On a range miss the input cannot match a second, narrower mask.
+    /// For an in-range miss we can also test the second mask directly
+    /// when neither of its forward edges has pending moves. Align both
+    /// masks to the first base so they use the same checked bit index.
+    fn nested_mask_targets(&self, mut from: usize, mut next: usize, test: V, uses: &[u32])
+        -> Option<(usize, Option<(usize, u64)>)>
+    {
+        let f = self.f;
+        let Op::InBitmaskI(x, base, mask) = f.insts[test as usize].op else { return None };
+        for _ in 0..4 {
+            let b = &f.blocks[next];
+            if next <= from || b.entry_state.is_some() || self.has_edge_moves(from, next) {
+                return None;
+            }
+            match b.term {
+                Term::Jump(dest) if b.insts.is_empty() => {
+                    if self.ta_hoist_preheaders.iter().any(|(p, _)| *p == next) {
+                        return None;
+                    }
+                    from = next;
+                    next = dest as usize;
+                }
+                Term::Branch { cond, t: hit, f: miss } if b.insts.as_slice() == [cond] => {
+                    let i = &f.insts[cond as usize];
+                    let Op::InBitmaskI(y, lo, bits) = i.op else { return None };
+                    let delta = lo.wrapping_sub(base) as u32;
+                    if x != y || uses[cond as usize] != 1 || i.fs.is_some()
+                        || delta > 63 || bits.leading_zeros() < mask.leading_zeros() + delta
+                        || miss as usize <= next || self.has_edge_moves(next, miss as usize)
+                    {
+                        return None;
+                    }
+                    let second = (nested_mask_bits_enabled() && hit as usize > next
+                        && !self.has_edge_moves(next, hit as usize))
+                        .then_some((hit as usize, bits << delta));
+                    return Some((miss as usize, second));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// A heap identity check also rejects an uninitialized global. Only
+    /// combine adjacent operations with the same recovery state. The use
+    /// count includes frame states, so no exit can need the omitted result.
+    fn global_object_guard(&mut self, load: V, idx: u32, guard: V) -> bool {
+        let f = self.f;
+        let Op::GuardConstObj { obj, oidx, ver } = f.insts[guard as usize].op else {
+            return false;
+        };
+        let fs = f.insts[load as usize].fs;
+        if obj != load || fs.is_none() || fs != f.insts[guard as usize].fs
+            || self.stress || self.d3_deopt.is_some() || !global_object_guard_enabled()
+        {
+            return false;
+        }
+        use crate::vm::host_api::{
+            JIT_GLOBALS_RAW_OFFSET, JIT_ROUTE_DIRTY_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+        };
+        let stub = self.use_stub(fs);
+        let bits = Value::heap(oidx).bits();
+        // Preserve both invalidation mechanisms: a changed global route
+        // and changes to the properties of the same constructor object.
+        dynasm!(self.ops
+            ; cmp BYTE [rdi + JIT_ROUTE_DIRTY_OFFSET as i32], 0
+            ; jne => stub
+            ; mov rax, [rdi + JIT_GLOBALS_RAW_OFFSET as i32]
+            ; mov r11, QWORD bits as i64
+            ; cmp [rax + 8 * idx as i32], r11
+            ; jne => stub
+            ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            ; cmp DWORD [r11 + 4 * oidx as i32], ver as i32
+            ; jne => stub
+        );
+        if super::ir_wanted(f.func_id) {
+            eprintln!("[opt-global-guard] fn{} v{load} global {idx} into v{guard}", f.func_id);
+        }
+        true
     }
 
     fn emit_all_blocks(
@@ -16924,15 +17892,23 @@ impl Em<'_> {
                         | Op::IsNullish { .. }
                         | Op::TypeOfIs { .. }
                         | Op::IsFid { .. }
+                        | Op::TruthyShape { .. }
+                        | Op::TruthyVals { .. }
                         | Op::IsClassPoly { .. }
                         | Op::AddRun { .. }
                 ) || (has_prop_fuse
                     && matches!(f.insts[cond as usize].op, Op::HasProp { .. }))))
             .then_some(cond)
         };
+        let mut fallthrough_guard = None;
         for (bi, b) in f.blocks.iter().enumerate() {
+            // Consume before any early exit, including D3's pruned blocks.
+            let mut guarded_obj = fallthrough_guard.take();
             self.window_known.clear();
             dynasm!(self.ops ; => block_labels[bi]);
+            if self.slot_carry.is_some_and(|p| b.insts.iter().any(|&v| !p.preserves(&f.insts[v as usize].op))) {
+                self.clear_slot_carry();
+            }
             if let (Some(d3), Some(can_ret)) = (self.d3_deopt, self.d3_can_ret) {
                 if !can_ret[bi] {
                     let target = self
@@ -16944,6 +17920,22 @@ impl Em<'_> {
                 }
             }
             let fuse = fused(b);
+            // A final load + box + comparison can use the original inputs
+            // at the load position. No intervening code, alternate entry,
+            // undo record or frame state may need either temporary.
+            let slot_int = fuse.and_then(|c| {
+                let Op::StrictEqH(_, x, y) = f.insts[c as usize].op else { return None };
+                let [.., load, boxed, _] = *b.insts.as_slice() else { return None };
+                if x != load || y != boxed || self.d3_deopt.is_some() || stress
+                    || !slot_int_branch_enabled() || uses[x as usize] != 1 || uses[y as usize] != 1
+                    || [c, x, y].iter().any(|&v| f.insts[v as usize].fs.is_some())
+                {
+                    return None;
+                }
+                let Op::LoadSlot { vals, slot } = f.insts[x as usize].op else { return None };
+                let Op::Box(src) = f.insts[y as usize].op else { return None };
+                (self.rep(src) == Rep::I32).then_some((vals, slot, src))
+            });
             // An immediately preceding, single-use atom test can feed the
             // branch directly. Equal strings then bypass the bitmap entirely.
             // Shared and hoisted tests keep their materialized boolean.
@@ -17219,6 +18211,8 @@ impl Em<'_> {
                 } else {
                     None
                 };
+            let false_edge = fuse.and_then(|c| self.class_false_edge(bi, c, uses))
+                .map(|edge| (edge, self.ops.new_dynamic_label()));
             self.d3_in_switch_arm = self.d3_has_switch && bi != 0;
             let d3_tail_inst = d3_tail_v.map(|(tv, _)| tv);
             if bi == 0 {
@@ -17232,8 +18226,18 @@ impl Em<'_> {
                     Op::CallOut { lane: CallLane::Plain { callee_v, .. }, .. }
                         if callee_v == callee))
             });
-            let mut guarded_obj = None;
-            for &v in &b.insts {
+            let skip = if slot_int.is_some() { 3 } else { 0 };
+            let mut body = b.insts[..b.insts.len() - skip].iter();
+            while let Some(&v) = body.next() {
+                if let Op::LoadGlobal(idx) = f.insts[v as usize].op {
+                    if uses[v as usize] == 1 && body.as_slice().first()
+                        .is_some_and(|&next| self.global_object_guard(v, idx, next))
+                    {
+                        body.next();
+                        guarded_obj = None;
+                        continue;
+                    }
+                }
                 if Some(v) != fuse && Some(v) != atom_guard && Some(v) != d3_tail_inst
                     && !prepared.is_some_and(|(callee, _)| callee == v)
                 {
@@ -17241,6 +18245,11 @@ impl Em<'_> {
                         self.d3_commit_tail.is_some_and(|ct| ct[v as usize]);
                     if let Some((gp1, _, _, slow_done)) = poly_thread {
                         if v == gp1 {
+                            self.poly_slow_done = Some(slow_done);
+                        }
+                    }
+                    if let Some((_, slow_done)) = false_edge {
+                        if body.as_slice().len() == 1 {
                             self.poly_slow_done = Some(slow_done);
                         }
                     }
@@ -17278,12 +18287,24 @@ impl Em<'_> {
                 } else {
                     block_labels[f_idx]
                 };
-                // When the false target is the very next block and neither edge
-                // needs phi moves, invert simple branch conditions to jump to
-                // `lt` and fall straight through to `f_idx` with zero `jmp`.
-                let invert_fallthrough = !t_moves && !f_moves && f_idx == bi + 1 && t_idx != bi + 1;
+                // Edge moves are emitted right here, true first. If only the
+                // false edge needs moves it can fall through to those moves,
+                // even when its destination is not the next block.
+                let fallthrough = if t_moves {
+                    Some(lt)
+                } else if f_moves {
+                    Some(lf)
+                } else if t_idx == bi + 1 {
+                    Some(lt)
+                } else if f_idx == bi + 1 {
+                    Some(lf)
+                } else {
+                    None
+                };
+                let invert_fallthrough = fallthrough == Some(lf);
                 let mut explicit_both = false;
                 let mut inverted_emitted = false;
+                let mut mirror_on_success = None;
                 match &f.insts[c as usize].op {
                     &Op::CmpF(cmp, x, y) => {
                         let xa = self.xmm(x, X1);
@@ -17359,8 +18380,34 @@ impl Em<'_> {
                         }
                     }
                     &Op::InBitmaskI(x, base, mask) => {
-                        self.emit_in_bitmask_cf(x, base, mask, lf);
-                        if invert_fallthrough {
+                        let mut range_miss = lf;
+                        let mut second = None;
+                        if !stress && self.d3_deopt.is_none() && nested_mask_range_enabled() {
+                            if let Some((miss, next)) = self.nested_mask_targets(bi, f_idx, c, uses) {
+                                if super::ir_wanted(f.func_id) {
+                                    eprintln!("[opt-mask] fn{} b{bi} range miss to b{miss}", f.func_id);
+                                }
+                                range_miss = block_labels[miss];
+                                second = next;
+                            }
+                        }
+                        self.emit_in_bitmask_cf(x, base, mask, range_miss);
+                        if let Some((hit, bits)) = second {
+                            // BT preserves the index in eax. The first test
+                            // takes priority even when the sets overlap.
+                            let target = block_labels[hit];
+                            dynasm!(self.ops
+                                ; jc => lt
+                                ; mov r10, QWORD bits as i64
+                                ; bt r10, rax
+                                ; jc => target
+                                ; jmp => range_miss
+                            );
+                            explicit_both = true;
+                            if super::ir_wanted(f.func_id) {
+                                eprintln!("[opt-mask-bits] fn{} b{bi} reuses index for b{hit}", f.func_id);
+                            }
+                        } else if invert_fallthrough {
                             dynasm!(self.ops ; jc => lt);
                             inverted_emitted = true;
                         } else {
@@ -17406,43 +18453,116 @@ impl Em<'_> {
                     }
                     &Op::F64Truthy(x) => {
                         let xa = self.xmm(x, X1);
-                        dynasm!(self.ops
-                            ; movq rax, Rx(xa)
-                            ; shl rax, 1
-                            ; jz => lf
-                            ; mov rcx, QWORD ABS2_INF as i64
-                            ; cmp rax, rcx
-                            ; ja => lf
-                        );
+                        dynasm!(self.ops ; movq rax, Rx(xa));
+                        self.emit_f64_truthy_cf();
+                        if invert_fallthrough {
+                            dynasm!(self.ops ; jb => lt);
+                            inverted_emitted = true;
+                        } else {
+                            dynasm!(self.ops ; jae => lf);
+                        }
                     }
                     &Op::TaggedTruthy(a) => {
-                        let tt_fallthrough = if t_moves {
-                            Some(lt)
-                        } else if f_moves {
-                            Some(lf)
-                        } else if t_idx == bi + 1 {
-                            Some(lt)
-                        } else if f_idx == bi + 1 {
-                            Some(lf)
-                        } else {
-                            None
-                        };
-                        self.emit_tagged_truthy_branch(a, lt, lf, tt_fallthrough);
+                        if let Some(((obj, arm, join, hit), slow_done)) = false_edge {
+                            if super::ir_wanted(f.func_id) {
+                                eprintln!("[opt-class-false] fn{} b{bi} own false -> b{hit}", f.func_id);
+                            }
+                            let ra = self.gpr(a, RDX);
+                            dynasm!(self.ops
+                                ; mov rcx, QWORD Value::FALSE.bits() as i64
+                                ; cmp Rq(ra), rcx
+                                ; jne => slow_done
+                            );
+                            self.edge_moves(arm, join);
+                            // The success block may consume the class guard's
+                            // mirror address directly. Restore both registers.
+                            let ro = self.gpr(obj, RDX);
+                            let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
+                            dynasm!(self.ops
+                                ; mov ecx, Rd(ro)
+                                ; mov r11, [rdi + hot_off]
+                                ; add rcx, rcx
+                                ; jmp => block_labels[hit]
+                                ; => slow_done
+                            );
+                        }
+                        self.emit_tagged_truthy_branch(a, lt, lf, fallthrough);
                         explicit_both = true;
                     }
                     &Op::StrictEqH(eq, x, y) => {
-                        let se_fallthrough = if t_moves {
-                            Some(lt)
-                        } else if f_moves {
-                            Some(lf)
-                        } else if t_idx == bi + 1 {
-                            Some(lt)
-                        } else if f_idx == bi + 1 {
-                            Some(lf)
+                        if let Some((vals, slot, src)) = slot_int {
+                            if super::ir_wanted(f.func_id) {
+                                eprintln!("[opt-slot-int] fn{} b{bi} compares slot {slot}", f.func_id);
+                            }
+                            let (equal, unequal) = if eq { (lt, lf) } else { (lf, lt) };
+                            let base = self.gpr(vals, RDX);
+                            let int = self.gpr(src, R11);
+                            let off = 8 * slot as i32;
+                            // A matching tagged integer needs just one memory
+                            // comparison. A double (including -0) can also
+                            // match. Other tags are NaNs, hence unordered.
+                            dynasm!(self.ops
+                                ; mov eax, Rd(int)
+                                ; mov r10, QWORD TAG_INT as i64
+                                ; or r10, rax
+                            );
+                            if let Some(plan) = self.slot_carry.filter(|p| p.cmp == c) {
+                                // A miss clears the speculative write at the
+                                // fallback block's entry. A hit keeps it live.
+                                if slot_carry_miss_enabled() {
+                                    // Every valid entry is a boxed integer, even
+                                    // when the matched field was a double. Only
+                                    // an invalidated entry has all zero bits.
+                                    dynasm!(self.ops
+                                        ; mov rax, [rsp + plan.off]
+                                        ; cmp rax, r10
+                                        ; je => equal
+                                        ; test rax, rax
+                                        ; jnz => unequal
+                                    );
+                                    if super::ir_wanted(f.func_id) {
+                                        eprintln!("[opt-slot-carry-miss] fn{} b{bi}", f.func_id);
+                                    }
+                                } else {
+                                    dynasm!(self.ops ; cmp [rsp + plan.off], r10 ; je => equal);
+                                }
+                                dynasm!(self.ops ; mov [rsp + plan.off], r10);
+                                if super::ir_wanted(f.func_id) {
+                                    eprintln!("[opt-slot-carry] fn{} b{bi} slot {slot}", f.func_id);
+                                }
+                            }
+                            if slot_int_miss_enabled() {
+                                // A difference confined to the low word proves
+                                // two unequal tagged integers. Reuse the loaded
+                                // bits instead of converting and reading again.
+                                dynasm!(self.ops
+                                    ; xor r10, [Rq(base) + off]
+                                    ; jz => equal
+                                    ; shr r10, 32
+                                    ; jz => unequal
+                                );
+                            } else {
+                                dynasm!(self.ops
+                                    ; cmp QWORD [Rq(base) + off], r10
+                                    ; je => equal
+                                );
+                            }
+                            dynasm!(self.ops
+                                ; cvtsi2sd xmm0, Rd(int)
+                                ; ucomisd xmm0, [Rq(base) + off]
+                                ; jp => unequal
+                            );
+                            if fallthrough == Some(unequal) {
+                                dynasm!(self.ops ; je => equal);
+                            } else {
+                                dynasm!(self.ops ; jne => unequal);
+                                if fallthrough != Some(equal) {
+                                    dynasm!(self.ops ; jmp => equal);
+                                }
+                            }
                         } else {
-                            None
-                        };
-                        self.emit_strict_eq_h(eq, x, y, None, Some((lt, lf)), se_fallthrough);
+                            self.emit_strict_eq_h(eq, x, y, None, Some((lt, lf)), fallthrough);
+                        }
                         explicit_both = true;
                     }
                     &Op::StrictEqId { eq, a, b, b_id } => {
@@ -17553,7 +18673,7 @@ impl Em<'_> {
                             let rok = self.gpr(atom_ok, R11);
                             dynasm!(self.ops ; test Rd(rok), Rd(rok) ; jz => cold);
                         }
-                        if t_moves || f_moves || (if eq { f_idx } else { t_idx }) != bi + 1 {
+                        if fallthrough != Some(ne_lbl) {
                             dynasm!(self.ops ; jmp => ne_lbl);
                         }
                         self.deferred_cold.push(ColdTask::StrictEqAtom {
@@ -17589,9 +18709,15 @@ impl Em<'_> {
                             ; cmp ecx, 0x7FFD
                             ; jne => non_null_lbl
                             ; cmp eax, DWORD [rdi + crate::vm::host_api::JIT_HTMLDDA_IDX_OFFSET as i32]
-                            ; je => null_lbl
-                            ; jmp => non_null_lbl
                         );
+                        if fallthrough == Some(null_lbl) {
+                            dynasm!(self.ops ; jne => non_null_lbl);
+                        } else {
+                            dynasm!(self.ops ; je => null_lbl);
+                            if fallthrough != Some(non_null_lbl) {
+                                dynasm!(self.ops ; jmp => non_null_lbl);
+                            }
+                        }
                         explicit_both = true;
                     }
                     &Op::TypeOfIs { a, code, neg } => {
@@ -17599,23 +18725,32 @@ impl Em<'_> {
                         explicit_both = true;
                     }
                     &Op::IsFid { v: x, fid } => {
-                        let rx = self.gpr(x, RDX);
-                        let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
-                        dynasm!(self.ops
-                            ; mov rax, Rq(rx)
-                            ; shr rax, 48
-                            ; cmp eax, 0x7FFD
-                            ; jne => lf
-                            ; mov ecx, Rd(rx)
-                            ; mov r11, [rdi + hot_off]
-                            ; lea r11, [r11 + rcx*8]
-                            ; cmp DWORD [BYTE r11 + rcx*8 + HOT_FID_DISP], fid as i32
-                            ; jne => lf
-                        );
+                        self.cmp_fid(x, fid, lf);
+                        if invert_fallthrough {
+                            dynasm!(self.ops ; je => lt);
+                            inverted_emitted = true;
+                        } else {
+                            dynasm!(self.ops ; jne => lf);
+                        }
+                    }
+                    &Op::TruthyVals { obj, vals } => {
+                        self.guard_truthy_vals(obj, vals, lf);
+                    }
+                    &Op::TruthyShape { obj, shape } => {
+                        self.guard_truthy_shape(obj, shape, lf);
+                        mirror_on_success = Some(obj);
                     }
                     Op::IsClassPoly { obj, ways, epoch } => {
                         self.emit_is_class_poly(*obj, ways, *epoch, lt, lf);
                         explicit_both = ways.len() != 1;
+                        // Only the single way uses emit_class_guard. Exclude
+                        // joins: proven_class_edge can skip the guard entirely
+                        // even if its success block has just one IR predecessor.
+                        if ways.len() == 1 && b.preds.len() < 2 && self.d3_deopt.is_none()
+                            && class_vals_reuse_enabled()
+                        {
+                            mirror_on_success = Some(*obj);
+                        }
                     }
                     Op::AddRun { obj, vals, site } => {
                         self.emit_add_run(*obj, vals, *site, lt, lf);
@@ -17634,9 +18769,24 @@ impl Em<'_> {
                     }
                     _ => unreachable!("only a compare fuses"),
                 }
-                if inverted_emitted {
-                    // Already jumped to `lt` on true and falls straight through to `f_idx == bi + 1`.
-                    continue;
+                // Both guards leave r11 + rcx*8 addressing the receiver's
+                // mirror. No other entry, edge copy or check may intervene.
+                if let Some(obj) = mirror_on_success.filter(|_| {
+                    !stress && t_idx == bi + 1 && t_idx != f_idx && !t_moves && !f_moves
+                }) {
+                    let next = &f.blocks[t_idx];
+                    if next.preds.as_slice() == [bi as u32]
+                        && next.entry_state.is_none()
+                        && next.insts.first().is_some_and(|&v| {
+                            let inst = &f.insts[v as usize];
+                            inst.fs.is_none() && matches!(inst.op, Op::HotVals(o) if o == obj)
+                        })
+                    {
+                        if super::ir_wanted(f.func_id) && matches!(f.insts[c as usize].op, Op::IsClassPoly { .. }) {
+                            eprintln!("[opt-class-vals] fn{} b{bi} -> b{t_idx} reuses v{obj}", f.func_id);
+                        }
+                        fallthrough_guard = Some(obj);
+                    }
                 }
                 if t_moves {
                     dynasm!(self.ops ; => lt);
@@ -17644,7 +18794,7 @@ impl Em<'_> {
                     if f_moves || t_idx != bi + 1 {
                         dynasm!(self.ops ; jmp => block_labels[t_idx]);
                     }
-                } else if !explicit_both && (f_moves || t_idx != bi + 1) {
+                } else if !explicit_both && !inverted_emitted && (f_moves || t_idx != bi + 1) {
                     dynasm!(self.ops ; jmp => block_labels[t_idx]);
                 }
                 if f_moves {
@@ -17664,8 +18814,17 @@ impl Em<'_> {
                         self.emit_ta_hoist_preheader(&items);
                     }
                     self.edge_moves(bi, s as usize);
-                    if s as usize != bi + 1 {
-                        dynasm!(self.ops ; jmp => block_labels[s as usize]);
+                    let mut target = s as usize;
+                    if class_guard_edge_enabled() {
+                        if let Some(hit) = self.proven_class_edge(bi, target, uses) {
+                            if super::ir_wanted(f.func_id) {
+                                eprintln!("[opt-edge] fn{} b{bi} -> b{hit} skips class guard b{s}", f.func_id);
+                            }
+                            target = hit;
+                        }
+                    }
+                    if target != bi + 1 {
+                        dynasm!(self.ops ; jmp => block_labels[target]);
                     }
                 }
                 Term::Branch { cond, t, f: fb } => {
@@ -17675,11 +18834,17 @@ impl Em<'_> {
                     let t_moves = self.has_edge_moves(bi, t_idx);
                     let f_moves = self.has_edge_moves(bi, f_idx);
                     let rc = self.gpr(cond, RDX);
-                    if !t_moves && !f_moves && f_idx == bi + 1 && t_idx != bi + 1 {
+                    if !t_moves && (f_moves || f_idx == bi + 1) {
                         dynasm!(self.ops
                             ; test Rd(rc), Rd(rc)
                             ; jnz => block_labels[t_idx]
                         );
+                        if f_moves {
+                            self.edge_moves(bi, f_idx);
+                            if f_idx != bi + 1 {
+                                dynasm!(self.ops ; jmp => block_labels[f_idx]);
+                            }
+                        }
                     } else {
                         let lf = if f_moves {
                             self.ops.new_dynamic_label()
@@ -17763,17 +18928,28 @@ impl Em<'_> {
                                 None
                             };
                             let non_int = zero_lbl.map(|_| self.ops.new_dynamic_label());
-                            // A positive case range is contiguous in the tagged
-                            // representation. A single unsigned bounds test rejects
-                            // other tags, negative values and both kinds of zero.
-                            if min_val > 0 {
+                            let sparse = span >= 16 && targets.iter().flatten().take(6).count() <= 5;
+                            // Nonnegative cases are contiguous in the tagged
+                            // representation. The subtraction also tests the
+                            // first case, so zero-based dispatchers can reach
+                            // zero directly without an indirect jump. Preserve
+                            // the original bits for the -0 check on a miss.
+                            if min_val >= 0 && !sparse {
                                 let base = Value::int(min_val).bits() as i64;
+                                if zero_lbl.is_some() {
+                                    dynasm!(self.ops ; mov rax, Rq(rv));
+                                }
                                 dynasm!(self.ops
                                     ; mov r10, QWORD base
                                     ; mov rdx, Rq(rv)
                                     ; sub rdx, r10
+                                );
+                                if let Some(zl) = zero_lbl {
+                                    dynasm!(self.ops ; je => zl);
+                                }
+                                dynasm!(self.ops
                                     ; cmp rdx, span
-                                    ; ja => def_lbl
+                                    ; ja => non_int.unwrap_or(def_lbl)
                                 );
                             } else {
                                 dynasm!(self.ops
@@ -17782,17 +18958,34 @@ impl Em<'_> {
                                     ; shr r10, 48
                                     ; cmp r10d, 0x7FF9
                                     ; jne => non_int.unwrap_or(def_lbl)
-                                    ; mov edx, eax
-                                    ; sub edx, min_val
-                                    ; cmp edx, span
-                                    ; ja => def_lbl
                                 );
+                                if sparse {
+                                    // A handful of direct branches avoids the
+                                    // mostly-default table and its extra jumps.
+                                    for (i, target) in targets.iter().enumerate() {
+                                        if target.is_some() {
+                                            let key = min_val + i as i32;
+                                            dynasm!(self.ops ; cmp eax, key ; je => slot_labels[i]);
+                                        }
+                                    }
+                                    dynasm!(self.ops ; jmp => def_lbl);
+                                } else {
+                                    dynasm!(self.ops
+                                        ; mov edx, eax
+                                        ; sub edx, min_val
+                                        ; cmp edx, span
+                                        ; ja => def_lbl
+                                    );
+                                }
                             }
-                            dynasm!(self.ops
-                                ; lea r10, [=> jtab]
-                                ; lea rax, [r10 + rdx * 8]
-                                ; jmp rax
-                            );
+                            if !sparse {
+                                dynasm!(self.ops
+                                    ; lea r10, [=> jtab]
+                                    ; lea rax, [r10 + rdx * 8]
+                                    ; jmp rax
+                                );
+                                self.pending_jtabs.push((jtab, slot_labels));
+                            }
                             if let (Some(ni), Some(zl)) = (non_int, zero_lbl) {
                                 dynasm!(self.ops
                                     ; => ni
@@ -17802,7 +18995,6 @@ impl Em<'_> {
                                     ; jmp => def_lbl
                                 );
                             }
-                            self.pending_jtabs.push((jtab, slot_labels));
                         }
                         Rep::F64 => {
                             let xv = self.xmm(val, X1);
@@ -18421,6 +19613,8 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::CalleeUpvalGet { .. }
         | Op::CalleeThis { .. }
         | Op::GuardClass { .. }
+        | Op::TruthyShape { .. }
+        | Op::TruthyVals { .. }
         | Op::IsClassPoly { .. }
         | Op::ClassConst { .. }
         | Op::UpvalGet(_)
@@ -18502,8 +19696,9 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
             Some(MethodIntr::FnCall(n)) => *n <= 4,
             _ => false,
         },
+        // InlineTail emits only a clean decline in D3, like a guard.
         Op::CallOut {
-            lane: CallLane::Prop { .. },
+            lane: CallLane::Prop { .. } | CallLane::InlineTail { .. },
             ..
         } => true,
         Op::MakeCell { fn_name, .. } => {
@@ -18537,7 +19732,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
     }
 }
 
-fn d3_add_t_is_int(f: &Func, b: V) -> bool {
+fn is_tagged_int(f: &Func, b: V) -> bool {
     match f.insts[b as usize].op {
         Op::Box(u) => f.insts[u as usize].rep == Rep::I32,
         Op::ConstTagged(bits) => Value::from_bits(bits).is_int(),
@@ -18548,7 +19743,7 @@ fn d3_add_t_is_int(f: &Func, b: V) -> bool {
 fn d3_add_t_ok(f: &Func, a: V, b: V) -> bool {
     #[cfg(not(feature = "safe-sandbox"))]
     {
-        if d3_add_t_is_int(f, b) {
+        if is_tagged_int(f, b) {
             match f.insts[a as usize].op {
                 Op::ConstTagged(bits) => Value::from_bits(bits).is_heap(),
                 _ => true,
@@ -18727,6 +19922,8 @@ fn d3_op_never_deopts(op: &Op) -> bool {
             | Op::TypeOfIs { .. }
             | Op::TypeOfSame { .. }
             | Op::IsFid { .. }
+            | Op::TruthyShape { .. }
+            | Op::TruthyVals { .. }
             | Op::IsClassPoly { .. }
             | Op::LenOf { .. }
             | Op::TryArrSearch { .. }
@@ -19050,7 +20247,8 @@ fn d3_is_js_callout(op: &Op) -> bool {
     matches!(
         op,
         Op::CallOut {
-            lane: CallLane::Plain { .. }
+            lane: CallLane::InlineTail { .. }
+                | CallLane::Plain { .. }
                 | CallLane::Method {
                     intr: None | Some(MethodIntr::FnCall(_)),
                     ..
@@ -19064,7 +20262,8 @@ fn d3_is_non_d3_callout(op: &Op) -> bool {
     matches!(
         op,
         Op::CallOut {
-            lane: CallLane::Plain { d3_probe: false, .. }
+            lane: CallLane::InlineTail { .. }
+                | CallLane::Plain { d3_probe: false, .. }
                 | CallLane::Method {
                     intr: None | Some(MethodIntr::FnCall(_)),
                     d3_probe: false,
@@ -19075,7 +20274,31 @@ fn d3_is_non_d3_callout(op: &Op) -> bool {
     )
 }
 
-/// Collect pre-deopt non-heap property stores `(inst_v, slot)` that can be
+struct D3UndoStore {
+    store: V,
+    slot: u32,
+    counter_load: Option<V>,
+}
+
+/// A checked integer update proves the old value is not a heap reference.
+/// Require consecutive instructions in one block and the same slot and base
+/// so no other store, call or collection can intervene before the write.
+fn d3_counter_load(f: &Func, before: &[V], store: &Op) -> Option<V> {
+    let Op::StoreSlot { vals, val, slot, .. } = *store else {
+        return None;
+    };
+    let &[.., load, check, add, boxed] = before else {
+        return None;
+    };
+    (val == boxed
+        && matches!(f.insts[boxed as usize].op, Op::Box(src) if src == add)
+        && matches!(f.insts[add as usize].op, Op::AddIK(src, _, false) if src == check)
+        && matches!(f.insts[check as usize].op, Op::TaggedToI32Exact(src) if src == load)
+        && matches!(f.insts[load as usize].op, Op::LoadSlot { vals: base, slot: s } if base == vals && s == slot))
+    .then_some(load)
+}
+
+/// Collect pre-deopt non-heap property stores that can be
 /// rolled back in reverse topological order on any D3 deopt. Returns
 /// `Some(Vec::new())` when no rollback is needed (`d3_commit_tail_ops_ok`),
 /// `Some(undo)` when `1..=4` undoable stores cover every pre-deopt mutation on
@@ -19086,7 +20309,7 @@ fn d3_collect_undo_stores(
     kept: &[bool],
     can_deopt: &[bool],
     allow_undo: bool,
-) -> Option<Vec<(V, u32)>> {
+) -> Option<Vec<D3UndoStore>> {
     if d3_commit_tail_ops_ok(f, kept, can_deopt) {
         return Some(Vec::new());
     }
@@ -19107,7 +20330,7 @@ fn d3_collect_undo_stores(
             }
         }
     }
-    let mut undo: Vec<(V, u32)> = Vec::new();
+    let mut undo = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         if !kept[bi] {
             continue;
@@ -19144,7 +20367,11 @@ fn d3_collect_undo_stores(
             if undo.len() >= 4 {
                 return None;
             }
-            undo.push((v, slot));
+            undo.push(D3UndoStore {
+                store: v,
+                slot,
+                counter_load: d3_counter_load(f, &b.insts[..pos], op),
+            });
         }
     }
     Some(undo)
@@ -19217,7 +20444,7 @@ fn d3_has_commit_tail_mut_callee(f: &Func, kept: &[bool]) -> bool {
 fn d3_partial_commit_tail_blocks(
     f: &Func,
     allow_undo: bool,
-) -> Option<(Vec<bool>, Vec<(V, u32)>)> {
+) -> Option<(Vec<bool>, Vec<D3UndoStore>)> {
     if !super::opt_d3_mut_tail_enabled() {
         return None;
     }
@@ -19250,7 +20477,8 @@ fn d3_partial_commit_tail_blocks(
                     && matches!(
                         op,
                         Op::CallOut {
-                            lane: CallLane::Plain { d3_probe: false, .. }
+                            lane: CallLane::InlineTail { .. }
+                                | CallLane::Plain { d3_probe: false, .. }
                                 | CallLane::Method {
                                     intr: None | Some(MethodIntr::FnCall(_)),
                                     d3_probe: false,
@@ -19389,9 +20617,9 @@ fn d3_partial_commit_tail_blocks(
     }
 }
 
-fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>, bool, Vec<(V, u32)>) {
+fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>, bool, Vec<D3UndoStore>) {
     #[cfg(not(feature = "safe-sandbox"))]
-    if !f.virt_obj_stacks.is_empty() {
+    if !f.virt_obj_stacks.is_empty() || !f.split_summary.is_empty() {
         return (D3Kind::None, Vec::new(), false, Vec::new());
     }
     if !f.d3_proto_ok || f.param_count > 3 || f.blocks.is_empty() {
@@ -19578,7 +20806,7 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::MathCall1(..)
             | Op::MathCall2(..)
             | Op::CmpT(..)
-    ) || matches!(op, Op::AddT(_, b) if !d3_add_t_is_int(f, *b))
+    ) || matches!(op, Op::AddT(_, b) if !is_tagged_int(f, *b))
       || matches!(op, Op::AddStrPure(..))
 }
 
@@ -19865,6 +21093,9 @@ pub(crate) fn emit(
     let slot_base = bail_off + 8;
     let ta_base = slot_base + 8 * a.slots as i32;
     let c3 = ta_base + TA_RECORD * i32::from(f.ta_records);
+    let has_inline_tail = f.insts.iter().any(|inst| {
+        matches!(inst.op, Op::CallOut { lane: CallLane::InlineTail { .. }, .. })
+    });
     let has_d3_method_probe = super::opt_d3_enabled()
         && f.insts.iter().any(|inst| {
             matches!(
@@ -19881,11 +21112,15 @@ pub(crate) fn emit(
             )
         });
     let mut frame = c3
-        + if f.cross.is_empty() && f.ic_sites.is_empty() && f.class_read.is_empty() && !has_d3_method_probe {
+        + if f.cross.is_empty() && f.ic_sites.is_empty() && f.class_read.is_empty() && !has_d3_method_probe && !has_inline_tail {
             0
         } else {
             C3_SCRATCH
         };
+    let slot_carry = if has_inline_tail { SlotCarry::plan(f, frame) } else { None };
+    if slot_carry.is_some() {
+        frame += 8;
+    }
     #[cfg(not(feature = "safe-sandbox"))]
     let (virt_stack_base, flat_scratch_off) = if f.virt_obj_stacks.is_empty() {
         (0, 0)
@@ -19916,6 +21151,9 @@ pub(crate) fn emit(
         dynasm!(ops ; push Rq(r));
     }
     emit_sub_rsp(&mut ops, frame);
+    if let Some(plan) = slot_carry {
+        dynasm!(ops ; mov QWORD [rsp + plan.off], 0);
+    }
     for (k, &x) in xmm_saves.iter().enumerate() {
         let off = OUT_AREA + 16 * k as i32;
         dynasm!(ops ; movdqu [rsp + off], Rx(x));
@@ -19968,7 +21206,7 @@ pub(crate) fn emit(
                     probe_sites += 1;
                     cross_sites += 1;
                 }
-                Op::CallOut { lane: CallLane::Plain { .. } | CallLane::Computed { .. }, .. } => {
+                Op::CallOut { lane: CallLane::Plain { .. } | CallLane::InlineTail { .. } | CallLane::Computed { .. }, .. } => {
                     cross_sites += 1;
                 }
                 _ => {}
@@ -19980,9 +21218,7 @@ pub(crate) fn emit(
                 }
             }
             if let Some(s) = inst.fs {
-                for &(_, x) in &f.states[s as usize].regs {
-                    uses[x as usize] += 1;
-                }
+                f.states[s as usize].for_each_val(|x| uses[x as usize] += 1);
             }
         }
         match b.term {
@@ -20032,6 +21268,7 @@ pub(crate) fn emit(
         }
     }
     let mut em = Em {
+        slot_carry,
         ops,
         f,
         a,
@@ -20902,6 +22139,7 @@ pub(crate) fn emit(
         let (d3_ta_hoist_preheaders, d3_ta_pinned_insts) =
             compute_ta_hoist_plan(f, &d3_alloc, d3_ta_base, Some(&d3_can_ret));
         let mut d3_em = Em {
+            slot_carry: None,
             ops,
             f,
             a: &d3_alloc,
@@ -21103,7 +22341,8 @@ pub(crate) fn emit(
         );
         if !d3_undo_stores.is_empty() {
             let hot_off = JIT_HOT_MIRROR_RAW_OFFSET as i32;
-            for (uk, &(_, slot)) in d3_undo_stores.iter().enumerate().rev() {
+            for (uk, store) in d3_undo_stores.iter().enumerate().rev() {
+                let slot = store.slot;
                 let uoff = d3_undo_base + 16 * uk as i32;
                 let skip = d3_em.ops.new_dynamic_label();
                 dynasm!(d3_em.ops

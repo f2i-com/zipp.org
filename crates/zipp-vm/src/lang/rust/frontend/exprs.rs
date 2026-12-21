@@ -15,6 +15,15 @@ impl<'a> RsEmitter<'a> {
     }
 
     pub(super) fn emit_block_with_hint(&mut self, block: &Block, hint: Option<&str>) -> R<Reg> {
+        match self.emit_block_value(block, hint)? {
+            Some(reg) => Ok(reg),
+            None => self.undefined(),
+        }
+    }
+
+    // A loop body still evaluates its tail for effects, but doesn't need a
+    // unit value. Keep LoadUndefined out of otherwise numeric loop regions.
+    fn emit_block_value(&mut self, block: &Block, hint: Option<&str>) -> R<Option<Reg>> {
         self.push_scope();
         let saved_uses = self.local_uses.clone();
         let saved_fns = self.block_fns.clone();
@@ -43,17 +52,13 @@ impl<'a> RsEmitter<'a> {
             }
             self.emit_stmt(stmt)?;
         }
-        let result = if let Some(ref tail) = block.tail {
-            self.emit_expr_with_hint(tail, hint)?
-        } else if let Some(r) = tail_reg {
-            r
-        } else {
-            self.undefined()?
-        };
+        if let Some(ref tail) = block.tail {
+            tail_reg = Some(self.emit_expr_with_hint(tail, hint)?);
+        }
         self.local_uses = saved_uses;
         self.block_fns = saved_fns;
         self.pop_scope();
-        Ok(result)
+        Ok(tail_reg)
     }
 
     pub(super) fn emit_stmt(&mut self, stmt: &Stmt) -> R<()> {
@@ -101,13 +106,28 @@ impl<'a> RsEmitter<'a> {
                     let _ = self.emit_block(eb)?;
                     self.patch(j_done, self.here())?;
                 } else {
+                    // The initializer temporaries die here. A single unboxed
+                    // binding can reuse their first slot. Pattern destructuring
+                    // and cell creation may still need the original value.
+                    if let PatKind::Ident {
+                        name, subpat: None, ..
+                    } = &pat.kind
+                    {
+                        if !self.boxed_vars.contains(name) {
+                            self.release(mark);
+                        }
+                    }
                     self.emit_pat_bind(pat, val, nk)?;
                 }
                 // Do NOT release registers allocated for new local bindings!
                 return Ok(());
             }
             StmtKind::Expr { expr, .. } => {
-                let _ = self.emit_expr(expr)?;
+                if let ExprKind::Assign { op, left, right } = &expr.kind {
+                    self.emit_assign(*op, left, right)?;
+                } else {
+                    self.emit_expr(expr)?;
+                }
             }
         }
         self.release(mark);
@@ -545,7 +565,10 @@ impl<'a> RsEmitter<'a> {
                 }
             }
             ExprKind::Binary { op, left, right } => self.emit_binary(*op, left, right),
-            ExprKind::Assign { op, left, right } => self.emit_assign(*op, left, right),
+            ExprKind::Assign { op, left, right } => {
+                self.emit_assign(*op, left, right)?;
+                self.undefined()
+            }
             ExprKind::Cast { expr: inner, ty } => {
                 let v = self.emit_expr(inner)?;
                 let name = type_base_name(ty);
@@ -759,6 +782,38 @@ impl<'a> RsEmitter<'a> {
         self.helper("mkRef", &[v])
     }
 
+    fn local_reg(&self, expr: &Expr) -> Option<Reg> {
+        let ExprKind::Path(p) = &expr.kind else {
+            return None;
+        };
+        if p.leading_colon || p.segments.len() != 1 {
+            return None;
+        }
+        self.lookup_local(&p.segments[0].ident)
+            .filter(|v| !v.boxed)
+            .map(|v| v.reg)
+    }
+
+    fn binary_operands(&mut self, left: &Expr, right: &Expr) -> R<(Reg, Reg)> {
+        // Only read the left local in place when evaluating the RHS cannot
+        // overwrite it. An effectful RHS needs the original snapshot.
+        let rhs = self.local_reg(right);
+        let lhs = if rhs.is_some() || matches!(right.kind, ExprKind::Literal(_)) {
+            self.local_reg(left)
+        } else {
+            None
+        };
+        let a = match lhs {
+            Some(reg) => reg,
+            None => self.emit_expr(left)?,
+        };
+        let b = match rhs {
+            Some(reg) => reg,
+            None => self.emit_expr(right)?,
+        };
+        Ok((a, b))
+    }
+
     fn emit_binary(&mut self, op: BinOp, left: &Expr, right: &Expr) -> R<Reg> {
         // Short-circuit `&&` and `||`
         if op == BinOp::And {
@@ -784,23 +839,27 @@ impl<'a> RsEmitter<'a> {
 
         let lk = self.infer_num_kind(left);
         let rk = self.infer_num_kind(right);
-        let both_num = lk.is_numeric() && rk.is_numeric();
-        // A numeric literal cannot change the left operand. Read an unboxed
-        // local in place, keeping parameter comparisons visible to the JIT.
-        let local = match (&left.kind, &right.kind) {
-            (ExprKind::Path(p), ExprKind::Literal(_))
-                if both_num && p.segments.len() == 1 && !p.leading_colon =>
-            {
-                self.lookup_local(&p.segments[0].ident).filter(|v| !v.boxed)
+        // x - k coerces x numerically, so a negative immediate is equivalent.
+        // Exclude zero (-0 - 0 differs from -0 + 0) and wide/trait operations.
+        if op == BinOp::Sub && matches!(lk, NumKind::Int | NumKind::Size) && rk == NumKind::Int {
+            if let ExprKind::Literal(Literal::Int(k, _)) = right.kind {
+                if k > 0 && k <= i32::MAX as u128 {
+                    let a = match self.local_reg(left) {
+                        Some(reg) => reg,
+                        None => self.emit_expr(left)?,
+                    };
+                    let dst = self.alloc()?;
+                    self.emit(Instr::AddInt {
+                        dst,
+                        a,
+                        imm: -(k as i32),
+                        upd: false,
+                    })?;
+                    return Ok(dst);
+                }
             }
-            _ => None,
-        };
-        let a = match local {
-            Some(v) => v.reg,
-            None => self.emit_expr(left)?,
-        };
-        let b = self.emit_expr(right)?;
-
+        }
+        let (a, b) = self.binary_operands(left, right)?;
         self.emit_binary_values(op, lk, rk, a, b, right)
     }
 
@@ -842,7 +901,7 @@ impl<'a> RsEmitter<'a> {
         ]))
     }
 
-    fn emit_assign(&mut self, op: Option<BinOp>, left: &Expr, right: &Expr) -> R<Reg> {
+    fn emit_assign(&mut self, op: Option<BinOp>, left: &Expr, right: &Expr) -> R<()> {
         let apply_op = |this: &mut Self, cur: Reg, rhs: Reg, lk: NumKind, rk: NumKind| -> R<Reg> {
             let Some(bin_op) = op else {
                 return Ok(rhs);
@@ -857,13 +916,17 @@ impl<'a> RsEmitter<'a> {
                 if let Some(lv) = self.lookup_local(name) {
                     let rhs = self.emit_expr(right)?;
                     let val = if op.is_some() {
-                        let cur = self.load_local(lv)?;
+                        let cur = if lv.boxed {
+                            self.load_local(lv)?
+                        } else {
+                            lv.reg
+                        };
                         apply_op(self, cur, rhs, lv.num_kind, rk)?
                     } else {
                         rhs
                     };
                     self.store_local(lv, val)?;
-                    return self.undefined();
+                    return Ok(());
                 }
                 let raw = vec![name.clone()];
                 if let Some((_, slot)) = self.syms.lookup_static_global(&self.mod_prefix, &raw) {
@@ -876,7 +939,7 @@ impl<'a> RsEmitter<'a> {
                         rhs
                     };
                     self.emit(Instr::StoreGlobal { idx: slot, src: val })?;
-                    return self.undefined();
+                    return Ok(());
                 }
                 return Err(format!("Rust: assignment to undeclared variable `{name}`"));
             }
@@ -899,13 +962,15 @@ impl<'a> RsEmitter<'a> {
                         self.emit_entry_operands(receiver, method, type_args, args)?
                     {
                         let rhs = self.emit_expr(right)?;
-                        return self.helper("addEntryOrInsert", &[map, key, value, rhs]);
+                        self.helper("addEntryOrInsert", &[map, key, value, rhs])?;
+                        return Ok(());
                     }
                 }
                 let pref = self.emit_expr(ptr)?;
                 let rhs = self.emit_expr(right)?;
                 if op == Some(BinOp::Add) {
-                    return self.helper("addAssignRef", &[pref, rhs]);
+                    self.helper("addAssignRef", &[pref, rhs])?;
+                    return Ok(());
                 }
                 let val = if op.is_some() {
                     let cur = self.helper("rget", &[pref])?;
@@ -914,7 +979,7 @@ impl<'a> RsEmitter<'a> {
                     rhs
                 };
                 self.helper("rset", &[pref, val])?;
-                self.undefined()
+                Ok(())
             }
             ExprKind::Field { receiver, field } => {
                 let obj = self.emit_expr(receiver)?;
@@ -927,7 +992,7 @@ impl<'a> RsEmitter<'a> {
                     rhs
                 };
                 self.helper("setField", &[obj, fname, val])?;
-                self.undefined()
+                Ok(())
             }
             ExprKind::TupleIndex { receiver, index } => {
                 let obj = self.emit_expr(receiver)?;
@@ -940,7 +1005,7 @@ impl<'a> RsEmitter<'a> {
                     rhs
                 };
                 self.helper("setTupleIdx", &[obj, idx, val])?;
-                self.undefined()
+                Ok(())
             }
             ExprKind::Index { receiver, index } => {
                 let obj = self.emit_expr(receiver)?;
@@ -952,7 +1017,8 @@ impl<'a> RsEmitter<'a> {
                 } else {
                     rhs
                 };
-                self.emit_index(obj, idx, Some(val))
+                self.emit_index(obj, idx, Some(val))?;
+                Ok(())
             }
             _ => Err(format!("Rust: invalid assignment target: {:?}", left.kind)),
         }
@@ -1191,13 +1257,42 @@ impl<'a> RsEmitter<'a> {
 
     // ---- Control flow ----
 
+    fn emit_condition(&mut self, expr: &Expr, fails: &mut Vec<usize>) -> R<()> {
+        // In branch position an && chain needs no intermediate bool.
+        if let ExprKind::Binary { op, left, right } = &expr.kind {
+            if *op == BinOp::And {
+                self.emit_condition(left, fails)?;
+                return self.emit_condition(right, fails);
+            }
+            // Match the direct numeric cases in emit_binary_values. For
+            // wide or overloaded comparisons keep the runtime dispatch.
+            if matches!(op, BinOp::Lt | BinOp::Le)
+                && matches!(
+                    self.infer_num_kind(left),
+                    NumKind::Int | NumKind::Size | NumKind::Float
+                )
+                && matches!(
+                    self.infer_num_kind(right),
+                    NumKind::Int | NumKind::Size | NumKind::Float
+                )
+            {
+                let (a, b) = self.binary_operands(left, right)?;
+                fails.push(self.emit(if *op == BinOp::Lt {
+                    Instr::JumpIfNotLt { a, b, target: 0 }
+                } else {
+                    Instr::JumpIfNotLe { a, b, target: 0 }
+                })?);
+                return Ok(());
+            }
+        }
+        let c = self.emit_expr(expr)?;
+        fails.push(self.jump_if_false(c)?);
+        Ok(())
+    }
+
     fn emit_if_cond(&mut self, cond: &IfCond, fails: &mut Vec<usize>) -> R<()> {
         match cond {
-            IfCond::Expr(e) => {
-                let c = self.emit_expr(e)?;
-                fails.push(self.jump_if_false(c)?);
-                Ok(())
-            }
+            IfCond::Expr(e) => self.emit_condition(e, fails),
             IfCond::Let { pat, expr } => {
                 let v = self.emit_expr(expr)?;
                 self.emit_pat_match(pat, v, fails)
@@ -1276,7 +1371,7 @@ impl<'a> RsEmitter<'a> {
             breaks: Vec::new(),
             continues: Vec::new(),
         });
-        let _ = self.emit_block(body)?;
+        self.emit_block_value(body, None)?;
         self.emit(Instr::Jump { target: head_pc })?;
         let end_pc = self.here();
         let ctx = self.loops.pop().unwrap();
@@ -1300,7 +1395,7 @@ impl<'a> RsEmitter<'a> {
         self.push_scope();
         let mut fails = Vec::new();
         self.emit_if_cond(cond, &mut fails)?;
-        let _ = self.emit_block(body)?;
+        self.emit_block_value(body, None)?;
         self.pop_scope();
         self.emit(Instr::Jump { target: head_pc })?;
         let end_pc = self.here();
@@ -1392,7 +1487,7 @@ impl<'a> RsEmitter<'a> {
                     breaks: Vec::new(),
                     continues: Vec::new(),
                 });
-                let _ = self.emit_block(body)?;
+                self.emit_block_value(body, None)?;
                 let step_pc = self.here();
                 self.emit(Instr::AddInt {
                     dst: i_reg,
@@ -1457,7 +1552,7 @@ impl<'a> RsEmitter<'a> {
         });
         self.push_scope();
         self.emit_pat_bind(pat, step_val, NumKind::Unknown)?;
-        let _ = self.emit_block(body)?;
+        self.emit_block_value(body, None)?;
         self.pop_scope();
         self.emit(Instr::Jump { target: head_pc })?;
         let end_pc = self.here();

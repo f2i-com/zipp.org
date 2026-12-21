@@ -88,6 +88,7 @@ env_off_switch! {
 pub(super) const STR_MEMO_CHAR_CODE_AT: usize = 0;
 const STR_MEMO_CHAR_AT: usize = 1;
 const STR_MEMO_INDEX_OF: usize = 2;
+pub(super) const STR_MEMO_SLICE: usize = 3;
 pub(super) const STR_MEMO_INCLUDES: usize = 8;
 const STR_MEMO_AT: usize = 18;
 pub(super) const STR_MEMO_TO_UPPER: usize = 19;
@@ -99,7 +100,7 @@ pub(crate) fn str_memo_id(name: &str) -> Option<usize> {
         "charCodeAt" => STR_MEMO_CHAR_CODE_AT,
         "charAt" => STR_MEMO_CHAR_AT,
         "indexOf" => STR_MEMO_INDEX_OF,
-        "slice" => 3,
+        "slice" => STR_MEMO_SLICE,
         "substring" => 4,
         "split" => 5,
         "trim" => 6,

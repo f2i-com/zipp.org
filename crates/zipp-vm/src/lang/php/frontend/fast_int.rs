@@ -69,6 +69,7 @@ pub(super) struct FastMethodCompiled {
 enum MapKeyKind {
     Unknown,
     NonIntAsciiStr,
+    PrefixedInt(u32),
     Int,
 }
 
@@ -79,11 +80,22 @@ enum MapValKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyPacking {
+    Disabled,
+    AwaitingMap,
+    Enabled,
+    Used,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ValKind {
     Int,
     Bool,
     Null,
     AsciiStr { non_int_key: bool, non_empty: bool },
+    // The local holds just the integer suffix. The prefix is a string
+    // constant index, shared by every access to a map with this key kind.
+    PrefixedInt(u32),
     LocalMap(MapKeyKind, MapValKind),
     LocalObj,
 }
@@ -107,6 +119,7 @@ impl ValKind {
                 non_int_key: n1 && n2,
                 non_empty: e1 && e2,
             }),
+            (ValKind::PrefixedInt(a), ValKind::PrefixedInt(b)) if a == b => Some(self),
             (ValKind::LocalMap(a, va), ValKind::LocalMap(b, vb)) => {
                 let k = match (a, b) {
                     (MapKeyKind::Unknown, x) | (x, MapKeyKind::Unknown) => x,
@@ -176,6 +189,7 @@ struct FastIntBuilder {
     /// Map variables currently being iterated by an enclosing `foreach`.
     iterated_maps: HashSet<String>,
     split_field: Option<SplitField>,
+    key_packing: KeyPacking,
     /// Persistent hoisted `(set_fn_reg, get_fn_reg)` allocated BEFORE `emit_stmts`
     /// so `StmtKind::Expr`'s `next_reg` save/restore never recycles them, while
     /// keeping Tier-C's native `captured method lane` active with zero in-loop `GetProp`!
@@ -280,6 +294,10 @@ impl FastIntBuilder {
 
     fn load_str(&mut self, value: &str) -> R<Reg> {
         let si = self.string_index(value);
+        self.load_string_index(si)
+    }
+
+    fn load_string_index(&mut self, si: u32) -> R<Reg> {
         let cidx = match self.string_consts.get(&si) {
             Some(&i) => i,
             None => {
@@ -496,10 +514,19 @@ impl FastIntBuilder {
         let name = self.string_index(method);
         let argc = args.len() as u16;
         let saved = self.next_reg;
-        let arg_base = if argc == 0 { obj } else { self.alloc_block(argc)? };
-        for (i, &src) in args.iter().enumerate() {
-            self.emit(Instr::Move { dst: arg_base + i as u16, src })?;
-        }
+        // CallMethod reads a contiguous range. A single argument already
+        // occupies one, including the cursor of a charCodeAt scan.
+        let arg_base = match args {
+            [] => obj,
+            [arg] => *arg,
+            _ => {
+                let base = self.alloc_block(argc)?;
+                for (i, &src) in args.iter().enumerate() {
+                    self.emit(Instr::Move { dst: base + i as u16, src })?;
+                }
+                base
+            }
+        };
         self.emit(Instr::CallMethod { dst, obj, name, arg_base, argc })?;
         self.next_reg = saved;
         Ok(dst)
@@ -568,7 +595,7 @@ impl FastIntBuilder {
             StmtKind::Block(body) => self.emit_stmts(body),
             StmtKind::Expr(e) => {
                 let saved = self.next_reg;
-                let ok = self.emit_expr_raw(e)?.is_some();
+                let ok = self.emit_expr_raw(e, true)?.is_some();
                 self.next_reg = saved;
                 Ok(ok)
             }
@@ -704,7 +731,7 @@ impl FastIntBuilder {
             } => {
                 for e in init {
                     let saved = self.next_reg;
-                    if self.emit_expr_raw(e)?.is_none() {
+                    if self.emit_expr_raw(e, true)?.is_none() {
                         return Ok(false);
                     }
                     self.next_reg = saved;
@@ -715,7 +742,7 @@ impl FastIntBuilder {
                 if !cond.is_empty() {
                     for e in &cond[..cond.len() - 1] {
                         let saved = self.next_reg;
-                        if self.emit_expr_raw(e)?.is_none() {
+                        if self.emit_expr_raw(e, true)?.is_none() {
                             return Ok(false);
                         }
                         self.next_reg = saved;
@@ -741,7 +768,7 @@ impl FastIntBuilder {
                 }
                 for e in step {
                     let saved = self.next_reg;
-                    if self.emit_expr_raw(e)?.is_none() {
+                    if self.emit_expr_raw(e, true)?.is_none() {
                         return Ok(false);
                     }
                     self.next_reg = saved;
@@ -868,6 +895,7 @@ impl FastIntBuilder {
                         non_empty: false,
                     },
                     MapKeyKind::Int => ValKind::Int,
+                    MapKeyKind::PrefixedInt(prefix) => ValKind::PrefixedInt(prefix),
                     MapKeyKind::Unknown => unreachable!(),
                 };
                 if let Some((ref kname, _)) = key_binding {
@@ -1255,12 +1283,61 @@ impl FastIntBuilder {
         Some((vreg, atom))
     }
 
+    /// A literal prefix followed by a decimal integer is injective within
+    /// that prefix. Keep its suffix in a local or a map, reconstructing the
+    /// string only if PHP observes the text. All reads and writes of a map
+    /// must agree on the prefix, including reads through ?? and isset.
+    fn emit_map_key(
+        &mut self,
+        expr: &Expr,
+        expected: MapKeyKind,
+    ) -> R<Option<(Reg, MapKeyKind)>> {
+        let Some((reg, kind)) = self.emit_key_expr(expr)? else {
+            return Ok(None);
+        };
+        let key = match kind {
+            ValKind::Int => MapKeyKind::Int,
+            ValKind::AsciiStr { non_int_key: true, .. } => MapKeyKind::NonIntAsciiStr,
+            ValKind::PrefixedInt(prefix) => MapKeyKind::PrefixedInt(prefix),
+            _ => return Ok(None),
+        };
+        Ok((expected == MapKeyKind::Unknown || expected == key).then_some((reg, key)))
+    }
+
+    fn emit_key_expr(&mut self, expr: &Expr) -> R<Option<(Reg, ValKind)>> {
+        if matches!(self.key_packing, KeyPacking::Enabled | KeyPacking::Used) {
+            if let ExprKind::Var(name) = &expr.kind {
+                if self.assigned.contains(name) {
+                    if let Some(&kind @ ValKind::PrefixedInt(_)) = self.var_kinds.get(name) {
+                        return Ok(Some((self.locals[name], kind)));
+                    }
+                }
+            }
+            if let ExprKind::Binary { op: BinOp::Concat, left, right } = &expr.kind {
+                if let ExprKind::String(prefix) = &left.kind {
+                    if prefix.is_ascii() && prefix_prevents_php_int_key(prefix) {
+                        self.key_packing = KeyPacking::Used;
+                        let Some((suffix, ValKind::Int)) = self.emit_expr(right)? else {
+                            return Ok(None);
+                        };
+                        // A computed key snapshots the suffix even when the
+                        // RHS of an indexed write changes the source variable.
+                        let dst = self.alloc()?;
+                        self.emit(Instr::Move { dst, src: suffix })?;
+                        return Ok(Some((dst, ValKind::PrefixedInt(self.string_index(prefix)))));
+                    }
+                }
+            }
+        }
+        self.emit_expr(expr)
+    }
+
     /// An assignment, cast or interpolated string can reuse a local register.
     /// Its result must survive evaluation of a later operand that changes the
     /// same local. Only a bare variable has PHP's deferred read semantics.
     fn emit_expr(&mut self, expr: &Expr) -> R<Option<(Reg, ValKind)>> {
         let saved = self.next_reg;
-        let Some((reg, kind)) = self.emit_expr_raw(expr)? else {
+        let Some((reg, kind)) = self.emit_expr_raw(expr, false)? else {
             return Ok(None);
         };
         if reg < saved && !matches!(expr.kind, ExprKind::Var(_)) {
@@ -1271,7 +1348,7 @@ impl FastIntBuilder {
         Ok(Some((reg, kind)))
     }
 
-    fn emit_expr_raw(&mut self, expr: &Expr) -> R<Option<(Reg, ValKind)>> {
+    fn emit_expr_raw(&mut self, expr: &Expr, statement: bool) -> R<Option<(Reg, ValKind)>> {
         match &expr.kind {
             ExprKind::Null => {
                 if self.use_i32_bound {
@@ -1485,6 +1562,15 @@ impl FastIntBuilder {
                 if matches!(kind, ValKind::LocalMap(_, _) | ValKind::LocalObj) {
                     return Ok(None);
                 }
+                if let ValKind::PrefixedInt(prefix) = kind {
+                    let a = self.load_string_index(prefix)?;
+                    let dst = self.alloc()?;
+                    self.emit(Instr::Add { dst, a, b: reg })?;
+                    return Ok(Some((
+                        dst,
+                        ValKind::AsciiStr { non_int_key: true, non_empty: true },
+                    )));
+                }
                 if let Some(field) = self.split_field_for(expr, true) {
                     let slice = self.call_method(field.text, "slice", &[field.start, field.end])?;
                     return Ok(Some((slice, kind)));
@@ -1532,17 +1618,9 @@ impl FastIntBuilder {
                 let Some(&mreg) = self.locals.get(mname) else {
                     return Ok(None);
                 };
-                let Some((kr, kk)) = self.emit_expr(kexpr)? else {
+                let Some((kr, _)) = self.emit_map_key(kexpr, mkk)? else {
                     return Ok(None);
                 };
-                let ok_key = match (mkk, kk) {
-                    (MapKeyKind::NonIntAsciiStr, ValKind::AsciiStr { non_int_key: true, .. }) => true,
-                    (MapKeyKind::Int, ValKind::Int) => true,
-                    _ => false,
-                };
-                if !ok_key {
-                    return Ok(None);
-                }
                 let dst = self.alloc()?;
                 let get_atom = self.string_index("get");
                 let callee = if let Some((_, get_reg)) = self.map_method_regs {
@@ -1706,18 +1784,8 @@ impl FastIntBuilder {
                     let Some(&mreg) = self.locals.get(mname) else {
                         return Ok(None);
                     };
-                    let Some((kr, kk)) = self.emit_expr(kexpr)? else {
+                    let Some((kr, new_mkk)) = self.emit_map_key(kexpr, mkk)? else {
                         return Ok(None);
-                    };
-                    let new_mkk = match (mkk, kk) {
-                        (
-                            MapKeyKind::Unknown | MapKeyKind::NonIntAsciiStr,
-                            ValKind::AsciiStr {
-                                non_int_key: true, ..
-                            },
-                        ) => MapKeyKind::NonIntAsciiStr,
-                        (MapKeyKind::Unknown | MapKeyKind::Int, ValKind::Int) => MapKeyKind::Int,
-                        _ => return Ok(None),
                     };
                     // A first write can read the same empty map through ??.
                     // Nested writes can change its shape or rebind it altogether.
@@ -1846,6 +1914,11 @@ impl FastIntBuilder {
                             {
                                 return Ok(None);
                             }
+                            // Avoid virtualizing ordinary strings in loops
+                            // that never construct a local map.
+                            if self.key_packing == KeyPacking::AwaitingMap {
+                                self.key_packing = KeyPacking::Enabled;
+                            }
                             let all_positional = items.iter().all(|it| it.key.is_none());
                             let all_keyed = items.iter().all(|it| it.key.is_some());
                             if !items.is_empty() && !all_positional && !all_keyed {
@@ -1906,19 +1979,10 @@ impl FastIntBuilder {
                             for (pos_idx, it) in items.iter().enumerate() {
                                 let item_saved = self.next_reg;
                                 let kr = if let Some(ke) = &it.key {
-                                    let Some((r, kk)) = self.emit_expr(ke)? else {
+                                    let Some((r, kind)) = self.emit_map_key(ke, mkk)? else {
                                         return Ok(None);
                                     };
-                                    mkk = match (mkk, kk) {
-                                        (
-                                            MapKeyKind::Unknown | MapKeyKind::NonIntAsciiStr,
-                                            ValKind::AsciiStr { non_int_key: true, .. },
-                                        ) => MapKeyKind::NonIntAsciiStr,
-                                        (MapKeyKind::Unknown | MapKeyKind::Int, ValKind::Int) => {
-                                            MapKeyKind::Int
-                                        }
-                                        _ => return Ok(None),
-                                    };
+                                    mkk = kind;
                                     r
                                 } else {
                                     let r = self.alloc()?;
@@ -2199,10 +2263,16 @@ impl FastIntBuilder {
                             return Ok(Some((vreg, ValKind::LocalObj)));
                         }
 
-                        let Some((vr, vk)) = self.emit_expr(value)? else {
+                        let rhs = if statement && !self.loops.is_empty() {
+                            self.emit_key_expr(value)?
+                        } else {
+                            self.emit_expr(value)?
+                        };
+                        let Some((vr, vk)) = rhs else {
                             return Ok(None);
                         };
-                        if !matches!(vk, ValKind::Int | ValKind::Bool | ValKind::Null | ValKind::AsciiStr { .. }) {
+                        if !matches!(vk, ValKind::Int | ValKind::Bool | ValKind::Null
+                            | ValKind::AsciiStr { .. } | ValKind::PrefixedInt(_)) {
                             return Ok(None);
                         }
                         if !self.record_var_kind(name, vk) {
@@ -2605,17 +2675,9 @@ impl FastIntBuilder {
                         let Some(&mreg) = self.locals.get(mname) else {
                             return Ok(None);
                         };
-                        let Some((kr, kk)) = self.emit_expr(kexpr)? else {
+                        let Some((kr, _)) = self.emit_map_key(kexpr, mkk)? else {
                             return Ok(None);
                         };
-                        let ok_key = match (mkk, kk) {
-                            (MapKeyKind::NonIntAsciiStr, ValKind::AsciiStr { non_int_key: true, .. }) => true,
-                            (MapKeyKind::Int, ValKind::Int) => true,
-                            _ => false,
-                        };
-                        if !ok_key {
-                            return Ok(None);
-                        }
                         let dst = self.alloc()?;
                         let raw = self.alloc()?;
                         let get_atom = self.string_index("get");
@@ -2701,17 +2763,9 @@ impl FastIntBuilder {
                             let Some(&mreg) = self.locals.get(mname) else {
                                 return Ok(None);
                             };
-                            let Some((kr, kk)) = self.emit_expr(kexpr)? else {
+                            let Some((kr, _)) = self.emit_map_key(kexpr, mkk)? else {
                                 return Ok(None);
                             };
-                            let ok_key = match (mkk, kk) {
-                                (MapKeyKind::NonIntAsciiStr, ValKind::AsciiStr { non_int_key: true, .. }) => true,
-                                (MapKeyKind::Int, ValKind::Int) => true,
-                                _ => false,
-                            };
-                            if !ok_key {
-                                return Ok(None);
-                            }
                             let raw = self.alloc()?;
                             let get_atom = self.string_index("get");
                             let callee = if let Some((_, get_reg)) = self.map_method_regs {
@@ -2744,7 +2798,7 @@ impl FastIntBuilder {
                                 Some(ValKind::Null) => {
                                     false_jumps.push(self.emit(Instr::Jump { target: 0 })?);
                                 }
-                                Some(ValKind::Int | ValKind::Bool | ValKind::AsciiStr { .. }) => {}
+                                Some(ValKind::Int | ValKind::Bool | ValKind::AsciiStr { .. } | ValKind::PrefixedInt(_)) => {}
                                 _ => return Ok(None),
                             }
                         }
@@ -3508,6 +3562,18 @@ pub(super) fn try_compile_fast_int(
     info: &FnScopeInfo,
     sink: &FuncSink<'_>,
 ) -> R<Option<FastIntCompiled>> {
+    compile_int_body(fqn, ns, rt_slot, decl, info, sink, true)
+}
+
+fn compile_int_body(
+    fqn: &str,
+    ns: &NsResolver,
+    rt_slot: u32,
+    decl: &FunctionDecl,
+    info: &FnScopeInfo,
+    sink: &FuncSink<'_>,
+    specialize_keys: bool,
+) -> R<Option<FastIntCompiled>> {
     if decl.by_ref
         || info.use_scope_map
         || info.is_generator
@@ -3591,6 +3657,11 @@ pub(super) fn try_compile_fast_int(
         local_obj_uses,
         iterated_maps: HashSet::new(),
         split_field: None,
+        key_packing: if specialize_keys && !use_i32_bound {
+            KeyPacking::AwaitingMap
+        } else {
+            KeyPacking::Disabled
+        },
         map_method_regs: None,
         loops: Vec::new(),
         bails: Vec::new(),
@@ -3607,6 +3678,11 @@ pub(super) fn try_compile_fast_int(
     }
 
     if !builder.emit_stmts(&decl.body)? {
+        // Mixed prefixes and string-valued suffixes still qualify for the
+        // ordinary string-key companion. No proto has been published yet.
+        if builder.key_packing == KeyPacking::Used {
+            return compile_int_body(fqn, ns, rt_slot, decl, info, sink, false);
+        }
         return Ok(None);
     }
     // Fall-off or overflow bail both return `undefined` -> caller transparently runs exact BigInt `fn.code`.
@@ -3725,6 +3801,7 @@ pub(super) fn try_compile_fast_method(
         local_obj_uses: HashMap::new(),
         iterated_maps: HashSet::new(),
         split_field: None,
+        key_packing: KeyPacking::Disabled,
         map_method_regs: None,
         loops: Vec::new(),
         bails: Vec::new(),
@@ -3771,6 +3848,43 @@ pub(super) fn try_compile_fast_method(
         arity: builder.param_count,
         returns_int: !is_void,
     }))
+}
+
+#[cfg(all(test, feature = "php"))]
+#[test]
+fn uniform_prefixed_keys_avoid_concat_and_mixed_keys_keep_a_companion() {
+    let program = super::compile(
+        r#"<?php
+        function single(int $n): int {
+            $dict = [];
+            for ($i = 0; $i < $n; ++$i) {
+                $k = 'prefix:' . $i;
+                $dict[$k] = $i;
+            }
+            return count($dict);
+        }
+        function mixed(int $n): int {
+            $dict = [];
+            $dict['a' . $n] = 1;
+            $dict['b' . $n] = 2;
+            return count($dict);
+        }
+        "#,
+    )
+    .unwrap();
+    zipp_bytecode::validate::validate_program(&program).unwrap();
+    let has_concat = |name: &str| {
+        program
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .expect("integer companion")
+            .code
+            .iter()
+            .any(|op| matches!(op, Instr::Add { .. }))
+    };
+    assert!(!has_concat("__php_fi_single"));
+    assert!(has_concat("__php_fi_mixed"));
 }
 
 #[cfg(all(test, feature = "php"))]

@@ -1105,6 +1105,7 @@ mod calls;
 mod compiler;
 mod control_flow;
 mod decls;
+mod defer;
 mod entry;
 mod exprs;
 mod funcs;

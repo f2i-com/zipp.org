@@ -57,6 +57,40 @@ for (var i = 0; i < values.length; i++) {
   out.push(name + ":" + ints(v) + "/" + strs(v));
   out.push(positive(v));
 }
+// Enum switches use a guarded object. Exercise the direct zero edge, a
+// hole, sparse signed cases, duplicate labels and a merged result.
+var Kind = { zero: 0, one: 1, three: 3, four: 4, low: -7, high: 191, other: 1 };
+function denseKind(v) {
+  switch (v) {
+    case Kind.zero: return 10;
+    case Kind.one: return 11;
+    case Kind.three: return 13;
+    case Kind.four: return 14;
+    default: return -1;
+  }
+}
+function sparseKind(v) {
+  var result;
+  switch (v) {
+    case Kind.low: return 21;
+    case Kind.one: result = 21; break;
+    case Kind.high: result = 22; break;
+    case Kind.zero: result = 23; break;
+    case Kind.other: result = 24; break;
+    default: result = 25;
+  }
+  return result + 1;
+}
+var kinds = [0, -0, 1, 2, 3, 4, -7, 191, 91, -8, 192];
+var sum = 0;
+for (var j = 0; j < 12000; ++j) {
+  var kind = kinds[j % kinds.length];
+  sum += denseKind(kind) + sparseKind(kind);
+}
+out.push(sum);
+for (var kind of values.concat(kinds)) out.push(denseKind(kind), sparseKind(kind));
+Kind.zero = 2;
+out.push(denseKind(-0), denseKind(2), sparseKind(0), sparseKind(2));
 // The same comparison outside a switch: `||` keeps the boolean.
 function orq(x) { return x === 3 || x === "s"; }
 out.push([orq(3), orq(3.0), orq("s"), orq(4), orq("3")].join());

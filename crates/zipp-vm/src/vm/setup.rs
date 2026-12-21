@@ -169,6 +169,12 @@ impl<'p> Vm<'p> {
         self.prototypes_fresh.push(p);
         if is_class {
             self.class_proto_owner.insert(p, idx);
+            // A lookup on this class or a descendant may have cached an
+            // ancestor as the nearest materialized prototype. The new level
+            // can shadow it without touching any previously guarded object.
+            if parent.is_some_and(|par| matches!(self.heap.get(par), HeapObj::Class(_))) {
+                self.note_class_member_change(idx);
+            }
         }
         // A function born in a $262.createRealm child gets a `.prototype` whose
         // [[Prototype]] is the CHILD's %Object.prototype% (OrdinaryFunctionCreate

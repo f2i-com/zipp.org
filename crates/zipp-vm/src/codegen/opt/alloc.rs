@@ -13,6 +13,11 @@
 
 use super::build::{Func, Op, Rep, V};
 
+env_off_switch! {
+    /// Require saved registers even for calls on disjoint branches.
+    fn branch_call_liveness() = "ZIPP_NO_OPT_BRANCH_CALL_LIVENESS"
+}
+
 /// Where a value lives.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Loc {
@@ -187,19 +192,27 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
     );
     let mut start = pos.clone();
     let mut end = pos.clone();
+    // On a forward-only CFG a value crosses a call only if a later
+    // read in that block (including a post-call frame state), or a live
+    // outgoing edge, needs it. Calls in sibling arms can be inside the
+    // interval hull without ever seeing this value live. Keep the hull
+    // for interference, and for D3's pruned CFG and loop-carried values.
+    let precise = !d3_mode && nb > 1 && branch_call_liveness()
+        && f.blocks.iter().enumerate().all(|(bi, b)| b.term.succs().all(|s| (s as usize) > bi));
+    let mut across = vec![false; if precise { nv } else { 0 }];
     #[inline(always)]
     fn extend(v: usize, at: u32, start: &mut [u32], end: &mut [u32]) {
         start[v] = start[v].min(at);
         end[v] = end[v].max(at);
     }
     #[inline]
-    fn extend_bitset(bits: &[u64], at: u32, start: &mut [u32], end: &mut [u32]) {
+    fn extend_bitset(bits: &[u64], mut visit: impl FnMut(usize)) {
         for (wi, &w) in bits.iter().enumerate() {
             let mut m = w;
             let base = wi * 64;
             while m != 0 {
                 let v = base + m.trailing_zeros() as usize;
-                extend(v, at, start, end);
+                visit(v);
                 m &= m - 1;
             }
         }
@@ -210,14 +223,24 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
         }
         let (bs, be) = block_pos[bi];
         let base = bi * words;
-        extend_bitset(&live_in[base..base + words], bs, &mut start, &mut end);
-        extend_bitset(&live_out[base..base + words], be, &mut start, &mut end);
+        extend_bitset(&live_in[base..base + words], |v| extend(v, bs, &mut start, &mut end));
+        let mut last_call = 0;
+        let mut read_at = |v: usize, at: u32, call: u32| {
+            extend(v, at, &mut start, &mut end);
+            if precise && pos[v] < call {
+                across[v] = true;
+            }
+        };
         for &v in &b.insts {
             let i = &f.insts[v as usize];
             if !matches!(i.op, Op::Phi(_)) {
                 let pv = pos[v as usize];
                 let read = if reads_first(&i.op) { pv - 1 } else { pv };
-                i.op.for_each_operand(|u| extend(u as usize, read, &mut start, &mut end));
+                i.op.for_each_operand(|u| read_at(u as usize, read, last_call));
+                let before = last_call;
+                if precise && i.op.calls() {
+                    last_call = pv;
+                }
                 if !d3_mode {
                     if let Some(s) = i.fs {
                         // A state written after a native call is read after it.
@@ -229,27 +252,32 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
                         #[cfg(feature = "safe-sandbox")]
                         let split_after = false;
                         let at = if i.op.state_after_call() || split_after { pv + 1 } else { read };
-                        f.states[s as usize].for_each_val(|u| extend(u as usize, at, &mut start, &mut end));
+                        let call = if at > pv { last_call } else { before };
+                        f.states[s as usize].for_each_val(|u| read_at(u as usize, at, call));
                     }
                 }
             }
         }
+        extend_bitset(&live_out[base..base + words], |v| read_at(v, be, last_call));
         match b.term {
-            super::build::Term::Branch { cond, .. } => extend(cond as usize, be, &mut start, &mut end),
-            super::build::Term::Switch { val, .. } => extend(val as usize, be, &mut start, &mut end),
-            super::build::Term::Return(v) => extend(v as usize, be, &mut start, &mut end),
+            super::build::Term::Branch { cond, .. } => read_at(cond as usize, be, last_call),
+            super::build::Term::Switch { val, .. } => read_at(val as usize, be, last_call),
+            super::build::Term::Return(v) => read_at(v as usize, be, last_call),
             super::build::Term::Jump(_) | super::build::Term::Exit => {}
         }
     }
     // ── linear scan ── a value live across a call-out (a call position
     // strictly inside its interval) takes a callee-saved register, which
     // the native callee preserves, or a slot.
-    let mut calls: Vec<u32> = (0..nv)
-        .filter(|&v| in_cfg[v] && f.insts[v].op.calls())
-        .map(|v| pos[v])
-        .collect();
-    calls.sort_unstable();
+    let mut calls = Vec::new();
+    if !precise {
+        calls.extend((0..nv).filter(|&v| in_cfg[v] && f.insts[v].op.calls()).map(|v| pos[v]));
+        calls.sort_unstable();
+    }
     let crosses = |v: usize| {
+        if precise {
+            return across[v];
+        }
         let s = start[v];
         let e = end[v];
         if s + 1 >= e {

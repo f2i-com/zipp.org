@@ -14,6 +14,45 @@ fn run(src: &str) -> Result<String, String> {
 }
 
 #[test]
+fn local_operands_preserve_snapshots_and_short_circuit_effects() {
+    let output = run(r#"
+        fn main() {
+            let mut x = 3;
+            let before = x + { x = 7; x };
+            let after = { x = 11; x } + x;
+            let mut checks = 0;
+            while x < 20 && { checks += 1; x <= 17 } {
+                x += 2;
+            }
+            if x <= 18 && { checks += 100; true } { x = 0; }
+            let unit = x += 1;
+            println!("{} {} {} {} {:?}", before, after, checks, x, unit);
+        }
+    "#)
+    .unwrap();
+    assert_eq!(output, "10 22 5 20 ()\n");
+}
+
+#[test]
+fn initializer_slots_preserve_independent_bindings_and_captures() {
+    let output = run(r#"
+        fn dec(n: i32) -> i32 { n - 3 }
+        fn main() {
+            let mut x = 5;
+            let y = x;
+            let mut saved = || { x += 1; x };
+            let z = dec(saved()) + dec(y);
+            let (a, b) = (z * 4, z - 9);
+            let z = if a < b { a } else { b };
+            let wide = 9007199254740993u128 - 1u128;
+            println!("{} {} {} {} {} {}", saved(), y, a, b, z, wide);
+        }
+    "#)
+    .unwrap();
+    assert_eq!(output, "7 5 20 -4 -4 9007199254740992\n");
+}
+
+#[test]
 fn wide_operations_preserve_integer_bits_and_mixed_operands() {
     let output = run(r#"
         fn update(mut x: u64, y: u64) -> u64 {

@@ -1665,6 +1665,14 @@ impl<'p> Vm<'p> {
         false
     }
 
+    /// Inherited lookups depend on every class along the chain. A method
+    /// read on a parentless class depends only on that class, so advance
+    /// its version as well. All class member invalidation goes through here.
+    pub(crate) fn note_class_member_change(&mut self, class: u32) {
+        self.heap.version_step(class);
+        self.class_proto_epoch = self.class_proto_epoch.wrapping_add(1);
+    }
+
     /// A mutation is about to land on object `obj_idx`. When that object is a
     /// class's materialized prototype and the change can alter what the
     /// class's member tables answer — `key` is declared by the class or an
@@ -1686,6 +1694,16 @@ impl<'p> Vm<'p> {
         let Some(&class) = self.class_proto_owner.get(&obj_idx) else {
             return;
         };
+        // A live-chain memo may hold the value of an ordinary writable
+        // prototype slot. Reassignment can leave both its shape and the
+        // class tables unchanged. Invalidate the guarded chain even for
+        // an already dirty class or a key absent from the tables.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if self.heap.version_of(obj_idx) & crate::heap::VERSION_GUARD != 0
+            && !self.const_watched_objs.contains(&obj_idx)
+        {
+            self.heap.version_step(obj_idx);
+        }
         if self.prototypes.get(&class) != Some(&obj_idx) {
             return;
         }
@@ -1701,7 +1719,7 @@ impl<'p> Vm<'p> {
         if let HeapObj::Class(c) = self.heap.get_mut(class) {
             c.proto_dirty = true;
         }
-        self.class_proto_epoch = self.class_proto_epoch.wrapping_add(1);
+        self.note_class_member_change(class);
     }
 
     /// `key` of object `obj_idx` is about to be redefined or deleted. For a
@@ -1777,7 +1795,7 @@ impl<'p> Vm<'p> {
             _ => false,
         };
         if flipped {
-            self.class_proto_epoch = self.class_proto_epoch.wrapping_add(1);
+            self.note_class_member_change(class);
         }
     }
 

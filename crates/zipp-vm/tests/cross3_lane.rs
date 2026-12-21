@@ -29,6 +29,56 @@ fn run_ok(src: &str) -> Vec<String> {
     out.output
 }
 
+/// The resolved methods have no upvalues and clear their only visible
+/// references. A nested allocation, an exceptional exit and a late
+/// accessor must all leave the outer activation and its captured value live.
+#[test]
+fn detached_method_roots_are_balanced_after_nested_calls() {
+    let out = run_ok(
+        r#"
+        "use strict";
+        function make(i, callback) {
+            const inner = {
+                callback,
+                visit(n) {
+                    this.visit = null;
+                    return this.callback(n) + 1;
+                }
+            };
+            return {
+                inner, offset: i & 7,
+                run(n) {
+                    this.run = null;
+                    const x = this.inner.visit(n);
+                    return x + this.offset;
+                }
+            };
+        }
+        function callback(n) {
+            const temp = [{n}, {n: n + 1}];
+            if ((n & 63) === 7) throw temp[0].n;
+            return temp[1].n;
+        }
+        function driver(bias) {
+            return function invoke(o, n) { return o.run(n) + bias; };
+        }
+        const invoke = driver(3);
+        let total = 0, caught = 0, reads = 0;
+        for (let i = 0; i < 2500; i++) {
+            const holder = make(i, callback);
+            if (i === 2200) Object.defineProperty(holder, "offset", {
+                get() { reads++; return 100; }
+            });
+            try { total += invoke(holder, i); }
+            catch (e) { if (e !== i) throw e; caught++; }
+            if (holder.run !== null || holder.inner.visit !== null) throw "replayed";
+        }
+        console.log(total, caught, reads);
+        "#,
+    );
+    assert_eq!(out, ["3096927 39 1"]);
+}
+
 /// Rotating arrows; a receiver's shape changes late, so the compiled callee
 /// takes a property-IC miss (or a full mid-body bail) long after the emitted
 /// lane went hot. The checksum must match the interpreter's exactly.

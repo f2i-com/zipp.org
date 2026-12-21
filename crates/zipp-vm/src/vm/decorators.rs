@@ -393,7 +393,7 @@ impl<'p> Vm<'p> {
             _ => {}
         }
         if !is_static {
-            self.class_proto_epoch = self.class_proto_epoch.wrapping_add(1);
+            self.note_class_member_change(class.heap_index());
         } else {
             self.heap.bump_version(class.heap_index());
         }

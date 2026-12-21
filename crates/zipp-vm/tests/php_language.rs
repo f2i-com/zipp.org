@@ -1293,6 +1293,47 @@ echo OPENSSL_RAW_DATA, '|', \OPENSSL_RAW_DATA, '|', JSON_UNESCAPED_SLASHES, '|',
 }
 
 #[test]
+fn prefixed_map_keys_preserve_text_and_order() {
+    check_case(
+        "integer suffixes, key snapshots and mixed prefixes",
+        r#"<?php
+function summarize(int $n): int {
+    $hits = [];
+    $stats = 0;
+    for ($i = -5; $i < $n; ++$i) {
+        $key = 'zone/' . ($i % 6);
+        $hits[$key] = ($hits[$key] ?? 0) + 1;
+        $stats += isset($hits['zone/' . ($i % 6)]) ? strlen($key) : 99;
+    }
+    $v = 0;
+    foreach ($hits as $key => $cnt) {
+        $v = $v * 10 + strlen($key);
+        $stats += $cnt * (int)substr($key, 5);
+    }
+    return $v + $stats + $hits['zone/' . -3];
+}
+function changed(int $n): int {
+    $a = ['col' . $n => 3];
+    $a['col' . $n] = ++$n;
+    return ($a['col' . ($n - 1)] ?? 0) * 10 + ($a['col' . $n] ?? 0);
+}
+function separate(int $n): int {
+    $a = [];
+    for ($i = 0; $i < $n; ++$i) {
+        $key = 'p' . $i;
+        $a[$key] = 4;
+        $a['q' . $i] = 6;
+        $a['p0'] = 2;
+    }
+    return $a['p0'] + $a['q0'] * 10 + count($a);
+}
+echo summarize(1200), ' ', changed(8), ' ', separate(1000), "\n";
+"#,
+        "77777676887 90 2062\n",
+    );
+}
+
+#[test]
 fn fast_int_bounded_suffixes_and_trim_thresholds() {
     check_case(
         "signed suffixes, nested loop caches and length comparisons",
