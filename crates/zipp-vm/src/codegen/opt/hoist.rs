@@ -2453,8 +2453,22 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts) {
 
 // ── Dominance-Based GVN ─────────────────────────────────────────────────────
 
+env_off_switch! {
+    /// Keep separate reads of the same binding even on a pure path.
+    fn capture_read_reuse_enabled() = "ZIPP_NO_OPT_CAPTURE_READ_REUSE"
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Capture {
+    Upval(u16),
+    Cell(V),
+}
+
 #[derive(Default, Clone)]
 struct GvnEnv {
+    // Two recent reads cover an alternating subject and cursor without
+    // allocating another map for every node in the dominator tree.
+    captures: [Option<(Capture, V)>; 2],
     // Pure immutable expressions (survive all side effects).
     atoms: FxHashMap<V, V>,
     i2f: FxHashMap<V, V>,
@@ -2490,6 +2504,34 @@ struct GvnEnv {
 }
 
 impl GvnEnv {
+    fn capture_read(&mut self, op: &Op, v: V) -> Option<V> {
+        let key = match *op {
+            Op::UpvalGet(idx) => Capture::Upval(idx),
+            Op::CellGet { cell, .. } => Capture::Cell(cell),
+            // Only preserve reads through pure computations and guards
+            // that leave optimized code on failure. In particular, a call
+            // or any write (even to a different capture) may alias a cell.
+            _ => {
+                if self.captures[0].is_some()
+                    && !op.is_imm()
+                    && !is_pure_licm_op(op, false)
+                    && !is_guard_licm_op(op, false, false, false)
+                    && !matches!(op, Op::CharCodeAt { .. } | Op::AddIK(..) | Op::AddI(..) | Op::SubI(..))
+                {
+                    self.captures = [None; 2];
+                }
+                return None;
+            }
+        };
+        for &(seen, prev) in self.captures.iter().flatten() {
+            if seen == key {
+                return Some(prev);
+            }
+        }
+        self.captures = [Some((key, v)), self.captures[0]];
+        None
+    }
+
     fn clear_reshape(&mut self) {
         self.shapes.clear();
         self.try_shapes.clear();
@@ -2757,6 +2799,7 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
         }
     }
     let forward_slots = use_class_edges && store_slot_forward_enabled();
+    let reuse_captures = use_class_edges && capture_read_reuse_enabled();
     let proven_poly = use_class_edges && proven_poly_slot_enabled();
     let priv_gvn = super::opt_priv_gvn_enabled();
     let priv_lane_at = |f: &Func, ip: u32| -> Option<crate::codegen::PrivLane> {
@@ -2817,6 +2860,16 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
         for idx in 0..blen {
             let v = f.blocks[b].insts[idx];
             let op = &f.insts[v as usize].op;
+            if reuse_captures {
+                if let Some(prev) = env.capture_read(op, v) {
+                    // The first read already checked initialization. Use
+                    // the usual GVN substitution for deopt states as well.
+                    dead[v as usize] = true;
+                    subst[v as usize] = prev;
+                    any_changed = true;
+                    continue;
+                }
+            }
             let hit: Option<Option<V>> = match *op {
                 Op::IsAtomOrPrim(a) => {
                     let a = resolve(&subst, a);
@@ -3304,6 +3357,11 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
         let ch = &children[b];
         for &c in ch.iter().rev() {
             let mut child_env = env.clone();
+            // A join or loop header may have an intervening assignment.
+            // The shape and slot checks below do not track binding writes.
+            if f.blocks[c].preds.as_slice() != [b as B] {
+                child_env.captures = [None; 2];
+            }
             let (r, g, s, p) = between_effects(
                 b,
                 c,
