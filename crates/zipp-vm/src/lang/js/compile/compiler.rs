@@ -240,6 +240,12 @@ fn emit_body_stmts(
         let start = fc.code.len();
         for (fi, s) in body.iter().enumerate() {
             if let ast::Stmt::FnDecl(f) = s {
+                if f.name
+                    .as_deref()
+                    .is_some_and(|n| fc.inline_locals.contains_key(n))
+                {
+                    continue;
+                }
                 if !deferred_fns.iter().any(|&(df, _)| df == fi as u32) {
                     fc.func_decl(f)?;
                 }
@@ -280,6 +286,16 @@ fn emit_body_stmts(
             }
             if entry_fns && matches!(s, ast::Stmt::FnDecl(_)) {
                 continue;
+            }
+            if !fc.inline_locals.is_empty() {
+                if let ast::Stmt::VarDecl(d) = s {
+                    if d.kind == ast::VarKind::Const
+                        && d.decls.len() == 1
+                        && matches!(&d.decls[0].id, ast::Pattern::Ident(id) if fc.inline_locals.contains_key(id.as_ref()))
+                    {
+                        continue;
+                    }
+                }
             }
             let ip = fc.code.len();
             let reg = fc.next_reg;
@@ -775,7 +791,36 @@ impl Compiler {
         // the `return` that makes one (`capture::late_box_names`).
         let box_later = !(is_script || is_generator || is_async || body_refs_eval || body_refs_arguments);
         let has_top_using = FnCompiler::block_has_using(body);
-        let deferred_fns = if box_later && copy_box_enabled() && !has_top_using {
+        let mut inline_plan = if box_later && is_strict && !has_top_using {
+            inline_local::plan(self, self_name, params, rest, params_ast, body, is_strict)
+        } else {
+            inline_local::InlineLocalPlan::default()
+        };
+        if !inline_plan.is_empty() {
+            let new_captured = capture::captured_locals_excluding(
+                self_name,
+                params_ast,
+                body,
+                &inline_plan.fn_indices,
+            );
+            let mut total_top_fns = 0usize;
+            let mut all_top_fns_inlined = true;
+            for (si, s) in body.iter().enumerate() {
+                if matches!(s, ast::Stmt::FnDecl(_)) {
+                    total_top_fns += 1;
+                    if !inline_plan.fn_indices.contains(&si) {
+                        all_top_fns_inlined = false;
+                    }
+                }
+            }
+            if new_captured.is_empty() || (total_top_fns > 0 && all_top_fns_inlined) {
+                captured = new_captured;
+            } else {
+                inline_plan = inline_local::InlineLocalPlan::default();
+            }
+        }
+        let defer_cap_ok = box_later && (inline_plan.is_empty() || captured.is_empty());
+        let deferred_fns = if defer_cap_ok && copy_box_enabled() && !has_top_using {
             capture::deferred_fn_decls(params_ast, self_name, body, &captured)
         } else {
             Vec::new()
@@ -785,12 +830,13 @@ impl Compiler {
             params_ast,
             body,
             &mut captured,
-            box_later,
+            defer_cap_ok,
             &deferred_fns,
         );
         let mut fc = FnCompiler::new(self, params, rest, captured, enclosing);
         fc.late_boxed = late_boxed;
         fc.copy_boxed = copy_boxed;
+        fc.inline_locals = inline_plan.helpers;
         if body_refs_eval {
             fc.box_all_locals = true;
         }
@@ -818,6 +864,9 @@ impl Compiler {
             excluded.extend(rest);
             excluded.extend(self_name);
             excluded.push("arguments");
+            for n in &inline_plan.num_exclude {
+                excluded.push(n.as_str());
+            }
             fc.num_locals = capture::numeric_locals(&excluded, params_ast, body);
         }
         // The eval ROOT closes over the caller bindings: seed them as upvalues
@@ -955,6 +1004,9 @@ impl Compiler {
         for s in body {
             if let Some(f) = labelled_fn_decl(s) {
                 if let Some(id) = &f.name {
+                    if matches!(s, ast::Stmt::FnDecl(_)) && fc.inline_locals.contains_key(id.as_ref()) {
+                        continue;
+                    }
                     if is_script && fc.cx.script_binds_globals {
                         fc.cx.global_slot(id);
                     } else {
@@ -1823,11 +1875,45 @@ impl Compiler {
             self.dyn_global_zone = true;
         }
         let arrow_box_later = !(a.is_async || arrow_refs_eval);
+        let arrow_has_top_using = match &a.body {
+            ast::ArrowBody::Block(b) => FnCompiler::block_has_using(&b.stmts),
+            ast::ArrowBody::Expr(_) => false,
+        };
+        let mut arrow_inline_plan = match &a.body {
+            ast::ArrowBody::Block(b) if arrow_box_later && is_strict && !arrow_has_top_using => {
+                inline_local::plan(self, None, params, rest, Some(&a.params), &b.stmts, is_strict)
+            }
+            _ => inline_local::InlineLocalPlan::default(),
+        };
+        if !arrow_inline_plan.is_empty() {
+            if let ast::ArrowBody::Block(b) = &a.body {
+                let new_captured = capture::captured_locals_excluding(
+                    None,
+                    Some(&a.params),
+                    &b.stmts,
+                    &arrow_inline_plan.fn_indices,
+                );
+                let mut total_top_fns = 0usize;
+                let mut all_top_fns_inlined = true;
+                for (si, s) in b.stmts.iter().enumerate() {
+                    if matches!(s, ast::Stmt::FnDecl(_)) {
+                        total_top_fns += 1;
+                        if !arrow_inline_plan.fn_indices.contains(&si) {
+                            all_top_fns_inlined = false;
+                        }
+                    }
+                }
+                if new_captured.is_empty() || (total_top_fns > 0 && all_top_fns_inlined) {
+                    captured = new_captured;
+                } else {
+                    arrow_inline_plan = inline_local::InlineLocalPlan::default();
+                }
+            }
+        }
+        let arrow_defer_ok = arrow_box_later && (arrow_inline_plan.is_empty() || captured.is_empty());
         let arrow_deferred_fns = match &a.body {
             ast::ArrowBody::Block(b)
-                if arrow_box_later
-                    && copy_box_enabled()
-                    && !FnCompiler::block_has_using(&b.stmts) =>
+                if arrow_defer_ok && copy_box_enabled() && !arrow_has_top_using =>
             {
                 capture::deferred_fn_decls(Some(&a.params), None, &b.stmts, &captured)
             }
@@ -1839,7 +1925,7 @@ impl Compiler {
                 Some(&a.params),
                 &b.stmts,
                 &mut captured,
-                arrow_box_later,
+                arrow_defer_ok,
                 &arrow_deferred_fns,
             ),
             ast::ArrowBody::Expr(e) => {
@@ -1857,6 +1943,7 @@ impl Compiler {
         let mut fc = FnCompiler::new(self, params, rest, captured, enclosing);
         fc.late_boxed = arrow_late_boxed;
         fc.copy_boxed = arrow_copy_boxed;
+        fc.inline_locals = arrow_inline_plan.helpers;
         if arrow_refs_eval {
             fc.box_all_locals = true;
         }
@@ -1864,6 +1951,9 @@ impl Compiler {
             let mut excluded: Vec<&str> = params.iter().map(String::as_str).collect();
             excluded.extend(rest);
             excluded.push("arguments");
+            for n in &arrow_inline_plan.num_exclude {
+                excluded.push(n.as_str());
+            }
             fc.num_locals = capture::numeric_locals(&excluded, Some(&a.params), &b.stmts);
         }
         fc.cx.in_strict = is_strict;
@@ -1918,6 +2008,9 @@ impl Compiler {
                 for s in &b.stmts {
                     if let ast::Stmt::FnDecl(f) = s {
                         if let Some(id) = &f.name {
+                            if fc.inline_locals.contains_key(id.as_ref()) {
+                                continue;
+                            }
                             fc.declare_local(id);
                         }
                     }
@@ -1951,6 +2044,9 @@ impl Compiler {
                 {
                     let (lex, early_cell) = capture::arrow_entry_lexicals(&b.stmts);
                     for (name, is_const) in lex {
+                        if fc.inline_locals.contains_key(name) {
+                            continue;
+                        }
                         // Captures/direct eval need address-stable storage;
                         // forward references need the early TDZ binding. A
                         // simple declaration reached before any reference can
@@ -2331,6 +2427,9 @@ impl<'a> FnCompiler<'a> {
         // captured lexical does. Code without such a reference is unaffected.
         let forward = capture::lexical_forward_refs(body);
         for (name, is_const) in capture::direct_lexicals(body) {
+            if self.inline_locals.contains_key(name) {
+                continue;
+            }
             if self.captured.contains(name)
                 || self.box_all_locals
                 || forward.contains(name)

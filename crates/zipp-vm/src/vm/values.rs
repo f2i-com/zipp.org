@@ -43,6 +43,20 @@ enum PlainHas {
     /// Proved absent along a class instance's prototype chain; eligible for
     /// `keyed_memo_put_class_has` when `nhops <= 8`.
     ClassAbsent([u32; 8], u8),
+    /// Found along an ordinary ES5 custom-prototype chain (`hops[0]` is
+    /// `proto_of[idx]`, all hops plain non-ctor non-class objects).
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    Es5Proto {
+        hops: [u32; 8],
+        nhops: u8,
+        vals_ptr: u64,
+        slot: u32,
+        is_getter: bool,
+    },
+    /// Proved absent along an ordinary ES5 custom-prototype chain (`hops[0]` is
+    /// `proto_of[idx]`, all hops plain non-ctor non-class objects).
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    Es5Absent([u32; 8], u8),
 }
 
 /// `Vm::private_memo`'s size, a power of two. Keyed by callee, a class's
@@ -98,7 +112,7 @@ fn private_memo_index(head: u64, site: u64) -> usize {
 /// installed (PrivateBrandAdd). No private name is interned with it.
 pub(crate) const BRAND_ENTRY: u32 = u32::MAX;
 
-const REGEX_CORE_CACHE_LEN: usize = 1024;
+const REGEX_CORE_CACHE_LEN: usize = 4096;
 
 #[inline]
 fn regex_core_cache_slot(source: &str, flags: &str) -> usize {
@@ -2022,6 +2036,8 @@ impl<'p> Vm<'p> {
         let mut tag = None;
         let mut saw_class = false;
         let mut recv_clean_class = false;
+        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        let mut recv_es5_plain = false;
         let mut hops = [0u32; 8];
         let mut nhops: u8 = 0;
         let mut cur = idx;
@@ -2042,6 +2058,18 @@ impl<'p> Vm<'p> {
             let HeapObj::Object(m) = self.heap.get(cur) else {
                 return None;
             };
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            if depth == 0 {
+                recv_es5_plain = !m.is_ctor
+                    && m.class.is_none()
+                    && m.shape() != crate::shape::DICT
+                    && self.ic_obj_ok(cur)
+                    && self.proto_of.get_copied(cur).is_some_and(|p| p.is_heap());
+            } else if recv_es5_plain
+                && (m.is_ctor || m.class.is_some() || !self.ic_obj_ok(cur))
+            {
+                recv_es5_plain = false;
+            }
             // A shaped level answers from the (shape, key) memo.
             let at = if m.is_indexed() && m.shape() == crate::shape::DICT {
                 m.pos_tagged(
@@ -2057,6 +2085,26 @@ impl<'p> Vm<'p> {
                 } else if recv_clean_class && nhops <= 8 {
                     PlainHas::ClassProto(hops, nhops)
                 } else {
+                    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                    if recv_es5_plain && nhops <= 8 && (slot as usize) < m.vals_len() {
+                        let is_getter = m.is_accessor_at(slot);
+                        let val = m.val_at(slot);
+                        let es5_ok = if is_getter {
+                            self.ic_plain_fn(val)
+                                .is_some_and(|(fid, _)| !self.func(fid as usize).lexical_this)
+                        } else {
+                            !val.is_uninitialized()
+                        };
+                        if es5_ok {
+                            return Some(PlainHas::Es5Proto {
+                                hops,
+                                nhops,
+                                vals_ptr: m.vals_ptr_raw() as u64,
+                                slot: slot as u32,
+                                is_getter,
+                            });
+                        }
+                    }
                     PlainHas::Proto
                 });
             }
@@ -2096,6 +2144,10 @@ impl<'p> Vm<'p> {
                             PlainHas::ClassAbsent([0; 8], u8::MAX)
                         }
                     } else {
+                        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                        if recv_es5_plain && nhops > 0 && nhops <= 8 {
+                            return Some(PlainHas::Es5Absent(hops, nhops));
+                        }
                         PlainHas::Absent
                     });
                 }
@@ -2108,6 +2160,10 @@ impl<'p> Vm<'p> {
                             PlainHas::ClassAbsent([0; 8], u8::MAX)
                         }
                     } else {
+                        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                        if recv_es5_plain && nhops > 0 && nhops <= 8 {
+                            return Some(PlainHas::Es5Absent(hops, nhops));
+                        }
                         PlainHas::Absent
                     });
                 }
@@ -2155,6 +2211,71 @@ impl<'p> Vm<'p> {
             PlainHas::ClassAbsent(hops, nhops) => {
                 if (nhops as usize) <= hops.len() {
                     self.keyed_memo_put_class_has(idx, kidx, &hops[..nhops as usize], false);
+                }
+                false
+            }
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            PlainHas::Es5Proto {
+                hops,
+                nhops,
+                vals_ptr,
+                slot,
+                is_getter,
+            } => {
+                if (nhops as usize) <= hops.len() && nhops > 0 && self.realm_global_objs.is_empty() {
+                    let key_id = if let HeapObj::Str(js) = self.heap.get(kidx) {
+                        let s = js.as_str_wf().to_owned();
+                        self.prop_key_id_str(&s)
+                    } else {
+                        0
+                    };
+                    if key_id != 0 {
+                        let first_proto = hops[0];
+                        if is_getter {
+                            crate::vm::helpers_misc::es5_proto_memo_put_getter(
+                                self,
+                                first_proto,
+                                key_id,
+                                &hops[..nhops as usize],
+                                vals_ptr,
+                                slot,
+                            );
+                        } else {
+                            crate::vm::helpers_misc::es5_proto_memo_put(
+                                self,
+                                first_proto,
+                                key_id,
+                                &hops[..nhops as usize],
+                                vals_ptr,
+                                slot,
+                            );
+                        }
+                        self.keyed_memo_put_es5_has(idx, kidx, key_id);
+                    }
+                }
+                true
+            }
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            PlainHas::Es5Absent(hops, nhops) => {
+                if (nhops as usize) <= hops.len() && nhops > 0 && self.realm_global_objs.is_empty() {
+                    let key_id = if let HeapObj::Str(js) = self.heap.get(kidx) {
+                        let s = js.as_str_wf().to_owned();
+                        self.prop_key_id_str(&s)
+                    } else {
+                        0
+                    };
+                    if key_id != 0 {
+                        let first_proto = hops[0];
+                        crate::vm::helpers_misc::es5_proto_memo_put(
+                            self,
+                            first_proto,
+                            key_id,
+                            &hops[..nhops as usize],
+                            0,
+                            u32::MAX,
+                        );
+                        self.keyed_memo_put_es5_has(idx, kidx, key_id);
+                    }
                 }
                 false
             }
@@ -2917,6 +3038,7 @@ impl<'p> Vm<'p> {
         });
         self.arguments_objs.insert(idx, map);
         if obj_proto != 0 {
+            self.note_array_custom_proto(idx, false);
             self.proto_of.insert(idx, Value::heap(obj_proto));
         }
         // `length` is an ORDINARY data property of an arguments object

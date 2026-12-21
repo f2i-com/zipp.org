@@ -622,6 +622,19 @@ fn has_own_call_proven(vm: &mut Vm, this_bits: u64, key_bits: u64) -> u64 {
     }
 }
 
+/// Win64 entry to [`has_own_call_proven`] once `%Function.prototype%.call` and
+/// `Object.prototype.hasOwnProperty` identity have already been proved inline
+/// (by `emit_fn_call_dyn_stub` or D3 `MethodIntr::FnCall(2)`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_has_own_call_proven(
+    vm: *mut core::ffi::c_void,
+    this_bits: u64,
+    key_bits: u64,
+) -> u64 {
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    has_own_call_proven(vm, this_bits, key_bits)
+}
+
 /// Win64 helper for `s.indexOf(t)` inside a compiled region — a JIT INTRINSIC,
 /// the same shape that already puts `charCodeAt` and `.length` at node parity
 /// while every other string method pays ~47ns of call plumbing (jit_call_method_ic
@@ -1000,6 +1013,7 @@ pub(crate) extern "win64" fn jit_coll_lookup_direct(
                 let ans = vm.weak_lookup_proven_fast(idx, key, 0);
                 if crate::vm::coll_lookup_memo_enabled()
                     && crate::vm::weakmap_get_memo_enabled()
+                    && ans != Value::UNDEFINED.bits()
                     && idx < (1 << 30)
                     && vm.heap.hot_mirror_of(key.heap_index()).vals != 0
                 {
@@ -1045,7 +1059,18 @@ pub(crate) extern "win64" fn jit_coll_lookup_direct(
             } else if (kidx as usize) < vm.heap.len() && vm.heap.hot_mirror_of(kidx).vals != 0 {
                 // `HeapObj::Object` uses pointer-identity SameValueZero (`key_bits`,
                 // bit 63 = 0, disjoint from packed ASCII strings and `TAG_INT_HI`).
-                coll_lookup_memo_put(vm, idx, op as u32, key_bits, 0, ans);
+                // Skip caching negative misses (`undefined`/`false`) on object keys:
+                // patterns like `if (!cache.get(el)) cache.set(el, ...)` or
+                // `if (!seen.has(el)) seen.add(el)` immediately mutate the collection
+                // (invalidating its version) and would otherwise evict hot string sets.
+                let is_neg = if op == 0 {
+                    ans == Value::UNDEFINED.bits()
+                } else {
+                    ans == Value::FALSE.bits()
+                };
+                if !is_neg {
+                    coll_lookup_memo_put(vm, idx, op as u32, key_bits, 0, ans);
+                }
             }
         } else if key.is_int() {
             coll_lookup_memo_put(vm, idx, op as u32, key_bits, 0, ans);
@@ -3543,6 +3568,76 @@ pub(crate) extern "win64" fn jit_array_append_plain(
     vm.heap.write_barrier(idx);
     vm.heap.array_push_val(idx, Value::from_bits(val_bits));
     arr_bits
+}
+
+/// Win64 helper for a spread `ArrayAppend` (`[...xs]`): bulk-extends `arr`
+/// directly from a dense hole-free `Array` (including clean 1-hop `Array`
+/// subclasses such as `NodeList`) or pristine `Set` without `catch_effectful_jit_u64`,
+/// `maybe_gc`, or `call_depth` overhead. Returns `SELF_CALL_DEOPT` with zero
+/// side effects on any decline, falling back to `jit_array_append_ic`.
+///
+/// # Safety
+/// `vm` is a valid `*mut Vm`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_array_append_spread_plain(
+    vm: *mut core::ffi::c_void,
+    arr_bits: u64,
+    val_bits: u64,
+) -> u64 {
+    let arr = Value::from_bits(arr_bits);
+    let val = Value::from_bits(val_bits);
+    if !arr.is_heap() || !val.is_heap() || !crate::vm::spread_array_fast_enabled() {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    // SAFETY: exclusive view; no heap slot allocation or JS execution runs here.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let aidx = arr.heap_index();
+    let sidx = val.heap_index();
+    if aidx == sidx || !matches!(vm.heap.get(aidx), HeapObj::Array(_)) {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    let is_dense_arr = vm.heap.arr_mirror_live(sidx)
+        || (matches!(vm.heap.get(sidx), HeapObj::Array(_))
+            && (vm.array_js_len.is_empty() || !vm.array_js_len.has(sidx))
+            && (vm.arguments_objs.is_empty() || !vm.arguments_objs.has(sidx)));
+    if is_dense_arr {
+        if vm.arr_props.is_empty() || !vm.arr_props.has_bloom(sidx) {
+            let raw_proto = vm.proto_of.raw_bits(sidx);
+            let proto_ok = if raw_proto == 0 {
+                true
+            } else {
+                let fp = Value::from_bits(raw_proto);
+                if raw_proto == vm.arr_sub_proto_bits
+                    && vm.heap.chain_epoch == vm.arr_sub_proto_epoch
+                    && fp.is_heap()
+                    && vm.heap.version_of(fp.heap_index()) == vm.arr_sub_proto_ver
+                {
+                    true
+                } else {
+                    vm.try_cache_arr_sub_proto(fp);
+                    raw_proto == vm.arr_sub_proto_bits
+                        && vm.heap.chain_epoch == vm.arr_sub_proto_epoch
+                }
+            };
+            if proto_ok
+                && vm.builtin_array_iter_pristine()
+                && vm.heap.array_extend_from_array(aidx, sidx)
+            {
+                return arr_bits;
+            }
+        }
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    if super::engine::set_spread_enabled()
+        && matches!(vm.heap.get(sidx), HeapObj::Set(_))
+        && vm.builtin_iter_fast(val, false)
+    {
+        let dead = vm.coll_dead_prefix(sidx);
+        if vm.heap.array_extend_from_set(aidx, sidx, dead) {
+            return arr_bits;
+        }
+    }
+    crate::codegen::SELF_CALL_DEOPT
 }
 
 /// See [`jit_iter_to_array_ic`].
@@ -6848,6 +6943,7 @@ impl Vm<'_> {
             || map.pos("indexOf").is_some()
             || map.pos("includes").is_some()
             || map.pos("at").is_some()
+            || map.pos("@@iterator").is_some()
         {
             return;
         }
@@ -12863,7 +12959,7 @@ fn es5_proto_memo_get(vm: &Vm, first_proto: u32, key_id: u32) -> Option<u64> {
 /// holder `vals_ptr` + `slot`) into `Vm::es5_proto_memo`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline]
-fn es5_proto_memo_put(
+pub(crate) fn es5_proto_memo_put(
     vm: &mut Vm,
     first_proto: u32,
     key_id: u32,
@@ -12887,7 +12983,7 @@ fn es5_proto_memo_put(
 /// first prototype, and the site calls it natively, as it calls a class's.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline]
-fn es5_proto_memo_put_getter(
+pub(crate) fn es5_proto_memo_put_getter(
     vm: &mut Vm,
     first_proto: u32,
     key_id: u32,
@@ -12920,6 +13016,9 @@ fn es5_proto_memo_put_kind(
         vm.es5_proto_memo_raw = vm.es5_proto_memo.as_ptr() as u64;
     }
     let idx = es5_proto_memo_slot(first_proto, key_id);
+    if vm.es5_proto_memo[idx].first_proto == u32::MAX {
+        vm.es5_proto_memo_occupied.push(idx as u16);
+    }
     vm.es5_proto_memo[idx] = crate::vm::Es5ProtoMemo {
         first_proto,
         key_id,
@@ -13929,42 +14028,264 @@ fn inline_mega_get_prop_inner(vm: &mut Vm, obj_bits: u64, packed: u64) -> (u64, 
             }
             (v.bits(), false)
         }
-        crate::vm::ic::Walked::ChainMiss { first, .. } => {
-            if key_id != 0
-                && first != crate::vm::ic::FIRST_HEAP
-                && mir.fid == crate::heap::FID_MIRROR_NONE
-                && vm.obj_proto != 0
-                && vm.obj_proto_setup_ver != u32::MAX
-                && vm.heap.version_of(vm.obj_proto) == vm.obj_proto_setup_ver
-                && vm.realm_global_objs.is_empty()
-            {
-                let obj_proto_lacks = vm.obj_proto_lacks_key(key);
-                if recv_shape != crate::shape::DICT
-                    && (recv_shape != crate::shape::EMPTY
-                        || crate::vm::empty_shape_absent_enabled())
+        crate::vm::ic::Walked::ChainMiss { first, hops } => {
+            if key_id != 0 && mir.fid == crate::heap::FID_MIRROR_NONE && vm.realm_global_objs.is_empty() {
+                if first == crate::vm::ic::FIRST_HEAP {
+                    let n = hops.1 as usize;
+                    if n > 0
+                        && vm
+                            .proto_of
+                            .get(&idx)
+                            .is_some_and(|pv| pv.is_heap() && pv.heap_index() == hops.0[0].0)
+                    {
+                        let mut chain_hops = [0u32; 8];
+                        for i in 0..n {
+                            chain_hops[i] = hops.0[i].0;
+                        }
+                        es5_proto_memo_put(vm, hops.0[0].0, key_id, &chain_hops[..n], 0, u32::MAX);
+                        if recv_shape != crate::shape::DICT {
+                            shape_prop_memo_put(
+                                vm,
+                                recv_shape,
+                                key_id,
+                                crate::vm::SHAPE_PROP_ES5_PROTO,
+                                false,
+                            );
+                        } else {
+                            let ver = vm.heap.version_of(idx);
+                            dict_prop_memo_put(
+                                vm,
+                                idx,
+                                key_id,
+                                ver,
+                                0,
+                                crate::vm::SHAPE_PROP_ES5_PROTO,
+                                false,
+                            );
+                        }
+                    }
+                } else if vm.obj_proto != 0
+                    && vm.obj_proto_setup_ver != u32::MAX
+                    && vm.heap.version_of(vm.obj_proto) == vm.obj_proto_setup_ver
                 {
-                    // `shape_prop_memo` is keyed by `(shape, key_id)` alone and
-                    // shared between null-prototype objects and ordinary
-                    // `%Object.prototype%` objects of the same shape, so an
-                    // absent entry is only valid when `%Object.prototype%` also
-                    // lacks the key.
-                    if obj_proto_lacks {
-                        shape_prop_memo_put(
+                    let obj_proto_lacks = vm.obj_proto_lacks_key(key);
+                    if recv_shape != crate::shape::DICT
+                        && (recv_shape != crate::shape::EMPTY
+                            || crate::vm::empty_shape_absent_enabled())
+                    {
+                        // `shape_prop_memo` is keyed by `(shape, key_id)` alone and
+                        // shared between null-prototype objects and ordinary
+                        // `%Object.prototype%` objects of the same shape, so an
+                        // absent entry is only valid when `%Object.prototype%` also
+                        // lacks the key.
+                        if obj_proto_lacks {
+                            shape_prop_memo_put(
+                                vm,
+                                recv_shape,
+                                key_id,
+                                crate::vm::SHAPE_PROP_ABSENT,
+                                false,
+                            );
+                        }
+                    } else if recv_shape == crate::shape::DICT
+                        && (first == crate::vm::ic::FIRST_NULL || obj_proto_lacks)
+                    {
+                        let ver = vm.heap.version_of(idx);
+                        dict_prop_memo_put(
                             vm,
-                            recv_shape,
+                            idx,
                             key_id,
+                            ver,
+                            0,
                             crate::vm::SHAPE_PROP_ABSENT,
                             false,
                         );
                     }
-                } else if recv_shape == crate::shape::DICT
-                    && (first == crate::vm::ic::FIRST_NULL || obj_proto_lacks)
-                {
-                    let ver = vm.heap.version_of(idx);
-                    dict_prop_memo_put(vm, idx, key_id, ver, 0, crate::vm::SHAPE_PROP_ABSENT, false);
                 }
             }
             (Value::UNDEFINED.bits(), false)
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        crate::vm::ic::Walked::ChainDeepMiss {
+            first, first_hop, ..
+        } => {
+            if key_id != 0
+                && first == crate::vm::ic::FIRST_HEAP
+                && mir.fid == crate::heap::FID_MIRROR_NONE
+                && vm.realm_global_objs.is_empty()
+                && vm
+                    .proto_of
+                    .get(&idx)
+                    .is_some_and(|pv| pv.is_heap() && pv.heap_index() == first_hop)
+            {
+                let mut chain_hops = Vec::with_capacity(12);
+                let mut cur = first_hop;
+                let mut closed = false;
+                for _ in 0..64 {
+                    chain_hops.push(cur);
+                    match vm.proto_of.get_copied(cur) {
+                        Some(nv) if nv.is_heap() => {
+                            cur = nv.heap_index();
+                        }
+                        Some(_) => {
+                            closed = true;
+                            break;
+                        }
+                        None => {
+                            if vm.obj_proto == 0 || cur == vm.obj_proto {
+                                closed = true;
+                                break;
+                            }
+                            cur = vm.obj_proto;
+                        }
+                    }
+                }
+                if closed {
+                    es5_proto_memo_put(vm, first_hop, key_id, &chain_hops, 0, u32::MAX);
+                    if recv_shape != crate::shape::DICT {
+                        shape_prop_memo_put(
+                            vm,
+                            recv_shape,
+                            key_id,
+                            crate::vm::SHAPE_PROP_ES5_PROTO,
+                            false,
+                        );
+                    } else {
+                        let ver = vm.heap.version_of(idx);
+                        dict_prop_memo_put(
+                            vm,
+                            idx,
+                            key_id,
+                            ver,
+                            0,
+                            crate::vm::SHAPE_PROP_ES5_PROTO,
+                            false,
+                        );
+                    }
+                }
+            }
+            (Value::UNDEFINED.bits(), false)
+        }
+        crate::vm::ic::Walked::ChainAcc { first, hops, slot } => {
+            let mut pure_d3_cached = false;
+            let n = hops.1 as usize;
+            if key_id != 0
+                && first == crate::vm::ic::FIRST_HEAP
+                && n > 0
+                && mir.fid == crate::heap::FID_MIRROR_NONE
+                && recv_shape != crate::shape::DICT
+                && vm.realm_global_objs.is_empty()
+                && vm
+                    .proto_of
+                    .get(&idx)
+                    .is_some_and(|pv| pv.is_heap() && pv.heap_index() == hops.0[0].0)
+            {
+                let holder = hops.0[n - 1].0;
+                if let HeapObj::Object(hm) = vm.heap.get(holder) {
+                    let getter = hm.val_at(slot as usize);
+                    let vals_ptr = hm.vals_ptr_raw() as u64;
+                    if vm
+                        .ic_plain_fn(getter)
+                        .is_some_and(|(fid, _)| !vm.func(fid as usize).lexical_this)
+                    {
+                        let mut chain_hops = [0u32; 8];
+                        for i in 0..n {
+                            chain_hops[i] = hops.0[i].0;
+                        }
+                        es5_proto_memo_put_getter(
+                            vm,
+                            hops.0[0].0,
+                            key_id,
+                            &chain_hops[..n],
+                            vals_ptr,
+                            slot,
+                        );
+                        shape_prop_memo_put(
+                            vm,
+                            recv_shape,
+                            key_id,
+                            crate::vm::SHAPE_PROP_ES5_PROTO,
+                            false,
+                        );
+                        if crate::vm::d3_getter_warm_enabled() && getter.is_heap() {
+                            let g_fid = vm.heap.hot_mirror_of(getter.heap_index()).fid;
+                            let d3_raw = vm.jit.d3_table.get(g_fid as usize).copied().unwrap_or(0);
+                            pure_d3_cached = d3_raw != 0 && (d3_raw & 1) == 0;
+                        }
+                    }
+                }
+            }
+            (crate::codegen::SELF_CALL_DEOPT, pure_d3_cached)
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        crate::vm::ic::Walked::ChainDeepAcc {
+            first,
+            first_hop,
+            holder,
+            slot,
+            ..
+        } => {
+            let mut pure_d3_cached = false;
+            if key_id != 0
+                && first == crate::vm::ic::FIRST_HEAP
+                && mir.fid == crate::heap::FID_MIRROR_NONE
+                && recv_shape != crate::shape::DICT
+                && vm.realm_global_objs.is_empty()
+                && vm
+                    .proto_of
+                    .get(&idx)
+                    .is_some_and(|pv| pv.is_heap() && pv.heap_index() == first_hop)
+            {
+                if let HeapObj::Object(hm) = vm.heap.get(holder) {
+                    let getter = hm.val_at(slot as usize);
+                    let vals_ptr = hm.vals_ptr_raw() as u64;
+                    if vm
+                        .ic_plain_fn(getter)
+                        .is_some_and(|(fid, _)| !vm.func(fid as usize).lexical_this)
+                    {
+                        let mut chain_hops = Vec::with_capacity(12);
+                        let mut cur = first_hop;
+                        let mut found = false;
+                        for _ in 0..64 {
+                            chain_hops.push(cur);
+                            if cur == holder {
+                                found = true;
+                                break;
+                            }
+                            if let Some(nv) = vm.proto_of.get(&cur) {
+                                if nv.is_heap() {
+                                    cur = nv.heap_index();
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        if found {
+                            es5_proto_memo_put_getter(
+                                vm,
+                                first_hop,
+                                key_id,
+                                &chain_hops,
+                                vals_ptr,
+                                slot,
+                            );
+                            shape_prop_memo_put(
+                                vm,
+                                recv_shape,
+                                key_id,
+                                crate::vm::SHAPE_PROP_ES5_PROTO,
+                                false,
+                            );
+                            if crate::vm::d3_getter_warm_enabled() && getter.is_heap() {
+                                let g_fid = vm.heap.hot_mirror_of(getter.heap_index()).fid;
+                                let d3_raw = vm.jit.d3_table.get(g_fid as usize).copied().unwrap_or(0);
+                                pure_d3_cached = d3_raw != 0 && (d3_raw & 1) == 0;
+                            }
+                        }
+                    }
+                }
+            }
+            (crate::codegen::SELF_CALL_DEOPT, pure_d3_cached)
         }
         crate::vm::ic::Walked::ClassGetter { class, getter } => {
             let mut pure_d3_cached = false;
@@ -17622,7 +17943,7 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
                         version,
                         vals_ptr,
                         slot,
-                        is_plain_set_key(key),
+                        is_plain_set_key(key) && !crate::vm::fn_prop_affects_instanceof(key),
                     );
                     return 0;
                 }
@@ -17648,7 +17969,7 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
                 version,
                 vals_ptr,
                 slot,
-                is_plain_set_key(key),
+                is_plain_set_key(key) && !crate::vm::fn_prop_affects_instanceof(key),
             );
             return 0;
         }

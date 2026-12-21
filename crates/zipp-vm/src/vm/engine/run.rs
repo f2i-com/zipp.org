@@ -2184,6 +2184,7 @@ impl<'p> Vm<'p> {
             self.array_js_len.insert(oidx, n);
         }
         if sub_proto.is_heap() {
+            self.note_array_custom_proto(oidx, false);
             self.proto_of.insert(oidx, sub_proto);
         }
         Some(Ok(obj))
@@ -3512,6 +3513,10 @@ impl<'p> Vm<'p> {
         }
         // Native code already running validated its routes before this.
         self.jit_route_dirty = 1;
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            self.jit.hot.route_dirty = 1;
+        }
     }
 
     /// A native run is about to start, its function's direct global routes
@@ -3521,6 +3526,7 @@ impl<'p> Vm<'p> {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline(always)]
     pub(crate) fn route_run_begin(&mut self) -> u8 {
+        self.jit.hot.route_dirty = 0;
         std::mem::replace(&mut self.jit_route_dirty, 0)
     }
 
@@ -3531,6 +3537,7 @@ impl<'p> Vm<'p> {
     #[inline(always)]
     pub(crate) fn route_run_end(&mut self, prev: u8) {
         self.jit_route_dirty |= prev;
+        self.jit.hot.route_dirty = self.jit_route_dirty;
     }
 
     /// A REAL own property has appeared on (or been redefined on) the global object.

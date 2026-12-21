@@ -56,6 +56,13 @@ pub(crate) const KSM_CLASS_PRESENT: u8 = 32;
 pub(crate) const KSM_CLASS_ABSENT: u8 = 64;
 #[allow(dead_code)]
 pub(crate) const KSM_CLASS_MASK: u8 = KSM_CLASS_PRESENT | KSM_CLASS_ABSENT;
+/// Proved own-absent string key on a shaped plain (non-class) object whose
+/// `[[Prototype]]` is an ES5 heap object: `fid` holds the canonical VM
+/// `key_id`, and `<stub:has_prop>` / `keyed_memo_has` follows `proto_of[oidx]`
+/// into `Vm::es5_proto_memo` (`chain_epoch`-guarded) for both present and
+/// absent inherited keys without thrashing across sibling prototypes.
+#[allow(dead_code)]
+pub(crate) const KSM_ES5_PROTO: u8 = 128;
 
 /// One prediction of `Vm::keyed_slot_memo`: an object of shape `owner`
 /// (or, with `by_object`, the dictionary-mode object `owner`) had the flat
@@ -466,6 +473,39 @@ impl<'p> Vm<'p> {
                     && !self.class_inst_has_proto(oidx)
                 {
                     return Some(e.flags & KSM_CLASS_PRESENT != 0);
+                }
+                #[cfg(target_arch = "x86_64")]
+                if (e.flags & KSM_ES5_PROTO != 0)
+                    && mir.fid == crate::heap::FID_MIRROR_NONE
+                    && self.deferred_ns_state.is_empty()
+                    && self.realm_global_objs.is_empty()
+                    && self.heap.version_of(kidx) == e.kver
+                    && !self.es5_proto_memo.is_empty()
+                {
+                    if let Some(p) = self.proto_of.get_copied(oidx).filter(|p| p.is_heap()) {
+                        let first_proto = p.heap_index();
+                        let key_id = e.fid;
+                        let h = first_proto.wrapping_mul(0x9E37_79B1)
+                            ^ key_id.wrapping_mul(0xC2B2_AE35);
+                        let me = self.es5_proto_memo
+                            [(h >> 20) as usize & (crate::vm::ES5_PROTO_MEMO_SLOTS - 1)];
+                        if me.first_proto == first_proto
+                            && me.key_id == key_id
+                            && me.chain_epoch == self.heap.chain_epoch
+                        {
+                            if me.slot == u32::MAX {
+                                return Some(false);
+                            }
+                            if me.getter != 0 {
+                                return Some(true);
+                            }
+                            // SAFETY: `chain_epoch` guards every hop through the holder.
+                            let v = unsafe { *(me.vals_ptr as *const Value).add(me.slot as usize) };
+                            if !v.is_uninitialized() {
+                                return Some(true);
+                            }
+                        }
+                    }
                 }
             } else if mir.shape == crate::shape::DICT {
                 if !crate::heap::fid_mirror_plain(mir.fid) {
@@ -1341,6 +1381,73 @@ impl<'p> Vm<'p> {
                 _pad: 0,
                 fid,
                 epoch: self.heap.chain_epoch,
+            };
+        }
+    }
+
+    /// Record a `KSM_ES5_PROTO` entry in `keyed_slot_memo` proving that shaped
+    /// plain object `oidx`'s shape does not own immutable string key `kidx`,
+    /// binding `(shape, kidx) -> key_id` so `<stub:has_prop>` can dispatch via
+    /// `proto_of[oidx]` into `es5_proto_memo`.
+    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))), allow(dead_code))]
+    #[inline]
+    pub(crate) fn keyed_memo_put_es5_has(&mut self, oidx: u32, kidx: u32, key_id: u32) {
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))))]
+        {
+            let _ = (oidx, kidx, key_id);
+        }
+        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        {
+            if key_id == 0
+                || !self.deferred_ns_state.is_empty()
+                || !self.realm_global_objs.is_empty()
+                || !self.ic_obj_ok(oidx)
+            {
+                return;
+            }
+            let shape = match self.heap.get(oidx) {
+                HeapObj::Object(m)
+                    if !m.is_ctor && m.class.is_none() && m.shape() != crate::shape::DICT =>
+                {
+                    m.shape()
+                }
+                _ => return,
+            };
+            let need_freeze = match self.heap.get(kidx) {
+                HeapObj::Str(js) => {
+                    let kb = js.as_bytes();
+                    if !js.is_wellformed()
+                        || kb.starts_with(b"@@")
+                        || matches!(kb.first(), Some(b'#'))
+                    {
+                        return;
+                    }
+                    !(self.heap.is_atom(kidx) || js.frozen())
+                }
+                _ => return,
+            };
+            if need_freeze {
+                self.heap.freeze_shared_str(kidx);
+            }
+            let mir = self.heap.hot_mirror_of(oidx);
+            if mir.shape != shape || mir.fid != crate::heap::FID_MIRROR_NONE {
+                return;
+            }
+            if self.keyed_slot_memo.is_empty() {
+                self.keyed_slot_memo = vec![KeyedSlotMemo::EMPTY; KEYED_SLOT_MEMO_SLOTS];
+                self.keyed_slot_memo_raw = self.keyed_slot_memo.as_ptr() as u64;
+            }
+            self.keyed_slot_memo[keyed_memo_index(shape, kidx)] = KeyedSlotMemo {
+                owner: shape,
+                key: kidx,
+                slot: 0,
+                kver: self.heap.version_of(kidx),
+                over: 0,
+                by_object: false,
+                flags: KSM_IMMUTABLE_KEY | KSM_ES5_PROTO,
+                _pad: 0,
+                fid: key_id,
+                epoch: 0,
             };
         }
     }

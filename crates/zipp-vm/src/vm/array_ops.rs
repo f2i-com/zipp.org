@@ -1609,6 +1609,7 @@ impl<'p> Vm<'p> {
             }
             let arr = vm.alloc_array_current_realm(out);
             if let Some(sp) = species_sub_proto {
+                vm.note_array_custom_proto(arr.heap_index(), false);
                 vm.proto_of.insert(arr.heap_index(), sp);
             }
             arr
@@ -2196,6 +2197,7 @@ impl<'p> Vm<'p> {
                 self.heap
                     .alloc_array_settled(vec![Value::HOLE; len as usize])
             };
+            self.note_array_custom_proto(aidx, false);
             self.proto_of.insert(aidx, sub_proto);
             return Ok(Some(Value::heap(aidx)));
         }

@@ -26,7 +26,20 @@ pub(crate) fn optimize(f: &mut Func, generic: Option<&FxHashSet<u32>>) {
         return;
     }
     simplify_phis(f);
-    thread_short_circuit(f);
+    let merged = merge_single_pred_jumps(f);
+    let threaded = thread_short_circuit(f);
+    // Propagating branch-known booleans into dominated uses and FrameStates
+    // frees inlined-predicate return phis (e.g. `isParent(node)`,
+    // `isElement(node)`) so a second `thread_short_circuit` can thread their
+    // false arms directly out of the merge block before `fold_implied_branches`.
+    // Gate on inlined bodies or first-pass CFG simplification so large non-inlined
+    // functions do not pay redundant compile-time passes.
+    if f.inlined != 0 || merged || threaded {
+        fold_branch_bool_uses(f);
+        dce_pure(f);
+        merge_single_pred_jumps(f);
+        thread_short_circuit(f);
+    }
     simplify_phis(f);
     if dispatch_field_reuse_enabled() {
         guard_dispatch_reads(f, generic);
@@ -40,11 +53,11 @@ pub(crate) fn optimize(f: &mut Func, generic: Option<&FxHashSet<u32>>) {
     }
     try_shape_cse(f);
     let empty_virts = EntryVirts::default();
-    licm(f, &empty_virts);
+    licm(f, &empty_virts, generic);
     hoist_d3_targets(f);
     hoist_strict_eq_identity(f);
     if let Some(entry_virts) = scalarize_local_closures_and_cells(f) {
-        licm(f, &entry_virts);
+        licm(f, &entry_virts, generic);
         for blk in &mut f.blocks {
             blk.entry_state = None;
         }
@@ -607,20 +620,63 @@ fn compact_const_key_ta_records(f: &mut Func) {
         }
     }
     let mut remap = vec![u8::MAX; usize::from(f.ta_records)];
+    let mut const_slots: FxHashMap<u64, u8> = FxHashMap::default();
     let mut next: u8 = 0;
+    // Also detect old TA slots that only ever reference a single SSA `obj` value
+    // so duplicate slots for the same `obj` (e.g. after local helper inlining)
+    // collapse into one stack record.
+    let mut slot_obj: Vec<Option<Option<V>>> = vec![None; usize::from(f.ta_records)];
     for blk in &f.blocks {
         for &v in &blk.insts {
-            if let Op::GetIndex { ta: Some(k), .. } | Op::SetIndex { ta: Some(k), .. } =
-                &mut f.insts[v as usize].op
+            if let Op::GetIndex { obj, ta: Some(k), .. } | Op::SetIndex { obj, ta: Some(k), .. } =
+                f.insts[v as usize].op
             {
-                let idx = usize::from(*k);
-                if idx < remap.len() {
-                    if remap[idx] == u8::MAX {
-                        remap[idx] = next;
-                        next += 1;
+                let idx = usize::from(k);
+                if idx < slot_obj.len() {
+                    match slot_obj[idx] {
+                        None => slot_obj[idx] = Some(Some(obj)),
+                        Some(Some(prev)) if prev == obj => {}
+                        _ => slot_obj[idx] = Some(None),
                     }
-                    *k = remap[idx];
                 }
+            }
+        }
+    }
+    let mut single_obj_slots: FxHashMap<V, u8> = FxHashMap::default();
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            let (obj, old_k) = match f.insts[v as usize].op {
+                Op::GetIndex { obj, ta: Some(k), .. } | Op::SetIndex { obj, ta: Some(k), .. } => {
+                    (obj, k)
+                }
+                _ => continue,
+            };
+            let idx = usize::from(old_k);
+            if idx >= remap.len() {
+                continue;
+            }
+            let new_k = if let Op::ConstTagged(bits) = f.insts[obj as usize].op {
+                *const_slots.entry(bits).or_insert_with(|| {
+                    let s = next;
+                    next += 1;
+                    s
+                })
+            } else if slot_obj[idx] == Some(Some(obj)) {
+                *single_obj_slots.entry(obj).or_insert_with(|| {
+                    let s = next;
+                    next += 1;
+                    s
+                })
+            } else {
+                if remap[idx] == u8::MAX {
+                    remap[idx] = next;
+                    next += 1;
+                }
+                remap[idx]
+            };
+            match &mut f.insts[v as usize].op {
+                Op::GetIndex { ta: Some(k), .. } | Op::SetIndex { ta: Some(k), .. } => *k = new_k,
+                _ => {}
             }
         }
     }
@@ -687,10 +743,71 @@ fn eval_const_cond(f: &Func, v: V, unary: Option<&Op>) -> Option<bool> {
     }
 }
 
+/// Merge `b --Jump--> s` whenever `s` has `b` as its sole predecessor, no
+/// `Phi`s, and no OSR `entry_state`. Inlined multi-block callees (`inline_cfg`)
+/// end their return block with `Jump(cont_id)` before the caller's branch;
+/// merging `cb_ret -> cont_id` exposes the return `Phi` + `Term::Branch` in one
+/// block so `thread_short_circuit` can thread short-circuit false arms straight
+/// to the branch target.
+fn merge_single_pred_jumps(f: &mut Func) -> bool {
+    let mut merged_any = false;
+    loop {
+        let mut progress = false;
+        let nb = f.blocks.len();
+        for b in 0..nb {
+            let Term::Jump(s) = f.blocks[b].term else {
+                continue;
+            };
+            let si = s as usize;
+            if si == b
+                || si == 0
+                || f.blocks[si].preds.as_slice() != [b as B]
+                || f.blocks[b].preds.contains(&s)
+            {
+                continue;
+            }
+            if f.blocks[si].entry_state.is_some() {
+                continue;
+            }
+            if f.blocks[si]
+                .insts
+                .first()
+                .is_some_and(|&v| matches!(f.insts[v as usize].op, Op::Phi(_)))
+            {
+                continue;
+            }
+            let moved = std::mem::take(&mut f.blocks[si].insts);
+            for &v in &moved {
+                f.insts[v as usize].block = b as B;
+            }
+            f.blocks[b].insts.extend(moved);
+            let new_term = std::mem::replace(&mut f.blocks[si].term, Term::Exit);
+            f.blocks[si].preds.clear();
+            for succ in new_term.succs() {
+                for p in &mut f.blocks[succ as usize].preds {
+                    if *p == s {
+                        *p = b as B;
+                    }
+                }
+            }
+            f.blocks[b].term = new_term;
+            progress = true;
+            merged_any = true;
+        }
+        if !progress {
+            break;
+        }
+    }
+    if merged_any {
+        rebuild_rpo(f);
+    }
+    merged_any
+}
+
 /// Propagate branch-known boolean/boxed-boolean constants into merge phis,
 /// thread short-circuit `&&`/`||` merge blocks directly to their known targets,
 /// fold constant branches, and invert `NotB` over integer/equality compares.
-fn thread_short_circuit(f: &mut Func) {
+fn thread_short_circuit(f: &mut Func) -> bool {
     let mut c_bool: [Option<V>; 2] = [None, None];
     let mut c_tag: [Option<V>; 2] = [None, None];
     for (vi, inst) in f.insts.iter().enumerate() {
@@ -1183,6 +1300,7 @@ fn thread_short_circuit(f: &mut Func) {
     if any_cfg_changed {
         rebuild_rpo(f);
     }
+    any_cfg_changed || any_subst
 }
 
 env_off_switch! {
@@ -1692,6 +1810,8 @@ fn dce_pure(f: &mut Func) {
                         | Op::IsAtomOrPrim(_)
                         | Op::IsFid { .. }
                         | Op::IsClassPoly { .. }
+                        | Op::IsProtoPoly { .. }
+                        | Op::LoadProtoSlot { .. }
                         | Op::StrictEqH(..)
                         | Op::IsNullish { .. }
                         | Op::TypeOfIs { .. }
@@ -2036,7 +2156,7 @@ fn is_guard_licm_op(
 
 type EntryVirts = FxHashMap<usize, (Vec<(u16, V)>, Vec<(u16, u32, Vec<(u16, V)>)>)>;
 
-fn licm(f: &mut Func, entry_virts: &EntryVirts) {
+fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>) {
     let nb = f.blocks.len();
     if nb <= 1 {
         return;
@@ -2155,6 +2275,48 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts) {
         let mut changed = true;
         while changed {
             changed = false;
+            // Split loop-invariant monomorphic top-level `GetPropShape` reads in
+            // always-executed blocks into `ShapeVals` + `LoadSlot` when the loop
+            // neither reshapes nor writes object slots, so LICM hoists both into
+            // the preheader (e.g. `table.values` inside inner TypedArray loops).
+            if !loop_reshapes && !loop_stores_slot && entry_ok {
+                for b in 0..f.blocks.len() {
+                    if !loops[li].dom_all_latches[b] {
+                        continue;
+                    }
+                    let mut split_pos = Vec::new();
+                    for (pos, &v) in f.blocks[b].insts.iter().enumerate() {
+                        if hoisted_set.contains(&v) {
+                            continue;
+                        }
+                        let inst = &f.insts[v as usize];
+                        if let Op::GetPropShape {
+                            obj,
+                            shape,
+                            slow: PropSlow::Top { ip, .. },
+                            ..
+                        } = inst.op
+                        {
+                            let obj_b = f.insts[obj as usize].block as usize;
+                            let obj_inv = !loops[li].body[obj_b] || hoisted_set.contains(&obj);
+                            if obj_inv
+                                && shape != crate::shape::DICT
+                                && shape != crate::shape::EMPTY
+                                && inst.fs.is_some_and(|fs| f.states[fs as usize].ip == ip)
+                                && generic.is_none_or(|g| {
+                                    !g.contains(&ip) && !g.contains(&super::build::ALL_SITES)
+                                })
+                            {
+                                split_pos.push(pos);
+                            }
+                        }
+                    }
+                    for pos in split_pos.into_iter().rev() {
+                        guard_slot_read(f, b, pos, generic);
+                        changed = true;
+                    }
+                }
+            }
             for b in 0..f.blocks.len() {
                 if !loops[li].dom_all_latches[b] {
                     continue;
@@ -2489,6 +2651,7 @@ struct GvnEnv {
     proven_shapes: FxHashMap<(V, u32), Option<V>>,
     const_objs: FxHashSet<(V, u32, u32)>,
     classes: FxHashSet<(V, u32, u32, u32, u32)>,
+    proto_polys: FxHashSet<(V, u16)>,
     class_consts: FxHashMap<(u64, u32), V>,
     math_guards: FxHashSet<(Option<V>, u32, u8)>,
     lengths: FxHashMap<V, V>,
@@ -2538,6 +2701,7 @@ impl GvnEnv {
         self.proven_shapes.clear();
         self.const_objs.clear();
         self.classes.clear();
+        self.proto_polys.clear();
         self.class_consts.clear();
         self.math_guards.clear();
         self.lengths.clear();
@@ -2556,6 +2720,7 @@ impl GvnEnv {
 
     fn clear_slots(&mut self) {
         self.slots.clear();
+        self.proto_polys.clear();
         self.char_code_strs.clear();
         self.guard_char_code_strs.clear();
     }
@@ -2647,6 +2812,14 @@ fn shape_on_true_edge(f: &Func, from: B, to: B) -> Option<EdgeShape> {
         Op::IsClassPoly { obj, ref ways, epoch } => {
             let &[(shape, class, ver)] = ways.as_slice() else { return None };
             Some(EdgeShape { obj, shape, class: Some((class, ver, epoch)) })
+        }
+        Op::IsProtoPoly { obj, plan } => {
+            let p = &f.proto_poly_plans[plan as usize];
+            if p.key_id != 0 {
+                return None;
+            }
+            let &[shape] = p.recv_shapes.as_slice() else { return None };
+            Some(EdgeShape { obj, shape, class: None })
         }
         _ => None,
     }
@@ -3037,6 +3210,19 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                     }
                     None
                 }
+                Op::IsProtoPoly { obj, plan } => {
+                    let obj = resolve(&subst, obj);
+                    let p = &f.proto_poly_plans[plan as usize];
+                    if env
+                        .proto_polys
+                        .iter()
+                        .any(|&(po, pp)| po == obj && f.proto_poly_plans[pp as usize] == *p)
+                    {
+                        rewrites.push((v, Op::ConstBool(true)));
+                        any_changed = true;
+                    }
+                    None
+                }
                 Op::GuardClass {
                     obj,
                     recv_shape,
@@ -3392,6 +3578,18 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                     }
                     if let Some((class, ver, epoch)) = class {
                         child_env.classes.insert((obj, shape, class, ver, epoch));
+                    }
+                }
+                if let Term::Branch { cond, t, f: miss } = f.blocks[b].term {
+                    if t == c as B
+                        && t != miss
+                        && f.blocks[b].insts.last() == Some(&cond)
+                        && f.blocks[c].preds.as_slice() == [b as B]
+                    {
+                        if let Op::IsProtoPoly { obj, plan } = f.insts[cond as usize].op {
+                            let obj = resolve(&subst, obj);
+                            child_env.proto_polys.insert((obj, plan));
+                        }
                     }
                 }
             }
@@ -4078,6 +4276,7 @@ fn is_fusible_branch_op(op: &Op, has_prop_fuse: bool) -> bool {
             | Op::TypeOfIs { .. }
             | Op::IsFid { .. }
             | Op::IsClassPoly { .. }
+            | Op::IsProtoPoly { .. }
             | Op::AddRun { .. }
     ) || (has_prop_fuse && matches!(op, Op::HasProp { .. }))
 }
@@ -4216,14 +4415,26 @@ fn fold_branch_bool_uses(f: &mut Func) {
         return;
     }
     let nv = f.insts.len();
-    // Single O(nv) pass: record `Op::Box(c)` defs and total uses of each SSA value.
+    // Single O(nv) pass: record `Op::Box(c)`, `Op::NotB(c)`, `Op::Box(NotB(c))`
+    // defs and total uses of each SSA value.
     let mut uses = vec![0u32; nv];
     let mut box_of: FxHashMap<V, Vec<V>> = FxHashMap::default();
+    let mut not_of: FxHashMap<V, Vec<V>> = FxHashMap::default();
+    let mut not_box_of: FxHashMap<V, Vec<V>> = FxHashMap::default();
     for (vi, inst) in f.insts.iter().enumerate() {
-        if let Op::Box(u) = inst.op {
-            if f.insts[u as usize].rep == Rep::Bool {
+        match inst.op {
+            Op::Box(u) if f.insts[u as usize].rep == Rep::Bool => {
                 box_of.entry(u).or_default().push(vi as V);
+                if let Op::NotB(inner) = f.insts[u as usize].op {
+                    if f.insts[inner as usize].rep == Rep::Bool {
+                        not_box_of.entry(inner).or_default().push(vi as V);
+                    }
+                }
             }
+            Op::NotB(u) if f.insts[u as usize].rep == Rep::Bool => {
+                not_of.entry(u).or_default().push(vi as V);
+            }
+            _ => {}
         }
     }
     for blk in &f.blocks {
@@ -4268,7 +4479,11 @@ fn fold_branch_bool_uses(f: &mut Func) {
         if matches!(f.insts[c as usize].op, Op::ConstBool(_)) {
             continue;
         }
-        if uses[c as usize] <= 1 && !box_of.contains_key(&c) {
+        if uses[c as usize] <= 1
+            && !box_of.contains_key(&c)
+            && !not_of.contains_key(&c)
+            && !not_box_of.contains_key(&c)
+        {
             continue;
         }
         candidates.push((bi, c, t as usize, fb as usize));
@@ -4351,13 +4566,18 @@ fn fold_branch_bool_uses(f: &mut Func) {
 
     for (bi, c, t_blk, fb_blk) in candidates {
         let box_slice: &[V] = box_of.get(&c).map(Vec::as_slice).unwrap_or(&[]);
+        let not_slice: &[V] = not_of.get(&c).map(Vec::as_slice).unwrap_or(&[]);
+        let not_box_slice: &[V] = not_box_of.get(&c).map(Vec::as_slice).unwrap_or(&[]);
         let is_box_c = |u: V| -> bool { box_slice.contains(&u) };
+        let is_not_c = |u: V| -> bool { not_slice.contains(&u) };
+        let is_not_box_c = |u: V| -> bool { not_box_slice.contains(&u) };
 
         for (target_b, val_bool) in [(t_blk, true), (fb_blk, false)] {
             if target_b == 0 {
                 continue;
             }
             let bits = if val_bool { true_bits } else { false_bits };
+            let neg_bits = if val_bool { false_bits } else { true_bits };
             // 1. Rewrite incoming edge `bi -> target_b` in `target_b`'s phis.
             let mut pred_indices: Vec<usize> = Vec::new();
             for (k, &p) in f.blocks[target_b].preds.iter().enumerate() {
@@ -4375,6 +4595,8 @@ fn fold_branch_bool_uses(f: &mut Func) {
                 for pv in phi_vs {
                     let mut need_b = false;
                     let mut need_t = false;
+                    let mut need_nb = false;
+                    let mut need_nt = false;
                     if let Op::Phi(ins) = &f.insts[pv as usize].op {
                         for &k in &pred_indices {
                             if let Some(&u) = ins.get(k) {
@@ -4382,11 +4604,15 @@ fn fold_branch_bool_uses(f: &mut Func) {
                                     need_b = true;
                                 } else if is_box_c(u) {
                                     need_t = true;
+                                } else if is_not_c(u) {
+                                    need_nb = true;
+                                } else if is_not_box_c(u) {
+                                    need_nt = true;
                                 }
                             }
                         }
                     }
-                    if !need_b && !need_t {
+                    if !need_b && !need_t && !need_nb && !need_nt {
                         continue;
                     }
                     let kb = need_b.then(|| {
@@ -4397,6 +4623,14 @@ fn fold_branch_bool_uses(f: &mut Func) {
                         let slot = if val_bool { &mut c_true_t } else { &mut c_false_t };
                         get_const_tagged(f, slot, bits)
                     });
+                    let knb = need_nb.then(|| {
+                        let slot = if !val_bool { &mut c_true_b } else { &mut c_false_b };
+                        get_const_bool(f, slot, !val_bool)
+                    });
+                    let knt = need_nt.then(|| {
+                        let slot = if !val_bool { &mut c_true_t } else { &mut c_false_t };
+                        get_const_tagged(f, slot, neg_bits)
+                    });
                     if let Op::Phi(ins) = &mut f.insts[pv as usize].op {
                         for &k in &pred_indices {
                             if let Some(u) = ins.get_mut(k) {
@@ -4404,6 +4638,10 @@ fn fold_branch_bool_uses(f: &mut Func) {
                                     *u = kb.expect("allocated");
                                 } else if is_box_c(*u) {
                                     *u = kt.expect("allocated");
+                                } else if is_not_c(*u) {
+                                    *u = knb.expect("allocated");
+                                } else if is_not_box_c(*u) {
+                                    *u = knt.expect("allocated");
                                 }
                             }
                         }
@@ -4437,7 +4675,26 @@ fn fold_branch_bool_uses(f: &mut Func) {
             }
             let mut need_b = false;
             let mut need_t = false;
+            let mut need_nb = false;
+            let mut need_nt = false;
             let mut rewrite_sids: Vec<usize> = Vec::new();
+            let mut note_u = |u: V| -> bool {
+                if u == c {
+                    need_b = true;
+                    true
+                } else if is_box_c(u) {
+                    need_t = true;
+                    true
+                } else if is_not_c(u) {
+                    need_nb = true;
+                    true
+                } else if is_not_box_c(u) {
+                    need_nt = true;
+                    true
+                } else {
+                    false
+                }
+            };
             for &blk in &dom_blocks {
                 for &v in &f.blocks[blk].insts {
                     let inst = &f.insts[v as usize];
@@ -4449,21 +4706,13 @@ fn fold_branch_bool_uses(f: &mut Func) {
                                     .get(k)
                                     .is_some_and(|&p| dom_mark[p as usize] == mark_gen)
                                 {
-                                    if u == c {
-                                        need_b = true;
-                                    } else if is_box_c(u) {
-                                        need_t = true;
-                                    }
+                                    note_u(u);
                                 }
                             }
                         }
                         op => {
                             op.for_each_operand(|u| {
-                                if u == c {
-                                    need_b = true;
-                                } else if is_box_c(u) {
-                                    need_t = true;
-                                }
+                                note_u(u);
                             });
                         }
                     }
@@ -4475,11 +4724,7 @@ fn fold_branch_bool_uses(f: &mut Func) {
                         {
                             let mut hits = false;
                             f.states[sidx].for_each_val(|u| {
-                                if u == c {
-                                    need_b = true;
-                                    hits = true;
-                                } else if is_box_c(u) {
-                                    need_t = true;
+                                if note_u(u) {
                                     hits = true;
                                 }
                             });
@@ -4491,25 +4736,17 @@ fn fold_branch_bool_uses(f: &mut Func) {
                 }
                 match f.blocks[blk].term {
                     Term::Branch { cond: u, .. } | Term::Switch { val: u, .. } | Term::Return(u) => {
-                        if u == c {
-                            need_b = true;
-                        } else if is_box_c(u) {
-                            need_t = true;
-                        }
+                        note_u(u);
                     }
                     Term::Jump(_) | Term::Exit => {}
                 }
                 if let Some((_, regs)) = &f.blocks[blk].entry_state {
                     for &(_, u) in regs {
-                        if u == c {
-                            need_b = true;
-                        } else if is_box_c(u) {
-                            need_t = true;
-                        }
+                        note_u(u);
                     }
                 }
             }
-            if !need_b && !need_t {
+            if !need_b && !need_t && !need_nb && !need_nt {
                 continue;
             }
             let kb = need_b.then(|| {
@@ -4520,11 +4757,23 @@ fn fold_branch_bool_uses(f: &mut Func) {
                 let slot = if val_bool { &mut c_true_t } else { &mut c_false_t };
                 get_const_tagged(f, slot, bits)
             });
+            let knb = need_nb.then(|| {
+                let slot = if !val_bool { &mut c_true_b } else { &mut c_false_b };
+                get_const_bool(f, slot, !val_bool)
+            });
+            let knt = need_nt.then(|| {
+                let slot = if !val_bool { &mut c_true_t } else { &mut c_false_t };
+                get_const_tagged(f, slot, neg_bits)
+            });
             let map_val = |u: V| -> V {
                 if u == c {
                     kb.expect("allocated")
                 } else if is_box_c(u) {
                     kt.expect("allocated")
+                } else if is_not_c(u) {
+                    knb.expect("allocated")
+                } else if is_not_box_c(u) {
+                    knt.expect("allocated")
                 } else {
                     u
                 }
@@ -4576,7 +4825,6 @@ fn fold_branch_bool_uses(f: &mut Func) {
 #[cfg(not(feature = "safe-sandbox"))]
 fn fuse_matchall_count(f: &mut Func, is_generic: &impl Fn(u32) -> bool) {
     use crate::bytecode::RegExpMethod as R;
-    let append_helper = crate::vm::jit_array_append_ic as *const () as usize as u64;
     let mut rewrites: Vec<(usize, V, V, V, V)> = Vec::new();
     for (bi, blk) in f.blocks.iter().enumerate() {
         let insts = &blk.insts;
@@ -4621,21 +4869,16 @@ fn fuse_matchall_count(f: &mut Func, is_generic: &impl Fn(u32) -> bool) {
                 continue;
             }
             let sp_ok = match f.insts[v_sp as usize].op {
-                Op::CallOut {
-                    helper,
+                Op::ArrayAppend {
+                    arr,
+                    val,
+                    spread: true,
                     packed,
-                    lane: CallLane::None,
                     ..
-                } if helper == append_helper && (packed >> 32) == 1 => {
+                } => {
                     let arr_reg = (packed & 0xFFFF) as u16;
                     let val_reg = ((packed >> 16) & 0xFFFF) as u16;
-                    arr_reg != val_reg
-                        && f.insts[v_sp as usize].fs.is_some_and(|sid| {
-                            let regs = &f.states[sid as usize].regs;
-                            let a_match = regs.iter().any(|&(r, u)| r == arr_reg && u == v_arr);
-                            let v_match = regs.iter().any(|&(r, u)| r == val_reg && u == v_ma);
-                            a_match && v_match
-                        })
+                    arr_reg != val_reg && arr == v_arr && val == v_ma
                 }
                 _ => false,
             };
@@ -5291,6 +5534,7 @@ pub(crate) fn optimize_regexp_exec(
                     | Op::ForInLive { .. }
                     | Op::IterStep { .. }
                     | Op::IterToArray { .. }
+                    | Op::ArrayAppend { .. }
                     | Op::ObjectKeys { .. }
             )
     }

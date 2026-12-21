@@ -1037,6 +1037,13 @@ pub(crate) fn svz_eq(heap: &Heap, a: Value, b: Value) -> bool {
 /// paid two kind tests and a second lookup of the probe per entry.
 #[inline]
 pub(crate) fn svz_position(heap: &Heap, keys: &[Value], key: Value) -> Option<usize> {
+    if key.is_int() {
+        let kb = key.bits();
+        let nf = key.as_int() as f64;
+        return keys
+            .iter()
+            .position(|&k| k.bits() == kb || (k.is_double() && k.as_f64() == nf));
+    }
     if key.is_number() {
         let n = key.as_f64();
         if n.is_nan() {

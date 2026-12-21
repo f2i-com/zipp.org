@@ -1018,13 +1018,21 @@ impl<'p> Vm<'p> {
             }
             3 => {
                 self.note_regexp_own_prop(idx);
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                if matches!(key, "@@iterator" | "return")
+                    && matches!(self.heap.get(idx), HeapObj::Array(_))
+                {
+                    self.heap.clear_arr_mirror(idx);
+                }
                 self.arr_props
                     .entry(idx)
                     .or_insert_with(ObjMap::new_side_table)
                     .define(key, stored, attr);
             }
             _ => {
-                self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                if crate::vm::fn_prop_affects_instanceof(key) {
+                    self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                }
                 match key {
                     "call" => self.fn_props_has_call = 1,
                     "apply" => self.fn_props_has_apply = 1,
@@ -1061,6 +1069,9 @@ impl<'p> Vm<'p> {
         // prop; suppress the synthesized intrinsic so it neither double-counts in
         // own-key enumeration nor reappears after a later `delete`.
         if (target == 1 || target == 2) && matches!(key, "name" | "length") {
+            if key == "name" && !self.fn_name_override.is_empty() {
+                self.fn_name_override.remove(&idx);
+            }
             self.deleted_callable_intrinsics.insert(
                 crate::vm::pack_deleted_intrinsic(idx, if key == "name" { 0 } else { 1 }),
             );
@@ -1124,6 +1135,28 @@ impl<'p> Vm<'p> {
             _ => return false,
         };
         let bit = if key == "name" { 0u8 } else { 1u8 };
+        // Lightweight fast path for `{ value }` / `{ value, configurable: true }`
+        // on `"name"` when the intrinsic has not been previously deleted (the exact
+        // pattern emitted by esbuild/tslib `__name(fn, "...")`): store only the 8B
+        // `Value` in `fn_name_override`, avoiding a 112B `ObjMap`, `val_slab` cell,
+        // `fn_props` insert, and `deleted_callable_intrinsics` entry.
+        if bit == 0
+            && !wr
+            && !en
+            && d_cf.unwrap_or(true)
+            && (self.deleted_callable_intrinsics.is_empty()
+                || !self
+                    .deleted_callable_intrinsics
+                    .contains(&crate::vm::pack_deleted_intrinsic(idx, 0)))
+        {
+            self.store_barrier(crate::heap::gcoracle::DEFINE_PROP, idx, val);
+            self.heap.clear_leaf(idx);
+            self.fn_name_override.insert(idx, val);
+            return true;
+        }
+        if bit == 0 && !self.fn_name_override.is_empty() {
+            self.fn_name_override.remove(&idx);
+        }
         let had_intrinsic = self
             .deleted_callable_intrinsics
             .insert(crate::vm::pack_deleted_intrinsic(idx, bit));
@@ -1135,7 +1168,6 @@ impl<'p> Vm<'p> {
             setter: Value::UNDEFINED,
         };
         self.store_barrier(crate::heap::gcoracle::DEFINE_PROP, idx, val);
-        self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
         let plan = fn_intrinsic_key_plan(key);
         let m = self
             .heap

@@ -443,6 +443,7 @@ impl<'p> Vm<'p> {
                 self.heap.clear_leaf(result.heap_index());
                 self.note_class_instance_reproto(result.heap_index());
                 self.note_regexp_custom_proto(result.heap_index());
+                self.note_array_custom_proto(result.heap_index(), false);
                 self.proto_of.insert(result.heap_index(), p);
             }
         }
@@ -1625,6 +1626,7 @@ impl<'p> Vm<'p> {
             return self.brand_other_subclass(original, cval, pidx, oidx, sub_proto, args);
         }
         if sub_proto.is_heap() {
+            self.note_array_custom_proto(oidx, false);
             self.proto_of.insert(oidx, sub_proto);
         }
         Ok(true)

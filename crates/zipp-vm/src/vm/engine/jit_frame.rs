@@ -233,7 +233,8 @@ impl<'p> Vm<'p> {
                             version,
                             vals_ptr,
                             slot,
-                            crate::vm::helpers_misc::is_plain_set_key(key),
+                            crate::vm::helpers_misc::is_plain_set_key(key)
+                                && !crate::vm::fn_prop_affects_instanceof(key),
                         );
                         return 0;
                     }
@@ -313,7 +314,9 @@ impl<'p> Vm<'p> {
                                 ver,
                                 vals_ptr,
                                 slot,
-                                writable && crate::vm::helpers_misc::is_plain_set_key(key),
+                                writable
+                                    && crate::vm::helpers_misc::is_plain_set_key(key)
+                                    && !crate::vm::fn_prop_affects_instanceof(key),
                             );
                             return bits;
                         }

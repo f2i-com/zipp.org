@@ -120,6 +120,16 @@ pub(crate) enum Site {
         fid: u32,
         value: u64,
     },
+    /// Polymorphic same-callee ES5 prototype getter (`Inputs::proto_getters`),
+    /// dispatched via non-deopting `Op::IsProtoPoly`.
+    ProtoGetterPoly {
+        fid: u32,
+    },
+    /// Polymorphic same-callee ES5 prototype method (`Inputs::proto_methods`),
+    /// dispatched via non-deopting `Op::IsProtoPoly`.
+    ProtoMethodPoly {
+        fid: u32,
+    },
 }
 
 impl Site {
@@ -130,7 +140,9 @@ impl Site {
             | Site::ClassMethod { fid, .. }
             | Site::ClassGetter { fid, .. }
             | Site::ClassGetterPoly { fid, .. }
-            | Site::ClassMethodPoly { fid, .. } => Some(fid),
+            | Site::ClassMethodPoly { fid, .. }
+            | Site::ProtoGetterPoly { fid, .. }
+            | Site::ProtoMethodPoly { fid, .. } => Some(fid),
             Site::PolyCall { .. } => None,
         }
     }
@@ -142,7 +154,9 @@ impl Site {
             | Site::ClassMethod { fid, .. }
             | Site::ClassGetter { fid, .. }
             | Site::ClassGetterPoly { fid, .. }
-            | Site::ClassMethodPoly { fid, .. } => f(fid),
+            | Site::ClassMethodPoly { fid, .. }
+            | Site::ProtoGetterPoly { fid, .. }
+            | Site::ProtoMethodPoly { fid, .. } => f(fid),
             Site::PolyCall { fids, len } => {
                 for &fid in &fids[..usize::from(len)] {
                     f(fid);
@@ -199,6 +213,10 @@ pub(crate) struct Inputs<'a> {
     /// Polymorphic same-FID class getters and methods (`OptCallees::poly_getters/poly_methods`).
     pub(crate) poly_getters: &'a super::super::ClassPolyPlan,
     pub(crate) poly_methods: &'a super::super::ClassPolyPlan,
+    /// Polymorphic ES5 prototype getters, methods, and inherited data (`OptCallees::proto_*`).
+    pub(crate) proto_getters: &'a super::super::ProtoPolyPlan,
+    pub(crate) proto_methods: &'a super::super::ProtoPolyPlan,
+    pub(crate) proto_data: &'a super::super::ProtoPolyPlan,
     /// Constant own-data primitive properties on `const_watched_objs` (`ip -> (oidx, ver, bits)`).
     pub(crate) const_props: &'a FxHashMap<usize, (u32, u32, u64)>,
     /// Constant-key shaped `GetIndex` plans (`ip -> KeyedGetPlan`).
@@ -236,6 +254,9 @@ pub(crate) struct Inputs<'a> {
     pub(crate) const_globals: &'a FxHashMap<u32, u64>,
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
     pub(crate) const_global_fids: &'a FxHashMap<u64, u32>,
+    /// Folded `const_props` function `Value` bits rooted in `Vm::jit_const_strings`.
+    pub(crate) const_rooted_fns: &'a rustc_hash::FxHashSet<u64>,
+    pub(crate) const_identity_bits: &'a rustc_hash::FxHashSet<u64>,
     /// `OptCallees::const_key_texts` and `keyed_lits`.
     pub(crate) const_key_texts: &'a FxHashMap<u64, Box<str>>,
     pub(crate) keyed_lits: &'a FxHashMap<usize, Vec<(u32, u64)>>,
@@ -882,6 +903,20 @@ pub(crate) enum Op {
         ways: Vec<(u32, u32, u32)>,
         epoch: u32,
     },
+    /// Pure non-deopting polymorphic ES5 prototype check (`Func::proto_poly_plans[plan]`):
+    /// true iff `obj` is a plain shaped object (`FID_MIRROR_NONE`) with
+    /// `shape ∈ recv_shapes`, `proto_of[obj] ∈ first_protos`,
+    /// `heap.chain_epoch == chain_epoch`, and (when `check_slot_addr != 0`)
+    /// `*(check_slot_addr) == value`.
+    IsProtoPoly {
+        obj: V,
+        plan: u16,
+    },
+    /// Live load of a `chain_epoch`-guarded ES5 prototype data slot (only valid
+    /// inside the true arm of its dominating `Op::IsProtoPoly`).
+    LoadProtoSlot {
+        addr: u64,
+    },
     /// The op at `ip` through a native helper of the call protocol (`vm`,
     /// window, `(func_id << 32) | ip`, `packed`, `argc`), the frame state
     /// written first (`Inst::fs`): a call, `new`, a class value, a property
@@ -1189,6 +1224,10 @@ pub(crate) enum Op {
     /// `IterToArray` (non-probe): plain-Array fast path via `jit_iter_to_array_plain`,
     /// falling back to `jit_iter_to_array_ic` on decline.
     IterToArray { src: V, ip: u32, packed: u64 },
+    /// `ArrayAppend` (`[...xs]` or `[...xs, x]`): zero-`write_state` fast path
+    /// via `jit_array_append_spread_plain` / `jit_array_append_plain`, falling
+    /// back to `jit_array_append_ic` on decline.
+    ArrayAppend { arr: V, val: V, spread: bool, ip: u32, packed: u64 },
     /// Private field read `obj.#x`: inline `PrivLane` when planned, else `jit_private_prop_ic` (op 0).
     GetPriv { obj: V, ip: u32, packed: u64 },
     /// Private field write (`SetPrivate`, op 1, `is_init: false`) or initializer
@@ -1292,6 +1331,7 @@ impl Op {
                 | Op::RegExpLitTest { .. }
                 | Op::IterProbe
                 | Op::IterToArray { .. }
+                | Op::ArrayAppend { .. }
                 | Op::GetPriv { .. }
                 | Op::SetPriv { .. }
         )
@@ -1359,6 +1399,7 @@ impl Op {
                 | Op::StringFromChar { inlined: false, .. }
                 | Op::RegExpLitTest { .. }
                 | Op::IterToArray { .. }
+                | Op::ArrayAppend { .. }
                 | Op::GetPriv { .. }
                 | Op::SetPriv { .. }
         ) || (!super::opt_local_closure_sroa_enabled() && matches!(self, Op::GetIndex { .. }))
@@ -1413,6 +1454,7 @@ impl Op {
                 | Op::RegExpSpanGroupLen { .. }
                 | Op::RegExpSpanGroupNum { .. }
                 | Op::IterToArray { .. }
+                | Op::ArrayAppend { .. }
                 | Op::ReturnFinally { .. }
         )
     }
@@ -1454,6 +1496,7 @@ impl Op {
             | Op::NewLane { .. }
             | Op::NewClass { .. }
             | Op::ClassConst { .. }
+            | Op::LoadProtoSlot { .. }
             | Op::AllocOut { .. }
             | Op::IterStep { .. }
             | Op::WindowLoad(_)
@@ -1621,6 +1664,7 @@ impl Op {
             | Op::GuardClass { obj: a, .. }
             | Op::TruthyShape { obj: a, .. }
             | Op::IsClassPoly { obj: a, .. }
+            | Op::IsProtoPoly { obj: a, .. }
             | Op::NewEmptyColl { callee: a, .. }
             | Op::ToNum { src: a, .. }
             | Op::RegExpSpanLen { exec_v: a, .. }
@@ -1661,6 +1705,7 @@ impl Op {
             | Op::TryArrSearch { arr: a, needle: b, .. }
             | Op::ForInLive { obj: a, key: b }
             | Op::GetIndex { obj: a, key: b, .. }
+            | Op::ArrayAppend { arr: a, val: b, .. }
             | Op::SetPriv { obj: a, val: b, .. }
             | Op::StringFromChar { callee: a, arg: b, .. }
             | Op::AddF(a, b)
@@ -1732,6 +1777,7 @@ impl Op {
             | Op::NewLane { .. }
             | Op::NewClass { .. }
             | Op::ClassConst { .. }
+            | Op::LoadProtoSlot { .. }
             | Op::AllocOut { .. }
             | Op::IterStep { .. }
             | Op::WindowLoad(_)
@@ -1904,6 +1950,7 @@ impl Op {
             | Op::GuardClass { obj: a, .. }
             | Op::TruthyShape { obj: a, .. }
             | Op::IsClassPoly { obj: a, .. }
+            | Op::IsProtoPoly { obj: a, .. }
             | Op::NewEmptyColl { callee: a, .. }
             | Op::ToNum { src: a, .. }
             | Op::RegExpSpanLen { exec_v: a, .. }
@@ -1946,6 +1993,7 @@ impl Op {
             | Op::TryArrSearch { arr: a, needle: b, .. }
             | Op::ForInLive { obj: a, key: b }
             | Op::GetIndex { obj: a, key: b, .. }
+            | Op::ArrayAppend { arr: a, val: b, .. }
             | Op::SetPriv { obj: a, val: b, .. }
             | Op::StringFromChar { callee: a, arg: b, .. }
             | Op::AddF(a, b)
@@ -2240,6 +2288,8 @@ pub(crate) struct Func {
     pub(crate) harvest_poly: bool,
     /// Verified `func_id`s for folded immutable module functions (`Value bits -> fid`).
     pub(crate) const_global_fids: FxHashMap<u64, u32>,
+    /// Folded constant heap values with pure bit-identity `===` semantics.
+    pub(crate) const_identity_bits: rustc_hash::FxHashSet<u64>,
     /// The `IterStep`s of a `for (m of s.matchAll(re))` whose body reads `m`
     /// through `vm.exec_spans` (`hoist::optimize_regexp_exec`), with the
     /// `req_masks` their step (`jit_matchall_step_spans`) takes.
@@ -2250,6 +2300,8 @@ pub(crate) struct Func {
     pub(crate) span_vals: rustc_hash::FxHashSet<V>,
     /// Inline shape/class IC plans indexed by `Op::HasProp::plan`.
     pub(crate) has_prop_plans: Vec<super::HasPropPlan>,
+    /// Polymorphic ES5 prototype guard plans indexed by `Op::IsProtoPoly::plan`.
+    pub(crate) proto_poly_plans: Vec<super::super::ProtoPolyLane>,
     /// Scalarized non-escaping stack-of-literals descriptors (Step 27B).
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) virt_obj_stacks: Vec<VirtObjStack>,
@@ -2640,13 +2692,11 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
         } if argc <= 1 && a.has_bool_fn => (args(callee, arg_base, argc), Some(dst)),
         Instr::GlobalFn {
             dst,
-            op,
             callee,
             arg_base,
             argc,
-        } if top && !(op == crate::bytecode::GlobalFn::String && argc == 1) => {
-            (args(callee, arg_base, argc), Some(dst))
-        }
+            ..
+        } if top => (args(callee, arg_base, argc), Some(dst)),
         Instr::ObjectKeys {
             dst,
             obj,
@@ -3321,13 +3371,86 @@ fn predicate_getter(callee: &super::OptCallee) -> bool {
         ] if dst == cond)
 }
 
+/// Unwrap a 1-hop ES5 forwarding getter (`get nodeName() { return this.tagName; }`)
+/// directly to its inner getter when both share `chain_epoch`, intersecting their
+/// inline `(recv_shapes, first_protos)` and preserving dual O(1) memo keys.
+fn unwrap_proto_getter<'a>(
+    outer_lane: &super::super::ProtoPolyLane,
+    outer_callee: &'a super::OptCallee<'a>,
+    outer_fid: u32,
+    callees: &'a FxHashMap<u32, super::OptCallee<'a>>,
+) -> (super::super::ProtoPolyLane, &'a super::OptCallee<'a>, u32) {
+    let mut lane = outer_lane.clone();
+    let mut target_fid = outer_fid;
+    let mut callee = outer_callee;
+    if matches!(
+        callee.proto.code.as_slice(),
+        [Instr::GetProp { dst, obj: 0, .. }, Instr::Return { src }]
+        | [Instr::GetProp { dst, obj: 0, .. }, Instr::Return { src }, Instr::ReturnUndefined]
+            if dst == src
+    ) {
+        if let Some(inner_lane) = callee.proto_getters.get(&0) {
+            if inner_lane.chain_epoch == lane.chain_epoch
+                && lane.check_slot_addr == 0
+                && inner_lane.check_slot_addr == 0
+            {
+                if let Some(inner_callee) = callees.get(&inner_lane.fid) {
+                    let mut shapes: Vec<u32> = lane
+                        .recv_shapes
+                        .iter()
+                        .copied()
+                        .filter(|s| inner_lane.recv_shapes.contains(s))
+                        .collect();
+                    let mut protos: Vec<u64> = lane
+                        .first_protos
+                        .iter()
+                        .copied()
+                        .filter(|p| inner_lane.first_protos.contains(p))
+                        .collect();
+                    let both_memo = lane.key_id != 0
+                        && inner_lane.key_id != 0
+                        && lane.holder_vals_ptr != 0
+                        && inner_lane.holder_vals_ptr != 0;
+                    if both_memo {
+                        shapes.truncate(4);
+                        protos.truncate(4);
+                    }
+                    if both_memo || (!shapes.is_empty() && !protos.is_empty()) {
+                        lane.recv_shapes = shapes;
+                        lane.first_protos = protos;
+                        if both_memo {
+                            lane.inner_key_id = inner_lane.key_id;
+                            lane.inner_holder_vals_ptr = inner_lane.holder_vals_ptr;
+                            lane.inner_holder_slot = inner_lane.holder_slot;
+                        } else {
+                            lane.key_id = 0;
+                            lane.inner_key_id = 0;
+                        }
+                        lane.value = inner_lane.value;
+                        lane.fid = inner_lane.fid;
+                        target_fid = inner_lane.fid;
+                        callee = inner_callee;
+                    }
+                }
+            }
+        }
+    }
+    (lane, callee, target_fid)
+}
+
 fn guard_pure_getter(insts: &mut [Inst]) -> Option<()> {
     for inst in insts {
         match &mut inst.op {
             // A miss must leave before an accessor can run. The guard's
             // frame state is the original GetProp, shared by both callees.
-            Op::GetPropShape { slow, .. } => *slow = PropSlow::Deopt,
+            // `PropSlow::InlineMega { allow_getter: false, .. }` only reads
+            // pure data slots and deopts before any accessor, Proxy, or GC runs.
+            Op::GetPropShape { slow, .. } | Op::GetPropPoly { slow, .. } => match slow {
+                PropSlow::InlineMega { allow_getter, .. } => *allow_getter = false,
+                _ => *slow = PropSlow::Deopt,
+            },
             Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::CalleeUpvalGet { .. }
+            | Op::IsProtoPoly { .. } | Op::LoadProtoSlot { .. }
             | Op::ShapeVals { .. } | Op::LoadSlot { .. } | Op::Box(_) | Op::Phi(_)
             | Op::ConstTagged(_) | Op::ConstI32(_) | Op::ConstBool(_) | Op::ConstF64(_)
             | Op::StrictEqBits(..) | Op::StrictEqH(..) | Op::TaggedTruthy(_) | Op::NotB(_) => {}
@@ -3629,6 +3752,7 @@ fn counter_path(
                     || callee.poly.contains_key(&ip) || callee.sites.contains_key(&ip)
                     || callee.const_props.get(&ip).is_some_and(|&(_, _, bits)| {
                         inputs.const_global_fids.contains_key(&bits)
+                            && !inputs.const_rooted_fns.contains(&bits)
                     })
                 {
                     return None;
@@ -4549,6 +4673,10 @@ struct Fn<'a> {
     keyed_set: Option<&'a FxHashMap<usize, super::KeyedGetPlan>>,
     /// Constant-string `HasProp` inline shape IC plans (`ip -> HasPropPlan`).
     has_prop: Option<&'a FxHashMap<usize, super::HasPropPlan>>,
+    /// Polymorphic ES5 prototype inherited-data plans (`ip -> ProtoPolyLane`, top-level only).
+    proto_data: Option<&'a super::super::ProtoPolyPlan>,
+    /// Polymorphic ES5 prototype getter plans for depth-1 inlined callees (`ip -> ProtoPolyLane`).
+    proto_getters: Option<&'a super::super::ProtoPolyPlan>,
     /// Zero-arg `new Map()` / `new Set()` sites (`ip -> (ctor_bits, is_set)`).
     new_empty_colls: Option<&'a FxHashMap<usize, (u64, bool)>>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
@@ -4589,6 +4717,8 @@ struct Fn<'a> {
     const_globals: &'a FxHashMap<u32, u64>,
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
     const_global_fids: &'a FxHashMap<u64, u32>,
+    /// Folded `const_props` function `Value` bits rooted in `Vm::jit_const_strings`.
+    const_rooted_fns: &'a rustc_hash::FxHashSet<u64>,
     /// `Inputs::const_key_texts` and `keyed_lits` (none in a callee).
     const_key_texts: Option<&'a FxHashMap<u64, Box<str>>>,
     keyed_lits: Option<&'a FxHashMap<usize, Vec<(u32, u64)>>>,
@@ -5123,6 +5253,94 @@ fn build_with(
                                 is_getter: true,
                             },
                         );
+                    }
+                }
+            }
+            Site::ProtoGetterPoly { fid, .. } => {
+                if deopted || all_generic || !matches!(code.get(ip), Some(Instr::GetProp { .. })) {
+                    continue;
+                }
+                let Some(outer_callee) = inputs.callees.get(&fid) else {
+                    continue;
+                };
+                let Some(outer_lane) = inputs.proto_getters.get(&ip) else {
+                    continue;
+                };
+                let (lane, callee, target_fid) =
+                    unwrap_proto_getter(outer_lane, outer_callee, fid, inputs.callees);
+                if let Some(cost) = inlinable_ops(callee, target_fid, true, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack) {
+                    if inline_budget + cost <= MAX_INLINE_BUDGET {
+                        inline_budget += cost;
+                        inline_at.insert(
+                            ip,
+                            InlinePlan::ProtoPoly {
+                                callee,
+                                lane,
+                                is_getter: true,
+                            },
+                        );
+                    }
+                } else if let Some(used) = partial {
+                    if let Some((cost, cold)) = partial_inline_cold(
+                        callee, target_fid, true, false, true, math, has_bool_fn, has_str_from_char,
+                        inputs.callees, &mut inline_stack,
+                    ) {
+                        if inline_budget + cost <= MAX_INLINE_BUDGET {
+                            inline_budget += cost;
+                            inline_at.insert(
+                                ip,
+                                InlinePlan::ProtoPoly {
+                                    callee,
+                                    lane,
+                                    is_getter: true,
+                                },
+                            );
+                            partial_at.insert(ip, cold);
+                            used.set(true);
+                        }
+                    }
+                }
+            }
+            Site::ProtoMethodPoly { fid, .. } => {
+                if deopted || all_generic || !matches!(code.get(ip), Some(Instr::CallMethod { .. })) {
+                    continue;
+                }
+                let Some(callee) = inputs.callees.get(&fid) else {
+                    continue;
+                };
+                let Some(lane) = inputs.proto_methods.get(&ip) else {
+                    continue;
+                };
+                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack) {
+                    if inline_budget + cost <= MAX_INLINE_BUDGET {
+                        inline_budget += cost;
+                        inline_at.insert(
+                            ip,
+                            InlinePlan::ProtoPoly {
+                                callee,
+                                lane: lane.clone(),
+                                is_getter: false,
+                            },
+                        );
+                    }
+                } else if let Some(used) = partial {
+                    if let Some((cost, cold)) = partial_inline_cold(
+                        callee, fid, true, allow_tset(ip), false, math, has_bool_fn, has_str_from_char,
+                        inputs.callees, &mut inline_stack,
+                    ) {
+                        if inline_budget + cost <= MAX_INLINE_BUDGET {
+                            inline_budget += cost;
+                            inline_at.insert(
+                                ip,
+                                InlinePlan::ProtoPoly {
+                                    callee,
+                                    lane: lane.clone(),
+                                    is_getter: false,
+                                },
+                            );
+                            partial_at.insert(ip, cold);
+                            used.set(true);
+                        }
                     }
                 }
             }
@@ -5704,8 +5922,10 @@ fn build_with(
         inlined_ta: FxHashMap::default(),
         const_globals: inputs.const_globals,
         const_global_fids: inputs.const_global_fids,
+        const_rooted_fns: inputs.const_rooted_fns,
         inlined_closures: Vec::new(),
         has_prop_plans: Vec::new(),
+        proto_poly_plans: Vec::new(),
     };
     // Identify shaped GetProp/SetProp sites that share `(obj, shape)` with at
     // least one other shaped access in the same basic block before a call/reshape
@@ -5860,6 +6080,8 @@ fn build_with(
         keyed_get: Some(inputs.keyed_get),
         keyed_set: Some(inputs.keyed_set),
         has_prop: Some(inputs.has_prop),
+        proto_data: Some(inputs.proto_data),
+        proto_getters: None,
         new_empty_colls: Some(inputs.new_empty_colls),
         super_ctors: Some(inputs.super_ctors),
         add_sets: Some(inputs.add_sets),
@@ -5879,6 +6101,7 @@ fn build_with(
         opt_non_d3: Some(inputs.opt_non_d3),
         const_globals: inputs.const_globals,
         const_global_fids: inputs.const_global_fids,
+        const_rooted_fns: inputs.const_rooted_fns,
         const_key_texts: Some(inputs.const_key_texts),
         keyed_lits: Some(inputs.keyed_lits),
         i32_spec_blame: None,
@@ -6226,9 +6449,11 @@ fn build_with(
         lazy_ff,
         harvest_poly: inputs.harvest_poly,
         const_global_fids: inputs.const_global_fids.clone(),
+        const_identity_bits: inputs.const_identity_bits.clone(),
         iter_spans: FxHashMap::default(),
         span_vals: rustc_hash::FxHashSet::default(),
         has_prop_plans: b.has_prop_plans,
+        proto_poly_plans: b.proto_poly_plans,
         #[cfg(not(feature = "safe-sandbox"))]
         virt_obj_stacks: Vec::new(),
         #[cfg(not(feature = "safe-sandbox"))]
@@ -6254,6 +6479,11 @@ enum InlinePlan<'a> {
         value: u64,
         epoch: u32,
         ways: Vec<(u32, u32, u32)>,
+        is_getter: bool,
+    },
+    ProtoPoly {
+        callee: &'a super::OptCallee<'a>,
+        lane: super::super::ProtoPolyLane,
         is_getter: bool,
     },
 }
@@ -7239,6 +7469,86 @@ fn translate(
                     b.partial_cold = b.partial_at.get(&ip).cloned();
                 }
                 b.inline_class_poly(callee, *fid, *value, *epoch, ways, o, &[], s, f.i32_spec_for_inline(ip), fb, f.callees)?
+            } else if let Some(InlinePlan::ProtoPoly {
+                callee,
+                lane,
+                is_getter: true,
+            }) = inline
+            {
+                let o = b.tagged(defs[obj as usize]);
+                let fb = make_top_prop_slow(false);
+                if f.is_top {
+                    b.partial_cold = b.partial_at.get(&ip).cloned();
+                }
+                b.inline_proto_poly(callee, lane, o, &[], s, f.i32_spec_for_inline(ip), fb, f.callees, f.inline_depth + 1)?
+            } else if let Some((target_callee, lane, opt_cold)) = (!f.is_top
+                && f.inline_depth == 1
+                && f.allow_inline_getter)
+                .then(|| f.proto_getters.and_then(|m| m.get(&ip)))
+                .flatten()
+                .and_then(|outer_lane| {
+                    let outer_callee = f.callees.get(&outer_lane.fid)?;
+                    let (lane, callee, target_fid) =
+                        unwrap_proto_getter(outer_lane, outer_callee, outer_lane.fid, f.callees);
+                    if target_fid == f.func_id as u32 {
+                        return None;
+                    }
+                    let mut stack = vec![f.func_id as u32];
+                    if inlinable_ops(
+                        callee,
+                        target_fid,
+                        true,
+                        true,
+                        f.math,
+                        false,
+                        false,
+                        f.callees,
+                        1,
+                        &mut stack,
+                    )
+                    .is_some()
+                    {
+                        return Some((callee, lane, None));
+                    }
+                    if super::opt_partial_inline_enabled() {
+                        if let Some((_, cold)) = partial_inline_cold(
+                            callee,
+                            target_fid,
+                            true,
+                            false,
+                            true,
+                            f.math,
+                            false,
+                            false,
+                            f.callees,
+                            &mut stack,
+                        ) {
+                            return Some((callee, lane, Some(cold)));
+                        }
+                    }
+                    None
+                })
+            {
+                let o = b.tagged(defs[obj as usize]);
+                let fb = Op::InlineMegaGetProp {
+                    obj: o,
+                    key_id: inline_key_id,
+                    callee_fid: f.func_id as u32,
+                    callee_ip: ip as u32,
+                    name,
+                };
+                b.partial_cold = opt_cold;
+                b.inline_proto_poly(
+                    target_callee,
+                    &lane,
+                    o,
+                    &[],
+                    s,
+                    f.i32_spec_for_inline(ip),
+                    fb,
+                    f.callees,
+                    f.inline_depth + 1,
+                )?
             } else if let Some(&super::super::ClassReadLane {
                 recv_shape, class, ver, epoch, value, ..
             }) = f.class_read.and_then(|m| m.get(&ip)).filter(|_| {
@@ -7285,7 +7595,9 @@ fn translate(
                 .and_then(|m| m.get(&ip))
                 .filter(|_| !f.is_top || !f.generic(ip))
                 .filter(|&&(_, _, bits)| {
-                    if !f.const_global_fids.contains_key(&bits) {
+                    if !f.const_global_fids.contains_key(&bits)
+                        || f.const_rooted_fns.contains(&bits)
+                    {
                         return true;
                     }
                     // For watched function/closure properties (`28C`), ensure `dst` is
@@ -7401,6 +7713,10 @@ fn translate(
                     Rep::Tagged,
                     Some(s),
                 )
+            } else if let Some(lane) = f.proto_data.and_then(|m| m.get(&ip)).filter(|_| f.is_top && !f.generic(ip)) {
+                let o = b.tagged(defs[obj as usize]);
+                let fb = make_top_prop_slow(false);
+                b.emit_proto_data_poly(lane, o, s, fb)?
             } else if (!f.is_top || !f.generic(ip))
                 && f.heap.char_code_at_intrinsic_bits != 0
                 && !f.class_read.is_some_and(|m| m.contains_key(&ip))
@@ -7583,7 +7899,7 @@ fn translate(
                             .and_then(|m| m.get(&ip))
                             .is_some_and(|cl| !nd.is_some_and(|n| n.contains(&cl.fid)));
                         let cm_ok = site.is_some_and(|s| {
-                            s.class_method
+                            (s.class_method || s.proto_read.is_some())
                                 && (s.cross3.is_empty()
                                     || s.cross3
                                         .iter()
@@ -7639,6 +7955,14 @@ fn translate(
                 }) => Some((*callee, *fid, *value, *epoch, ways.as_slice())),
                 _ => None,
             };
+            let proto_poly_method = match inline {
+                Some(InlinePlan::ProtoPoly {
+                    callee,
+                    lane,
+                    is_getter: false,
+                }) => Some((*callee, lane)),
+                _ => None,
+            };
             let method_target = match inline {
                 Some(&InlinePlan::Single(callee_info, site @ (Site::Method { .. } | Site::ClassMethod { .. }))) => {
                     Some((callee_info, site))
@@ -7653,6 +7977,14 @@ fn translate(
                     b.partial_cold = b.partial_at.get(&ip).cloned();
                 }
                 b.inline_class_poly(callee_info, fid, value, epoch, ways, o, &args, s, f.i32_spec_for_inline(ip), fb, f.callees)?
+            } else if let Some((callee_info, lane)) = proto_poly_method {
+                let o = b.tagged(defs[obj as usize]);
+                let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                let fb = make_top_method_slow();
+                if f.is_top {
+                    b.partial_cold = b.partial_at.get(&ip).cloned();
+                }
+                b.inline_proto_poly(callee_info, lane, o, &args, s, f.i32_spec_for_inline(ip), fb, f.callees, f.inline_depth + 1)?
             } else {
             match method_target {
                 Some((callee_info, Site::Method { shape, slot, fid })) => {
@@ -7887,7 +8219,9 @@ fn translate(
             if callee != dst
                 && matches!(
                     b.insts[defs[callee as usize] as usize].op,
-                    Op::ConstTagged(bits) if f.const_global_fids.contains_key(&bits)
+                    Op::ConstTagged(bits)
+                        if f.const_global_fids.contains_key(&bits)
+                            && !f.const_rooted_fns.contains(&bits)
                 )
                 && f.live_before.is_some_and(|lb| {
                     ip + 1 >= lb.len()
@@ -8563,14 +8897,16 @@ fn translate(
             );
         }
         Instr::ArrayAppend { arr, val, spread } => {
+            let a = b.tagged(defs[arr as usize]);
+            let v = b.tagged(defs[val as usize]);
             let s = fs.id(b, defs);
             defs[arr as usize] = b.push_out(
-                Op::CallOut {
-                    helper: helper(crate::vm::jit_array_append_ic as *const ()),
+                Op::ArrayAppend {
+                    arr: a,
+                    val: v,
+                    spread,
                     ip: ip as u32,
                     packed: arr as u64 | (val as u64) << 16 | (spread as u64) << 32,
-                    argc: 0,
-                    lane: CallLane::None,
                 },
                 Rep::Tagged,
                 Some(s),
@@ -9326,10 +9662,14 @@ struct Builder<'a> {
     const_globals: &'a FxHashMap<u32, u64>,
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
     const_global_fids: &'a FxHashMap<u64, u32>,
+    /// Folded `const_props` function `Value` bits rooted in `Vm::jit_const_strings`.
+    const_rooted_fns: &'a rustc_hash::FxHashSet<u64>,
     /// Remapped plain closure plans created inside inlined callees.
     inlined_closures: Vec<super::super::PlainClosurePlan>,
     /// Inline shape/class IC plans indexed by `Op::HasProp::plan`.
     has_prop_plans: Vec<super::HasPropPlan>,
+    /// Polymorphic ES5 prototype guard plans indexed by `Op::IsProtoPoly::plan`.
+    proto_poly_plans: Vec<super::super::ProtoPolyLane>,
 }
 
 impl Builder<'_> {
@@ -9924,6 +10264,224 @@ impl Builder<'_> {
         Some(self.push_out(Op::Phi(vec![rv_t, fb_v]), Rep::Tagged, None))
     }
 
+    /// Polymorphic non-deopting ES5 prototype getter/method inlining (`Op::IsProtoPoly`):
+    /// guards `(recv_shapes, first_protos, chain_epoch[, check_slot_addr])`, runs
+    /// the shared inlined body on the true arm (with optional partial-inline cold
+    /// edges joining the slow fallback), and merges with `fallback_op` via `Phi`.
+    #[allow(clippy::too_many_arguments)]
+    fn inline_proto_poly(
+        &mut self,
+        callee_info: &super::OptCallee,
+        lane: &super::super::ProtoPolyLane,
+        this: V,
+        args: &[V],
+        call_fs: u32,
+        i32_spec_blame: Option<u32>,
+        fallback_op: Op,
+        callees: &FxHashMap<u32, super::OptCallee>,
+        depth: u8,
+    ) -> Option<V> {
+        debug_assert!(!lane.recv_shapes.is_empty() || lane.key_id != 0);
+        debug_assert!(!lane.first_protos.is_empty() || (lane.key_id != 0 && lane.holder_vals_ptr != 0));
+        debug_assert_eq!(self.cur_block as usize, self.blocks.len());
+        let plan_idx = u16::try_from(self.proto_poly_plans.len()).ok()?;
+        self.proto_poly_plans.push(lane.clone());
+        let entry_shapes = self.shape_memo.clone();
+        let entry_atoms = self.atom_memo.clone();
+        let entry_const_objs = self.const_obj_memo.clone();
+        let entry_globals = self.global_memo.clone();
+        let cond = self.emit(
+            Op::IsProtoPoly {
+                obj: this,
+                plan: plan_idx,
+            },
+            Rep::Bool,
+        );
+        let check_blk = self.cur_block;
+        let arm_entry = check_blk + 1;
+        self.blocks.push(Block {
+            insts: std::mem::take(&mut self.out),
+            term: Term::Exit,
+            preds: std::mem::take(&mut self.cur_preds),
+            entry_state: None,
+        });
+        self.cur_block = arm_entry;
+        self.out.clear();
+        self.memo.clear();
+        self.shape_memo = entry_shapes.clone();
+        self.atom_memo = entry_atoms.clone();
+        self.const_obj_memo = entry_const_objs.clone();
+        self.global_memo = entry_globals.clone();
+        self.cur_preds = vec![check_blk];
+        let cv = self.konst(Op::ConstTagged(lane.value), Rep::Tagged);
+        let cold = self.partial_cold.take();
+        let mut cold_exits: Vec<B> = Vec::new();
+        let first = self.insts.len();
+        let rv = self.inline_call(
+            callee_info,
+            lane.fid,
+            Some(cv),
+            this,
+            args,
+            call_fs,
+            i32_spec_blame,
+            callees,
+            depth,
+            cold.as_ref().map(|plan| (plan, &mut cold_exits)),
+        )?;
+        if cold.is_some()
+            && matches!(
+                fallback_op,
+                Op::CallOut { lane: CallLane::Prop { .. }, .. } | Op::InlineMegaGetProp { .. }
+            )
+        {
+            guard_pure_getter(&mut self.insts[first..])?;
+        }
+        let rv_t = self.tagged(rv);
+        let arm_exit = self.cur_block;
+        debug_assert_eq!(arm_exit as usize, self.blocks.len());
+        self.blocks.push(Block {
+            insts: std::mem::take(&mut self.out),
+            term: Term::Exit,
+            preds: std::mem::take(&mut self.cur_preds),
+            entry_state: None,
+        });
+        let fb_blk = self.blocks.len() as B;
+        self.blocks[check_blk as usize].term = Term::Branch {
+            cond,
+            t: arm_entry,
+            f: fb_blk,
+        };
+        self.cur_block = fb_blk;
+        self.out.clear();
+        self.memo.clear();
+        self.shape_memo = entry_shapes;
+        self.atom_memo = entry_atoms;
+        self.const_obj_memo = entry_const_objs;
+        self.global_memo = entry_globals;
+        self.cur_preds = vec![check_blk];
+        if !cold_exits.is_empty() {
+            self.patch_cold_exits(&cold_exits, fb_blk);
+            self.cur_preds.extend_from_slice(&cold_exits);
+            self.shape_memo.clear();
+            self.atom_memo.clear();
+            self.const_obj_memo.clear();
+            self.global_memo.clear();
+        }
+        let fb_v = self.push_out(fallback_op, Rep::Tagged, Some(call_fs));
+        self.blocks.push(Block {
+            insts: std::mem::take(&mut self.out),
+            term: Term::Exit,
+            preds: std::mem::take(&mut self.cur_preds),
+            entry_state: None,
+        });
+        let cont_id = self.blocks.len() as B;
+        self.blocks[arm_exit as usize].term = Term::Jump(cont_id);
+        self.blocks[fb_blk as usize].term = Term::Jump(cont_id);
+        self.cur_block = cont_id;
+        self.out.clear();
+        self.memo.clear();
+        self.shape_memo.clear();
+        self.atom_memo.clear();
+        self.const_obj_memo.clear();
+        self.global_memo.clear();
+        self.cur_preds = vec![arm_exit, fb_blk];
+        Some(self.push_out(Op::Phi(vec![rv_t, fb_v]), Rep::Tagged, None))
+    }
+
+    /// Polymorphic non-deopting ES5 prototype inherited-data read (`Op::IsProtoPoly`
+    /// -> primitive constant or live `Op::LoadProtoSlot` vs slow `CallOut` fallback).
+    fn emit_proto_data_poly(
+        &mut self,
+        lane: &super::super::ProtoPolyLane,
+        obj: V,
+        call_fs: u32,
+        fallback_op: Op,
+    ) -> Option<V> {
+        debug_assert!(!lane.recv_shapes.is_empty() || lane.key_id != 0);
+        debug_assert!(!lane.first_protos.is_empty() || (lane.key_id != 0 && lane.holder_vals_ptr != 0));
+        debug_assert_eq!(self.cur_block as usize, self.blocks.len());
+        let plan_idx = u16::try_from(self.proto_poly_plans.len()).ok()?;
+        self.proto_poly_plans.push(lane.clone());
+        let entry_shapes = self.shape_memo.clone();
+        let entry_atoms = self.atom_memo.clone();
+        let entry_const_objs = self.const_obj_memo.clone();
+        let entry_globals = self.global_memo.clone();
+        let cond = self.emit(
+            Op::IsProtoPoly {
+                obj,
+                plan: plan_idx,
+            },
+            Rep::Bool,
+        );
+        let check_blk = self.cur_block;
+        let arm_entry = check_blk + 1;
+        self.blocks.push(Block {
+            insts: std::mem::take(&mut self.out),
+            term: Term::Exit,
+            preds: std::mem::take(&mut self.cur_preds),
+            entry_state: None,
+        });
+        self.cur_block = arm_entry;
+        self.out.clear();
+        self.memo.clear();
+        self.shape_memo = entry_shapes.clone();
+        self.atom_memo = entry_atoms.clone();
+        self.const_obj_memo = entry_const_objs.clone();
+        self.global_memo = entry_globals.clone();
+        self.cur_preds = vec![check_blk];
+        let rv_t = if lane.load_slot_addr != 0 {
+            self.emit(
+                Op::LoadProtoSlot {
+                    addr: lane.load_slot_addr,
+                },
+                Rep::Tagged,
+            )
+        } else {
+            self.konst(Op::ConstTagged(lane.value), Rep::Tagged)
+        };
+        let arm_exit = self.cur_block;
+        self.blocks.push(Block {
+            insts: std::mem::take(&mut self.out),
+            term: Term::Exit,
+            preds: std::mem::take(&mut self.cur_preds),
+            entry_state: None,
+        });
+        let fb_blk = self.blocks.len() as B;
+        self.blocks[check_blk as usize].term = Term::Branch {
+            cond,
+            t: arm_entry,
+            f: fb_blk,
+        };
+        self.cur_block = fb_blk;
+        self.out.clear();
+        self.memo.clear();
+        self.shape_memo = entry_shapes;
+        self.atom_memo = entry_atoms;
+        self.const_obj_memo = entry_const_objs;
+        self.global_memo = entry_globals;
+        self.cur_preds = vec![check_blk];
+        let fb_v = self.push_out(fallback_op, Rep::Tagged, Some(call_fs));
+        self.blocks.push(Block {
+            insts: std::mem::take(&mut self.out),
+            term: Term::Exit,
+            preds: std::mem::take(&mut self.cur_preds),
+            entry_state: None,
+        });
+        let cont_id = self.blocks.len() as B;
+        self.blocks[arm_exit as usize].term = Term::Jump(cont_id);
+        self.blocks[fb_blk as usize].term = Term::Jump(cont_id);
+        self.cur_block = cont_id;
+        self.out.clear();
+        self.memo.clear();
+        self.shape_memo.clear();
+        self.atom_memo.clear();
+        self.const_obj_memo.clear();
+        self.global_memo.clear();
+        self.cur_preds = vec![arm_exit, fb_blk];
+        Some(self.push_out(Op::Phi(vec![rv_t, fb_v]), Rep::Tagged, None))
+    }
+
     /// Straight-line inlining along `path` (`inline_path`): every guard takes
     /// `call_fs`. Returns the callee's result in its own representation.
     #[allow(clippy::too_many_arguments)]
@@ -9955,6 +10513,7 @@ impl Builder<'_> {
         let heap = self.heap;
         let const_globals = self.const_globals;
         let const_global_fids = self.const_global_fids;
+        let const_rooted_fns = self.const_rooted_fns;
         let callee = Fn {
             p: c,
             is_top: false,
@@ -9981,6 +10540,9 @@ impl Builder<'_> {
             keyed_get: Some(&callee_info.keyed_get),
             keyed_set: None,
             has_prop: Some(&callee_info.has_prop),
+            proto_data: None,
+            proto_getters: (depth == 1 && !callee_info.proto_getters.is_empty())
+                .then_some(&callee_info.proto_getters),
             new_empty_colls: None,
             super_ctors: None,
             add_sets: None,
@@ -10004,6 +10566,7 @@ impl Builder<'_> {
             opt_non_d3: None,
             const_globals,
             const_global_fids,
+            const_rooted_fns,
             i32_spec_blame,
             live_before: None,
         };
@@ -10122,6 +10685,7 @@ impl Builder<'_> {
         let heap = self.heap;
         let const_globals = self.const_globals;
         let const_global_fids = self.const_global_fids;
+        let const_rooted_fns = self.const_rooted_fns;
         let callee = Fn {
             p: c,
             is_top: false,
@@ -10148,6 +10712,9 @@ impl Builder<'_> {
             keyed_get: Some(&callee_info.keyed_get),
             keyed_set: None,
             has_prop: Some(&callee_info.has_prop),
+            proto_data: None,
+            proto_getters: (depth == 1 && !callee_info.proto_getters.is_empty())
+                .then_some(&callee_info.proto_getters),
             new_empty_colls: None,
             super_ctors: None,
             add_sets: None,
@@ -10171,6 +10738,7 @@ impl Builder<'_> {
             opt_non_d3: None,
             const_globals,
             const_global_fids,
+            const_rooted_fns,
             i32_spec_blame,
             live_before: None,
         };

@@ -954,7 +954,6 @@ impl<'p> Vm<'p> {
             let nv = self.setup_str("[Symbol.asyncIterator]");
             self.heap.clear_leaf(f.heap_index());
             self.heap.mark_has_side_props(f.heap_index());
-            self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
             self.fn_props
                 .entry(f.heap_index())
                 .or_default()
@@ -2106,6 +2105,13 @@ impl<'p> Vm<'p> {
                     if let Some(v) = m.get("isArray") {
                         self.array_ctor_bits = Value::heap(self.array_ctor).bits();
                         self.array_is_array_bits = v.bits();
+                    }
+                }
+            }
+            if self.obj_proto != 0 {
+                if let HeapObj::Object(m) = self.heap.get(self.obj_proto) {
+                    if let Some(v) = m.get("hasOwnProperty") {
+                        self.proto_has_own_bits = v.bits();
                     }
                 }
             }

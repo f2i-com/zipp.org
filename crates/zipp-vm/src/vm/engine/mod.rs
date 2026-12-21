@@ -80,6 +80,8 @@ mod boot;
 pub(crate) mod ctor_store;
 mod eval_prog;
 mod jit_calls;
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) use jit_calls::set_spread_enabled;
 mod jit_frame;
 mod jit_plans;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

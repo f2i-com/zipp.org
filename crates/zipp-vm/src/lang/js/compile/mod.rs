@@ -949,6 +949,11 @@ struct FnCompiler<'a> {
     /// A deferred body's compile (`Compiler::lazy_freeze`): every upvalue it
     /// needs was resolved when it was deferred, so a new one is a miss.
     upvals_frozen: bool,
+    /// Private non-escaping top-level `Stmt::FnDecl` helpers approved for
+    /// compile-time inlining (`inline_local.rs`).
+    inline_locals: rustc_hash::FxHashMap<String, Rc<inline_local::InlineLocalFn>>,
+    /// Active inline-helper return targets (innermost last).
+    inline_returns: Vec<inline_local::InlineReturnCtx>,
 }
 
 /// Pending `break`/`continue` jumps for one enclosing breakable construct. A
@@ -1110,6 +1115,7 @@ mod entry;
 mod exprs;
 mod funcs;
 mod helpers;
+mod inline_local;
 mod lazy;
 mod positions;
 pub(crate) mod remap;

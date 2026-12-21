@@ -930,7 +930,6 @@ impl<'p> Vm<'p> {
         let nv = self.alloc_str(name);
         self.heap.clear_leaf(fi);
         self.heap.mark_has_side_props(fi);
-        self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
         self.fn_props
             .entry(fi)
             .or_insert_with(ObjMap::new_side_table)
@@ -949,6 +948,9 @@ impl<'p> Vm<'p> {
         // The explicit `name` IS the function's name — suppress the synthesized
         // intrinsic so it doesn't reappear if the explicit one is deleted (the
         // property is a single configurable own `name`, per SetFunctionName).
+        if !self.fn_name_override.is_empty() {
+            self.fn_name_override.remove(&fi);
+        }
         self.deleted_callable_intrinsics
             .insert(crate::vm::pack_deleted_intrinsic(fi, 0));
     }
@@ -1045,6 +1047,7 @@ impl<'p> Vm<'p> {
                     && !self
                         .deleted_callable_intrinsics
                         .contains(&crate::vm::pack_deleted_intrinsic(idx, 1))))
+            && (self.fn_name_override.is_empty() || !self.fn_name_override.has(idx))
             && !self
                 .fn_props
                 .get(&idx)
@@ -1298,6 +1301,11 @@ impl<'p> Vm<'p> {
     pub(crate) fn callable_intrinsic_value(&mut self, obj: Value, key: &str) -> Option<Value> {
         if !self.callable_has_intrinsic(obj, key) {
             return None;
+        }
+        if key == "name" && !self.fn_name_override.is_empty() {
+            if let Some(&v) = self.fn_name_override.get(&obj.heap_index()) {
+                return Some(v);
+            }
         }
         if key == "name" && crate::vm::zero_alloc_intrinsic_has_enabled() {
             if let Some(v) = self.callable_intrinsic_name_fast(obj) {
@@ -1797,6 +1805,23 @@ impl<'p> Vm<'p> {
         if flipped {
             self.note_class_member_change(class);
         }
+    }
+
+    /// Record that `HeapObj::Array` slot `idx` is receiving a `proto_of` entry.
+    /// `reproto == true` for post-creation `[[Prototype]]` mutations and
+    /// cross-realm array creation (affecting `NewArrayLit` / `IterToArray`),
+    /// `false` for `Array` subclass constructors (`new NodeList()`, `@@species`).
+    #[inline(always)]
+    pub(crate) fn note_array_custom_proto(&mut self, idx: u32, reproto: bool) {
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if matches!(self.heap.get(idx), HeapObj::Array(_)) {
+            self.jit.hot.any_array_custom_proto = 1;
+            if reproto {
+                self.jit.hot.array_reproto = 1;
+            }
+        }
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        let _ = (idx, reproto);
     }
 
     /// Property GET with an explicit `receiver` — the original object a lookup

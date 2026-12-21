@@ -95,6 +95,9 @@ pub(crate) struct OptCallee<'a> {
     pub(crate) keyed_get: FxHashMap<usize, KeyedGetPlan>,
     /// Constant-string `HasProp` inline shape IC plans for this callee (`ip -> HasPropPlan`).
     pub(crate) has_prop: FxHashMap<usize, HasPropPlan>,
+    /// Polymorphic ES5 prototype getters inside this callee (`ip -> ProtoPolyLane`),
+    /// enabling 1-hop getter forwarding unwraps (e.g. `nodeName -> tagName`).
+    pub(crate) proto_getters: super::ProtoPolyPlan,
     /// Nested call targets and guarded class-method reads (`ip -> Site`).
     pub(crate) sites: FxHashMap<usize, build::Site>,
     /// Plain `Upvals::Vals` `MakeClosure` / `MakeArrow` plans inside this callee
@@ -124,6 +127,10 @@ pub(crate) struct OptCallees<'a> {
     pub(crate) poly_getters: super::ClassPolyPlan,
     /// Polymorphic same-FID class methods (`Vm::ic_class_method_poly`), by position.
     pub(crate) poly_methods: super::ClassPolyPlan,
+    /// Polymorphic same-target ES5 prototype getters, methods, and inherited data.
+    pub(crate) proto_getters: super::ProtoPolyPlan,
+    pub(crate) proto_methods: super::ProtoPolyPlan,
+    pub(crate) proto_data: super::ProtoPolyPlan,
     /// The class values `LoadClassValue` has while no class is evaluated
     /// again (`Vm::class_value_fixed`), by class id, and the
     /// `Vm::mi_class_epoch` that says so.
@@ -162,6 +169,12 @@ pub(crate) struct OptCallees<'a> {
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures
     /// (`Value bits -> fid`), allowing zero-instruction `GuardFid` and direct D3 dispatch.
     pub(crate) const_global_fids: FxHashMap<u64, u32>,
+    /// Subset of `const_props` function `Value` bits rooted in `Vm::jit_const_strings`
+    /// (from non-extensible watched tables), safe for arbitrary `ConstTagged` uses.
+    pub(crate) const_rooted_fns: rustc_hash::FxHashSet<u64>,
+    /// Folded `const_globals` / `const_props` holding heap values with pure
+    /// bit-identity `===` semantics (not `Str`/`Cons`/`BigInt`/`BigIntBig`).
+    pub(crate) const_identity_bits: rustc_hash::FxHashSet<u64>,
     /// The property key a constant already is (`Value bits -> key text`): a
     /// symbol's own key, a flat string's text (`Vm::const_key_text`). For
     /// the `const_globals` and the string constants the top-level function
@@ -201,6 +214,8 @@ pub(crate) fn plan_sites(
     getters: &ClassReadPlan,
     poly_getters: &super::ClassPolyPlan,
     poly_methods: &super::ClassPolyPlan,
+    proto_getters: &super::ProtoPolyPlan,
+    proto_methods: &super::ProtoPolyPlan,
 ) -> FxHashMap<usize, build::Site> {
     let mut sites = FxHashMap::default();
     for (&ip, lane) in poly_getters {
@@ -227,6 +242,15 @@ pub(crate) fn plan_sites(
                 fid: lane.fid,
                 value: lane.value,
             },
+        );
+    }
+    for (&ip, lane) in proto_getters {
+        if sites.contains_key(&ip) {
+            continue;
+        }
+        sites.insert(
+            ip,
+            build::Site::ProtoGetterPoly { fid: lane.fid },
         );
     }
     for (&ip, lane) in poly_methods {
@@ -256,6 +280,15 @@ pub(crate) fn plan_sites(
                 fid: lane.fid,
                 value: lane.value,
             },
+        );
+    }
+    for (&ip, lane) in proto_methods {
+        if sites.contains_key(&ip) {
+            continue;
+        }
+        sites.insert(
+            ip,
+            build::Site::ProtoMethodPoly { fid: lane.fid },
         );
     }
     for (&ip, site) in cross_plan {
@@ -320,9 +353,23 @@ pub(crate) fn plan_callee_ids(
     getters: &ClassReadPlan,
     poly_getters: &super::ClassPolyPlan,
     poly_methods: &super::ClassPolyPlan,
+    proto_getters: &super::ProtoPolyPlan,
+    proto_methods: &super::ProtoPolyPlan,
 ) -> Vec<u32> {
     let mut ids: Vec<u32> = Vec::new();
-    for s in plan_sites(proto, func_id, cross_plan, class_read, getters, poly_getters, poly_methods).values() {
+    for s in plan_sites(
+        proto,
+        func_id,
+        cross_plan,
+        class_read,
+        getters,
+        poly_getters,
+        poly_methods,
+        proto_getters,
+        proto_methods,
+    )
+    .values()
+    {
         s.for_each_fid(|fid| ids.push(fid));
     }
     ids.sort_unstable();
@@ -431,7 +478,18 @@ pub(crate) fn plan_nested_sites(
     use crate::bytecode::Instr;
     let empty_getters = ClassReadPlan::default();
     let empty_poly = super::ClassPolyPlan::default();
-    let mut planned = plan_sites(proto, self_fid, cross_plan, class_read, &empty_getters, &empty_poly, &empty_poly);
+    let empty_proto = super::ProtoPolyPlan::default();
+    let mut planned = plan_sites(
+        proto,
+        self_fid,
+        cross_plan,
+        class_read,
+        &empty_getters,
+        &empty_poly,
+        &empty_poly,
+        &empty_proto,
+        &empty_proto,
+    );
     for (&ip, &(_, _, bits)) in const_props {
         if planned.contains_key(&ip) {
             continue;
@@ -1330,6 +1388,8 @@ pub(crate) fn compile(
         &callees.getters,
         &callees.poly_getters,
         &callees.poly_methods,
+        &callees.proto_getters,
+        &callees.proto_methods,
     );
     for (&ip, &(_, _, bits)) in &callees.const_props {
         let Some(&fid) = callees.const_global_fids.get(&bits) else {
@@ -1373,6 +1433,9 @@ pub(crate) fn compile(
         poly: &callees.poly,
         poly_getters: &callees.poly_getters,
         poly_methods: &callees.poly_methods,
+        proto_getters: &callees.proto_getters,
+        proto_methods: &callees.proto_methods,
+        proto_data: &callees.proto_data,
         const_props: &callees.const_props,
         keyed_get: &callees.keyed_get,
         keyed_set: &callees.keyed_set,
@@ -1398,6 +1461,8 @@ pub(crate) fn compile(
         opt_non_d3: env.opt_non_d3,
         const_globals: &callees.const_globals,
         const_global_fids: &callees.const_global_fids,
+        const_rooted_fns: &callees.const_rooted_fns,
+        const_identity_bits: &callees.const_identity_bits,
         const_key_texts: &callees.const_key_texts,
         keyed_lits: &callees.keyed_lits,
         const_syms: &callees.const_syms,

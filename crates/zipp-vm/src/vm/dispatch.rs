@@ -6234,12 +6234,31 @@ impl<'p> Vm<'p> {
                         || (matches!(self.heap.get(sidx), HeapObj::Array(_))
                             && (self.array_js_len.is_empty() || !self.array_js_len.has(sidx))
                             && (self.arguments_objs.is_empty() || !self.arguments_objs.has(sidx))))
-                    && self.proto_of.raw_bits(sidx) == 0
                     && (self.arr_props.is_empty() || !self.arr_props.has_bloom(sidx))
-                    && self.builtin_array_iter_pristine()
-                    && self.heap.array_extend_from_array(aidx, sidx)
                 {
-                    return Ok(());
+                    let raw_proto = self.proto_of.raw_bits(sidx);
+                    let proto_ok = if raw_proto == 0 {
+                        true
+                    } else {
+                        let fp = Value::from_bits(raw_proto);
+                        if raw_proto == self.arr_sub_proto_bits
+                            && self.heap.chain_epoch == self.arr_sub_proto_epoch
+                            && fp.is_heap()
+                            && self.heap.version_of(fp.heap_index()) == self.arr_sub_proto_ver
+                        {
+                            true
+                        } else {
+                            self.try_cache_arr_sub_proto(fp);
+                            raw_proto == self.arr_sub_proto_bits
+                                && self.heap.chain_epoch == self.arr_sub_proto_epoch
+                        }
+                    };
+                    if proto_ok
+                        && self.builtin_array_iter_pristine()
+                        && self.heap.array_extend_from_array(aidx, sidx)
+                    {
+                        return Ok(());
+                    }
                 }
             }
             // Spreading a LIVE-mapped arguments object: refresh

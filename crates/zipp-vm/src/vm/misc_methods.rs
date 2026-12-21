@@ -855,7 +855,10 @@ impl<'p> Vm<'p> {
         let cb_idx = cb.heap_index();
         let fid = self.heap.hot_mirror_of(cb_idx).fid;
         let d3_raw = *self.jit.d3_table.get(fid as usize)?;
-        if d3_raw == 0 || self.jit.d3_tainted.0[(cb_idx & 255) as usize] == cb_idx {
+        if d3_raw == 0
+            || (self.jit.hot.d3_tainted_any != 0
+                && self.jit.d3_tainted.0[(cb_idx & 255) as usize] == cb_idx)
+        {
             return None;
         }
         let bridge_addr = self.jit.d3_call_bridge()?;

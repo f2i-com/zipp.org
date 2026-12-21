@@ -253,6 +253,13 @@ env_off_switch! {
     fn module_ic_enabled() = "ZIPP_NO_MODULE_IC"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[derive(Default)]
+pub(crate) struct Es5MemoIndex {
+    /// `key_id -> [(first_proto, vals_ptr, slot, is_getter)]` from live `es5_proto_memo`.
+    pub(crate) es5_by_key: rustc_hash::FxHashMap<u32, Vec<(u32, u64, u32, bool)>>,
+}
+
 /// Sentinel `ret_dst` for a frame whose return value is DISCARDED (an
 /// IC-pushed SETTER activation): `pop_frame_with` skips the caller-register
 /// write. Real `ret_dst` values are register indices < `reg_count`, far below
@@ -905,6 +912,22 @@ pub(crate) enum Walked {
         holder: u32,
         slot: u32,
         epoch: u32,
+    },
+    /// Inherited accessor beyond `IC_MAX_HOPS` (up to `IC_DEEP_MAX_HOPS`),
+    /// stamped via `Heap::guard_version` on every hop before sampling `epoch`.
+    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+    ChainDeepAcc {
+        first: u8,
+        first_hop: u32,
+        holder: u32,
+        slot: u32,
+    },
+    /// Whole chain missed beyond `IC_MAX_HOPS` (up to `IC_DEEP_MAX_HOPS`),
+    /// stamped via `Heap::guard_version` on every hop before sampling `epoch`.
+    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+    ChainDeepMiss {
+        first: u8,
+        first_hop: u32,
     },
     ChainAcc {
         first: u8,
@@ -2337,22 +2360,44 @@ impl<'p> Vm<'p> {
                         };
                         self.heap.guard_version(cur_next);
                         if let Some(i) = self.own_pos(m2, key) {
-                            if !m2.is_accessor_at(i) && self.heap.chain_epoch != 0 {
-                                return Walked::ChainDeepData {
+                            if self.heap.chain_epoch != 0 {
+                                if !m2.is_accessor_at(i) {
+                                    return Walked::ChainDeepData {
+                                        first,
+                                        first_hop,
+                                        holder: cur_next,
+                                        slot: i as u32,
+                                        epoch: self.heap.chain_epoch,
+                                    };
+                                }
+                                return Walked::ChainDeepAcc {
                                     first,
                                     first_hop,
                                     holder: cur_next,
                                     slot: i as u32,
-                                    epoch: self.heap.chain_epoch,
                                 };
                             }
                             return Walked::No;
                         }
                         cur_next = match self.proto_of.get_copied(cur_next) {
                             Some(p) if p.is_heap() => p.heap_index(),
-                            Some(_) => return Walked::No,
+                            Some(_) => {
+                                if self.heap.chain_epoch != 0 {
+                                    return Walked::ChainDeepMiss {
+                                        first,
+                                        first_hop,
+                                    };
+                                }
+                                return Walked::No;
+                            }
                             None => {
                                 if self.obj_proto == 0 || cur_next == self.obj_proto {
+                                    if self.heap.chain_epoch != 0 {
+                                        return Walked::ChainDeepMiss {
+                                            first,
+                                            first_hop,
+                                        };
+                                    }
                                     return Walked::No;
                                 }
                                 self.obj_proto
@@ -4293,6 +4338,27 @@ impl<'p> Vm<'p> {
                 };
                 GetAct::Value(hm.val_at(slot as usize))
             }
+            #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+            Walked::ChainDeepAcc { holder, slot, .. } => {
+                let hm = match self.heap.get(holder) {
+                    HeapObj::Object(hm) => hm,
+                    _ => return GetAct::None,
+                };
+                let g = hm.val_at(slot as usize);
+                if g.is_undefined() {
+                    GetAct::Value(Value::UNDEFINED)
+                } else if let Some((fid, closure)) = self.ic_plain_fn(g) {
+                    GetAct::Accessor {
+                        fid,
+                        closure,
+                        getter: g,
+                    }
+                } else {
+                    GetAct::None
+                }
+            }
+            #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+            Walked::ChainDeepMiss { .. } => GetAct::Value(Value::UNDEFINED),
             Walked::ChainAcc { first, hops, slot } => {
                 let recv_shape = self.ic_recv_shape(recv);
                 self.ic_install(
@@ -5233,7 +5299,9 @@ impl<'p> Vm<'p> {
                 SetAct::None
             }
             #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
-            Walked::ChainDeepData { .. } => {
+            Walked::ChainDeepData { .. }
+            | Walked::ChainDeepAcc { .. }
+            | Walked::ChainDeepMiss { .. } => {
                 self.ic_note_miss(func_id, ip);
                 SetAct::None
             }
@@ -6738,13 +6806,15 @@ impl<'p> Vm<'p> {
                 }
                 _ => return None,
             };
-            let mut recv_shapes = [recv_shape, 0, 0, 0];
+            let holder_vals_ptr = holder_slot_addr - (slot as u64) * 8;
+            let mut recv_shapes = [0u32; 8];
+            recv_shapes[0] = recv_shape;
             let mut n_shapes = 1usize;
+            let mut first_bits = [0u64; 8];
+            first_bits[0] = Value::heap(first_hop).bits();
+            let mut n_first = 1usize;
             for e in &site.entries[1..site.n as usize] {
-                if n_shapes >= 4 {
-                    break;
-                }
-                let sh2_opt = match *e {
+                let pair_opt = match *e {
                     IcEntry::ProtoData {
                         recv_shape: sh2,
                         first: FIRST_HEAP,
@@ -6753,14 +6823,13 @@ impl<'p> Vm<'p> {
                     } if sh2 != crate::shape::DICT
                         && slot2 == slot
                         && hops2.1 > 0
-                        && hops2.0[0].0 == first_hop
                         && hops2.0[hops2.1 as usize - 1].0 == holder
                         && hops_guarded(&hops2)
                         && hops2.0[..hops2.1 as usize]
                             .iter()
                             .all(|&(h, v)| self.heap.version_of(h) == v) =>
                     {
-                        Some(sh2)
+                        Some((sh2, hops2.0[0].0))
                     }
                     IcEntry::ProtoDeep {
                         recv_shape: sh2,
@@ -6771,29 +6840,331 @@ impl<'p> Vm<'p> {
                         epoch: ep2,
                     } if sh2 != crate::shape::DICT
                         && slot2 == slot
-                        && fh2 == first_hop
                         && h2 == holder
                         && ep2 == self.heap.chain_epoch =>
                     {
-                        Some(sh2)
+                        Some((sh2, fh2))
                     }
                     _ => None,
                 };
-                if let Some(sh2) = sh2_opt {
-                    if !recv_shapes[..n_shapes].contains(&sh2) {
+                if let Some((sh2, fh2)) = pair_opt {
+                    if n_shapes < 8 && !recv_shapes[..n_shapes].contains(&sh2) {
                         recv_shapes[n_shapes] = sh2;
                         n_shapes += 1;
+                    }
+                    let fb2 = Value::heap(fh2).bits();
+                    if n_first < 8 && !first_bits[..n_first].contains(&fb2) {
+                        first_bits[n_first] = fb2;
+                        n_first += 1;
+                    }
+                }
+            }
+            if n_first < 8 && !self.es5_proto_memo.is_empty() {
+                let proto = self.func(func_id as usize);
+                let name_idx = match proto.code.get(ip).copied() {
+                    Some(Instr::CallMethod { name, .. } | Instr::GetProp { name, .. }) => Some(name),
+                    _ => None,
+                };
+                if let Some(kid) = name_idx
+                    .and_then(|n| proto.string_constants.get(n as usize))
+                    .and_then(|s| self.prop_key_map.get(s.as_str()).copied())
+                {
+                    let cur_epoch = self.heap.chain_epoch;
+                    for &slot_idx in &self.es5_proto_memo_occupied {
+                        let me = &self.es5_proto_memo[slot_idx as usize];
+                        if me.key_id == kid
+                            && me.chain_epoch == cur_epoch
+                            && me.getter == 0
+                            && me.vals_ptr == holder_vals_ptr
+                            && me.slot == slot
+                        {
+                            let fb2 = Value::heap(me.first_proto).bits();
+                            if !first_bits[..n_first].contains(&fb2) {
+                                first_bits[n_first] = fb2;
+                                n_first += 1;
+                                if n_first == 8 {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
             Some(crate::codegen::ProtoReadLane {
                 recv_shapes,
                 n_shapes: n_shapes as u8,
-                first_bits: Value::heap(first_hop).bits(),
+                first_bits,
+                n_first: n_first as u8,
                 chain_epoch: self.heap.chain_epoch,
                 holder_slot_addr,
             })
         }
+    }
+
+    /// Pre-indexed snapshot of live `es5_proto_memo` entries for a single
+    /// Tier-O compile (`key_id -> ...`), built once from `es5_proto_memo_occupied`
+    /// so caller + callee ES5 prototype harvesting is O(1) per site.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    pub(crate) fn build_es5_memo_index(&self) -> Es5MemoIndex {
+        let mut idx = Es5MemoIndex::default();
+        if self.es5_proto_memo_occupied.is_empty()
+            || !self.deferred_ns_state.is_empty()
+            || !self.realm_global_objs.is_empty()
+            || self.heap.chain_epoch == 0
+        {
+            return idx;
+        }
+        let cur_epoch = self.heap.chain_epoch;
+        for &slot_idx in &self.es5_proto_memo_occupied {
+            let e = &self.es5_proto_memo[slot_idx as usize];
+            if e.chain_epoch == cur_epoch
+                && e.slot != u32::MAX
+                && e.vals_ptr != 0
+                && e.key_id != 0
+            {
+                idx.es5_by_key
+                    .entry(e.key_id)
+                    .or_default()
+                    .push((e.first_proto, e.vals_ptr, e.slot, e.getter != 0));
+            }
+        }
+        idx
+    }
+
+    /// Harvest a polymorphic ES5 prototype getter, method, or inherited data
+    /// lane for `(func_id, ip)` from `SiteIc` and `Es5MemoIndex`.
+    /// `kind`: `0` = `GetProp` getter, `1` = `CallMethod` method, `2` = `GetProp` data.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    pub(crate) fn ic_proto_poly(
+        &self,
+        func_id: u32,
+        ip: usize,
+        kind: u8,
+        es5_idx: &Es5MemoIndex,
+    ) -> Option<crate::codegen::ProtoPolyLane> {
+        if !self.deferred_ns_state.is_empty()
+            || !self.realm_global_objs.is_empty()
+            || self.heap.chain_epoch == 0
+        {
+            return None;
+        }
+        let cur_epoch = self.heap.chain_epoch;
+        let proto = self.func(func_id as usize);
+        let name_idx = match proto.code.get(ip).copied()? {
+            Instr::GetProp { name, .. } if kind != 1 => name,
+            Instr::CallMethod { name, .. } if kind == 1 => name,
+            _ => return None,
+        };
+        let key = proto.string_constants.get(name_idx as usize)?.as_str();
+        if crate::vm::is_private_key(key) {
+            return None;
+        }
+        let want_getter = kind == 0;
+        // Collect candidate `(vals_ptr, slot, writable, recv_shape_opt, first_proto)` tuples.
+        // Group by `(vals_ptr, slot)` and pick the dominant target.
+        let mut cands: Vec<(u64, u32, bool, Option<u32>, u32)> = Vec::new();
+        let mut site_shapes: Vec<u32> = Vec::new();
+        let mut site_has_own_or_class = false;
+        if let Some(site) = self.ic_site(func_id, ip) {
+            for e in &site.entries[..site.n as usize] {
+                match *e {
+                    IcEntry::OwnData { .. }
+                    | IcEntry::OwnAcc { .. }
+                    | IcEntry::ClassMethod { .. }
+                    | IcEntry::ClassGetter { .. } => {
+                        site_has_own_or_class = true;
+                    }
+                    IcEntry::ProtoAcc {
+                        recv_shape,
+                        first: FIRST_HEAP,
+                        hops,
+                        slot,
+                    } if want_getter
+                        && recv_shape != crate::shape::DICT
+                        && hops.1 > 0
+                        && hops_guarded(&hops)
+                        && hops.0[..hops.1 as usize]
+                            .iter()
+                            .all(|&(h, v)| self.heap.version_of(h) == v) =>
+                    {
+                        let holder = hops.0[hops.1 as usize - 1].0;
+                        if let HeapObj::Object(hm) = self.heap.get(holder) {
+                            if !hm.is_ctor
+                                && (slot as usize) < hm.vals_len()
+                                && hm.is_accessor_at(slot as usize)
+                            {
+                                let vp = hm.vals_ptr_raw() as u64;
+                                if vp != 0 {
+                                    if site_shapes.len() < 8 && !site_shapes.contains(&recv_shape) {
+                                        site_shapes.push(recv_shape);
+                                    }
+                                    cands.push((vp, slot, false, Some(recv_shape), hops.0[0].0));
+                                }
+                            }
+                        }
+                    }
+                    IcEntry::ProtoData {
+                        recv_shape,
+                        first: FIRST_HEAP,
+                        hops,
+                        slot,
+                    } if !want_getter
+                        && recv_shape != crate::shape::DICT
+                        && slot != u32::MAX
+                        && hops.1 > 0
+                        && hops_guarded(&hops)
+                        && hops.0[..hops.1 as usize]
+                            .iter()
+                            .all(|&(h, v)| self.heap.version_of(h) == v) =>
+                    {
+                        let holder = hops.0[hops.1 as usize - 1].0;
+                        if let HeapObj::Object(hm) = self.heap.get(holder) {
+                            if !hm.is_ctor
+                                && (slot as usize) < hm.vals_len()
+                                && !hm.is_accessor_at(slot as usize)
+                            {
+                                let vp = hm.vals_ptr_raw() as u64;
+                                if vp != 0 {
+                                    let writable = hm.attr_at(slot as usize).writable;
+                                    if site_shapes.len() < 8 && !site_shapes.contains(&recv_shape) {
+                                        site_shapes.push(recv_shape);
+                                    }
+                                    cands.push((vp, slot, writable, Some(recv_shape), hops.0[0].0));
+                                }
+                            }
+                        }
+                    }
+                    IcEntry::ProtoDeep {
+                        recv_shape,
+                        first: FIRST_HEAP,
+                        first_hop,
+                        holder,
+                        slot,
+                        epoch,
+                    } if !want_getter
+                        && recv_shape != crate::shape::DICT
+                        && epoch == cur_epoch =>
+                    {
+                        if let HeapObj::Object(hm) = self.heap.get(holder) {
+                            if !hm.is_ctor
+                                && (slot as usize) < hm.vals_len()
+                                && !hm.is_accessor_at(slot as usize)
+                            {
+                                let vp = hm.vals_ptr_raw() as u64;
+                                if vp != 0 {
+                                    let writable = hm.attr_at(slot as usize).writable;
+                                    if site_shapes.len() < 8 && !site_shapes.contains(&recv_shape) {
+                                        site_shapes.push(recv_shape);
+                                    }
+                                    cands.push((vp, slot, writable, Some(recv_shape), first_hop));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Only harvest from global `es5_proto_memo` when this site has NOT
+        // observed own/class hits (or already observed ES5 proto hits in SiteIc).
+        let key_id = self.prop_key_map.get(key).copied().unwrap_or(0);
+        if key_id != 0 && (!site_has_own_or_class || !cands.is_empty()) {
+            if let Some(entries) = es5_idx.es5_by_key.get(&key_id) {
+                for &(fp, vp, slot, is_getter) in entries {
+                    if is_getter == want_getter {
+                        cands.push((vp, slot, !want_getter, None, fp));
+                    }
+                }
+            }
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        // Pick the `(vals_ptr, slot)` with the most distinct `first_proto`s.
+        let mut best: Option<(u64, u32, bool, usize)> = None;
+        for &(vp, slot, wr, _, _) in &cands {
+            if best.is_some_and(|(bvp, bs, _, _)| bvp == vp && bs == slot) {
+                continue;
+            }
+            let mut fps: Vec<u32> = Vec::new();
+            let mut any_writable = wr;
+            for &(vp2, s2, wr2, _, fp2) in &cands {
+                if vp2 == vp && s2 == slot {
+                    if wr2 {
+                        any_writable = true;
+                    }
+                    if !fps.contains(&fp2) {
+                        fps.push(fp2);
+                    }
+                }
+            }
+            if best.is_none_or(|(_, _, _, bc)| fps.len() > bc) {
+                best = Some((vp, slot, any_writable, fps.len()));
+            }
+        }
+        let (vp, slot, writable, _) = best?;
+        let slot_addr = vp.checked_add((slot as u64).checked_mul(8)?)?;
+        // SAFETY: `cur_epoch` matches `self.heap.chain_epoch` and every
+        // contributing entry guarded all chain hops through the holder.
+        let val = unsafe { *(slot_addr as *const Value) };
+        if val.is_uninitialized() {
+            return None;
+        }
+        let (fid, check_slot_addr, load_slot_addr) = if kind == 0 || kind == 1 {
+            let (fid, _) = self.ic_plain_fn(val)?;
+            if fid == func_id || self.func(fid as usize).lexical_this {
+                return None;
+            }
+            let check = if kind == 0 || !writable { 0 } else { slot_addr };
+            (fid, check, 0)
+        } else {
+            // Inherited data property read (`GetProp`): fold primitives (checking
+            // `[slot_addr] == val` if writable), or live-load heap values from
+            // `slot_addr` so GC never needs to root a mutable prototype slot.
+            if val.is_heap() {
+                (u32::MAX, 0, slot_addr)
+            } else {
+                let check = if writable { slot_addr } else { 0 };
+                (u32::MAX, check, 0)
+            }
+        };
+        let max_inline_shapes = if key_id != 0 { 4 } else { 8 };
+        let max_inline_protos = if key_id != 0 { 4 } else { 16 };
+        let mut first_protos: Vec<u64> = Vec::new();
+        let mut recv_shapes: Vec<u32> = site_shapes;
+        recv_shapes.truncate(max_inline_shapes);
+        for &(vp2, s2, _, sh_opt, fp2) in &cands {
+            if vp2 == vp && s2 == slot {
+                let fb = Value::heap(fp2).bits();
+                if first_protos.len() < max_inline_protos && !first_protos.contains(&fb) {
+                    first_protos.push(fb);
+                }
+                if let Some(sh) = sh_opt {
+                    if recv_shapes.len() < max_inline_shapes && !recv_shapes.contains(&sh) {
+                        recv_shapes.push(sh);
+                    }
+                }
+            }
+        }
+        if (recv_shapes.is_empty() && key_id == 0) || first_protos.is_empty() {
+            return None;
+        }
+        Some(crate::codegen::ProtoPolyLane {
+            recv_shapes,
+            first_protos,
+            chain_epoch: cur_epoch,
+            key_id,
+            holder_vals_ptr: vp,
+            holder_slot: slot,
+            is_getter: want_getter,
+            inner_key_id: 0,
+            inner_holder_vals_ptr: 0,
+            inner_holder_slot: 0,
+            check_slot_addr,
+            load_slot_addr,
+            value: val.bits(),
+            fid,
+        })
     }
 
     /// Read-only probe of a `Call` site's inline cache for the Q4 leaf-inline

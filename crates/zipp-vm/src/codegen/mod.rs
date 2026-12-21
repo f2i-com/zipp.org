@@ -707,6 +707,43 @@ pub(crate) struct ClassPolyLane {
 
 pub(crate) type ClassPolyPlan = FxHashMap<usize, ClassPolyLane>;
 
+/// Polymorphic same-target ES5 prototype getter, method, or inherited data lane
+/// for Tier O: checks `obj` is a plain shaped object (`FID_MIRROR_NONE`) with
+/// `shape ∈ recv_shapes` (or O(1) `shape_prop_memo == SHAPE_PROP_ES5_PROTO`),
+/// `proto_of[obj] ∈ first_protos` (or O(1) `es5_proto_memo` target match), and
+/// `heap.chain_epoch == chain_epoch` (plus optional live slot equality check
+/// `*(check_slot_addr) == value` for writable prototype methods/primitives).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProtoPolyLane {
+    pub recv_shapes: Vec<u32>,
+    pub first_protos: Vec<u64>,
+    pub chain_epoch: u32,
+    /// Canonical property key ID for O(1) `shape_prop_memo` / `es5_proto_memo`
+    /// fallback when inline `recv_shapes`/`first_protos` miss (`0` disables).
+    pub key_id: u32,
+    /// Target holder `vals_ptr` & `slot` + `is_getter` verified in `es5_proto_memo`.
+    pub holder_vals_ptr: u64,
+    pub holder_slot: u32,
+    pub is_getter: bool,
+    /// Optional 1-hop forwarding getter's inner `(key_id, holder_vals_ptr, holder_slot)`
+    /// (`0` for direct lanes; always a getter when nonzero).
+    pub inner_key_id: u32,
+    pub inner_holder_vals_ptr: u64,
+    pub inner_holder_slot: u32,
+    /// Holder slot address (`hm.vals_ptr_raw() + slot * 8`) checked for
+    /// equality against `value` (`!= 0` for writable inlined methods or
+    /// folded primitives), or `0` when `chain_epoch` alone suffices.
+    pub check_slot_addr: u64,
+    /// Holder slot address for live `Op::LoadProtoSlot` reads on `ProtoDataPoly`
+    /// heap values (`0` when `value` is folded as a constant).
+    pub load_slot_addr: u64,
+    pub value: u64,
+    /// Plain user function `fid` for getters/methods, or `u32::MAX` for data.
+    pub fid: u32,
+}
+
+pub(crate) type ProtoPolyPlan = FxHashMap<usize, ProtoPolyLane>;
+
 env_off_switch!(
     /// `ZIPP_NO_CLASS_READ_LANE=1` compiles Tier C property reads without the
     /// class-method lane (`ClassReadPlan`).
@@ -1340,9 +1377,10 @@ pub type CrossCallPlan = FxHashMap<usize, CrossCallSitePlan>;
 /// dictionary-mode prototype holders while `chain_epoch` stands still).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProtoReadLane {
-    pub recv_shapes: [u32; 4],
+    pub recv_shapes: [u32; 8],
     pub n_shapes: u8,
-    pub first_bits: u64,
+    pub first_bits: [u64; 8],
+    pub n_first: u8,
     pub chain_epoch: u32,
     pub holder_slot_addr: u64,
 }
@@ -4593,6 +4631,27 @@ pub(crate) struct JitHotTables {
     /// `1` when the most recent D3 deopt was a permanent/tainting deopt, `0`
     /// for transient deopts (empty ready pool, partial disarm, tail budget).
     pub(crate) d3_last_deopt_tainted: u8,
+    /// `1` when at least one slot in `Jit::d3_tainted` is non-zero; `0` lets
+    /// D3 call sites, prologues, and GC skip the 1 KB `d3_tainted` table entirely.
+    pub(crate) d3_tainted_any: u8,
+    /// Monotonic VM-lifetime latch: `1` once any existing `HeapObj::Array` has
+    /// had its `[[Prototype]]` replaced (`Object.setPrototypeOf` / `__proto__`)
+    /// or been tagged with a non-main-realm prototype. Never set by `Array`
+    /// subclass constructors (`new NodeList()`), so `0` guarantees every
+    /// `NewArrayLit` / `IterToArray` array has `proto_of == None`.
+    pub(crate) array_reproto: u8,
+    /// Monotonic VM-lifetime latch: `1` once ANY `HeapObj::Array` anywhere on
+    /// the heap (including `Array` subclasses) has received a `proto_of` entry.
+    /// `0` lets array stubs and prototype probes skip `proto_of[idx]` entirely.
+    pub(crate) any_array_custom_proto: u8,
+    /// Hot cache-line copy of `Vm::jit_route_dirty`: `1` when a global slot's
+    /// route changed under running native code (`LoadGlobal` / `StoreGlobal`).
+    pub(crate) route_dirty: u8,
+    pub(crate) _pad_globals: u8,
+    /// Hot cache-line copy of `Vm::globals.as_mut_ptr()` (pre-allocated once
+    /// at boot, never reallocates), colocated with `route_dirty` so every
+    /// `LoadGlobal` / `StoreGlobal` hits L1D CL0.
+    pub(crate) globals_raw: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<JitHotTables>() == 64);
@@ -5399,6 +5458,7 @@ impl Jit {
         }
         self.hot.d3_evict_gen = self.hot.d3_evict_gen.wrapping_add(1);
         self.d3_tainted.0.fill(0);
+        self.hot.d3_tainted_any = 0;
         self.d3_partial_streak.0.fill(0);
         self.opt_non_d3.clear();
         self.opt_osr_runs.clear();
@@ -6102,6 +6162,7 @@ impl Jit {
         // Clear any closures tainted before this callee gained a D3 entry so
         // callers compiled earlier (e.g. `or(a, b)` trees) re-engage D3.
         self.d3_tainted.0.fill(0);
+        self.hot.d3_tainted_any = 0;
         self.d3_partial_streak.0.fill(0);
     }
 
@@ -6367,7 +6428,7 @@ impl Jit {
         // register-homed INT/DOUBLE OSR loop regions (e.g. pinned TypedArray
         // dot-product loops) until Tier O hoists TypedArray loops itself,
         // while admitting `pins=0` MEM regions (`yield_heads` non-empty) directly.
-        let has_reg_region = self.has_dominant_reg_region(func_id, proto.code.len());
+        let has_reg_region = self.has_dominant_reg_region(func_id, proto);
         let opt_now = !has_reg_region && self.opt_compiles_now(func_id);
         if opt_now {
             let body_gen = self.opt_next_gen();
@@ -7018,13 +7079,14 @@ impl Jit {
     /// reducer) that Tier O should yield to, rather than a tiny ancillary loop
     /// (<20% of a >=120-op orchestrator like `scoreBlocksNeural`).
     #[inline]
-    pub fn has_dominant_reg_region(&self, func_id: u32, code_len: usize) -> bool {
+    pub fn has_dominant_reg_region(&self, func_id: u32, proto: &FuncProto) -> bool {
         if self.has_stream_region(func_id) {
             return true;
         }
         if !self.has_reg_region(func_id) {
             return false;
         }
+        let code_len = proto.code.len();
         if code_len < 120 {
             return true;
         }

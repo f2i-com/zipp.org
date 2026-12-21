@@ -694,12 +694,13 @@ fn prefetch_objmap(m: &ObjMap) {
     prefetch_line(p.wrapping_add(64));
 }
 
-/// A 112-byte map is not cache-line aligned. Its final flags can land on
-/// a third line, which `ready_reset` checks before clearing the map.
+/// A 112-byte map is not cache-line aligned. Its final flags (`frozen` at
+/// byte 111) can land on a third line, which `ready_reset` checks before
+/// clearing the map.
 #[inline(always)]
 fn prefetch_recycled_map(m: &ObjMap) {
     prefetch_objmap(m);
-    prefetch_line(&m.extra_flags);
+    prefetch_line(&m.frozen);
 }
 
 /// Copy `len` values from `src` to `dst` one 8-byte load at a time. A JIT
@@ -2361,9 +2362,16 @@ pub struct ObjMap {
     /// `[[Extensible]]`: whether new own properties may be added. Cleared by
     /// `Object.preventExtensions`/`seal`/`freeze`. Default `true`.
     pub extensible: bool,
-    /// `Object.freeze` on an object whose elements live outside this map;
-    /// see `sealed`.
-    pub frozen: bool,
+    /// Bit 0 (`OBJ_FLAG_PLANNED_FAILED`): a planned literal observed a mutation
+    /// or an out-of-order AppendDataProp.
+    /// Bit 1 (`OBJ_FLAG_DICT_PINNED`): an exotic/namespace/global/arr_proto map
+    /// pinned to dictionary mode for good (`pin_dict` / `pin_mirror_dict`), so
+    /// `object_mirror_fid` never sets the plain-object bit (`FID_MIRROR_CLASS`)
+    /// even if `refresh_mirror` runs later.
+    /// Bit 2 (`OBJ_FLAG_INLINE_ADD`): permits zero-FFI inline property appends.
+    /// Packed with `is_ctor`/`class_proto`/`extensible` as a 4-byte aligned word
+    /// in cache line 0 so inline-add guards check all four flags in one load.
+    extra_flags: u8,
     /// PRIVATE since the B187 stage-1 migration (like `attrs`/`index`): all
     /// access goes through the `val_*`/`vals_*` methods so the storage can
     /// change underneath — the planned literal-born representation keeps the
@@ -2426,15 +2434,11 @@ pub struct ObjMap {
     /// every JIT'd `m[i]` (which deopts to the interpreter). None of those four
     /// names can shadow an element, so the precise question is this bit.
     has_element_key: bool,
-    /// Bit 0 (`OBJ_FLAG_PLANNED_FAILED`): a planned literal observed a mutation
-    /// or an out-of-order AppendDataProp.
-    /// Bit 1 (`OBJ_FLAG_DICT_PINNED`): an exotic/namespace/global/arr_proto map
-    /// pinned to dictionary mode for good (`pin_dict` / `pin_mirror_dict`), so
-    /// `object_mirror_fid` never sets the plain-object bit (`FID_MIRROR_CLASS`)
-    /// even if `refresh_mirror` runs later.
-    /// Fits in the single byte formerly held by `planned_append_failed`,
-    /// preserving ObjMap's pinned 112-byte size.
-    extra_flags: u8,
+    /// `Object.freeze` on an object whose elements live outside this map;
+    /// see `sealed`. Cold field moved out of cache line 0 so `extra_flags`
+    /// sits beside `is_ctor`/`class_proto`/`extensible` without changing
+    /// ObjMap's pinned 112-byte size.
+    pub frozen: bool,
 }
 
 const OBJ_FLAG_PLANNED_FAILED: u8 = 1 << 0;
@@ -2445,6 +2449,15 @@ const OBJ_FLAG_DICT_PINNED: u8 = 1 << 1;
 /// inline property/symbol appends in compiled stubs (`emit_mega_set_prop_stub`,
 /// `emit_keyed_memo_set_stub`) while `slab_len < owner.cap`.
 pub(crate) const OBJ_FLAG_INLINE_ADD: u8 = 1 << 2;
+/// Little-endian 32-bit mask/value for the packed `[is_ctor, class_proto,
+/// extensible, extra_flags]` dword at `ReadyLayout::is_ctor`: requires
+/// `!is_ctor && !class_proto && extensible && (extra_flags & OBJ_FLAG_INLINE_ADD) != 0`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const INLINE_ADD_FLAGS_MASK: u32 =
+    ((OBJ_FLAG_INLINE_ADD as u32) << 24) | 0x00FF_FFFF;
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const INLINE_ADD_FLAGS_WANT: u32 =
+    ((OBJ_FLAG_INLINE_ADD as u32) << 24) | 0x0001_0000;
 
 impl Clone for ObjMap {
     /// Field by field, except `key_bytes`, which is counted again: a cloned
@@ -3476,6 +3489,11 @@ pub(crate) fn ready_layout() -> ReadyLayout {
             && extensible != 0
             && is_ctor != 0
             && class_proto != 0
+            && (is_ctor & 3) == 0
+            && class_proto == is_ctor + 1
+            && extensible == is_ctor + 2
+            && extra_flags == is_ctor + 3
+            && extra_flags < 64
             && obj_stride > 0
             && (obj_stride as usize).is_multiple_of(std::mem::size_of::<usize>())
     );
@@ -3488,10 +3506,7 @@ pub(crate) fn ready_layout() -> ReadyLayout {
         vals_base,
         vals_owner_len,
         class,
-        extra_flags,
-        extensible,
         is_ctor,
-        class_proto,
         val_slab_cap_off,
         obj_stride,
         obj_box_off,
@@ -3666,10 +3681,9 @@ pub(crate) struct ReadyLayout {
     pub(crate) vals_base: i32,
     pub(crate) vals_owner_len: i32,
     pub(crate) class: i32,
-    pub(crate) extra_flags: i32,
-    pub(crate) extensible: i32,
+    /// Offset of the 4-byte aligned packed `[is_ctor, class_proto, extensible,
+    /// extra_flags]` dword in cache line 0 (asserted in `ready_layout()`).
     pub(crate) is_ctor: i32,
-    pub(crate) class_proto: i32,
     pub(crate) val_slab_cap_off: i32,
     pub(crate) obj_stride: i32,
     pub(crate) obj_box_off: i32,
@@ -12303,6 +12317,8 @@ pub enum RegExpAsciiPrefilter {
     ),
     /// Non-multiline `^`: every match MUST start at `pos == 0` with `bytes`.
     MustStartPrefix { bytes: Box<[u8]>, ci: bool },
+    /// Non-multiline `^`: every match MUST start at `pos == 0` with a byte in this 128-bit ASCII LUT.
+    MustStartLut([u64; 2]),
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
@@ -12436,6 +12452,9 @@ impl RegExpAsciiPrefilter {
                 pos == 0
                     && hay.len() >= bytes.len()
                     && RegExpAsciiPlan::eq_slice(&hay[..bytes.len()], bytes, *ci)
+            }
+            RegExpAsciiPrefilter::MustStartLut(lut) => {
+                pos == 0 && !hay.is_empty() && RegExpAsciiPlan::lut_has(*lut, hay[0])
             }
         }
     }
@@ -12870,6 +12889,30 @@ impl RegExpAsciiPrefilter {
                             bytes: lit.into_boxed_slice(),
                             ci,
                         };
+                    }
+                }
+                // Quantified or class first atom at `^` (e.g. `/^(=+)/g`, `/^(#{1,6}) /g`,
+                // `/^(\d+)\. /g`): require `min >= 1` so byte 0 must match the atom.
+                if let Some((piece, ni)) =
+                    RegExpAsciiPlan::parse_single_atom(source, i, ci, dot_all, unicode)
+                {
+                    if let Some(((min, _), _)) = RegExpAsciiPlan::parse_quant(bytes, ni) {
+                        if min >= 1 {
+                            match piece {
+                                AsciiPiece::Byte(b) => {
+                                    return RegExpAsciiPrefilter::MustStartPrefix {
+                                        bytes: Box::new([b]),
+                                        ci,
+                                    };
+                                }
+                                other => {
+                                    let lut = other.to_lut(ci);
+                                    if lut != [0, 0] && lut != [!0u64, !0u64] {
+                                        return RegExpAsciiPrefilter::MustStartLut(lut);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -16845,10 +16888,10 @@ impl Heap {
             self.dirty(dst);
         }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        {
+        let was_live = {
             self.dirty_array_snapshots();
-            self.arr_mirror[di] = [0, 0];
-        }
+            self.arr_mirror[di][0] != 0
+        };
         #[cfg(not(feature = "safe-sandbox"))]
         if need > old_cap && need <= ARR_POOL_MAX_CAP {
             let want = if old_cap == 0 {
@@ -16864,7 +16907,17 @@ impl Heap {
                 fresh.extend_from_slice(s);
             }
             if let HeapObj::Array(d) = &mut self.objs[di] {
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                let mirror = if was_live {
+                    [fresh.as_ptr() as u64, fresh.len() as u64]
+                } else {
+                    [0, 0]
+                };
                 let old = std::mem::replace(d, fresh);
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                {
+                    self.arr_mirror[di] = mirror;
+                }
                 let ocap = old.capacity();
                 if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&ocap) && obj_pool_enabled() {
                     self.arr_pool[arr_pool_push_class(ocap)].push(old);
@@ -16881,8 +16934,22 @@ impl Heap {
         };
         if let (HeapObj::Array(d), HeapObj::Array(s)) = (d_obj, s_obj) {
             d.extend_from_slice(s);
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            let mirror = if was_live {
+                [d.as_ptr() as u64, d.len() as u64]
+            } else {
+                [0, 0]
+            };
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            {
+                self.arr_mirror[di] = mirror;
+            }
             true
         } else {
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            {
+                self.arr_mirror[di] = [0, 0];
+            }
             false
         }
     }
@@ -16910,10 +16977,10 @@ impl Heap {
             self.dirty(dst);
         }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        {
+        let was_live = {
             self.dirty_array_snapshots();
-            self.arr_mirror[di] = [0, 0];
-        }
+            self.arr_mirror[di][0] != 0
+        };
         #[allow(unused_variables)]
         let need = d_len.saturating_add(s_len);
         #[cfg(not(feature = "safe-sandbox"))]
@@ -16935,7 +17002,17 @@ impl Heap {
                 }
             }
             if let HeapObj::Array(d) = &mut self.objs[di] {
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                let mirror = if was_live {
+                    [fresh.as_ptr() as u64, fresh.len() as u64]
+                } else {
+                    [0, 0]
+                };
                 let old = std::mem::replace(d, fresh);
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                {
+                    self.arr_mirror[di] = mirror;
+                }
                 let ocap = old.capacity();
                 if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&ocap) && obj_pool_enabled() {
                     self.arr_pool[arr_pool_push_class(ocap)].push(old);
@@ -16957,8 +17034,22 @@ impl Heap {
                     d.push(v);
                 }
             }
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            let mirror = if was_live {
+                [d.as_ptr() as u64, d.len() as u64]
+            } else {
+                [0, 0]
+            };
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            {
+                self.arr_mirror[di] = mirror;
+            }
             true
         } else {
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            {
+                self.arr_mirror[di] = [0, 0];
+            }
             false
         }
     }
@@ -18395,6 +18486,36 @@ impl Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     fn alloc_ctor_object_new(&mut self, hint: usize, class: Option<u32>) -> u32 {
         self.alloc_ctor_object_new_with_empty(hint, class, empty_key_plan())
+    }
+
+    /// Allocate a settled empty ordinary object (e.g. `Object.create(null)`)
+    /// reusing a non-slab shell from `obj_pool[OBJ_POOL_OTHER]` when available
+    /// so empty dictionaries incur zero `mi_malloc` and zero wasted slab cells.
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) fn alloc_empty_object_pooled(&mut self) -> u32 {
+        if !self.thin_alloc || self.payload_accounting_enabled() {
+            return self.alloc(HeapObj::Object(Box::new(ObjMap::new())));
+        }
+        let empty = empty_key_plan();
+        let boxed = match self.obj_pool[OBJ_POOL_OTHER].pop() {
+            Some(mut b) => {
+                self.obj_pool_pops[OBJ_POOL_OTHER] += 1;
+                self.obj_pool_pops_major[OBJ_POOL_OTHER] =
+                    self.obj_pool_pops_major[OBJ_POOL_OTHER].saturating_add(1);
+                if self.oracle {
+                    self.obj_pool_stats[1] += 1;
+                }
+                b.reset_for_ready(ValStore::Vec(Vec::new()), None, empty);
+                b
+            }
+            None => Box::new(ObjMap::new_ready(
+                ValStore::Vec(Vec::new()),
+                None,
+                empty,
+                attrs_elide_enabled(),
+            )),
+        };
+        self.alloc_object_settled_thin(boxed, crate::shape::EMPTY)
     }
 
     #[cfg(not(feature = "safe-sandbox"))]

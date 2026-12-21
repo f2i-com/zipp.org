@@ -1105,6 +1105,11 @@ impl<'a> FnCompiler<'a> {
     // (evaluate the call, then throw a ReferenceError) belongs to the assignment
     // module and reaches this `call` unchanged.
     pub(crate) fn call(&mut self, c: &CallExpr, dst: Reg) -> R<Reg> {
+        if !self.inline_locals.is_empty() {
+            if let Some(r) = self.try_inline_local_call(c, dst)? {
+                return Ok(r);
+            }
+        }
         let start = self.code.len();
         let r = self.call_inner(c, dst);
         self.note_call_site(start, c.pos);

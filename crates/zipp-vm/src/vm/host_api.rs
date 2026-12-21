@@ -131,9 +131,12 @@ pub(crate) const JIT_D3_LAST_DEOPT_TAINTED_OFFSET: usize =
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_GLOBAL_ROUTE_EPOCH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, global_route_epoch);
-/// `Vm::jit_route_dirty`: a global's route changed under running native code.
+/// `JitHotTables::route_dirty`: a global's route changed under running native code
+/// (colocated on hot CL0 with `globals_raw` and `d3_table_raw`).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) const JIT_ROUTE_DIRTY_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit_route_dirty);
+pub(crate) const JIT_ROUTE_DIRTY_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, route_dirty);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_MI_CLASS_EPOCH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, mi_class_epoch);
@@ -197,8 +200,11 @@ pub(crate) const JIT_TYPEOF_SPECIAL_MAX_OFFSET: usize =
 /// explicit mirrors rather than offsets into `Vec`: Rust does not expose a
 /// stable `Vec` layout. Globals never grow after boot; the versions and IC
 /// mirrors are refreshed at their sole growth sites.
+/// `JitHotTables::globals_raw` (`Vm::globals` base pointer on hot CL0).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) const JIT_GLOBALS_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, globals_raw);
+pub(crate) const JIT_GLOBALS_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, globals_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_VERSIONS_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
@@ -598,6 +604,23 @@ pub(crate) const JIT_D3_EVICT_GEN_OFFSET: usize = core::mem::offset_of!(Vm<'stat
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_D3_TAINTED_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, d3_tainted);
+/// Hot-line latch byte (`JitHotTables::d3_tainted_any`): `0` means `d3_tainted` is all zeros.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_D3_TAINTED_ANY_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, d3_tainted_any);
+/// Hot-line monotonic latch (`JitHotTables::array_reproto`): `0` means no
+/// `NewArrayLit` / `IterToArray` array has ever received a `proto_of` entry.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ARRAY_REPROTO_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, array_reproto);
+/// Hot-line monotonic latch (`JitHotTables::any_array_custom_proto`): `0`
+/// means no `HeapObj::Array` anywhere on the heap has a `proto_of` entry.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, any_array_custom_proto);
 /// Direct-mapped 256-slot partial-D3 consecutive miss streak bytes (`Jit::d3_partial_streak`).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_D3_PARTIAL_STREAK_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
@@ -632,6 +655,9 @@ pub(crate) const JIT_FN_PROPS_HAS_APPLY_OFFSET: usize =
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_ARRAY_CTOR_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, array_ctor_bits);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_PROTO_HAS_OWN_BITS_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, proto_has_own_bits);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_ARRAY_IS_ARRAY_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, array_is_array_bits);

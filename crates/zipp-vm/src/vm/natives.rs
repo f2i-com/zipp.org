@@ -1469,6 +1469,7 @@ impl<'p> Vm<'p> {
         if let Some(r) = self.native_callee_realm {
             let home = self.native_home(self.arr_proto);
             if home != self.arr_proto {
+                self.note_array_custom_proto(idx, true);
                 self.proto_of.insert(idx, Value::heap(home));
                 self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
             }
@@ -1484,10 +1485,11 @@ impl<'p> Vm<'p> {
                 "TypeError: Object prototype may only be an Object or null",
             ));
         }
-        // An explicit prototype can leave the object empty. Keep the native
-        // constructor's preallocated property slots for ordinary construction.
+        // An explicit prototype can leave the object empty. Reuse a pooled
+        // non-slab shell with a settled mirror so `Object.create(null)` avoids
+        // `mi_malloc` without consuming slab slots for empty dictionaries.
         #[cfg(not(feature = "safe-sandbox"))]
-        let idx = self.heap.alloc(HeapObj::Object(Box::new(ObjMap::new())));
+        let idx = self.heap.alloc_empty_object_pooled();
         #[cfg(feature = "safe-sandbox")]
         let idx = self.heap.alloc_ctor_object(0, None);
         self.proto_of.insert(idx, proto);
@@ -1553,6 +1555,7 @@ impl<'p> Vm<'p> {
             self.heap.clear_leaf(idx);
             self.note_class_instance_reproto(idx);
             self.note_regexp_custom_proto(idx);
+            self.note_array_custom_proto(idx, true);
             self.proto_of.insert(idx, Value::heap(home));
             self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, realm);
         }
@@ -1608,6 +1611,7 @@ impl<'p> Vm<'p> {
             self.heap.clear_leaf(idx);
             self.note_class_instance_reproto(idx);
             self.note_regexp_custom_proto(idx);
+            self.note_array_custom_proto(idx, true);
             self.proto_of.insert(idx, Value::heap(rp));
         }
         self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
@@ -6251,13 +6255,15 @@ impl<'p> Vm<'p> {
         };
         self.heap.clear_leaf(idx);
         self.heap.mark_has_side_props(idx);
-        self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
         let m = self
             .fn_props
             .entry(idx)
             .or_insert_with(ObjMap::new_side_table);
         m.define("name", nv, attr);
         m.define("length", lv, attr);
+        if !self.fn_name_override.is_empty() {
+            self.fn_name_override.remove(&idx);
+        }
         self.deleted_callable_intrinsics
             .insert(crate::vm::pack_deleted_intrinsic(idx, 0));
         self.deleted_callable_intrinsics

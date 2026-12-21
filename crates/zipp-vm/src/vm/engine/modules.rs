@@ -1380,6 +1380,13 @@ impl<'p> Vm<'p> {
                             if let Some(v) = nsv {
                                 self.globals[slot as usize] = v;
                                 self.bump_global_gen(slot);
+                                if !is_self
+                                    && !in_flight
+                                    && v.is_heap()
+                                    && !self.deferred_ns_state.contains_key(&v.heap_index())
+                                {
+                                    self.immutable_module_consts.insert(slot);
+                                }
                             }
                         }
                     }
@@ -1635,6 +1642,15 @@ impl<'p> Vm<'p> {
                 }
                 // EVALUATED / EVALUATING-ASYNC: InnerModuleEvaluation step 16.
                 self.module_dfs_close(&path);
+                if let Some(&slot) = self.module_ns_slots.get(&path) {
+                    if self
+                        .globals
+                        .get(slot as usize)
+                        .is_some_and(|v| v.is_heap() && !self.deferred_ns_state.contains_key(&v.heap_index()))
+                    {
+                        self.immutable_module_consts.insert(slot);
+                    }
+                }
                 Ok(Value::heap(ns_idx))
             }
             Err(e) => {

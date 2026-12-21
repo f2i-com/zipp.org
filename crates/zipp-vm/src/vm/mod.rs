@@ -88,6 +88,14 @@ impl InstanceofPairMemo {
     };
 }
 
+/// Whether writing/defining/deleting property `key` on a function can affect
+/// `instanceof` (`prototype` or `Symbol.hasInstance` / `@@hasInstance`), which
+/// is the only state guarded by `Vm::fn_props_gen`.
+#[inline(always)]
+pub(crate) fn fn_prop_affects_instanceof(key: &str) -> bool {
+    matches!(key, "prototype" | "@@hasInstance")
+}
+
 /// Slots of `Vm::es5_proto_memo`, direct-mapped by `(first_proto, key_id)`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const ES5_PROTO_MEMO_SLOTS: usize = 4096;
@@ -4338,6 +4346,12 @@ pub struct Vm<'p> {
     /// fn.name` must make them vanish — recorded here as `(heap_idx, 0=name |
     /// 1=length)`. Empty in normal programs; only `delete` on these keys fills it.
     deleted_callable_intrinsics: rustc_hash::FxHashSet<u64>,
+    /// Lightweight per-callable `"name"` intrinsic override (`writable: false`,
+    /// `enumerable: false`, `configurable: true`) set by `Object.defineProperty(fn,
+    /// "name", { value, configurable: true })` (e.g. esbuild's `__name` helper)
+    /// without allocating a 112-byte `ObjMap` side table or touching `fn_props`
+    /// / `deleted_callable_intrinsics`.
+    fn_name_override: crate::slot_table::SlotTable<Value>,
     /// Names of built-in globals (`Number`, `Date`, …) removed via
     /// `delete globalThis.X`. They live in `builtin_globals`/`globals`, not as own
     /// `global_this` entries, so deletion is recorded here and `global_by_name`
@@ -5416,6 +5430,10 @@ pub struct Vm<'p> {
     pub(crate) es5_proto_memo: Vec<Es5ProtoMemo>,
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) es5_proto_memo_raw: u64,
+    /// Indices of populated slots in `es5_proto_memo` so Tier-C/Tier-O
+    /// planners scan only live entries instead of all 4,096 slots.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) es5_proto_memo_occupied: Vec<u16>,
     /// Direct-mapped `(idx, packed) -> (ver, vals_ptr, slot)` memo for
     /// dictionary-mode (`shape::DICT`) own DATA reads (`jit_get_prop_miss` and
     /// `mega_get_prop_stub`), allocated lazily on first DICT miss.
@@ -5508,6 +5526,8 @@ pub struct Vm<'p> {
     pub(crate) array_ctor_bits: u64,
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) array_is_array_bits: u64,
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) proto_has_own_bits: u64,
     /// Snapshot of `heap.version_of(obj_proto)` at the end of `setup_globals`,
     /// guarding `SHAPE_PAIR_ABSENT_SLOT` inline shape-way hits in `emit_ic_probe`
     /// and the native `structuredClone` fast path.
@@ -5758,6 +5778,10 @@ pub struct Vm<'p> {
     /// Prefix of `jit_const_strings` already promoted to OLD by prior GCs.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     jit_const_strings_old: usize,
+    /// Deduplication set for non-extensible watched-table function values rooted
+    /// in `jit_const_strings` (e.g. ESM namespace exports like `boolbase.falseFunc`).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) const_props_rooted_fns: rustc_hash::FxHashSet<u64>,
     /// Method-inlining (MI) eligibility memo, indexed by unified `func_id`:
     /// `i32::MIN` = not yet computed; `-1` = ineligible (the off-frame evaluator
     /// declines this body's SHAPE — fall to the frame call); `≥ 0` = the
@@ -6111,8 +6135,8 @@ mod indexing_date;
 pub(crate) use construct::instanceof_memo_on as instanceof_memo_enabled;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) use indexing_date::{
-    KSM_ABSENT_MASK, KSM_ABSENT_NULL_PROTO, KSM_CLASS_MASK, KSM_CLASS_PRESENT, KSM_IMMUTABLE_KEY,
-    KSM_PURE_SHAPE, KSM_WRITABLE_DATA,
+    KSM_ABSENT_MASK, KSM_ABSENT_NULL_PROTO, KSM_CLASS_MASK, KSM_CLASS_PRESENT, KSM_ES5_PROTO,
+    KSM_IMMUTABLE_KEY, KSM_PURE_SHAPE, KSM_WRITABLE_DATA,
 };
 /// Step budget, cooperative abort, and the optional execution trace. Off by
 /// default: the hook it adds to the inner dispatch loop is not something a
@@ -6478,6 +6502,16 @@ impl<'p> Vm<'p> {
         }
         slot[n] = id;
         id
+    }
+
+    #[inline]
+    pub(crate) fn prop_key_id_str(&mut self, key: &str) -> u32 {
+        if let Some(&id) = self.prop_key_map.get(key) {
+            return id;
+        }
+        let next = (self.prop_key_map.len() as u32).saturating_add(1);
+        self.prop_key_map.insert(Box::from(key), next);
+        next
     }
 
     /// Precompute canonical VM-wide property key IDs for every `GetProp`,

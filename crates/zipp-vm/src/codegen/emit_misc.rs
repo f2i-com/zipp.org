@@ -3342,50 +3342,74 @@ pub(crate) fn emit_inline_arr_proto_prop(
     done_lbl: dynasmrt::DynamicLabel,
 ) {
     dynasm!(ops ; mov rdx, [rbx + dreg(obj)]);
-    emit_arr_proto_read(ops, arr_proto_ver, slot_ptr, Some(dst), done_lbl);
+    emit_arr_proto_read(ops, arr_proto_ver, slot_ptr, Some(dst), false, done_lbl);
 }
 
 /// Read an array method with the receiver already in rdx. Leave rdx intact
 /// on a miss for subsequent probes. The optimizing tier consumes rax directly,
 /// while baseline and region code also need the boxed destination in the frame.
+/// When `plain_new_array` is true, `rdx` is statically known to be a fresh
+/// plain Array (`NewArrayLit` / `IterToArray`), letting us skip both the
+/// `TAG_HEAP` check and the dynamic `proto_of[idx]` load via `array_reproto`.
 pub(crate) fn emit_arr_proto_read(
     ops: &mut crate::codegen::X64Asm,
     arr_proto_ver: u32,
     slot_ptr: u64,
     dst: Option<u16>,
+    plain_new_array: bool,
     done_lbl: dynasmrt::DynamicLabel,
 ) {
     use crate::vm::host_api::{
-        JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_ARR_PROTO_IDX_OFFSET,
-        JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
-        JIT_VERSIONS_RAW_OFFSET,
+        JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET, JIT_ARRAY_REPROTO_OFFSET, JIT_ARR_MIRROR_LEN_OFFSET,
+        JIT_ARR_MIRROR_RAW_OFFSET, JIT_ARR_PROTO_IDX_OFFSET, JIT_PROTO_LEN_OFFSET,
+        JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_VERSIONS_RAW_OFFSET,
     };
     let slow = ops.new_dynamic_label();
-    let proto_ok = ops.new_dynamic_label();
+    if plain_new_array {
+        dynasm!(ops
+            ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+            ; jne => slow
+            ; cmp BYTE [rdi + JIT_ARRAY_REPROTO_OFFSET as i32], 0
+            ; jne => slow
+            ; mov ecx, edx
+            ; cmp ecx, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
+            ; jae => slow
+            ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+            ; lea r10, [r10 + rcx * 8]
+            ; cmp QWORD [r10 + rcx * 8], 0                  // a settled plain dense Array
+            ; je => slow
+        );
+    } else {
+        let proto_ok = ops.new_dynamic_label();
+        dynasm!(ops
+            ; mov rax, rdx
+            ; shr rax, 48
+            ; cmp eax, 0x7FFD                           // TAG_HEAP >> 48
+            ; jne => slow
+            ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+            ; jne => slow
+            ; mov ecx, edx
+            ; cmp ecx, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
+            ; jae => slow
+            ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+            ; lea r10, [r10 + rcx * 8]
+            ; cmp QWORD [r10 + rcx * 8], 0                  // a settled plain dense Array
+            ; je => slow
+            ; cmp BYTE [rdi + JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET as i32], 0
+            ; je BYTE => proto_ok
+            ; cmp rcx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+            ; jae BYTE => proto_ok
+            ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+            ; cmp QWORD [r10 + rcx * 8], 0              // no [[Prototype]] override
+            ; jne => slow
+            ; => proto_ok
+        );
+    }
     dynasm!(ops
-        ; mov rax, rdx
-        ; shr rax, 48
-        ; cmp eax, 0x7FFD                           // TAG_HEAP >> 48
-        ; jne BYTE => slow
-        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
-        ; jne BYTE => slow
-        ; mov ecx, edx
-        ; cmp ecx, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
-        ; jae BYTE => slow
-        ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
-        ; lea r10, [r10 + rcx * 8]
-        ; cmp QWORD [r10 + rcx * 8], 0                  // a settled plain dense Array
-        ; je BYTE => slow
-        ; cmp rcx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
-        ; jae BYTE => proto_ok
-        ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
-        ; cmp QWORD [r10 + rcx * 8], 0              // no [[Prototype]] override
-        ; jne BYTE => slow
-        ; => proto_ok
         ; mov eax, DWORD [rdi + JIT_ARR_PROTO_IDX_OFFSET as i32]
         ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
         ; cmp DWORD [r10 + rax * 4], arr_proto_ver as i32
-        ; jne BYTE => slow
+        ; jne => slow
         ; mov r10, QWORD slot_ptr as i64
         ; mov rax, [r10]
     );

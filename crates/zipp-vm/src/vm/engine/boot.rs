@@ -690,6 +690,7 @@ impl<'p> Vm<'p> {
             async_activations: Vec::new(),
             dv_tracking: Default::default(),
             deleted_callable_intrinsics: rustc_hash::FxHashSet::default(),
+            fn_name_override: crate::slot_table::SlotTable::default(),
             deleted_globals: rustc_hash::FxHashSet::default(),
             global_route_epoch: 0,
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
@@ -1000,6 +1001,8 @@ impl<'p> Vm<'p> {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             es5_proto_memo_raw: 0,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            es5_proto_memo_occupied: Vec::new(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             dict_prop_memo: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             dict_prop_memo_raw: 0,
@@ -1051,6 +1054,8 @@ impl<'p> Vm<'p> {
             array_ctor_bits: 0,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             array_is_array_bits: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            proto_has_own_bits: 0,
             #[cfg(any(feature = "node", all(feature = "jit", target_arch = "x86_64")))]
             obj_proto_setup_ver: u32::MAX,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -1170,6 +1175,8 @@ impl<'p> Vm<'p> {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             jit_const_strings_old: 0,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            const_props_rooted_fns: rustc_hash::FxHashSet::default(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             mi_cache: Vec::new(),
             // The sentinel version never equals a live object's, so the first
             // use recomputes against the real `%Function.prototype%`.
@@ -1263,6 +1270,8 @@ impl<'p> Vm<'p> {
         }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
+            vm.jit.hot.globals_raw = vm.globals_raw;
+            vm.jit.hot.route_dirty = vm.jit_route_dirty;
             vm.derived_ctor_stack_raw =
                 (&*vm.derived_ctor_stack as *const DerivedCtorStack) as u64;
         }

@@ -6378,6 +6378,9 @@ impl<'p> Vm<'p> {
             opt_callees.keyed_get = self.build_keyed_get_plan(func_id);
             opt_callees.keyed_set = self.build_keyed_set_plan(func_id);
             opt_callees.has_prop = self.build_has_prop_plan(func_id, const_strs);
+            #[cfg(not(feature = "safe-sandbox"))]
+            let es5_idx = self.build_es5_memo_index();
+            let mut proto_root_bits: Vec<u64> = Vec::new();
             let mut super_ctor_sites: Vec<(usize, u32)> = Vec::new();
             for (ip, instr) in self.func(func_id as usize).code.iter().enumerate() {
                 match *instr {
@@ -6395,12 +6398,32 @@ impl<'p> Vm<'p> {
                                 opt_callees.poly.insert(ip, ways);
                             } else if let Some(&(sh, sl)) = ways.first() {
                                 prop_shape.entry(ip).or_insert((sh, sl));
+                            } else {
+                                #[cfg(not(feature = "safe-sandbox"))]
+                                if let Some(lane) = self.ic_proto_poly(func_id, ip, 0, &es5_idx) {
+                                    proto_root_bits.push(lane.value);
+                                    opt_callees.proto_getters.insert(ip, lane);
+                                } else if let Some(lane) =
+                                    self.ic_proto_poly(func_id, ip, 2, &es5_idx)
+                                {
+                                    opt_callees.proto_data.insert(ip, lane);
+                                }
                             }
                         }
                     }
                     Instr::CallMethod { .. } => {
                         if let Some(lane) = self.ic_class_method_poly(func_id, ip) {
                             opt_callees.poly_methods.insert(ip, lane);
+                        } else {
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            if !class_read.contains_key(&ip)
+                                && !cross_plan.get(&ip).is_some_and(|s| s.cross3m.is_some())
+                            {
+                                if let Some(lane) = self.ic_proto_poly(func_id, ip, 1, &es5_idx) {
+                                    proto_root_bits.push(lane.value);
+                                    opt_callees.proto_methods.insert(ip, lane);
+                                }
+                            }
                         }
                     }
                     Instr::SetProp { .. } => {
@@ -6577,21 +6600,41 @@ impl<'p> Vm<'p> {
                 &opt_callees.getters,
                 &opt_callees.poly_getters,
                 &opt_callees.poly_methods,
+                &opt_callees.proto_getters,
+                &opt_callees.proto_methods,
             )
             .into_iter()
             .map(|fid| (fid, 0u8))
             .collect();
+            for bits in proto_root_bits {
+                if self.const_props_rooted_fns.insert(bits) {
+                    self.jit_const_strings.push(Value::from_bits(bits));
+                }
+            }
             if crate::vm::opt_const_prop_func_enabled() {
                 for &(_, _, bits) in opt_callees.const_props.values() {
                     let v = Value::from_bits(bits);
                     if v.is_heap() {
-                        let fid = match self.heap.get(v.heap_index()) {
+                        let obj = self.heap.get(v.heap_index());
+                        if !matches!(
+                            obj,
+                            HeapObj::Str(_)
+                                | HeapObj::Cons { .. }
+                                | HeapObj::BigInt(_)
+                                | HeapObj::BigIntBig(_)
+                        ) {
+                            opt_callees.const_identity_bits.insert(bits);
+                        }
+                        let fid = match obj {
                             HeapObj::Func(id) => Some(*id),
                             HeapObj::Closure { func, .. } => Some(*func),
                             _ => None,
                         };
                         if let Some(fid) = fid.filter(|&id| id < crate::heap::FID_MIRROR_FUNC_MAX) {
                             opt_callees.const_global_fids.insert(bits, fid);
+                            if self.const_props_rooted_fns.contains(&bits) {
+                                opt_callees.const_rooted_fns.insert(bits);
+                            }
                             if fid != func_id {
                                 queue.push_back((fid, 0u8));
                             }
@@ -6651,7 +6694,17 @@ impl<'p> Vm<'p> {
                         for &(_, _, bits) in c_const_props.values() {
                             let v = Value::from_bits(bits);
                             if v.is_heap() {
-                                let sfid = match self.heap.get(v.heap_index()) {
+                                let obj = self.heap.get(v.heap_index());
+                                if !matches!(
+                                    obj,
+                                    HeapObj::Str(_)
+                                        | HeapObj::Cons { .. }
+                                        | HeapObj::BigInt(_)
+                                        | HeapObj::BigIntBig(_)
+                                ) {
+                                    opt_callees.const_identity_bits.insert(bits);
+                                }
+                                let sfid = match obj {
                                     HeapObj::Func(id) => Some(*id),
                                     HeapObj::Closure { func, .. } => Some(*func),
                                     _ => None,
@@ -6822,6 +6875,36 @@ impl<'p> Vm<'p> {
                     } else {
                         rustc_hash::FxHashMap::default()
                     };
+                    let mut c_proto_getters = crate::codegen::ProtoPolyPlan::default();
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    if !es5_idx.es5_by_key.is_empty() {
+                        let is_fwd_getter = matches!(
+                            callee.code.as_slice(),
+                            [Instr::GetProp { dst, obj: 0, .. }, Instr::Return { src }]
+                            | [Instr::GetProp { dst, obj: 0, .. }, Instr::Return { src }, Instr::ReturnUndefined]
+                                if dst == src
+                        );
+                        if (depth <= 1 && is_fwd_getter) || (depth == 0 && callee.code.len() <= 64) {
+                            for (cip, ins) in callee.code.iter().enumerate() {
+                                if !matches!(*ins, Instr::GetProp { .. }) {
+                                    continue;
+                                }
+                                if let Some(lane) = self.ic_proto_poly(fid, cip, 0, &es5_idx) {
+                                    let sub_fid = lane.fid;
+                                    let bits = lane.value;
+                                    if sub_fid != func_id && sub_fid != fid {
+                                        if self.const_props_rooted_fns.insert(bits) {
+                                            self.jit_const_strings.push(Value::from_bits(bits));
+                                        }
+                                        if !opt_callees.bodies.contains_key(&sub_fid) {
+                                            queue.push_back((sub_fid, depth + 1));
+                                        }
+                                        c_proto_getters.insert(cip, lane);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     opt_callees.bodies.insert(
                         fid,
                         crate::codegen::OptCallee {
@@ -6835,6 +6918,7 @@ impl<'p> Vm<'p> {
                             prop_key_ids: c_prop_key_ids,
                             keyed_get: c_keyed_get,
                             has_prop: c_has_prop,
+                            proto_getters: c_proto_getters,
                             sites: c_sites,
                             plain_closures: c_plain_closures,
                             #[cfg(not(feature = "safe-sandbox"))]
@@ -6882,7 +6966,17 @@ impl<'p> Vm<'p> {
                                     let bits = v.bits();
                                     opt_callees.const_globals.insert(idx, bits);
                                     if v.is_heap() {
-                                        let fid = match self.heap.get(v.heap_index()) {
+                                        let obj = self.heap.get(v.heap_index());
+                                        if !matches!(
+                                            obj,
+                                            HeapObj::Str(_)
+                                                | HeapObj::Cons { .. }
+                                                | HeapObj::BigInt(_)
+                                                | HeapObj::BigIntBig(_)
+                                        ) {
+                                            opt_callees.const_identity_bits.insert(bits);
+                                        }
+                                        let fid = match obj {
                                             HeapObj::Func(id) => Some(*id),
                                             HeapObj::Closure { func, .. } => Some(*func),
                                             HeapObj::Symbol { .. } => {
@@ -6946,6 +7040,9 @@ impl<'p> Vm<'p> {
                 }
             }
             for lane in opt_callees.poly_methods.values() {
+                check_fid(lane.fid);
+            }
+            for lane in opt_callees.proto_methods.values() {
                 check_fid(lane.fid);
             }
             for site in cross_plan.values() {

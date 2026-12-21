@@ -4681,8 +4681,18 @@ pub(crate) fn compile_region_mem(
                 emit_region_bail(&mut ops, ip, bail, epilogue);
             }
             Instr::ArrayAppend { arr, val, spread } if !py => {
-                // `[...v]`: `jit_array_append_ic`, with the call protocol;
-                // the array's own bits come back into its register.
+                // `[...v]`: fast plain Array/Array-subclass/Set extend first,
+                // falling back to `jit_array_append_ic` with the call protocol.
+                let plain_done = ops.new_dynamic_label();
+                dynasm!(ops
+                    ; mov rcx, rdi
+                    ; mov rdx, [rbx + dreg(arr)]
+                    ; mov r8, [rbx + dreg(val)]
+                    ; mov rax, QWORD crate::vm::jit_array_append_spread_plain as *const () as i64
+                    ; call rax
+                    ; .bytes crate::codegen::CMP_DEOPT
+                    ; jne => plain_done
+                );
                 let packed_fip = ((heap.func_id as u64) << 32) | ip as u64;
                 emit_region_call_ic(
                     &mut ops,
@@ -4697,6 +4707,10 @@ pub(crate) fn compile_region_mem(
                     refetch_pinned.then_some((heap.versions_base, heap.ic_base)),
                     ta_refetch,
                 );
+                dynasm!(ops ; => plain_done);
+                if let Some((snap, plan, cache)) = ta_refetch {
+                    emit_cross_refetch_ta(&mut ops, snap, plan, cache);
+                }
             }
             Instr::CallSpread { dst, callee, args } if !py => {
                 // `f(...v)`: `jit_call_spread_ic`, with the call protocol.
@@ -7038,10 +7052,13 @@ fn emit_cross3_invoke(
             ; mov r11, [r11 + (iv.fid as i32) * 8]
             ; test r11, r11
             ; jz => d3_skip
+            ; cmp BYTE [rdi + crate::vm::host_api::JIT_D3_TAINTED_ANY_OFFSET as i32], 0
+            ; je BYTE > d3_reg_untainted
             ; mov ecx, r10d
             ; and ecx, 255
             ; cmp DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rcx * 4], r10d
             ; je => d3_skip
+            ; d3_reg_untainted:
             ; and r11, -2
             ; mov ecx, r10d
         );
@@ -7084,6 +7101,7 @@ fn emit_cross3_invoke(
             ; mov ecx, r10d
             ; and ecx, 255
             ; mov DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rcx * 4], r10d
+            ; mov BYTE [rdi + crate::vm::host_api::JIT_D3_TAINTED_ANY_OFFSET as i32], 1
             ; => d3_no_taint
             ; => d3_skip
         );

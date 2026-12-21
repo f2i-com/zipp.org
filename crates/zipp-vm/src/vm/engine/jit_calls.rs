@@ -17,6 +17,12 @@ env_off_switch! {
     fn jit_set_spread_enabled() = "ZIPP_NO_JIT_SET_SPREAD"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) fn set_spread_enabled() -> bool {
+    jit_set_spread_enabled()
+}
+
 env_off_switch! {
     /// `ZIPP_NO_JIT_CTOR_CALL=1`: a compiled call of a built-in constructor
     /// as a function deopts, as before `jit_native_like_callee`.
@@ -3569,7 +3575,13 @@ impl<'p> Vm<'p> {
                 }
                 self.heap.alloc_array_settled(items)
             };
+            self.note_array_custom_proto(aidx, false);
             self.proto_of.insert(aidx, sub_proto);
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            if (entry.flags & crate::vm::CTOR_CHAIN_NEW_CLASS_OK) == 0 {
+                self.derived_ctor_chain_cache[chain_slot].flags |=
+                    crate::vm::CTOR_CHAIN_NEW_CLASS_OK;
+            }
             return Some(Value::heap(aidx).bits());
         }
         if entry.kind == 0 {
@@ -4215,8 +4227,40 @@ impl<'p> Vm<'p> {
             if direct {
                 resolved = self.ic_plain_fn(cv);
             }
-            match resolved {
-                Some((fid, closure)) => (fid, closure, explicit_this, cv),
+            // Fast path for 0-bound-arg `Function.prototype.bind(thisArg)` (e.g.
+            // `const baseEscape = turndownService.escape.bind(turndownService)`):
+            // unwrap up to 8 zero-arg `Bound` layers (innermost `this` wins per ES
+            // spec) and invoke plain `Func`/`Closure` targets directly without
+            // returning `SELF_CALL_DEOPT` back to the interpreter.
+            let mut bound_resolved: Option<(u32, u32, Value, Value)> = None;
+            if resolved.is_none() && cv.is_heap() {
+                let mut cur = cv;
+                let mut bound_this = explicit_this;
+                let mut unwrapped = false;
+                for _ in 0..8 {
+                    if !cur.is_heap() {
+                        break;
+                    }
+                    match self.heap.get(cur.heap_index()) {
+                        HeapObj::Bound { target, this, args } if args.is_empty() => {
+                            bound_this = *this;
+                            cur = *target;
+                            unwrapped = true;
+                        }
+                        _ => break,
+                    }
+                }
+                if unwrapped {
+                    if let Some((fid, closure)) = self.ic_plain_fn(cur) {
+                        bound_resolved = Some((fid, closure, bound_this, cur));
+                    }
+                }
+            }
+            match resolved
+                .map(|(fid, closure)| (fid, closure, explicit_this, cv))
+                .or(bound_resolved)
+            {
+                Some(t) => t,
                 None => {
                     if jit_call_log() {
                         eprintln!("[call] CALL MISS fn{func_id}@{ip}");

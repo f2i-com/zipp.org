@@ -693,7 +693,6 @@ impl<'p> Vm<'p> {
                     if let Some(m) = self.fn_props.get_mut(&idx) {
                         m.remove(key);
                     }
-                    self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
                     self.heap.bump_version(idx);
                 }
                 if class_own {
@@ -704,6 +703,9 @@ impl<'p> Vm<'p> {
                         c.static_order.retain(|k| k != key);
                     }
                     self.heap.bump_version(idx);
+                }
+                if key == "name" && !self.fn_name_override.is_empty() {
+                    self.fn_name_override.remove(&idx);
                 }
                 self.deleted_callable_intrinsics.insert(
                     crate::vm::pack_deleted_intrinsic(idx, if key == "name" { 0 } else { 1 }),
@@ -836,7 +838,9 @@ impl<'p> Vm<'p> {
             | HeapObj::NativeClosure { .. }
             | HeapObj::BoundResolver { .. }
             | HeapObj::CombinatorResolver { .. } => {
-                self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                if crate::vm::fn_prop_affects_instanceof(key) {
+                    self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                }
                 self.fn_props.get_mut(&idx).map_or(false, |m| m.remove(key))
             }
             // Every other exotic heap kind (TypedArray, DataView, ArrayBuffer,
@@ -1480,7 +1484,9 @@ impl<'p> Vm<'p> {
                     if !a.accessor && a.writable {
                         m.set_val_at(pos, val);
                         let vals_ptr = m.vals_ptr_raw() as u64;
-                        self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                        if crate::vm::fn_prop_affects_instanceof(key) {
+                            self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                        }
                         return Some((vals_ptr, pos as u32, self.heap.version_of(oi)));
                     }
                     return None;
@@ -1488,7 +1494,9 @@ impl<'p> Vm<'p> {
                 let pos = m.slot_len();
                 m.push_data(key.to_string(), val);
                 let vals_ptr = m.vals_ptr_raw() as u64;
-                self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                if crate::vm::fn_prop_affects_instanceof(key) {
+                    self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                }
                 match key {
                     "call" => self.fn_props_has_call = 1,
                     "apply" => self.fn_props_has_apply = 1,
@@ -1512,7 +1520,9 @@ impl<'p> Vm<'p> {
         let vals_ptr = map.vals_ptr_raw() as u64;
         self.heap.clear_leaf(oi);
         self.fn_props.insert_fresh(oi, map);
-        self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+        if crate::vm::fn_prop_affects_instanceof(key) {
+            self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+        }
         match key {
             "call" => self.fn_props_has_call = 1,
             "apply" => self.fn_props_has_apply = 1,
@@ -1620,6 +1630,12 @@ impl<'p> Vm<'p> {
     /// first non-element insert (`ZIPP_NO_SIDE_TABLE_PLANNED_ARR=1` disables).
     #[inline]
     pub(crate) fn set_arr_prop_entry(&mut self, idx: u32, key: &str, val: Value) -> bool {
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if matches!(key, "@@iterator" | "return")
+            && matches!(self.heap.get(idx), HeapObj::Array(_))
+        {
+            self.heap.clear_arr_mirror(idx);
+        }
         if let Some(m) = self.arr_props.get_mut(&idx) {
             return m.set(key, val);
         }
@@ -2384,7 +2400,9 @@ impl<'p> Vm<'p> {
                 if !present && self.arr_props.get(&idx).map_or(false, |m| !m.extensible) {
                     return self.reject_write(key, strict);
                 }
-                self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                if crate::vm::fn_prop_affects_instanceof(key) {
+                    self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                }
                 match key {
                     "call" => self.fn_props_has_call = 1,
                     "apply" => self.fn_props_has_apply = 1,

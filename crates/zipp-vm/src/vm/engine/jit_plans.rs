@@ -2246,7 +2246,10 @@ impl<'p> Vm<'p> {
                 return None;
             }
             let oidx = v.heap_index();
-            if self.const_watched_invalidated.contains(&oidx) {
+            if self.const_watched_invalidated.contains(&oidx)
+                || (!self.deferred_ns_state.is_empty()
+                    && self.deferred_ns_state.contains_key(&oidx))
+            {
                 return None;
             }
             if self.const_watched_objs.contains(&oidx) {
@@ -2296,7 +2299,7 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
-            if fn_slots > 0 && (fn_slots < 3 || !(4..=256).contains(&slen)) {
+            if fn_slots > 0 && m.extensible && (fn_slots < 3 || !(4..=256).contains(&slen)) {
                 return None;
             }
             Some(oidx)
@@ -2369,7 +2372,7 @@ impl<'p> Vm<'p> {
                     .is_some_and(|t| (t as usize) <= last)
             })
         };
-        let mut pending: Vec<(usize, u32, u64)> = Vec::new();
+        let mut pending: Vec<(usize, u32, u64, bool)> = Vec::new();
         let mut reg_watched: Vec<Option<u32>> = vec![None; nregs];
         // Observed runtime values for straight-line registers, used only when
         // `allow_fn_tables` is set to follow 1-hop adapter properties such as
@@ -2515,7 +2518,7 @@ impl<'p> Vm<'p> {
                                                 )
                                             )
                                         {
-                                            pending.push((ip, oidx, pv.bits()));
+                                            pending.push((ip, oidx, pv.bits(), false));
                                         }
                                     } else if is_builtin_ctor_watch(oidx) {
                                         let ok = (!pv.is_uninitialized() && !pv.is_heap())
@@ -2526,7 +2529,7 @@ impl<'p> Vm<'p> {
                                                     HeapObj::Native(_)
                                                 ));
                                         if ok {
-                                            pending.push((ip, oidx, pv.bits()));
+                                            pending.push((ip, oidx, pv.bits(), false));
                                         }
                                     } else if !pv.is_uninitialized()
                                         && (!pv.is_heap()
@@ -2538,7 +2541,24 @@ impl<'p> Vm<'p> {
                                         // all their reads on these tables, not just comparisons:
                                         // watching the table disables its shaped load path.
                                         // GuardConstObj still checks identity and version.
-                                        pending.push((ip, oidx, pv.bits()));
+                                        pending.push((ip, oidx, pv.bits(), false));
+                                    } else if !m.extensible
+                                        && allow_fn_tables
+                                        && pv.is_heap()
+                                        && matches!(
+                                            self.heap.get(pv.heap_index()),
+                                            HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. }
+                                                if *fid < crate::heap::FID_MIRROR_FUNC_MAX
+                                                    && (self.is_main_func(*fid)
+                                                        || self.loader_module_func(*fid))
+                                        )
+                                    {
+                                        // Non-extensible namespace/frozen export tables (e.g.
+                                        // `import * as boolbase from "boolbase"`): root the
+                                        // function value in `jit_const_strings` so any read
+                                        // (comparisons, value loads, calls) folds cleanly behind
+                                        // `GuardConstObj`.
+                                        pending.push((ip, oidx, pv.bits(), true));
                                     } else if const_fn_safe(pv) {
                                         // Fold `GetProp` of a watched function only when `dst` is
                                         // consumed exclusively as `callee` of an immediate
@@ -2584,7 +2604,7 @@ impl<'p> Vm<'p> {
                                             }
                                         }
                                         if ok_call {
-                                            pending.push((ip, oidx, pv.bits()));
+                                            pending.push((ip, oidx, pv.bits(), false));
                                         }
                                     }
                                 }
@@ -2645,7 +2665,7 @@ impl<'p> Vm<'p> {
                                         if !m.is_accessor_at(slot) {
                                             let pv = m.val_at(slot);
                                             if const_fn_safe(pv) {
-                                                pending.push((ip, oidx, pv.bits()));
+                                                pending.push((ip, oidx, pv.bits(), false));
                                             }
                                         }
                                     }
@@ -2715,7 +2735,7 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        for (ip, oidx, bits) in pending {
+        for (ip, oidx, bits, root_fn) in pending {
             if !self.const_watched_objs.contains(&oidx) {
                 if self.const_watched_objs.len() >= MAX_CONST_WATCHED {
                     continue;
@@ -2726,6 +2746,9 @@ impl<'p> Vm<'p> {
                 self.heap.pin_mirror_dict(oidx);
                 self.heap.version_step(oidx);
                 self.const_watched_objs.insert(oidx);
+            }
+            if root_fn && self.const_props_rooted_fns.insert(bits) {
+                self.jit_const_strings.push(Value::from_bits(bits));
             }
             out.insert(ip, (oidx, self.heap.version_of(oidx), bits));
         }

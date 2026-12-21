@@ -1307,6 +1307,27 @@ impl Vm<'_> {
         }
         self.fn_props.clear_touched();
         self.arr_props.clear_touched();
+        // Lightweight `"name"` intrinsic overrides on callables: same holder-directed rule.
+        if minor && !self.fn_name_override.is_empty() {
+            match self.fn_name_override.fresh_keys() {
+                Some(keys) => {
+                    for &k in keys {
+                        if rm.is_marked(k) {
+                            if let Some(&v) = self.fn_name_override.get(&k) {
+                                root_val!(v);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for (k, &v) in self.fn_name_override.iter() {
+                        if rm.is_marked(k) {
+                            root_val!(v);
+                        }
+                    }
+                }
+            }
+        }
         // Pristine RegExp match results: same holder-directed rule.
         if minor {
             match self.regexp_result_props.fresh_keys() {
@@ -1431,7 +1452,10 @@ impl Vm<'_> {
         self.gc_runs += 1;
         self.bump_ab_detach_epoch();
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        self.jit.d3_tainted.0.fill(0);
+        if self.jit.hot.d3_tainted_any != 0 {
+            self.jit.d3_tainted.0.fill(0);
+            self.jit.hot.d3_tainted_any = 0;
+        }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         if !self.coll_lookup_memo.is_empty() {
             self.coll_lookup_memo.fill(crate::vm::CollLookupMemo::EMPTY);
@@ -1554,6 +1578,7 @@ impl Vm<'_> {
         }
         self.ctor_initial_name.retain_marked(&marks);
         self.fn_props.retain_marked(&marks);
+        self.fn_name_override.retain_marked(&marks);
         self.arr_props.retain_marked(&marks);
         self.regexp_result_props.retain_marked(&marks);
         #[cfg(not(feature = "wasm-lite"))]
@@ -1695,7 +1720,10 @@ impl Vm<'_> {
         self.gc_runs += 1;
         self.bump_ab_detach_epoch();
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        self.jit.d3_tainted.0.fill(0);
+        if self.jit.hot.d3_tainted_any != 0 {
+            self.jit.d3_tainted.0.fill(0);
+            self.jit.hot.d3_tainted_any = 0;
+        }
         let stats = gcstats::enabled();
         let t_start = gcstats::now(stats);
         // Every non-young slot (old, pinned prefix, free tombstone) is
@@ -1897,6 +1925,8 @@ impl Vm<'_> {
             let k = i as u32;
             let hit = if !self.fn_props.is_empty() && self.fn_props.has(k) {
                 Some("fn_props")
+            } else if !self.fn_name_override.is_empty() && self.fn_name_override.has(k) {
+                Some("fn_name_override")
             } else if !self.prototypes.is_empty() && self.prototypes.has(k) {
                 Some("prototypes")
             } else if !self.closure_eval_scope.is_empty()
@@ -1943,6 +1973,7 @@ impl Vm<'_> {
     #[inline(never)]
     fn prune_freed_minor(&mut self, freed: &[u32], ready: &[u32], live_bits: &[bool]) {
         if freed.is_empty() && ready.is_empty() {
+            self.fn_name_override.clear_fresh_keys();
             self.regexp_result_props.clear_fresh_keys();
             return;
         }
@@ -2009,6 +2040,7 @@ impl Vm<'_> {
         prune_both!(self.prototypes);
         prune_both!(self.ctor_initial_name);
         prune_both!(self.fn_props);
+        prune_both!(self.fn_name_override);
         let method_brand_entries = self.method_brand.len();
         prune_both!(self.method_brand);
         if !self.ctor_owner.is_empty()
@@ -2920,6 +2952,13 @@ impl Vm<'_> {
                 if !self.fn_props.is_empty() && (!use_pbl || self.fn_props.has_page_bloom(idx)) {
                     if let Some(m) = self.fn_props.get(&idx) {
                         m_objmap!(m);
+                    }
+                }
+                if !self.fn_name_override.is_empty()
+                    && (!use_pbl || self.fn_name_override.has_page_bloom(idx))
+                {
+                    if let Some(&v) = self.fn_name_override.get(&idx) {
+                        m_val!(v);
                     }
                 }
                 if !self.prototypes.is_empty() && (!use_pbl || self.prototypes.has_page_bloom(idx)) {

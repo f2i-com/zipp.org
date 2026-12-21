@@ -260,6 +260,8 @@ impl<'a> FnCompiler<'a> {
             typeof_alias_depth: 0,
             typeof_alias_defs: Vec::new(),
             upvals_frozen,
+            inline_locals: rustc_hash::FxHashMap::default(),
+            inline_returns: Vec::new(),
         };
         // Register 0 is reserved for `this` in every function (undefined for
         // plain calls, the receiver for method calls). Parameters follow at

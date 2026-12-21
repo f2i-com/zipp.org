@@ -328,6 +328,7 @@ impl<'a> FnCompiler<'a> {
             && !self.in_async
             && !self.in_param_init
             && self.loop_ctx.iter().all(|c| c.iter_close.is_none())
+            && self.inline_returns.is_empty()
     }
 
     /// Whether the call expression itself is tail-callable: a plain
@@ -341,6 +342,11 @@ impl<'a> FnCompiler<'a> {
     pub(crate) fn tail_callable(&mut self, c: &CallExpr) -> bool {
         if c.optional || c.args.iter().any(|a| matches!(a, Arg::Spread(_))) {
             return false;
+        }
+        if let Expr::Ident(id) = &c.callee {
+            if self.inline_locals.contains_key(id.as_ref()) {
+                return false;
+            }
         }
         fn callee_ok(e: &Expr) -> bool {
             match e {

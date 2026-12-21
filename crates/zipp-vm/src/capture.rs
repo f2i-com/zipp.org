@@ -1287,6 +1287,45 @@ pub fn captured_locals(
     bound.intersection(&nested_free).map(|n| n.to_string()).collect()
 }
 
+/// Like [`captured_locals`], but skips the top-level `Stmt::FnDecl` entries
+/// whose indices are in `skip_fn_decls` (used after compile-time inlining of
+/// private non-escaping local helper functions).
+pub fn captured_locals_excluding(
+    self_name: Option<&str>,
+    params_ast: Option<&Params>,
+    body: &[Stmt],
+    skip_fn_decls: &FxHashSet<usize>,
+) -> HashSet<String> {
+    let mut bound = capture_parameters(params_ast);
+    if let Some(name) = self_name {
+        bound.insert(mk_name(name));
+    }
+    collect_bound_in_body(body, &mut bound);
+    if bound.is_empty() {
+        return HashSet::default();
+    }
+    let mut nested_free = Names::default();
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    memo::with_lazy_filter(&bound, || {
+        params_nested_free(params_ast, &mut nested_free);
+        for (i, s) in body.iter().enumerate() {
+            if !skip_fn_decls.contains(&i) {
+                collect_nested_free(s, &mut nested_free);
+            }
+        }
+    });
+    #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
+    {
+        params_nested_free(params_ast, &mut nested_free);
+        for (i, s) in body.iter().enumerate() {
+            if !skip_fn_decls.contains(&i) {
+                collect_nested_free(s, &mut nested_free);
+            }
+        }
+    }
+    bound.intersection(&nested_free).map(|n| n.to_string()).collect()
+}
+
 /// The same, for an ARROW body — see [`free_vars_arrow`] for why this exists.
 pub fn captured_locals_arrow(params_ast: &Params, body: &ArrowBody) -> HashSet<String> {
     match body {

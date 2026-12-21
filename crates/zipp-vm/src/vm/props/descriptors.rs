@@ -1245,6 +1245,7 @@ impl<'p> Vm<'p> {
         }
         self.heap.clear_leaf(o.heap_index());
         self.note_regexp_custom_proto(o.heap_index());
+        self.note_array_custom_proto(o.heap_index(), true);
         self.proto_of.insert(o.heap_index(), proto);
         // Replacing a live object's [[Prototype]] changes what every chain
         // lookup THROUGH it resolves — bump its version so version-guarded
