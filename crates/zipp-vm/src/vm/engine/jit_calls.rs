@@ -18,6 +18,12 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// Check spread operands through the heap even for settled arrays.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn jit_spread_array_mirror_enabled() = "ZIPP_NO_JIT_SPREAD_ARRAY_MIRROR"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_JIT_CTOR_CALL=1`: a compiled call of a built-in constructor
     /// as a function deopts, as before `jit_native_like_callee`.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -3167,9 +3173,18 @@ impl<'p> Vm<'p> {
             2 => Some(b),
             _ => None,
         };
+        let use_mirror = OP != 0 && jit_spread_array_mirror_enabled();
         if let Some(r) = array_reg {
             let v = self.get(base, r);
-            if !v.is_heap() || !matches!(self.heap.get(v.heap_index()), HeapObj::Array(_)) {
+            if !v.is_heap() {
+                return SELF_CALL_DEOPT;
+            }
+            // A live mirror proves the array brand. An earlier append may
+            // have cleared it, so a miss still needs the ordinary slot check.
+            let idx = v.heap_index();
+            if !(use_mirror && self.heap.arr_mirror_live(idx))
+                && !matches!(self.heap.get(idx), HeapObj::Array(_))
+            {
                 return SELF_CALL_DEOPT;
             }
         }
@@ -3200,6 +3215,9 @@ impl<'p> Vm<'p> {
                 if spread
                     && jit_set_spread_enabled()
                     && vv.is_heap()
+                    // A known array still goes through array_append_op's
+                    // iterator and prototype checks below.
+                    && !(use_mirror && self.heap.arr_mirror_live(vv.heap_index()))
                     && matches!(self.heap.get(vv.heap_index()), HeapObj::Set(_))
                     && self.builtin_iter_fast(vv, false)
                     && self.heap.array_extend_from_set(
