@@ -1,5 +1,78 @@
 //! Private helpers may first be needed after a branch or a loop backedge.
 
+const PAIR: &str = r#"
+    "use strict";
+    function run(n, steps) {
+        function next() { return ++n; }
+        function change(clear) {
+            const old = next;
+            if (clear) next = null;
+            return old;
+        }
+        function read() { return n; }
+        function reset() { n = 0; }
+        const seen = [];
+        for (let i = 0; i < steps.length; i++) {
+            switch (steps[i]) {
+                case 0: seen.push(next); break;
+                case 1: seen.push(change(false)); break;
+                case 2: seen.push(change(true)); break;
+                case 3: seen.push(change(false)); break;
+            }
+        }
+        return [seen, read, reset];
+    }
+"#;
+
+#[test]
+fn pair_can_start_at_a_cell_read_or_any_direct_call() {
+    let guards = |src: &str| {
+        let code = zipp_vm::compile_to_text(src, false).unwrap();
+        code.split("JumpIfTrue {")
+            .skip(1)
+            .filter(|tail| {
+                let mut ops = tail.split("},").skip(1).map(str::trim_start);
+                ["MakeClosure {", "MakeCell {", "MakeClosure {"]
+                    .iter()
+                    .all(|op| ops.next().is_some_and(|s| s.starts_with(op)))
+            })
+            .count()
+    };
+    assert_eq!(guards(PAIR), 4);
+    for change in [
+        "next = read;",
+        "const alias = change;",
+        "function other() { return next; }",
+        "const eager = next;",
+        "if (n) change = reset;",
+        "if (n) seen.push(next);",
+    ] {
+        let js = PAIR.replace("for (let", &format!("{change} for (let"));
+        assert_eq!(guards(&js), 0, "{change}");
+    }
+}
+
+#[test]
+fn pair_reuses_one_cell_even_after_the_sibling_clears_it() {
+    let js = format!(
+        "{PAIR}{}",
+        r#"
+        for (let i = 0; i < 3000; i++) {
+            const [a, read] = run(i, [0, 1, 2, 0, 3]);
+            const [b] = run(i, [2, 0, 1]);
+            if (a[0] !== a[1] || a[1] !== a[2] || a[0] === b[0] ||
+                a[3] !== null || a[4] !== null || b[1] !== null || b[2] !== null ||
+                a[0]() !== i + 1 || a[2]() !== i + 2 || b[0]() !== i + 1 ||
+                read() !== i + 2) throw new Error("lost closure or cell");
+        }
+        console.log(run(7, [])[1]());
+    "#
+    );
+    let out = zipp_vm::run(&js).unwrap();
+    assert_eq!(out.error, None, "{:?}", out.errput);
+    assert_eq!(out.output, ["7"]);
+}
+
 #[test]
 fn only_private_calls_get_a_first_use_guard() {
     let source = r"

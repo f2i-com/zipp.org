@@ -1,5 +1,5 @@
 //! Delay private, rarely referenced function declarations until the first
-//! direct call. Keep the cache in the ordinary binding, so deoptimization,
+//! use. Keep the cache in the ordinary binding, so deoptimization,
 //! re-entry and the interpreter all see the same per-activation value.
 use super::*;
 use std::cell::Cell;
@@ -7,6 +7,25 @@ use std::cell::Cell;
 env_off_switch! {
     /// Always instantiate local function declarations at entry.
     fn enabled() = "ZIPP_NO_OPT_DEFER_LOCAL_CLOSURE"
+}
+
+env_off_switch! {
+    /// Keep captured helper declarations eager.
+    fn pairs_enabled() = "ZIPP_NO_OPT_DEFER_HELPER_PAIR"
+}
+
+#[derive(Clone, Copy, Default)]
+struct CellUses {
+    captured_at: Option<usize>,
+    read: bool,
+    shared_or_written: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Initializer {
+    first: usize,
+    last: usize,
+    guard: Reg,
 }
 
 pub(super) fn eligible(fc: &FnCompiler<'_>) -> bool {
@@ -68,6 +87,7 @@ pub(super) fn local_calls(fc: &mut FnCompiler<'_>, params: usize, start: usize, 
     let n = scratch as usize;
     let mut init = vec![None; n];
     let mut cells = vec![None; n];
+    let mut uses = vec![CellUses::default(); n];
     let mut calls = vec![0usize; n];
     let invalid = vec![Cell::new(false); n];
     let reject = |reg: Reg| {
@@ -88,8 +108,12 @@ pub(super) fn local_calls(fc: &mut FnCompiler<'_>, params: usize, start: usize, 
                 // exist before its sibling or descendant can observe it.
                 for &src in &fc.cx.functions[func_id as usize].upvalues {
                     if let UpvalSource::ParentLocal(r) | UpvalSource::ParentLocalVal(r) = src {
-                        if (r as usize) < n && cells[r as usize].is_none() {
-                            reject(r);
+                        if let Some(u) = uses.get_mut(r as usize) {
+                            if cells[r as usize].is_none() {
+                                reject(r);
+                            } else if u.captured_at.replace(ip).is_some() {
+                                u.shared_or_written = true;
+                            }
                         }
                     }
                 }
@@ -108,7 +132,9 @@ pub(super) fn local_calls(fc: &mut FnCompiler<'_>, params: usize, start: usize, 
                 }
             }
             Instr::MakeCell { reg } | Instr::MakeCellTdz { reg } if ip < start && reg < scratch => {
-                cells[reg as usize] = Some(ip);
+                if cells[reg as usize].replace(ip).is_some() {
+                    reject(reg);
+                }
             }
             Instr::Move { dst, src }
                 if ip < start && dst < scratch && cells[dst as usize].is_none() =>
@@ -123,6 +149,12 @@ pub(super) fn local_calls(fc: &mut FnCompiler<'_>, params: usize, start: usize, 
             | Instr::CellSetChecked { cell, src: other }
                 if cell < scratch && cells[cell as usize].is_some() =>
             {
+                let u = &mut uses[cell as usize];
+                if matches!(ins, Instr::CellGet { .. }) && branched && !u.read {
+                    u.read = true;
+                } else {
+                    u.shared_or_written = true;
+                }
                 reject(other);
             }
             Instr::Call {
@@ -148,26 +180,60 @@ pub(super) fn local_calls(fc: &mut FnCompiler<'_>, params: usize, start: usize, 
             }
         }
     }
+    let stable = |ip: usize, id: u32| {
+        fc.cx.functions[id as usize].upvalues.iter().all(|s| {
+            matches!(*s, UpvalSource::ParentLocal(c)
+            if c < scratch && !invalid[c as usize].get()
+                && cells[c as usize].is_some_and(|at| at < ip))
+        })
+    };
+    // An adjacent boxed declaration can travel with its sole capturing
+    // sibling. Both initializers depend only on already-created cells.
+    // The sibling is private and never assigned, so it remains a reliable
+    // guard even if its body later stores a falsy value in the shared cell.
+    let companion = |ip: usize| {
+        if ip < 2 || !pairs_enabled() {
+            return None;
+        }
+        let Instr::MakeCell { reg } = fc.code[ip - 1] else {
+            return None;
+        };
+        let h = reg as usize;
+        let (at, id) = (*init.get(h)?)?;
+        let u = uses[h];
+        (at == ip - 2
+            && cells[h] == Some(ip - 1)
+            && !invalid[h].get()
+            && calls[h] == 0
+            && u.captured_at == Some(ip)
+            && !u.shared_or_written
+            && stable(at, id))
+        .then_some(h)
+    };
+    let mut plans = vec![None; n];
     let mut extra = 0;
-    for (r, entry) in init.iter_mut().enumerate() {
-        let Some((ip, id)) = *entry else { continue };
-        let captures = &fc.cx.functions[id as usize].upvalues;
-        // More call sites usually mean a hot helper. Keep those eager and
-        // preserve the optimizer's single, dominating closure definition.
-        if invalid[r].get()
-            || cells[r].is_some()
-            || !(1..=2).contains(&calls[r])
-            || !captures.iter().all(|s| {
-                matches!(*s, UpvalSource::ParentLocal(c)
-                if c < scratch && !invalid[c as usize].get()
-                    && cells[c as usize].is_some_and(|at| at < ip))
-            })
-        {
-            *entry = None;
+    for (r, &entry) in init.iter().enumerate() {
+        let Some((ip, id)) = entry else { continue };
+        if invalid[r].get() || cells[r].is_some() || calls[r] == 0 || !stable(ip, id) {
             continue;
         }
-        fc.code[ip] = Instr::LoadUndefined { dst: r as Reg };
-        extra += calls[r] * 2;
+        // Allow a few more branch arms when one guard saves two closures
+        // and a cell. Cap duplicate code even for large switch statements.
+        let mut plan = Initializer {
+            first: ip,
+            last: ip,
+            guard: r as Reg,
+        };
+        if let Some(h) = companion(ip).filter(|_| calls[r] <= 6) {
+            plan.first -= 2;
+            plans[h] = Some(plan);
+            extra += 4 * (calls[r] + usize::from(uses[h].read));
+        } else if calls[r] <= 2 {
+            extra += 2 * calls[r];
+        } else {
+            continue;
+        }
+        plans[r] = Some(plan);
     }
     if extra == 0 {
         return;
@@ -176,26 +242,33 @@ pub(super) fn local_calls(fc: &mut FnCompiler<'_>, params: usize, start: usize, 
     // spans are half-open and use the same mapping for both endpoints.
     let mut map = Vec::with_capacity(fc.code.len() + 1);
     let mut code = Vec::with_capacity(fc.code.len() + extra);
-    for &ins in &fc.code {
+    for (ip, &ins) in fc.code.iter().enumerate() {
         let here = code.len() as u32;
         map.push(here);
-        if let Instr::Call { callee, .. } = ins {
-            if let Some(&Some((_, func_id))) = init.get(callee as usize) {
-                code.push(Instr::JumpIfTrue {
-                    cond: callee,
-                    target: here + 2,
-                });
-                code.push(Instr::MakeClosure {
-                    dst: callee,
-                    func_id,
-                });
+        let planned = |reg: Reg| plans.get(reg as usize).copied().flatten();
+        match ins {
+            Instr::MakeClosure { dst, .. } if ip < start && planned(dst).is_some() => {
+                code.push(Instr::LoadUndefined { dst });
+                continue;
             }
+            Instr::MakeCell { reg } if ip < start && planned(reg).is_some() => continue,
+            Instr::Call { callee: reg, .. } | Instr::CellGet { cell: reg, .. } => {
+                if let Some(plan) = planned(reg) {
+                    let body = &fc.code[plan.first..=plan.last];
+                    code.push(Instr::JumpIfTrue {
+                        cond: plan.guard,
+                        target: here + 1 + body.len() as u32,
+                    });
+                    code.extend_from_slice(body);
+                }
+            }
+            _ => {}
         }
         code.push(ins);
     }
     map.push(code.len() as u32);
     for (original, &at) in fc.code.iter().zip(&map) {
-        if matches!(original, Instr::Call { .. }) {
+        if matches!(original, Instr::Call { .. } | Instr::CellGet { .. }) {
             continue; // A newly inserted guard already has its final target.
         }
         if let Some(t) = target(&mut code[at as usize]) {
