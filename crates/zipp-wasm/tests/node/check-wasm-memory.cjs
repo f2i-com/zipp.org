@@ -104,6 +104,8 @@ const expectedImportStems = [
 // loader), `kernels.zippTorchKernel(request)`. Bytes in, bytes out.
 const exportNames = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
 if (exportNames.includes("addPythonPackage")) expectedImportStems.push("__wbg_zippTorchKernel");
+// The PHP runtime obtains random_bytes directly from Web Crypto.
+if (exportNames.includes("phpapp_new")) expectedImportStems.push("__wbg_getRandomValues");
 expectedImportStems.sort();
 
 for (const entry of moduleImports) {

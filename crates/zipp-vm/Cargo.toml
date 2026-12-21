@@ -103,7 +103,7 @@ wasm-compact-regex = ["regress/compact-utf16"]
 python = ["dep:zipp-pyparse", "instrument", "zipp-bytecode/python"]
 # Experimental PHP 8.x frontend & HTTP SAPI runtime (`lang/php`).
 # Off by default so the JavaScript engine is unchanged.
-php = ["dep:zipp-phpparse", "instrument", "zipp-bytecode/php"]
+php = ["dep:zipp-phpparse", "instrument", "zipp-bytecode/php", "dep:getrandom"]
 # Experimental Rust language frontend & backend runtime (`lang/rust`).
 # Off by default so the JavaScript engine is unchanged.
 rust = ["dep:zipp-rsparse", "instrument", "zipp-bytecode/rust"]
@@ -205,3 +205,6 @@ safe-sandbox = [
     "regress/prohibit-unsafe",
     "regress/bounded-backtracking",
 ]
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.3.4", features = ["wasm_js"], optional = true }
