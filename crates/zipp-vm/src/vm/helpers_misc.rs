@@ -10938,6 +10938,43 @@ pub(crate) extern "win64" fn jit_d3_regexp_test_method(
     d3_regexp_test_inner(vm, recv_bits, input_bits, None)
 }
 
+/// A captured lastIndexOf can prove the answer at its first probe. The
+/// exact start must be present, and a bit match proves strict equality
+/// only for integers and heap values. Decline before any coercion or getter.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_d3_captured_last_index(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    needle_bits: u64,
+    from_bits: u64,
+    callee_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    let recv = Value::from_bits(recv_bits);
+    let needle = Value::from_bits(needle_bits);
+    let from = Value::from_bits(from_bits);
+    if !recv.is_heap() || !(needle.is_int() || needle.is_heap()) || !from.is_int() || from.as_int() < 0 {
+        return SELF_CALL_DEOPT;
+    }
+    // SAFETY: the JIT passes the active VM with no conflicting borrow.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let idx = recv.heap_index();
+    if idx as usize >= vm.heap.len() || !vm.realm_global_objs.is_empty()
+        || vm.array_proto_has_index || vm.proto_of.contains_key(&idx)
+        || vm.arr_props.contains_key(&idx) || vm.arguments_objs.contains_key(&idx)
+        || vm.array_is_virtual(idx)
+        || vm.proto_intrinsic_bits("lastIndexOf", true) != Some(callee_bits)
+    {
+        return SELF_CALL_DEOPT;
+    }
+    // A live own element proves this is an array, the start is in bounds,
+    // and there is no hole. A miss needs the full backwards search.
+    match vm.array_live_element(idx, from.as_int() as usize) {
+        Some(item) if item.bits() == needle_bits => from_bits,
+        _ => SELF_CALL_DEOPT,
+    }
+}
+
 /// Zero-allocation, GC-free helper for Tier O D3 captured pure 1-arg builtin
 /// methods (`GetProp` + `CallWithThis`): `Map`/`WeakMap.get`,
 /// `Map`/`Set`/`WeakMap`/`WeakSet.has`, flat `String` `includes`/`startsWith`/

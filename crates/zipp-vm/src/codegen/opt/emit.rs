@@ -4261,8 +4261,9 @@ impl Em<'_> {
                                         }
                                     }
                                     CapturedLane::Proved { op }
-                                        if matches!(op & 0xFF, cop::SUBSTRING | cop::SLICE)
-                                            && (argc == 1 || argc == 2) =>
+                                        if d3_last_index(op, argc)
+                                            || (matches!(op & 0xFF, cop::SUBSTRING | cop::SLICE)
+                                                && (argc == 1 || argc == 2)) =>
                                     {
                                         if let (Some(tv), Some(a0)) = (this_v, args_v[0]) {
                                             if self.rep(callee_v) == Rep::Tagged && self.rep(tv) == Rep::Tagged {
@@ -4300,27 +4301,33 @@ impl Em<'_> {
                                                 }
                                                 dynasm!(self.ops ; mov [rsp + 16], rdx);
                                                 self.emit_d3_load_arg_non_f64(Some(callee_v), RDX);
-                                                let mode: i32 = if (op & 0xFF) == cop::SLICE { 1 } else { 0 };
-                                                dynasm!(self.ops
-                                                    ; mov [rsp + 32], rdx
-                                                    ; mov DWORD [rsp + 40], mode
-                                                    ; mov rax, QWORD crate::vm::jit_d3_captured_str_slice as *const () as i64
-                                                );
-                                                // A callee that is the boot method takes the
-                                                // helper that asks no proof of it by name.
-                                                let (boot_bits, direct) = self.f.heap.as_ref().map_or((0, 0), |h| {
-                                                    (h.str_slice_boot_bits[mode as usize], h.d3_str_slice_direct)
-                                                });
-                                                if boot_bits != 0
-                                                    && direct != 0
-                                                    && super::super::inline::str_slice_direct_enabled()
-                                                {
+                                                dynasm!(self.ops ; mov [rsp + 32], rdx);
+                                                if d3_last_index(op, argc) {
                                                     dynasm!(self.ops
-                                                        ; mov r10, QWORD boot_bits as i64
-                                                        ; mov r11, QWORD direct as i64
-                                                        ; cmp rdx, r10
-                                                        ; cmove rax, r11
+                                                        ; mov rax, QWORD crate::vm::jit_d3_captured_last_index as *const () as i64
                                                     );
+                                                } else {
+                                                    let mode: i32 = if (op & 0xFF) == cop::SLICE { 1 } else { 0 };
+                                                    dynasm!(self.ops
+                                                        ; mov DWORD [rsp + 40], mode
+                                                        ; mov rax, QWORD crate::vm::jit_d3_captured_str_slice as *const () as i64
+                                                    );
+                                                    // A callee that is the boot method takes the
+                                                    // helper that asks no proof of it by name.
+                                                    let (boot_bits, direct) = self.f.heap.as_ref().map_or((0, 0), |h| {
+                                                        (h.str_slice_boot_bits[mode as usize], h.d3_str_slice_direct)
+                                                    });
+                                                    if boot_bits != 0
+                                                        && direct != 0
+                                                        && super::super::inline::str_slice_direct_enabled()
+                                                    {
+                                                        dynasm!(self.ops
+                                                            ; mov r10, QWORD boot_bits as i64
+                                                            ; mov r11, QWORD direct as i64
+                                                            ; cmp rdx, r10
+                                                            ; cmove rax, r11
+                                                        );
+                                                    }
                                                 }
                                                 dynasm!(self.ops
                                                     ; mov rdx, [rsp + 0]
@@ -19764,6 +19771,19 @@ fn emit_predicate_chain(ops: &mut Asm, chain: PredicateChain, fid: u32, truthy: 
     );
 }
 
+env_off_switch! {
+    fn d3_last_index_enabled() = "ZIPP_NO_D3_LAST_INDEX"
+}
+
+fn d3_last_index(op: u32, argc: u16) -> bool {
+    // The high byte is arr_memo_id("lastIndexOf"). The helper also checks
+    // the actual callee, since String and Array share this property name.
+    argc == 2
+        && op & 0xFF == crate::vm::captured_op::LANE
+        && op >> 24 == 20
+        && d3_last_index_enabled()
+}
+
 fn d3_captured_ok(cl: super::super::inline::CapturedLane, argc: u16) -> bool {
     use super::super::inline::CapturedLane;
     use crate::vm::captured_op as cop;
@@ -19774,6 +19794,9 @@ fn d3_captured_ok(cl: super::super::inline::CapturedLane, argc: u16) -> bool {
             cop::SUBSTRING | cop::SLICE => argc == 1 || argc == 2,
             cop::CALL => argc == 2,
             cop::LANE => {
+                if argc == 2 {
+                    return d3_last_index(op, argc);
+                }
                 argc == 1 && {
                     let sm = ((op >> 16) & 0xFF) as u8;
                     let am = ((op >> 24) & 0xFF) as u8;
