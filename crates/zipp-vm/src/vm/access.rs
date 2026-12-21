@@ -8,6 +8,12 @@ use crate::heap::{
 };
 use crate::value::Value;
 
+env_off_switch! {
+    /// Hash the property name even when the JIT supplied a canonical key ID.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn side_table_key_id_enabled() = "ZIPP_NO_SIDE_TABLE_KEY_ID"
+}
+
 /// `ZIPP_ICSTATS=1` mechanism counters for HTMLDDA membership checks:
 /// `(scalar_mirror_checks, fallback_set_checks)`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -1393,7 +1399,7 @@ impl<'p> Vm<'p> {
             HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. } => *fid,
             _ => return None,
         };
-        self.set_fn_prop_plain_fast_fid(oi, fid, key, val)
+        self.set_fn_prop_plain_fast_fid(oi, fid, key, val, 0)
     }
 
     /// Mirror-guarded variant of [`Self::set_fn_prop_plain_fast`] for callers
@@ -1418,6 +1424,7 @@ impl<'p> Vm<'p> {
         fid: u32,
         key: &str,
         val: Value,
+        key_id: u32,
     ) -> Option<(u64, u32, u32)> {
         debug_assert!(
             matches!(self.heap.get(oi), HeapObj::Func(f) if *f == fid)
@@ -1501,7 +1508,7 @@ impl<'p> Vm<'p> {
                 return Some((vals_ptr, pos as u32, self.heap.version_of(oi)));
             }
         }
-        let map = self.alloc_single_side_table_map(key, val);
+        let map = self.alloc_single_side_table_map(key, val, key_id);
         let vals_ptr = map.vals_ptr_raw() as u64;
         self.heap.clear_leaf(oi);
         self.fn_props.insert_fresh(oi, map);
@@ -1545,10 +1552,16 @@ impl<'p> Vm<'p> {
     /// outside `safe-sandbox` so callers insert into `PropsTable` without
     /// allocating `Vec<String>`, `String`, or `Vec<Value>`.
     #[inline]
-    pub(crate) fn alloc_single_side_table_map(&mut self, key: &str, val: Value) -> ObjMap {
+    fn alloc_single_side_table_map(&mut self, key: &str, val: Value, key_id: u32) -> ObjMap {
         #[cfg(not(feature = "safe-sandbox"))]
         {
-            let slot = crate::vm::helpers_misc::init_prop_cache_slot(crate::shape::EMPTY, key);
+            // The ID only selects a bucket. This cache is shared with hashed
+            // shape transitions, so always verify the actual key below.
+            let slot = if key_id != 0 && side_table_key_id_enabled() {
+                key_id as usize % self.init_prop_cache.len()
+            } else {
+                crate::vm::helpers_misc::init_prop_cache_slot(crate::shape::EMPTY, key)
+            };
             let (cb, ca) = self.init_prop_cache[slot];
             let borrow = crate::bytecode::plan_borrow_enabled();
             if cb == crate::shape::EMPTY && ca != 0 {
@@ -1567,7 +1580,10 @@ impl<'p> Vm<'p> {
             return self.alloc_single_side_table_map_miss(slot, key, val, borrow);
         }
         #[cfg(feature = "safe-sandbox")]
-        ObjMap::side_table_single(key.to_string(), val)
+        {
+            let _ = key_id;
+            ObjMap::side_table_single(key.to_string(), val)
+        }
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
@@ -1611,7 +1627,7 @@ impl<'p> Vm<'p> {
         if crate::vm::side_table_planned_arr_enabled()
             && crate::heap::canonical_array_index_key(key).is_none()
         {
-            let m = self.alloc_single_side_table_map(key, val);
+            let m = self.alloc_single_side_table_map(key, val, 0);
             self.arr_props.insert_fresh(idx, m);
             return true;
         }

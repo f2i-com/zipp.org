@@ -17509,15 +17509,15 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
     if fn_guard {
         if mir.fid < crate::heap::FID_MIRROR_FUNC_MAX {
             if vm.deferred_ns_state.is_empty() {
+                let key_id = if key_id_cache != 0 {
+                    debug_assert_eq!(key_id_cache, vm.prop_key_id(func_id, name_idx));
+                    key_id_cache
+                } else {
+                    vm.prop_key_id(func_id, name_idx)
+                };
                 if let Some((vals_ptr, slot, version)) =
-                    vm.set_fn_prop_plain_fast_fid(idx, mir.fid, key, Value::from_bits(val_bits))
+                    vm.set_fn_prop_plain_fast_fid(idx, mir.fid, key, Value::from_bits(val_bits), key_id)
                 {
-                    let key_id = if key_id_cache != 0 {
-                        debug_assert_eq!(key_id_cache, vm.prop_key_id(func_id, name_idx));
-                        key_id_cache
-                    } else {
-                        vm.prop_key_id(func_id, name_idx)
-                    };
                     dict_prop_memo_put(
                         vm,
                         idx,
