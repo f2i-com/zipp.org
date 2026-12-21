@@ -50,6 +50,12 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// Run the full reverse search even for a match at the explicit start.
+    #[cfg(any(not(feature = "meter-only"), all(feature = "jit", target_arch = "x86_64")))]
+    fn last_index_start_enabled() = "ZIPP_NO_LAST_INDEX_START"
+}
+
+env_off_switch! {
     /// Defer the one-element map read and result-slot fetch until needed.
     #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
     fn map_one_prefetch_enabled() = "ZIPP_NO_MAP_ONE_PREFETCH"
@@ -1245,10 +1251,25 @@ impl<'p> Vm<'p> {
         let HeapObj::Array(items) = self.heap.get(idx) else {
             return None;
         };
+        let reverse = name == "lastIndexOf";
         let from = match args.get(1).copied() {
             None => None,
             Some(v) if v.is_undefined() => Some(0),
-            Some(v) if v.is_int() => Some(i64::from(v.as_int())),
+            Some(v) if v.is_int() => {
+                let i = v.as_int();
+                // Stack searches often hit at their logical top, before
+                // the end of the backing array. Only this first slot can
+                // prove the answer without comparing intervening values.
+                if reverse && i >= 0 && last_index_start_enabled() {
+                    let target = args[0];
+                    if (target.is_heap() || target.is_int())
+                        && items.get(i as usize).is_some_and(|item| item.bits() == target.bits())
+                    {
+                        return Some(v);
+                    }
+                }
+                Some(i64::from(i))
+            }
             // Rust's saturating cast truncates, sends NaN to zero and clamps
             // either infinity beyond the largest array length.
             Some(v) if v.is_double() => Some(v.as_f64() as i64),
@@ -1259,7 +1280,7 @@ impl<'p> Vm<'p> {
             }
             _ => return None,
         };
-        let bounds = search_range(items.len() as i64, from, name == "lastIndexOf");
+        let bounds = search_range(items.len() as i64, from, reverse);
         let start = bounds.start as usize;
         let slice = &items[start..bounds.end as usize];
         let target = args.first().copied().unwrap_or(Value::UNDEFINED);

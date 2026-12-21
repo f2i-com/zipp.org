@@ -102,6 +102,26 @@ console.log([].lastIndexOf(1, {valueOf() { throw Error('unreachable'); }}));
 }
 
 #[test]
+fn last_index_of_starts_at_the_logical_stack_top() {
+    let src = r#"
+function lookup(items, value, top) { return items.lastIndexOf(value, top); }
+const a = {}, b = {}, items = [a, b, a, b, a];
+let sum = 0;
+for (let i = 0; i < 3000; i++) {
+  sum += lookup(items, i & 1 ? a : b, i & 1 ? 2 : 1);
+  sum += lookup([7, 9, 7], 7, 0);
+}
+console.log(sum, lookup(items, a, 3), lookup(items, a, 99), lookup(items, a, -2), lookup(items, a, -6));
+console.log(lookup([undefined, , 2], undefined, 1), lookup([NaN], NaN, 0), lookup([-0], 0, 0));
+let calls = 0;
+console.log(lookup(items, a, { valueOf() { calls++; items[2] = b; return 2; } }), calls);
+"#;
+    let out = zipp_vm::run(src).expect("source compiles");
+    assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
+    assert_eq!(out.output, node_output(src));
+}
+
+#[test]
 fn array_search_rechecks_the_store_after_coercion() {
     let src = r#"
 const a = [0, 'x', , 'x', undefined, NaN];
