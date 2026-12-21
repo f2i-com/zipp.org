@@ -10870,6 +10870,48 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Escape a single-byte character class with a literal prefix and the
+    /// whole match. The caller has found the first match on an ASCII subject.
+    /// If the result outgrows inline storage, retry the general path before
+    /// recording any statics or publishing a string.
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    fn replace_short_ascii_class(
+        &mut self,
+        s_idx: u32,
+        re: u32,
+        repl_idx: u32,
+        first: usize,
+    ) -> Option<Value> {
+        use crate::heap::{RegExpAsciiPlan, STR_INLINE_CAP};
+        let HeapObj::Str(template) = self.heap.get(repl_idx) else { return None };
+        let &[prefix, b'$', b'&'] = template.as_bytes() else { return None };
+        // `$$&` is a literal dollar and ampersand.
+        if prefix == b'$' || !prefix.is_ascii() {
+            return None;
+        }
+        let HeapObj::RegExp(rx) = self.heap.get(re) else { return None };
+        let &RegExpAsciiPlan::CharClass { lut, min: 1, max: 1, .. } = rx.core.ascii_plan_cached()? else {
+            return None;
+        };
+        let HeapObj::Str(subject) = self.heap.get(s_idx) else { return None };
+        let bytes = subject.as_bytes();
+        let mut out = [0; STR_INLINE_CAP];
+        out[..first].copy_from_slice(&bytes[..first]);
+        let mut pos = first;
+        let mut last = first;
+        for (i, &byte) in bytes.iter().enumerate().skip(first) {
+            if RegExpAsciiPlan::lut_has(lut, byte) {
+                *out.get_mut(pos)? = prefix;
+                pos += 1;
+                last = i;
+            }
+            *out.get_mut(pos)? = byte;
+            pos += 1;
+        }
+        self.regexp_record_statics_literal(Value::heap(s_idx), s_idx, last, last + 1, bytes.len(), true);
+        Some(Value::heap(self.heap.alloc_short_ascii_result(&out[..pos])))
+    }
+
     fn regex_replace_ascii_inner(
         &mut self,
         s_idx: u32,
@@ -10999,6 +11041,14 @@ impl<'p> Vm<'p> {
                     });
                     if matches!(fast_first, Some((_, None))) {
                         return Ok(Value::heap(s_idx));
+                    }
+                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    if global && subj_len_hint < crate::heap::STR_INLINE_CAP {
+                        if let Some((false, Some((first, _)))) = fast_first {
+                            if let Some(value) = self.replace_short_ascii_class(s_idx, re, repl_idx, first) {
+                                return Ok(value);
+                            }
+                        }
                     }
                     let (repl_has_dollar, repl_has_named, repl_ascii, repl_is_empty) =
                         match self.heap.get(repl_idx) {
