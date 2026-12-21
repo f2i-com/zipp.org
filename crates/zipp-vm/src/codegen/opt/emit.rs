@@ -84,6 +84,12 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// Leave the array header and element mirror cold until first use.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn prefetch_empty_array() = "ZIPP_NO_PREFETCH_EMPTY_ARRAY"
+}
+
+env_off_switch! {
     /// Repeat the receiver probe after a threaded own-property branch.
     fn reuse_keyed_shape() = "ZIPP_NO_OPT_KEYED_SHAPE_REUSE"
 }
@@ -6428,6 +6434,20 @@ impl Em<'_> {
                             ; mov [rdi + JIT_READY_ARRAYS_OFFSET as i32], rcx
                             ; mov ecx, DWORD [rax]
                         );
+                        if argc == 0 && prefetch_empty_array() {
+                            // Empty literals skip both stores below. The first
+                            // push needs the Vec capacity and mirror pointer,
+                            // often long after the pool was last refilled.
+                            dynasm!(self.ops
+                                ; mov rdx, rcx
+                                ; shl rdx, 6
+                                ; mov r10, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+                                ; prefetcht0 [r10 + rdx + al.cap_off]
+                                ; shr rdx, 2
+                                ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+                                ; prefetcht0 [r10 + rdx]
+                            );
+                        }
                         if argc > 0 {
                             dynasm!(self.ops
                                 ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
