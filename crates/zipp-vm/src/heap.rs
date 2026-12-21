@@ -10000,6 +10000,48 @@ impl RegExpAsciiPlan {
         self.find_next_checked(hay, pos, sticky)
     }
 
+    // A fused slice match can search an anchored run directly in its
+    // ASCII tail. Keep this separate from the general exec/test fast paths
+    // so their larger deterministic and sticky searches stay out of line.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn find_next_checked_slice(&self, hay: &[u8], pos: usize, sticky: bool) -> AsciiPlanMatch {
+        match self {
+            Self::StartEscapedRun { prefix, escape, body } => {
+                Self::start_escaped_run(hay, pos, *prefix, *escape, *body)
+            }
+            _ => self.find_next_checked(hay, pos, sticky),
+        }
+    }
+
+    #[inline(always)]
+    fn start_escaped_run(
+        hay: &[u8], pos: usize, prefix: [u64; 2], escape: u8, body: [u64; 2],
+    ) -> AsciiPlanMatch {
+        let len = hay.len();
+        if pos != 0 || len == 0 {
+            return AsciiPlanMatch::Miss;
+        }
+        if hay[0] == escape {
+            return AsciiPlanMatch::Fallback;
+        }
+        let start = usize::from(Self::lut_has(prefix, hay[0]));
+        let mut end = start;
+        while end < len && Self::lut_has(body, hay[end]) {
+            end += 1;
+        }
+        if hay.get(end) == Some(&escape) {
+            return AsciiPlanMatch::Fallback;
+        }
+        // If the greedy prefix left no body, backtrack once. Only
+        // that prefix byte can match before the same stopping byte.
+        if end > start || (start == 1 && Self::lut_has(body, hay[0])) {
+            AsciiPlanMatch::Found(0, end)
+        } else {
+            AsciiPlanMatch::Miss
+        }
+    }
+
     /// Find the leftmost match at or after `pos` (`sticky`: only at `pos`) on an all-ASCII `hay`.
     #[inline]
     pub fn find_next_checked(&self, hay: &[u8], pos: usize, sticky: bool) -> AsciiPlanMatch {
@@ -10010,27 +10052,7 @@ impl RegExpAsciiPlan {
         match self {
             RegExpAsciiPlan::None => AsciiPlanMatch::Fallback,
             RegExpAsciiPlan::StartEscapedRun { prefix, escape, body } => {
-                if pos != 0 || len == 0 {
-                    return AsciiPlanMatch::Miss;
-                }
-                if hay[0] == *escape {
-                    return AsciiPlanMatch::Fallback;
-                }
-                let start = usize::from(Self::lut_has(*prefix, hay[0]));
-                let mut end = start;
-                while end < len && Self::lut_has(*body, hay[end]) {
-                    end += 1;
-                }
-                if hay.get(end) == Some(escape) {
-                    return AsciiPlanMatch::Fallback;
-                }
-                // If the greedy prefix left no body, backtrack once. Only
-                // that prefix byte can match before the same stopping byte.
-                if end > start || (start == 1 && Self::lut_has(*body, hay[0])) {
-                    AsciiPlanMatch::Found(0, end)
-                } else {
-                    AsciiPlanMatch::Miss
-                }
+                Self::start_escaped_run(hay, pos, *prefix, *escape, *body)
             }
             RegExpAsciiPlan::Newline => {
                 if pos >= len {
@@ -28826,6 +28848,7 @@ mod birth_payload_tests {
         let plan = RegExpAsciiPlan::compile(r"^[^#\\{}@(]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+", "");
         assert!(matches!(plan, RegExpAsciiPlan::StartEscapedRun { .. }));
         for (hay, expected) in [
+            ("", Miss),
             (".class-2#id", Found(0, 8)),
             ("a", Found(0, 1)),
             ("a!", Found(0, 1)),
@@ -28838,6 +28861,11 @@ mod birth_payload_tests {
             (r"abc:\61", Found(0, 3)),
         ] {
             assert_eq!(plan.find_next_checked(hay.as_bytes(), 0, false), expected, "{hay}");
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            for sticky in [false, true] {
+                assert_eq!(plan.find_next_checked_slice(hay.as_bytes(), 0, sticky), expected, "{hay}");
+                assert_eq!(plan.find_next_checked_slice(hay.as_bytes(), 1, sticky), Miss, "{hay}");
+            }
         }
         // Optional escape markers, overlapping classes, and a top-level
         // alternation outside the repeated group all need the full engine.

@@ -9166,6 +9166,12 @@ env_off_switch! {
     fn slice_match_guards_enabled() = "ZIPP_NO_SLICE_MATCH_GUARDS"
 }
 
+env_off_switch! {
+    /// Route even anchored escaped runs through the general plan dispatcher.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    fn slice_match_run_enabled() = "ZIPP_NO_SLICE_MATCH_RUN"
+}
+
 /// The caller has excluded foreign realms. Both string slots belong to
 /// the same prototype, so one version and object read covers both memos.
 /// In-place writes need not bump the version. Check both live values and
@@ -9350,7 +9356,12 @@ fn str_slice_match_ascii_impl(
                     Some(hit.map(|p| (p, p + lit.utf16_len)))
                 }
                 crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => {
-                    match plan.find_next_checked(hay, start, sticky) {
+                    let result = if slice_match_run_enabled() {
+                        plan.find_next_checked_slice(hay, start, sticky)
+                    } else {
+                        plan.find_next_checked(hay, start, sticky)
+                    };
+                    match result {
                         crate::heap::AsciiPlanMatch::Found(st, en) => Some(Some((st, en))),
                         crate::heap::AsciiPlanMatch::Miss => Some(None),
                         crate::heap::AsciiPlanMatch::Fallback => None,
