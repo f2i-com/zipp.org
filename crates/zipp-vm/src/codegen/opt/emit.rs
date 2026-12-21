@@ -6434,18 +6434,10 @@ impl Em<'_> {
                             ; mov [rdi + JIT_READY_ARRAYS_OFFSET as i32], rcx
                             ; mov ecx, DWORD [rax]
                         );
-                        // Empty literals skip both stores below. Fetch the
-                        // header and mirror only for a literal assigned to
-                        // a shared binding, where a later callback often
-                        // performs the first push. For an immediate local
-                        // push the extra work can cost more than it saves.
-                        // Adjacent SSA definitions are just a hint, never
-                        // evidence that a store actually executes.
-                        if argc == 0 && prefetch_empty_array()
-                            && f.insts.get(v as usize + 1).is_some_and(|next| {
-                                matches!(next.op, Op::CellSet { src, .. } if src == v)
-                            })
-                        {
+                        if argc == 0 && prefetch_empty_array() {
+                            // Empty literals skip both stores below. The first
+                            // push needs the Vec capacity and mirror pointer,
+                            // often long after the pool was last refilled.
                             dynasm!(self.ops
                                 ; mov rdx, rcx
                                 ; shl rdx, 6
