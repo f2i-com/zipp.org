@@ -2133,11 +2133,48 @@ impl Regex {
             }
             let mode = self.cr.flags.unicode_mode();
             if unicode {
-                classicalbacktrack::first_units(Utf16Input::new(text, mode), &self.cr, start, sticky)
+                classicalbacktrack::first_units(Utf16Input::new(text, mode), &self.cr, start, sticky, None)
             } else {
                 let input = Ucs2Input::from_code_units(text, mode);
-                classicalbacktrack::first_units(input, &self.cr, start, sticky)
+                classicalbacktrack::first_units(input, &self.cr, start, sticky, None)
             }
+        }
+    }
+
+    /// Like [`Self::find_first_units`], with UTF-16 capture ranges written to
+    /// the first [`Self::capture_count`] slots of `caps`. Leaves the buffer
+    /// untouched on a miss. Panics if it has too few slots.
+    #[cfg(all(feature = "utf16", feature = "rx-jit"))]
+    pub fn find_first_units_caps(
+        &self,
+        text: &[u16],
+        start: usize,
+        unicode: bool,
+        sticky: bool,
+        caps: &mut [Option<Range>],
+    ) -> Option<Range> {
+        let caps = &mut caps[..self.capture_count()];
+        #[cfg(feature = "bounded-backtracking")]
+        {
+            // Preserve the sandbox's existing result-storage charges.
+            let m = self.find_first_units(text, start, unicode, sticky)?;
+            caps.clone_from_slice(&m.captures);
+            Some(m.range)
+        }
+        #[cfg(not(feature = "bounded-backtracking"))]
+        {
+            if sticky && !self.unit_may_start(text, start) {
+                return None;
+            }
+            let mode = self.cr.flags.unicode_mode();
+            let m = if unicode {
+                let input = Utf16Input::new(text, mode);
+                classicalbacktrack::first_units(input, &self.cr, start, sticky, Some(caps))
+            } else {
+                let input = Ucs2Input::from_code_units(text, mode);
+                classicalbacktrack::first_units(input, &self.cr, start, sticky, Some(caps))
+            };
+            m.map(|m| m.range)
         }
     }
 

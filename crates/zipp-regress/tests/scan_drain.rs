@@ -15,6 +15,8 @@ type Stream = Vec<(std::ops::Range<usize>, Caps)>;
 fn repeated_unit_searches_do_not_share_positions_or_captures() {
     let inputs = [
         "á💡abcΩβ".encode_utf16().collect::<Vec<_>>(),
+        "<b>💡</b>\u{ffff}".encode_utf16().collect(),
+        "abcdefgh".encode_utf16().collect(),
         vec![0xd800, b'b' as u16, 0xdc00],
         vec![],
     ];
@@ -23,6 +25,10 @@ fn repeated_unit_searches_do_not_share_positions_or_captures() {
             r"(a(b)?)+|(Ω)?(β)",
             r"(?<=á)(.)(?=a)",
             r"(?<first>.)(a+)?",
+            r"(?:(\/)?([a-z]+)>)|[\s\S]",
+            r"^(a)(b)(c)(d)(e)(f)(g)?(h)?",
+            r"(?=(.))",
+            r"^(?:abc|def|xyz)",
             r"((?:a|b){1,3})?c",
             r"(a)?\1",
             r"^$",
@@ -39,12 +45,39 @@ fn repeated_unit_searches_do_not_share_positions_or_captures() {
                             (false, true) => re.match_at_ucs2(units, start),
                         };
                         let actual = re.find_first_units(units, start, unicode, sticky);
+                        let sentinel = Some(100..101);
+                        let n = re.capture_count();
+                        let mut caps = vec![sentinel.clone(); n + 1];
+                        let range = re.find_first_units_caps(units, start, unicode, sticky, &mut caps);
+                        assert_eq!(range, expected.as_ref().map(|m| m.range.clone()), "{pattern} at {start}");
+                        if let Some(m) = &expected {
+                            assert_eq!(&caps[..n], &m.captures[..], "{pattern} at {start}");
+                        } else {
+                            assert!(caps.iter().all(|slot| slot == &sentinel));
+                        }
+                        assert_eq!(caps[n], sentinel);
                         let spans = |m: regress::Match| (m.range, m.captures);
                         assert_eq!(actual.map(spans), expected.map(spans), "{pattern} at {start}");
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(all(feature = "utf16", feature = "rx-jit"))]
+#[test]
+fn unit_capture_buffer_resets_absent_groups_and_preserves_misses() {
+    let re = compile(r"(a)?(b)", "");
+    let units = [0xD800, b'a' as u16, b'b' as u16, 0xDC00];
+    let mut caps = [None, None];
+    assert_eq!(re.find_first_units_caps(&units, 0, false, false, &mut caps), Some(1..3));
+    assert_eq!(caps, [Some(1..2), Some(2..3)]);
+    assert_eq!(re.find_first_units_caps(&units, 2, false, true, &mut caps), Some(2..3));
+    assert_eq!(caps, [None, Some(2..3)]);
+    for start in [0, 3, 4, 5] {
+        assert_eq!(re.find_first_units_caps(&units, start, false, true, &mut caps), None);
+        assert_eq!(caps, [None, Some(2..3)]);
     }
 }
 

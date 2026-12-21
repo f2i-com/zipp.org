@@ -8563,8 +8563,12 @@ fn exec_spans_non_ascii(
         return Value::NULL.bits();
     }
     let unicode = (fbits & ITFB_UNICODE) != 0;
+    // exec_spans_core admits at most eight captures. Keep even short
+    // non-ASCII matches off the allocator, as for the ASCII span path.
+    let mut storage: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
+    let caps = &mut storage[..ngroups];
     let found = match vm.heap.get(re_idx) {
-        HeapObj::RegExp(re) => re.regex.find_first_units(&u16s, start, unicode, sticky),
+        HeapObj::RegExp(re) => re.regex.find_first_units_caps(&u16s, start, unicode, sticky, caps),
         _ => None,
     };
     vm.regex_subject_units_put(input, u16s);
@@ -8576,32 +8580,22 @@ fn exec_spans_non_ascii(
             vm.exec_spans.valid = 0;
             Value::NULL.bits()
         }
-        Some(m) => {
+        Some(range) => {
             if req_len_mask != 0 {
-                for g in 0..ngroups {
-                    if (req_len_mask & (1u16 << (g + 1))) != 0
-                        && m.captures.get(g).and_then(|c| c.as_ref()).is_none()
-                    {
+                for (g, cap) in caps.iter().enumerate() {
+                    if (req_len_mask & (1u16 << (g + 1))) != 0 && cap.is_none() {
                         return SELF_CALL_DEOPT;
                     }
                 }
             }
             if stateful {
-                vm.heap.set_regexp_last_index(re_idx, Value::int(m.range.end as i32));
+                vm.heap.set_regexp_last_index(re_idx, Value::int(range.end as i32));
             }
-            vm.regexp_record_statics_caps(
-                input,
-                s_idx,
-                m.range.start,
-                m.range.end,
-                &m.captures[..ngroups.min(m.captures.len())],
-                u16_len,
-                false,
-            );
-            vm.exec_spans.spans[0] = m.range.start as u32;
-            vm.exec_spans.spans[1] = m.range.end as u32;
-            for g in 0..ngroups {
-                match m.captures.get(g).and_then(|c| c.as_ref()) {
+            vm.regexp_record_statics_caps(input, s_idx, range.start, range.end, caps, u16_len, false);
+            vm.exec_spans.spans[0] = range.start as u32;
+            vm.exec_spans.spans[1] = range.end as u32;
+            for (g, cap) in caps.iter().enumerate() {
+                match cap {
                     Some(cr) => {
                         vm.exec_spans.spans[2 + 2 * g] = cr.start as u32;
                         vm.exec_spans.spans[3 + 2 * g] = cr.end as u32;
@@ -8616,7 +8610,7 @@ fn exec_spans_non_ascii(
             vm.exec_spans.s_idx = s_idx;
             vm.exec_spans.re_idx = re_idx;
             vm.exec_spans.has_named = u32::from(has_named);
-            vm.exec_spans.match_index_u16 = m.range.start as u32;
+            vm.exec_spans.match_index_u16 = range.start as u32;
             vm.exec_spans.subject = input;
             vm.exec_spans.materialized = Value::UNDEFINED;
             vm.exec_spans.slice_start = 0;

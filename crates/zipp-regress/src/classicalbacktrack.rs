@@ -2245,6 +2245,7 @@ pub(crate) fn first_units<'t, I>(
     re: &CompiledRegex,
     start: usize,
     sticky: bool,
+    caps: Option<&mut [Option<Range<usize>>]>,
 ) -> Option<Match>
 where
     I: InputIndexer<Position = crate::position::IndexPosition<'t>>,
@@ -2271,11 +2272,42 @@ where
     matcher.bts = bts;
     matcher.s = State { loops, groups };
     let mut ex = BacktrackExecutor::new(input, matcher);
-    let found = if sticky {
-        ex.next_match_anchored(pos, &mut None)
-    } else {
-        ex.next_match_impl(pos, &mut None)
+    // Unit input has no byte prefilter. An anchored search and a sticky
+    // search both attempt just the initial position. Keep the same search
+    // and backtracking semantics for owned and caller-supplied results.
+    let anchored = match &re.start_pred {
+        StartPredicate::StartAnchored => true,
+        #[cfg(not(feature = "compact-utf16"))]
+        StartPredicate::StartAnchoredMultiLit(_) => true,
+        _ => sticky,
     };
+    let hit = if anchored {
+        rxstat!(ATTEMPTS);
+        ex.attempt_at(pos).map(|end| (pos, end))
+    } else {
+        ex.search_with_prefix(pos, &mut None, &re.start_pred)
+    };
+    let found = hit.map(|(begin, end)| {
+        let Some(out) = caps else {
+            return ex.successful_match(begin, end);
+        };
+        // A one-shot executor recycles only empty storage below. Its groups
+        // have no next use and need no individual reset after the copy.
+        let groups = &ex.matcher.s.groups;
+        if groups.is_empty() {
+            out.fill(None);
+        } else {
+            debug_assert_eq!(out.len(), groups.len());
+            for (slot, gd) in out.iter_mut().zip(groups) {
+                *slot = gd.as_range().map(|r| input.pos_to_offset(r.start)..input.pos_to_offset(r.end));
+            }
+        }
+        Match {
+            range: input.pos_to_offset(begin)..input.pos_to_offset(end),
+            captures: Vec::new(),
+            group_names: None,
+        }
+    });
     let m = ex.matcher;
     let _ = SPARE.try_with(|slot| {
         slot.set((recycle(m.bts, 64), recycle(m.s.loops, 16), recycle(m.s.groups, 16)));
@@ -2550,12 +2582,12 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
 
     /// \return the next match, searching the remaining bytes using the given
     /// prefix searcher to quickly find the first potential match location.
-    fn next_match_with_prefix_search<PrefixSearch: bytesearch::ByteSearcher>(
+    fn search_with_prefix<PrefixSearch: bytesearch::ByteSearcher>(
         &mut self,
         mut pos: Input::Position,
         next_start: &mut Option<Input::Position>,
         prefix_search: &PrefixSearch,
-    ) -> Option<Match> {
+    ) -> Option<(Input::Position, Input::Position)> {
         let inp = self.input;
         let mut suffix_active = Input::ASCII_ELEMENTS && self.matcher.re.suffix_start.is_some();
         // PATCH (see rxjit.rs): when this regex has native code and the input
@@ -2609,7 +2641,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                                         } else {
                                             *next_start = inp.next_right_pos(mend);
                                         }
-                                        return Some(self.successful_match(mpos, mend));
+                                        return Some((mpos, mend));
                                     }
                                     crate::rxjit::ScanOutcome::NoMatch => return None,
                                     crate::rxjit::ScanOutcome::BailAt(cand) => {
@@ -2621,7 +2653,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                                             } else {
                                                 *next_start = inp.next_right_pos(end);
                                             }
-                                            return Some(self.successful_match(pos, end));
+                                            return Some((pos, end));
                                         }
                                         let hint = self.matcher.skip_hint.take();
                                         pos = inp.next_right_pos(pos)?;
@@ -2672,7 +2704,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                                 } else {
                                     *next_start = inp.next_right_pos(end);
                                 }
-                                return Some(self.successful_match(pos, end));
+                                return Some((pos, end));
                             }
                             // Didn't find it at this position, try the next one.
                             // PATCH (see possessify.rs): if the failed attempt proved a whole
@@ -2709,12 +2741,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                 } else {
                     *next_start = inp.next_right_pos(end);
                 }
-                let matched = self.successful_match(pos, end);
-                if self.matcher.budget.exhausted() {
-                    *next_start = None;
-                    return None;
-                }
-                return Some(matched);
+                return Some((pos, end));
             }
             if self.matcher.budget.exhausted() {
                 *next_start = None;
@@ -3301,7 +3328,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         // ALL input types, not only when the `utf16` feature is off. The byte
         // searchers only engage for byte-element inputs (the
         // `Input::CODE_UNITS_ARE_BYTES` check inside
-        // `next_match_with_prefix_search` skips them for UTF-16/UCS-2 input),
+        // `search_with_prefix` skips them for UTF-16/UCS-2 input),
         // and `StartAnchored` is encoding-independent, so enabling the
         // dispatch under `utf16` is purely an optimization: without it every
         // `find_from`/`find_from_ascii` degraded to a try-at-every-position
@@ -3340,7 +3367,15 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                 }
                 self.next_match_anchored(pos, next_start)
             }
-            search => self.next_match_with_prefix_search(pos, next_start, search),
+            search => {
+                let (begin, end) = self.search_with_prefix(pos, next_start, search)?;
+                let matched = self.successful_match(begin, end);
+                if self.matcher.budget.exhausted() {
+                    *next_start = None;
+                    return None;
+                }
+                Some(matched)
+            }
         }
     }
 }
