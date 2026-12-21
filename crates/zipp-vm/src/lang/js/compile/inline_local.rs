@@ -1,5 +1,5 @@
 //! Compile-time inlining of private, non-escaping top-level local `function`
-//! declarations inside strict function bodies.
+//! declarations inside strict function bodies. Experimental, native only.
 //!
 //! Real-world parsers and compilers (notably `css-what`'s `parseSelector`)
 //! structure a hot outer function around a handful of small private nested
@@ -19,6 +19,7 @@
 //!   other inlined sibling helpers (never read as a value, never reassigned,
 //!   never referenced by a non-inlined nested closure or parameter default),
 //! - forms an acyclic call graph within a bounded statement expansion budget,
+//! - does not write through a captured binding or contain a tagged template,
 //! - has no lexical shadowing or TDZ conflicts with the outer body's inner
 //!   blocks or sibling inlined helpers,
 //!
@@ -28,7 +29,8 @@
 //! locals excluding the inlined helpers — keeping shared locals in plain
 //! registers with zero closure or cell allocation.
 //!
-//! `ZIPP_NO_INLINE_LOCAL_HELPER=1` disables this pass completely.
+//! Opt in with `dev-switches` and `ZIPP_INLINE_LOCAL_HELPER=1`. Keep this
+//! out of release builds until expansion accounts for JIT register pressure.
 
 use std::rc::Rc;
 
@@ -41,10 +43,8 @@ use crate::parse::ast::{
 };
 use crate::parse::visit::{self, Flow, Node};
 
-env_off_switch! {
-    /// `ZIPP_NO_INLINE_LOCAL_HELPER=1`: disable compile-time inlining of
-    /// private non-escaping local helper `function` declarations.
-    fn enabled() = "ZIPP_NO_INLINE_LOCAL_HELPER"
+env_on_switch! {
+    fn enabled() = "ZIPP_INLINE_LOCAL_HELPER"
 }
 
 /// Maximum raw statement count of a single candidate helper body.
@@ -113,6 +113,8 @@ struct Candidate {
     trans_free: FxHashSet<String>,
     /// Transitively expanded statement count per call.
     expanded_cost: usize,
+    /// Longest call chain, including this helper.
+    depth: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -210,7 +212,7 @@ pub(crate) fn plan(
     body: &[Stmt],
     is_strict: bool,
 ) -> InlineLocalPlan {
-    if !enabled() || !is_strict || rest.is_some() {
+    if !cfg!(feature = "dev-switches") || !enabled() || !is_strict || rest.is_some() {
         return InlineLocalPlan::default();
     }
     if params_ast.is_some_and(|p| !p.simple) {
@@ -540,6 +542,7 @@ pub(crate) fn plan(
                 .collect();
             let mut trans_free = candidates[name].own_free.clone();
             let mut expanded = candidates[name].stmt_count;
+            let mut depth = 1;
             let mut shadow_bad = false;
             for (callee, cnt) in &callees {
                 let cc = &candidates[callee];
@@ -555,6 +558,7 @@ pub(crate) fn plan(
                 }
                 trans_free.extend(cc.trans_free.iter().cloned());
                 expanded = expanded.saturating_add(cnt.saturating_mul(cc.expanded_cost));
+                depth = depth.max(1 + cc.depth);
             }
             // No free variable (excluding active sibling helper names, which
             // are already checked against `outer_inner_bindings`) may be
@@ -568,7 +572,10 @@ pub(crate) fn plan(
             let c = candidates.get_mut(name).unwrap();
             c.trans_free = trans_free;
             c.expanded_cost = expanded;
-            if shadow_bad || expanded > MAX_CALL_EXPANDED_STMTS {
+            c.depth = depth;
+            // Reject before removing declarations. The emitter cannot fall
+            // back to a normal call at the depth limit once they are gone.
+            if shadow_bad || expanded > MAX_CALL_EXPANDED_STMTS || depth > MAX_INLINE_DEPTH {
                 bad_this_round.push(name.clone());
             }
         }
@@ -736,7 +743,11 @@ fn build_candidate(
     }
 
     let own_free = capture::free_vars(&params, &stmts);
-    if own_free.contains("eval")
+    // The caller can still be using the register of a previously evaluated
+    // operand or method receiver. Preserve the closure and its cell when an
+    // assignment in this helper can change such a binding.
+    if !own_writes.is_disjoint(&own_free)
+        || own_free.contains("eval")
         || own_free.contains("arguments")
         || own_free.contains(capture::DIRECT_EVAL_CALL)
     {
@@ -756,6 +767,7 @@ fn build_candidate(
         callees: FxHashMap::default(),
         trans_free: FxHashSet::default(),
         expanded_cost: stmt_count,
+        depth: 1,
     })
 }
 
@@ -783,11 +795,23 @@ fn validate_helper_stmts(
                     | Stmt::If { .. }
                     | Stmt::While { .. }
                     | Stmt::DoWhile { .. }
-                    | Stmt::For { .. }
                     | Stmt::Switch { .. }
                     | Stmt::Return(_)
                     | Stmt::Throw(_) => {}
                     Stmt::Break(None) | Stmt::Continue(None) => {}
+                    Stmt::For { init, .. } => {
+                        // The visitor walks a for initializer's expressions
+                        // without visiting a VarDecl statement for its names.
+                        if let Some(ForInit::Var(d)) = init.as_deref() {
+                            if !matches!(d.kind, VarKind::Let | VarKind::Const) {
+                                ok = false;
+                                return Flow::Stop;
+                            }
+                            for dd in &d.decls {
+                                capture::collect_pattern_names(&dd.id, own_bound);
+                            }
+                        }
+                    }
                     Stmt::VarDecl(d) => {
                         if !matches!(d.kind, VarKind::Let | VarKind::Const) {
                             ok = false;
@@ -827,6 +851,9 @@ fn validate_helper_stmts(
                 | Expr::Arrow(_)
                 | Expr::Function(_)
                 | Expr::Class(_)
+                // Each emitted copy would create a different template object
+                // for the same source site.
+                | Expr::TaggedTemplate { .. }
                 | Expr::PrivateIn { .. } => {
                     ok = false;
                     return Flow::Stop;

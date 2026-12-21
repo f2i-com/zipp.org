@@ -237,7 +237,9 @@ impl<'p> Vm<'p> {
         if e.owner != owner
             || e.key != kidx
             || e.by_object != by_object
-            || e.flags & (KSM_ABSENT_MASK | KSM_CLASS_MASK) != 0
+            // Prototype and absence entries use `slot` for metadata or a
+            // placeholder, never the index of an own data property.
+            || e.flags & (KSM_ABSENT_MASK | KSM_CLASS_MASK | KSM_ES5_PROTO) != 0
         {
             return None;
         }

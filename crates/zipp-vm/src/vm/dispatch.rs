@@ -6237,22 +6237,8 @@ impl<'p> Vm<'p> {
                     && (self.arr_props.is_empty() || !self.arr_props.has_bloom(sidx))
                 {
                     let raw_proto = self.proto_of.raw_bits(sidx);
-                    let proto_ok = if raw_proto == 0 {
-                        true
-                    } else {
-                        let fp = Value::from_bits(raw_proto);
-                        if raw_proto == self.arr_sub_proto_bits
-                            && self.heap.chain_epoch == self.arr_sub_proto_epoch
-                            && fp.is_heap()
-                            && self.heap.version_of(fp.heap_index()) == self.arr_sub_proto_ver
-                        {
-                            true
-                        } else {
-                            self.try_cache_arr_sub_proto(fp);
-                            raw_proto == self.arr_sub_proto_bits
-                                && self.heap.chain_epoch == self.arr_sub_proto_epoch
-                        }
-                    };
+                    let proto_ok = raw_proto == 0
+                        || self.try_cache_arr_sub_proto(Value::from_bits(raw_proto));
                     if proto_ok
                         && self.builtin_array_iter_pristine()
                         && self.heap.array_extend_from_array(aidx, sidx)

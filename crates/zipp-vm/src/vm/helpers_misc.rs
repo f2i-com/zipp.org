@@ -3603,22 +3603,8 @@ pub(crate) extern "win64" fn jit_array_append_spread_plain(
     if is_dense_arr {
         if vm.arr_props.is_empty() || !vm.arr_props.has_bloom(sidx) {
             let raw_proto = vm.proto_of.raw_bits(sidx);
-            let proto_ok = if raw_proto == 0 {
-                true
-            } else {
-                let fp = Value::from_bits(raw_proto);
-                if raw_proto == vm.arr_sub_proto_bits
-                    && vm.heap.chain_epoch == vm.arr_sub_proto_epoch
-                    && fp.is_heap()
-                    && vm.heap.version_of(fp.heap_index()) == vm.arr_sub_proto_ver
-                {
-                    true
-                } else {
-                    vm.try_cache_arr_sub_proto(fp);
-                    raw_proto == vm.arr_sub_proto_bits
-                        && vm.heap.chain_epoch == vm.arr_sub_proto_epoch
-                }
-            };
+            let proto_ok = raw_proto == 0
+                || vm.try_cache_arr_sub_proto(Value::from_bits(raw_proto));
             if proto_ok
                 && vm.builtin_array_iter_pristine()
                 && vm.heap.array_extend_from_array(aidx, sidx)
@@ -6913,14 +6899,17 @@ impl Vm<'_> {
     /// when it is a plain `HeapObj::Object` whose `[[Prototype]]` is
     /// `self.arr_proto`, has `<= 16` slots, does not override any of the
     /// methods served by the shared dense array stubs (`push`, `pop`,
-    /// `indexOf`, `includes`, `at`), and has no ASCII-digit own key.
+    /// `indexOf`, `includes`, `at`) or `@@iterator`, and has no ASCII-digit own key.
     ///
+    /// Return true on a valid hit or successful fill. A failed refresh can
+    /// leave a stale entry with the same identity and epoch but an old version.
     /// Native stubs guard on `proto_of[arr] == arr_sub_proto_bits`,
     /// `heap.chain_epoch == arr_sub_proto_epoch`, and
     /// `versions[fp_idx] == arr_sub_proto_ver`.
-    pub(crate) fn try_cache_arr_sub_proto(&mut self, first_proto: Value) {
+    #[inline]
+    pub(crate) fn try_cache_arr_sub_proto(&mut self, first_proto: Value) -> bool {
         if !first_proto.is_heap() {
-            return;
+            return false;
         }
         let fp_idx = first_proto.heap_index();
         let fp_ver = self.heap.version_of(fp_idx);
@@ -6929,13 +6918,13 @@ impl Vm<'_> {
             && self.arr_sub_proto_ver == fp_ver
             && self.arr_sub_proto_epoch == ce
         {
-            return;
+            return true;
         }
         if self.proto_of.get(&fp_idx).copied() != Some(Value::heap(self.arr_proto)) {
-            return;
+            return false;
         }
         let HeapObj::Object(map) = self.heap.get(fp_idx) else {
-            return;
+            return false;
         };
         if map.slot_len() > 16
             || map.pos("push").is_some()
@@ -6945,7 +6934,7 @@ impl Vm<'_> {
             || map.pos("at").is_some()
             || map.pos("@@iterator").is_some()
         {
-            return;
+            return false;
         }
         for s in 0..map.slot_len() {
             if map
@@ -6954,12 +6943,13 @@ impl Vm<'_> {
                 .first()
                 .is_some_and(u8::is_ascii_digit)
             {
-                return;
+                return false;
             }
         }
         self.arr_sub_proto_bits = first_proto.bits();
         self.arr_sub_proto_ver = fp_ver;
         self.arr_sub_proto_epoch = ce;
+        true
     }
 
     /// Settle `arr_mirror[idx]` and (for clean 1-hop `Array` subclasses)

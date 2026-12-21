@@ -25,6 +25,27 @@ fn scratch_array_is_created_after_the_branch() {
 }
 
 #[test]
+fn indexed_tables_do_not_pay_a_first_use_guard_on_every_read() {
+    let src = r#"
+        "use strict";
+        function lookup(n) {
+            const table = [];
+            for (let i = 0; i < 16; i++) table.push(i);
+            let total = 0;
+            for (let i = 0; i < n; i++) total += table[i & 15];
+            return total + table.length;
+        }
+        console.log(lookup(1024));
+    "#;
+    let code = zipp_vm::compile_to_text(src, false).unwrap();
+    assert!(code.contains("GetIndex {"), "{code}");
+    assert_eq!(code.matches("NewArray {").count(), 1, "{code}");
+    let out = zipp_vm::run(src).unwrap();
+    assert_eq!(out.error, None, "{:?}", out.errput);
+    assert_eq!(out.output, ["7696"]);
+}
+
+#[test]
 fn scratch_stack_keeps_its_identity_across_backedges_and_method_calls() {
     let out = zipp_vm::run(&format!(
         "{SCAN}{}",

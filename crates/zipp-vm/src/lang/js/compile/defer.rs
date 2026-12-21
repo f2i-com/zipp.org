@@ -151,11 +151,11 @@ pub(super) fn empty_array(fc: &mut FnCompiler<'_>, init: usize, reg: Reg) {
                 (fc.string_constants[name as usize] == "length").then_some(dst)
             }
             Instr::Move { src, dst } if src == reg && dst != reg => None,
-            Instr::GetIndex { obj, dst, .. } | Instr::CallMethod { obj, dst, .. }
-                if obj == reg && dst != reg =>
-            {
-                None
-            }
+            // Indexed lookup tables are usually populated once and read in a
+            // hot loop. Keep their allocation eager so each lookup doesn't
+            // need to branch around another NewArray.
+            Instr::GetIndex { .. } => return,
+            Instr::CallMethod { obj, dst, .. } if obj == reg && dst != reg => None,
             Instr::CallWithThis { this_v, dst, .. } if this_v == reg && dst != reg => None,
             _ => return,
         };

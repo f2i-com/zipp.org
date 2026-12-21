@@ -1,8 +1,134 @@
-//! Compile-time inlining of private non-escaping local helper `function`
-//! declarations (`lang/js/compile/inline_local.rs`).
+//! Local helper functions must preserve lexical scope, evaluation order and
+//! call-site identity regardless of whether the compiler inlines their bodies.
+
+fn assert_probe(body: &str, expected: &str) {
+    let src = format!(r#""use strict"; function probe() {{ {body} }} console.log(probe());"#);
+    let out = zipp_vm::run(&src).unwrap();
+    assert_eq!(out.error, None, "{:?}", out.errput);
+    assert_eq!(out.output, [expected]);
+}
 
 #[test]
-fn inlines_parser_helpers_with_zero_closures_and_cells() {
+fn helper_chain_beyond_inline_depth_keeps_the_last_binding() {
+    // Reaching the emitter's depth limit must leave a callable h16 in scope.
+    let mut chain = String::from("function f() {");
+    for i in 0..16 {
+        chain.push_str(&format!("function h{i}() {{ return h{}(); }}", i + 1));
+    }
+    chain.push_str("function h16() { return 42; } return h0(); } return f();");
+    assert_probe(&chain, "42");
+}
+
+#[test]
+fn sibling_helper_sees_outer_binding_inside_for_let() {
+    assert_probe(
+        r#"
+        function f() {
+            let i = 42;
+            function g() { return i; }
+            function h() {
+                for (let i = 0; i < 1; i++) { return g(); }
+            }
+            return h();
+        }
+        return f();
+        "#,
+        "42",
+    );
+}
+
+#[test]
+fn helper_for_var_stays_local_to_the_helper() {
+    assert_probe(
+        r#"
+        function f() {
+            let i = 42;
+            function h() {
+                for (var i = 0; i < 1; i++) {}
+                return i;
+            }
+            return h() + ":" + i;
+        }
+        return f();
+        "#,
+        "1:42",
+    );
+}
+
+#[test]
+fn left_operand_is_read_before_helper_mutates_it() {
+    assert_probe(
+        r#"
+        function f() {
+            let x = 1;
+            function h() { return x++; }
+            return x + h();
+        }
+        return f();
+        "#,
+        "2",
+    );
+}
+
+#[test]
+fn method_receiver_is_saved_before_helper_argument_reassigns_it() {
+    assert_probe(
+        r#"
+        function f() {
+            let x = { a: 1, m() { return this.a; } };
+            function h() { x = { a: 2 }; }
+            return x.m(h());
+        }
+        return f();
+        "#,
+        "1",
+    );
+}
+
+#[test]
+fn tagged_template_in_helper_keeps_one_template_object_across_calls() {
+    assert_probe(
+        r#"
+        function tag(t) { return t; }
+        function f() {
+            function h() { return tag`hi`; }
+            return h() === h();
+        }
+        return f();
+        "#,
+        "true",
+    );
+}
+
+#[test]
+fn pure_helpers_inline_only_with_explicit_opt_in() {
+    let src = r#"
+        "use strict";
+        function compute(base) {
+            function add(x) { return base + x; }
+            const twice = x => x * 2;
+            const adjust = function(x) { return x - 2; };
+            return adjust(twice(add(2)));
+        }
+        console.log(compute(20));
+    "#;
+    let out = zipp_vm::run(src).unwrap();
+    assert_eq!(out.error, None, "{:?}", out.errput);
+    assert_eq!(out.output, ["42"]);
+
+    let code = zipp_vm::compile_to_text(src, false).unwrap();
+    if cfg!(feature = "dev-switches") && std::env::var_os("ZIPP_INLINE_LOCAL_HELPER").is_some() {
+        for op in ["MakeClosure {", "MakeArrow {", "MakeCell {"] {
+            assert!(!code.contains(op), "unexpected {op} in bytecode:\n{code}");
+        }
+    } else {
+        assert!(code.contains("MakeClosure {"), "missing helper:\n{code}");
+        assert!(code.contains("MakeArrow {"), "missing arrow:\n{code}");
+    }
+}
+
+#[test]
+fn parser_helpers_share_the_cursor_and_tokens() {
     let src = r#"
         "use strict";
         function parse(subselects, selector, idx) {
@@ -63,16 +189,6 @@ fn inlines_parser_helpers_with_zero_closures_and_cells() {
         }
         console.log(acc);
     "#;
-    let code = zipp_vm::compile_to_text(src, false).unwrap();
-    // All four helpers in `parse` must be inlined with zero closures and zero cells.
-    assert!(
-        !code.contains("MakeClosure {"),
-        "expected no MakeClosure in compiled output:\n{code}"
-    );
-    assert!(
-        !code.contains("MakeCell {"),
-        "expected no MakeCell in compiled output:\n{code}"
-    );
     let out = zipp_vm::run(src).unwrap();
     assert_eq!(out.error, None, "{:?}", out.errput);
     assert_eq!(out.output, ["9000"]);
@@ -236,7 +352,7 @@ fn preserves_lexical_shadowing_tdz_recursion_and_escapes() {
 }
 
 #[test]
-fn inlines_const_arrow_and_fn_expr_helpers_in_arrows_and_functions() {
+fn arrow_and_function_helpers_preserve_crc_updates() {
     let src = r#"
         "use strict";
         const TABLE = new Uint32Array(256);
@@ -263,21 +379,10 @@ fn inlines_const_arrow_and_fn_expr_helpers_in_arrows_and_functions() {
         }
         console.log(acc);
     "#;
-    let code = zipp_vm::compile_to_text(src, false).unwrap();
-    // `crcUpdate` is an outer arrow itself (so 1 MakeArrow for `crcUpdate`),
-    // while `push`, `dbl`, and `mix` must ALL be inlined with zero MakeClosure
-    // and zero MakeCell!
-    assert!(
-        !code.contains("MakeClosure {"),
-        "expected no MakeClosure in compiled output:\n{code}"
-    );
-    assert!(
-        !code.contains("MakeCell {"),
-        "expected no MakeCell in compiled output:\n{code}"
-    );
     let out = zipp_vm::run(src).unwrap();
     assert_eq!(out.error, None, "{:?}", out.errput);
-    // Cross-check against ZIPP_NO_INLINE_LOCAL_HELPER behavior by direct math.
+    assert_eq!(out.output, ["2213816396"]);
+    // A mutable helper binding must produce the same checksum.
     let expected = zipp_vm::run(&src.replace("const push =", "let push =")).unwrap();
     assert_eq!(expected.error, None);
     assert_eq!(out.output, expected.output);
