@@ -9535,6 +9535,16 @@ pub(crate) extern "win64" fn jit_regexp_exec_reg(
     };
     super::builtins::builtin_stats_count(vm, recv, "exec");
     super::proxy_regexp::rxstats::count_call_direct_hit(false, true);
+    // A missing mandatory byte proves failure for every position. At
+    // lastIndex zero the stateful reset is a no-op under the own-property
+    // guard above. Keep the extra probe bounded on possible matches.
+    if let Some(byte) = re.exec_byte() {
+        if re.last_index == Value::int(0) && js.is_ascii() && js.as_bytes().len() <= 256
+            && crate::heap::regex_find_byte(byte, js.as_bytes()).is_none()
+        {
+            return Value::NULL.bits();
+        }
+    }
     // The checked integer lastIndex cannot trigger coercion or recompile
     // the matcher. Search once, including on a resumed global/sticky call.
     let flags = re.core.flag_bits;
@@ -9546,7 +9556,12 @@ pub(crate) extern "win64" fn jit_regexp_exec_reg(
         let span = if start > units {
             AsciiPlanMatch::Miss
         } else {
-            regexp_byte_search(re.core.ascii_dispatch_cached(), hay, start, flags & ITFB_STICKY != 0, true)
+            let dispatch = re.core.ascii_dispatch_cached();
+            let found = regexp_byte_search(dispatch, hay, start, flags & ITFB_STICKY != 0, true);
+            if found == AsciiPlanMatch::Miss && re.exec_byte().is_none() && units <= 256 {
+                re.remember_exec_byte(dispatch);
+            }
+            found
         };
         if span == AsciiPlanMatch::Miss {
             // The own-property guard excludes a non-writable lastIndex.

@@ -9499,6 +9499,50 @@ pub struct RegExpData {
     /// four atomic increments, and four decrements when it died.
     pub core: std::sync::Arc<RegExpCore>,
     pub last_index: Value,
+    /// Required byte for a negative ASCII exec probe, cached on the receiver
+    /// so a miss need not chase the shared core and lazy dispatch. Reset on
+    /// every change of core, including a throwing RegExp.prototype.compile.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    exec_byte: Cell<Option<u8>>,
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    fn regex_exec_hint_enabled() = "ZIPP_NO_REGEX_EXEC_HINT"
+}
+
+impl RegExpData {
+    pub(crate) fn new(core: std::sync::Arc<RegExpCore>, last_index: Value) -> Self {
+        Self {
+            core,
+            last_index,
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            exec_byte: Cell::new(None),
+        }
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(crate) fn exec_byte(&self) -> Option<u8> {
+        self.exec_byte.get()
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn remember_exec_byte(&self, dispatch: &RegExpAsciiDispatch) {
+        use RegExpAsciiPrefilter as Filter;
+        // Only copy a necessary condition of the existing ASCII prefilter.
+        // Every possible hit still goes through the full dispatch.
+        if let RegExpAsciiDispatch::Prefilter(
+            Filter::ClassBeforeByte(_, byte) | Filter::MustContainByte(byte)
+            | Filter::MustContainAnywhere(byte),
+        ) = dispatch
+        {
+            if regex_exec_hint_enabled() {
+                self.exec_byte.set(Some(*byte));
+            }
+        }
+    }
 }
 
 impl std::ops::Deref for RegExpData {

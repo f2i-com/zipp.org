@@ -3351,10 +3351,7 @@ impl<'p> Vm<'p> {
                         ));
                     }
                 }
-                let idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData {
-                    core,
-                    last_index: Value::int(0),
-                }));
+                let idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData::new(core, Value::int(0))));
                 if let Some(b) = exact_bytes {
                     self.regexp_exact_source.insert(idx, b);
                 }
@@ -3410,10 +3407,7 @@ impl<'p> Vm<'p> {
                         ));
                     }
                     let core = std::sync::Arc::clone(core);
-                    let idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData {
-                        core,
-                        last_index: Value::int(0),
-                    }));
+                    let idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData::new(core, Value::int(0))));
                     self.install_regexp_proto(idx);
                     return Ok(Value::heap(idx));
                 }
@@ -3588,10 +3582,7 @@ impl<'p> Vm<'p> {
             }
             built
         };
-        let idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData {
-            core,
-            last_index: Value::int(0),
-        }));
+        let idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData::new(core, Value::int(0))));
         // Lone-surrogate pattern: record the EXACT [[OriginalSource]] bytes in
         // the side table (the struct's `source: String` is lossy) so the
         // `source` getter / `toString` round-trip the surrogates. The heap
@@ -3623,10 +3614,7 @@ impl<'p> Vm<'p> {
             if t.pattern_bits == p.bits() && t.flags_bits == f.bits() {
                 t.uses = t.uses.saturating_add(1);
                 let want_twin = t.uses == TWIN_AFTER;
-                let data = crate::heap::RegExpData {
-                    core: t.core.clone(),
-                    last_index: Value::int(0),
-                };
+                let data = crate::heap::RegExpData::new(t.core.clone(), Value::int(0));
                 let idx = self.heap.alloc(HeapObj::RegExp(data));
                 self.install_regexp_proto(idx);
                 if want_twin {
@@ -3802,10 +3790,7 @@ impl<'p> Vm<'p> {
     fn regexp_literal_object(&mut self, func_id: u32, pat: u32, flg: u32) -> Result<Value, Thrown> {
         if let Some(Some(core)) = self.regexp_literal_entry(func_id, pat, flg) {
             let core = core.clone();
-            let idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData {
-                core,
-                last_index: Value::int(0),
-            }));
+            let idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData::new(core, Value::int(0))));
             self.install_regexp_proto(idx);
             return Ok(Value::heap(idx));
         }
@@ -3863,17 +3848,14 @@ impl<'p> Vm<'p> {
             };
             if let HeapObj::RegExp(re) = self.heap.get_mut(v) {
                 if let Some(c) = swap {
-                    re.core = c;
+                    *re = crate::heap::RegExpData::new(c, re.last_index);
                 }
                 re.last_index = Value::int(0);
             }
             return Some(v);
         }
         let core = self.regexp_literal_entry(func_id, pat, flg)?.clone()?;
-        let idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData {
-            core,
-            last_index: Value::int(0),
-        }));
+        let idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData::new(core, Value::int(0))));
         self.install_regexp_proto(idx);
         self.regexp_vehicle = idx;
         Some(idx)
@@ -3958,22 +3940,16 @@ impl<'p> Vm<'p> {
         let prev = self.regexp_lit_cache[slot].vehicle;
         let idx = if prev != 0 && prev != u32::MAX {
             if let HeapObj::RegExp(re) = self.heap.get_mut(prev) {
-                re.core = core;
+                *re = crate::heap::RegExpData::new(core, re.last_index);
                 re.last_index = Value::int(0);
                 prev
             } else {
-                let i = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData {
-                    core,
-                    last_index: Value::int(0),
-                }));
+                let i = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData::new(core, Value::int(0))));
                 self.install_regexp_proto(i);
                 i
             }
         } else {
-            let i = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData {
-                core,
-                last_index: Value::int(0),
-            }));
+            let i = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData::new(core, Value::int(0))));
             self.install_regexp_proto(i);
             i
         };

@@ -2711,7 +2711,7 @@ impl<'p> Vm<'p> {
                 // Move any exact lone-surrogate source along with the core.
                 let exact = self.regexp_exact_source.remove(&built.heap_index());
                 if let HeapObj::RegExp(re) = self.heap.get_mut(this.heap_index()) {
-                    re.core = core;
+                    *re = crate::heap::RegExpData::new(core, re.last_index);
                 }
                 // Move the exact-source entry onto the receiver — or clear a
                 // stale one when the new pattern is well-formed.
@@ -6060,10 +6060,7 @@ impl<'p> Vm<'p> {
                     HeapObj::RegExp(re) => re.core.clone(),
                     _ => unreachable!("as_regexp checked the tag"),
                 };
-                let matcher_idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData {
-                    core,
-                    last_index: Value::num(li as f64),
-                }));
+                let matcher_idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData::new(core, Value::num(li as f64))));
                 if !self.regexp_exact_source.is_empty() {
                     if let Some(b) = self.regexp_exact_source.get(&re_idx).cloned() {
                         self.regexp_exact_source.insert(matcher_idx, b);

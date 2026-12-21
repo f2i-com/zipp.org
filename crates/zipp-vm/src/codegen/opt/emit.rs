@@ -89,6 +89,11 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// Wait until after a property comparison to load its keyed successor.
+    fn paired_keyed_load() = "ZIPP_NO_OPT_QUERY_LOAD"
+}
+
+env_off_switch! {
     /// Repeat a class check on every incoming edge of a shared join.
     fn class_guard_edge_enabled() = "ZIPP_NO_OPT_CLASS_GUARD_EDGE"
 }
@@ -306,14 +311,22 @@ env_off_switch! {
     fn slot_carry_enabled() = "ZIPP_NO_OPT_SLOT_CARRY"
 }
 
+env_off_switch! {
+    /// Rebuild the tagged integer even on repeated matches.
+    fn raw_slot_carry_enabled() = "ZIPP_NO_OPT_RAW_SLOT_CARRY"
+}
+
 /// One loop-local fact: the integer last matched by a nested field of
-/// an invariant parameter. Keep only the boxed integer, never a heap pointer.
+/// an invariant parameter. Never carry a heap pointer.
 #[derive(Clone, Copy)]
 struct SlotCarry {
     cmp: V,
     owner_slot: u32,
     value_slot: u32,
     off: i32,
+    // The raw cache zero-extends all 32 bits. Its empty qword (-1) is
+    // distinct even from the int32 value -1 (0x00000000ffffffff).
+    empty: i32,
 }
 
 impl SlotCarry {
@@ -348,7 +361,8 @@ impl SlotCarry {
             {
                 return None;
             }
-            Some(Self { cmp, owner_slot, value_slot, off })
+            let empty = if raw_slot_carry_enabled() && slot_carry_miss_enabled() { -1 } else { 0 };
+            Some(Self { cmp, owner_slot, value_slot, off, empty })
         })
     }
 
@@ -506,11 +520,21 @@ struct Em<'a> {
     poly_slow_done: Option<DynamicLabel>,
     /// Forward edges passing eax = validated shape and r10 = own values.
     keyed_edges: Vec<(V, DynamicLabel)>,
+    /// A subset can pass the next value itself in r10. Keep these separate
+    /// from ordinary edges to the same read, which still need the slot load.
+    paired_reads: Vec<PairedRead>,
     /// Step 51A: `(preheader_block, Vec<(ta_slot, obj_v)>)` for pure single-preheader
     /// natural loops whose `TypedArray` records are validated/pinned once before entry.
     ta_hoist_preheaders: Vec<(usize, Vec<(u8, V)>)>,
     /// Step 51A: per-SSA-value flag marking `Op::GetIndex` inside a pinned TA loop.
     ta_pinned_insts: Vec<bool>,
+}
+
+struct PairedRead {
+    first: V,
+    second: V,
+    loaded: DynamicLabel,
+    slots: Vec<(u32, u32)>,
 }
 
 enum ColdTask {
@@ -1036,7 +1060,7 @@ impl Em<'_> {
     /// GetPropPoly leaves the shape in eax and the values base in r10, unless
     /// it served an absent property or spilled its result through r10.
     /// compare_primitive_const uses rcx. The bypass has no edge moves.
-    fn keyed_edge(&mut self, gp: V, from: usize, to: usize) -> Option<DynamicLabel> {
+    fn keyed_target(&self, gp: V, from: usize, to: usize) -> Option<V> {
         if self.stress || to <= from || !reuse_keyed_shape()
             || self.d3_can_ret.is_some_and(|live| !live[to])
             || !matches!(self.a.loc[gp as usize], Loc::Gpr(_))
@@ -1059,6 +1083,52 @@ impl Em<'_> {
             })
         {
             return None;
+        }
+        Some(v)
+    }
+
+    /// On a threaded edge, both loads are known own data on the same object.
+    /// Issue them together so the next iteration's receiver is available
+    /// without another shape dispatch. An arm can represent several shapes,
+    /// which must *all* agree on the second slot. Limit speculative loads to
+    /// nearby fields and small dispatches with room for short branches.
+    fn plan_paired_read(&mut self, first: V, from: usize, to: usize) {
+        let Some(second) = self.keyed_target(first, from, to) else { return };
+        if !paired_keyed_load() {
+            return;
+        }
+        let insts = &self.f.insts;
+        let Op::GetPropPoly { ways, .. } = &insts[first as usize].op else { return };
+        let Op::GetIndex { keyed: Some(kg), .. } = &insts[second as usize].op else { return };
+        let mut slots = Vec::new();
+        for &(shape, slot) in ways {
+            let Some(&(_, next)) = kg.ways.iter().find(|&&(s, _)| s == shape) else { return };
+            if next == crate::codegen::SHAPE_PAIR_ABSENT_SLOT || slot.abs_diff(next) > 7 {
+                return;
+            }
+            if let Some(&(_, previous)) = slots.iter().find(|&&(s, _)| s == slot) {
+                if previous != next {
+                    return;
+                }
+            } else {
+                if slots.len() == 3 {
+                    return;
+                }
+                slots.push((slot, next));
+            }
+        }
+        let loaded = self.paired_reads.iter().find(|p| p.second == second)
+            .map(|p| p.loaded).unwrap_or_else(|| self.ops.new_dynamic_label());
+        if super::ir_wanted(self.f.func_id) {
+            eprintln!("[opt-paired-read] fn{} v{first} -> v{second} {slots:?}", self.f.func_id);
+        }
+        self.paired_reads.push(PairedRead { first, second, loaded, slots });
+    }
+
+    fn keyed_edge(&mut self, gp: V, from: usize, to: usize) -> Option<DynamicLabel> {
+        let v = self.keyed_target(gp, from, to)?;
+        if let Some(pair) = self.paired_reads.iter().find(|p| p.first == gp && p.second == v) {
+            return Some(pair.loaded);
         }
         if let Some(&(_, label)) = self.keyed_edges.iter().find(|&&(u, _)| u == v) {
             return Some(label);
@@ -8746,6 +8816,12 @@ impl Em<'_> {
                     } else {
                         dynasm!(self.ops ; => arm);
                         self.emit_load_slot_disp(d, R10, 8 * slot as i32);
+                        if let Some(pair) = self.paired_reads.iter().find(|p| p.first == v) {
+                            // The comparison only uses rcx and the allocated
+                            // result register. Neither aliases scratch r10.
+                            let &(_, next) = pair.slots.iter().find(|&&(s, _)| s == slot).unwrap();
+                            self.emit_load_slot_disp(R10, R10, 8 * next as i32);
+                        }
                     }
                     if k + 1 < slot_arms.len() {
                         dynasm!(self.ops ; jmp => done);
@@ -9621,7 +9697,11 @@ impl Em<'_> {
                         let last = arms.len() - 1;
                         arms.swap(common, last);
                     }
-                    let loaded = self.ops.new_dynamic_label();
+                    // A paired edge joins after the load but before the
+                    // uninitialized check. All other paths re-read normally,
+                    // including after a callback, accessor or shape miss.
+                    let loaded = self.paired_reads.iter().find(|p| p.second == v)
+                        .map(|p| p.loaded).unwrap_or_else(|| self.ops.new_dynamic_label());
                     for (idx, &(slot, arm)) in arms.iter().enumerate() {
                         let last = idx + 1 == arms.len();
                         if let Some(label) = known.filter(|_| last) {
@@ -12969,7 +13049,7 @@ impl Em<'_> {
 
     fn clear_slot_carry(&mut self) {
         if let Some(plan) = self.slot_carry {
-            dynasm!(self.ops ; mov QWORD [rsp + plan.off], 0);
+            dynasm!(self.ops ; mov QWORD [rsp + plan.off], plan.empty);
         }
     }
 
@@ -18243,8 +18323,12 @@ impl Em<'_> {
                 {
                     self.d3_cur_commit_tail =
                         self.d3_commit_tail.is_some_and(|ct| ct[v as usize]);
-                    if let Some((gp1, _, _, slow_done)) = poly_thread {
+                    if let Some((gp1, tb, fb, slow_done)) = poly_thread {
                         if v == gp1 {
+                            // The other branch must not need the values base.
+                            if let Some(to) = tb.xor(fb) {
+                                self.plan_paired_read(gp1, bi, to);
+                            }
                             self.poly_slow_done = Some(slow_done);
                         }
                     }
@@ -18501,12 +18585,29 @@ impl Em<'_> {
                             // A matching tagged integer needs just one memory
                             // comparison. A double (including -0) can also
                             // match. Other tags are NaNs, hence unordered.
+                            let carry = self.slot_carry.filter(|p| p.cmp == c);
+                            dynasm!(self.ops ; mov eax, Rd(int));
+                            if let Some(plan) = carry.filter(|p| p.empty == -1) {
+                                // A proven match or mismatch needs only the
+                                // integer payload. Box it for the field read
+                                // only when no previous match is valid.
+                                dynasm!(self.ops
+                                    ; mov r10, [rsp + plan.off]
+                                    ; cmp r10, rax
+                                    ; je => equal
+                                    ; test r10, r10
+                                    ; jns => unequal
+                                    ; mov [rsp + plan.off], rax
+                                );
+                                if super::ir_wanted(f.func_id) {
+                                    eprintln!("[opt-raw-slot-carry] fn{} b{bi} slot {slot}", f.func_id);
+                                }
+                            }
                             dynasm!(self.ops
-                                ; mov eax, Rd(int)
                                 ; mov r10, QWORD TAG_INT as i64
                                 ; or r10, rax
                             );
-                            if let Some(plan) = self.slot_carry.filter(|p| p.cmp == c) {
+                            if let Some(plan) = carry.filter(|p| p.empty == 0) {
                                 // A miss clears the speculative write at the
                                 // fallback block's entry. A hit keeps it live.
                                 if slot_carry_miss_enabled() {
@@ -21152,7 +21253,7 @@ pub(crate) fn emit(
     }
     emit_sub_rsp(&mut ops, frame);
     if let Some(plan) = slot_carry {
-        dynasm!(ops ; mov QWORD [rsp + plan.off], 0);
+        dynasm!(ops ; mov QWORD [rsp + plan.off], plan.empty);
     }
     for (k, &x) in xmm_saves.iter().enumerate() {
         let off = OUT_AREA + 16 * k as i32;
@@ -21336,6 +21437,7 @@ pub(crate) fn emit(
         d3_undo_base: 0,
         poly_slow_done: None,
         keyed_edges: Vec::new(),
+        paired_reads: Vec::new(),
         ta_hoist_preheaders,
         ta_pinned_insts,
     };
@@ -22207,6 +22309,7 @@ pub(crate) fn emit(
             d3_undo_base,
             poly_slow_done: None,
             keyed_edges: Vec::new(),
+            paired_reads: Vec::new(),
             ta_hoist_preheaders: d3_ta_hoist_preheaders,
             ta_pinned_insts: d3_ta_pinned_insts,
         };
