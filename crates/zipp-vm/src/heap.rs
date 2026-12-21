@@ -3520,7 +3520,7 @@ pub(crate) fn small_cons_concat_enabled() -> bool {
 }
 
 env_off_switch! {
-    /// Extend an existing string field rope before probing packed ASCII data.
+    /// Handle field appends past the packed ASCII limit before the generic concat path.
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     fn field_rope_append_enabled() = "ZIPP_NO_FIELD_ROPE_APPEND"
 }
@@ -24121,29 +24121,40 @@ impl Heap {
     pub(crate) fn try_concat_field_strings(&mut self, left: u32, right: u32) -> Option<u32> {
         let small_cons = small_cons_concat_enabled();
         if small_cons && field_rope_append_enabled() {
-            // A rope has no packed prefix. Read its length directly and keep
-            // both children immutable, including when they share a subtree.
-            if let HeapObj::Cons { len, .. } = *self.get_for_ic(left) {
-                if len != 0 {
-                    let suffix = if right < INTERN_EMPTY {
-                        1 // pinned ASCII
-                    } else {
-                        match self.get_for_ic(right) {
-                            HeapObj::Str(s) => s.units(),
-                            HeapObj::Cons { len, .. } => *len,
-                            _ => return None,
-                        }
-                    };
-                    if suffix == 0 {
-                        return Some(left);
-                    }
-                    let total = len.checked_add(suffix)?;
-                    if total > crate::vm::MAX_STRING_UNITS {
-                        return None;
-                    }
+            // For field appends the flat-string limit is STR_INLINE_CAP
+            // regardless of the suffix length. Decide whether to create a
+            // rope from the same length reads as extending an existing one.
+            let (len, rope, ascii) = match self.get_for_ic(left) {
+                HeapObj::Cons { len, .. } => (*len, true, false),
+                HeapObj::Str(s) => (s.units(), false, s.is_ascii()),
+                _ => return None,
+            };
+            let (suffix, suffix_rope, suffix_ascii) = if right < INTERN_EMPTY {
+                (1, false, true) // pinned ASCII
+            } else {
+                match self.get_for_ic(right) {
+                    HeapObj::Str(s) => (s.units(), false, s.is_ascii()),
+                    HeapObj::Cons { len, .. } => (*len, true, false),
+                    _ => return None,
+                }
+            };
+            if len != 0 && suffix != 0 {
+                let total = len.checked_add(suffix)?;
+                if total > crate::vm::MAX_STRING_UNITS {
+                    return None;
+                }
+                if rope || suffix_rope || total > STR_INLINE_CAP {
                     return Some(self.alloc_cons(left, right, total));
                 }
+                // Two flat ASCII strings have one byte per UTF-16 unit.
+                // Skip the packed probe and the generic concat's second
+                // dispatch. Keep the allocator out of the rope path's frame.
+                #[cfg(target_pointer_width = "64")]
+                if total > 8 && ascii && suffix_ascii && concat_inline_inplace_enabled() {
+                    return Some(self.alloc_concat_inline_settled_ool(left, right, total));
+                }
             }
+            // The generic empty-side path freezes a shared flat result.
         }
         self.concat_field_fallback(left, right, small_cons)
     }
@@ -25484,6 +25495,49 @@ mod tests {
             u64::MAX,
             "MAX is a permanent fail-closed dirty state"
         );
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn field_concat_token_boundaries_preserve_both_inputs() {
+        let mut heap = Heap::new();
+        let text = b"abc\0def ghi jkl mno pqr\0 end";
+        for total in [8, 9, 22, 23, 24, text.len()] {
+            for cut in 1..total {
+                let left = heap.alloc_js(JsStr::from_ascii_slice(&text[..cut]));
+                let right = heap.alloc_js(JsStr::from_ascii_slice(&text[cut..total]));
+                let joined = heap.try_concat_field_strings(left, right).unwrap();
+                assert_eq!(heap.str_units(joined), Some(total));
+                if small_cons_concat_enabled() {
+                    assert_eq!(matches!(heap.get(joined), HeapObj::Cons { .. }), total > STR_INLINE_CAP);
+                }
+                let mut bytes = Vec::new();
+                heap.write_wtf8(joined, &mut bytes);
+                assert_eq!(bytes, &text[..total]);
+                assert!(matches!(heap.get(left), HeapObj::Str(s) if s.as_bytes() == &text[..cut]));
+                assert!(matches!(heap.get(right), HeapObj::Str(s) if s.as_bytes() == &text[cut..total]));
+            }
+        }
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn field_concat_distinguishes_byte_and_utf16_limits() {
+        let mut heap = Heap::new();
+        // Both strings fit in 23 UTF-16 units together but exceed 23 bytes.
+        let word = heap.alloc_str("界界界界界界".into());
+        let ascii = heap.alloc_str("abcdefghi".into());
+        for (left, right, expected) in [
+            (word, ascii, "界界界界界界abcdefghi"),
+            (ascii, word, "abcdefghi界界界界界界"),
+            (word, word, "界界界界界界界界界界界界"),
+        ] {
+            let joined = heap.try_concat_field_strings(left, right).unwrap();
+            assert_eq!(heap.str_units(joined), Some(expected.encode_utf16().count()));
+            assert!(matches!(heap.get(joined), HeapObj::Str(s) if s.as_bytes() == expected.as_bytes()));
+        }
+        let unchanged = heap.try_concat_field_strings(ascii, INTERN_EMPTY).unwrap();
+        assert!(unchanged != ascii || matches!(heap.get(ascii), HeapObj::Str(s) if s.frozen()));
     }
 
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
