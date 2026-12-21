@@ -779,7 +779,7 @@ impl<'p> Vm<'p> {
             }
             "random_bytes" => {
                 let n = (self.to_number_coerce(a_v)? as usize).min(1 << 20);
-                let bytes = csprng_bytes(n);
+                let bytes = csprng_bytes(n)?;
                 Ok(self.alloc_str(bytes_to_js_bstr(&bytes)))
             }
             "aes_encrypt" | "aes_decrypt" => {
@@ -2048,11 +2048,27 @@ fn pbkdf2_hmac_sha256(pw: &[u8], salt: &[u8], iters: u32, dk_len: usize) -> Vec<
     out
 }
 
+// PHP apps get a fresh WebAssembly instance per request. Source bytes
+// directly from the embedding host's Web Crypto implementation.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn csprng_bytes(len: usize) -> Result<Vec<u8>, Thrown> {
+    let mut bytes = vec![0; len];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| Thrown("RandomException: System randomness unavailable".into()))?;
+    Ok(bytes)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn csprng_bytes(len: usize) -> Result<Vec<u8>, Thrown> {
+    Ok(native_bytes(len))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 /// Cryptographic random bytes seeded from OS entropy (zero `unsafe`, zero extra deps):
 /// draws 256 bits from `std::collections::hash_map::RandomState` (which invokes
 /// BCryptGenRandom on Windows and getrandom/urandom on Unix) + monotonic counter,
 /// expanded via SHA-256 CTR.
-fn csprng_bytes(len: usize) -> Vec<u8> {
+fn native_bytes(len: usize) -> Vec<u8> {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
