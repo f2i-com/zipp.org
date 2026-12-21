@@ -616,18 +616,28 @@ fn lane_setter_never_schedules() {
 /// method inline itself must still engage.
 #[test]
 fn lane_off_switch_never_plans() {
-    let stderr = jitlog_stderr(
-        "lane_parity_polymorphic_area_cycle",
-        &[("ZIPP_NO_MI_LANE", "1"), ("ZIPP_JIT_THRESHOLD", "1")],
-    );
-    assert!(
-        !stderr.contains("LANE ("),
-        "off-switch still planned mi lanes:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("INLINE method"),
-        "the off-switch also disabled the method inline itself:\n{stderr}"
-    );
+    // Compile a simple method immediately. The four super.area() overrides
+    // need two trips per receiver to populate their super lookup caches.
+    for (filter, threshold, arms) in [
+        ("lane_parity_imm_lhs_sub_narrow", "1", 1),
+        ("lane_parity_polymorphic_area_cycle", "8", 4),
+    ] {
+        let hot = ("ZIPP_JIT_THRESHOLD", threshold);
+        let enabled = jitlog_stderr(filter, &[hot]);
+        assert!(
+            enabled.matches("method LANE (ops=").count() >= arms,
+            "{filter}: expected {arms} typed method arms with the lane enabled:\n{enabled}"
+        );
+        let stderr = jitlog_stderr(filter, &[hot, ("ZIPP_NO_MI_LANE", "1")]);
+        assert!(
+            !stderr.contains("LANE ("),
+            "{filter}: off-switch still planned mi lanes:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("INLINE method arms={arms} ")),
+            "{filter}: off-switch did not preserve all {arms} method arms:\n{stderr}"
+        );
+    }
 }
 
 /// Re-run the whole `lane_parity_` matrix with the lane off, the mi inline off,

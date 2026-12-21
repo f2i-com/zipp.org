@@ -144,7 +144,9 @@ fn computed_parity_effectful_prefix_is_not_replayed() {
         function b(x) { return ((x ^ 0x55aa) + 9) | 0; }
         const ops = [a, b];
         function hot(key, n) {
-          const sink = [];
+          // Keep allocation outside the loop. A deferred [] introduces a
+          // branch before push, so receiver planning would decline first.
+          const sink = new Array();
           let s = 1;
           for (let i = 0; i < n; i++) {
             const chosen = ops;

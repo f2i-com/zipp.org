@@ -6552,6 +6552,14 @@ impl Jit {
                     if !inlined_callees.is_empty() {
                         self.opt_inlined_callees.insert(func_id, inlined_callees);
                     }
+                    // As in Tier C, legacy f.arguments and f.caller walk the
+                    // live frame stack. Tiering up must not make the body
+                    // reachable through a frame-free dynamic call or apply.
+                    if proto_reads_legacy_fn_props(proto) {
+                        self.clear_cross_entry(func_id);
+                        self.opt_non_d3.insert(func_id);
+                        return;
+                    }
                     self.set_cross_entry(
                         func_id,
                         proto,

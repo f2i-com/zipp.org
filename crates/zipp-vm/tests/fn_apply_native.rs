@@ -174,6 +174,24 @@ fn fn_apply_native_answers_as_node() {
     );
 }
 
+// Warm up on arithmetic alone. The first legacy read happens only after
+// tier-up, when a direct call could otherwise skip the activation.
+#[test]
+fn direct_call_keeps_legacy_arguments_after_tier_up() {
+    let src = r#"
+        function inspect(a, b) {
+            if (a === 42) {
+                return inspect.arguments.length + ":" + inspect.arguments[0] + ":" + inspect.arguments[1];
+            }
+            return a + b;
+        }
+        let result;
+        for (let i = 0; i < 400; i++) result = inspect(i === 399 ? 42 : 1, 2);
+        console.log(result, inspect.arguments);
+    "#;
+    assert_eq!(run_ok(src), ["2:42:2 null"]);
+}
+
 #[test]
 fn fn_apply_native_all_modes_answer_identically() {
     let exe = std::env::current_exe().expect("test exe path");
