@@ -25521,6 +25521,54 @@ mod tests {
 
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     #[test]
+    fn field_concat_reuses_nonleaf_slots_and_preserves_packing() {
+        if !small_cons_concat_enabled() {
+            return;
+        }
+        for nursery in [false, true] {
+            let mut heap = Heap::new();
+            heap.set_nursery(nursery);
+            let prefix = heap.alloc_str("x".repeat(STR_INLINE_CAP));
+            let spare = heap.alloc_str("recycle".to_string());
+            if nursery {
+                heap.young_reset();
+            }
+            heap.free_slot(spare);
+            let version = heap.version_of(spare);
+            heap.gc_threshold = heap.live + 1;
+            heap.set_gc_requested(false);
+            let suffix = u32::from(b'y');
+            let mut head = heap.try_concat_field_strings(prefix, suffix).unwrap();
+            assert!(heap.gc_requested);
+            assert_eq!(head, spare);
+            assert_ne!(heap.version_of(head), version);
+            assert_eq!(heap.hot_mirror[head as usize], HotMirror::CLEAR);
+            if nursery {
+                assert_eq!(heap.young, [head]);
+                assert_eq!(heap.gen[head as usize], GEN_YOUNG);
+            }
+            let shared = head;
+            for _ in STR_INLINE_CAP + 1..768 {
+                head = heap.try_concat_field_strings(head, suffix).unwrap();
+            }
+            let mut depth = 0;
+            let mut cursor = head;
+            while let HeapObj::Cons { left, .. } = *heap.get(cursor) {
+                cursor = left;
+                depth += 1;
+            }
+            assert!(depth < 64, "packing was bypassed, retained {depth} nodes");
+            for (idx, len) in [(shared, STR_INLINE_CAP + 1), (head, 768)] {
+                let mut bytes = Vec::new();
+                heap.write_wtf8(idx, &mut bytes);
+                assert_eq!(&bytes[..STR_INLINE_CAP], vec![b'x'; STR_INLINE_CAP]);
+                assert_eq!(&bytes[STR_INLINE_CAP..], vec![b'y'; len - STR_INLINE_CAP]);
+            }
+        }
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
     fn field_concat_token_boundaries_preserve_both_inputs() {
         let mut heap = Heap::new();
         let text = b"abc\0def ghi jkl mno pqr\0 end";
