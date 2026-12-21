@@ -12,6 +12,10 @@ can be ahead on every one of them and several times behind here.
 | `defuddle` | defuddle 0.19.6 (over linkedom) | finds the article in the page and writes it as Markdown |
 | `webforai` | webforai 5.1.0 | converts the page to Markdown through its own parser |
 
+The separate [selector reuse experiment](selector-reuse/README.md) compares
+parsed selectors and compiled predicates in isolated copies of LinkeDOM.
+It is opt-in and excluded from the published application benchmark.
+
 ## Windows release comparison
 
 On 15 December 2026, v0.0.50 reduced warm-call time from v0.0.49 by
