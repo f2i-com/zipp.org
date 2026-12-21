@@ -3553,6 +3553,12 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// Compare direct construction with filling an initially empty side table.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn direct_side_table_enabled() = "ZIPP_NO_DIRECT_SIDE_TABLE"
+}
+
+env_off_switch! {
     /// Use the general slab copy even for a small literal and two borrowed plans.
     #[cfg(not(feature = "safe-sandbox"))]
     fn small_spread_enabled() = "ZIPP_NO_SMALL_SPREAD"
@@ -5365,10 +5371,11 @@ impl ObjMap {
     }
 
     pub fn new() -> ObjMap {
-        ObjMap {
-            keys: PropKeys::default(),
-            vals: ValStore::Vec(Vec::new()),
-            attrs: if attrs_elide_enabled() {
+        Self::with_columns(
+            crate::shape::EMPTY,
+            PropKeys::default(),
+            ValStore::Vec(Vec::new()),
+            if attrs_elide_enabled() {
                 PropAttrs::AllData {
                     len: 0,
                     flags: PropAttrs::DEFAULT_FLAGS,
@@ -5376,6 +5383,17 @@ impl ObjMap {
             } else {
                 PropAttrs::Mixed(Vec::new())
             },
+        )
+    }
+
+    /// Initialize the three columns together. Replacing the empty columns
+    /// separately forces drop checks and a temporary map on the hot path.
+    #[inline(always)]
+    fn with_columns(shape: u32, keys: PropKeys, vals: ValStore, attrs: PropAttrs) -> ObjMap {
+        ObjMap {
+            keys,
+            vals,
+            attrs,
             class: None,
             extensible: true,
             is_ctor: false,
@@ -5387,7 +5405,7 @@ impl ObjMap {
             has_element_key: false,
             extra_flags: 0,
             class_proto: false,
-            shape: crate::shape::EMPTY,
+            shape,
             key_bytes: 0,
         }
     }
@@ -17006,8 +17024,7 @@ impl Heap {
         unsafe {
             *std::ptr::with_exposed_provenance_mut::<Value>(base) = val;
         }
-        let mut m = ObjMap::new_side_table();
-        m.keys = PropKeys::Planned {
+        let keys = PropKeys::Planned {
             all: if borrow {
                 unsafe { PlanHandle::borrowed(plan) }
             } else {
@@ -17015,18 +17032,25 @@ impl Heap {
             },
             visible_len: 1,
         };
-        m.vals = ValStore::Slab {
+        let vals = ValStore::Slab {
             base,
             owner_and_len: owner_addr | 1,
         };
-        if attrs_elide_enabled() {
-            m.attrs = PropAttrs::AllData {
+        let attrs = if attrs_elide_enabled() {
+            PropAttrs::AllData {
                 len: 1,
                 flags: PropAttrs::DEFAULT_FLAGS,
-            };
+            }
         } else {
-            m.attrs = PropAttrs::Mixed(vec![PropAttr::data()]);
+            PropAttrs::Mixed(vec![PropAttr::data()])
+        };
+        if direct_side_table_enabled() {
+            return ObjMap::with_columns(crate::shape::DICT, keys, vals, attrs);
         }
+        let mut m = ObjMap::new_side_table();
+        m.keys = keys;
+        m.vals = vals;
+        m.attrs = attrs;
         m
     }
 
