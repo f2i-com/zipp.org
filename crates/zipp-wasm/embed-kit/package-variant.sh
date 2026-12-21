@@ -40,6 +40,9 @@ cmp "$tested" "$glue/zipp_wasm_bg.wasm"
 
 node --input-type=module --check < "$glue/zipp_wasm.js"
 node tests/node/check-wasm-memory.cjs "$glue/zipp_wasm_bg.wasm"
+if [[ "$variant" == javascript-php ]]; then
+  node tests/node/php-record-ids.mjs "$glue"
+fi
 # A mutually stale glue and module can run while silently missing an API
 # the tagged source added; pin the generated type surfaces too.
 grep -Fq 'getGlobalsFingerprint(indices: any): any;' "$glue/zipp_wasm.d.ts"

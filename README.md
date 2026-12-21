@@ -212,9 +212,10 @@ For Python, load a `-python` engine and pass `{ language: "python" }` to
 `zipp-0.0.51-javascript-php.wasm` (`PhpApp` SAPI + `PDO`/`mysqli`) or
 `zipp-0.0.51-javascript-rust.wasm` (Axum/SQLx worker-boot) and attach host
 capabilities through composable `addAppBridge(namespace, bridge)` plugins (for
-example XDB SQLite), sharing the guest VM's instruction budget without expanding
-the audited 51-function WASM import surface. Then grant only what the program
-needs, one permission at a time:
+example XDB SQLite). These plugins share the guest VM's instruction budget.
+The PHP engine also uses the host's Web Crypto `getRandomValues` for
+[`random_bytes()`](docs/PHP.md#feature-flag--sandbox-isolation).
+Grant only the permissions the program needs.
 
 ```js
 const sandbox = await zipp.createSandbox({

@@ -87,6 +87,12 @@ On Windows x86-64 (`--release`, vs local native PHP 8.4.15, 100% byte-for-byte p
 
 The CLI loads `zipp-lang-php` dynamically. Embedders select the `php` feature on `zipp-vm` or `zipp-wasm`. Under `safe-sandbox` and `wasm32`, native host filesystem and process environment access are compiled out and replaced by the caller-supplied virtual filesystem (`PhpProgramConfig::vfs`) and host-owned SQL bridges (`addAppBridge("sql", ...)` for `PDO`/`mysqli`). Try live PHP 8.x examples in the [browser playground](https://www.zipp.org/playground/) or full-stack **FormLogic** PHP 8 + SQLite 3 apps running inside **SoftN** browser containers at [zipp.org/container-demo/](https://www.zipp.org/container-demo/).
 
+In the PHP WebAssembly engine, `random_bytes()` uses the host's
+`globalThis.crypto.getRandomValues`. This lets applications generate distinct
+record IDs even when every request starts in a fresh Wasm instance. If the
+host cannot supply randomness, the call raises an error. Embedders should
+provide Web Crypto in each worker that handles PHP requests.
+
 ## Validation
 
 ```sh
