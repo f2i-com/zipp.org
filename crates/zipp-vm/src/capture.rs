@@ -1861,8 +1861,8 @@ pub fn late_box_names(
 /// made: the binding never changes, so every copy reads what the shared cell
 /// would have, and a call that makes no closure makes no cell. Declarations,
 /// classes and object accessors capture through other paths, so a name they
-/// capture is left out; so is everything when `params` is not simple (a
-/// default could capture a parameter not yet bound) or the body has a
+/// capture is left out. Non-simple parameters have a narrower check below
+/// (a default could capture a parameter not yet bound). Reject a body with a
 /// `with`. The caller leaves out scripts, generators, async functions and
 /// bodies that direct-eval or name `arguments`, as for `late_box_names`.
 #[inline(never)]
@@ -1873,8 +1873,12 @@ pub fn copy_box_names(
     captured: &HashSet<String>,
     deferred_fns: &[(u32, u32)],
 ) -> HashSet<String> {
-    if !params_ast.is_some_and(|p| p.simple) || body.len() > 512 || captured.is_empty() {
+    if body.len() > 512 || captured.is_empty() {
         return HashSet::default();
+    }
+    let Some(pa) = params_ast else { return HashSet::default() };
+    if !pa.simple {
+        return object_param_copies(pa, body, captured);
     }
     let mut targets: Vec<&str> = Vec::new();
     for p in params {
@@ -2004,6 +2008,44 @@ pub fn copy_box_names(
             return HashSet::default();
         }
     }
+    scan.into_remaining()
+}
+
+env_off_switch! {
+    fn object_param_copies_enabled() = "ZIPP_NO_OBJECT_PARAM_COPIES"
+}
+
+/// A flat object parameter with fixed keys runs no initializer or computed
+/// expression in the parameter scope. Property getters still run in order
+/// during binding. Only a later closure in the body can see the local, so
+/// an unwritten binding can use the same capture path as a simple parameter.
+#[inline(never)]
+fn object_param_copies(pa: &Params, body: &[Stmt], captured: &HashSet<String>) -> HashSet<String> {
+    if !object_param_copies_enabled() || !pre_capture_val_upval_enabled() {
+        return HashSet::default();
+    }
+    let mut targets: Vec<&str> = Vec::new();
+    for item in &pa.items {
+        match item {
+            Pattern::Ident(_) => {}
+            Pattern::Object { props, rest: None } => {
+                for prop in props {
+                    let (PropKey::Ident(_), Pattern::Ident(name)) = (&prop.key, &prop.value) else {
+                        return HashSet::default();
+                    };
+                    if captured.contains(&**name) {
+                        targets.push(name);
+                    }
+                }
+            }
+            _ => return HashSet::default(),
+        }
+    }
+    if targets.is_empty() {
+        return HashSet::default();
+    }
+    let mut scan = WriteScan::new(&targets);
+    scan.stmts(body);
     scan.into_remaining()
 }
 

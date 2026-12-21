@@ -1,6 +1,6 @@
-//! Delay private, rarely referenced function declarations until the first
-//! use. Keep the cache in the ordinary binding, so deoptimization,
-//! re-entry and the interpreter all see the same per-activation value.
+//! Delay allocation of private helpers and scratch arrays until first use.
+//! Keep the value in the ordinary binding so deoptimization, re-entry and
+//! the interpreter all see the same per-activation value.
 use super::*;
 use std::cell::Cell;
 
@@ -68,6 +68,138 @@ fn target(i: &mut Instr) -> Option<&mut u32> {
         | Instr::JumpIfNotLe { target, .. } => Some(target),
         _ => None,
     }
+}
+
+/// Each old instruction maps to the first instruction of its replacement,
+/// including any first-use guard. Only original branches need relocation.
+fn install(fc: &mut FnCompiler<'_>, mut code: Vec<Instr>, mut map: Vec<u32>) {
+    map.push(code.len() as u32);
+    for (ins, &at) in fc.code.iter_mut().zip(&map) {
+        if let Some(t) = target(ins) {
+            *target(&mut code[at as usize]).unwrap() = map[*t as usize];
+        }
+    }
+    for (lo, hi, _) in &mut fc.call_sites {
+        *lo = map[*lo as usize];
+        *hi = map[*hi as usize];
+    }
+    fc.code = code;
+}
+
+env_off_switch! {
+    fn defer_empty_arrays() = "ZIPP_NO_DEFER_EMPTY_ARRAY"
+}
+
+/// A private scratch stack often stays empty for the entire parse. Until
+/// the first ordinary use, its own length is necessarily zero, even if
+/// Array.prototype has been modified. Keep the real array after that use:
+/// a method can leak its receiver or mutate the array through an alias.
+pub(super) fn empty_array(fc: &mut FnCompiler<'_>, init: usize, reg: Reg) {
+    if !fc.cx.in_strict
+        || fc.is_script
+        || fc.box_all_locals
+        || fc.in_generator
+        || fc.in_async
+        || fc.uses_arguments
+        || fc.arguments_lengths
+        || !fc.eval_sites.is_empty()
+        || !fc.eval_calls.is_empty()
+        || !fc.typeof_alias_defs.is_empty()
+        || fc.spill_reg.is_some()
+        || fc.spill_new_at.is_some()
+        || fc.code.len() > 8192
+        || fc.cell_regs.contains(&reg)
+        || fc.val_capture_regs.contains(&reg)
+        || !defer_empty_arrays()
+    {
+        return;
+    }
+    let mut sites = Vec::new();
+    let mut lengths = 0;
+    let mut branched = false;
+    for (ip, mut ins) in fc.code.iter().copied().enumerate() {
+        if matches!(
+            ins,
+            Instr::PushHandler { .. }
+                | Instr::PushFinally { .. }
+                | Instr::JumpFinally { .. }
+                | Instr::MakeClass { .. }
+        ) {
+            return;
+        }
+        if let Some(t) = target(&mut ins) {
+            if *t as usize > fc.code.len() || (ip < init && *t as usize > init) {
+                return;
+            }
+            branched |= ip > init;
+        }
+        if ip <= init {
+            continue;
+        }
+        let used = Cell::new(false);
+        remap::remap_regs(&mut ins, &|r| {
+            if r == reg {
+                used.set(true);
+            }
+            r
+        });
+        if !used.get() {
+            continue;
+        }
+        let length = match ins {
+            Instr::GetProp { obj, dst, name } if obj == reg && dst != reg => {
+                (fc.string_constants[name as usize] == "length").then_some(dst)
+            }
+            Instr::Move { src, dst } if src == reg && dst != reg => None,
+            Instr::GetIndex { obj, dst, .. } | Instr::CallMethod { obj, dst, .. }
+                if obj == reg && dst != reg =>
+            {
+                None
+            }
+            Instr::CallWithThis { this_v, dst, .. } if this_v == reg && dst != reg => None,
+            _ => return,
+        };
+        if length.is_some() {
+            lengths += 1;
+        } else if !branched {
+            return;
+        }
+        sites.push((ip, length));
+        if sites.len() > 12 {
+            return;
+        }
+    }
+    if lengths == 0 || sites.len() == lengths {
+        return;
+    }
+    let mut sites = sites.into_iter().peekable();
+    let mut map = Vec::with_capacity(fc.code.len() + 1);
+    let mut code = Vec::with_capacity(fc.code.len() + 2 * sites.len());
+    for (ip, &ins) in fc.code.iter().enumerate() {
+        let here = code.len() as u32;
+        map.push(here);
+        if ip == init {
+            code.push(Instr::LoadUndefined { dst: reg });
+            continue;
+        }
+        if let Some((_, length)) = sites.next_if(|&(at, _)| at == ip) {
+            if let Some(dst) = length {
+                code.push(Instr::LoadInt { dst, val: 0 });
+                code.push(Instr::JumpIfFalse {
+                    cond: reg,
+                    target: here + 3,
+                });
+            } else {
+                code.push(Instr::JumpIfTrue {
+                    cond: reg,
+                    target: here + 2,
+                });
+                code.push(fc.code[init]);
+            }
+        }
+        code.push(ins);
+    }
+    install(fc, code, map);
 }
 
 pub(super) fn local_calls(fc: &mut FnCompiler<'_>, params: usize, start: usize, scratch: Reg) {
@@ -266,18 +398,5 @@ pub(super) fn local_calls(fc: &mut FnCompiler<'_>, params: usize, start: usize, 
         }
         code.push(ins);
     }
-    map.push(code.len() as u32);
-    for (original, &at) in fc.code.iter().zip(&map) {
-        if matches!(original, Instr::Call { .. } | Instr::CellGet { .. }) {
-            continue; // A newly inserted guard already has its final target.
-        }
-        if let Some(t) = target(&mut code[at as usize]) {
-            *t = map[*t as usize];
-        }
-    }
-    for (lo, hi, _) in &mut fc.call_sites {
-        *lo = map[*lo as usize];
-        *hi = map[*hi as usize];
-    }
-    fc.code = code;
+    install(fc, code, map);
 }

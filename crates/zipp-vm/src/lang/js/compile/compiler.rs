@@ -267,6 +267,7 @@ fn emit_body_stmts(
         // disposes its resources on return/throw — same finally desugar as a block.
         fc.compile_using_block(body, entry_fns)?;
     } else {
+        let mut empty_array = None;
         for (si, s) in body.iter().enumerate() {
             if !deferred_fns.is_empty() {
                 for &(fi, at) in deferred_fns {
@@ -280,7 +281,21 @@ fn emit_body_stmts(
             if entry_fns && matches!(s, ast::Stmt::FnDecl(_)) {
                 continue;
             }
+            let ip = fc.code.len();
+            let reg = fc.next_reg;
             fc.stmt(s)?;
+            // A new top-level const has a permanent register. All later
+            // argument and literal windows start above it.
+            if fc.code.len() == ip + 1
+                && matches!(fc.code[ip], Instr::NewArray { dst, argc: 0, .. } if dst == reg)
+                && fc.const_regs.contains(&reg)
+                && fc.scopes.last().is_some_and(|s| s.regs().any(|(_, r)| r == reg))
+            {
+                empty_array = Some((ip, reg));
+            }
+        }
+        if let Some((ip, reg)) = empty_array {
+            defer::empty_array(fc, ip, reg);
         }
     }
     if let Some((start, scratch)) = defer_start {
