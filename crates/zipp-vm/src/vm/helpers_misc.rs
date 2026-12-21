@@ -8563,6 +8563,13 @@ fn exec_spans_non_ascii(
         return Value::NULL.bits();
     }
     let unicode = (fbits & ITFB_UNICODE) != 0;
+    // Match ordinary RegExp.exec when lastIndex is inside a surrogate pair.
+    // Normalize before the sticky prefix check as well as the search.
+    let start = if unicode {
+        super::proxy_regexp::regex_code_point_start(&u16s, start)
+    } else {
+        start
+    };
     // exec_spans_core admits at most eight captures. Keep even short
     // non-ASCII matches off the allocator, as for the ASCII span path.
     let mut storage: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];

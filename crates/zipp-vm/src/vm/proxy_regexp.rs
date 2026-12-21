@@ -2076,7 +2076,7 @@ fn regex_first_match_ascii(
 /// loop revisits the mid-pair position for a zero-width assertion, so
 /// `"a\u{1F600}".split(/\B/u)` splits the pair there.
 #[inline]
-fn regex_code_point_start(units: &[u16], start: usize) -> usize {
+pub(super) fn regex_code_point_start(units: &[u16], start: usize) -> usize {
     if start > 0
         && start < units.len()
         && (0xDC00..=0xDFFF).contains(&units[start])
