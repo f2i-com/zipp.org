@@ -301,21 +301,32 @@ const checkMs = (cell, value, label) => {
   assert.ok(Math.abs(Number(cell.replaceAll(',', '')) - value) <= 0.000501, `${label}: ${cell} vs ${value}`)
 }
 
-test('the chart uses the published release and both sets of download sizes match the guide', () => {
-  assert.equal(latest.version, json('../package.json').zippEngineRelease)
+test('the dated chart and both published downloads match the release comparison and guide', () => {
+  const served = json('../package.json').zippEngineRelease
   assert.equal(latest.previous, '0.0.49')
+  assert.equal(latest.version, '0.0.50')
   assert.deepEqual(latest.wasm.map(row => row.name), ['Full', 'Lite'])
   const release = content.pages.find(page => page.slug === 'releases')
   const assets = release.sections[0].blocks.find(block => block.type === 'table').rows
+  const comparison = release.sections.find(section => section.id === 'javascript-downloads').blocks.find(block => block.type === 'table')
+  assert.deepEqual(comparison.head.slice(2, 4), [`v${latest.version}`, `v${served}`])
   const [brotli, plain] = guideTables('wasm-downloads')
   for (const wasm of latest.wasm) {
-    const name = `zipp-${latest.version}-javascript${wasm.name === 'Lite' ? '-lite' : ''}.wasm`
-    for (const [table, file, previous, current] of [
-      [plain, name, wasm.previous, wasm.current], [brotli, name + '.br', wasm.previousBr, wasm.currentBr],
+    const name = `zipp-${served}-javascript${wasm.name === 'Lite' ? '-lite' : ''}.wasm`
+    for (const [table, file, delivery, previous, measured] of [
+      [plain, name, 'Raw', wasm.previous, wasm.current], [brotli, name + '.br', 'Brotli', wasm.previousBr, wasm.currentBr],
     ]) {
-      assert.equal(assets.find(([key]) => key.includes(file) && key.length === file.length + 2)?.[1], current.toLocaleString('en-US'))
       const row = table.rows.find(([key]) => key === wasm.name)
-      assert.deepEqual(row.slice(1, 3), [previous, current].map(size => size.toLocaleString('en-US')))
+      assert.deepEqual(row.slice(1, 3), [previous, measured].map(size => size.toLocaleString('en-US')))
+      const size = assets.find(([key]) => key === `\`${file}\``)?.[1]
+      assert.ok(size, `${file} in the published assets`)
+      const servedPath = wasm.name === 'Lite'
+        ? 'container-demo/runtime/engines/zipp-javascript-lite.wasm'
+        : `sandbox/${name}`
+      const url = new URL(`../public/${servedPath}${delivery === 'Brotli' ? '.br' : ''}`, import.meta.url)
+      assert.equal(size, readFileSync(url).byteLength.toLocaleString('en-US'), file)
+      const pair = comparison.rows.find(([engine, format]) => engine === wasm.name && format === delivery)
+      assert.deepEqual(pair.slice(2, 4), [measured.toLocaleString('en-US'), size])
     }
   }
 })

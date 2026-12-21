@@ -18,7 +18,8 @@ BASE = (sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:5190').rstrip('/
 LATEST = json.loads((ROOT / 'landing/src/benchmark-data.json').read_text(encoding='utf-8'))['latest']
 CURRENT, PREVIOUS = LATEST['version'], LATEST['previous']
 APP_GUIDE = 'v' + CURRENT.replace('.', '-')
-PLAYGROUND_STATUS = f'zipp-wasm {CURRENT} · languages: javascript, python'
+ENGINE_RELEASE = json.loads((ROOT / 'landing/package.json').read_text(encoding='utf-8'))['zippEngineRelease']
+PLAYGROUND_STATUS = f'zipp-wasm {ENGINE_RELEASE} · languages: javascript, python'
 
 
 def capture(page, section, name):

@@ -2,7 +2,7 @@
   "name": "zipp-landing",
   "private": true,
   "version": "0.0.51",
-  "zippEngineRelease": "0.0.50",
+  "zippEngineRelease": "0.0.51",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"

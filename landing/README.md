@@ -36,7 +36,7 @@ into the stock playground, as described in the main README.
 and selected examples into `public/` before dev/build. The paired engine files
 under `public/playground-runtime/` are committed and SHA-256 checked against their
 manifest, so a clean checkout can build without Rust or downloading WASM.
-Use the [published release files](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50)
+Use the [published release files](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.51)
 and verify each download with `SHA256SUMS`. Extract the embed kit ZIP in
 the same directory. Set `zippEngineRelease` in `package.json` and
 `EMBED_RELEASE` in `src/embed-data.mjs` to the same version. Run these
@@ -83,7 +83,7 @@ project is maintained separately at https://github.com/f2i-com/neuralautomata.co
 `/playground/`) edits JavaScript and runs it in a sandbox made by the embed kit's
 loader, `zipp.mjs`, with a switch for each permission (storage, files, network,
 host functions) and each limit (steps, time), and shows the output and any
-refusal or timeout. The checked-in sandbox uses the v0.0.50 single-file
+refusal or timeout. The checked-in sandbox uses the v0.0.51 single-file
 JavaScript engine. To refresh it, point the sync script at the release files.
 
 ```sh
@@ -221,8 +221,8 @@ without modifying it. See [the benchmark guide](../bench/README.md) for the
 underlying evidence and reproduction steps.
 
 The JavaScript editor at the top of the page and the story scratchpad share
-the same Worker implementation. The browser engine is v0.0.50, 4,245,768 raw bytes, SHA-256
-`f0ba3db3850ceefe1c23110b2185a2d3cd231e1bbc3d0d13675078bf00c25ded`.
+the same Worker implementation. The browser engine is v0.0.51, 4,266,422 raw bytes, SHA-256
+`4d5849d836577efeb188da2a832cebcb4b7a49a3fa7b5ea4452381aa1b1ccad4`.
 Its file pair is fingerprinted together in Vite configuration to avoid loading
 mismatched glue and WASM files. Each run uses a disposable Worker, a 6-second
 host deadline, and the module's instruction and heap limits.

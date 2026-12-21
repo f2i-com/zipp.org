@@ -1,10 +1,10 @@
 {
   "profile": {
     "engine": "zipp-wasm",
-    "version": "0.0.50",
+    "version": "0.0.51",
     "profileVersion": 2,
     "source": {
-      "sha": "b23bfba9d31c5bf7e9259a56fd26bde795ad6e9c",
+      "sha": "b3a109858632bedd3564ea5a913049b2130aeac9",
       "target": "wasm32-unknown-unknown"
     },
     "features": [
@@ -68,7 +68,7 @@
     }
   },
   "files": {
-    "zipp_wasm.js": "7339f5be8a833a241c6ca45ee3494c5061b450b8a319db7333a608a4bae1a08c",
-    "zipp_wasm_bg.wasm": "b39a98580b6ebbfd8b760649d99cfa8561ed3a43b445d0b765d6959049520d87"
+    "zipp_wasm.js": "96601663a6114d38dc37af8b710b2146f188882be04fa0f0c62a8477bc172113",
+    "zipp_wasm_bg.wasm": "fd49dee9f7702b641d69b95f52f2d3d4545e4073e3da96dc910b0c2cc2f60d9a"
   }
 }

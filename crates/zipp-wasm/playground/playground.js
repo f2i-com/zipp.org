@@ -245,12 +245,12 @@ import re, textwrap
 
 HTML = """
 <article>
-  <h1>ZIPP v0.0.50 Release Notes</h1>
+  <h1>ZIPP v0.0.51 Release Notes</h1>
   <p>One <strong>Rust register VM</strong> running <em>JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust</em> and <em>Lua</em>.</p>
   <ul>
-    <li>Faster Python dictionary updates and string operations</li>
-    <li>Faster PHP loops over split strings</li>
-    <li>More efficient vectors, queues and maps in Rust</li>
+    <li>Faster JavaScript property lookups and array searches</li>
+    <li>More accurate Unicode matches in JavaScript regular expressions</li>
+    <li>PHP random_bytes() now uses Web Crypto in WebAssembly</li>
   </ul>
   <p>Read more at <a href="https://www.zipp.org/benchmarks/">zipp.org/benchmarks</a>.</p>
 </article>
@@ -666,7 +666,7 @@ fn main() {
         Task::new(1, "Compile Rust to ZIPP bytecode", "vm", true),
         Task::new(2, "Add PHP & Rust playground samples", "web", true),
         Task::new(3, "Embed FormLogic SoftN container", "web", true),
-        Task::new(4, "Ship v0.0.50 release binaries", "ci", true),
+        Task::new(4, "Ship v0.0.51 release binaries", "ci", true),
         Task::new(5, "Explore next JIT optimizations", "vm", false),
     ];
 

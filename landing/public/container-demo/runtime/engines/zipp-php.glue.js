@@ -1246,6 +1246,9 @@ function __wbg_get_imports() {
             const ret = String.fromCharCode(...getArrayU16FromWasm0(arg0, arg1));
             return ret;
         },
+        __wbg_getRandomValues_3f44b700395062e5: function() { return handleError(function (arg0, arg1) {
+            globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
+        }, arguments); },
         __wbg_get_78f252d074a84d0b: function() { return handleError(function (arg0, arg1) {
             const ret = Reflect.get(arg0, arg1);
             return ret;
@@ -1268,7 +1271,7 @@ function __wbg_get_imports() {
             const ret = result;
             return ret;
         },
-        __wbg_isArray_a663cda35eeffa8d: function() { return handleError(function (arg0) {
+        __wbg_isArray_31d76a828da3641a: function() { return handleError(function (arg0) {
             const ret = Array.isArray(arg0);
             return ret;
         }, arguments); },
@@ -1276,7 +1279,7 @@ function __wbg_get_imports() {
             const ret = ArrayBuffer.isView(arg0);
             return ret;
         },
-        __wbg_keys_a363959c9b04f2e9: function() { return handleError(function (arg0) {
+        __wbg_keys_9bfe82a5bef78557: function() { return handleError(function (arg0) {
             const ret = Object.keys(arg0);
             return ret;
         }, arguments); },
@@ -1296,7 +1299,7 @@ function __wbg_get_imports() {
             const ret = new Array();
             return ret;
         },
-        __wbg_new_47ce122dec112f62: function() { return handleError(function (arg0) {
+        __wbg_new_544c98a83fe2d098: function() { return handleError(function (arg0) {
             const ret = new Float32Array(arg0);
             return ret;
         }, arguments); },
@@ -1412,6 +1415,11 @@ function getArrayF32FromWasm0(ptr, len) {
 function getArrayU16FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getUint16ArrayMemory0().subarray(ptr / 2, ptr / 2 + len);
+}
+
+function getArrayU8FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
 }
 
 let cachedDataViewMemory0 = null;

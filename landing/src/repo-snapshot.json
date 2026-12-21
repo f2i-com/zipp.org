@@ -1,25 +1,31 @@
 {
-  "generated_at": "2026-12-15T02:24:13.361Z",
+  "generated_at": "2026-12-21T23:54:47.835Z",
   "stale": false,
   "source": {
     "repo": "f2i-com/zipp.org",
     "branch": "main",
-    "commit": "b23bfba9d31c5bf7e9259a56fd26bde795ad6e9c"
+    "commit": "b3a109858632bedd3564ea5a913049b2130aeac9"
   },
   "repo": {
-    "stars": 14,
+    "stars": 17,
     "forks": 2,
     "open_issues": 0,
-    "pushed_at": "2026-12-15T01:23:28Z",
+    "pushed_at": "2026-12-21T23:01:05Z",
     "license": "Apache-2.0"
   },
   "release": {
-    "tag": "v0.0.50",
-    "name": "ZIPP v0.0.50",
-    "url": "https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50",
-    "published_at": "2026-12-15T02:10:50Z"
+    "tag": "v0.0.51",
+    "name": "ZIPP v0.0.51",
+    "url": "https://github.com/f2i-com/zipp.org/releases/tag/v0.0.51",
+    "published_at": "2026-12-21T23:51:42Z"
   },
   "releases": [
+    {
+      "tag": "v0.0.51",
+      "name": "ZIPP v0.0.51",
+      "url": "https://github.com/f2i-com/zipp.org/releases/tag/v0.0.51",
+      "published_at": "2026-12-21T23:51:42Z"
+    },
     {
       "tag": "v0.0.50",
       "name": "ZIPP v0.0.50",
@@ -31,23 +37,17 @@
       "name": "ZIPP v0.0.49",
       "url": "https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49",
       "published_at": "2026-12-14T06:46:57Z"
-    },
-    {
-      "tag": "v0.0.48",
-      "name": "ZIPP v0.0.48",
-      "url": "https://github.com/f2i-com/zipp.org/releases/tag/v0.0.48",
-      "published_at": "2026-12-08T13:24:01Z"
     }
   ],
   "commits": {
     "latest": {
-      "sha": "b23bfba9d31c5bf7e9259a56fd26bde795ad6e9c",
-      "message": "Group Wasmi updates and document the parser fix and Wasmi 2.0.6 in v0.0.50",
-      "date": "2026-12-15T01:22:26Z",
-      "url": "https://github.com/f2i-com/zipp.org/commit/b23bfba9d31c5bf7e9259a56fd26bde795ad6e9c"
+      "sha": "b3a109858632bedd3564ea5a913049b2130aeac9",
+      "message": "fix(jit): retain live frames for legacy argument reads after tier-up",
+      "date": "2026-12-21T22:08:38Z",
+      "url": "https://github.com/f2i-com/zipp.org/commit/b3a109858632bedd3564ea5a913049b2130aeac9"
     }
   },
-  "version": "0.0.50",
+  "version": "0.0.51",
   "readme": {
     "test262_pct": 99.999,
     "test262_pass": 96563,
