@@ -917,7 +917,10 @@ pub(crate) enum Walked {
     /// stamped via `Heap::guard_version` on every hop before sampling `epoch`.
     #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
     ChainDeepAcc {
+        // Only the x86-64 JIT caches the first link for deep accessors and misses.
+        #[cfg(target_arch = "x86_64")]
         first: u8,
+        #[cfg(target_arch = "x86_64")]
         first_hop: u32,
         holder: u32,
         slot: u32,
@@ -926,7 +929,9 @@ pub(crate) enum Walked {
     /// stamped via `Heap::guard_version` on every hop before sampling `epoch`.
     #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
     ChainDeepMiss {
+        #[cfg(target_arch = "x86_64")]
         first: u8,
+        #[cfg(target_arch = "x86_64")]
         first_hop: u32,
     },
     ChainAcc {
@@ -2371,7 +2376,9 @@ impl<'p> Vm<'p> {
                                     };
                                 }
                                 return Walked::ChainDeepAcc {
+                                    #[cfg(target_arch = "x86_64")]
                                     first,
+                                    #[cfg(target_arch = "x86_64")]
                                     first_hop,
                                     holder: cur_next,
                                     slot: i as u32,
@@ -2384,7 +2391,9 @@ impl<'p> Vm<'p> {
                             Some(_) => {
                                 if self.heap.chain_epoch != 0 {
                                     return Walked::ChainDeepMiss {
+                                        #[cfg(target_arch = "x86_64")]
                                         first,
+                                        #[cfg(target_arch = "x86_64")]
                                         first_hop,
                                     };
                                 }
@@ -2394,7 +2403,9 @@ impl<'p> Vm<'p> {
                                 if self.obj_proto == 0 || cur_next == self.obj_proto {
                                     if self.heap.chain_epoch != 0 {
                                         return Walked::ChainDeepMiss {
+                                            #[cfg(target_arch = "x86_64")]
                                             first,
+                                            #[cfg(target_arch = "x86_64")]
                                             first_hop,
                                         };
                                     }
