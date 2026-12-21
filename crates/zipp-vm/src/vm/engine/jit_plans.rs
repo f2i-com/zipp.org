@@ -5,6 +5,11 @@
 #![allow(unused_imports)]
 use super::*;
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    fn const_atom_props_enabled() = "ZIPP_NO_CONST_ATOM_PROPS"
+}
+
 /// The CROSS3 finish helper decodes the callee id from the low 24 bits of its
 /// packed argument. Wider ids must keep the generic cross-call fallback.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -2523,7 +2528,16 @@ impl<'p> Vm<'p> {
                                         if ok {
                                             pending.push((ip, oidx, pv.bits()));
                                         }
-                                    } else if !pv.is_uninitialized() && !pv.is_heap() {
+                                    } else if !pv.is_uninitialized()
+                                        && (!pv.is_heap()
+                                            || (const_atom_props_enabled()
+                                                && self.heap.is_atom(pv.heap_index())))
+                                    {
+                                        // Unlike ordinary heap values, interned characters and
+                                        // literal atoms stay rooted for the VM's lifetime. Fold
+                                        // all their reads on these tables, not just comparisons:
+                                        // watching the table disables its shaped load path.
+                                        // GuardConstObj still checks identity and version.
                                         pending.push((ip, oidx, pv.bits()));
                                     } else if const_fn_safe(pv) {
                                         // Fold `GetProp` of a watched function only when `dst` is

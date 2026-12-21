@@ -14892,7 +14892,7 @@ const GEN_LEAF: u8 = 0b1_0000;
 /// `this_mirror`/`upvals_mirror` fields so `free_slot` skips touching those
 /// cold mirror arrays for unpinned strings. Cleared on `free_slot_tail` and
 /// `replace`.
-const GEN_STR_PINNED: u8 = 0b10_0000;
+pub(crate) const GEN_STR_PINNED: u8 = 0b10_0000;
 /// Set when this heap slot has ever been inserted as a key into any `WeakMap`
 /// or `WeakSet`. Cleared automatically when the slot is reclaimed/recycled,
 /// and preserved across survivor promotions. Lets `WeakMap`/`WeakSet` lookups

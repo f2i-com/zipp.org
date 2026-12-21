@@ -3337,6 +3337,35 @@ fn guard_pure_getter(insts: &mut [Inst]) -> Option<()> {
     Some(())
 }
 
+#[cfg(not(feature = "safe-sandbox"))]
+env_off_switch! {
+    fn guarded_field_enabled() = "ZIPP_NO_OPT_GUARDED_FIELD"
+}
+
+/// A small append helper can pay for leaving the restartable D3 tier
+/// even when the caller reads another property after the call. This is
+/// a profitability test only. Partial inlining still requires a guarded
+/// terminal store. The following read keeps its own caller frame state,
+/// and D3 still rejects a store followed by a possible deopt.
+#[cfg(not(feature = "safe-sandbox"))]
+fn guarded_append_call(code: &[Instr], ip: usize, callee: &super::OptCallee) -> bool {
+    use Instr::*;
+    if !guarded_field_enabled() || callee.proto.code.len() > MAX_INLINE_OPS
+        || !matches!(code.get(ip..ip + 2), Some([CallWithThis { .. }, GetProp { .. }]))
+    {
+        return false;
+    }
+    callee.addt.iter().any(|&add| {
+        add > 0 && matches!(callee.proto.code.get(add - 1..add + 3),
+            Some([
+                GetProp { dst: left, obj, name },
+                Add { dst, a, .. },
+                SetProp { obj: receiver, name: key, val, .. },
+                ReturnUndefined,
+            ]) if left == a && dst == val && obj == receiver && name == key)
+    })
+}
+
 /// After a nested partial inline we can have committed a terminal slot
 /// write. No enclosing guard, cold edge or second call may replay it.
 pub(super) fn void_tail(code: &[Instr], ip: usize) -> bool {
@@ -4864,8 +4893,11 @@ fn build_with(
                         }
                     }
                 } else if let (Some(used), false) = (partial, deopted_fid) {
+                    let allow_store = allow_tset(ip);
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    let allow_store = allow_store || guarded_append_call(code, ip, callee);
                     if let Some((cost, cold)) =
-                        partial_inline_cold(callee, fid, false, allow_tset(ip), false, math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
+                        partial_inline_cold(callee, fid, false, allow_store, false, math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
                     {
                         if inline_budget + cost <= MAX_INLINE_BUDGET {
                             inline_budget += cost;

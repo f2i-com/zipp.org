@@ -145,6 +145,10 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    fn atom_string_branch_enabled() = "ZIPP_NO_ATOM_STRING_BRANCH"
+}
+
+env_off_switch! {
     fn d3_const_closure_enabled() = "ZIPP_NO_OPT_D3_CONST_CLOSURE"
 }
 
@@ -13404,6 +13408,45 @@ impl Em<'_> {
                 dynasm!(self.ops ; => lbl);
                 let ra = self.gpr(a, RDX);
                 dynasm!(self.ops ; mov rax, Rq(ra));
+                if let Some((equal, different)) = branch {
+                    // The failed atom test left a non-atom heap value in
+                    // rax and the literal in rcx. Only pinned strings have
+                    // valid length and byte mirrors. Keep both arguments
+                    // intact for ropes, unpinned strings and other values.
+                    if self.f.gen_lane && atom_string_branch_enabled() {
+                        use crate::vm::host_api::{
+                            JIT_GEN_RAW_OFFSET, JIT_THIS_MIRROR_RAW_OFFSET,
+                            JIT_UPVALS_MIRROR_RAW_OFFSET,
+                        };
+                        let fallback = self.ops.new_dynamic_label();
+                        dynasm!(self.ops
+                            ; mov edx, eax
+                            ; mov r10d, ecx
+                            ; mov r11, [rdi + JIT_GEN_RAW_OFFSET as i32]
+                            ; test BYTE [r11 + rdx], crate::heap::GEN_STR_PINNED as i8
+                            ; jz => fallback
+                            ; test BYTE [r11 + r10], crate::heap::GEN_STR_PINNED as i8
+                            ; jz => fallback
+                            // Packed bytes alone cannot distinguish trailing NULs.
+                            ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                            ; mov r10, [r11 + r10 * 8]
+                            ; cmp r10, [r11 + rdx * 8]
+                            ; jne => different
+                            ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                            ; mov rdx, [r11 + rdx * 8]
+                            ; test rdx, rdx
+                            ; jns => fallback
+                            ; mov r10d, ecx
+                            ; mov r10, [r11 + r10 * 8]
+                            ; test r10, r10
+                            ; jns => fallback
+                            ; cmp rdx, r10
+                            ; je => equal
+                            ; jmp => different
+                            ; => fallback
+                        );
+                    }
+                }
                 self.save_vol();
                 dynasm!(self.ops
                     ;; self.stub_calls.call(&mut self.ops, stub, R10)
