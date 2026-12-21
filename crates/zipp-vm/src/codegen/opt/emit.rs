@@ -94,6 +94,11 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// Discard the window facts established by inline cell and closure allocation.
+    fn reuse_capture_window() = "ZIPP_NO_OPT_CAPTURE_WINDOW"
+}
+
+env_off_switch! {
     /// Repeat a class check on every incoming edge of a shared join.
     fn class_guard_edge_enabled() = "ZIPP_NO_OPT_CLASS_GUARD_EDGE"
 }
@@ -537,6 +542,11 @@ struct PairedRead {
     slots: Vec<(u32, u32)>,
 }
 
+enum MakeResult {
+    Cell(u16),
+    Closure(u16),
+}
+
 enum ColdTask {
     TaggedToI32Prim {
         lbl: DynamicLabel,
@@ -874,7 +884,7 @@ enum ColdTask {
     MakeHelperSlow {
         lbl: DynamicLabel,
         done: DynamicLabel,
-        helper: u64,
+        result: MakeResult,
         s: u32,
         ip: u32,
     },
@@ -2658,6 +2668,11 @@ impl Em<'_> {
             return;
         }
         self.store_state_reg(r, v);
+        self.record_window_reg(r, v);
+    }
+
+    /// Both the fast and slow paths must have published v in this slot.
+    fn record_window_reg(&mut self, r: u16, v: V) {
         if let Some(slot) = self.window_known.iter_mut().find(|&&mut (kr, _)| kr == r) {
             slot.1 = v;
         } else {
@@ -10735,7 +10750,7 @@ impl Em<'_> {
                     self.deferred_cold.push(ColdTask::MakeHelperSlow {
                         lbl: miss,
                         done,
-                        helper: crate::vm::jit_make_cell as *const () as u64,
+                        result: MakeResult::Cell(reg),
                         s,
                         ip,
                     });
@@ -10755,9 +10770,16 @@ impl Em<'_> {
                     self.leave_on_sentinel(ip);
                 }
                 let (d, st) = self.dst_gpr(v);
-                dynasm!(self.ops ; mov Rq(d), [rbx + 8 * reg as i32]);
+                if ready.is_some() && reuse_capture_window() {
+                    // The inline allocator already holds the tagged cell in
+                    // rax. Only its cold helper needs to reload the slot.
+                    dynasm!(self.ops ; mov Rq(d), rax);
+                    self.record_window_reg(reg, v);
+                } else {
+                    dynasm!(self.ops ; mov Rq(d), [rbx + 8 * reg as i32]);
+                    self.invalidate_window_reg(reg);
+                }
                 self.done_gpr(d, st);
-                self.invalidate_window_reg(reg);
             }
             Op::MakeClosure {
                 dst,
@@ -11127,7 +11149,7 @@ impl Em<'_> {
                     self.deferred_cold.push(ColdTask::MakeHelperSlow {
                         lbl: miss,
                         done,
-                        helper: crate::vm::jit_make_closure as *const () as u64,
+                        result: MakeResult::Closure(dst),
                         s,
                         ip,
                     });
@@ -11149,7 +11171,11 @@ impl Em<'_> {
                 let (d, st) = self.dst_gpr(v);
                 dynasm!(self.ops ; mov Rq(d), rax);
                 self.done_gpr(d, st);
-                self.invalidate_window_reg(dst);
+                if ready.is_some() && reuse_capture_window() {
+                    self.record_window_reg(dst, v);
+                } else {
+                    self.invalidate_window_reg(dst);
+                }
             }
             Op::ThisCheck { src, ip } => {
                 let s = i.fs.expect("ThisCheck has a frame state");
@@ -14914,10 +14940,14 @@ impl Em<'_> {
             ColdTask::MakeHelperSlow {
                 lbl,
                 done,
-                helper,
+                result,
                 s,
                 ip,
             } => {
+                let helper = match result {
+                    MakeResult::Cell(_) => crate::vm::jit_make_cell as *const (),
+                    MakeResult::Closure(_) => crate::vm::jit_make_closure as *const (),
+                };
                 let fip = ((f.func_id as u64) << 32) | ip as u64;
                 let window = u64::from(f.reg_count.max(1));
                 dynasm!(self.ops ; => lbl);
@@ -14931,6 +14961,15 @@ impl Em<'_> {
                     ; call rax
                 );
                 self.leave_on_sentinel(ip);
+                // Inline allocation publishes to both rax and the window.
+                // The helpers each publish to just one of the two. Complete
+                // the missing write only after checking for deoptimization.
+                if reuse_capture_window() {
+                    match result {
+                        MakeResult::Cell(r) => dynasm!(self.ops ; mov rax, [rbx + 8 * r as i32]),
+                        MakeResult::Closure(r) => dynasm!(self.ops ; mov [rbx + 8 * r as i32], rax),
+                    }
+                }
                 dynasm!(self.ops ; jmp => done);
             }
             ColdTask::AddRunProve {
