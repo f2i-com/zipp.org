@@ -99,6 +99,11 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// Materialize the unboxed operand in its spill slot before adding it.
+    fn checked_add_operand_enabled() = "ZIPP_NO_OPT_CHECKED_ADD_OPERAND"
+}
+
+env_off_switch! {
     /// Repeat a class check on every incoming edge of a shared join.
     fn class_guard_edge_enabled() = "ZIPP_NO_OPT_CLASS_GUARD_EDGE"
 }
@@ -17938,6 +17943,39 @@ impl Em<'_> {
         None
     }
 
+    /// A checked integer's low word is already the addend. Avoid spilling
+    /// and reloading it when the adjacent add is its only use. Keep the
+    /// type and overflow exits separate, with their original frame states.
+    fn checked_add_operand(&mut self, check: V, tagged: V, add: V) -> bool {
+        let f = self.f;
+        let Op::AddI(lhs, rhs, false) = f.insts[add as usize].op else { return false };
+        if rhs != check || self.stress || !matches!(self.a.loc[check as usize], Loc::Slot(_))
+            || !checked_add_operand_enabled()
+        {
+            return false;
+        }
+        let Loc::Gpr(src) = self.a.loc[tagged as usize] else { return false };
+        let wrong_type = self.use_stub(f.insts[check as usize].fs);
+        let overflow = self.use_stub(f.insts[add as usize].fs);
+        let left = self.gpr(lhs, RDX);
+        let (d, st) = self.dst_gpr(add);
+        dynasm!(self.ops
+            ; mov rax, Rq(src)
+            ; shr rax, 48
+            ; cmp eax, 0x7FF9
+            ; jne => wrong_type
+            ; mov eax, Rd(left)
+            ; add eax, Rd(src)
+            ; jo => overflow
+            ; mov Rd(d), eax
+        );
+        self.done_gpr(d, st);
+        if super::ir_wanted(f.func_id) {
+            eprintln!("[opt-checked-add-operand] fn{} v{check} -> v{add}", f.func_id);
+        }
+        true
+    }
+
     /// A heap identity check also rejects an uninitialized global. Only
     /// combine adjacent operations with the same recovery state. The use
     /// count includes frame states, so no exit can need the omitted result.
@@ -18348,6 +18386,15 @@ impl Em<'_> {
             let skip = if slot_int.is_some() { 3 } else { 0 };
             let mut body = b.insts[..b.insts.len() - skip].iter();
             while let Some(&v) = body.next() {
+                if let Op::TaggedToI32Exact(src) = f.insts[v as usize].op {
+                    if uses[v as usize] == 1 && body.as_slice().first()
+                        .is_some_and(|&next| self.checked_add_operand(v, src, next))
+                    {
+                        body.next();
+                        guarded_obj = None;
+                        continue;
+                    }
+                }
                 if let Op::LoadGlobal(idx) = f.insts[v as usize].op {
                     if uses[v as usize] == 1 && body.as_slice().first()
                         .is_some_and(|&next| self.global_object_guard(v, idx, next))
