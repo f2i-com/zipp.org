@@ -6,6 +6,6 @@
   "dependencies": {
     "defuddle": "0.19.6",
     "linkedom": "0.18.15",
-    "webforai": "5.1.0"
+    "webforai": "5.3.0"
   }
 }

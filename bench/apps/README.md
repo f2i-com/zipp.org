@@ -10,13 +10,17 @@ can be ahead on every one of them and several times behind here.
 |---|---|---|
 | `linkedom` | linkedom 0.18.15 | parses the page into a DOM, then runs two selector queries |
 | `defuddle` | defuddle 0.19.6 (over linkedom) | finds the article in the page and writes it as Markdown |
-| `webforai` | webforai 5.1.0 | converts the page to Markdown through its own parser |
+| `webforai` | webforai 5.3.0 | converts the page to Markdown through its own parser |
 
 The separate [selector reuse experiment](selector-reuse/README.md) compares
 parsed selectors and compiled predicates in isolated copies of LinkeDOM.
 It is opt-in and excluded from the published application benchmark.
 
 ## Windows release comparison
+
+The v0.0.50 comparison used WebforAI 5.1.0. Version 5.3.0 removes the
+parse5 dependency and changes the workload. Run both engines with the same
+lockfile when measuring an upgrade.
 
 On 15 December 2026, v0.0.50 reduced warm-call time from v0.0.49 by
 1.36% for LinkeDOM, 3.61% for Defuddle and 11.00% for WebforAI.
