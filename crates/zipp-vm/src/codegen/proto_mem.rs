@@ -18629,6 +18629,11 @@ fn emit_recv_cached_set(
     dynasm!(ops ; => full);
 }
 
+env_off_switch! {
+    /// Read the string mirrors even for permanently pinned ASCII characters.
+    fn coll_ascii_key_enabled() = "ZIPP_NO_COLL_ASCII_KEY"
+}
+
 /// Shared zero-FFI 2-way memo probe stub for proved `Map.get`/`Map.has`/`Set.has`
 /// lookups (`<stub:coll_lookup>`).
 ///
@@ -18677,6 +18682,22 @@ fn emit_coll_lookup_stub(
         ; cmp ecx, TAG_HEAP_HI as i32
         ; jne > not_heap
         ; mov ecx, r8d
+    );
+    if coll_ascii_key_enabled() {
+        // Slots below INTERN_EMPTY permanently hold their own ASCII byte.
+        // Form exactly the packed key and length that the three mirrors
+        // would supply. Keep r8 intact for a miss, including NUL.
+        dynasm!(ops
+            ; cmp ecx, crate::heap::INTERN_EMPTY as i32
+            ; jae BYTE > ordinary_key
+            ; mov r11d, ecx
+            ; bts r11, 63
+            ; mov ecx, 1
+            ; jmp > have_key
+            ; ordinary_key:
+        );
+    }
+    dynasm!(ops
         ; cmp ecx, DWORD [rdi + JIT_HOT_MIRROR_LEN_OFFSET as i32]
         ; jae => slow
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]

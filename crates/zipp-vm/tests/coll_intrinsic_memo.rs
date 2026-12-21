@@ -12,6 +12,34 @@ fn run(source: &str) -> Vec<String> {
     result.output
 }
 
+#[test]
+fn pinned_ascii_keys_preserve_length_type_and_collection_version() {
+    let out = run(r#"
+        const map = new Map(), set = new Set();
+        const keys = Array.from({length:128}, (_, i) => String.fromCharCode(i));
+        function read(c) { return map.has(c) && set.has(c) ? map.get(c) : -1; }
+        for (let i = 0; i < keys.length; ++i) {
+            const c = keys[i];
+            map.set(c, i);
+            map.set(c + '\0', 128 + i);
+            map.set(i, 256 + i);
+            set.add(c).add(c + '\0').add(i);
+        }
+        for (let i = 0; i < 4096; ++i) {
+            const j = i & 127, c = keys[j];
+            if (read(c) !== j || read(c + '\0') !== j + 128 || read(j) !== j + 256)
+                throw Error('key collision');
+        }
+        set.delete('\0');
+        map.delete('A');
+        map.set('\x7f', 500);
+        console.log(read('\0'), read('\0\0'), read('A'), read('\x7f'), read(''), read('é'));
+        map.clear();
+        console.log(read('B'), read(66));
+    "#);
+    assert_eq!(out, ["-1 128 -1 500 -1 -1", "-1 -1"]);
+}
+
 /// Warm the native lane, then overwrite `Map.prototype.get` IN PLACE (same
 /// slot, no version bump) and confirm the override is observed immediately.
 #[test]
