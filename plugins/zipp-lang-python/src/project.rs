@@ -28,7 +28,14 @@ pub(crate) struct Project {
 
 impl Project {
     pub fn finish(self) -> bool {
-        let Some(root) = self.root else { return true };
+        let Some(root) = self.root else {
+            // Inline code and standard input have no folder to write to.
+            if !self.changes.is_empty() {
+                let names: Vec<_> = self.changes.iter().map(|(path, _)| path.as_str()).collect();
+                eprintln!("zipp py: the program has no project folder, its file changes were discarded: {}", names.join(", "));
+            }
+            return true;
+        };
         let unreadable = self.unreadable.lock().unwrap_or_else(|e| e.into_inner());
         if !unreadable.is_empty() {
             eprintln!("zipp py: files could not be read when the program opened them (it saw them as missing): {}", unreadable.join(", "));

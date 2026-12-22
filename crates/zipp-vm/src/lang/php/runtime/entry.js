@@ -8,6 +8,7 @@ function __zipp_php_worker_request(reqJson) { return __zipp_php.__rt.dispatchWor
     let exitCode = null;
 
     rt.exitStatus = function () { return exitCode; };
+    rt.setExitStatus = function (code) { exitCode = code; };
 
     function formatUncaught(e) {
         if (e && e.__php === 2) {

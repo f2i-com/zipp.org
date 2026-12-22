@@ -17,7 +17,7 @@ _B64_MAP = {c: i for i, c in enumerate(_B64_CHARS)}
 def _as_bytes(data):
     if isinstance(data, bytes):
         return data
-    if isinstance(data, bytearray):
+    if isinstance(data, (bytearray, memoryview)):
         return bytes(data)
     if isinstance(data, str):
         try:

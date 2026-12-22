@@ -331,40 +331,156 @@
         const m = typeMethod(v, name);
         return m ? call(descrGet(m, v, typeOf(v)), [], null) : undefined;
     };
-    // printf-style `%` formatting.
-    rt.percentFormat = function (s, values) {
-        const args = values !== null && typeof values === "object" && values.cls === T.tuple ? values.items.slice() : [values];
-        const mapping = values !== null && typeof values === "object" && values.cls === T.dict ? values : null;
-        let out = "", i = 0, argi = 0;
-        const re = /%(?:\(([^)]*)\))?([-+ #0]*)(\*|\d+)?(?:\.(\*|\d+))?([hlL])?([diouxXeEfFgGcrsa%])/g;
-        let m;
-        while ((m = re.exec(s)) !== null) {
-            out += s.slice(i, m.index); i = re.lastIndex;
-            if (m[6] === "%") { out += "%"; continue; }
-            let width = m[3], prec = m[4];
-            if (width === "*") width = String(needInt(args[argi++]));
-            if (prec === "*") prec = String(needInt(args[argi++]));
-            let v;
-            if (m[1] !== undefined) { if (mapping === null) fail(E.TypeError, "format requires a mapping"); v = getitem(mapping, m[1]); }
-            else { if (argi >= args.length) fail(E.TypeError, "not enough arguments for format string"); v = args[argi++]; }
-            const flags = m[2] || "";
-            const spec = { fill: undefined, align: flags.includes("-") ? "<" : undefined, sign: flags.includes("+") ? "+" : flags.includes(" ") ? " " : "-", alt: flags.includes("#"), zero: flags.includes("0") && !flags.includes("-"), width: width ? parseInt(width, 10) : 0, group: undefined, precision: prec === undefined ? null : parseInt(prec, 10), type: undefined };
-            const t = m[6];
-            // %-formatting right-aligns unless the `-` flag is given.
-            if (t === "s") { spec.type = "s"; out += applyAlign(prec === undefined ? str(v) : codepoints(str(v)).slice(0, spec.precision).join(""), Object.assign(spec, { precision: null }), ">", ""); }
-            else if (t === "r" || t === "a") { out += applyAlign(t === "a" ? rt.ascii(v) : repr(v), Object.assign(spec, { precision: null }), ">", ""); }
-            else if (t === "c") {
-                if (!isInt(v) && !(typeof v === "string" && codepoints(v).length === 1)) fail(E.TypeError, "%c requires int or char");
-                out += applyAlign(isInt(v) ? String.fromCodePoint(Number(asInt(v))) : v, spec, ">", "");
+    // printf-style `%` formatting. For bytes (`inBytes`) the format is their
+    // Latin-1 view and so is the result.
+    const DIRECTIVE = /%(?:\(([^()]*)\))?([-+ #0]*)(\*|\d+)?(?:\.(\*|\d*))?[hlL]?([\s\S])/g;
+    const STAR = -2;
+    // A format's directives, each with the text before it, and the text after
+    // the last. `key` is undefined without one, `wrong` an error to raise
+    // when the directive is reached, `width` 0 and `prec` -1 when not given.
+    function readFormat(s) {
+        const parts = [];
+        let text = "", i = 0, m;
+        while (DIRECTIVE.lastIndex = i, (m = DIRECTIVE.exec(s)) !== null) {
+            const from = m.index;
+            let key = m[1], end = DIRECTIVE.lastIndex, wrong = null;
+            text += s.slice(i, from);
+            if (m[5] === "%" && end === from + 2) { text += "%"; i = end; continue; }
+            if (m[5] === "(" && s[from + 1] === "(") {
+                // A key with parentheses of its own runs to the one that closes it.
+                let depth = 1, k = from + 2;
+                for (; k < s.length && depth > 0; k++) { if (s[k] === "(") depth++; else if (s[k] === ")") depth--; }
+                key = s.slice(from + 2, k - 1);
+                if (depth > 0) wrong = "incomplete format key";
+                else {
+                    DIRECTIVE.lastIndex = k - 1;
+                    m = DIRECTIVE.exec(s.slice(0, k - 1) + "%" + s.slice(k));
+                    if (m === null || m.index !== k - 1) wrong = "incomplete format"; else end = DIRECTIVE.lastIndex;
+                }
+                if (wrong !== null) m = ["", key, "", undefined, undefined, "s"];
             }
-            else if ("diu".includes(t)) { if (typeof v === "number") v = BigInt(Math.trunc(v)); else if (!isInt(v)) { let r = numberDunder(v, "__int__"); if (r === undefined) r = numberDunder(v, "__index__"); if (typeof r === "number") r = BigInt(Math.trunc(r)); if (r !== undefined && isInt(r)) v = r; } if (!isInt(v)) fail(E.TypeError, "%" + t + " format: a real number is required, not " + typeOf(v).name); spec.type = "d"; out += formatInt(asInt(v), spec); }
-            else if ("oxX".includes(t)) { if (!isInt(v)) { const r = numberDunder(v, "__index__"); if (r !== undefined && isInt(r)) v = r; } if (!isInt(v)) fail(E.TypeError, "%" + t + " format: an integer is required, not " + typeOf(v).name); spec.type = t; out += formatInt(asInt(v), spec); }
-            else { if (!isNum(v)) { let r = numberDunder(v, "__float__"); if (r === undefined) r = numberDunder(v, "__index__"); if (r !== undefined && isNum(r)) v = r; } if (!isNum(v)) fail(E.TypeError, "must be real number, not " + typeOf(v).name); out += formatFloat(toFloat(v), spec, t); }
+            const flags = m[2];
+            parts.push({ text: text, key: key, wrong: wrong, type: m[5], at: end - 1,
+                left: flags.includes("-"), plus: flags.includes("+") ? "+" : flags.includes(" ") ? " " : "", alt: flags.includes("#"), zero: flags.includes("0"),
+                width: m[3] === undefined ? 0 : m[3] === "*" ? STAR : parseInt(m[3], 10),
+                prec: m[4] === undefined ? -1 : m[4] === "*" ? STAR : m[4] === "" ? 0 : parseInt(m[4], 10) });
+            text = "";
+            i = end;
         }
-        out += s.slice(i);
-        if (argi < args.length && mapping === null) fail(E.TypeError, "not all arguments converted during string formatting");
-        return out;
-    };
+        const rest = s.slice(i), open = rest.indexOf("%");
+        return { parts: parts, tail: text + rest, open: open >= 0, keyed: open >= 0 && rest[open + 1] === "(",
+            wrong: open >= 0 && rest[open + 1] === "(" && !/^[^%]*%\([^()]*\)/.test(rest) ? "incomplete format key" : "incomplete format" };
+    }
+    // Most formats are literals, used again and again.
+    const FORMATS = new Map();
+    function formatOf(s) {
+        let f = FORMATS.get(s);
+        if (f === undefined) {
+            f = readFormat(s);
+            if (FORMATS.size >= 500) FORMATS.clear();
+            if (s.length <= 1000) FORMATS.set(s, f);
+        }
+        return f;
+    }
+    function argAt(args, i) { if (i >= args.length) fail(E.TypeError, "not enough arguments for format string"); return args[i]; }
+    function starAt(args, i) { const v = argAt(args, i); if (!isInt(v)) fail(E.TypeError, "* wants int"); return Number(asInt(v)); }
+    function printf(s, values, inBytes) {
+        const isTuple = values !== null && typeof values === "object" && values.items !== undefined && isInstance(values, T.tuple);
+        const args = isTuple ? values.items : [values];
+        // Anything indexable but a tuple or a string can be asked for "%(key)s".
+        const mapping = !isTuple && values !== null && typeof values === "object" && typeof values.pyval !== "string" && rt.bufItems(values) === undefined && typeMethod(values, "__getitem__") !== undefined;
+        const format = formatOf(s), parts = format.parts;
+        let out = "", argi = 0;
+        for (let k = 0; k < parts.length; k++) {
+            const p = parts[k], t = p.type;
+            let v, left = p.left, width = p.width, prec = p.prec;
+            out += p.text;
+            if (p.key !== undefined) {
+                if (!mapping) fail(E.TypeError, "format requires a mapping");
+                if (p.wrong !== null) fail(E.ValueError, p.wrong);
+                v = getitem(values, inBytes ? rt.latin1ToBytes(p.key) : p.key);
+                argi = args.length;
+            }
+            if (width === STAR) { width = starAt(args, argi++); if (width < 0) { left = true; width = -width; } }
+            if (prec === STAR) prec = Math.max(0, starAt(args, argi++));
+            if (p.key === undefined) v = argAt(args, argi++);
+            let body, sign = "", number = true;
+            switch (t) {
+                case "d": case "i": case "u": case "o": case "x": case "X": {
+                    const decimal = t === "d" || t === "i" || t === "u";
+                    let n = v;
+                    if (decimal && typeof n === "number") n = rt.floatToInt(n);
+                    else if (!isInt(n)) {
+                        n = decimal ? numberDunder(v, "__int__") : undefined;
+                        if (n === undefined) n = numberDunder(v, "__index__");
+                        if (decimal && typeof n === "number") n = rt.floatToInt(n);
+                        if (n === undefined || !isInt(n)) fail(E.TypeError, "%" + t + " format: " + (decimal ? "a real number" : "an integer") + " is required, not " + typeOf(v).name);
+                    }
+                    n = asInt(n);
+                    if (n < 0n) { sign = "-"; n = -n; }
+                    body = n.toString(decimal ? 10 : t === "o" ? 8 : 16);
+                    if (prec > body.length) body = body.padStart(prec, "0");
+                    if (t === "X") body = body.toUpperCase();
+                    break;
+                }
+                case "e": case "E": case "f": case "F": case "g": case "G": {
+                    let x = v;
+                    if (!isNum(x)) { x = numberDunder(v, "__float__"); if (x === undefined) x = numberDunder(v, "__index__"); }
+                    if (x === undefined || !isNum(x)) fail(E.TypeError, "must be real number, not " + typeOf(v).name);
+                    body = doubleToString(toFloat(x), t, prec < 0 ? 6 : prec, false, p.alt, false);
+                    if (body[0] === "-") { sign = "-"; body = body.slice(1); }
+                    break;
+                }
+                default:
+                    number = false;
+                    body = printfText(t, v, prec, inBytes, s, p.at);
+            }
+            if (number) {
+                if (sign === "") sign = p.plus;
+                if (p.alt && (t === "o" || t === "x" || t === "X")) sign += "0" + t;
+            }
+            const pad = width - sign.length - (width > 0 ? rt.strLen(body) : 0);
+            out += pad <= 0 ? sign + body : left ? sign + body + " ".repeat(pad) : number && p.zero ? sign + "0".repeat(pad) + body : " ".repeat(pad) + sign + body;
+        }
+        if (format.open) {
+            if (format.keyed && !mapping) fail(E.TypeError, "format requires a mapping");
+            fail(E.ValueError, format.wrong);
+        }
+        if (argi < args.length && !mapping) fail(E.TypeError, "not all arguments converted during " + (inBytes ? "bytes" : "string") + " formatting");
+        return out + format.tail;
+    }
+    // The text conversions: %s %r %a %c, and %b in bytes.
+    function printfText(t, v, prec, inBytes, s, at) {
+        if (t === "c") {
+            const n = isInt(v) ? asInt(v) : null;
+            if (!inBytes) {
+                if (n !== null) { if (n < 0n || n > 0x10ffffn) fail(E.OverflowError, "%c arg not in range(0x110000)"); return String.fromCodePoint(Number(n)); }
+                const ch = rt.unbox(v);
+                if (typeof ch !== "string" || rt.strLen(ch) !== 1) fail(E.TypeError, "%c requires int or char");
+                return ch;
+            }
+            if (n !== null) { if (n < 0n || n > 255n) fail(E.OverflowError, "%c arg not in range(256)"); return String.fromCharCode(Number(n)); }
+            const one = v !== null && typeof v === "object" && v.items !== undefined && rt.isBytes(v) ? v.items : [];
+            if (one.length !== 1) fail(E.TypeError, "%c requires an integer in range(256) or a single byte");
+            return String.fromCharCode(one[0]);
+        }
+        let body;
+        if (t === "a" || (t === "r" && inBytes)) body = rt.ascii(v);
+        else if (t === "r") body = repr(v);
+        else if (t === "s" && !inBytes) body = str(v);
+        else if (inBytes && (t === "s" || t === "b")) {
+            const made = numberDunder(v, "__bytes__"), items = rt.bufItems(made === undefined ? v : made);
+            if (items === undefined) fail(E.TypeError, "%b requires a bytes-like object, or an object that implements __bytes__, not '" + typeOf(v).name + "'");
+            body = rt.bytesToLatin1({ items: items });
+        } else {
+            const c = s.codePointAt(at);
+            fail(E.ValueError, "unsupported format character '" + (c > 31 && c < 127 ? String.fromCharCode(c) : "?") + "' (0x" + c.toString(16) + ") at index " + rt.strLen(s.slice(0, at)));
+        }
+        return prec < 0 || prec >= body.length ? body : codepoints(body).slice(0, prec).join("");
+    }
+    rt.percentFormat = (s, values) => printf(s, values, false);
+    // `b"..." % values`: the format's Latin-1 view, answered with byte values.
+    rt.percentBytes = (s, values) => rt.latin1ToBytes(printf(s, values, true)).items;
 
     // ---- module helpers -----------------------------------------------------------------------------------------------------
     function mod(name, define) {
@@ -378,10 +494,11 @@
     rt.defineModule = mod;
     function fn(g, name, arity, code, minArity) { g.set(name, builtin(name, arity, code, minArity)); }
     function fnkw(g, name, code) { const f = builtin(name, -1, code); f.kwnames = true; g.set(name, f); }
-    function pyClass(name, module, methods) {
+    function pyClass(name, module, methods, bases) {
         const d = new Map();
         for (const [k, v] of Object.entries(methods)) d.set(k, typeof v === "function" ? builtin(k, -1, v) : v);
-        const t = rt.newType(name, [], d, module);
+        const t = rt.newType(name, bases || [], d, module);
+        if (rt.isSubclass(t, E.BaseException)) rt.allocators.set(t, rt.excAlloc);
         return t;
     }
 
@@ -407,8 +524,60 @@
     });
 
     // ---- math ---------------------------------------------------------------------------------------------------------------------
+    // The sum of the floats, rounded once (CPython's math_fsum: the partial
+    // sums never overlap, so nothing is lost before the end).
+    rt.fsum = function (xs) {
+        const p = [];
+        let special = 0, infinite = 0;
+        for (const given of xs) {
+            let x = given, n = 0;
+            for (let y of p) {
+                if (Math.abs(x) < Math.abs(y)) { const t = x; x = y; y = t; }
+                const hi = x + y, lo = y - (hi - x);
+                if (lo !== 0) p[n++] = lo;
+                x = hi;
+            }
+            p.length = n;
+            if (x === 0) continue;
+            if (Number.isFinite(x)) { p.push(x); continue; }
+            if (Number.isFinite(given)) fail(E.OverflowError, "intermediate overflow in fsum");
+            if (given === given) infinite += given;
+            special += given;
+            p.length = 0;
+        }
+        if (special !== 0) { if (infinite !== infinite) fail(E.ValueError, "-inf + inf in fsum"); return special; }
+        let n = p.length;
+        if (n === 0) return 0;
+        let hi = p[--n], lo = 0;
+        while (n > 0) { const x = hi, y = p[--n]; hi = x + y; lo = y - (hi - x); if (lo !== 0) break; }
+        // Half-way cases round by what is left below them.
+        if (n > 0 && ((lo < 0 && p[n - 1] < 0) || (lo > 0 && p[n - 1] > 0))) { const y = lo * 2, x = hi + y; if (y === x - hi) hi = x; }
+        return hi;
+    };
+    // The sum of the products of two lists of floats, rounded once.
+    rt.sumprod = function (xs, ys) {
+        let n = 0n, d = 1n, simple = 0, exact = true;
+        const parts = (x) => { let k = 1n; while (!Number.isInteger(x)) { x *= 2; k *= 2n; } return [BigInt(x), k]; };
+        for (let i = 0; i < xs.length; i++) {
+            simple += xs[i] * ys[i];
+            if (!exact || !Number.isFinite(xs[i]) || !Number.isFinite(ys[i])) { exact = false; continue; }
+            const [xn, xd] = parts(xs[i]), [yn, yd] = parts(ys[i]), q = xd * yd;
+            if (q > d) { n = n * (q / d) + xn * yn; d = q; } else n += xn * yn * (d / q);
+        }
+        if (!exact || n === 0n) return simple;
+        const size = (v) => (v < 0n ? -v : v).toString(2).length;
+        return size(n) - size(d) > 1024 ? (n < 0n ? -Infinity : Infinity) : rt.binop("truediv", n, d);
+    };
+    // The float an argument stands for (`__float__`, then `__index__`).
+    rt.floatOf = function (v) {
+        if (isNum(v)) return toFloat(v);
+        let r = numberDunder(v, "__float__");
+        if (r === undefined) r = numberDunder(v, "__index__");
+        if (r === undefined || !isNum(r)) fail(E.TypeError, "must be real number, not " + typeOf(v).name);
+        return toFloat(r);
+    };
     mod("math", (g) => {
-        const f = (v) => { if (isNum(v)) return toFloat(v); const m = typeMethod(v, "__float__"); if (m) return call(descrGet(m, v, typeOf(v)), [], null); fail(E.TypeError, "must be real number, not " + typeOf(v).name); };
+        const f = rt.floatOf;
         const dom = (x) => { if (Number.isNaN(x)) fail(E.ValueError, "math domain error"); return x; };
         g.set("pi", Math.PI); g.set("e", Math.E); g.set("tau", 2 * Math.PI); g.set("inf", Infinity); g.set("nan", NaN);
         // CPython's math_1: a NaN from a non-NaN argument is a domain error;
@@ -491,7 +660,7 @@
         fn(g, "isnan", 1, (a) => Number.isNaN(f(a[0])));
         fn(g, "isinf", 1, (a) => { const x = f(a[0]); return x === Infinity || x === -Infinity; });
         fn(g, "isfinite", 1, (a) => Number.isFinite(f(a[0])));
-        fnkw(g, "isclose", (a) => { const kw = kwOf(a, ["rel_tol", "abs_tol"]); const x = f(a[0]), y = f(a[1]); const rel = toFloat(kwget(kw, "rel_tol", 1e-9)), abs = toFloat(kwget(kw, "abs_tol", 0)); if (x === y) return true; if (!Number.isFinite(x) || !Number.isFinite(y)) return false; const d = Math.abs(x - y); return d <= Math.max(rel * Math.max(Math.abs(x), Math.abs(y)), abs); });
+        fnkw(g, "isclose", (a) => { const kw = kwOf(a, ["a", "b", "rel_tol", "abs_tol"]); for (const n of ["a", "b"]) if (kw !== null && kw.has(n) && a.length === (n === "a" ? 0 : 1)) a.push(kw.get(n)); if (a.length !== 2) fail(E.TypeError, "isclose() missing required argument '" + (a.length ? "b" : "a") + "' (pos " + (a.length + 1) + ")"); const x = f(a[0]), y = f(a[1]); const rel = toFloat(kwget(kw, "rel_tol", 1e-9)), abs = toFloat(kwget(kw, "abs_tol", 0)); if (x === y) return true; if (!Number.isFinite(x) || !Number.isFinite(y)) return false; const d = Math.abs(x - y); return d <= Math.max(rel * Math.max(Math.abs(x), Math.abs(y)), abs); });
         fn(g, "degrees", 1, (a) => f(a[0]) * 180 / Math.PI);
         fn(g, "radians", 1, (a) => f(a[0]) * Math.PI / 180);
         fn(g, "copysign", 2, (a) => { const x = Math.abs(f(a[0])), y = f(a[1]); return y < 0 || Object.is(y, -0) ? -x : x; });
@@ -541,7 +710,58 @@
             }
             while (x * x > n) x--; while ((x + 1n) * (x + 1n) <= n) x++; return x;
         });
-        fn(g, "fsum", 1, (a) => { let s = 0, c = 0, finite = true; for (const v of drain(a[0])) { const x = f(v); if (!Number.isFinite(x)) finite = false; const y = x - c; const t = s + y; c = (t - s) - y; s = t; } if (finite && !Number.isFinite(s)) fail(E.OverflowError, "intermediate overflow in fsum"); return s; });
+        fn(g, "fsum", 1, (a) => rt.fsum(drain(a[0]).map(f)));
+        fn(g, "sumprod", 2, (a) => {
+            const p = drain(a[0]), q = drain(a[1]);
+            if (p.length !== q.length) fail(E.ValueError, "Inputs are not the same length");
+            const plain = (xs) => xs.every((x) => isInt(x) || typeof x === "number");
+            if (plain(p) && plain(q) && !(p.every(isInt) && q.every(isInt))) return rt.sumprod(p.map(f), q.map(f));
+            return p.reduce((s, x, i) => rt.binop("add", s, rt.binop("mul", x, q[i])), 0n);
+        });
+        // The neighbour of `x` towards `y`: one step of its bits.
+        const BITS = new BigInt64Array(1), DOUBLE = new Float64Array(BITS.buffer);
+        const step = (x, y) => {
+            if (x !== x || y !== y) return NaN;
+            if (x === y) return y;
+            if (x === 0) return y > 0 ? 5e-324 : -5e-324;
+            DOUBLE[0] = x; BITS[0] += (y > x) === (x > 0) ? 1n : -1n;
+            return DOUBLE[0];
+        };
+        fnkw(g, "nextafter", (a) => {
+            const kw = kwOf(a, ["steps"]), n = kwget(kw, "steps", null);
+            let x = f(a[0]); const y = f(a[1]);
+            if (n === null) return step(x, y);
+            if (needInt(n) < 0n) fail(E.ValueError, "steps must be a non-negative integer");
+            for (let i = asInt(n); i > 0n && x !== y && x === x; i--) x = step(x, y);
+            return x;
+        });
+        fn(g, "ulp", 1, (a) => {
+            const x = Math.abs(f(a[0]));
+            if (!Number.isFinite(x)) return x;
+            const up = step(x, Infinity);
+            return up === Infinity ? x - step(x, -Infinity) : up - x;
+        });
+        fn(g, "remainder", 2, (a) => {
+            const x = f(a[0]), y = f(a[1]);
+            if (x !== x || y !== y) return NaN;
+            if (!Number.isFinite(x) || y === 0) fail(E.ValueError, "math domain error");
+            if (!Number.isFinite(y)) return x;
+            // The multiple of y nearest x, the even one of two.
+            const ax = Math.abs(x), ay = Math.abs(y), m = ax % ay, c = ay - m;
+            const r = m < c ? m : m > c ? -c : m - 2 * ((0.5 * (ax - m)) % ay);
+            return (x < 0 || Object.is(x, -0) ? -1 : 1) * r;
+        });
+        fn(g, "fma", 3, (a) => {
+            const [x, y, z] = a.map(f), plain = x * y + z;
+            if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+                if (plain !== plain && x === x && y === y && z === z) fail(E.ValueError, "invalid operation in fma");
+                return plain;
+            }
+            const r = rt.sumprod([x, z], [y, 1]);
+            if (!Number.isFinite(r)) fail(E.OverflowError, "overflow in fma");
+            // An exact zero has the sign the operands' own zeros give it.
+            return r === 0 ? (x * y === 0 || z === 0 ? plain : 0) : r;
+        });
         fnkw(g, "prod", (a) => { const kw = kwOf(a, ["start"]); let r = kwget(kw, "start", 1n); for (const v of drain(a[0])) r = R.binop("mul", r, v); return r; });
         fn(g, "dist", 2, (a) => { const p = drain(a[0]).map(f), q = drain(a[1]).map(f); return Math.hypot(...p.map((x, i) => x - q[i])); });
         // erf via its Maclaurin series near zero and a continued fraction of
@@ -1137,7 +1357,7 @@
                 n = t;
             } else if (isInt(a)) {
                 n = asInt(a); if (n < 0n) n = -n;
-            } else if (typeof a === "string" || (a !== null && typeof a === "object" && (a.cls === T.bytes || isInstance(a, T.bytes)))) {
+            } else if (typeof a === "string" || (a !== null && typeof a === "object" && rt.isBytes(a))) {
                 const bytes = typeof a === "string" ? rt.encodeStr(a, "utf-8").items : a.items;
                 const all = bytes.concat(rt.sha512(bytes));
                 n = 0n; for (const b of all) n = (n << 8n) | BigInt(b);
@@ -1163,8 +1383,8 @@
             const kw = kwOf(a, ["a", "version"]);
             const st = S(a[0]), x = a[1] !== undefined ? a[1] : kwget(kw, "a", null);
             const version = a[2] !== undefined ? a[2] : kwget(kw, "version", 2n);
-            if (Number(needInt(version)) === 1 && (typeof x === "string" || (x !== null && typeof x === "object" && x.cls === T.bytes))) {
-                const s = typeof x === "string" ? codepointsOf(x) : x.items;
+            if (Number(needInt(version)) === 1 && (typeof x === "string" || rt.bufItems(x) !== undefined)) {
+                const s = typeof x === "string" ? codepointsOf(x) : rt.bufItems(x);
                 let v = s.length ? BigInt(s[0]) << 7n : 0n;
                 for (const c of s) v = ((1000003n * v) ^ BigInt(c)) & 0xFFFFFFFFFFFFFFFFn;
                 v ^= BigInt(s.length);
@@ -1328,7 +1548,7 @@
         twoDefaults("gauss", gauss);
         twoDefaults("normalvariate", normalvariate);
         m("lognormvariate", 3, (a) => Math.exp(normalvariate(S(a[0]), num(a[1]), num(a[2]))));
-        m("expovariate", 2, (a) => { const l = num(a[1]); if (l === 0) fail(E.ZeroDivisionError, "float division by zero"); return -Math.log(1.0 - random(S(a[0]))) / l; });
+        m("expovariate", 2, (a) => { const l = a[1] === undefined ? 1 : num(a[1]); if (l === 0) fail(E.ZeroDivisionError, "float division by zero"); return -Math.log(1.0 - random(S(a[0]))) / l; }, 1);
         m("gammavariate", 3, (a) => gammavariate(S(a[0]), num(a[1]), num(a[2])));
         m("betavariate", 3, (a) => { const st = S(a[0]); const y = gammavariate(st, num(a[1]), 1.0); return y ? y / (y + gammavariate(st, num(a[2]), 1.0)) : 0.0; });
         m("paretovariate", 2, (a) => Math.pow(1.0 - random(S(a[0])), -1.0 / num(a[1])));
@@ -1351,6 +1571,10 @@
         m("__reduce__", 1, (a) => tuple([typeOf(a[0]), tuple([]), rt.callMethod(a[0], "getstate", [])]));
         m("__getstate__", 1, (a) => rt.callMethod(a[0], "getstate", []));
         m("__setstate__", 2, (a) => rt.callMethod(a[0], "setstate", [a[1]]));
+        rt.namedParams(Random.dict, {
+            uniform: "- a b", randint: "- a b", choice: "- seq", shuffle: "- x", lognormvariate: "- mu sigma", expovariate: "- lambd",
+            gammavariate: "- alpha beta", betavariate: "- alpha beta", paretovariate: "- alpha", weibullvariate: "- alpha beta", randbytes: "- n",
+        });
         g.set("Random", Random);
         const SystemRandom = rt.newType("SystemRandom", [Random], new Map(), "random");
         g.set("SystemRandom", SystemRandom);
@@ -1386,12 +1610,283 @@
             }
             return null;
         });
-        fn(g, "strftime", 2, (a) => { const d = new Date(); const pad = (n) => String(n).padStart(2, "0"); return needStr(a[0]).replace(/%([YmdHMSyjp%])/g, (_, c) => ({ Y: d.getFullYear(), m: pad(d.getMonth() + 1), d: pad(d.getDate()), H: pad(d.getHours()), M: pad(d.getMinutes()), S: pad(d.getSeconds()), y: pad(d.getFullYear() % 100), j: String(Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 86400000)).padStart(3, "0"), p: d.getHours() < 12 ? "AM" : "PM", "%": "%" })[c]); }, 1);
-        fn(g, "localtime", 1, () => { const d = new Date(); return tuple([BigInt(d.getFullYear()), BigInt(d.getMonth() + 1), BigInt(d.getDate()), BigInt(d.getHours()), BigInt(d.getMinutes()), BigInt(d.getSeconds()), BigInt((d.getDay() + 6) % 7), 1n, 0n]); }, 0);
-        g.set("gmtime", g.get("localtime"));
+        // ---- calendar time: struct_time, and formatting and parsing as the
+        // C library and `_strptime` do them (the datetime module's too).
+        const DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+        const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        const FIELDS = ["tm_year", "tm_mon", "tm_mday", "tm_hour", "tm_min", "tm_sec", "tm_wday", "tm_yday", "tm_isdst"];
+        const DAY = 86400000;
+        // Days since the epoch of a proleptic Gregorian date (month from 1).
+        const daysOf = (y, m, d) => { const t = new Date(0); t.setUTCFullYear(y, m - 1, d); return Math.round(t.getTime() / DAY); };
+        // Zone names: the host's Date says how far from UTC, not what it is called.
+        const zoneName = (off) => { if (off === 0) return "UTC"; const n = Math.abs(off) / 60, p = (x) => String(x).padStart(2, "0"); return "UTC" + (off < 0 ? "-" : "+") + p(Math.floor(n / 60)) + ":" + p(n % 60); };
+        const offsetAt = (month) => new Date(new Date().getFullYear(), month, 1).getTimezoneOffset() * 60;
+        const west = Math.max(offsetAt(0), offsetAt(6)), westDst = Math.min(offsetAt(0), offsetAt(6));
+        g.set("timezone", BigInt(west)); g.set("altzone", BigInt(westDst)); g.set("daylight", west === westDst ? 0n : 1n);
+        g.set("tzname", tuple([zoneName(-west), zoneName(-westDst)]));
+        const StructTime = rt.newType("struct_time", [T.tuple], new Map(), "time");
+        const newStruct = (items, zone, off) => {
+            const o = rt.builtinNew(StructTime, T.tuple, [tuple(items)], null);
+            o.zone = zone === undefined ? null : zone; o.off = off === undefined ? null : BigInt(off);
+            return o;
+        };
+        FIELDS.forEach((n, i) => StructTime.dict.set(n, { cls: T.property, fget: builtin(n, 1, (a) => a[0].items[i]), fset: null, fdel: null, doc: null }));
+        StructTime.dict.set("tm_zone", { cls: T.property, fget: builtin("tm_zone", 1, (a) => a[0].zone), fset: null, fdel: null, doc: null });
+        StructTime.dict.set("tm_gmtoff", { cls: T.property, fget: builtin("tm_gmtoff", 1, (a) => a[0].off), fset: null, fdel: null, doc: null });
+        StructTime.dict.set("n_fields", 11n); StructTime.dict.set("n_sequence_fields", 9n); StructTime.dict.set("n_unnamed_fields", 0n);
+        StructTime.dict.set("__new__", { cls: T.staticmethod, func: builtin("__new__", 2, (a) => {
+            const items = drain(a[1]);
+            if (items.length < 9) fail(E.TypeError, "time.struct_time() takes an at least 9-sequence (" + items.length + "-sequence given)");
+            if (items.length > 11) fail(E.TypeError, "time.struct_time() takes an at most 11-sequence (" + items.length + "-sequence given)");
+            const o = newStruct(items.slice(0, 9), items[9]);
+            if (items.length > 10) o.off = items[10];
+            return o;
+        }) });
+        StructTime.dict.set("__repr__", builtin("__repr__", 1, (a) => "time.struct_time(" + FIELDS.map((n, i) => n + "=" + repr(a[0].items[i])).join(", ") + ")"));
+        g.set("struct_time", StructTime);
+        const secondsOf = (a) => {
+            if (a.length === 0 || a[0] === null) return Date.now() / 1000;
+            if (!isNum(rt.unbox(a[0]))) fail(E.TypeError, "'" + typeOf(a[0]).name + "' object cannot be interpreted as an integer");
+            const s = toFloat(rt.unbox(a[0]));
+            if (s !== s) fail(E.ValueError, "Invalid value NaN (not a number)");
+            if (Math.abs(s) > 8.64e12) fail(E.OverflowError, "timestamp out of range for platform time_t");
+            return Math.floor(s);
+        };
+        const utcTime = (secs) => {
+            const d = new Date(secs * 1000), day = Math.floor(secs / 86400);
+            return newStruct([d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(),
+                (((day + 3) % 7) + 7) % 7, day - daysOf(d.getUTCFullYear(), 1, 1) + 1, 0].map(BigInt), "GMT", 0);
+        };
+        const localTime = (secs) => {
+            const off = -new Date(secs * 1000).getTimezoneOffset() * 60, t = utcTime(Math.floor(secs) + off);
+            t.items[8] = off === -west ? 0n : 1n; t.zone = zoneName(off); t.off = BigInt(off);
+            return t;
+        };
+        fn(g, "gmtime", 1, (a) => utcTime(secondsOf(a)), 0);
+        fn(g, "localtime", 1, (a) => localTime(secondsOf(a)), 0);
+        // The fields of a time tuple, checked as time.strftime checks them.
+        const fieldsOf = (t, name) => {
+            if (t === null || typeof t !== "object" || !isInstance(t, T.tuple)) fail(E.TypeError, "Tuple or struct_time argument required");
+            if (t.items.length !== 9) fail(E.TypeError, name + "(): illegal time tuple argument");
+            const [y, m, d, H, M, S, w, j, dst] = t.items.map((v) => Number(needInt(v)));
+            const check = (ok, what) => { if (!ok) fail(E.ValueError, what + " out of range"); };
+            check(m >= 0 && m <= 12, "month"); check(d >= 0 && d <= 31, "day of month"); check(H >= 0 && H <= 23, "hour");
+            check(M >= 0 && M <= 59, "minute"); check(S >= 0 && S <= 61, "seconds"); check(w >= -1, "day of week"); check(j >= 0 && j <= 366, "day of year");
+            return { y: y, m: m || 1, d: d || 1, H: H, M: M, S: S, w: ((w % 7) + 7) % 7, j: j || 1, dst: dst, zone: t.zone === undefined ? null : t.zone, off: t.off === undefined ? null : t.off };
+        };
+        const mktime = (f) => { const d = new Date(2000, 0, 1); d.setFullYear(f.y, f.m - 1, f.d); d.setHours(f.H, f.M, f.S, 0); return d.getTime() / 1000; };
+        const isoWeek = (f) => {
+            const day = daysOf(f.y, f.m, f.d), monday = day - f.w, thursday = new Date((monday + 3) * DAY).getUTCFullYear();
+            const jan4 = daysOf(thursday, 1, 4), first = jan4 - (((jan4 + 3) % 7) + 7) % 7;
+            return [thursday, (monday - first) / 7 + 1];
+        };
+        // One directive's text, or null when there is none of that letter.
+        const number = (n, w, pad, flags, width) => {
+            if (n >= 10 && w === 2 && flags === "" && width === "") return String(n);
+            if (flags.includes("-")) return String(n);
+            const fill = flags.includes("_") ? " " : flags.includes("0") ? "0" : pad, want = width === "" ? w : Number(width);
+            const digits = String(Math.abs(n));
+            return n < 0 ? "-" + digits.padStart(want - 1, fill) : digits.padStart(want, fill);
+        };
+        const text = (c, s, flags, width) => {
+            if (flags.includes("^")) s = s.toUpperCase();
+            else if (flags.includes("#")) s = c === "p" ? s.toLowerCase() : c === "Z" ? s : s.toUpperCase();
+            return width === "" ? s : s.padStart(Number(width), flags.includes("0") ? "0" : " ");
+        };
+        const hour12 = (f) => f.H % 12 === 0 ? 12 : f.H % 12;
+        function directive(c, f, flags, width) {
+            switch (c) {
+                case "%": return "%";
+                case "n": return "\n";
+                case "t": return "\t";
+                case "Y": return number(f.y, 4, "0", flags, width);
+                case "C": return number(Math.floor(f.y / 100), 2, "0", flags, width);
+                case "y": return number(((f.y % 100) + 100) % 100, 2, "0", flags, width);
+                case "m": return number(f.m, 2, "0", flags, width);
+                case "d": return number(f.d, 2, "0", flags, width);
+                case "e": return number(f.d, 2, " ", flags, width);
+                case "H": return number(f.H, 2, "0", flags, width);
+                case "k": return number(f.H, 2, " ", flags, width);
+                case "I": return number(hour12(f), 2, "0", flags, width);
+                case "l": return number(hour12(f), 2, " ", flags, width);
+                case "M": return number(f.M, 2, "0", flags, width);
+                case "S": return number(f.S, 2, "0", flags, width);
+                case "j": return number(f.j, 3, "0", flags, width);
+                case "u": return number(f.w + 1, 1, "0", flags, width);
+                case "w": return number((f.w + 1) % 7, 1, "0", flags, width);
+                case "U": return number(Math.floor((f.j + 6 - (f.w + 1) % 7) / 7), 2, "0", flags, width);
+                case "W": return number(Math.floor((f.j + 6 - f.w) / 7), 2, "0", flags, width);
+                case "G": return number(isoWeek(f)[0], 4, "0", flags, width);
+                case "g": return number(isoWeek(f)[0] % 100, 2, "0", flags, width);
+                case "V": return number(isoWeek(f)[1], 2, "0", flags, width);
+                case "s": return number(mktime(f), 1, "0", flags, width);
+                case "a": return text(c, DAY_NAMES[f.w].slice(0, 3), flags, width);
+                case "A": return text(c, DAY_NAMES[f.w], flags, width);
+                case "b": case "h": return text(c, MONTH_NAMES[f.m - 1].slice(0, 3), flags, width);
+                case "B": return text(c, MONTH_NAMES[f.m - 1], flags, width);
+                case "p": return text(c, f.H < 12 ? "AM" : "PM", flags, width);
+                case "P": return text(c, f.H < 12 ? "am" : "pm", flags, width);
+                case "c": return text(c, strftime("%a %b %e %H:%M:%S %Y", f), flags, width);
+                case "D": case "x": return text(c, strftime("%m/%d/%y", f), flags, width);
+                case "F": return text(c, strftime("%Y-%m-%d", f), flags, width);
+                case "R": return text(c, strftime("%H:%M", f), flags, width);
+                case "r": return text(c, strftime("%I:%M:%S %p", f), flags, width);
+                case "T": case "X": return text(c, strftime("%H:%M:%S", f), flags, width);
+                case "Z": return text(c, f.zone === null ? zoneName(f.dst > 0 ? -westDst : -west) : f.zone, flags, width);
+                case "z": {
+                    const off = f.off === null ? (f.dst > 0 ? -westDst : -west) : Number(f.off), n = Math.floor(Math.abs(off) / 60);
+                    return (off < 0 ? "-" : "+") + String(Math.floor(n / 60) * 100 + n % 60).padStart(4, "0");
+                }
+            }
+            return null;
+        }
+        const LONG_DIRECTIVE = /%([_\-0^#]*)(\d*)([EO]?)([\s\S])/uy;
+        function strftime(fmt, f) {
+            let out = "", from = 0;
+            for (;;) {
+                const at = fmt.indexOf("%", from);
+                if (at < 0 || at + 1 >= fmt.length) return out + fmt.slice(from);
+                out += fmt.slice(from, at);
+                const c = fmt[at + 1];
+                let made = c === "E" || c === "O" ? null : directive(c, f, "", "");
+                from = at + 2;
+                if (made === null) {
+                    LONG_DIRECTIVE.lastIndex = at;
+                    const m = LONG_DIRECTIVE.exec(fmt);
+                    if (m === null) { out += "%"; from = at + 1; continue; }
+                    from = at + m[0].length;
+                    made = directive(m[4], f, m[1], m[2]);
+                    if (made === null) made = m[0];
+                }
+                out += made;
+            }
+        }
+        const now = () => localTime(Math.floor(Date.now() / 1000));
+        fn(g, "strftime", 2, (a) => strftime(needStr(a[0]), fieldsOf(a.length > 1 ? a[1] : now(), "strftime")), 1);
+        fn(g, "mktime", 1, (a) => mktime(fieldsOf(a[0], "mktime")));
+        const asctime = (f) => strftime("%a %b ", f) + String(f.d).padStart(2, " ") + strftime(" %H:%M:%S ", f) + f.y;
+        fn(g, "asctime", 1, (a) => asctime(fieldsOf(a.length ? a[0] : now(), "asctime")), 0);
+        fn(g, "ctime", 1, (a) => asctime(fieldsOf(localTime(secondsOf(a)), "ctime")), 0);
+
+        // `_strptime`: the format as a regular expression, then the date the
+        // parts found give.
+        const either = (names) => names.slice().sort((x, y) => y.length - x.length).join("|");
+        const DIRECTIVES = {
+            d: "3[0-1]|[1-2]\\d|0[1-9]|[1-9]| [1-9]", f: "[0-9]{1,6}", H: "2[0-3]|[0-1]\\d|\\d", I: "1[0-2]|0[1-9]|[1-9]| [1-9]", G: "\\d\\d\\d\\d",
+            j: "36[0-6]|3[0-5]\\d|[1-2]\\d\\d|0[1-9]\\d|00[1-9]|[1-9]\\d|0[1-9]|[1-9]", m: "1[0-2]|0[1-9]|[1-9]", M: "[0-5]\\d|\\d", S: "6[0-1]|[0-5]\\d|\\d",
+            U: "5[0-3]|[0-4]\\d|\\d", W: "5[0-3]|[0-4]\\d|\\d", w: "[0-6]", u: "[1-7]", V: "5[0-3]|0[1-9]|[1-4]\\d|\\d", y: "\\d\\d", Y: "\\d\\d\\d\\d",
+            z: "[+-]\\d\\d:?[0-5]\\d(?::?[0-5]\\d(?:\\.\\d{1,6})?)?|(?-i:Z)", p: "am|pm", Z: "utc|gmt",
+            a: either(DAY_NAMES.map((n) => n.slice(0, 3))), A: either(DAY_NAMES), b: either(MONTH_NAMES.map((n) => n.slice(0, 3))), B: either(MONTH_NAMES),
+        };
+        const COMPOUND = { c: "%a %b %d %H:%M:%S %Y", x: "%m/%d/%y", X: "%H:%M:%S" };
+        const formats = new Map();
+        function formatRegex(fmt) {
+            let re = formats.get(fmt);
+            if (re !== undefined) return re;
+            let source = "", text = fmt;
+            const seen = new Set();
+            for (let i = 0; i < text.length; i++) {
+                const c = text[i];
+                if (/\s/.test(c)) { while (i + 1 < text.length && /\s/.test(text[i + 1])) i++; source += "\\s+"; continue; }
+                if (c !== "%") { source += /[\\.^$*+?(){}\[\]|\/\-]/.test(c) ? "\\" + c : c; continue; }
+                const d = text[++i];
+                if (d === undefined) fail(E.ValueError, "stray % in format " + repr(fmt));
+                if (d === "%") { source += "%"; continue; }
+                if (COMPOUND[d] !== undefined) { text = text.slice(0, i + 1) + COMPOUND[d] + text.slice(i + 1); continue; }
+                if (DIRECTIVES[d] === undefined) fail(E.ValueError, repr(d) + " is a bad directive in format " + repr(fmt));
+                if (seen.has(d)) throw call(R.import("re", null).globals.get("error"), ["redefinition of group name " + repr(d) + " as group " + (seen.size + 1) + "; was group " + ([...seen].indexOf(d) + 1)], null);
+                seen.add(d);
+                source += "(?<" + d + ">" + DIRECTIVES[d] + ")";
+            }
+            re = new RegExp(source.replace(/\\([\/\-])/g, (m, x) => x === "/" ? "\\/" : "-"), "iuy");
+            if (formats.size > 50) formats.clear();
+            formats.set(fmt, re);
+            return re;
+        }
+        // The day of the year (from 1) of a week number and weekday (0 = Monday).
+        const fromWeek = (year, week, weekday, monday) => {
+            let first = ((daysOf(year, 1, 1) + 3) % 7 + 7) % 7;
+            if (!monday) { first = (first + 1) % 7; weekday = (weekday + 1) % 7; }
+            const lead = (7 - first) % 7;
+            return week === 0 ? 1 + weekday - first : 1 + lead + 7 * (week - 1) + weekday;
+        };
+        function strptime(text, fmt) {
+            const re = formatRegex(fmt);
+            re.lastIndex = 0;
+            const m = re.exec(text);
+            if (m === null) fail(E.ValueError, "time data " + repr(text) + " does not match format " + repr(fmt));
+            if (re.lastIndex !== text.length) fail(E.ValueError, "unconverted data remains: " + text.slice(re.lastIndex));
+            const s = m.groups === undefined ? {} : m.groups, n = (k) => Number(s[k]), has = (k) => s[k] !== undefined;
+            const index = (names, v) => names.findIndex((x) => x.toLowerCase() === v.toLowerCase());
+            let year = has("Y") ? n("Y") : has("y") ? n("y") + (n("y") <= 68 ? 2000 : 1900) : null, iso = has("G") ? n("G") : null;
+            let month = has("m") ? n("m") : has("B") ? index(MONTH_NAMES, s.B) + 1 : has("b") ? index(MONTH_NAMES.map((x) => x.slice(0, 3)), s.b) + 1 : 1;
+            let day = has("d") ? n("d") : 1, julian = has("j") ? n("j") : null;
+            let weekday = has("A") ? index(DAY_NAMES, s.A) : has("a") ? index(DAY_NAMES.map((x) => x.slice(0, 3)), s.a) : has("w") ? (n("w") + 6) % 7 : has("u") ? n("u") - 1 : null;
+            let hour = has("H") ? n("H") : 0;
+            if (has("I")) { hour = n("I") % 12; if (has("p") && s.p.toLowerCase() === "pm") hour += 12; }
+            if (iso !== null) {
+                if (julian !== null) fail(E.ValueError, "Day of the year directive '%j' is not compatible with ISO year directive '%G'. Use '%Y' instead.");
+                if (!has("V") || weekday === null) fail(E.ValueError, "ISO year directive '%G' must be used with the ISO week directive '%V' and a weekday directive ('%A', '%a', '%w', or '%u').");
+            } else if (has("V")) {
+                fail(E.ValueError, year === null || weekday === null
+                    ? "ISO week directive '%V' must be used with the ISO year directive '%G' and a weekday directive ('%A', '%a', '%w', or '%u')."
+                    : "ISO week directive '%V' is incompatible with the year directive '%Y'. Use the ISO year '%G' instead.");
+            }
+            let leap = false;
+            if (year === null && month === 2 && day === 29) { year = 1904; leap = true; }
+            else if (year === null) year = 1900;
+            if (julian === null && weekday !== null) {
+                if (has("U") || has("W")) {
+                    julian = fromWeek(year, has("U") ? n("U") : n("W"), weekday, !has("U"));
+                    if (julian <= 0) { year--; julian += daysOf(year + 1, 1, 1) - daysOf(year, 1, 1); }
+                } else if (iso !== null) {
+                    if (n("V") === 53 && isoWeek({ y: iso, m: 12, d: 28, w: ((daysOf(iso, 12, 28) + 3) % 7 + 7) % 7 })[1] !== 53) fail(E.ValueError, "Invalid week: 53");
+                    const jan4 = daysOf(iso, 1, 4), date = new Date((jan4 - ((jan4 + 3) % 7 + 7) % 7 + (n("V") - 1) * 7 + weekday) * DAY);
+                    year = date.getUTCFullYear(); month = date.getUTCMonth() + 1; day = date.getUTCDate();
+                }
+            }
+            if (julian === null) {
+                const next = daysOf(year, month, day);
+                if (new Date(next * DAY).getUTCMonth() + 1 !== month) fail(E.ValueError, "day is out of range for month");
+                julian = next - daysOf(year, 1, 1) + 1;
+            } else {
+                const date = new Date((daysOf(year, 1, 1) + julian - 1) * DAY);
+                year = date.getUTCFullYear(); month = date.getUTCMonth() + 1; day = date.getUTCDate();
+            }
+            if (weekday === null) weekday = ((daysOf(year, month, day) + 3) % 7 + 7) % 7;
+            let off = null, micro = has("f") ? Number(s.f.padEnd(6, "0")) : 0, offMicro = 0;
+            if (has("z")) {
+                off = 0;
+                if (s.z !== "Z") {
+                    const z = s.z.slice(1);
+                    if (z[2] === ":" && z.length > 5 && z[5] !== ":") fail(E.ValueError, "Inconsistent use of : in " + s.z);
+                    const digits = z.replace(/:/g, ""), sign = s.z[0] === "-" ? -1 : 1;
+                    off = sign * (Number(digits.slice(0, 2)) * 3600 + Number(digits.slice(2, 4)) * 60 + Number(digits.slice(4, 6) || 0));
+                    offMicro = sign * Number((digits.slice(7) || "").padEnd(6, "0"));
+                }
+            }
+            if (leap) year = 1900;
+            return { items: [year, month, day, hour, has("M") ? n("M") : 0, has("S") ? n("S") : 0, weekday, julian, has("Z") ? 0 : -1].map(BigInt), zone: has("Z") ? s.Z.toUpperCase() : null, off: off, micro: micro, offMicro: offMicro };
+        }
+        const textArg = (v, i) => { if (typeof v !== "string") fail(E.TypeError, "strptime() argument " + i + " must be str, not <class '" + typeOf(v).name + "'>"); return v; };
+        fn(g, "strptime", 2, (a) => { const r = strptime(textArg(a[0], 0), a.length > 1 ? textArg(a[1], 1) : "%a %b %d %H:%M:%S %Y"); return newStruct(r.items, r.zone, r.off === null ? undefined : r.off); }, 1);
+        // The fields of a date and time of day that are known to be right.
+        const DAYS_BEFORE = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+        const dateFields = (items) => {
+            const [y, m, d, H, M, S] = items.map(Number), leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+            const j = DAYS_BEFORE[m - 1] + d + (leap && m > 2 ? 1 : 0), x = y - 1;
+            return { y: y, m: m, d: d, H: H, M: M, S: S, w: (x + Math.floor(x / 4) - Math.floor(x / 100) + Math.floor(x / 400) + j + 6) % 7, j: j, dst: -1, zone: null, off: null };
+        };
+        // For the datetime module: a time tuple formatted (or the six numbers of
+        // a date and time without a zone), and a string parsed with its
+        // microseconds.
+        fn(g, "_format", 2, (a) => strftime(a[0], a[1].items.length === 6 ? dateFields(a[1].items) : fieldsOf(a[1], "strftime")));
+        fn(g, "_parse", 2, (a) => { const r = strptime(needStr(a[0]), needStr(a[1])); return tuple([tuple(r.items.slice(0, 6)), BigInt(r.micro), r.off === null ? null : BigInt(r.off), BigInt(r.offMicro), r.zone]); });
     });
     mod("sys", (g) => {
-        g.set("argv", list([rt.entryModule() ? rt.entryModule().file || "main.py" : "main.py"].concat(rt.argv)));
+        // The program as it was named: `-c` and `-` for one with no file.
+        const program = (rt.entryModule() && rt.entryModule().file) || "main.py";
+        g.set("argv", list([program === "<string>" ? "-c" : program === "<stdin>" ? "-" : program].concat(rt.argv)));
         const VersionInfo = rt.newType("version_info", [T.tuple], new Map(), "sys");
         const viFields = ["major", "minor", "micro", "releaselevel", "serial"];
         for (let i = 0; i < viFields.length; i++) VersionInfo.dict.set(viFields[i], { cls: T.property, fget: builtin(viFields[i], 1, (a) => a[0].items[i]), fset: null, fdel: null, doc: null });
@@ -1406,11 +1901,9 @@
             const bt = pyClass("BufferedWriter", "io", {
                 write: (a) => {
                     const b = a[1];
-                    if (b === null || typeof b !== "object" || (b.cls !== T.bytes && b.cls !== T.bytearray && b.cls !== T.memoryview)) {
-                        fail(E.TypeError, "a bytes-like object is required, not '" + typeOf(b).name + "'");
-                    }
-                    rt.writeBytesOut(b, isErr);
-                    return BigInt(b.items.length);
+                    const items = rt.needBuffer(b);
+                    rt.writeBytesOut(b.cls === T.bytes ? b : rt.bytes(items), isErr);
+                    return BigInt(items.length);
                 },
                 flush: () => { rt.flushStream(isErr); return null; },
             });
@@ -1498,37 +1991,171 @@
         fn(g, "urandom", 1, (a) => { const n = Number(needInt(a[0])); if (n < 0) fail(E.ValueError, "negative argument not allowed"); const out = rt.zeroBytes(n); for (let i = 0; i < n; i++) out[i] = Math.floor(Math.random() * 256); return rt.bytes(out); });
     });
     mod("io", (g) => {
-        const StringIO = pyClass("StringIO", "io", {
-            __init__: (a) => { a[0].dict.set("_buf", a.length > 1 ? needStr(a[1]) : ""); a[0].dict.set("_pos", 0); return null; },
-            write: (a) => { const s = needStr(a[1]); a[0].dict.set("_buf", a[0].dict.get("_buf") + s); return BigInt(s.length); },
-            getvalue: (a) => a[0].dict.get("_buf"),
-            read: (a) => { const b = a[0].dict.get("_buf"), p = a[0].dict.get("_pos"); a[0].dict.set("_pos", b.length); return b.slice(p); },
-            readline: (a) => { const b = a[0].dict.get("_buf"), p = a[0].dict.get("_pos"); const i = b.indexOf("\n", p); const end = i < 0 ? b.length : i + 1; a[0].dict.set("_pos", end); return b.slice(p, end); },
-            readlines: (a) => list(a[0].dict.get("_buf").slice(a[0].dict.get("_pos")).split(/(?<=\n)/).filter((x) => x.length)),
-            seek: (a) => { a[0].dict.set("_pos", Number(needInt(a[1]))); return a[1]; },
-            tell: (a) => BigInt(a[0].dict.get("_pos")),
-            close: () => null, flush: () => null,
-            __enter__: (a) => a[0], __exit__: () => false,
-            __iter__: (a) => iter(list(a[0].dict.get("_buf").split(/(?<=\n)/).filter((x) => x.length))),
+        for (const cls of rt.ioTypes) g.set(cls.name, cls);
+        g.set("open", rt.builtins.get("open"));
+        g.set("SEEK_SET", 0n); g.set("SEEK_CUR", 1n); g.set("SEEK_END", 2n); g.set("DEFAULT_BUFFER_SIZE", 8192n);
+        const Unsupported = g.get("UnsupportedOperation");
+        // Both keep their state in `io` on the instance: the text (StringIO,
+        // positions in UTF-16 units) or byte array (BytesIO), and where in it they are.
+        const state = (self) => { const s = self.io; if (s === undefined) fail(E.ValueError, "I/O operation on uninitialized object"); if (s.closed) fail(E.ValueError, "I/O operation on closed file" + (s.text === undefined ? "." : "")); return s; };
+        const open = (self) => { if (self.io !== undefined && self.io.closed) fail(E.ValueError, "I/O operation on closed file."); state(self); };
+        const size = (v) => { if (v === undefined || v === null) return -1; if (!isInt(v) && numberDunder(v, "__index__") === undefined) fail(E.TypeError, "argument should be integer or None, not '" + typeOf(v).name + "'"); return Number(rt.indexOf(v)); };
+        const attr = (cls, name, get) => cls.dict.set(name, { cls: T.property, fget: builtin(name, 1, (a) => get(a[0])), fset: null, fdel: null, doc: null });
+        const define = (cls, methods) => { for (const [name, [arity, code, min]] of Object.entries(methods)) cls.dict.set(name, builtin(name, arity, code, min)); };
+        // Lines come from the class's own readline when a subclass has one.
+        const lineOf = (cls) => { const own = cls.dict.get("readline"); return (self) => typeMethod(self, "readline") === own ? own.code([self]) : rt.callMethod(self, "readline", []); };
+        const lines = (line, empty) => ({
+            // IOBase's own methods word the error with a full stop.
+            __iter__: [1, (a) => { open(a[0]); return a[0]; }],
+            __next__: [1, (a) => { state(a[0]); const l = line(a[0]); if (empty(l)) throw rt.makeExc(E.StopIteration, []); return l; }],
+            readlines: [2, (a) => {
+                open(a[0]);
+                const hint = size(a[1]), out = [];
+                for (let n = 0; hint <= 0 || (a[0].io.text === undefined ? n < hint : n <= hint);) { const l = line(a[0]); if (empty(l)) break; out.push(l); n += Number(len(l)); }
+                return list(out);
+            }, 1],
+            readable: [1, (a) => { state(a[0]); return true; }], writable: [1, (a) => { state(a[0]); return true; }], seekable: [1, (a) => { state(a[0]); return true; }],
+            tell: [1, (a) => BigInt(position(state(a[0])))],
+            close: [1, (a) => { if (a[0].io !== undefined) a[0].io.closed = true; return null; }],
+            detach: [1, () => fail(Unsupported, "detach")],
         });
+        const position = (s) => s.text === undefined || !rt.hasSurrogate(s.text) ? s.pos : rt.strLen(s.text.slice(0, s.pos)) + Math.max(0, s.pos - s.text.length);
+        // `count` characters on from UTF-16 unit `at` (past the end, one unit each).
+        const advance = (text, at, count) => {
+            if (!rt.hasSurrogate(text)) return at + count;
+            for (; count > 0 && at < text.length; count--) at += text.codePointAt(at) > 0xffff ? 2 : 1;
+            return at + count;
+        };
+
+        const StringIO = rt.newType("StringIO", [g.get("TextIOBase")], new Map(), "io");
+        const line = lineOf(StringIO);
+        const NEWLINES = { "\r\n": 4, "\r": 1, "\n": 2 };
+        const translate = (s, text) => {
+            if (s.newline !== null && s.newline !== "") return s.newline === "\n" ? text : text.replace(/\n/g, s.newline);
+            for (const found of text.match(/\r\n|\r|\n/g) || []) s.seen |= NEWLINES[found];
+            return s.newline === null ? text.replace(/\r\n?/g, "\n") : text;
+        };
+        define(StringIO, {
+            __init__: [3, (a) => {
+                const init = a[1] === undefined || a[1] === null ? "" : rt.unbox(a[1]), newline = a[2] === undefined ? "\n" : a[2] === null ? null : rt.unbox(a[2]);
+                if (newline !== null && typeof newline !== "string") fail(E.TypeError, "newline must be str or None, not " + typeOf(a[2]).name);
+                if (newline !== null && !["", "\n", "\r", "\r\n"].includes(newline)) fail(E.ValueError, "illegal newline value: " + repr(newline));
+                if (typeof init !== "string") fail(E.TypeError, "initial_value must be str or None, not " + typeOf(a[1]).name);
+                const s = a[0].io = { text: "", pos: 0, newline: newline, seen: 0, closed: false };
+                s.text = translate(s, init);
+                return null;
+            }, 1],
+            write: [2, (a) => {
+                const s = state(a[0]), given = rt.unbox(a[1]);
+                if (typeof given !== "string") fail(E.TypeError, "string argument expected, got '" + typeOf(a[1]).name + "'");
+                const text = translate(s, given);
+                if (text !== "") {
+                    // What is written replaces as many characters as it has.
+                    if (s.pos === s.text.length) s.text = rt.checkedText(s.text + text);
+                    else { const old = s.pos > s.text.length ? s.text + "\0".repeat(s.pos - s.text.length) : s.text; s.text = rt.checkedText(old.slice(0, s.pos) + text + old.slice(advance(old, s.pos, rt.strLen(text)))); }
+                    s.pos += text.length;
+                }
+                return BigInt(rt.strLen(given));
+            }],
+            getvalue: [1, (a) => state(a[0]).text],
+            read: [2, (a) => { const s = state(a[0]), n = size(a[1]), from = s.pos; s.pos = n < 0 ? Math.max(from, s.text.length) : from >= s.text.length ? from : Math.min(s.text.length, advance(s.text, from, n)); return s.text.slice(from, s.pos); }, 1],
+            readline: [2, (a) => {
+                const s = state(a[0]), limit = size(a[1]), from = s.pos, text = s.text;
+                if (from >= text.length || limit === 0) return "";
+                let end;
+                if (s.newline === "") { NEWLINE.lastIndex = from; const m = NEWLINE.exec(text); end = m === null ? -1 : m.index + m[0].length; }
+                else { const nl = s.newline === null ? "\n" : s.newline, i = text.indexOf(nl, from); end = i < 0 ? -1 : i + nl.length; }
+                if (end < 0) end = text.length;
+                if (limit > 0) end = Math.min(end, advance(text, from, limit));
+                s.pos = end;
+                return text.slice(from, end);
+            }, 1],
+            seek: [3, (a) => {
+                const s = state(a[0]), off = Number(needInt(a[1])), whence = a[2] === undefined ? 0 : Number(needInt(a[2]));
+                if (whence !== 0 && whence !== 1 && whence !== 2) fail(E.ValueError, "Invalid whence (" + whence + ", should be 0, 1 or 2)");
+                if (whence === 0 && off < 0) fail(E.ValueError, "Negative seek position " + off);
+                if (whence !== 0 && off !== 0) fail(E.OSError, "Can't do nonzero cur-relative seeks");
+                if (whence === 0) s.pos = advance(s.text, 0, off); else if (whence === 2) s.pos = s.text.length;
+                return BigInt(position(s));
+            }, 2],
+            truncate: [2, (a) => {
+                const s = state(a[0]), n = a[1] === undefined || a[1] === null ? position(s) : size(a[1]);
+                if (n < 0) fail(E.ValueError, "Negative size value " + n);
+                s.text = s.text.slice(0, advance(s.text, 0, n));
+                return BigInt(n);
+            }, 1],
+        });
+        const NEWLINE = /\r\n|\r|\n/g;
+        define(StringIO, lines(line, (l) => l === ""));
+        define(StringIO, { flush: [1, () => null] });
+        rt.namedParams(StringIO.dict, { __init__: "self initial_value newline" });
+        attr(StringIO, "closed", (o) => o.io === undefined || o.io.closed);
+        attr(StringIO, "newlines", (o) => { const seen = state(o).seen, all = Object.keys(NEWLINES).filter((nl) => seen & NEWLINES[nl]).sort((x, y) => (x.length - y.length) || (NEWLINES[x] - NEWLINES[y])); return all.length === 0 ? null : all.length === 1 ? all[0] : tuple(all); });
+        attr(StringIO, "line_buffering", (o) => { state(o); return false; });
+        for (const name of ["encoding", "errors"]) attr(StringIO, name, () => null);
         g.set("StringIO", StringIO);
-        const BytesIO = pyClass("BytesIO", "io", {
-            __init__: (a) => { const init = a.length > 1 && a[1] !== null ? a[1] : null; if (init !== null && (typeof init !== "object" || init.cls !== T.bytes)) fail(E.TypeError, "a bytes-like object is required, not '" + typeOf(init).name + "'"); a[0].dict.set("_buf", init === null ? [] : init.items.slice()); a[0].dict.set("_pos", 0); return null; },
-            write: (a) => { const b = a[1]; if (b === null || typeof b !== "object" || b.cls !== T.bytes) fail(E.TypeError, "a bytes-like object is required, not '" + typeOf(b).name + "'"); const buf = a[0].dict.get("_buf"); let pos = a[0].dict.get("_pos"); for (const x of b.items) buf[pos++] = x; a[0].dict.set("_pos", pos); return BigInt(b.items.length); },
-            getvalue: (a) => rt.bytes(a[0].dict.get("_buf").slice()),
-            read: (a) => { const buf = a[0].dict.get("_buf"), p = a[0].dict.get("_pos"); const n = a[1] === undefined || a[1] === null ? -1 : Number(needInt(a[1])); const end = n < 0 ? buf.length : Math.min(buf.length, p + n); a[0].dict.set("_pos", end); return rt.bytes(buf.slice(p, end)); },
-            readline: (a) => { const buf = a[0].dict.get("_buf"), p = a[0].dict.get("_pos"); let i = buf.indexOf(10, p); i = i < 0 ? buf.length : i + 1; a[0].dict.set("_pos", i); return rt.bytes(buf.slice(p, i)); },
-            seek: (a) => { const whence = a[2] === undefined ? 0 : Number(needInt(a[2])); const off = Number(needInt(a[1])); const buf = a[0].dict.get("_buf"); const pos = whence === 0 ? off : whence === 1 ? a[0].dict.get("_pos") + off : buf.length + off; a[0].dict.set("_pos", Math.max(0, pos)); return BigInt(Math.max(0, pos)); },
-            tell: (a) => BigInt(a[0].dict.get("_pos")),
-            truncate: (a) => { const buf = a[0].dict.get("_buf"); const n = a[1] === undefined ? a[0].dict.get("_pos") : Number(needInt(a[1])); buf.length = n; return BigInt(n); },
-            close: () => null, flush: () => null, readable: () => true, writable: () => true, seekable: () => true,
-            __enter__: (a) => a[0], __exit__: () => false,
+
+        const BytesIO = rt.newType("BytesIO", [g.get("BufferedIOBase")], new Map(), "io");
+        const byteLine = lineOf(BytesIO);
+        const take = (s, end) => { const out = s.items.slice(s.pos, end); s.pos = Math.max(s.pos, end); return rt.bytes(out); };
+        const readBytes = (a) => { const s = state(a[0]), n = size(a[1]); return take(s, n < 0 ? s.items.length : Math.min(s.items.length, s.pos + n)); };
+        define(BytesIO, {
+            __init__: [2, (a) => { a[0].io = { items: a[1] === undefined || a[1] === null ? [] : rt.needBuffer(a[1]).slice(), pos: 0, closed: false }; return null; }, 1],
+            write: [2, (a) => {
+                const s = state(a[0]), more = rt.needBuffer(a[1]), items = s.items, n = more.length;
+                if (n === 0) return 0n;
+                while (items.length < s.pos) items.push(0);
+                for (let i = 0; i < n; i++, s.pos++) { if (s.pos < items.length) items[s.pos] = more[i]; else items.push(more[i]); }
+                return BigInt(n);
+            }],
+            getvalue: [1, (a) => rt.bytes(state(a[0]).items.slice())],
+            // A view that writes through to the buffer.
+            getbuffer: [1, (a) => call(T.memoryview, [{ cls: T.bytearray, items: state(a[0]).items, dict: new Map() }], null)],
+            read: [2, readBytes, 1], read1: [2, readBytes, 1],
+            readinto: [2, (a) => {
+                const s = state(a[0]);
+                if (!rt.bufWritable(a[1])) fail(E.TypeError, "readinto() argument must be read-write bytes-like object, not " + typeOf(a[1]).name);
+                const got = take(s, Math.min(s.items.length, s.pos + rt.bufItems(a[1]).length)).items;
+                rt.bufStore(a[1], 0, got);
+                return BigInt(got.length);
+            }],
+            readline: [2, (a) => {
+                const s = state(a[0]), limit = size(a[1]), nl = s.items.indexOf(10, s.pos);
+                const end = nl < 0 ? s.items.length : nl + 1;
+                return take(s, limit < 0 ? end : Math.min(end, s.pos + limit));
+            }, 1],
+            seek: [3, (a) => {
+                const s = state(a[0]), off = Number(needInt(a[1])), whence = a[2] === undefined ? 0 : Number(needInt(a[2]));
+                if (whence !== 0 && whence !== 1 && whence !== 2) fail(E.ValueError, "invalid whence (" + whence + ", should be 0, 1 or 2)");
+                if (whence === 0 && off < 0) fail(E.ValueError, "negative seek value " + off);
+                s.pos = Math.max(0, off + (whence === 0 ? 0 : whence === 1 ? s.pos : s.items.length));
+                return BigInt(s.pos);
+            }, 2],
+            truncate: [2, (a) => {
+                const s = state(a[0]), n = a[1] === undefined || a[1] === null ? s.pos : size(a[1]);
+                if (n < 0) fail(E.ValueError, "negative size value " + n);
+                if (n < s.items.length) s.items.length = n;
+                return BigInt(n);
+            }, 1],
         });
+        define(BytesIO, lines(byteLine, (l) => l.items.length === 0));
+        rt.namedParams(BytesIO.dict, { __init__: "self initial_bytes", read: "self size", read1: "self size" });
+        attr(BytesIO, "closed", (o) => o.io === undefined || o.io.closed);
         g.set("BytesIO", BytesIO);
     });
 
+    // What codecs.py is built on: the runtime's own text encodings.
+    mod("_codecs", (g) => {
+        const hooks = rt.codecHooks;
+        fn(g, "encode_text", 3, (a) => { if (typeof rt.unbox(a[0]) !== "string") fail(E.TypeError, "encode() argument 1 must be str, not " + typeOf(a[0]).name); return rt.encodeStr(rt.unbox(a[0]), a[1], a[2]); });
+        fn(g, "decode_text", 3, (a) => { const items = rt.needBuffer(a[0]); return rt.decodeBytes(a[0].cls === T.bytes ? a[0] : rt.bytes(items), a[1], a[2]); });
+        fn(g, "name_of", 1, (a) => { const name = hooks.nameOf(needStr(a[0])); return name === undefined ? null : name; });
+        fn(g, "set_search", 1, (a) => { hooks.search = a[0]; return null; });
+        fn(g, "set_error_handler", 2, (a) => { hooks.errors.set(needStr(a[0]), a[1]); return null; });
+    });
+
     // ---- json ------------------------------------------------------------------------------------------------------------------------
-    mod("json", (g) => {
+    mod("json", (g, m) => {
         // The encoder renders straight from the Python values: ints and
         // floats stay distinct (1.0 is "1.0"), a dict is its entries in
         // insertion order (so any key text is just a key), and `default`
@@ -1552,6 +2179,8 @@
             if (typeof k === "boolean") return k ? "true" : "false";
             if (typeof k === "bigint") return k.toString();
             if (typeof k === "number") return floatText(k, o);
+            // An instance of a subclass of str, int or float is its value.
+            if (typeof k === "object" && k.pyval !== undefined) return keyText(k.pyval, o);
             if (o.skipKeys) return undefined;
             fail(E.TypeError, "keys must be str, int, float, bool or None, not " + typeOf(k).name);
         }
@@ -1566,6 +2195,7 @@
             const c = v.cls;
             if (c === T.list || c === T.tuple || (v.items !== undefined && (isInstance(v, T.list) || isInstance(v, T.tuple)))) return encodeSeq(v, o, level);
             if (c === T.dict || (v.map !== undefined && isInstance(v, T.dict))) return encodeDict(v, o, level);
+            if (v.pyval !== undefined) return encode(v.pyval, o, level);
             if (o.dflt === null) fail(E.TypeError, "Object of type " + typeOf(v).name + " is not JSON serializable");
             enter(v, o);
             const r = encode(call(o.dflt, [v], null), o, level);
@@ -1632,7 +2262,7 @@
             // An int indent is that many spaces per level, a str is itself.
             const indent = indentV === null ? null : isInt(indentV) ? " ".repeat(Math.max(0, Number(asInt(indentV)))) : needStr(indentV);
             const seps = kwget(kw, "separators", null);
-            const o = {
+            return render(v, {
                 indent: indent,
                 sep: seps !== null ? str(getitem(seps, 0n)) : indent === null ? ", " : ",",
                 kv: seps !== null ? str(getitem(seps, 1n)) : ": ",
@@ -1642,7 +2272,9 @@
                 allowNan: truth(kwget(kw, "allow_nan", true)),
                 skipKeys: truth(kwget(kw, "skipkeys", false)),
                 seen: new Set(),
-            };
+            });
+        }
+        function render(v, o) {
             if (JSON_NATIVE !== null) {
                 const r = JSON_NATIVE(0, v, o.indent, o.sep, o.kv, (o.sortKeys ? 1 : 0) | (o.ensureAscii ? 2 : 0) | (o.allowNan ? 4 : 0), T.list, T.tuple, T.dict);
                 if (r !== undefined) return r;
@@ -1651,24 +2283,24 @@
         }
         // A JSON number at lastIndex (sticky: no copy of the rest of the text).
         const NUMBER = /-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/y;
+        const CONTROL = /[\0-\x1f]/g;
         // A small JSON reader producing Python values directly: ints stay
         // exact (BigInt) and `1.0` stays a float, which JSON.parse cannot do.
         // object_hook / object_pairs_hook / parse_float / parse_int /
-        // parse_constant apply as in CPython.
-        function loads(s, kw) {
+        // parse_constant apply as in CPython. `start` (raw_decode) reads the
+        // one value there and answers [value, where it ends].
+        function loads(s, kw, start) {
+            const strict = truth(kwget(kw, "strict", true));
             const objectHook = kwget(kw, "object_hook", null), pairsHook = kwget(kw, "object_pairs_hook", null);
             const pFloat = kwget(kw, "parse_float", null), pInt = kwget(kw, "parse_int", null), pConst = kwget(kw, "parse_constant", null);
-            if (JSON_NATIVE !== null && objectHook === null && pairsHook === null && pFloat === null && pInt === null && pConst === null) {
+            if (strict && start === undefined && JSON_NATIVE !== null && objectHook === null && pairsHook === null && pFloat === null && pInt === null && pConst === null) {
                 const r = JSON_NATIVE(1, s, JSON_LIST, JSON_DICT);
                 if (r !== undefined) return r;
             }
-            let i = 0;
+            let i = start === undefined ? 0 : start;
             const n = s.length;
-            const err = (msg, at) => {
-                const pos = at === undefined ? i : at;
-                const line = s.slice(0, pos).split("\n").length, col = pos === 0 ? 1 : pos - s.lastIndexOf("\n", pos - 1);
-                throw rt.makeExc(E.JSONDecodeError, [msg + ": line " + line + " column " + col + " (char " + pos + ")"]);
-            };
+            const err = (msg, at) => { throw call(E.JSONDecodeError, [msg, s, BigInt(rt.strLen(s.slice(0, at === undefined ? i : at)))], null); };
+            if (start === undefined && s.charCodeAt(0) === 0xfeff) err("Unexpected UTF-8 BOM (decode using utf-8-sig)");
             const ws = () => { let c; while (i < n && ((c = s.charCodeAt(i)) === 32 || c === 9 || c === 10 || c === 13)) i++; };
             const constant = (text, v) => { i += text.length; return pConst === null ? v : call(pConst, [text], null); };
             function object() {
@@ -1676,8 +2308,9 @@
                 const d = pairsHook === null ? dict() : null, pairs = d === null ? [] : null;
                 i++; if (s.charCodeAt(i) <= 32) ws();
                 if (s[i] !== "}") {
-                    for (;;) {
-                        if (s.charCodeAt(i) <= 32) ws(); if (s[i] !== '"') err("Expecting property name enclosed in double quotes");
+                    for (let comma = -1; ; comma = i - 1) {
+                        if (s.charCodeAt(i) <= 32) ws();
+                        if (s[i] !== '"') { if (comma >= 0 && s[i] === "}") err("Illegal trailing comma before end of object", comma); err("Expecting property name enclosed in double quotes"); }
                         const k = string(); if (s.charCodeAt(i) <= 32) ws(); if (s[i] !== ":") err("Expecting ':' delimiter"); i++;
                         const v = value();
                         if (d !== null) dictSet(d, k, v); else pairs.push(tuple([k, v]));
@@ -1706,7 +2339,7 @@
                     return pInt === null ? BigInt(m[0]) : call(pInt, [m[0]], null);
                 }
                 if (c === "{") return object();
-                if (c === "[") { i++; const items = []; if (s.charCodeAt(i) <= 32) ws(); if (s[i] === "]") { i++; return list(items); } for (;;) { items.push(value()); if (s.charCodeAt(i) <= 32) ws(); if (s[i] === ",") { i++; continue; } if (s[i] === "]") { i++; return list(items); } err("Expecting ',' delimiter"); } }
+                if (c === "[") { i++; const items = []; if (s.charCodeAt(i) <= 32) ws(); if (s[i] === "]") { i++; return list(items); } for (;;) { items.push(value()); if (s.charCodeAt(i) <= 32) ws(); if (s[i] === ",") { const comma = i++; if (s.charCodeAt(i) <= 32) ws(); if (s[i] === "]") err("Illegal trailing comma before end of array", comma); continue; } if (s[i] === "]") { i++; return list(items); } err("Expecting ',' delimiter"); } }
                 if (c === '"') return string();
                 if (s.startsWith("true", i)) { i += 4; return true; }
                 if (s.startsWith("false", i)) { i += 5; return false; }
@@ -1733,12 +2366,16 @@
                     let j = s.indexOf('"', i);
                     if (j < 0) j = n;
                     if (nextBackslash < j) j = nextBackslash;
-                    if (j > i) { out += s.slice(i, j); i = j; }
+                    if (j > i) {
+                        if (strict) { CONTROL.lastIndex = i; const m = CONTROL.exec(s); if (m !== null && m.index < j) err("Invalid control character at", m.index); }
+                        out += s.slice(i, j); i = j;
+                    }
                     if (i >= n) err("Unterminated string starting at", start);
                     const c = s[i++];
                     if (c === '"') return out;
                     if (c === "\\") {
                         const e = s[i++];
+                        if (e === undefined) err("Unterminated string starting at", start);
                         if (e === "u") {
                             const hex = s.slice(i, i + 4);
                             if (!/^[0-9a-fA-F]{4}$/.test(hex)) err("Invalid \\uXXXX escape", i - 1);
@@ -1748,16 +2385,124 @@
                     } else out += c;
                 }
             }
-            const v = value(); ws();
+            const v = value();
+            if (start !== undefined) return [v, i];
+            ws();
             if (i < n) err("Extra data");
             return v;
         }
-        const DUMP_KW = ["indent", "sort_keys", "separators", "default", "ensure_ascii", "allow_nan", "skipkeys", "check_circular"];
-        const LOAD_KW = ["object_hook", "object_pairs_hook", "parse_float", "parse_int", "parse_constant", "strict"];
-        fnkw(g, "dumps", (a) => { const kw = kwOf(a, DUMP_KW); return dumps(a[0], kw); });
-        fnkw(g, "loads", (a) => { const kw = kwOf(a, LOAD_KW); return loads(needStr(a[0]), kw); });
-        fnkw(g, "dump", (a) => { const kw = kwOf(a, DUMP_KW); call(rt.getattr(a[1], "write"), [dumps(a[0], kw)], null); return null; });
-        fnkw(g, "load", (a) => { const kw = kwOf(a, LOAD_KW); return loads(needStr(call(rt.getattr(a[0], "read"), [], null)), kw); });
+        // str as it is; bytes in whichever of the UTF encodings they are in.
+        function textOf(v) {
+            if (typeof v === "string") return v;
+            const s = rt.unbox(v);
+            if (typeof s === "string") return s;
+            if (v === null || typeof v !== "object" || !rt.isBytes(v)) fail(E.TypeError, "the JSON object must be str, bytes or bytearray, not " + typeOf(v).name);
+            const b = v.items, zero = (i) => b[i] === 0;
+            const is = (...mark) => mark.every((x, i) => b[i] === x);
+            const encoding = is(0, 0, 0xfe, 0xff) || is(0xff, 0xfe, 0, 0) ? "utf-32" : is(0xfe, 0xff) || is(0xff, 0xfe) ? "utf-16" : is(0xef, 0xbb, 0xbf) ? "utf-8-sig"
+                : b.length >= 4 ? (zero(0) ? (zero(1) ? "utf-32-be" : "utf-16-be") : zero(1) ? (zero(2) && zero(3) ? "utf-32-le" : "utf-16-le") : "utf-8")
+                : b.length === 2 ? (zero(0) ? "utf-16-be" : zero(1) ? "utf-16-le" : "utf-8") : "utf-8";
+            return rt.decodeBytes(v, encoding, "surrogatepass");
+        }
+        // JSONDecodeError(msg, doc, pos): the message with the place in it,
+        // and each part as an attribute.
+        E.JSONDecodeError.dict.set("__init__", builtin("__init__", 4, (a) => {
+            const [e, msg, doc, pos] = a, at = Number(needInt(pos)), before = codepoints(needStr(doc)).slice(0, at), nl = before.lastIndexOf("\n");
+            const line = BigInt(before.filter((c) => c === "\n").length + 1), col = BigInt(at - nl);
+            e.args = tuple([needStr(msg) + ": line " + line + " column " + col + " (char " + at + ")"]);
+            for (const [n, v] of [["msg", msg], ["doc", doc], ["pos", pos], ["lineno", line], ["colno", col]]) e.dict.set(n, v);
+            return null;
+        }));
+        const DUMP_KW = ["skipkeys", "ensure_ascii", "check_circular", "allow_nan", "sort_keys", "indent", "separators", "default"];
+        const LOAD_KW = ["object_hook", "parse_float", "parse_int", "parse_constant", "strict", "object_pairs_hook"];
+        const encoder = (self) => { if (self.json === undefined) fail(E.TypeError, "JSONEncoder.__init__() was not called"); return self.json; };
+        // The class's own methods, which a subclass may replace.
+        const JSONEncoder = pyClass("JSONEncoder", "json.encoder", {
+            default: builtin("default", 2, (a) => fail(E.TypeError, "Object of type " + typeOf(a[1]).name + " is not JSON serializable")),
+            iterencode: builtin("iterencode", 3, (a) => iter(list([encodeWith(a[0], a[1])])), 2),
+            encode: builtin("encode", 2, (a) => rt.lookupType(typeOf(a[0]), "iterencode") === JSONEncoder.dict.get("iterencode") ? encodeWith(a[0], a[1]) : drain(rt.callMethod(a[0], "iterencode", [a[1]])).join("")),
+        });
+        JSONEncoder.dict.set("__init__", builtin("__init__", -1, (a) => {
+            const kw = kwOf(a, DUMP_KW), self = a[0], options = new Map();
+            if (a.length > 1) fail(E.TypeError, "JSONEncoder.__init__() takes 1 positional argument but " + a.length + " were given");
+            for (const n of DUMP_KW) if (n !== "separators" && n !== "default") options.set(n, kwget(kw, n, n === "ensure_ascii" || n === "check_circular" || n === "allow_nan" ? true : n === "indent" ? null : false));
+            const seps = kwget(kw, "separators", null);
+            self.json = true;
+            for (const [n, v] of options) self.dict.set(n, v);
+            if (seps !== null) { self.dict.set("item_separator", getitem(seps, 0n)); self.dict.set("key_separator", getitem(seps, 1n)); }
+            else if (options.get("indent") !== null) self.dict.set("item_separator", ",");
+            if (kwget(kw, "default", null) !== null) self.dict.set("default", kwget(kw, "default", null));
+            return null;
+        }));
+        JSONEncoder.dict.get("__init__").kwnames = true;
+        JSONEncoder.dict.set("item_separator", ", "); JSONEncoder.dict.set("key_separator", ": ");
+        const encodeWith = (self, v) => {
+            encoder(self);
+            const get = (n) => rt.getattr(self, n), kw = new Map(["skipkeys", "ensure_ascii", "allow_nan", "sort_keys", "indent"].map((n) => [n, get(n)]));
+            kw.set("separators", tuple([get("item_separator"), get("key_separator")]));
+            kw.set("default", get("default"));
+            return dumps(v, kw);
+        };
+        const WHITESPACE = /[ \t\n\r]*/y;
+        const skipSpace = (s, at) => { WHITESPACE.lastIndex = at; return at + WHITESPACE.exec(s)[0].length; };
+        const JSONDecoder = pyClass("JSONDecoder", "json.decoder", {
+            decode: builtin("decode", 2, (a) => {
+                const s = textOf(a[1]), raw = rt.callMethod(a[0], "raw_decode", rt.lookupType(typeOf(a[0]), "raw_decode") === JSONDecoder.dict.get("raw_decode") ? [s, BigInt(rt.strLen(s.slice(0, skipSpace(s, 0))))] : [s]);
+                const end = skipSpace(s, rt.unitIndex(s, Number(needInt(raw.items[1]))));
+                if (end !== s.length) throw call(E.JSONDecodeError, ["Extra data", s, BigInt(rt.strLen(s.slice(0, end)))], null);
+                return raw.items[0];
+            }),
+            raw_decode: builtin("raw_decode", 3, (a) => {
+                const s = needStr(a[1]), at = a[2] === undefined ? 0 : Number(needInt(a[2])), self = a[0], kw = new Map(LOAD_KW.map((n) => [n, rt.getattr(self, n)]));
+                if (at < 0) fail(E.ValueError, "idx cannot be negative");
+                const start = rt.unitIndex(s, at);
+                if (start >= s.length || skipSpace(s, start) !== start) throw call(E.JSONDecodeError, ["Expecting value", s, BigInt(at)], null);
+                const [v, end] = loads(s, kw, start);
+                return tuple([v, BigInt(rt.strLen(s.slice(0, end)))]);
+            }, 2),
+        });
+        JSONDecoder.dict.set("__init__", builtin("__init__", -1, (a) => {
+            const kw = kwOf(a, LOAD_KW);
+            if (a.length > 1) fail(E.TypeError, "JSONDecoder.__init__() takes 1 positional argument but " + a.length + " were given");
+            for (const n of LOAD_KW) a[0].dict.set(n, kwget(kw, n, n === "strict" ? true : null));
+            return null;
+        }));
+        JSONDecoder.dict.get("__init__").kwnames = true;
+        // The value `name` was given as, by position or keyword; `cls` picks
+        // a subclass of the encoder or decoder, which takes the other options.
+        const required = (fname, a, kw, names) => {
+            if (a.length > names.length) fail(E.TypeError, fname + "() takes " + names.length + " positional argument" + (names.length === 1 ? "" : "s") + " but " + a.length + " were given");
+            return names.map((n, i) => {
+                const v = i < a.length ? a[i] : kw === null ? undefined : kw.get(n);
+                if (v === undefined) fail(E.TypeError, fname + "() missing 1 required positional argument: '" + n + "'");
+                return v;
+            });
+        };
+        const checked = (a, kw, known) => { if (kw !== null) { const other = kwget(kw, "cls", null); if (other === null) for (const k of kw.keys()) if (!known.includes(k)) fail(E.TypeError, "JSON" + (known === DUMP_KW ? "Encoder" : "Decoder") + ".__init__() got an unexpected keyword argument '" + k + "'"); } };
+        const rest = (kw, drop) => { const out = new Map(kw === null ? [] : kw); for (const n of drop) out.delete(n); return out; };
+        const dumpsAny = (v, kw) => {
+            const own = rest(kw, ["obj", "fp"]), cls = kwget(own, "cls", null);
+            own.delete("cls");
+            if (cls !== null) return needStr(rt.callMethod(call(cls, [], own), "encode", [v]));
+            checked([], own, DUMP_KW);
+            return dumps(v, own);
+        };
+        const loadsAny = (v, kw) => {
+            const own = rest(kw, ["s", "fp"]), cls = kwget(own, "cls", null), s = textOf(v);
+            own.delete("cls");
+            if (cls !== null) return rt.callMethod(call(cls, [], own), "decode", [s]);
+            checked([], own, LOAD_KW);
+            return loads(s, own);
+        };
+        fnkw(g, "dumps", (a) => { if (a.length === 1 && !(a[0] instanceof Map)) return dumps(a[0], null); const kw = kwOf(a, null); return dumpsAny(required("dumps", a, kw, ["obj"])[0], kw); });
+        fnkw(g, "loads", (a) => { if (a.length === 1 && !(a[0] instanceof Map)) return loads(textOf(a[0]), null); const kw = kwOf(a, null); return loadsAny(required("loads", a, kw, ["s"])[0], kw); });
+        fnkw(g, "dump", (a) => { const kw = kwOf(a, null), [v, fp] = required("dump", a, kw, ["obj", "fp"]); call(rt.getattr(fp, "write"), [dumpsAny(v, kw)], null); return null; });
+        fnkw(g, "load", (a) => { const kw = kwOf(a, null); return loadsAny(call(rt.getattr(required("load", a, kw, ["fp"])[0], "read"), [], null), kw); });
+        g.set("JSONEncoder", JSONEncoder); g.set("JSONDecoder", JSONDecoder);
+        rt.namedParams(JSONDecoder.dict, { raw_decode: "self s idx" });
+        const part = (name, members) => rt.newModule("json." + name, new Map(members));
+        m.submodules = new Map([["encoder", part("encoder", [["JSONEncoder", JSONEncoder]])], ["decoder", part("decoder", [["JSONDecoder", JSONDecoder], ["JSONDecodeError", E.JSONDecodeError]])]]);
+        for (const [n, sub] of m.submodules) g.set(n, sub);
         g.set("JSONDecodeError", E.JSONDecodeError);
     });
 
@@ -1768,7 +2513,8 @@
         g.set("hexdigits", "0123456789abcdefABCDEF"); g.set("octdigits", "01234567"); g.set("punctuation", "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~");
         g.set("whitespace", " \t\n\r\x0b\x0c"); g.set("printable", "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\x0b\x0c");
         // The words str.split() finds: between runs of Python's whitespace.
-        fn(g, "capwords", 1, (a) => needStr(a[0]).split(rt.WS_RUN).filter((x) => x).map((w) => w[0].toUpperCase() + w.slice(1).toLowerCase()).join(" "));
+        fn(g, "capwords", 2, (a) => { const sep = a[1] === undefined ? null : a[1], s = needStr(a[0]); return (sep === null ? s.split(rt.WS_RUN).filter((x) => x) : s.split(needStr(sep))).map((w) => rt.callMethod(w, "capitalize", [])).join(sep === null ? " " : sep); }, 1);
+        rt.namedParams(g, { capwords: "s sep" });
     });
     mod("textwrap", (g) => {
         const TW_KW = ["width", "initial_indent", "subsequent_indent", "expand_tabs", "replace_whitespace", "fix_sentence_endings", "break_long_words", "drop_whitespace", "break_on_hyphens", "tabsize", "max_lines", "placeholder"];
@@ -1969,7 +2715,8 @@
         TextWrapper.dict.get("__init__").kwnames = true;
         g.set("TextWrapper", TextWrapper);
         fn(g, "dedent", 1, (a) => { const lines = needStr(a[0]).split("\n"); let margin = null; for (const l of lines) { if (!l.trim()) continue; const m = /^[ \t]*/.exec(l)[0]; margin = margin === null ? m : m.startsWith(margin) ? margin : margin.startsWith(m) ? m : ""; } return lines.map((l) => l.trim() ? l.slice(margin.length) : l.trim()).join("\n"); });
-        fn(g, "indent", 2, (a) => needStr(a[0]).split("\n").map((l) => l.trim() ? a[1] + l : l).join("\n"));
+        fn(g, "indent", 3, (a) => { const prefix = needStr(a[1]), chosen = a[2] === undefined || a[2] === null ? (l) => l.trim() !== "" : (l) => truth(call(a[2], [l], null)); return rt.amap(rt.callMethod(needStr(a[0]), "splitlines", [true]).items, (l) => chosen(l) ? prefix + l : l).join(""); }, 2);
+        rt.namedParams(g, { dedent: "text", indent: "text prefix predicate" });
         function wrapSimple(text, w) {
             const s = needStr(text), width = Number(needInt(w));
             if (TEXTWRAP_NATIVE !== null && width > 0) {
@@ -2000,8 +2747,8 @@
                 tabsize: 8, max_lines: null, placeholder: " [...]",
             });
         }
-        fnkw(g, "wrap", (a) => { const kw = kwOf(a, TW_KW); return list(wrapText(needStr(a[0]), optsFrom(a, kw, 1))); });
-        fnkw(g, "fill", (a) => { const kw = kwOf(a, TW_KW); return wrapText(needStr(a[0]), optsFrom(a, kw, 1)).join("\n"); });
+        fnkw(g, "wrap", (a) => { const kw = kwOf(a, TW_KW.concat(["text"])); if (a.length === 0) a.push(kwget(kw, "text", undefined)); return list(wrapText(needStr(a[0]), optsFrom(a, kw, 1))); });
+        fnkw(g, "fill", (a) => { const kw = kwOf(a, TW_KW.concat(["text"])); if (a.length === 0) a.push(kwget(kw, "text", undefined)); return wrapText(needStr(a[0]), optsFrom(a, kw, 1)).join("\n"); });
         {
             const twWrap = g.get("wrap");
             twWrap.c1 = (t) => list(wrapSimple(t, 70n));
@@ -2017,8 +2764,15 @@
             twFill["k2:break_long_words,subsequent_indent"] = (t, w, blw, sub) => wrapBlwSub(t, w, blw, sub).join("\n");
             twFill["k2:subsequent_indent,break_long_words"] = (t, w, sub, blw) => wrapBlwSub(t, w, blw, sub).join("\n");
         }
-        // CPython collapses the text first with `" ".join(text.strip().split())`.
-        fn(g, "shorten", 2, (a) => { const s = needStr(a[0]).split(rt.WS_RUN).filter((x) => x).join(" "); const w = Number(needInt(a[1])); return s.length <= w ? s : s.slice(0, Math.max(0, w - 6)).replace(/\s+\S*$/, "") + " [...]"; });
+        // CPython collapses the text first with `" ".join(text.strip().split())`,
+        // then wraps it to one line.
+        fnkw(g, "shorten", (a) => {
+            const kw = kwOf(a, TW_KW.concat(["text"])), text = needStr(a.length ? a[0] : kwget(kw, "text", undefined));
+            if (a.length > 2 || (a.length < 2 && (kw === null || !kw.has("width")))) fail(E.TypeError, "shorten() " + (a.length > 2 ? "takes 2 positional arguments but " + a.length + " were given" : "missing 1 required positional argument: 'width'"));
+            const opts = optsFrom(a, kw, 1);
+            opts.max_lines = 1;
+            return wrapText(text.split(rt.WS_RUN).filter((x) => x).join(" "), opts).join("\n");
+        });
     });
     mod("copy", (g) => {
         // CPython's copy protocol: the builtin containers directly, then
@@ -2146,8 +2900,18 @@
             return cloneInstance(v, f, memo);
         }
         fn(g, "copy", 1, (a) => shallow(a[0]));
+        rt.namedParams(g, { copy: "x" });
+        // copy.replace(obj, /, **changes): what the object's __replace__ makes.
+        fnkw(g, "replace", (a) => {
+            const kw = kwOf(a, null);
+            if (a.length !== 1) fail(E.TypeError, "replace() takes 1 positional argument but " + a.length + " were given");
+            const m = rt.lookupType(typeOf(a[0]), "__replace__");
+            if (m === undefined || m === null) fail(E.TypeError, "replace() does not support " + typeOf(a[0]).name + " objects");
+            return call(descrGet(m, a[0], typeOf(a[0])), [], kw === null ? new Map() : kw);
+        });
         fnkw(g, "deepcopy", (a) => {
-            const kw = kwOf(a, ["memo"]);
+            const kw = kwOf(a, ["x", "memo"]);
+            if (a.length === 0 && kw !== null && kw.has("x")) a.push(kw.get("x"));
             if (a.length < 1 || a.length > 2) fail(E.TypeError, "deepcopy() takes from 1 to 2 positional arguments but " + a.length + " were given");
             const pm = a[1] !== undefined ? a[1] : kwget(kw, "memo", null);
             let memo;
@@ -2579,47 +3343,147 @@
 
     // ---- itertools / functools / collections / heapq / bisect / statistics -------------------------------------------------------------------------
     mod("itertools", (g) => {
-        fn(g, "compress", 2, (a) => { const data = rt.iter(a[0]), sel = rt.iter(a[1]); return { cls: T.iterator, next: () => { for (;;) { const d = rt.fornext(data); if (d === STOP) return STOP; const s = rt.fornext(sel); if (s === STOP) return STOP; if (rt.truth(s)) return d; } } }; });
         const gen = (next) => ({ cls: T.iterator, next: next });
-        fn(g, "count", 2, (a) => { let v = a[0] === undefined ? 0n : a[0]; const step = a[1] === undefined ? 1n : a[1]; return gen(() => { const out = v; v = R.binop("add", v, step); return out; }); }, 0);
+        fn(g, "compress", 2, (a) => { const data = iter(a[0]), sel = iter(a[1]); return gen(() => { for (;;) { const d = fornext(data); if (d === STOP) return STOP; const s = fornext(sel); if (s === STOP) return STOP; if (truth(s)) return d; } }); });
+        fn(g, "count", 2, (a) => { let v = a[0] === undefined ? 0n : a[0]; const step = a[1] === undefined ? 1n : a[1]; for (const x of [v, step]) if (!isNum(x) && (x === null || typeof x !== "object" || typeMethod(x, "__add__") === undefined || x.items !== undefined)) fail(E.TypeError, "a number is required"); return gen(() => { const out = v; v = R.binop("add", v, step); return out; }); }, 0);
         fn(g, "cycle", 1, (a) => { const saved = []; const it = iter(a[0]); let i = 0, exhausted = false; return gen(() => { if (!exhausted) { const v = fornext(it); if (v !== STOP) { saved.push(v); return v; } exhausted = true; } if (!saved.length) return STOP; return saved[i++ % saved.length]; }); });
-        fn(g, "repeat", 2, (a) => { let n = a[1] === undefined ? -1 : Number(needInt(a[1])); return gen(() => n === 0 ? STOP : (n > 0 && n--, a[0])); }, 1);
-        fn(g, "chain", -1, (a) => { const its = a.map(iter); let i = 0; return gen(() => { while (i < its.length) { const v = fornext(its[i]); if (v !== STOP) return v; i++; } return STOP; }); });
+        fn(g, "repeat", 2, (a) => { let n = a[1] === undefined ? -1 : Math.max(0, Number(needInt(a[1]))); return gen(() => n === 0 ? STOP : (n > 0 && n--, a[0])); }, 1);
+        fn(g, "chain", -1, (a) => { let i = 0, inner = null; return gen(() => { for (;;) { if (inner !== null) { const v = fornext(inner); if (v !== STOP) return v; inner = null; } if (i >= a.length) return STOP; inner = iter(a[i++]); } }); });
         g.get("chain").dict = new Map([["from_iterable", builtin("from_iterable", 1, (a) => { const outer = iter(a[0]); let inner = null; return gen(() => { for (;;) { if (inner !== null) { const v = fornext(inner); if (v !== STOP) return v; inner = null; } const n = fornext(outer); if (n === STOP) return STOP; inner = iter(n); } }); })]]);
-        fn(g, "islice", -1, (a) => { const it = iter(a[0]); let start = 0, stop = null, step = 1; if (a.length === 2) stop = a[1] === null ? null : Number(needInt(a[1])); else { start = a[1] === null ? 0 : Number(needInt(a[1])); stop = a[2] === null || a[2] === undefined ? null : Number(needInt(a[2])); if (a[3] !== undefined && a[3] !== null) step = Number(needInt(a[3])); } let i = 0, nextIdx = start; return gen(() => { for (;;) { if (stop !== null && nextIdx >= stop) return STOP; const v = fornext(it); if (v === STOP) return STOP; const idx = i++; if (idx === nextIdx) { nextIdx += step; return v; } } }); });
-        fn(g, "zip_longest", -1, (a) => { const kw = kwOf(a, ["fillvalue"]); const fill = kwget(kw, "fillvalue", null); const its = a.map(iter); return gen(() => { let any = false; const out = its.map((it) => { const v = fornext(it); if (v === STOP) return fill; any = true; return v; }); return any ? tuple(out) : STOP; }); });
-        g.get("zip_longest").kwnames = true;
-        fn(g, "product", -1, (a) => { const kw = kwOf(a, ["repeat"]); let pools = a.map((x) => drain(x)); const rep = Number(kwget(kw, "repeat", 1n)); const all = []; for (let r = 0; r < rep; r++) for (const p of pools) all.push(p); let result = [[]]; for (const p of all) { const next = []; for (const r of result) for (const x of p) next.push(r.concat([x])); result = next; } let i = 0; return gen(() => i < result.length ? tuple(result[i++]) : STOP); });
-        g.get("product").kwnames = true;
-        fn(g, "permutations", 2, (a) => { const pool = drain(a[0]); const r = a[1] === undefined || a[1] === null ? pool.length : Number(needInt(a[1])); const out = []; const rec = (cur, used) => { if (cur.length === r) { out.push(tuple(cur.slice())); return; } for (let i = 0; i < pool.length; i++) { if (used[i]) continue; used[i] = true; cur.push(pool[i]); rec(cur, used); cur.pop(); used[i] = false; } }; rec([], new Array(pool.length).fill(false)); let i = 0; return gen(() => i < out.length ? out[i++] : STOP); }, 1);
-        fn(g, "combinations", 2, (a) => { const pool = drain(a[0]); const r = Number(needInt(a[1])); const out = []; const rec = (start, cur) => { if (cur.length === r) { out.push(tuple(cur.slice())); return; } for (let i = start; i < pool.length; i++) { cur.push(pool[i]); rec(i + 1, cur); cur.pop(); } }; rec(0, []); let i = 0; return gen(() => i < out.length ? out[i++] : STOP); });
-        fn(g, "combinations_with_replacement", 2, (a) => { const pool = drain(a[0]); const r = Number(needInt(a[1])); const out = []; const rec = (start, cur) => { if (cur.length === r) { out.push(tuple(cur.slice())); return; } for (let i = start; i < pool.length; i++) { cur.push(pool[i]); rec(i, cur); cur.pop(); } }; rec(0, []); let i = 0; return gen(() => i < out.length ? out[i++] : STOP); });
+        // islice(iterable, stop) or islice(iterable, start, stop[, step])
+        fn(g, "islice", 4, (a) => {
+            const it = iter(a[0]), one = a.length === 2;
+            const index = (v, dflt, message) => { if (v === null || v === undefined) return dflt; const n = isInt(v) || numberDunder(v, "__index__") !== undefined ? Number(rt.indexOf(v)) : -1; if (n < 0) fail(E.ValueError, message); return n; };
+            const stop = index(one ? a[1] : a[2], Infinity, (one ? "Stop argument" : "Indices") + " for islice() must be None or an integer: 0 <= x <= sys.maxsize.");
+            const start = one ? 0 : index(a[1], 0, "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.");
+            const step = index(a[3], 1, "Step for islice() must be a positive integer or None.");
+            if (step === 0) fail(E.ValueError, "Step for islice() must be a positive integer or None.");
+            let taken = 0, next = start, done = false;
+            return gen(() => {
+                if (done) return STOP;
+                for (; taken < next; taken++) if (fornext(it) === STOP) { done = true; return STOP; }
+                const v = taken >= stop ? STOP : fornext(it);
+                if (v === STOP) { done = true; return STOP; }
+                taken++; next = Math.min(next + step, stop);
+                return v;
+            });
+        }, 2);
+        fnkw(g, "zip_longest", (a) => {
+            const kw = kwOf(a, ["fillvalue"]), fill = kwget(kw, "fillvalue", null), its = rt.amap(a, iter);
+            let active = its.length;
+            return gen(() => {
+                if (active === 0) return STOP;
+                const out = [];
+                for (let i = 0; i < its.length; i++) {
+                    let v = its[i] === null ? STOP : fornext(its[i]);
+                    if (v === STOP) { if (its[i] !== null) { its[i] = null; if (--active === 0) return STOP; } v = fill; }
+                    out.push(v);
+                }
+                return tuple(out);
+            });
+        });
+        // These make each result when it is asked for: `next` moves the
+        // positions on to the following one, or answers false after the last.
+        const positions = (first, pick, next) => { let at = first; return gen(() => { if (at === null) return STOP; const out = tuple(pick(at)); if (!next(at)) at = null; return out; }); };
+        fnkw(g, "product", (a) => {
+            const kw = kwOf(a, ["repeat"]), once = rt.amap(a, drain), pools = [], repeat = Number(needInt(kwget(kw, "repeat", 1n)));
+            if (repeat < 0) fail(E.ValueError, "repeat argument cannot be negative");
+            for (let r = 0; r < repeat; r++) for (const p of once) pools.push(p);
+            const n = pools.length;
+            return positions(pools.some((p) => p.length === 0) ? null : new Array(n).fill(0), (at) => { const out = []; for (let i = 0; i < n; i++) out.push(pools[i][at[i]]); return out; }, (at) => {
+                for (let i = n - 1; i >= 0; i--) { if (++at[i] < pools[i].length) return true; at[i] = 0; }
+                return false;
+            });
+        });
+        const count = (v) => { const r = Number(needInt(v)); if (r < 0) fail(E.ValueError, "r must be non-negative"); return r; };
+        const choose = (pool, r) => (at) => { const out = []; for (let i = 0; i < r; i++) out.push(pool[at[i]]); return out; };
+        const upTo = (n) => { const out = []; for (let i = 0; i < n; i++) out.push(i); return out; };
+        fn(g, "permutations", 2, (a) => {
+            const pool = drain(a[0]), n = pool.length;
+            if (a[1] !== undefined && a[1] !== null && !isInt(a[1])) fail(E.TypeError, "Expected int as r");
+            const r = a[1] === undefined || a[1] === null ? n : count(a[1]), cycles = [];
+            for (let i = 0; i < r; i++) cycles.push(n - i);
+            return positions(r > n ? null : upTo(n), choose(pool, r), (at) => {
+                for (let i = r - 1; i >= 0; i--) {
+                    if (--cycles[i] === 0) { const x = at[i]; for (let k = i; k < n - 1; k++) at[k] = at[k + 1]; at[n - 1] = x; cycles[i] = n - i; }
+                    else { const j = n - cycles[i], x = at[i]; at[i] = at[j]; at[j] = x; return true; }
+                }
+                return false;
+            });
+        }, 1);
+        fn(g, "combinations", 2, (a) => {
+            const pool = drain(a[0]), n = pool.length, r = count(a[1]);
+            return positions(r > n ? null : upTo(r), choose(pool, r), (at) => {
+                let i = r - 1;
+                while (i >= 0 && at[i] === i + n - r) i--;
+                if (i < 0) return false;
+                at[i]++;
+                for (let j = i + 1; j < r; j++) at[j] = at[j - 1] + 1;
+                return true;
+            });
+        });
+        fn(g, "combinations_with_replacement", 2, (a) => {
+            const pool = drain(a[0]), n = pool.length, r = count(a[1]);
+            return positions(n === 0 && r > 0 ? null : new Array(r).fill(0), choose(pool, r), (at) => {
+                let i = r - 1;
+                while (i >= 0 && at[i] === n - 1) i--;
+                if (i < 0) return false;
+                at.fill(at[i] + 1, i);
+                return true;
+            });
+        });
         // state 0: the first item starts the total; 1: yield `initial` first; 2: accumulate.
-        fn(g, "accumulate", -1, (a) => { const kw = kwOf(a, ["initial", "func"]); const it = iter(a[0]); const f = a[1] !== undefined ? a[1] : kwget(kw, "func", null); let acc = kwget(kw, "initial", null); let state = acc === null ? 0 : 1; return gen(() => { if (state === 1) { state = 2; return acc; } const v = fornext(it); if (v === STOP) return STOP; if (state === 0) { state = 2; acc = v; return acc; } acc = f === null ? R.binop("add", acc, v) : call(f, [acc, v], null); return acc; }); });
-        g.get("accumulate").kwnames = true;
-        fn(g, "groupby", 2, (a) => { const it = iter(a[0]); const key = a[1] === undefined ? null : a[1]; let pending = fornext(it); return gen(() => { if (pending === STOP) return STOP; const k = key === null ? pending : call(key, [pending], null); const group = []; while (pending !== STOP && eq(key === null ? pending : call(key, [pending], null), k)) { group.push(pending); pending = fornext(it); } return tuple([k, iter(list(group))]); }); }, 1);
+        fn(g, "accumulate", 2, (a) => { const it = iter(a[0]), f = a[1] === undefined ? null : a[1]; let acc = a[2] === undefined ? null : a[2]; let state = acc === null ? 0 : 1; return gen(() => { if (state === 1) { state = 2; return acc; } const v = fornext(it); if (v === STOP) return STOP; if (state === 0) { state = 2; acc = v; return acc; } acc = f === null ? R.binop("add", acc, v) : call(f, [acc, v], null); return acc; }); }, 1);
+        // One iterator is read for the keys and for the groups: a group ends
+        // when the next one is asked for, read or not.
+        fn(g, "groupby", 2, (a) => {
+            const it = iter(a[0]), key = a[1] === undefined ? null : a[1];
+            let item, itemKey, unread = false, turn = 0, target;
+            const same = (x, y) => Object.is(x, y) || eq(x, y);
+            const step = () => { const v = fornext(it); if (v === STOP) return false; item = v; itemKey = key === null ? v : call(key, [v], null); unread = true; return true; };
+            return gen(() => {
+                const mine = turn + 1;
+                if (turn === 0) { if (!step()) return STOP; }
+                else { turn = mine; while (same(target, itemKey)) if (!step()) return STOP; }
+                turn = mine;
+                const own = target = itemKey;
+                return tuple([own, gen(() => {
+                    if (turn !== mine || (!unread && !step()) || !same(own, itemKey)) return STOP;
+                    unread = false;
+                    return item;
+                })]);
+            });
+        }, 1);
         fn(g, "takewhile", 2, (a) => { const it = iter(a[1]); let done = false; return gen(() => { if (done) return STOP; const v = fornext(it); if (v === STOP || !truth(call(a[0], [v], null))) { done = true; return STOP; } return v; }); });
         fn(g, "dropwhile", 2, (a) => { const it = iter(a[1]); let dropping = true; return gen(() => { for (;;) { const v = fornext(it); if (v === STOP) return STOP; if (dropping && truth(call(a[0], [v], null))) continue; dropping = false; return v; } }); });
         fn(g, "filterfalse", 2, (a) => { const it = iter(a[1]); return gen(() => { for (;;) { const v = fornext(it); if (v === STOP) return STOP; if (!(a[0] === null ? truth(v) : truth(call(a[0], [v], null)))) return v; } }); });
         fn(g, "starmap", 2, (a) => { const it = iter(a[1]); return gen(() => { const v = fornext(it); return v === STOP ? STOP : call(a[0], drain(v), null); }); });
-        fn(g, "tee", 2, (a) => { const items = drain(a[0]); const n = a[1] === undefined ? 2 : Number(needInt(a[1])); return tuple(Array.from({ length: n }, () => iter(list(items)))); }, 1);
-        fn(g, "pairwise", 1, (a) => { const items = drain(a[0]); let i = 0; return gen(() => i + 1 < items.length ? tuple([items[i], items[++i]]) : STOP); });
-        fnkw(g, "batched", (a) => {
-            const kw = kwOf(a, ["strict"]);
-            if (a.length !== 2) fail(E.TypeError, "batched expected 2 positional arguments, got " + a.length);
-            const items = drain(a[0]);
-            const n = Number(needInt(a[1]));
+        // The iterators share a chain of the items read so far; each holds its place in it.
+        fn(g, "tee", 2, (a) => {
+            const it = iter(a[0]), n = a[1] === undefined ? 2 : Number(needInt(a[1])), first = { value: undefined, next: null }, out = [];
+            if (n < 0) fail(E.ValueError, "n must be >= 0");
+            for (let i = 0; i < n; i++) {
+                let at = first;
+                out.push(gen(() => {
+                    if (at.next === null) { const v = fornext(it); if (v === STOP) return STOP; at.value = v; at.next = { value: undefined, next: null }; }
+                    const v = at.value; at = at.next; return v;
+                }));
+            }
+            return tuple(out);
+        }, 1);
+        fn(g, "pairwise", 1, (a) => { const it = iter(a[0]); let last = STOP; return gen(() => { if (last === STOP) { last = fornext(it); if (last === STOP) return STOP; } const v = fornext(it); if (v === STOP) return STOP; const out = tuple([last, v]); last = v; return out; }); });
+        fn(g, "batched", 2, (a) => {
+            const it = iter(a[0]), n = Number(needInt(a[1])), strict = a[2] !== undefined && truth(a[2]);
             if (n < 1) fail(E.ValueError, "n must be at least one");
-            const strict = truth(kwget(kw, "strict", false));
-            let i = 0;
             return gen(() => {
-                if (i >= items.length) return STOP;
-                const b = items.slice(i, i + n);
-                i += n;
+                const b = [];
+                while (b.length < n) { const v = fornext(it); if (v === STOP) break; b.push(v); }
+                if (b.length === 0) return STOP;
                 if (strict && b.length < n) fail(E.ValueError, "batched(): incomplete batch");
                 return tuple(b);
             });
         });
+        rt.namedParams(g, { compress: "data selectors", count: "start step", repeat: "object times", permutations: "iterable r", combinations: "iterable r", combinations_with_replacement: "iterable r", accumulate: "iterable func *initial", groupby: "iterable key", batched: "iterable n *strict" });
     });
     // ---- _zipp_gpu: the transport behind zipp_gpu.Graph.submit and Graph.prepare -------------
     // The host-request kinds a program may raise. Anything else never leaves
@@ -2652,59 +3516,74 @@
         g.set("error", StructError);
         const SIZES = { x: 1, c: 1, b: 1, B: 1, "?": 1, h: 2, H: 2, i: 4, I: 4, l: 4, L: 4, q: 8, Q: 8, n: 8, N: 8, e: 2, f: 4, d: 8, s: 1, p: 1, P: 8 };
         const NATIVE_ALIGN = { h: 2, H: 2, i: 4, I: 4, l: 4, L: 4, q: 8, Q: 8, n: 8, N: 8, e: 2, f: 4, d: 8, P: 8 };
+        // Layouts by format string: programs pack and unpack with the same few.
+        const LAYOUTS = new Map();
         function parse(fmt) {
-            fmt = needStr(fmt);
+            const known = LAYOUTS.get(fmt);
+            if (known !== undefined) return known;
+            const items = rt.bufItems(fmt);
+            if (items === undefined && typeof rt.unbox(fmt) !== "string") fail(E.TypeError, "Struct() argument 1 must be a str or bytes object, not " + typeOf(fmt).name);
+            const text = items === undefined ? rt.unbox(fmt) : rt.bytesToLatin1({ items: items }), layout = LAYOUTS.get(text) || parseText(text);
+            if (LAYOUTS.size > 100) LAYOUTS.clear();
+            LAYOUTS.set(text, layout);
+            return layout;
+        }
+        function parseText(fmt) {
             let little = true, native = true, i = 0;
             if (fmt.length && "@=<>!".includes(fmt[0])) { const c = fmt[0]; native = c === "@"; little = c === "<" || (c === "@" || c === "=" ? true : false); i = 1; }
             const items = []; let size = 0;
             while (i < fmt.length) {
                 const ch = fmt[i];
-                if (ch === " " || ch === "\t" || ch === "\n") { i++; continue; }
+                if (" \t\n\r\x0b\x0c".includes(ch)) { i++; continue; }
                 let count = "";
                 while (i < fmt.length && fmt[i] >= "0" && fmt[i] <= "9") count += fmt[i++];
                 const code = fmt[i++];
-                if (code === undefined || SIZES[code] === undefined) fail(StructError, "bad char in struct format");
+                if (code === undefined) fail(StructError, "repeat count given without format specifier");
+                if (SIZES[code] === undefined || (!native && "nNP".includes(code))) fail(StructError, "bad char in struct format");
                 const n = count === "" ? 1 : parseInt(count, 10);
                 if (native && NATIVE_ALIGN[code]) { const al = NATIVE_ALIGN[code]; size = Math.ceil(size / al) * al; }
                 if (code === "s" || code === "p") { items.push({ code, count: n, offset: size }); size += n; }
                 else for (let k = 0; k < n; k++) { items.push({ code, count: 1, offset: size }); size += SIZES[code]; }
             }
-            return { little, items, size };
+            return { little, items, size, values: items.filter((it) => it.code !== "x").length, format: fmt };
         }
         const RANGE = { b: [-128n, 127n], B: [0n, 255n], h: [-32768n, 32767n], H: [0n, 65535n], i: [-2147483648n, 2147483647n], I: [0n, 4294967295n], l: [-2147483648n, 2147483647n], L: [0n, 4294967295n], q: [-9223372036854775808n, 9223372036854775807n], Q: [0n, 18446744073709551615n], n: [-9223372036854775808n, 9223372036854775807n], N: [0n, 18446744073709551615n], P: [0n, 18446744073709551615n] };
-        function pack(fmt, values) {
-            const s = parse(fmt), buf = new ArrayBuffer(s.size), view = new DataView(buf), bytes = new Uint8Array(buf);
-            const needed = s.items.filter((it) => it.code !== "x").length;
-            if (values.length !== needed) fail(StructError, "pack expected " + needed + " items for packing (got " + values.length + ")");
+        const pack = (s, values) => rt.bytes(packed(s, values, "pack"));
+        function packed(s, values, name) {
+            const buf = new ArrayBuffer(s.size), view = new DataView(buf), bytes = new Uint8Array(buf);
+            if (values.length !== s.values) fail(StructError, name + " expected " + s.values + " items for packing (got " + values.length + ")");
             let vi = 0;
             for (const it of s.items) {
                 const c = it.code;
                 if (c === "x") continue;
                 const v = values[vi++];
                 if (c === "s" || c === "p") {
-                    if (v === null || typeof v !== "object" || v.cls !== T.bytes) fail(StructError, "argument for '" + c + "' must be a bytes object");
+                    const text = v !== null && typeof v === "object" && v.items !== undefined && rt.isBytes(v) ? v.items : fail(StructError, "argument for '" + c + "' must be a bytes object");
                     if (c === "p") {
                         // A Pascal string: a length byte, then at most count - 1 bytes.
-                        const n = Math.min(v.items.length, it.count - 1);
-                        for (let k = 0; k < n; k++) bytes[it.offset + 1 + k] = v.items[k];
+                        const n = Math.min(text.length, it.count - 1);
+                        for (let k = 0; k < n; k++) bytes[it.offset + 1 + k] = text[k];
                         if (it.count > 0) bytes[it.offset] = Math.min(n, 255);
                         continue;
                     }
-                    for (let k = 0; k < it.count && k < v.items.length; k++) bytes[it.offset + k] = v.items[k];
+                    for (let k = 0; k < it.count && k < text.length; k++) bytes[it.offset + k] = text[k];
                     continue;
                 }
                 if (c === "c") { if (v === null || typeof v !== "object" || v.cls !== T.bytes || v.items.length !== 1) fail(StructError, "char format requires a bytes object of length 1"); bytes[it.offset] = v.items[0]; continue; }
                 if (c === "?") { bytes[it.offset] = rt.truth(v) ? 1 : 0; continue; }
                 if (c === "f" || c === "d" || c === "e") {
-                    if (!isNum(v)) fail(StructError, "required argument is not a float");
-                    const x = toFloat(v);
+                    let x = v;
+                    if (!isNum(x)) { x = numberDunder(v, "__float__"); if (x === undefined) x = numberDunder(v, "__index__"); }
+                    if (x === undefined || !isNum(x)) fail(StructError, "required argument is not a float");
+                    x = toFloat(x);
                     if (c === "f") { if (Number.isFinite(x) && !Number.isFinite(Math.fround(x))) fail(E.OverflowError, "float too large to pack with f format"); view.setFloat32(it.offset, x, s.little); }
                     else if (c === "d") view.setFloat64(it.offset, x, s.little);
                     else view.setUint16(it.offset, halfBits(x), s.little);
                     continue;
                 }
-                if (!isInt(v)) fail(StructError, "required argument is not an integer");
-                const n = asInt(v), [lo, hi] = RANGE[c];
+                const int = isInt(v) ? v : numberDunder(v, "__index__");
+                if (int === undefined) fail(StructError, "required argument is not an integer");
+                const n = asInt(int), [lo, hi] = RANGE[c];
                 if (n < lo || n > hi) fail(StructError, "'" + c + "' format requires " + lo + " <= number <= " + hi);
                 const size = SIZES[c];
                 if (size === 8) { if (c === "q" || c === "n") view.setBigInt64(it.offset, n, s.little); else view.setBigUint64(it.offset, n, s.little); }
@@ -2712,8 +3591,10 @@
                 else if (size === 2) { if (c === "h") view.setInt16(it.offset, Number(n), s.little); else view.setUint16(it.offset, Number(n), s.little); }
                 else { if (c === "b") view.setInt8(it.offset, Number(n)); else view.setUint8(it.offset, Number(n)); }
             }
-            return rt.bytes(rt.bytesFromU8(bytes));
+            return rt.bytesFromU8(bytes);
         }
+        // To the nearest integer, a tie to the even one.
+        const roundEven = (x) => { const r = Math.round(x); return r - x === 0.5 && r % 2 !== 0 ? r - 1 : r; };
         function halfBits(x) {
             // IEEE 754 binary16 with round-to-nearest-even.
             if (Number.isNaN(x)) return 0x7e00;
@@ -2723,8 +3604,8 @@
             if (x >= 65520) fail(E.OverflowError, "float too large to pack with e format");
             let e = Math.floor(Math.log2(x)); let m = x / Math.pow(2, e);
             if (m >= 2) { m /= 2; e++; } else if (m < 1) { m *= 2; e--; }
-            if (e < -14) { const sub = Math.round(x / Math.pow(2, -24)); return sign | sub; }
-            let frac = Math.round((m - 1) * 1024);
+            if (e < -14) { const sub = roundEven(x / Math.pow(2, -24)); return sign | sub; }
+            let frac = roundEven((m - 1) * 1024);
             if (frac === 1024) { frac = 0; e++; }
             return sign | ((e + 15) << 10) | frac;
         }
@@ -2734,13 +3615,9 @@
             if (e === 31) return f ? NaN : sign * Infinity;
             return sign * (1 + f / 1024) * Math.pow(2, e - 15);
         }
-        function unpack(fmt, data, offset) {
-            const s = parse(fmt);
-            if (data === null || typeof data !== "object" || data.cls !== T.bytes) fail(E.TypeError, "a bytes-like object is required, not '" + typeOf(data).name + "'");
-            offset = offset === undefined ? 0 : Number(needInt(offset));
-            if (data.items.length - offset !== s.size && offset === 0) fail(StructError, "unpack requires a buffer of " + s.size + " bytes");
-            if (data.items.length - offset < s.size) fail(StructError, "unpack_from requires a buffer of at least " + (s.size + offset) + " bytes");
-            const bytes = Uint8Array.from(data.items.slice(offset, offset + s.size)), view = new DataView(bytes.buffer);
+        // The values laid out as `s` in items[offset:offset + s.size].
+        function unpackAt(s, items, offset) {
+            const bytes = Uint8Array.from(items.slice(offset, offset + s.size)), view = new DataView(bytes.buffer);
             const out = [];
             for (const it of s.items) {
                 const c = it.code;
@@ -2760,23 +3637,68 @@
             }
             return tuple(out);
         }
-        fn(g, "pack", -1, (a) => pack(a[0], a.slice(1)));
-        fn(g, "unpack", 2, (a) => unpack(a[0], a[1]));
-        fn(g, "unpack_from", 3, (a) => unpack(a[0], a[1], a[2]), 2);
+        function unpack(s, data) {
+            const items = rt.needBuffer(data);
+            if (items.length !== s.size) fail(StructError, "unpack requires a buffer of " + s.size + " bytes");
+            return unpackAt(s, items, 0);
+        }
+        function unpackFrom(s, data, at) {
+            const items = rt.needBuffer(data), n = items.length;
+            let offset = at === undefined ? 0 : Number(rt.indexOf(at));
+            if (offset < 0) {
+                if (offset + s.size > 0) fail(StructError, "not enough data to unpack " + s.size + " bytes at offset " + offset);
+                if (offset + n < 0) fail(StructError, "offset " + offset + " out of range for " + n + "-byte buffer");
+                offset += n;
+            }
+            if (n - offset < s.size) fail(StructError, "unpack_from requires a buffer of at least " + (s.size + offset) + " bytes for unpacking " + s.size + " bytes at offset " + offset + " (actual buffer size is " + n + ")");
+            return unpackAt(s, items, offset);
+        }
+        // pack_into(buffer, offset, v1, v2, ...)
+        function packInto(s, a) {
+            if (a.length < 2) fail(StructError, a.length === 0 ? "pack_into expected buffer argument" : "pack_into expected offset argument");
+            if (!rt.bufWritable(a[0])) fail(E.TypeError, "argument must be read-write bytes-like object, not " + typeOf(a[0]).name);
+            const bytes = packed(s, a.slice(2), "pack_into"), n = rt.bufItems(a[0]).length;
+            let offset = Number(rt.indexOf(a[1]));
+            if (offset < 0) {
+                if (offset + s.size > 0) fail(StructError, "no space to pack " + s.size + " bytes at offset " + offset);
+                if (offset + n < 0) fail(StructError, "offset " + offset + " out of range for " + n + "-byte buffer");
+                offset += n;
+            }
+            if (n - offset < s.size) fail(StructError, "pack_into requires a buffer of at least " + (s.size + offset) + " bytes for packing " + s.size + " bytes at offset " + offset + " (actual buffer size is " + n + ")");
+            rt.bufStore(a[0], offset, bytes);
+            return null;
+        }
+        function iterUnpack(s, data) {
+            if (s.size === 0) fail(StructError, "cannot iteratively unpack with a struct of length 0");
+            const items = rt.needBuffer(data);
+            if (items.length % s.size !== 0) fail(StructError, "iterative unpacking requires a buffer of a multiple of " + s.size + " bytes");
+            let at = 0;
+            return { cls: T.iterator, next: () => { if (at >= items.length) return STOP; const v = unpackAt(s, items, at); at += s.size; return v; } };
+        }
+        fn(g, "pack", -1, (a) => pack(parse(a[0]), a.slice(1)));
+        fn(g, "pack_into", -1, (a) => packInto(parse(a[0]), a.slice(1)));
+        fn(g, "unpack", 2, (a) => unpack(parse(a[0]), a[1]));
+        fn(g, "unpack_from", 3, (a) => unpackFrom(parse(a[0]), a[1], a[2]), 2);
         fn(g, "calcsize", 1, (a) => BigInt(parse(a[0]).size));
-        fn(g, "iter_unpack", 2, (a) => { const s = parse(a[0]); const data = a[1]; const out = []; for (let off = 0; off + s.size <= data.items.length; off += s.size) out.push(unpack(a[0], data, off)); return iter(list(out)); });
+        fn(g, "iter_unpack", 2, (a) => iterUnpack(parse(a[0]), a[1]));
+        rt.namedParams(g, { unpack_from: "- buffer offset" });
         const Struct = rt.newType("Struct", [rt.ObjectType], new Map(), "struct");
-        Struct.dict.set("__init__", builtin("__init__", 2, (a) => { a[0].dict.set("format", needStr(a[1])); a[0].dict.set("size", BigInt(parse(a[1]).size)); return null; }));
-        Struct.dict.set("pack", builtin("pack", -1, (a) => pack(a[0].dict.get("format"), a.slice(1))));
-        Struct.dict.set("unpack", builtin("unpack", 2, (a) => unpack(a[0].dict.get("format"), a[1])));
-        Struct.dict.set("unpack_from", builtin("unpack_from", 3, (a) => unpack(a[0].dict.get("format"), a[1], a[2]), 2));
+        Struct.dict.set("__init__", builtin("__init__", 2, (a) => { const s = parse(a[1]); a[0].dict.set("format", s.format); a[0].dict.set("size", BigInt(s.size)); return null; }));
+        const layout = (self) => parse(self.dict.get("format"));
+        Struct.dict.set("pack", builtin("pack", -1, (a) => pack(layout(a[0]), a.slice(1))));
+        Struct.dict.set("pack_into", builtin("pack_into", -1, (a) => packInto(layout(a[0]), a.slice(1))));
+        Struct.dict.set("unpack", builtin("unpack", 2, (a) => unpack(layout(a[0]), a[1])));
+        Struct.dict.set("unpack_from", builtin("unpack_from", 3, (a) => unpackFrom(layout(a[0]), a[1], a[2]), 2));
+        Struct.dict.set("iter_unpack", builtin("iter_unpack", 2, (a) => iterUnpack(layout(a[0]), a[1])));
+        rt.namedParams(Struct.dict, { unpack_from: "self buffer offset" });
         g.set("Struct", Struct);
     });
     // ---- hashlib: SHA-256, SHA-1 and MD5 in JavaScript -------------------------------------------------------
     mod("hashlib", (g) => {
         function toBytes(v) {
             if (v === undefined) return [];
-            if (v !== null && typeof v === "object" && v.cls === T.bytes) return v.items;
+            const items = rt.bufItems(v);
+            if (items !== undefined) return items;
             if (typeof v === "string") fail(E.TypeError, "Strings must be encoded before hashing");
             fail(E.TypeError, "object supporting the buffer API required");
         }
@@ -3183,8 +4105,8 @@
         DefaultDict.dict.set("default_factory", { cls: T.property, fget: builtin("default_factory", 1, (a) => { const f = a[0].dict.get("default_factory"); return f === undefined ? null : f; }), fset: null, fdel: null, doc: null });
         g.set("defaultdict", DefaultDict);
         const OrderedDict = rt.newType("OrderedDict", [T.dict], new Map(), "collections");
-        OrderedDict.dict.set("move_to_end", builtin("move_to_end", -1, (a) => { const kw = kwOf(a, ["last"]); const last = a[2] !== undefined ? truth(a[2]) : truth(kwget(kw, "last", true)); const v = dictGet(a[0], a[1]); if (v === undefined) throw rt.makeExc(E.KeyError, [a[1]]); rt.dictDel(a[0], a[1]); if (last) dictSet(a[0], a[1], v); else { const entries = rt.dictEntryList(a[0]); rt.dictClear(a[0]); dictSet(a[0], a[1], v); for (const [k, x] of entries) dictSet(a[0], k, x); } return null; }));
-        OrderedDict.dict.get("move_to_end").kwnames = true;
+        OrderedDict.dict.set("move_to_end", builtin("move_to_end", 3, (a) => { const last = a[2] === undefined || truth(a[2]); const v = dictGet(a[0], a[1]); if (v === undefined) throw rt.makeExc(E.KeyError, [a[1]]); rt.dictDel(a[0], a[1]); if (last) dictSet(a[0], a[1], v); else { const entries = rt.dictEntryList(a[0]); rt.dictClear(a[0]); dictSet(a[0], a[1], v); for (const [k, x] of entries) dictSet(a[0], k, x); } return null; }, 2));
+        rt.namedParams(OrderedDict.dict, { move_to_end: "self key last" });
         OrderedDict.dict.set("__repr__", builtin("__repr__", 1, (a) => a[0].size ? "OrderedDict(" + rt.baseRepr(a[0]) + ")" : "OrderedDict()"));
         OrderedDict.dict.set("popitem", (() => { const f = builtin("popitem", -1, (a) => { const kw = kwOf(a, ["last"]); const last = a[1] !== undefined ? truth(a[1]) : truth(kwget(kw, "last", true)); const e = rt.dictPopItem(a[0], !last); if (e === undefined) fail(E.KeyError, "dictionary is empty"); return tuple([e[0], e[1]]); }); f.kwnames = true; return f; })());
         // Two OrderedDicts are equal only in the same order; against a plain
@@ -3211,6 +4133,18 @@
         Counter.dict.set("__pos__", builtin("__pos__", 1, (a) => { const out = rt.construct(Counter, [], null); for (const [k, v] of dictEntries(a[0])) if (cmp("gt", v, 0n)) dictSet(out, k, v); return out; }));
         Counter.dict.set("__neg__", builtin("__neg__", 1, (a) => { const out = rt.construct(Counter, [], null); for (const [k, v] of dictEntries(a[0])) if (cmp("lt", v, 0n)) dictSet(out, k, R.unop("neg", v)); return out; }));
         for (const [name, op] of [["__add__", "add"], ["__sub__", "sub"], ["__or__", "or"], ["__and__", "and"]]) Counter.dict.set(name, builtin(name, 2, (a) => { const out = rt.construct(Counter, [], null); const keys = new Set(); const all = []; for (const [k] of dictEntries(a[0])) { const kk = rt.keyOf(k); if (!keys.has(kk)) { keys.add(kk); all.push(k); } } for (const [k] of dictEntries(a[1])) { const kk = rt.keyOf(k); if (!keys.has(kk)) { keys.add(kk); all.push(k); } } for (const k of all) { const x = dictGet(a[0], k) || 0n, y = dictGet(a[1], k) || 0n; let v; if (op === "add") v = R.binop("add", x, y); else if (op === "sub") v = R.binop("sub", x, y); else if (op === "or") v = cmp("gt", x, y) ? x : y; else v = cmp("lt", x, y) ? x : y; if (cmp("gt", v, 0n)) dictSet(out, k, v); } return out; }));
+        rt.namedParams(Counter.dict, { most_common: "self n" });
+        // A missing count is zero, so {'a': 1} equals {'a': 1, 'b': 0} and
+        // `<=` asks it of every element of either.
+        const countOf = (c, k) => { const v = dictGet(c, k); return v === undefined ? 0n : v; };
+        const everyCount = (x, y, test) => rt.dictEntryList(x).every((e) => test(e[1], countOf(y, e[0]))) && rt.dictEntryList(y).every((e) => dictGet(x, e[0]) !== undefined || test(0n, e[1]));
+        const COUNTS = { __eq__: (x, y) => everyCount(x, y, eq), __le__: (x, y) => everyCount(x, y, (p, q) => cmp("le", p, q)), __ge__: (x, y) => everyCount(y, x, (p, q) => cmp("le", p, q)) };
+        COUNTS.__ne__ = (x, y) => !COUNTS.__eq__(x, y);
+        COUNTS.__lt__ = (x, y) => COUNTS.__le__(x, y) && !COUNTS.__eq__(x, y);
+        COUNTS.__gt__ = (x, y) => COUNTS.__ge__(x, y) && !COUNTS.__eq__(x, y);
+        for (const [name, test] of Object.entries(COUNTS)) Counter.dict.set(name, builtin(name, 2, (a) => isInstance(a[1], Counter) ? test(a[0], a[1]) : NOTIMPL));
+        Counter.dict.set("__hash__", null);
+        Counter.dict.set("fromkeys", { cls: T.classmethod, func: builtin("fromkeys", 3, () => fail(E.NotImplementedError, "Counter.fromkeys() is undefined.  Use Counter(iterable) instead."), 2) });
         g.set("Counter", Counter);
         // Circular ring buffer for O(1) append/appendleft/pop/popleft.
         const dqArr = (d) => {
@@ -3274,8 +4208,10 @@
         };
         const Deque = pyClass("deque", "collections", {
             __init__: (a) => {
-                const kw = a[a.length - 1] instanceof Map ? a.pop() : null;
+                const kw = kwOf(a, ["iterable", "maxlen"]);
                 const d = a[0];
+                if (a.length > 3) fail(E.TypeError, "deque() takes at most 2 arguments (" + (a.length - 1) + " given)");
+                if (a.length === 1) a.push(kwget(kw, "iterable", undefined));
                 const ml = a[2] !== undefined ? a[2] : kwget(kw, "maxlen", null);
                 const max = ml === null ? null : Number(needInt(ml));
                 if (max !== null && max < 0) fail(E.ValueError, "maxlen must be non-negative");
@@ -3344,7 +4280,9 @@
         const cgCol = { cls: T.classmethod, func: builtin("__class_getitem__", 2, (a) => rt.makeGenericAlias(a[0], a[1])) };
         for (const ct of [DefaultDict, OrderedDict, Deque]) ct.dict.set("__class_getitem__", cgCol);
         fnkw(g, "namedtuple", (a) => {
-            const kw = kwOf(a, ["defaults", "rename", "module"]);
+            const kw = kwOf(a, ["typename", "field_names", "defaults", "rename", "module"]);
+            for (const n of ["typename", "field_names"]) if (kw !== null && kw.has(n) && a.length === (n === "typename" ? 0 : 1)) a.push(kw.get(n));
+            if (a.length !== 2) fail(E.TypeError, "namedtuple() " + (a.length > 2 ? "takes 2 positional arguments but " + a.length + " were given" : "missing " + (a.length ? "1 required positional argument: 'field_names'" : "2 required positional arguments: 'typename' and 'field_names'")));
             const name = needStr(a[0]);
             let fields = typeof a[1] === "string" ? a[1].split(/[,\s]+/).filter((x) => x) : drain(a[1]).map((x) => needStr(x));
             const defaults = drain(kwget(kw, "defaults", list([])));
@@ -3369,7 +4307,15 @@
             values: (a) => list(chainKeys(a[0]).map((k) => getitem(a[0], k))), items: (a) => list(chainKeys(a[0]).map((k) => tuple([k, getitem(a[0], k)]))),
             __setitem__: (a) => { rt.setitem(a[0].dict.get("maps").items[0], a[1], a[2]); return null; },
             __delitem__: (a) => { rt.delitem(a[0].dict.get("maps").items[0], a[1]); return null; },
-            new_child: (a) => rt.construct(a[0].cls, [a[1] === undefined ? dict() : a[1]].concat(a[0].dict.get("maps").items), null),
+            new_child: (() => {
+                const f = builtin("new_child", -1, (a) => {
+                    const kw = kwOf(a, null), given = a[1] !== undefined ? a[1] : kwget(kw, "m", null), m = given === null ? dict() : given;
+                    if (kw !== null) for (const [k, v] of kw) if (k !== "m" || a.length > 1) rt.setitem(m, k, v);
+                    return rt.construct(a[0].cls, [m].concat(a[0].dict.get("maps").items), null);
+                });
+                f.kwnames = true;
+                return f;
+            })(),
             __repr__: (a) => "ChainMap(" + rt.amap(a[0].dict.get("maps").items, repr).join(", ") + ")", __getitem__: (a) => { for (const m of a[0].dict.get("maps").items) { const v = dictGet(m, a[1]); if (v !== undefined) return v; } throw rt.makeExc(E.KeyError, [a[1]]); }, get: (a) => { for (const m of a[0].dict.get("maps").items) { const v = dictGet(m, a[1]); if (v !== undefined) return v; } return a[2] === undefined ? null : a[2]; }, __contains__: (a) => a[0].dict.get("maps").items.some((m) => rt.dictHas(m, a[1])) });
         g.set("ChainMap", ChainMap);
         g.set("abc", rt.newModule("collections.abc", null));
@@ -3438,7 +4384,7 @@
         Callable._abc_registry.add(T.method);
         Callable._abc_registry.add(rt.TypeType);
         Iterable._abc_registry.add(T.str);
-        Iterable._abc_registry.add(T.bytes);
+        for (const t of [T.bytes, T.bytearray, T.memoryview]) Iterable._abc_registry.add(t);
         Iterable._abc_registry.add(T.range);
         Iterator._abc_registry.add(T.iterator);
         Iterator._abc_registry.add(T.list_iterator);
@@ -3450,9 +4396,10 @@
         MutableSequence._abc_registry.add(T.list);
         Sequence._abc_registry.add(T.tuple);
         Sequence._abc_registry.add(T.str);
-        Sequence._abc_registry.add(T.bytes);
+        Sequence._abc_registry.add(T.bytes); Sequence._abc_registry.add(T.memoryview);
+        MutableSequence._abc_registry.add(T.bytearray);
         Sequence._abc_registry.add(T.range);
-        ByteString._abc_registry.add(T.bytes);
+        ByteString._abc_registry.add(T.bytes); ByteString._abc_registry.add(T.bytearray);
         SetAbc._abc_registry.add(T.frozenset);
         MutableSet._abc_registry.add(T.set);
         KeysView._abc_registry.add(T.dict_keys);
@@ -3552,7 +4499,9 @@
         // Pushes and pops of plain items natively (`vm::py_str`, ops 12, 13).
         if (rt.nativeEntry !== null) { rt.nativeEntry(g.get("heappush"), 2, 12); rt.nativeEntry(g.get("heappop"), 1, 13); }
         const topk = (a, largest) => {
-            const kw = kwOf(a, ["key"]), k = Number(needInt(a[0])), key = kwget(kw, "key", null);
+            const kw = kwOf(a, ["n", "iterable", "key"]);
+            for (const n of ["n", "iterable"]) if (kw !== null && kw.has(n) && a.length === (n === "n" ? 0 : 1)) a.push(kw.get(n));
+            const k = Math.max(0, Number(needInt(a[0]))), key = a[2] !== undefined ? a[2] : kwget(kw, "key", null);
             if (key === null && rt.PYORD !== null && k > 0 && k <= 64 && a[1] !== null && typeof a[1] === "object" && (a[1].cls === T.list || a[1].cls === T.tuple)) {
                 const r = rt.PYORD(5, a[1].items, k, largest ? 1 : 0);
                 if (r !== undefined) return list(r);
@@ -3561,10 +4510,28 @@
         };
         fnkw(g, "nlargest", (a) => topk(a, true));
         fnkw(g, "nsmallest", (a) => topk(a, false));
+        // merge(*iterables, key=None, reverse=False): the next item of each,
+        // the first of equals from the earliest iterable.
+        fnkw(g, "merge", (a) => {
+            const kw = kwOf(a, ["key", "reverse"]), key = kwget(kw, "key", null), reverse = truth(kwget(kw, "reverse", false));
+            let heads = null;
+            const before = (x, y) => reverse ? lt(y.key, x.key) : lt(x.key, y.key);
+            const advance = (h) => { h.item = fornext(h.it); if (h.item === STOP) return false; h.key = key === null ? h.item : call(key, [h.item], null); return true; };
+            return { cls: T.iterator, next: () => {
+                if (heads === null) heads = a.map((it) => ({ it: iter(it), item: null, key: null })).filter(advance);
+                if (!heads.length) return STOP;
+                let best = 0;
+                for (let i = 1; i < heads.length; i++) if (before(heads[i], heads[best])) best = i;
+                const h = heads[best], item = h.item;
+                if (!advance(h)) heads.splice(best, 1);
+                return item;
+            } };
+        });
     });
     mod("bisect", (g) => {
         // bisect_*(a, x, lo=0, hi=None, *, key=None) over any sequence;
         // insort_* compares key(x) when a key is given.
+        const named = (a, kw) => { if (kw !== null) for (const n of ["a", "x"]) if (kw.has(n) && a.length === (n === "a" ? 0 : 1)) a.push(kw.get(n)); if (a.length < 2) fail(E.TypeError, "missing required argument '" + (a.length ? "x" : "a") + "' (pos " + (a.length + 1) + ")"); return kw; };
         const bounds = (a, kw) => {
             const loV = a[2] !== undefined ? a[2] : kwget(kw, "lo", 0n), hiV = a[3] !== undefined ? a[3] : kwget(kw, "hi", null);
             const lo = Number(needInt(loV)); if (lo < 0) fail(E.ValueError, "lo must be non-negative");
@@ -3581,11 +4548,11 @@
             return lo;
         };
         for (const [name, right] of [["bisect_left", false], ["bisect_right", true]]) {
-            fnkw(g, name, (a) => { const kw = kwOf(a, ["lo", "hi", "key"]); const [lo, hi] = bounds(a, kw); return BigInt(bis(a[0], a[1], right, kwget(kw, "key", null), lo, hi)); });
+            fnkw(g, name, (a) => { const kw = named(a, kwOf(a, ["a", "x", "lo", "hi", "key"])); const [lo, hi] = bounds(a, kw); return BigInt(bis(a[0], a[1], right, kwget(kw, "key", null), lo, hi)); });
         }
         for (const [name, right] of [["insort_left", false], ["insort_right", true]]) {
             fnkw(g, name, (a) => {
-                const kw = kwOf(a, ["lo", "hi", "key"]); const [lo, hi] = bounds(a, kw); const key = kwget(kw, "key", null);
+                const kw = named(a, kwOf(a, ["a", "x", "lo", "hi", "key"])); const [lo, hi] = bounds(a, kw); const key = kwget(kw, "key", null);
                 const i = bis(a[0], key === null ? a[1] : call(key, [a[1]], null), right, key, lo, hi);
                 if (a[0] !== null && typeof a[0] === "object" && a[0].cls === T.list) a[0].items.splice(i, 0, a[1]);
                 else call(rt.getattr(a[0], "insert"), [BigInt(i), a[1]], null);
@@ -3601,39 +4568,236 @@
         g.set("insort", g.get("insort_right"));
     });
     mod("statistics", (g) => {
-        const nums = (v) => { const items = drain(v); if (!items.length) fail(E.ValueError, "statistics requires at least one data point"); return items; };
-        fn(g, "mean", 1, (a) => { const items = nums(a[0]); let s = 0n; let isF = false; for (const x of items) { if (!isInt(x)) isF = true; s = R.binop("add", s, x); } return isF || typeof s === "number" ? toFloat(s) / items.length : (asInt(s) % BigInt(items.length) === 0n ? asInt(s) / BigInt(items.length) : Number(asInt(s)) / items.length); });
-        fn(g, "fmean", 1, (a) => { const items = nums(a[0]).map(toFloat); return items.reduce((x, y) => x + y, 0) / items.length; });
-        fn(g, "median", 1, (a) => { const items = rt.sortItems(nums(a[0]), null, false); const n = items.length; if (n % 2) return items[(n - 1) / 2]; return R.binop("truediv", R.binop("add", items[n / 2 - 1], items[n / 2]), 2n); });
-        fn(g, "mode", 1, (a) => { const items = nums(a[0]); const counts = dict(); let best = items[0], bc = 0n; for (const x of items) { const c = (dictGet(counts, x) || 0n) + 1n; dictSet(counts, x, c); if (c > bc) { bc = c; best = x; } } return best; });
-        const variance = (items, ddof) => { const xs = items.map(toFloat); const m = xs.reduce((x, y) => x + y, 0) / xs.length; return xs.reduce((s, x) => s + (x - m) * (x - m), 0) / (xs.length - ddof); };
-        fn(g, "variance", 1, (a) => { const items = nums(a[0]); if (items.length < 2) fail(E.StatisticsError || E.ValueError, "variance requires at least two data points"); return variance(items, 1); });
-        fn(g, "pvariance", 1, (a) => variance(nums(a[0]), 0));
-        fn(g, "stdev", 1, (a) => { const items = nums(a[0]); if (items.length < 2) fail(E.ValueError, "stdev requires at least two data points"); return Math.sqrt(variance(items, 1)); });
-        fn(g, "pstdev", 1, (a) => Math.sqrt(variance(nums(a[0]), 0)));
+        const StatisticsError = pyClass("StatisticsError", "statistics", {}, [E.ValueError]);
+        g.set("StatisticsError", StatisticsError);
+        const bad = (msg) => fail(StatisticsError, msg);
+        const some = (v, msg) => { const items = drain(v); if (!items.length) bad(msg); return items; };
+        const floats = (v) => drain(v).map(rt.floatOf);
+        // Sums are exact, as in CPython: a list of ints and finite floats
+        // is a list of fractions [n, d]. Anything else (Fraction, Decimal,
+        // infinities) goes through its own operators.
+        const frac = (x) => {
+            if (isInt(x)) return [asInt(x), 1n];
+            let v = x, d = 1n;
+            while (!Number.isInteger(v)) { v *= 2; d *= 2n; }
+            return [BigInt(v), d];
+        };
+        const plain = (items) => {
+            for (let i = 0; i < items.length; i++) { const x = items[i]; if (typeof x === "number" ? !Number.isFinite(x) : !isInt(x)) return false; }
+            return true;
+        };
+        const total = (fracs) => {
+            let n = 0n, d = 1n;
+            for (const [p, q] of fracs) { if (q === d) n += p; else if (q % d === 0n) { n = n * (q / d) + p; d = q; } else if (d % q === 0n) n += p * (d / q); else { n = n * q + p * d; d *= q; } }
+            return [n, d];
+        };
+        const ratio = (n, d) => rt.binop("truediv", n, d);
+        // The exact sum of ints and finite floats. The floats are added as
+        // floats, the rounding errors kept (as `fsum` does): few are left to
+        // add as fractions.
+        const plainTotal = (items) => {
+            const p = [];
+            let ints = 0n;
+            for (let i = 0; i < items.length; i++) {
+                let x = items[i], n = 0;
+                if (typeof x !== "number") { ints += asInt(x); continue; }
+                for (let j = 0; j < p.length; j++) {
+                    const y = p[j], hi = x + y, lo = Math.abs(x) < Math.abs(y) ? x - (hi - y) : y - (hi - x);
+                    if (lo !== 0) p[n++] = lo;
+                    x = hi;
+                }
+                if (!Number.isFinite(x)) return total(items.map(frac));
+                p.length = n;
+                if (x !== 0) p.push(x);
+            }
+            const [n, d] = total(p.map(frac));
+            return [n + ints * d, d];
+        };
+        // The value of n/d for the items' type: an int stays one if it can.
+        const valueOf = (n, d, items) => n % d === 0n && items.every(isInt) ? n / d : ratio(n, d);
+        const sum = (items) => items.reduce((s, x) => rt.binop("add", s, x), 0n);
+        const mean = (items) => {
+            const count = BigInt(items.length);
+            if (!plain(items)) return rt.binop("truediv", sum(items), count);
+            const [n, d] = plainTotal(items);
+            return valueOf(n, d * count, items);
+        };
+        // The sum of the squared deviations from `c` (from the mean when it
+        // is not given), as a fraction or as a value of the items' type.
+        const deviations = (items, c) => {
+            const given = c !== undefined && c !== null;
+            if (!plain(items) || (given && !plain([c]))) {
+                const m = given ? c : mean(items);
+                return [sum(items.map((x) => { const e = rt.binop("sub", x, m); return rt.binop("mul", e, e); })), null];
+            }
+            const xs = items.map(frac), count = BigInt(items.length);
+            const [sn, sd] = total(xs), [qn, qd] = total(xs.map(([n, d]) => [n * n, d * d]));
+            if (!given) return [count * qn * sd * sd - sn * sn * qd, count * qd * sd * sd];
+            const [cn, cd] = frac(c);
+            return total([[qn, qd], [-2n * cn * sn, cd * sd], [count * cn * cn, cd * cd]]);
+        };
+        const variance = (items, c, over) => { const [n, d] = deviations(items, c); return d === null ? rt.binop("truediv", n, BigInt(over)) : valueOf(n, d * BigInt(over), items); };
+        const isqrt = (n) => call(R.import("math", null).globals.get("isqrt"), [n], null);
+        const bits = (n) => n.toString(2).length;
+        // The correctly rounded square root of n/d (CPython's
+        // _float_sqrt_of_frac): enough bits, the last one sticky.
+        const rootOf = (n, d) => {
+            if (n === 0n) return 0;
+            const q = (bits(n) - bits(d) - 109) >> 1, m = q >= 0 ? d << BigInt(2 * q) : d, k = q >= 0 ? n : n << BigInt(-2 * q);
+            const r = isqrt(k / m), sticky = r * r * m !== k ? r | 1n : r;
+            return q >= 0 ? ratio(sticky << BigInt(q), 1n) : ratio(sticky, 1n << BigInt(-q));
+        };
+        const deviation = (items, c, over) => {
+            const [n, d] = deviations(items, c);
+            if (d !== null) return rootOf(n, d * BigInt(over));
+            const v = rt.binop("truediv", n, BigInt(over)), sqrt = typeMethod(v, "sqrt");
+            return sqrt !== undefined ? call(descrGet(sqrt, v, typeOf(v)), [], null) : Math.sqrt(rt.floatOf(v));
+        };
+        const fsum = (xs) => rt.fsum(xs);
+        const sumprod = (xs, ys) => rt.sumprod(xs, ys);
+        const flag = (kw, name, or) => kwget(kw, name, or);
+        fn(g, "mean", 1, (a) => mean(some(a[0], "mean requires at least one data point")));
+        fnkw(g, "fmean", (a) => {
+            const kw = kwOf(a, ["data", "weights"]), xs = floats(a[0] !== undefined ? a[0] : flag(kw, "data")), w = a[1] !== undefined ? a[1] : flag(kw, "weights", null);
+            if (w === null) { if (!xs.length) bad("fmean requires at least one data point"); return fsum(xs) / xs.length; }
+            const ws = floats(w);
+            if (ws.length !== xs.length) bad("data and weights must be the same length");
+            const den = fsum(ws);
+            if (den === 0) bad("sum of weights must be non-zero");
+            return sumprod(xs, ws) / den;
+        });
+        fn(g, "geometric_mean", 1, (a) => {
+            const xs = floats(a[0]);
+            let zero = false;
+            const logs = [];
+            for (const x of xs) { if (x > 0 || x !== x) logs.push(Math.log(x)); else if (x === 0) zero = true; else throw call(StatisticsError, ["No negative inputs allowed", x], null); }
+            if (!xs.length) bad("Must have a non-empty dataset");
+            const s = fsum(logs);
+            return s !== s ? NaN : zero ? (s === Infinity ? NaN : 0) : Math.exp(s / xs.length);
+        });
+        fnkw(g, "harmonic_mean", (a) => {
+            const NEGATIVE = "harmonic mean does not support negative values", negative = (xs) => { for (const x of xs) if (truth(cmp("lt", x, 0n))) bad(NEGATIVE); };
+            const kw = kwOf(a, ["data", "weights"]), xs = some(a[0] !== undefined ? a[0] : flag(kw, "data"), "harmonic_mean requires at least one data point"), w = a[1] !== undefined ? a[1] : flag(kw, "weights", null);
+            if (xs.length === 1 && w === null) { negative(xs); return xs[0]; }
+            const ws = w === null ? xs.map(() => 1n) : drain(w);
+            if (ws.length !== xs.length) bad("Number of weights does not match data size");
+            negative(ws); negative(xs);
+            const parts = [];
+            for (let i = 0; i < xs.length; i++) { if (!truth(ws[i])) continue; if (eq(xs[i], 0n)) return 0n; parts.push(rt.binop("truediv", ws[i], xs[i])); }
+            if (!plain(parts) || !plain(ws)) { const s = sum(parts); if (!truth(cmp("gt", s, 0n))) bad("Weighted sum must be positive"); return rt.binop("truediv", sum(ws), s); }
+            const [n, d] = total(parts.map(frac)), [wn, wd] = total(ws.map(frac));
+            if (n <= 0n) bad("Weighted sum must be positive");
+            return ratio(wn * d, wd * n);
+        });
+        const sorted = (v) => rt.sortItems(some(v, "no median for empty data"), null, false);
+        fn(g, "median", 1, (a) => { const xs = sorted(a[0]), h = xs.length >> 1; return xs.length % 2 ? xs[h] : rt.binop("truediv", rt.binop("add", xs[h - 1], xs[h]), 2n); });
+        fn(g, "median_low", 1, (a) => { const xs = sorted(a[0]); return xs[(xs.length - 1) >> 1]; });
+        fn(g, "median_high", 1, (a) => { const xs = sorted(a[0]); return xs[xs.length >> 1]; });
+        fnkw(g, "median_grouped", (a) => {
+            const kw = kwOf(a, ["data", "interval"]), xs = sorted(a[0] !== undefined ? a[0] : flag(kw, "data")), n = xs.length, x = xs[n >> 1];
+            const width = rt.floatOf(a[1] !== undefined ? a[1] : flag(kw, "interval", 1));
+            const below = xs.findIndex((y) => eq(y, x)), among = xs.filter((y) => eq(y, x)).length;
+            return rt.floatOf(x) - width / 2 + width * (n / 2 - below) / among;
+        });
+        const counted = (items) => { const counts = dict(); for (const x of items) dictSet(counts, x, (dictGet(counts, x) || 0n) + 1n); return rt.dictEntryList(counts); };
+        fn(g, "mode", 1, (a) => { let best; for (const e of counted(some(a[0], "no mode for empty data"))) if (best === undefined || e[1] > best[1]) best = e; return best[0]; });
+        fn(g, "multimode", 1, (a) => { const entries = counted(drain(a[0])), top = entries.reduce((m, e) => e[1] > m ? e[1] : m, 0n); return list(entries.filter((e) => e[1] === top).map((e) => e[0])); });
+        fnkw(g, "quantiles", (a) => {
+            const kw = kwOf(a, ["data", "n", "method"]), nn = needInt(flag(kw, "n", 4n)), n = Number(nn), method = flag(kw, "method", "exclusive");
+            const xs = rt.sortItems(drain(a[0] !== undefined ? a[0] : flag(kw, "data")), null, false), count = xs.length, out = [];
+            if (n < 1) bad("n must be at least 1");
+            if (count < 2) { if (count === 1) { for (let i = 1; i < n; i++) out.push(xs[0]); return list(out); } bad("must have at least one data point"); }
+            if (method !== "inclusive" && method !== "exclusive") fail(E.ValueError, "Unknown method: " + repr(method));
+            for (let i = 1; i < n; i++) {
+                const m = method === "inclusive" ? count - 1 : count + 1;
+                let j = Math.floor(i * m / n);
+                if (method === "exclusive") j = Math.min(Math.max(j, 1), count - 1);
+                const delta = i * m - j * n, at = method === "inclusive" ? j : j - 1;
+                const part = rt.binop("add", rt.binop("mul", xs[at], BigInt(n - delta)), rt.binop("mul", xs[at + 1], BigInt(delta)));
+                out.push(rt.binop("truediv", part, nn));
+            }
+            return list(out);
+        });
+        for (const [name, centre, least, over, ofItems] of [["variance", "xbar", 2, 1, variance], ["pvariance", "mu", 1, 0, variance], ["stdev", "xbar", 2, 1, deviation], ["pstdev", "mu", 1, 0, deviation]]) {
+            fnkw(g, name, (a) => {
+                const kw = kwOf(a, ["data", centre]), items = drain(a[0] !== undefined ? a[0] : flag(kw, "data"));
+                if (items.length < least) bad(name + " requires at least " + (least === 2 ? "two data points" : "one data point"));
+                return ofItems(items, a[1] !== undefined ? a[1] : flag(kw, centre, null), items.length - over);
+            });
+        }
+        const pairs = (a, name) => {
+            const x = floats(a[0]), y = floats(a[1]);
+            if (x.length !== y.length) bad(name + " requires that both inputs have same number of data points");
+            if (x.length < 2) bad(name + " requires at least two data points");
+            return [x, y];
+        };
+        const centred = (xs) => { const m = fsum(xs) / xs.length; return [xs.map((x) => x - m), m]; };
+        fn(g, "covariance", 2, (a) => { const [x, y] = pairs(a, "covariance"); return sumprod(centred(x)[0], centred(y)[0]) / (x.length - 1); });
+        fnkw(g, "correlation", (a) => {
+            const kw = kwOf(a, ["method"]), method = flag(kw, "method", "linear");
+            let [x, y] = pairs(a, "correlation");
+            if (method !== "linear" && method !== "ranked") fail(E.ValueError, "Unknown method: " + repr(method));
+            // Equal values share the mean of their places.
+            const rank = (xs) => {
+                const order = xs.map((_, i) => i).sort((i, j) => xs[i] - xs[j]), out = [];
+                for (let i = 0, j; i < order.length; i = j) { for (j = i; j < order.length && xs[order[j]] === xs[order[i]]; j++); for (let k = i; k < j; k++) out[order[k]] = (i + j - order.length) / 2; }
+                return out;
+            };
+            [x, y] = method === "ranked" ? [rank(x), rank(y)] : [centred(x)[0], centred(y)[0]];
+            const spread = Math.sqrt(sumprod(x, x) * sumprod(y, y));
+            if (spread === 0) bad("at least one of the inputs is constant");
+            return sumprod(x, y) / spread;
+        });
+        let LinearRegression = null;
+        fnkw(g, "linear_regression", (a) => {
+            const kw = kwOf(a, ["proportional"]), through = truth(flag(kw, "proportional", false)), [xs, ys] = pairs(a, "linear regression");
+            const [x, xbar] = through ? [xs, 0] : centred(xs), [y, ybar] = through ? [ys, 0] : centred(ys), sxx = sumprod(x, x);
+            if (sxx === 0) bad("x is constant");
+            const slope = sumprod(x, y) / sxx;
+            if (LinearRegression === null) LinearRegression = call(R.import("collections", null).globals.get("namedtuple"), ["LinearRegression", list(["slope", "intercept"])], null);
+            return call(LinearRegression, [slope, through ? 0 : ybar - slope * xbar], null);
+        });
+        rt.namedParams(g, { mean: "data", geometric_mean: "data", median: "data", median_low: "data", median_high: "data", mode: "data", multimode: "data" });
     });
 
     // ---- re: a JavaScript-backed subset ---------------------------------------------------------------------------------------------------------
     mod("re", (g) => {
         const FLAGS = { IGNORECASE: 2n, I: 2n, LOCALE: 4n, L: 4n, MULTILINE: 8n, M: 8n, DOTALL: 16n, S: 16n, UNICODE: 32n, U: 32n, VERBOSE: 64n, X: 64n, ASCII: 256n, A: 256n, NOFLAG: 0n };
         for (const [k, v] of Object.entries(FLAGS)) g.set(k, v);
-        const error = E.ValueError;
+        // PatternError(msg, pattern=None, pos=None), named `error` before 3.13:
+        // the message says where, and each part is an attribute.
+        const error = rt.newType("PatternError", [E.Exception], new Map(), "re");
+        rt.allocators.set(error, rt.excAlloc);
+        error.dict.set("__init__", builtin("__init__", 4, (a) => {
+            const [e, msg, pattern, pos] = a, at = pos === undefined || pos === null ? null : Number(needInt(pos));
+            let text = needStr(msg), line = null, col = null;
+            if (pattern !== undefined && pattern !== null && at !== null) {
+                const before = (typeof pattern === "string" ? codepoints(pattern).join("") : bytesToLatin1(pattern)).slice(0, at);
+                line = before.split("\n").length; col = at - before.lastIndexOf("\n");
+                text += " at position " + at + (line > 1 || (typeof pattern === "string" ? pattern : bytesToLatin1(pattern)).includes("\n") ? " (line " + line + ", column " + col + ")" : "");
+            }
+            e.args = tuple([text]);
+            for (const [n, v] of [["msg", msg], ["pattern", pattern === undefined ? null : pattern], ["pos", at], ["lineno", line], ["colno", col]]) e.dict.set(n, typeof v === "number" ? BigInt(v) : v);
+            return null;
+        }, 2));
+        const reFail = (msg) => { throw call(error, [msg], null); };
         const INLINE = { a: 256n, i: 2n, L: 4n, m: 8n, s: 16n, u: 32n, x: 64n };
         // Python's str-pattern classes: \w is [\p{L}\p{N}_], \d is \p{Nd},
         // \s is str.isspace(); under ASCII they are the [A-Za-z0-9_] forms.
         const WORD = "\\p{L}\\p{N}_", SPACE = rt.PY_WS;
         const ASCII_SPACE = " \\t\\n\\r\\x0b\\x0c";
         const SYNTAX = "^$\\.*+?()[]{}|/";
+        const ESCAPED = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13 };
         // Python pattern syntax -> a JavaScript `u` pattern. `.`, `^`, `$`,
         // `\A`, `\Z`, `\b` and the classes are spelled out, so only IGNORECASE
         // is left to a JS flag; scoped `(?flags:...)` groups keep a flag stack.
         // Returns {source, flags (with the inline global flags), names}.
-        function translate(pattern, flags) {
+        function translate(pattern, flags, given) {
             const p = pattern, n = p.length;
             let i = 0;
-            const bad = (msg) => fail(error, msg + " at position " + i);
+            const bad = (msg, at) => { throw call(error, [msg, given, BigInt(rt.strLen(p.slice(0, at === undefined ? i : at)))], null); };
             // Leading global flags: (?aiLmsux)...
-            for (;;) {
+            while (p[i] === "(" && p[i + 1] === "?") {
                 const m = /^\(\?([aiLmsux]+)\)/.exec(p.slice(i));
                 if (!m) break;
                 for (const c of m[1]) flags |= INLINE[c];
@@ -3643,11 +4807,41 @@
             const baseI = st.i;
             const stack = [];
             const names = new Map();
-            let groups = 0, out = "";
+            // The translation, a piece at a time: text, `{open: k, text}` for a
+            // capturing group (Python's group k, or 0 for one of our own) and
+            // `{ref: k}` for a backreference to it (or to our own piece), which
+            // get their JavaScript numbers at the end.
+            const out = [];
+            let groups = 0, own = 0, behind = 0;
+            // Where in `out` the item a quantifier would repeat starts (-1:
+            // there is none), and whether it is repeated already.
+            let atom = -1, repeated = false, look = false;
+            const emit = (piece) => { atom = out.length; repeated = look = false; out.push(piece); };
+            // An atomic group: a look-ahead never gives back what it matched,
+            // so it captures the text and a backreference then takes it. A
+            // look-behind matches a fixed width, where there is nothing to
+            // give back (and JavaScript would run the two parts backwards).
+            const atomic = (at, more) => {
+                if (behind > 0) { if (more !== "") out.push(more); return; }
+                const mine = { open: 0, text: "(" };
+                out.splice(at, 0, "(?:(?=", mine);
+                out.push(more + "))", { ref: mine }, ")");
+                own++;
+            };
+            const repeat = (quantifier, start) => {
+                if (atom < 0) bad("nothing to repeat", start);
+                if (repeated) bad("multiple repeat", start);
+                // JavaScript has no repeated look-around.
+                if (look) { out.splice(atom, 0, "(?:"); out.push(")"); }
+                if (p[i] === "+") { i++; atomic(atom, quantifier); }
+                else { if (p[i] === "?") { quantifier += "?"; i++; } out.push(quantifier); }
+                repeated = true;
+            };
             // {m}, {m,}, {,n}, {m,n}; any other brace is a literal.
             const quant = () => {
                 const m = /^\{(\d*)(?:(,)(\d*))?\}/.exec(p.slice(i));
                 if (!m || (m[1] === "" && m[2] === undefined)) return null;
+                if (m[1] !== "" && m[3] && Number(m[1]) > Number(m[3])) bad("min repeat greater than max repeat", i + 1);
                 i += m[0].length;
                 return "{" + (m[1] === "" ? "0" : m[1]) + (m[2] ? "," + m[3] : "") + "}";
             };
@@ -3674,15 +4868,17 @@
                 if (c >= "0" && c <= "9") {
                     // An octal escape (\0, \0nn, or three octal digits), else a group reference.
                     const m = /^[0-7]{0,2}/.exec(p.slice(i));
-                    if (c === "0" || (c <= "7" && m[0].length === 2)) {
-                        const digits = c === "0" ? /^[0-7]{0,2}/.exec(p.slice(i))[0] : m[0];
+                    if (c === "0" || (c <= "7" && (inClass || m[0].length === 2))) {
+                        const digits = c === "0" || inClass ? /^[0-7]{0,2}/.exec(p.slice(i))[0] : m[0];
                         i += digits.length;
                         return "\\u{" + parseInt(c + digits, 8).toString(16) + "}";
                     }
                     let num = c;
                     if (p[i] >= "0" && p[i] <= "9") num += p[i++];
-                    if (inClass) bad("bad escape \\" + num);
-                    return "\\" + num;
+                    if (inClass) { i -= num.length + 1; bad("bad escape \\" + num); }
+                    if (Number(num) > groups) bad("invalid group reference " + num, i - num.length);
+                    if (stack.some((g) => g.group === Number(num))) bad("cannot refer to an open group", i - num.length - 1);
+                    return { ref: Number(num) };
                 }
                 if (/[A-Za-z]/.test(c)) { i -= 2; bad("bad escape \\" + c); }
                 // Escaped punctuation is the literal character.
@@ -3691,18 +4887,32 @@
             }
             function charClass() {
                 let s = "[";
-                i++;
+                const start = i++;
                 if (p[i] === "^") { s += "^"; i++; }
                 // A leading ']' is a literal member.
-                if (p[i] === "]") { s += "\\]"; i++; }
+                const first = i;
                 for (;;) {
-                    if (i >= n) bad("unterminated character set");
-                    const c = p[i];
-                    if (c === "]") { i++; return s + "]"; }
-                    if (c === "\\") { s += escape(true); continue; }
-                    if (c === "[") { s += "\\["; i++; continue; }
-                    s += c; i++;
+                    if (i >= n) bad("unterminated character set", start);
+                    if (p[i] === "]" && i !== first) { i++; return s + "]"; }
+                    const from = i, low = member();
+                    s += low.text;
+                    if (p[i] !== "-" || i + 1 >= n || p[i + 1] === "]") continue;
+                    i++;
+                    const high = member();
+                    if (low.code === undefined || high.code === undefined || low.code > high.code) bad("bad character range " + p.slice(from, i), from);
+                    s += "-" + high.text;
                 }
+            }
+            // One member of a class: a character and its code, or a class of
+            // characters (`\w`), which has none and cannot end a range.
+            function member() {
+                const from = i, at = p.codePointAt(i);
+                if (at !== 92) { i += at > 0xffff ? 2 : 1; const c = p.slice(from, i); return { text: c === "[" || c === "]" || c === "-" ? "\\" + c : c, code: at }; }
+                const text = escape(true), name = p[from + 1], given = p.slice(from + 2, i);
+                if (/[dDsSwW]/.test(name)) return { text: text, code: undefined };
+                const code = /[xuU]/.test(name) ? parseInt(given, 16) : /[0-7]/.test(name) ? parseInt(name + given, 8)
+                    : name in ESCAPED ? ESCAPED[name] : p.codePointAt(from + 1);
+                return { text: text, code: code };
             }
             while (i < n) {
                 const c = p[i];
@@ -3710,59 +4920,103 @@
                     if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\x0b" || c === "\x0c") { i++; continue; }
                     if (c === "#") { while (i < n && p[i] !== "\n") i++; continue; }
                 }
-                if (c === "\\") { out += escape(false); continue; }
-                if (c === "[") { out += charClass(); continue; }
+                if (c === "\\") {
+                    const which = p[i + 1];
+                    emit(escape(false));
+                    if (which === "A" || which === "Z" || which === "b" || which === "B") atom = -1;
+                    continue;
+                }
+                if (c === "[") { emit(charClass()); continue; }
                 if (c === "(") {
+                    const open = (piece, kind, group) => { stack.push({ st: st, at: out.length, kind: kind, group: group, from: i }); out.push(piece); atom = -1; };
+                    if (p[i + 1] !== "?") { groups++; open({ open: groups, text: "(" }, "", groups); i++; continue; }
                     const rest = p.slice(i);
                     let m;
                     if ((m = /^\(\?P<([A-Za-z_][A-Za-z0-9_]*)>/.exec(rest))) {
-                        groups++; if (names.has(m[1])) bad("redefinition of group name " + repr(m[1]));
-                        names.set(m[1], groups); out += "(?<" + m[1] + ">"; i += m[0].length; stack.push(st); continue;
+                        groups++; if (names.has(m[1])) bad("redefinition of group name " + repr(m[1]) + " as group " + groups + "; was group " + names.get(m[1]), i + 4);
+                        names.set(m[1], groups); open({ open: groups, text: "(?<" + m[1] + ">" }, "", groups); i += m[0].length; continue;
                     }
-                    if ((m = /^\(\?P=([A-Za-z_][A-Za-z0-9_]*)\)/.exec(rest))) { if (!names.has(m[1])) bad("unknown group name " + repr(m[1])); out += "\\k<" + m[1] + ">"; i += m[0].length; continue; }
+                    if ((m = /^\(\?P=([A-Za-z_][A-Za-z0-9_]*)\)/.exec(rest))) { if (!names.has(m[1])) bad("unknown group name " + repr(m[1]), i + 4); if (stack.some((g) => g.group === names.get(m[1]))) bad("cannot refer to an open group", i + 4); emit("\\k<" + m[1] + ">"); i += m[0].length; continue; }
                     if (rest.startsWith("(?#")) { const e = p.indexOf(")", i); if (e < 0) bad("missing ), unterminated comment"); i = e + 1; continue; }
-                    if ((m = /^\(\?(<=|<!|=|!|:)/.exec(rest))) { out += m[0]; i += m[0].length; stack.push(st); continue; }
-                    if (rest.startsWith("(?>")) { out += "(?:"; i += 3; stack.push(st); continue; }
+                    if ((m = /^\(\?(<=|<!|=|!|:)/.exec(rest))) { open(m[0], m[1] === ":" ? "" : m[1]); if (m[1][0] === "<") behind++; i += m[0].length; continue; }
+                    if (rest.startsWith("(?>")) { open("(?:", ">"); i += 3; continue; }
                     if ((m = /^\(\?([aiLmsux]*)(?:-([imsx]+))?:/.exec(rest))) {
                         // A scoped flag group: `.`/`^`/`$`/\w follow the new
                         // state here; IGNORECASE becomes a JS modifier.
-                        stack.push(st);
+                        const outer = st;
                         st = Object.assign({}, st);
                         for (const f of m[1]) if (f in st) st[f] = true;
                         if (m[2]) for (const f of m[2]) st[f] = false;
                         const on = m[1].includes("i") ? "i" : "", off = m[2] && m[2].includes("i") ? "i" : "";
-                        out += on || off ? "(?" + on + (off ? "-" + off : "") + ":" : "(?:";
+                        stack.push({ st: outer, at: out.length, kind: "", group: undefined, from: i });
+                        out.push(on || off ? "(?" + on + (off ? "-" + off : "") + ":" : "(?:"); atom = -1;
                         i += m[0].length; continue;
                     }
                     if (/^\(\?[aiLmsux-]*\)/.test(rest)) bad("global flags not at the start of the expression");
-                    if (rest.startsWith("(?")) bad("unknown extension " + rest.slice(1, 3));
-                    groups++; out += "("; i++; stack.push(st); continue;
+                    if ((m = /^\(\?P<([^>]*)>/.exec(rest))) bad(m[1] === "" ? "missing group name" : "bad character in group name " + repr(m[1]), i + 4);
+                    if ((m = /^\(\?[aiLmsux]*-([aiLmsux]*)/.exec(rest))) bad(/^[A-Za-z]/.test(rest.slice(m[0].length)) ? "unknown flag" : m[1] === "" ? "missing flag" : "missing :", i + m[0].length);
+                    if ((m = /^\(\?[aiLmsux]+/.exec(rest))) bad(/^[A-Za-z]/.test(rest.slice(m[0].length)) ? "unknown flag" : "missing -, : or )", i + m[0].length);
+                    bad("unknown extension " + rest.slice(1, rest[2] === "P" || rest[2] === "<" ? 4 : 3), i + 1);
                 }
-                if (c === ")") { if (!stack.length) bad("unbalanced parenthesis"); st = stack.pop(); out += ")"; i++; continue; }
-                if (c === ".") { out += st.s ? "[\\s\\S]" : "[^\\n]"; i++; continue; }
-                if (c === "^") { out += st.m ? "(?<![^\\n])" : "(?<![\\s\\S])"; i++; continue; }
-                if (c === "$") { out += st.m ? "(?=\\n|(?![\\s\\S]))" : "(?=\\n?(?![\\s\\S]))"; i++; continue; }
-                if (c === "*" || c === "+" || c === "?") {
-                    out += c; i++;
-                    if (p[i] === "?") { out += "?"; i++; }
-                    else if (p[i] === "+") { i++; }
+                if (c === ")") {
+                    if (!stack.length) bad("unbalanced parenthesis");
+                    const g = stack.pop();
+                    st = g.st; i++;
+                    if (g.kind[0] === "<") behind--;
+                    out.push(")");
+                    if (g.kind === ">") atomic(g.at, "");
+                    atom = g.at; repeated = false; look = g.kind !== "" && g.kind !== ">";
                     continue;
                 }
+                if (c === "|") { out.push(c); atom = -1; i++; continue; }
+                if (c === ".") { emit(st.s ? "[\\s\\S]" : "[^\\n]"); i++; continue; }
+                if (c === "^") { emit(st.m ? "(?<![^\\n])" : "(?<![\\s\\S])"); atom = -1; i++; continue; }
+                if (c === "$") { emit(st.m ? "(?=\\n|(?![\\s\\S]))" : "(?=\\n?(?![\\s\\S]))"); atom = -1; i++; continue; }
+                if (c === "*" || c === "+" || c === "?") { i++; repeat(c, i - 1); continue; }
                 if (c === "{") {
-                    const q = quant();
-                    if (q !== null) {
-                        out += q;
-                        if (p[i] === "?") { out += "?"; i++; }
-                        else if (p[i] === "+") { i++; }
-                    } else { out += "\\{"; i++; }
+                    const start = i, q = quant();
+                    if (q !== null) repeat(q, start); else { emit("\\{"); i++; }
                     continue;
                 }
-                if (c === "}" || c === "]") { out += "\\" + c; i++; continue; }
-                out += c; i++;
+                if (c === "}" || c === "]") { emit("\\" + c); i++; continue; }
+                // One character, both halves of an astral one.
+                const w = charWidth(p, i);
+                emit(p.slice(i, i + w)); i += w;
             }
-            if (stack.length) fail(error, "missing ), unterminated subpattern at position " + p.length);
-            return { source: out, flags: flags, ignoreCase: baseI, groups: groups, names: names };
+            if (stack.length) bad("missing ), unterminated subpattern", stack[stack.length - 1].from);
+            // `map[k]` is the JavaScript number of Python's group k; null
+            // when they are the same.
+            const map = [0];
+            let count = 0, source = "";
+            for (const piece of out) if (typeof piece === "object" && piece.open !== undefined) { count++; if (piece.open > 0) map[piece.open] = count; else piece.number = count; }
+            for (let k = 0; k < out.length; k++) {
+                const piece = out[k];
+                if (typeof piece === "string") source += piece;
+                else if (piece.open !== undefined) source += piece.text;
+                else {
+                    const ref = "\\" + (typeof piece.ref === "number" ? map[piece.ref] : piece.ref.number), next = out[k + 1];
+                    source += typeof next === "string" && next >= "0" && next < ":" ? "(?:" + ref + ")" : ref;
+                }
+            }
+            return { source: source, flags: flags, ignoreCase: baseI, groups: groups, names: names, numbering: own ? map : null };
         }
+        // A regex with groups of our own among the pattern's: its matches are
+        // numbered as the pattern numbers its groups. Not a RegExp, so the
+        // engine's shortcuts for those leave it to the code here.
+        const renumbered = (re, map) => ({
+            source: re.source, flags: re.flags, lastIndex: 0,
+            exec: function (text) {
+                re.lastIndex = this.lastIndex;
+                const m = re.exec(text);
+                this.lastIndex = re.lastIndex;
+                if (m === null) return null;
+                const out = map.map((k) => m[k]);
+                out.index = m.index; out.input = m.input;
+                if (m.indices !== undefined) out.indices = map.map((k) => m.indices[k]);
+                return out;
+            },
+        });
+        const regex = (map, source, flags) => map === null ? new RegExp(source, flags) : renumbered(new RegExp(source, flags), map);
         // Share `types.js`'s cached surrogate-pair index so str and re calls
         // alternating on the same string index it once.
         const cpFromUtf16 = rt.cpFromUtf16, utf16FromCp = rt.utf16FromCp, strInfo = rt.strInfo;
@@ -3774,9 +5028,9 @@
             if (k < 0 || k > M.p.ngroups) fail(E.IndexError, "no such group");
             return k;
         }
-        const isBytesLike = (v) => v !== null && typeof v === "object" && (v.cls === T.bytes || isInstance(v, T.bytes));
+        const isBytesLike = (v) => v !== null && typeof v === "object" && rt.bufItems(v) !== undefined;
         const bytesToLatin1 = (v) => {
-            const items = v.items;
+            const items = rt.bufItems(v);
             let s = "";
             for (let i = 0; i < items.length; i += 4096) {
                 const end = Math.min(items.length, i + 4096);
@@ -3872,10 +5126,10 @@
                 const c = tpl[k];
                 if (c !== "\\") { out += c; continue; }
                 const d = tpl[++k];
-                if (d === undefined) fail(error, "bad escape (end of pattern)");
+                if (d === undefined) reFail("bad escape (end of pattern)");
                 if (d === "g") {
                     const m = /^<([^>]*)>/.exec(tpl.slice(k + 1));
-                    if (!m) fail(error, "missing <");
+                    if (!m) reFail("missing <");
                     k += m[0].length;
                     const ref = /^\d+$/.test(m[1]) ? BigInt(m[1]) : m[1];
                     if (typeof ref === "string" && !M.p.names.has(ref)) fail(E.IndexError, "unknown group name " + repr(ref));
@@ -3885,12 +5139,12 @@
                     const m = /^[0-7]{2}/.exec(tpl.slice(k + 1));
                     if (d === "0" || (d <= "7" && m)) { const digits = d === "0" ? /^[0-7]{0,2}/.exec(tpl.slice(k + 1))[0] : m[0]; k += digits.length; out += String.fromCodePoint(parseInt(d + digits, 8)); continue; }
                     let num = d; if (tpl[k + 1] >= "0" && tpl[k + 1] <= "9") num += tpl[++k];
-                    if (Number(num) > M.p.ngroups) fail(error, "invalid group reference " + num);
+                    if (Number(num) > M.p.ngroups) reFail("invalid group reference " + num);
                     const v = groupTextRaw(M, BigInt(num)); out += v === null ? "" : v; continue;
                 }
                 const e = { n: "\n", t: "\t", r: "\r", f: "\f", v: "\x0b", a: "\x07", b: "\b", "\\": "\\" }[d];
                 if (e !== undefined) { out += e; continue; }
-                if (/[A-Za-z]/.test(d)) fail(error, "bad escape \\" + d);
+                if (/[A-Za-z]/.test(d)) reFail("bad escape \\" + d);
                 out += "\\" + d;
             }
             return out;
@@ -3936,9 +5190,9 @@
         // right before its exec, and a scan keeps its own position, so a
         // callback that runs the same pattern cannot disturb it.
         function execAt(re, text, at) { re.lastIndex = at; return re.exec(text); }
-        const sticky = (P) => P.sticky || (P.sticky = new RegExp(P.re.source, P.re.flags.replace("g", "y")));
-        const dsticky = (P) => P.dsticky || (P.dsticky = new RegExp(P.re.source, P.re.flags.replace("g", "dy")));
-        const full = (P) => P.full || (P.full = new RegExp("(?:" + P.re.source + ")(?![\\s\\S])", P.re.flags.replace("g", "dy")));
+        const sticky = (P) => P.sticky || (P.sticky = regex(P.numbering, P.re.source, P.re.flags.replace("g", "y")));
+        const dsticky = (P) => P.dsticky || (P.dsticky = regex(P.numbering, P.re.source, P.re.flags.replace("g", "dy")));
+        const full = (P) => P.full || (P.full = regex(P.numbering, "(?:" + P.re.source + ")(?![\\s\\S])", P.re.flags.replace("g", "dy")));
         function scan(P, text, start, each) {
             let pos = start, m;
             while (pos <= text.length && (m = execAt(P.re, text, pos)) !== null) {
@@ -4146,7 +5400,7 @@
             const literal = replStr !== null && !replStr.includes("\\");
             // Fast native regex replace for literal non-bytes unlimited `sub`:
             // avoids JS match-object / slice loop and hits Rust `regex_replace_ascii`.
-            if (literal && count === 0 && !withCount && !P.isBytes) {
+            if (literal && count === 0 && !withCount && !P.isBytes && P.numbering === null) {
                 const jsRepl = replStr.includes("$") ? replStr.replace(/\$/g, "$$$$") : replStr;
                 return rt.checkedText(s.replace(re, jsRepl));
             }
@@ -4198,11 +5452,11 @@
             const key = (isB ? "B:" : "S:") + srcText + " " + flags;
             const hit = cache.get(key);
             if (hit !== undefined) { if (!isB && flags === 0n) strCache0.set(srcText, hit); return hit; }
-            const t = translate(srcText, effFlags);
+            const t = translate(srcText, effFlags, srcVal);
             let re;
-            try { re = new RegExp(t.source, (t.ignoreCase ? "i" : "") + "gu"); } catch (e) { fail(error, "bad pattern: " + (e && e.message)); }
+            try { re = regex(t.numbering, t.source, (t.ignoreCase ? "i" : "") + "gu"); } catch (e) { reFail("bad pattern: " + (e && e.message)); }
             const flagsOut = isB ? (flags & ~32n) : (t.flags & 256n ? t.flags : t.flags | 32n);
-            const p = { cls: Pattern, re: re, src: srcVal, isBytes: isB, flagsOut: flagsOut, ngroups: t.groups, names: t.names, sticky: null, dsticky: null, full: null };
+            const p = { cls: Pattern, re: re, src: srcVal, isBytes: isB, flagsOut: flagsOut, ngroups: t.groups, names: t.names, sticky: null, dsticky: null, full: null, numbering: t.numbering };
             if (cache.size > 512) { cache.clear(); strCache0.clear(); }
             cache.set(key, p);
             if (!isB && flags === 0n) strCache0.set(srcText, p);
@@ -4272,7 +5526,7 @@
             return needStr(a[0]).replace(/[()[\]{}?*+\-|^$\\.&~# \t\n\r\x0b\x0c]/g, (c) => "\\" + c);
         });
         fn(g, "purge", 0, () => { cache.clear(); strCache0.clear(); return null; });
-        g.set("error", error); g.set("Pattern", Pattern); g.set("Match", Match);
+        g.set("error", error); g.set("PatternError", error); g.set("Pattern", Pattern); g.set("Match", Match);
     });
 
     // ---- dataclasses / enum (the common subsets) --------------------------------------------------------------------------------------------------
@@ -4282,9 +5536,16 @@
         const FrozenInstanceError = rt.newType("FrozenInstanceError", [E.AttributeError], new Map(), "dataclasses");
         rt.allocators.set(FrozenInstanceError, (cls) => rt.makeExc(cls, []));
         g.set("FrozenInstanceError", FrozenInstanceError);
-        const Field = pyClass("Field", "dataclasses", { __repr__: (a) => "Field(" + repr(a[0].dict.get("name")) + ")" });
+        // A Field's attributes, in the order its repr names them; `kind` on the
+        // object tells a field from the pseudo-fields InitVar and ClassVar make.
+        const FIELD_ATTRS = ["name", "type", "default", "default_factory", "init", "repr", "hash", "compare", "metadata", "kw_only"];
+        const Field = pyClass("Field", "dataclasses", { __repr__: (a) => "Field(" + FIELD_ATTRS.map((n) => n + "=" + repr(a[0].dict.get(n))).join(",") + ",_field_type=" + (a[0].kind || "None") + ")" });
+        g.set("Field", Field);
+        const KW_ONLY = { cls: pyClass("_KW_ONLY_TYPE", "dataclasses", {}), dict: new Map() };
+        g.set("KW_ONLY", KW_ONLY);
+        const HAS_FACTORY = { cls: pyClass("_HAS_DEFAULT_FACTORY_CLASS", "dataclasses", { __repr__: () => "<factory>" }), dict: new Map() };
         // InitVar[T] marks an init-only parameter.
-        const InitVar = pyClass("InitVar", "dataclasses", {});
+        const InitVar = pyClass("InitVar", "dataclasses", { __repr__: (a) => { const t = a[0].dict.get("type"); return "dataclasses.InitVar[" + (isType(t) ? t.name : repr(t)) + "]"; } });
         InitVar.dict.set("__class_getitem__", { cls: T.classmethod, func: builtin("__class_getitem__", 2, (a) => ({ cls: InitVar, dict: new Map([["type", a[1]]]) })) });
         g.set("InitVar", InitVar);
         // `ClassVar` / `ClassVar[int]` (a typing alias) or its string form.
@@ -4294,312 +5555,699 @@
             if (a.cls === InitVar) return name === "InitVar";
             return a.cls !== undefined && a.cls.module === module && a.dict !== undefined && a.dict.get("name") === name;
         }
-        fnkw(g, "field", (a) => { const kw = kwOf(a, ["default", "default_factory", "init", "repr", "compare", "hash", "metadata", "kw_only"]); const f = { cls: Field, dict: new Map([["default", kwget(kw, "default", MISSING)], ["default_factory", kwget(kw, "default_factory", MISSING)], ["init", kwget(kw, "init", true)], ["repr", kwget(kw, "repr", true)], ["compare", kwget(kw, "compare", true)], ["name", null]]) }; return f; });
-        function process(cls, kw) {
-            const ann = cls.dict.get("__annotations__");
-            const names = [];
-            // Fields come from annotations when present, else from class attributes that are not callables.
-            const annotated = ann && ann.cls === T.dict ? rt.dictEntryList(ann).map((e) => e[0]) : [];
-            const fields = [];
-            for (const c of cls.mro.slice().reverse()) { const fs = c.dict.get("__dataclass_fields__"); if (fs && c !== cls) for (const [n, f] of rt.dictEntryList(fs)) if (!fields.find((x) => x.name === n)) fields.push({ name: n, dflt: f.dict.get("default"), factory: f.dict.get("default_factory"), init: truth(f.dict.get("init")), repr: truth(f.dict.get("repr")), compare: truth(f.dict.get("compare")) }); }
-            // __init__'s parameters: the fields plus InitVar pseudo-fields,
-            // which go to __post_init__ instead of the instance.
-            const params = fields.slice();
+        const proxy = (d) => call(R.import("types", null).globals.get("MappingProxyType"), [d], null);
+        const makeField = (o) => ({ cls: Field, kind: undefined, dict: new Map([["name", null], ["type", null], ["default", o.default], ["default_factory", o.default_factory], ["init", o.init], ["repr", o.repr], ["hash", o.hash], ["compare", o.compare], ["metadata", proxy(o.metadata === null ? dict() : o.metadata)], ["kw_only", o.kw_only]]) });
+        const FIELD_OPTIONS = { default: MISSING, default_factory: MISSING, init: true, repr: true, hash: null, compare: true, metadata: null, kw_only: MISSING };
+        fnkw(g, "field", (a) => {
+            const kw = kwOf(a, Object.keys(FIELD_OPTIONS)), o = {};
+            if (a.length) fail(E.TypeError, "field() takes 0 positional arguments but " + a.length + (a.length === 1 ? " was" : " were") + " given");
+            for (const n of Object.keys(FIELD_OPTIONS)) o[n] = kwget(kw, n, FIELD_OPTIONS[n]);
+            if (o.default !== MISSING && o.default_factory !== MISSING) fail(E.ValueError, "cannot specify both default and default_factory");
+            return makeField(o);
+        });
+        const fieldsOf = (o) => { const m = rt.lookupType(isType(o) ? o : typeOf(o), "__dataclass_fields__"); return m === undefined ? undefined : rt.afilter(rt.dictEntryList(m).map((e) => e[1]), (f) => f.kind === "_FIELD"); };
+        const isInstance = (v) => v !== null && typeof v === "object" && !isType(v) && fieldsOf(v) !== undefined;
+        // An attribute of an instance: nearly always in its own dict.
+        const value = (o, n) => { const v = o.dict.get(n); return v !== undefined ? v : rt.getattr(o, n); };
+        const plain = (f) => { const d = f.dict, factory = d.get("default_factory"); return { name: d.get("name"), dflt: d.get("default"), factory: factory, kind: f.kind, init: truth(d.get("init")), repr: truth(d.get("repr")), compare: truth(d.get("compare")), hash: d.get("hash") === null ? null : truth(d.get("hash")), kwOnly: truth(d.get("kw_only")), type: d.get("type"), dynamic: factory !== MISSING, at: 0 }; };
+        const options = { init: true, repr: true, eq: true, order: false, unsafe_hash: false, frozen: false, match_args: true, kw_only: false, slots: false, weakref_slot: false };
+
+        // The generated __init__: a function whose parameters are the init
+        // fields, so calls bind and report errors as they do for `def`. A
+        // default left to a factory is the HAS_FACTORY marker.
+        function makeInit(cls, all, frozen, post) {
+            const positional = all.filter((f) => f.init && !f.kwOnly), keyword = all.filter((f) => f.init && f.kwOnly);
+            let seenDefault = null;
+            for (const f of positional) {
+                if (f.dflt !== MISSING || f.dynamic) seenDefault = f;
+                else if (seenDefault !== null) fail(E.TypeError, "non-default argument " + repr(f.name) + " follows default argument " + repr(seenDefault.name));
+            }
+            const params = positional.concat(keyword);
+            params.forEach((f, i) => { f.at = i + 1; });
+            // `at` 0 is a field __init__ does not take; one with no default
+            // either is left unset.
+            const fields = all.filter((f) => f.init || f.dynamic), n = fields.length;
+            const start = (f, v) => v !== undefined && v !== HAS_FACTORY ? v : f.dynamic ? call(f.factory, [], null) : f.dflt;
+            // A store is a plain write to the instance dict once `setattr` has
+            // found that for every field of this class (`sa` in the core).
+            const store = function (self, name, v) {
+                if (frozen) { self.dict.set(name, v); return; }
+                rt.setattr(self, name, v);
+            };
+            const settled = (t) => { for (const f of fields) if (f.kind === "_FIELD" && t.sa[f.name] !== true) return; t.fieldPlan = fields; t.fieldVer = t.ver; };
+            const run = function (self, get) {
+                const initVars = [], t = self.cls, direct = frozen || (t.fieldPlan === fields && t.fieldVer === t.ver);
+                for (let i = 0; i < n; i++) {
+                    const f = fields[i], v = start(f, f.at === 0 ? undefined : get(f.at));
+                    if (f.kind !== "_FIELD") initVars.push(v);
+                    else if (direct) self.dict.set(f.name, v);
+                    else store(self, f.name, v);
+                }
+                if (!direct) settled(t);
+                if (post) rt.callMethod(self, "__post_init__", initVars);
+                return null;
+            };
+            const simple = !post && fields.every((f) => f.kind === "_FIELD" && f.at !== 0);
+            const total = params.length + 1;
+            const code = total > rt.MAX_DIRECT ? (a) => run(a[0], (i) => a[i])
+                : total > 7 || !simple ? function (self, ...rest) { return run(self, (i) => rest[i - 1]); }
+                : function (self, a1, a2, a3, a4, a5, a6) {
+                    const t = self.cls;
+                    if (!frozen && (t.fieldPlan !== fields || t.fieldVer !== t.ver)) { const a = [self, a1, a2, a3, a4, a5, a6]; return run(self, (i) => a[i]); }
+                    const d = self.dict;
+                    for (let i = 0; i < n; i++) {
+                        const f = fields[i], k = f.at;
+                        const v = k === 1 ? a1 : k === 2 ? a2 : k === 3 ? a3 : k === 4 ? a4 : k === 5 ? a5 : a6;
+                        d.set(f.name, v !== undefined && v !== HAS_FACTORY ? v : start(f, v));
+                    }
+                    return null;
+                };
+            const given = (f) => f.dynamic ? HAS_FACTORY : f.dflt;
+            const kwDefaults = keyword.filter((f) => given(f) !== MISSING);
+            const init = R.func(code, "__init__", cls.qualname + ".__init__", ["self"].concat(params.map((f) => f.name)), 0, positional.length + 1, false, false,
+                positional.filter((f) => given(f) !== MISSING).map(given), kwDefaults.map((f) => f.name), kwDefaults.map(given), [], (rt.modules.get(cls.module) || {}).globals || new Map(), 0, null, cls.module);
+            init.annotations = new Map(params.map((f) => [f.name, f.type]));
+            init.annotations.set("return", null);
+            return init;
+        }
+        const reprs = [];
+        function process(cls, o) {
+            if (!isType(cls)) fail(E.AttributeError, "'" + typeOf(cls).name + "' object has no attribute '__module__'");
+            const annotations = cls.dict.get("__annotations__"), own = [], bases = cls.mro.slice(1).reverse();
+            const annotated = annotations && annotations.cls === T.dict ? rt.dictEntryList(annotations).map((e) => e[0]) : [];
+            const frozenBases = [];
+            const fieldMap = dict();
+            for (const base of bases) {
+                const inherited = base.dict.get("__dataclass_fields__");
+                if (inherited === undefined) continue;
+                for (const [n, f] of rt.dictEntryList(inherited)) dictSet(fieldMap, n, f);
+                frozenBases.push(base.dataclassFrozen === true);
+            }
+            let kwOnly = o.kw_only, sawMarker = false;
             for (const n of annotated) {
                 if (n === "__slots__") continue;
-                const a = dictGet(ann, n);
-                if (annotationIs(a, "typing", "ClassVar")) continue; // stays a class attribute
-                const v = cls.dict.get(n);
-                let entry = { name: n, dflt: MISSING, factory: MISSING, init: true, repr: true, compare: true, initVar: a === InitVar || annotationIs(a, "dataclasses", "InitVar") };
-                if (v !== undefined && v !== null && typeof v === "object" && v.cls === Field) { entry.dflt = v.dict.get("default"); entry.factory = v.dict.get("default_factory"); entry.init = truth(v.dict.get("init")); entry.repr = truth(v.dict.get("repr")); entry.compare = truth(v.dict.get("compare")); v.dict.set("name", n); cls.dict.delete(n); if (entry.dflt !== MISSING) cls.dict.set(n, entry.dflt); }
-                else if (v !== undefined) entry.dflt = v;
+                const a = dictGet(annotations, n);
+                if (a === KW_ONLY || annotationIs(a, "dataclasses", "KW_ONLY")) {
+                    if (sawMarker) fail(E.TypeError, repr(n) + " is KW_ONLY, but KW_ONLY has already been specified");
+                    sawMarker = kwOnly = true; continue;
+                }
+                const v = cls.dict.get(n), isField = v !== undefined && v !== null && typeof v === "object" && v.cls === Field;
+                const f = isField ? v : makeField(Object.assign({}, FIELD_OPTIONS, { default: v === undefined ? MISSING : v }));
+                const d = f.dict;
+                d.set("name", n); d.set("type", a);
+                f.kind = annotationIs(a, "typing", "ClassVar") ? "_FIELD_CLASSVAR" : a === InitVar || annotationIs(a, "dataclasses", "InitVar") ? "_FIELD_INITVAR" : "_FIELD";
+                if (f.kind !== "_FIELD" && d.get("default_factory") !== MISSING) fail(E.TypeError, "field " + n + " cannot have a default factory");
+                if (d.get("kw_only") === MISSING) d.set("kw_only", f.kind === "_FIELD_CLASSVAR" ? false : kwOnly);
+                else if (f.kind === "_FIELD_CLASSVAR") fail(E.TypeError, "field " + n + " is a ClassVar but specifies kw_only");
                 // An unhashable default (list, dict, set) would be shared by every instance.
-                const d = entry.dflt;
-                if (!entry.initVar && d !== MISSING && d !== null && typeof d === "object" && !isType(d) && typeMethod(d, "__hash__") === null) fail(E.ValueError, "mutable default " + repr(typeOf(d)) + " for field " + n + " is not allowed: use default_factory");
-                if (entry.initVar) { cls.dict.delete(n); if (entry.dflt !== MISSING) cls.dict.set(n, entry.dflt); }
-                const i = params.findIndex((x) => x.name === n); if (i >= 0) params[i] = entry; else params.push(entry);
+                const dflt = d.get("default");
+                if (f.kind === "_FIELD" && dflt !== MISSING && dflt !== null && typeof dflt === "object" && !isType(dflt) && typeMethod(dflt, "__hash__") === null) fail(E.ValueError, "mutable default " + repr(typeOf(dflt)) + " for field " + n + " is not allowed: use default_factory");
+                if (isField) { if (dflt === MISSING) cls.dict.delete(n); else cls.dict.set(n, dflt); }
+                dictSet(fieldMap, n, f); own.push(n);
             }
-            fields.length = 0; for (const f of params) if (!f.initVar) fields.push(f);
-            const fieldMap = dict(); for (const f of fields) dictSet(fieldMap, f.name, { cls: Field, dict: new Map([["name", f.name], ["default", f.dflt], ["default_factory", f.factory], ["init", f.init], ["repr", f.repr], ["compare", f.compare]]) });
+            for (const [n, v] of cls.dict) if (v !== null && typeof v === "object" && v.cls === Field && !annotated.includes(n)) fail(E.TypeError, repr(n) + " is a field but has no type annotation");
+            if (frozenBases.length) {
+                if (frozenBases.some((f) => f) && !o.frozen) fail(E.TypeError, "cannot inherit non-frozen dataclass from a frozen one");
+                if (frozenBases.some((f) => !f) && o.frozen) fail(E.TypeError, "cannot inherit frozen dataclass from a non-frozen one");
+            }
             cls.dict.set("__dataclass_fields__", fieldMap);
-            const frozen = truth(kwget(kw, "frozen", false));
-            if (truth(kwget(kw, "init", true)) && !cls.dict.has("__init__")) {
-                let seenDefault = null;
-                for (const f of params) {
-                    if (!f.init) continue;
-                    if (f.dflt !== MISSING || f.factory !== MISSING) seenDefault = f;
-                    else if (seenDefault !== null) fail(E.TypeError, "non-default argument " + repr(f.name) + " follows default argument " + repr(seenDefault.name));
+            cls.dataclassFrozen = o.frozen;
+            const all = rt.afilter(rt.dictEntryList(fieldMap).map((e) => plain(e[1])), (f) => f.kind !== "_FIELD_CLASSVAR"), fields = all.filter((f) => f.kind === "_FIELD");
+            const defined = (n) => cls.dict.has(n), define = (n, v) => { if (!defined(n)) cls.dict.set(n, v); };
+            // Defining __eq__ alone sets __hash__ to None, which is no explicit hash.
+            const ownHash = defined("__hash__") && !(cls.dict.get("__hash__") === null && defined("__eq__"));
+            if (o.init) define("__init__", makeInit(cls, all, o.frozen, rt.lookupType(cls, "__post_init__") !== undefined));
+            const shown = fields.filter((f) => f.repr), compared = fields.filter((f) => f.compare);
+            if (o.repr) define("__repr__", builtin("__repr__", 1, (a) => {
+                const self = a[0];
+                if (reprs.includes(self)) return "...";
+                reprs.push(self);
+                try { return typeOf(self).qualname + "(" + rt.amap(shown, (f) => f.name + "=" + repr(value(self, f.name))).join(", ") + ")"; }
+                finally { reprs.pop(); }
+            }));
+            if (o.eq) define("__eq__", builtin("__eq__", 2, (a) => {
+                if (a[0] === a[1]) return true;
+                if (typeOf(a[1]) !== typeOf(a[0])) return NOTIMPL;
+                return rt.aevery(compared, (f) => { const x = value(a[0], f.name), y = value(a[1], f.name); return Object.is(x, y) && typeof x === "object" || eq(x, y); });
+            }));
+            const key = (self, list) => tuple(rt.amap(list, (f) => value(self, f.name)));
+            if (o.order) {
+                if (!o.eq) fail(E.ValueError, "eq must be true if order is true");
+                for (const [n, op] of [["__lt__", "lt"], ["__le__", "le"], ["__gt__", "gt"], ["__ge__", "ge"]]) {
+                    if (defined(n)) fail(E.TypeError, "Cannot overwrite attribute " + n + " in class " + cls.name + " Consider using functools.total_ordering");
+                    cls.dict.set(n, builtin(n, 2, (a) => typeOf(a[1]) !== typeOf(a[0]) ? NOTIMPL : cmp(op, key(a[0], compared), key(a[1], compared))));
                 }
-                const init = builtin("__init__", -1, (a) => {
-                    const kwm = a[a.length - 1] instanceof Map ? a.pop() : null;
-                    const self = a[0]; let pi = 1;
-                    const initVars = [];
-                    for (const f of params) {
-                        let v;
-                        if (!f.init) v = f.factory !== MISSING ? call(f.factory, [], null) : f.dflt;
-                        else if (kwm && kwm.has(f.name)) v = kwm.get(f.name);
-                        else if (pi < a.length) v = a[pi++];
-                        else if (f.factory !== MISSING) v = call(f.factory, [], null);
-                        else if (f.dflt !== MISSING) v = f.dflt;
-                        else fail(E.TypeError, cls.name + ".__init__() missing required argument: '" + f.name + "'");
-                        if (f.initVar) initVars.push(v); else self.dict.set(f.name, v);
-                    }
-                    if (pi < a.length) fail(E.TypeError, cls.name + ".__init__() takes " + (params.filter((f) => f.init).length + 1) + " positional arguments but " + a.length + " were given");
-                    const post = rt.lookupType(cls, "__post_init__"); if (post !== undefined) call(descrGet(post, self, cls), initVars, null);
-                    return null;
-                });
-                init.kwnames = true;
-                // Positional fast entries when no InitVar and no __post_init__
-                // (avoids args array + kwMap check on dataclass construction).
-                if (params.every((f) => !f.initVar) && rt.lookupType(cls, "__post_init__") === undefined) {
-                    const initParams = params.filter((f) => f.init);
-                    const minReq = initParams.filter((f) => f.dflt === MISSING && f.factory === MISSING).length;
-                    const maxPos = Math.min(initParams.length, 6);
-                    const runPos = function (self, a1, a2, a3, a4, a5, a6, argc) {
-                        const d = self.dict;
-                        let pi = 0;
-                        for (let i = 0; i < params.length; i++) {
-                            const f = params[i];
-                            let v;
-                            if (!f.init) v = f.factory !== MISSING ? call(f.factory, [], null) : f.dflt;
-                            else if (pi < argc) { const k = pi++; v = k === 0 ? a1 : k === 1 ? a2 : k === 2 ? a3 : k === 3 ? a4 : k === 4 ? a5 : a6; }
-                            else if (f.factory !== MISSING) v = call(f.factory, [], null);
-                            else v = f.dflt;
-                            d.set(f.name, v);
-                        }
-                        return null;
-                    };
-                    for (let n = minReq; n <= maxPos; n++) {
-                        if (n === 0) init.c1 = function (s) { return runPos(s, undefined, undefined, undefined, undefined, undefined, undefined, 0); };
-                        else if (n === 1) init.c2 = function (s, a1) { return runPos(s, a1, undefined, undefined, undefined, undefined, undefined, 1); };
-                        else if (n === 2) init.c3 = function (s, a1, a2) { return runPos(s, a1, a2, undefined, undefined, undefined, undefined, 2); };
-                        else if (n === 3) init.c4 = function (s, a1, a2, a3) { return runPos(s, a1, a2, a3, undefined, undefined, undefined, 3); };
-                        else if (n === 4) init.c5 = function (s, a1, a2, a3, a4) { return runPos(s, a1, a2, a3, a4, undefined, undefined, 4); };
-                        else if (n === 5) init.c6 = function (s, a1, a2, a3, a4, a5) { return runPos(s, a1, a2, a3, a4, a5, undefined, 5); };
-                        else if (n === 6) init.c7 = function (s, a1, a2, a3, a4, a5, a6) { return runPos(s, a1, a2, a3, a4, a5, a6, 6); };
-                    }
-                    // Single-keyword fast entries (`TagNameMatchRule(present=True)`, `TagNameMatchRule(string=obj)`).
-                    for (let k = 0; k < initParams.length; k++) {
-                        const kwField = initParams[k].name;
-                        if (minReq === 0 || (minReq === 1 && k === 0)) {
-                            init["k1:" + kwField] = function (self, val) {
-                                const d = self.dict;
-                                for (let i = 0; i < params.length; i++) {
-                                    const f = params[i];
-                                    let v;
-                                    if (f.name === kwField) v = val;
-                                    else if (f.factory !== MISSING) v = call(f.factory, [], null);
-                                    else v = f.dflt;
-                                    d.set(f.name, v);
-                                }
-                                return null;
-                            };
-                        }
-                    }
-                }
-                cls.dict.set("__init__", init);
             }
-            if (truth(kwget(kw, "repr", true)) && !cls.dict.has("__repr__")) cls.dict.set("__repr__", builtin("__repr__", 1, (a) => cls.qualname + "(" + rt.amap(rt.afilter(fields, (f) => f.repr), (f) => f.name + "=" + repr(a[0].dict.get(f.name))).join(", ") + ")"));
-            if (truth(kwget(kw, "eq", true)) && !cls.dict.has("__eq__")) cls.dict.set("__eq__", builtin("__eq__", 2, (a) => { if (typeOf(a[1]) !== typeOf(a[0])) return NOTIMPL; return rt.aevery(rt.afilter(fields, (f) => f.compare), (f) => eq(a[0].dict.get(f.name), a[1].dict.get(f.name))); }));
-            if (truth(kwget(kw, "order", false))) for (const [n, op] of [["__lt__", "lt"], ["__le__", "le"], ["__gt__", "gt"], ["__ge__", "ge"]]) cls.dict.set(n, builtin(n, 2, (a) => { if (typeOf(a[1]) !== typeOf(a[0])) return NOTIMPL; return cmp(op, tuple(fields.map((f) => a[0].dict.get(f.name))), tuple(fields.map((f) => a[1].dict.get(f.name)))); }));
-            if (frozen) { cls.dict.set("__setattr__", builtin("__setattr__", 3, (a) => { if (a[0].dict.has(a[1]) || fields.some((f) => f.name === a[1])) fail(FrozenInstanceError, "cannot assign to field '" + a[1] + "'"); a[0].dict.set(a[1], a[2]); return null; })); cls.dict.set("__hash__", builtin("__hash__", 1, (a) => rt.hashInt(tuple(fields.filter((f) => f.compare).map((f) => a[0].dict.get(f.name)))))); }
-            else if (truth(kwget(kw, "eq", true)) && !cls.dict.has("__hash__")) cls.dict.set("__hash__", null);
-            cls.dict.set("__match_args__", tuple(fields.map((f) => f.name)));
+            if (o.frozen) {
+                const names = new Set(fields.map((f) => f.name));
+                for (const [n, arity, verb] of [["__setattr__", 3, "assign to"], ["__delattr__", 2, "delete"]]) {
+                    if (defined(n)) fail(E.TypeError, "Cannot overwrite attribute " + n + " in class " + cls.name);
+                    cls.dict.set(n, builtin(n, arity, (a) => {
+                        if (typeOf(a[0]) === cls || names.has(a[1])) throw rt.makeExc(FrozenInstanceError, ["cannot " + verb + " field " + repr(a[1])]);
+                        return call(rt.getattr({ cls: T.super, type: cls, obj: a[0], objtype: typeOf(a[0]) }, n), a.slice(1), null);
+                    }));
+                }
+            }
+            const hashed = fields.filter((f) => f.hash === null ? f.compare : f.hash);
+            const hash = builtin("__hash__", 1, (a) => rt.hashInt(key(a[0], hashed)));
+            if (o.unsafe_hash) { if (ownHash) fail(E.TypeError, "Cannot overwrite attribute __hash__ in class " + cls.name); cls.dict.set("__hash__", hash); }
+            else if (o.eq && !ownHash) cls.dict.set("__hash__", o.frozen ? hash : null);
+            if (o.match_args) define("__match_args__", tuple(all.filter((f) => f.init && !f.kwOnly).map((f) => f.name)));
+            if (rt.lookupType(cls, "__replace__") === undefined) cls.dict.set("__replace__", builtin("__replace__", -1, (a) => replace(a[0], a[a.length - 1] instanceof Map ? a[a.length - 1] : null)));
+            if (cls.dict.get("__replace__") !== undefined) cls.dict.get("__replace__").kwnames = true;
             rt.bumpEpoch();
-            return cls;
+            if (!o.slots) { if (o.weakref_slot) fail(E.TypeError, "weakref_slot is True but slots is False"); return cls; }
+            // A class cannot gain slots: build it again with them.
+            if (defined("__slots__")) fail(E.TypeError, cls.name + " already specifies __slots__");
+            const names = fields.map((f) => f.name), taken = new Set();
+            for (const base of cls.mro.slice(1)) if (base.slots !== undefined) for (const s of base.slots) taken.add(s);
+            const ns = new Map(cls.dict);
+            for (const n of names) ns.delete(n);
+            ns.delete("__dict__"); ns.delete("__weakref__");
+            ns.set("__slots__", tuple(names.filter((n) => !taken.has(n)).concat(o.weakref_slot ? ["__weakref__"] : [])));
+            ns.set("__qualname__", cls.qualname);
+            const slotted = rt.makeClass(cls.cls, cls.name, cls.bases, ns, null);
+            slotted.dataclassFrozen = o.frozen;
+            return slotted;
         }
-        fnkw(g, "dataclass", (a) => { const kw = kwOf(a, ["init", "repr", "eq", "order", "frozen", "unsafe_hash", "slots", "kw_only"]); if (a.length === 1 && isType(a[0])) return process(a[0], kw); return builtin("dataclass", 1, (b) => process(b[0], kw)); });
-        fn(g, "fields", 1, (a) => { const c = isType(a[0]) ? a[0] : typeOf(a[0]); return tuple(rt.dictEntryList(c.dict.get("__dataclass_fields__") || dict()).map((e) => e[1])); });
-        fnkw(g, "asdict", (a) => { const conv = (v) => { if (v !== null && typeof v === "object" && v.dict && typeOf(v).dict.has("__dataclass_fields__")) { const d = dict(); for (const [n] of rt.dictEntryList(typeOf(v).dict.get("__dataclass_fields__"))) dictSet(d, n, conv(v.dict.get(n))); return d; } if (v !== null && typeof v === "object" && (v.cls === T.list || v.cls === T.tuple)) return rt.sequence(v.cls, v.items.map(conv)); if (v !== null && typeof v === "object" && v.cls === T.dict) { const d = dict(); for (const [k, x] of dictEntries(v)) dictSet(d, k, conv(x)); return d; } return v; }; return conv(a[0]); });
-        // astuple recurses like asdict: into dataclasses, lists, tuples and dicts.
-        fn(g, "astuple", 1, (a) => { const conv = (v) => { if (v !== null && typeof v === "object" && v.dict && typeOf(v).dict.has("__dataclass_fields__")) return tuple(rt.dictEntryList(typeOf(v).dict.get("__dataclass_fields__")).map((e) => conv(v.dict.get(e[0])))); if (v !== null && typeof v === "object" && (v.cls === T.list || v.cls === T.tuple)) return rt.sequence(v.cls, v.items.map(conv)); if (v !== null && typeof v === "object" && v.cls === T.dict) { const d = dict(); for (const [k, x] of dictEntries(v)) dictSet(d, conv(k), conv(x)); return d; } return v; }; return conv(a[0]); });
-        fn(g, "is_dataclass", 1, (a) => { const c = isType(a[0]) ? a[0] : typeOf(a[0]); return c.dict.has("__dataclass_fields__") || c.mro.some((x) => x.dict.has("__dataclass_fields__")); });
-        fnkw(g, "replace", (a) => { const kw = kwOf(a, null); const o = a[0]; const c = typeOf(o); const args = new Map(); for (const [n] of rt.dictEntryList(c.dict.get("__dataclass_fields__"))) args.set(n, kw && kw.has(n) ? kw.get(n) : o.dict.get(n)); return call(c, [], args); });
+        const optionsOf = (kw) => { const o = {}; for (const n of Object.keys(options)) o[n] = truth(kwget(kw, n, options[n])); return o; };
+        fnkw(g, "dataclass", (a) => {
+            const o = optionsOf(kwOf(a, Object.keys(options)));
+            if (a.length > 1) fail(E.TypeError, "dataclass() takes from 0 to 1 positional arguments but " + a.length + " were given");
+            return a.length === 1 && a[0] !== null ? process(a[0], o) : builtin("wrap", 1, (b) => process(b[0], o));
+        });
+        fn(g, "fields", 1, (a) => { const f = fieldsOf(a[0]); if (f === undefined) fail(E.TypeError, "must be called with a dataclass type or instance"); return tuple(f); });
+        // asdict and astuple go into dataclasses, namedtuples, lists, tuples
+        // and dicts, and copy everything else.
+        const deepcopy = (v) => call(R.import("copy", null).globals.get("deepcopy"), [v], null);
+        const convert = (make) => {
+            const conv = (v) => {
+                if (v === null || typeof v !== "object") return v;
+                if (isInstance(v)) return make(v, conv);
+                const t = typeOf(v);
+                if (rt.isSubclass(t, T.tuple) && rt.lookupType(t, "_fields") !== undefined) return call(t, rt.amap(v.items, conv), null);
+                if (rt.isSubclass(t, T.list) || rt.isSubclass(t, T.tuple)) { const items = rt.amap(v.items, conv); return t === T.list || t === T.tuple ? rt.sequence(t, items) : call(t, [list(items)], null); }
+                if (rt.isSubclass(t, T.dict)) {
+                    const pairs = rt.amap(dictEntries(v), ([k, x]) => [conv(k), conv(x)]);
+                    const factory = rt.lookupType(t, "default_factory") === undefined ? undefined : rt.getattr(v, "default_factory");
+                    const d = t === T.dict ? dict() : call(t, factory === undefined ? [] : [factory], null);
+                    for (const [k, x] of pairs) if (t === T.dict) dictSet(d, k, x); else rt.setitem(d, k, x);
+                    return d;
+                }
+                return deepcopy(v);
+            };
+            return conv;
+        };
+        const outer = (name, a, make) => { if (a.length !== 1) fail(E.TypeError, name + "() takes 1 positional argument but " + a.length + " were given"); if (!isInstance(a[0])) fail(E.TypeError, name + "() should be called on dataclass instances"); return convert(make)(a[0]); };
+        fnkw(g, "asdict", (a) => {
+            const factory = kwget(kwOf(a, ["dict_factory"]), "dict_factory", T.dict);
+            return outer("asdict", a, (v, conv) => {
+                const pairs = rt.amap(fieldsOf(v), (f) => { const n = f.dict.get("name"); return [n, conv(value(v, n))]; });
+                if (factory !== T.dict) return call(factory, [list(rt.amap(pairs, tuple))], null);
+                const d = dict();
+                for (const [n, x] of pairs) dictSet(d, n, x);
+                return d;
+            });
+        });
+        fnkw(g, "astuple", (a) => {
+            const factory = kwget(kwOf(a, ["tuple_factory"]), "tuple_factory", T.tuple);
+            return outer("astuple", a, (v, conv) => { const items = rt.amap(fieldsOf(v), (f) => conv(value(v, f.dict.get("name")))); return factory === T.tuple ? tuple(items) : call(factory, [list(items)], null); });
+        });
+        fn(g, "is_dataclass", 1, (a) => fieldsOf(a[0]) !== undefined);
+        function replace(o, changes) {
+            const args = new Map(changes === null ? [] : changes);
+            for (const [n, f] of rt.dictEntryList(rt.lookupType(typeOf(o), "__dataclass_fields__"))) {
+                if (f.kind === "_FIELD_CLASSVAR") continue;
+                if (!truth(f.dict.get("init"))) { if (args.has(n)) fail(E.TypeError, "field " + n + " is declared with init=False, it cannot be specified with replace()"); continue; }
+                if (args.has(n)) continue;
+                if (f.kind === "_FIELD_INITVAR") { if (f.dict.get("default") === MISSING) fail(E.TypeError, "InitVar " + repr(n) + " must be specified with replace()"); continue; }
+                args.set(n, value(o, n));
+            }
+            return call(typeOf(o), [], args);
+        }
+        fnkw(g, "replace", (a) => {
+            const kw = kwOf(a, null);
+            if (a.length !== 1) fail(E.TypeError, "replace() takes 1 positional argument but " + a.length + " were given");
+            if (!isInstance(a[0])) fail(E.TypeError, "replace() should be called on dataclass instances");
+            return replace(a[0], kw);
+        });
+        fnkw(g, "make_dataclass", (a) => {
+            const kw = kwOf(a, ["bases", "namespace", "module"].concat(Object.keys(options)));
+            const annotations = dict(), ns = rt.mapFromDict(rt.asDict(kwget(kw, "namespace", null) === null ? dict() : kwget(kw, "namespace", null)));
+            const name = a[0] === undefined ? kwget(kw, "cls_name", undefined) : a[0], members = new Map(ns);
+            if (a.length !== 2) fail(E.TypeError, "make_dataclass() takes 2 positional arguments but " + a.length + " were given");
+            for (const item of drain(a[1])) {
+                const parts = typeof item === "string" ? [item, "typing.Any"] : drain(item);
+                if (parts.length !== 2 && parts.length !== 3) fail(E.TypeError, "Invalid field: " + repr(item));
+                if (typeof parts[0] !== "string" || !/^[\p{L}_][\p{L}\p{N}_]*$/u.test(parts[0])) fail(E.TypeError, "Field names must be valid identifiers: " + repr(parts[0]));
+                if (rt.dictHas(annotations, parts[0])) fail(E.TypeError, "Field name duplicated: " + repr(parts[0]));
+                dictSet(annotations, parts[0], parts[1]);
+                if (parts.length === 3) members.set(parts[0], parts[2]);
+            }
+            members.set("__annotations__", annotations);
+            const module = kwget(kw, "module", null);
+            members.set("__module__", module === null ? "types" : module);
+            const bases = drain(kwget(kw, "bases", tuple([])));
+            return process(rt.makeClass(bases.length ? bases[0].cls : rt.TypeType, needStr(name), bases, members, null), optionsOf(kw));
+        });
     });
     mod("enum", (g) => {
-        const EnumMeta = rt.TypeType;
-        const Enum = rt.newType("Enum", [], new Map(), "enum");
-        // A Flag pseudo-member without named bits has no name: <P: 0>, P(0).
-        Enum.dict.set("__repr__", builtin("__repr__", 1, (a) => { const n = a[0].dict.get("name"); return "<" + typeOf(a[0]).name + (n === null ? "" : "." + n) + ": " + repr(a[0].dict.get("value")) + ">"; }));
-        Enum.dict.set("__str__", builtin("__str__", 1, (a) => { const n = a[0].dict.get("name"); return typeOf(a[0]).name + (n === null ? "(" + repr(a[0].dict.get("value")) + ")" : "." + n); }));
-        Enum.dict.set("__hash__", builtin("__hash__", 1, (a) => rt.hashInt(a[0].dict.get("name"))));
-        Enum.dict.set("name", { cls: T.property, fget: builtin("name", 1, (a) => a[0].dict.get("name")), fset: null, fdel: null, doc: null });
-        Enum.dict.set("value", { cls: T.property, fget: builtin("value", 1, (a) => a[0].dict.get("value")), fset: null, fdel: null, doc: null });
-        Enum.dict.set("__init_subclass__", { cls: T.classmethod, func: builtin("__init_subclass__", -1, (a) => {
-            const cls = a[0];
-            const members = [], named = [];
-            // auto(): one past the largest int value so far; for a Flag, the
-            // next power of two above every value so far; for StrEnum, lowercased name.
-            const isFlag = rt.isSubclass(cls, Flag);
-            const isIntMixin = rt.isSubclass(cls, T.int);
-            const isStrMixin = rt.isSubclass(cls, T.str);
-            const isFloatMixin = rt.isSubclass(cls, T.float);
-            let high = 0n;
-            for (const [k, v] of Array.from(cls.dict)) {
-                if (k.startsWith("_") || (v !== null && typeof v === "object" && (v.cls === T.function || v.cls === T.property || v.cls === T.staticmethod || v.cls === T.classmethod || v.cls === T.builtin_function_or_method))) continue;
-                let value = v;
-                if (v !== null && typeof v === "object" && v.isAuto) {
-                    if (isStrMixin) value = k.toLowerCase();
-                    else if (isFlag) { value = 1n; while (value <= high) value <<= 1n; }
-                    else value = members.length || high > 0n ? high + 1n : 1n;
+        // An enumeration is a class of `type` with an `enumData` record:
+        // `map` (name -> member, aliases too), `names` (the canonical ones, in
+        // order), `values` (a dict: value -> member), `loose` ([value, member]
+        // for the unhashable values), the mixed-in data type, and for a Flag
+        // the bits its members use. Members keep CPython's `_value_`,
+        // `_name_`, `__objclass__` and `_sort_order_` in their `__dict__`.
+        const newData = (first) => ({ byName: new Map(), names: [], values: dict(), loose: [], ints: null, type: rt.ObjectType,
+            boundary: first === null ? undefined : first.enumData.boundary, mask: 0n, singles: 0n, bits: 0n, ordered: true, make: null });
+        const enumType = (name, bases) => { const t = rt.newType(name, bases, new Map(), "enum"); t.enumData = newData(null); return t; };
+        const isEnum = (t) => isType(t) && t.enumData !== undefined;
+        const valueOf = (m) => m.dict.get("_value_"), nameOf = (m) => m.dict.get("_name_");
+        const def = (t, name, arity, code, minArity) => t.dict.set(name, builtin(name, arity, code, minArity));
+        const classDef = (t, name, arity, code, minArity) => t.dict.set(name, { cls: T.classmethod, func: builtin(name, arity, code, minArity) });
+        // `name` and `value`: readable on a member, fixed.
+        const readOnly = (name, get) => {
+            const fget = builtin(name, 1, (a) => get(a[0]));
+            fget.c1 = get;
+            return { cls: T.property, fget: fget, fdel: null, doc: null, fset: builtin(name, 2, () => fail(E.AttributeError, "<enum 'Enum'> cannot set attribute '" + name + "'")) };
+        };
+        const memberRepr = (m) => { const n = nameOf(m); return "<" + typeOf(m).name + (n === null ? "" : "." + n) + ": " + repr(valueOf(m)) + ">"; };
+        const memberStr = (m) => { const n = nameOf(m); return typeOf(m).name + (n === null ? "(" + repr(valueOf(m)) + ")" : "." + n); };
+
+        const Enum = enumType("Enum", []), ReprEnum = enumType("ReprEnum", [Enum]), Flag = enumType("Flag", [Enum]);
+        const IntEnum = enumType("IntEnum", [T.int, ReprEnum]), StrEnum = enumType("StrEnum", [T.str, ReprEnum]);
+        const IntFlag = enumType("IntFlag", [T.int, ReprEnum, Flag]);
+        for (const t of [IntEnum, IntFlag]) t.enumData.type = T.int;
+        StrEnum.enumData.type = T.str;
+        const Member = rt.newType("member", [], new Map(), "enum"), NonMember = rt.newType("nonmember", [], new Map(), "enum");
+        for (const t of [Member, NonMember]) def(t, "__init__", 2, (a) => { a[0].dict.set("value", a[1]); return null; });
+        const Auto = rt.newType("auto", [], new Map(), "enum");
+        Auto.dict.set("value", null);
+        const isAuto = (v) => v !== null && typeof v === "object" && v.cls === Auto;
+        // What `isinstance(C, EnumType)` and `class M(EnumType)` need: the
+        // classes themselves are instances of `type`.
+        const EnumTypeType = rt.newType("type", [rt.TypeType], new Map(), "builtins");
+        const EnumType = rt.newType("EnumType", [rt.TypeType], new Map(), "enum");
+        EnumType.cls = EnumTypeType;
+        def(EnumTypeType, "__instancecheck__", 2, (a) => a[0] === EnumType ? isEnum(a[1]) : typeOf(a[1]).mro.includes(a[0]));
+
+        // ---- the class body: names become members as they are assigned.
+        const SUNDER = new Set(["_order_", "_generate_next_value_", "_numeric_repr_", "_missing_", "_ignore_", "_iter_member_", "_iter_member_by_value_", "_iter_member_by_def_", "_add_alias_", "_add_value_alias_"]);
+        const dunder = (k) => k.length > 4 && k.startsWith("__") && k.endsWith("__") && k[2] !== "_" && k[k.length - 3] !== "_";
+        const sunder = (k) => k.length > 2 && k[0] === "_" && k[k.length - 1] === "_" && k[1] !== "_" && k[k.length - 2] !== "_";
+        const isDescriptor = (v) => {
+            if (v === null || typeof v !== "object" || v.cls === undefined || v.cls === Member || v.isType) return false;
+            const c = v.cls;
+            return c === T.function || c === T.property || c === T.staticmethod || c === T.classmethod
+                || ["__get__", "__set__", "__delete__"].some((n) => rt.lookupType(c, n) !== undefined);
+        };
+        const unwrapStatic = (f) => f !== null && typeof f === "object" && (f.cls === T.staticmethod || f.cls === T.classmethod) ? f.func : f;
+        const words = (v) => typeof v === "string" ? v.replace(/,/g, " ").split(/\s+/).filter((s) => s !== "") : drain(v).map((x) => needStr(x));
+        function body(name, bases) {
+            for (const b of bases) for (const c of b.mro) if (isEnum(c) && c.enumData.byName.size) fail(E.TypeError, "<enum " + repr(name) + "> cannot extend " + repr(c));
+            const first = bases[bases.length - 1];
+            if (!isEnum(first)) fail(E.TypeError, "new enumerations should be created as `EnumName([mixin_type, ...] [data_type,] enum_type)`");
+            return { name: name, first: first, names: new Set(), last: [], ignore: [], next: unwrapStatic(rt.lookupType(first, "_generate_next_value_")), start: 1n, usedAuto: false };
+        }
+        function store(ns, b, k, v) {
+            const mangled = "_" + b.name + "__";
+            if (k.startsWith(mangled) && k.length > mangled.length && !k.endsWith("__")) { ns.set(k, v); return; }
+            if (sunder(k)) {
+                if (!SUNDER.has(k) && !k.startsWith("_repr_")) fail(E.ValueError, "_sunder_ names, such as " + repr(k) + ", are reserved for future Enum use");
+                if (k === "_generate_next_value_") {
+                    if (b.usedAuto) fail(E.TypeError, "_generate_next_value_ must be defined before members");
+                    b.next = unwrapStatic(v);
+                    if (v !== null && typeof v === "object" && v.cls === T.function) v = { cls: T.staticmethod, func: v };
+                } else if (k === "_ignore_") {
+                    b.ignore = words(v);
+                    const taken = b.ignore.filter((n) => b.names.has(n));
+                    if (taken.length) fail(E.ValueError, "_ignore_ cannot specify already set names: {" + taken.map(repr).join(", ") + "}");
                 }
-                if (isIntMixin && !isInt(value)) value = needInt(value);
-                else if (isStrMixin && typeof value !== "string") value = str(value);
-                if (isInt(value) && (members.length === 0 || asInt(value) > high)) high = asInt(value);
-                const existing = members.find((m) => eq(m.dict.get("value"), value));
-                if (existing) { cls.dict.set(k, existing); named.push([k, existing]); continue; }
-                const m = { cls: cls, dict: new Map([["name", k], ["value", value]]) };
-                if (isIntMixin) m.pyval = asInt(value);
-                else if (isStrMixin) m.pyval = typeof value === "string" ? value : str(value);
-                else if (isFloatMixin) m.pyval = toFloat(value);
-                members.push(m); named.push([k, m]); cls.dict.set(k, m);
+            } else if (dunder(k)) {
+                if (k === "__order__") k = "_order_";
+            } else if (b.names.has(k)) {
+                fail(E.TypeError, repr(k) + " already defined as " + repr(ns.get(k)));
+            } else if (b.ignore.includes(k)) {
+            } else if (v !== null && typeof v === "object" && v.cls === NonMember) {
+                v = v.dict.get("value");
+            } else if (isDescriptor(v) || (isType(v) && (v.qualname === b.name + "." + v.name || v.qualname.endsWith("." + b.name + "." + v.name)))) {
+            } else {
+                if (ns.has(k)) fail(E.TypeError, repr(k) + " already defined as " + repr(ns.get(k)));
+                if (v !== null && typeof v === "object" && v.cls === Member) v = v.dict.get("value");
+                // auto() alone or in a tuple: the next value, which sees the
+                // values given so far.
+                const resolve = (x) => {
+                    if (!isAuto(x)) return x;
+                    if (!x.dict.has("value")) { x.dict.set("value", call(b.next, [k, b.start, BigInt(b.names.size), list(b.last.slice())], null)); b.usedAuto = true; }
+                    x = x.dict.get("value");
+                    b.last.push(x);
+                    return x;
+                };
+                if (isAuto(v)) v = resolve(v);
+                else if (v !== null && typeof v === "object" && v.cls === T.tuple && v.items.some(isAuto)) v = tuple(v.items.map(resolve));
+                else b.last.push(v);
+                b.names.add(k);
             }
-            cls.members = members;
-            // A user __init__ (the Planet pattern) sets each member up from
-            // its value, a tuple value unpacked into the arguments.
+            ns.set(k, v);
+        }
+        rt.enumBody = (ns, name, bases) => {
+            const b = body(name, bases);
+            ns.enumBody = b;
+            ns.store = (k, v) => store(ns, b, k, v);
+        };
+
+        // ---- the class: turns the recorded names into members.
+        const singleBit = (v) => v > 0n && (v & (v - 1n)) === 0n;
+        const isIntLike = (v) => isInt(v) || (v !== null && typeof v === "object" && isInstance(v, T.int));
+        function dataType(name, bases) {
+            const found = new Set();
+            for (const chain of bases) {
+                let candidate = null;
+                for (const c of chain.mro) {
+                    if (c === rt.ObjectType) continue;
+                    if (isEnum(c)) { if (c.enumData.type !== rt.ObjectType) { found.add(c.enumData.type); break; } }
+                    else if (rt.constructors.has(c) || rt.allocators.has(c) || c.dict.has("__new__") || c.dict.has("__dataclass_fields__")) { found.add(candidate || c); break; }
+                    else candidate = candidate || c;
+                }
+            }
+            if (found.size > 1) fail(E.TypeError, "too many data types for " + repr(name) + ": {" + Array.from(found, repr).join(", ") + "}");
+            for (const t of found) return t;
+            return rt.ObjectType;
+        }
+        // How a new member is made: the class's own `__new__`, one an earlier
+        // enumeration or the data type defines, or the data type's builtin.
+        function maker(cls, d, first) {
+            const own = cls.dict.get("__new__");
+            if (own !== undefined) { const f = unwrapStatic(own); return (args) => call(f, [cls].concat(args), null); }
+            if (d.type !== rt.ObjectType) {
+                const f = rt.lookupType(d.type, "__new__");
+                if (f !== undefined && f !== null && unwrapStatic(f).cls === T.function) return (args) => call(unwrapStatic(f), [cls].concat(args), null);
+                const base = d.type.mro.find((c) => rt.constructors.has(c));
+                if (base !== undefined && base !== rt.ObjectType) return (args) => rt.builtinNew(cls, base, args, null);
+            }
+            for (const c of first.mro) if (isEnum(c) && c.enumData.newMember !== undefined) { const f = c.enumData.newMember; return (args) => call(f, [cls].concat(args), null); }
+            return () => rt.allocInstance(cls);
+        }
+        const redirect = rt.newType("property", [], new Map(), "enum");
+        def(redirect, "__get__", 3, (a) => a[1] === null ? a[0].member : call(a[0].getter.fget, [a[1]], null), 2);
+        def(redirect, "__set__", 3, (a) => fail(E.AttributeError, "<enum " + repr(a[0].owner.name) + "> cannot set attribute " + repr(a[0].name)));
+        function addName(cls, d, k, m) {
+            d.byName.set(k, m);
+            // A member named like a property (`name`, `value`) is what the
+            // class gives; a member still answers with the property.
+            for (let i = 1; i < cls.mro.length; i++) {
+                const f = cls.mro[i].dict.get(k);
+                if (f === undefined) continue;
+                if (f !== null && typeof f === "object" && f.cls === T.property) { cls.dict.set(k, { cls: redirect, member: m, getter: f, owner: cls, name: k }); return; }
+                break;
+            }
+            cls.dict.set(k, m);
+        }
+        const plainInit = (f) => f === undefined || f === null || f === Enum.dict.get("__init__") || f === rt.ObjectType.dict.get("__init__") || f.isBase === true;
+        function addMember(cls, d, k, value) {
+            const isTuple = value !== null && typeof value === "object" && isInstance(value, T.tuple);
+            let args = isTuple ? value.items.slice() : [value];
+            if (d.type === T.tuple) args = [tuple(args)];
+            if (rt.isSubclass(cls, StrEnum)) {
+                if (args.length > 3) fail(E.TypeError, "too many arguments for str(): " + repr(tuple(args)));
+                if (args.length === 1 && !isInstance(args[0], T.str)) fail(E.TypeError, repr(args[0]) + " is not a string");
+                if (args.length >= 2 && typeof args[1] !== "string") fail(E.TypeError, "encoding must be a string, not " + repr(args[1]));
+            }
+            let m = d.make(args);
+            const attrs = m.dict;
+            if (!attrs.has("_value_")) attrs.set("_value_", d.type === rt.ObjectType ? value : call(d.type, args.slice(), null));
+            value = attrs.get("_value_");
+            attrs.set("_name_", k); attrs.set("__objclass__", cls);
             const init = rt.lookupType(cls, "__init__");
-            if (init !== undefined && init !== null && typeof init === "object" && init.cls === T.function) {
-                for (const m of members) { const v = m.dict.get("value"); call(descrGet(init, m, cls), v !== null && typeof v === "object" && v.cls === T.tuple ? v.items.slice() : [v], null); }
-                // Enum(value) only looks a member up; the construction that
-                // returns it must not run __init__ on it again.
-                cls.dict.set("__init__", builtin("__init__", -1, () => null));
+            if (!plainInit(init)) call(descrGet(init, m, cls), args.slice(), null);
+            attrs.set("_sort_order_", BigInt(d.names.length));
+            const flag = rt.isSubclass(cls, Flag), int = isIntLike(value);
+            if (flag && int) {
+                const v = asInt(value);
+                d.mask |= v;
+                if (singleBit(v)) d.singles |= v;
+                d.bits = d.mask < 0n ? 0n : (1n << BigInt(d.mask === 0n ? 0 : d.mask.toString(2).length)) - 1n;
             }
-            // __members__ lists aliases too, under their own names.
-            cls.dict.set("__members__", (() => { const d = dict(); for (const [k, m] of named) dictSet(d, k, m); return d; })());
-            const mixin = cls.mro.find((c) => c !== rt.ObjectType && rt.constructors.has(c));
-            if (mixin !== undefined) {
-                const enumIndex = cls.mro.indexOf(Enum), mixinIndex = cls.mro.indexOf(mixin);
-                if (!cls.mro.slice(0, mixinIndex).some((c) => c.dict.has("__new__"))) {
-                    cls.dict.set("__new__", Enum.dict.get("__new__"));
+            // A value already taken makes the name an alias; in a Flag, so is
+            // any value but a single bit.
+            const old = known(d, value);
+            if (old !== undefined) m = old;
+            else {
+                if (!flag || (int && singleBit(asInt(value)))) d.names.push(k);
+                remember(d, value, m);
+            }
+            addName(cls, d, k, m);
+        }
+        const hashed = (d, value, then) => { try { return then(d.values, value); } catch (e) { if (!isInstance(e, E.TypeError)) throw e; return null; } };
+        function known(d, value) {
+            const m = hashed(d, value, dictGet);
+            if (m !== null) return m;
+            for (const [v, x] of d.loose) if (eq(value, v)) return x;
+            for (const x of d.byName.values()) if (eq(value, valueOf(x))) return x;
+            return undefined;
+        }
+        function remember(d, value, m) {
+            if (hashed(d, value, (t, v) => { dictSet(t, v, m); return true; }) === null) d.loose.push([value, m]);
+            if (d.ints !== null && isInt(value)) d.ints.set(asInt(value), m);
+        }
+        rt.enumFinish = (cls, ns, kw) => {
+            let b = ns.enumBody;
+            if (b === undefined) {
+                // The namespace of a call to `type`, not of a class body.
+                b = body(cls.name, cls.bases);
+                const seen = new Map();
+                for (const [k, v] of Array.from(cls.dict)) { store(seen, b, k, v); cls.dict.set(k, seen.get(k)); }
+            }
+            const first = b.first, d = cls.enumData = newData(first), flag = rt.isSubclass(cls, Flag);
+            for (const k of b.ignore) { cls.dict.delete(k); b.names.delete(k); }
+            cls.dict.delete("_ignore_");
+            if (b.names.has("mro")) fail(E.ValueError, "invalid enum member name(s) 'mro'");
+            const order = cls.dict.get("_order_");
+            cls.dict.delete("_order_");
+            if (kw !== null && kw.has("boundary")) { const x = kw.get("boundary"); kw.delete("boundary"); if (x !== null) d.boundary = str(x); }
+            d.type = dataType(cls.name, cls.bases);
+            d.make = maker(cls, d, first);
+            if (flag) d.ints = new Map();
+            const own = cls.dict.get("__new__");
+            if (own !== undefined) d.newMember = unwrapStatic(own);
+            cls.dict.set("__new__", Enum.dict.get("__new__"));
+            // Text comes from the enumeration, not from the data type mixed in.
+            const plain = cls.bases.includes(ReprEnum);
+            if (plain && d.type === rt.ObjectType) fail(E.TypeError, "ReprEnum subclasses must be mixed with a data type (i.e. int, str, float, etc.)");
+            for (const name of ["__repr__", "__str__", "__format__"]) {
+                if (cls.dict.has(name)) continue;
+                if (plain && name !== "__repr__") { cls.dict.set(name, IntEnum.dict.get(name)); continue; }
+                const owner = cls.mro.find((c) => c.dict.has(name));
+                if (owner === undefined || owner === rt.ObjectType || (d.type !== rt.ObjectType && d.type.mro.includes(owner))) {
+                    const f = rt.lookupType(first, name);
+                    if (f !== undefined) cls.dict.set(name, f);
                 }
-                for (const name of ["__str__", "__repr__", "__format__"]) {
-                    const owner = cls.mro.find((c) => c.dict.has(name));
-                    if (owner !== undefined && cls.mro.indexOf(owner) === mixinIndex && mixinIndex < enumIndex) {
-                        const fromEnum = cls.mro.slice(enumIndex).find((c) => c.dict.has(name));
-                        if (fromEnum !== undefined) cls.dict.set(name, fromEnum.dict.get(name));
-                    }
-                }
-                if (!cls.mro.slice(0, mixinIndex).some((c) => c.dict.has("__eq__"))) {
-                    if (mixin !== T.int && mixin !== T.str && mixin !== T.float) {
-                        cls.dict.set("__eq__", builtin("__eq__", 2, (a) => a[0] === a[1] || (isInstance(a[1], mixin) && eq(a[0].dict.get("value"), a[1]))));
-                    }
-                    cls.dict.set("__hash__", builtin("__hash__", 1, (a) => rt.hashInt(a[0].dict.get("value"))));
-                }
+            }
+            for (const k of b.names) { const v = cls.dict.get(k); cls.dict.delete(k); addMember(cls, d, k, v); }
+            for (let i = 1, last = -1n; flag && i <= d.names.length; i++) { const v = asInt(valueOf(d.byName.get(d.names[i - 1]))); if (v < last) d.ordered = false; last = v; }
+            if (order !== undefined) {
+                const want = words(order).filter((k) => !d.byName.has(k) || d.names.includes(k));
+                if (want.length !== d.names.length || want.some((k, i) => k !== d.names[i])) fail(E.TypeError, "member order does not match _order_:\n  " + repr(list(d.names.slice())) + "\n  " + repr(list(want)));
             }
             rt.bumpEpoch();
-            return null;
+        };
+
+        // ---- calling the class: Enum(value) looks a member up,
+        // Enum(name, names) makes a new enumeration.
+        function lookup(cls, v) {
+            if (v !== null && typeof v === "object" && v.cls === cls) return v;
+            const d = cls.enumData, m = known(d, v);
+            if (m !== undefined) return m;
+            if (d.byName.size === 0) fail(E.TypeError, repr(cls) + " has no members defined");
+            const wrong = () => rt.makeExc(E.ValueError, [repr(v) + " is not a valid " + cls.qualname]);
+            let r;
+            try { r = call(rt.getattr(cls, "_missing_"), [v], null); }
+            catch (e) { if (isInstance(e, E.BaseException) && !isInstance(e, E.ValueError)) e.context = wrong(); throw e; }
+            if (r !== null && typeof r === "object" && isInstance(r, cls)) return r;
+            if (d.boundary === "eject" && isInt(r) && rt.isSubclass(cls, Flag)) return r;
+            if (r === null) throw wrong();
+            const e = rt.makeExc(E.TypeError, ["error in " + cls.name + "._missing_: returned " + repr(r) + " instead of None or a valid member"]);
+            e.context = wrong();
+            throw e;
+        }
+        rt.enumCall = (args, kw, cls) => {
+            const named = (name, i, dflt) => {
+                const v = kw === null || kw === undefined ? undefined : kw.get(name);
+                if (v === undefined) return args.length > i ? args[i] : dflt;
+                if (args.length > i) fail(E.TypeError, "EnumType.__call__() got multiple values for argument '" + name + "'");
+                return v;
+            };
+            if (kw) for (const k of kw.keys()) if (!["value", "names", "module", "qualname", "type", "start", "boundary"].includes(k)) fail(E.TypeError, "EnumType.__call__() got an unexpected keyword argument '" + k + "'");
+            const value = named("value", 0);
+            if (value === undefined) fail(E.TypeError, "EnumType.__call__() missing 1 required positional argument: 'value'");
+            let names = named("names", 1);
+            if (cls.enumData.byName.size) return lookup(cls, names === undefined ? value : tuple([value, names].concat(args.slice(2))));
+            const only = (name, dflt) => kw && kw.has(name) ? kw.get(name) : dflt;
+            const mixin = only("type", null), module = only("module", null), qualname = only("qualname", null), boundary = only("boundary", null);
+            if (names === undefined && mixin === null) fail(E.TypeError, repr(cls) + " has no members; specify `names=()` if you meant to create a new, empty, enum");
+            const bases = mixin === null ? [cls] : [mixin, cls], ns = new Map(), title = needStr(value);
+            ns.set("__module__", module === null ? "__main__" : module);
+            ns.set("__qualname__", qualname === null ? title : qualname);
+            rt.enumBody(ns, title, bases);
+            ns.enumBody.start = needInt(only("start", 1n));
+            if (names === undefined || names === null) names = tuple([]);
+            const isMap = names !== null && typeof names === "object" && names.map !== undefined && isInstance(names, T.dict);
+            if (isMap) for (const [k, v] of dictEntries(names)) ns.store(needStr(k), v);
+            else {
+                const items = typeof names === "string" ? words(names) : drain(names);
+                for (const x of items) {
+                    if (typeof x === "string") { ns.store(x, rt.construct(Auto, [], null)); continue; }
+                    const p = drain(x);
+                    if (p.length !== 2) fail(E.ValueError, p.length < 2 ? "not enough values to unpack (expected 2, got " + p.length + ")" : "too many values to unpack (expected 2)");
+                    ns.store(needStr(p[0]), p[1]);
+                }
+            }
+            return rt.makeClass(rt.TypeType, title, bases, ns, boundary === null ? null : new Map([["boundary", boundary]]));
+        };
+
+        // ---- Enum
+        const canonical = (cls) => cls.enumData.names.map((k) => cls.enumData.byName.get(k));
+        def(Enum, "__repr__", 1, (a) => memberRepr(a[0]));
+        def(Enum, "__str__", 1, (a) => memberStr(a[0]));
+        def(Enum, "__format__", 2, (a) => rt.formatValue(str(a[0]), a[1]));
+        def(Enum, "__hash__", 1, (a) => rt.hashInt(nameOf(a[0])));
+        def(Enum, "__init__", -1, () => null);
+        def(Enum, "__reduce_ex__", 2, (a) => tuple([typeOf(a[0]), tuple([valueOf(a[0])])]));
+        def(Enum, "__copy__", 1, (a) => a[0]);
+        def(Enum, "__deepcopy__", 2, (a) => a[0]);
+        Enum.dict.set("name", readOnly("name", nameOf));
+        Enum.dict.set("value", readOnly("value", valueOf));
+        // `__members__` and the maps behind it, read from the class.
+        const classInfo = rt.newType("classproperty", [], new Map(), "enum");
+        def(classInfo, "__get__", 3, (a) => a[0].read(a[2] === undefined || a[2] === null ? typeOf(a[1]) : a[2]), 2);
+        for (const [k, read] of [
+            ["__members__", (cls) => call(R.import("types", null).globals.get("MappingProxyType"), [rt.mappingProxy(cls.enumData.byName)], null)],
+            ["_member_map_", (cls) => rt.mappingProxy(cls.enumData.byName)],
+            ["_member_names_", (cls) => list(cls.enumData.names.slice())],
+            ["_value2member_map_", (cls) => cls.enumData.values],
+        ]) Enum.dict.set(k, { cls: classInfo, read: read });
+        Enum.dict.set("__new__", { cls: T.staticmethod, func: builtin("__new__", 2, (a) => lookup(a[0], a[1])) });
+        Enum.dict.set("_generate_next_value_", { cls: T.staticmethod, func: builtin("_generate_next_value_", 4, (a) => {
+            const last = a[3].items;
+            if (!last.length) return a[1];
+            let high = last[0];
+            try { for (const v of last) if (truth(cmp("gt", v, high))) high = v; } catch (e) { if (!isInstance(e, E.TypeError)) throw e; fail(E.TypeError, "unable to sort non-numeric values"); }
+            try { return rt.binop("add", high, 1n); } catch (e) { if (!isInstance(e, E.TypeError)) throw e; return fail(E.TypeError, "unable to increment " + repr(high)); }
         }) });
-        rt.constructors.set(Enum, null); rt.constructors.delete(Enum);
-        // Enum(value) looks a member up (an int naming a combination of a
-        // Flag's bits is its pseudo-member); Enum(name, names) is the
-        // functional API. Iterating a class yields members.
-        const lookup = (cls, args) => {
-            if (args.length === 2) return functional(cls, args[0], args[1]);
-            if (args.length !== 1) fail(E.TypeError, "Enum takes one argument");
-            const v = args[0], members = cls.members || [];
-            for (const m of members) if (eq(m.dict.get("value"), v)) return m;
-            if (isInt(v) && members.length && rt.isSubclass(cls, Flag)) {
-                let all = 0n; for (const m of members) { const b = m.dict.get("value"); if (isInt(b)) all |= asInt(b); }
-                const i = asInt(v);
-                if (rt.isSubclass(cls, IntFlag) || (i >= 0n && (i & ~all) === 0n)) return flagValue(cls, i);
-                if (i >= 0n) {
-                    // CPython's STRICT boundary message, bits aligned to the wider value.
-                    const width = Math.max(i.toString(2).length, all.toString(2).length);
-                    const bits = (x) => "0b0 " + x.toString(2).padStart(width, "0");
-                    fail(E.ValueError, "<flag '" + cls.name + "'> invalid value " + i + "\n    given " + bits(i) + "\n  allowed " + bits(all));
-                }
-            }
-            fail(E.ValueError, repr(v) + " is not a valid " + cls.name);
-        };
-        // Enum("E", "A B") / ["A", "B"] / [("A", 1), ...] / {"A": 1, ...}:
-        // names alone are numbered from 1 (powers of two for a Flag).
-        function functional(cls, name, names) {
-            if ((cls.members || []).length) fail(E.TypeError, "<enum '" + needStr(name) + "'> cannot extend <enum '" + cls.name + "'>");
-            const flag = rt.isSubclass(cls, Flag), ns = new Map();
-            if (typeof names === "string") names = list(names.replace(/,/g, " ").split(/\s+/).filter((s) => s.length));
-            if (names !== null && typeof names === "object" && names.map !== undefined && isInstance(names, T.dict)) {
-                for (const [k, v] of dictEntries(names)) ns.set(needStr(k), v);
-            } else {
-                const items = drain(names);
-                for (let i = 0; i < items.length; i++) {
-                    const x = items[i];
-                    if (typeof x === "string") ns.set(x, flag ? 1n << BigInt(i) : BigInt(i + 1));
-                    else { const p = drain(x); if (p.length !== 2) fail(E.TypeError, "enum member definitions must be names or (name, value) pairs"); ns.set(needStr(p[0]), p[1]); }
-                }
-            }
-            return rt.makeClass(rt.TypeType, needStr(name), [cls], ns, null);
+        classDef(Enum, "_missing_", 2, () => null);
+        classDef(Enum, "__iter__", 1, (a) => iter(list(canonical(a[0]))));
+        classDef(Enum, "__reversed__", 1, (a) => iter(list(canonical(a[0]).reverse())));
+        classDef(Enum, "__len__", 1, (a) => BigInt(a[0].enumData.names.length));
+        classDef(Enum, "__getitem__", 2, (a) => { const m = typeof a[1] === "string" ? a[0].enumData.byName.get(a[1]) : undefined; if (m === undefined) throw rt.makeExc(E.KeyError, [a[1]]); return m; });
+        classDef(Enum, "__contains__", 2, (a) => {
+            const cls = a[0], v = a[1], d = cls.enumData;
+            if (v !== null && typeof v === "object" && isInstance(v, cls)) return true;
+            if (rt.isSubclass(cls, Flag) && isIntLike(v) && d.byName.size) { try { return isInstance(lookup(cls, v), cls); } catch (e) { if (!isInstance(e, E.ValueError)) throw e; } }
+            const m = hashed(d, v, dictGet);
+            return m !== null ? m !== undefined : d.loose.some(([x]) => eq(v, x));
+        });
+
+        // ---- the mixed classes: the value's own text and arithmetic
+        for (const t of [IntEnum, StrEnum, IntFlag]) {
+            def(t, "__str__", 1, (a) => str(valueOf(a[0])));
+            def(t, "__format__", 2, (a) => rt.formatValue(valueOf(a[0]), a[1]));
+            def(t, "__repr__", 1, (a) => memberRepr(a[0]));
+            def(t, "__hash__", 1, (a) => rt.hashInt(valueOf(a[0])));
+            t.dict.set("__new__", Enum.dict.get("__new__"));
         }
-        Enum.dict.set("__new__", { cls: T.staticmethod, func: builtin("__new__", -1, (a) => lookup(a[0], a.slice(1))) });
-        rt.enumLookup = lookup;
-        Enum.dict.set("__iter__", { cls: T.classmethod, func: builtin("__iter__", 1, (a) => iter(list((a[0].members || []).slice()))) });
-        Enum.dict.set("__contains__", { cls: T.classmethod, func: builtin("__contains__", 2, (a) => (a[0].members || []).includes(a[1])) });
-        Enum.dict.set("__len__", { cls: T.classmethod, func: builtin("__len__", 1, (a) => BigInt((a[0].members || []).length)) });
-        Enum.dict.set("__getitem__", { cls: T.classmethod, func: builtin("__getitem__", 2, (a) => { const ms = a[0].dict.get("__members__"); const m = ms === undefined || typeof a[1] !== "string" ? undefined : dictGet(ms, a[1]); if (m !== undefined) return m; throw rt.makeExc(E.KeyError, [a[1]]); }) });
-        g.set("Enum", Enum);
-        const IntEnum = rt.newType("IntEnum", [T.int, Enum], new Map(), "enum");
-        IntEnum.dict.set("__new__", Enum.dict.get("__new__"));
-        IntEnum.dict.set("__int__", builtin("__int__", 1, (a) => asInt(a[0].dict.get("value"))));
-        IntEnum.dict.set("__str__", builtin("__str__", 1, (a) => str(a[0].dict.get("value"))));
-        IntEnum.dict.set("__repr__", builtin("__repr__", 1, (a) => { const n = a[0].dict.get("name"); return "<" + typeOf(a[0]).name + (n === null ? "" : "." + n) + ": " + repr(a[0].dict.get("value")) + ">"; }));
-        IntEnum.dict.set("__format__", builtin("__format__", 2, (a) => rt.formatValue(a[0].dict.get("value"), a[1])));
-        IntEnum.dict.set("__index__", builtin("__index__", 1, (a) => asInt(a[0].dict.get("value"))));
-        IntEnum.dict.set("__hash__", builtin("__hash__", 1, (a) => rt.hashInt(a[0].dict.get("value"))));
-        g.set("IntEnum", IntEnum);
-        const StrEnum = rt.newType("StrEnum", [T.str, Enum], new Map(), "enum");
-        StrEnum.dict.set("__new__", Enum.dict.get("__new__"));
-        StrEnum.dict.set("__str__", builtin("__str__", 1, (a) => a[0].dict.get("value")));
-        StrEnum.dict.set("__repr__", builtin("__repr__", 1, (a) => { const n = a[0].dict.get("name"); return "<" + typeOf(a[0]).name + (n === null ? "" : "." + n) + ": " + repr(a[0].dict.get("value")) + ">"; }));
-        StrEnum.dict.set("__format__", builtin("__format__", 2, (a) => rt.formatValue(a[0].dict.get("value"), a[1])));
-        StrEnum.dict.set("__hash__", builtin("__hash__", 1, (a) => rt.hashInt(a[0].dict.get("value"))));
-        g.set("StrEnum", StrEnum);
-        // Flag members combine bitwise; a combination without its own member
-        // is a pseudo-member named after the flags it contains.
-        const Flag = rt.newType("Flag", [Enum], new Map(), "enum");
-        const flagValue = (cls, v) => {
-            for (const m of cls.members || []) if (m.dict.get("value") === v) return m;
-            if (cls.composites === undefined) cls.composites = new Map();
-            let m = cls.composites.get(v);
+        for (const t of [IntEnum, IntFlag]) for (const n of ["__int__", "__index__"]) def(t, n, 1, (a) => asInt(valueOf(a[0])));
+        StrEnum.dict.set("_generate_next_value_", { cls: T.staticmethod, func: builtin("_generate_next_value_", 4, (a) => needStr(a[0]).toLowerCase()) });
+
+        // ---- Flag
+        Flag.enumData.boundary = "strict"; IntFlag.enumData.boundary = "keep";
+        Flag.dict.set("_generate_next_value_", { cls: T.staticmethod, func: builtin("_generate_next_value_", 4, (a) => {
+            if (a[2] === 0n || a[2] === 0) return a[1] === null ? 1n : a[1];
+            let high = null;
+            for (const v of a[3].items) if (high === null || truth(cmp("gt", v, high))) high = v;
+            if (!isIntLike(high)) fail(E.TypeError, "invalid flag value " + repr(high));
+            const v = asInt(high);
+            return v <= 0n ? 1n : 1n << BigInt(v.toString(2).length);
+        }) });
+        const bitsText = (x, width) => (x < 0n ? "0b1 " : "0b0 ") + (x < 0n ? (1n << BigInt(width)) + x : x).toString(2).padStart(width, x < 0n ? "1" : "0");
+        const bitLength = (x) => x === 0n ? 0 : (x < 0n ? -x : x).toString(2).length;
+        // The single-bit members `v` holds, by value or in definition order.
+        const singlesIn = (cls, v) => {
+            const d = cls.enumData, out = [];
+            for (let left = v & d.mask; left > 0n; left &= left - 1n) out.push(d.ints.get(left & -left) || null);
+            if (!d.ordered) out.sort((x, y) => Number(x.dict.get("_sort_order_") - y.dict.get("_sort_order_")));
+            return out;
+        };
+        classDef(Flag, "_missing_", 2, (a) => {
+            const cls = a[0], d = cls.enumData;
+            if (!isIntLike(a[1])) fail(E.ValueError, repr(a[1]) + " is not a valid " + cls.qualname);
+            const given = asInt(a[1]);
+            let v = given, negative;
+            if (v < ~d.bits || v > d.bits || (v & (d.bits ^ d.mask)) !== 0n) {
+                if (d.boundary === "conform") v &= d.mask;
+                else if (d.boundary === "eject") return v;
+                else if (d.boundary === "keep") { if (v < 0n) { const width = 1n << BigInt(bitLength(v)); v += width > d.bits + 1n ? width : d.bits + 1n; } }
+                else { const width = Math.max(bitLength(v), bitLength(d.mask)); fail(E.ValueError, repr(cls) + " invalid value " + v + "\n    given " + bitsText(v, width) + "\n  allowed " + bitsText(d.mask, width)); }
+            }
+            if (v < 0n) { negative = v; v += d.bits + 1n; }
+            if ((v & ~d.mask) !== 0n && d.boundary !== "keep") fail(E.ValueError, cls.name + "(" + v + ") -->  unknown values " + (v & ~d.mask) + " [" + bitsText(v & ~d.mask, bitLength(v & ~d.mask)) + "]");
+            let m = d.ints.get(v);
             if (m === undefined) {
-                const named = (cls.members || []).filter((x) => { const b = x.dict.get("value"); return b !== 0n && (v & b) === b; });
-                const parts = named.map((x) => x.dict.get("name"));
-                // Bits no member names (an IntFlag keeps them) end the name as a number.
-                let covered = 0n; for (const x of named) covered |= x.dict.get("value");
-                if (parts.length && (v & ~covered) !== 0n) parts.push(String(v & ~covered));
-                m = { cls: cls, dict: new Map([["name", parts.length ? parts.join("|") : null], ["value", v]]) };
-                if (rt.isSubclass(cls, T.int)) m.pyval = v;
-                cls.composites.set(v, m);
+                const parts = singlesIn(cls, v & d.singles);
+                let covered = 0n;
+                for (const p of parts) covered |= asInt(valueOf(p));
+                if ((v & ~d.singles) !== 0n) for (const p of d.byName.values()) { const b = asInt(valueOf(p)); if (!parts.includes(p) && b !== 0n && (b & v) === b) { parts.push(p); covered |= b; } }
+                const unknown = v & ~covered;
+                if (unknown !== 0n && covered !== 0n && d.boundary === "strict") fail(E.ValueError, repr(cls) + ": no members with value " + unknown);
+                m = d.type === rt.ObjectType ? rt.allocInstance(cls) : rt.builtinNew(cls, T.int, [v], null);
+                m.dict.set("_value_", v);
+                m.dict.set("_name_", covered === 0n ? null : parts.map(nameOf).join("|") + (unknown !== 0n ? "|" + unknown : ""));
+                remember(d, v, m);
             }
+            if (negative !== undefined) remember(d, negative, m);
             return m;
+        });
+        const flagOf = (cls, v) => { const m = cls.enumData.ints.get(v); return m !== undefined ? m : lookup(cls, v); };
+        // The other operand's bits: a member of the same class, or for a flag
+        // that is an int any int.
+        const bitsOf = (m, o) => {
+            if (o !== null && typeof o === "object" && o.cls === m.cls) return asInt(valueOf(o));
+            return m.cls.enumData.type !== rt.ObjectType && isIntLike(o) ? asInt(o) : undefined;
         };
-        const fv = (x) => isInt(x) ? asInt(x) : asInt(x.dict.get("value"));
-        for (const [n, op] of [["__or__", (a, b) => a | b], ["__and__", (a, b) => a & b], ["__xor__", (a, b) => a ^ b]]) {
-            Flag.dict.set(n, builtin(n, 2, (a) => flagValue(typeOf(a[0]), op(fv(a[0]), fv(a[1])))));
-            Flag.dict.set("__r" + n.slice(2), builtin(n, 2, (a) => flagValue(typeOf(a[0]), op(fv(a[1]), fv(a[0])))));
+        for (const [n, op] of [["or", (a, b) => a | b], ["and", (a, b) => a & b], ["xor", (a, b) => a ^ b]]) {
+            const code = (a) => { const o = bitsOf(a[0], a[1]); return o === undefined ? NOTIMPL : flagOf(a[0].cls, op(asInt(valueOf(a[0])), o)); };
+            for (const t of [Flag, IntFlag]) { def(t, "__" + n + "__", 2, code); def(t, "__r" + n + "__", 2, code); }
         }
-        Flag.dict.set("__invert__", builtin("__invert__", 1, (a) => { const cls = typeOf(a[0]); let all = 0n; for (const m of cls.members || []) all |= asInt(m.dict.get("value")); return flagValue(cls, all & ~fv(a[0])); }));
-        Flag.dict.set("__contains__", builtin("__contains__", 2, (a) => { const v = fv(a[0]), o = fv(a[1]); return (v & o) === o; }));
-        Flag.dict.set("__bool__", builtin("__bool__", 1, (a) => fv(a[0]) !== 0n));
-        Flag.dict.set("__iter__", builtin("__iter__", 1, (a) => { const v = fv(a[0]); return iter(list((typeOf(a[0]).members || []).filter((m) => { const b = asInt(m.dict.get("value")); return b !== 0n && (v & b) === b && (b & (b - 1n)) === 0n; }))); }));
-        Flag.dict.set("__len__", builtin("__len__", 1, (a) => { let v = fv(a[0]), c = 0n; while (v) { c += v & 1n; v >>= 1n; } return c; }));
-        Flag.dict.set("__hash__", builtin("__hash__", 1, (a) => rt.hashInt(fv(a[0]))));
-        Flag.dict.set("__eq__", builtin("__eq__", 2, (a) => a[1] !== null && typeof a[1] === "object" && typeOf(a[1]) === typeOf(a[0]) && fv(a[0]) === fv(a[1])));
-        g.set("Flag", Flag);
-        const IntFlag = rt.newType("IntFlag", [Flag, IntEnum], new Map(), "enum");
-        IntFlag.dict.set("__eq__", builtin("__eq__", 2, (a) => {
-            if (isInt(a[1])) return fv(a[0]) === asInt(a[1]);
-            if (typeof a[1] === "number") return Number(fv(a[0])) === a[1];
-            return a[1] !== null && typeof a[1] === "object" && isInstance(a[1], T.int) && fv(a[0]) === asInt(a[1]);
-        }));
-        IntFlag.dict.set("__str__", builtin("__str__", 1, (a) => str(fv(a[0]))));
-        for (const n of ["__or__", "__and__", "__xor__", "__ror__", "__rand__", "__rxor__"]) IntFlag.dict.set(n, builtin(n, 2, (a) => { const other = a[1]; if (!isInt(other) && !(other !== null && typeof other === "object" && other.dict !== undefined && other.dict.has("value"))) return NOTIMPL; return call(Flag.dict.get(n), [a[0], other], null); }));
-        g.set("IntFlag", IntFlag);
-        fn(g, "auto", 0, () => ({ cls: rt.ObjectType, dict: new Map(), isAuto: true }));
+        for (const t of [Flag, IntFlag]) {
+            def(t, "__invert__", 1, (a) => { const cls = a[0].cls, d = cls.enumData, v = ~asInt(valueOf(a[0])); return flagOf(cls, d.boundary === "eject" || d.boundary === "keep" ? v : v & d.singles); });
+            def(t, "__contains__", 2, (a) => {
+                if (!isInstance(a[1], a[0].cls)) fail(E.TypeError, "unsupported operand type(s) for 'in': " + repr(typeOf(a[1]).qualname) + " and " + repr(a[0].cls.qualname));
+                const o = asInt(valueOf(a[1]));
+                return (asInt(valueOf(a[0])) & o) === o;
+            });
+            def(t, "__bool__", 1, (a) => asInt(valueOf(a[0])) !== 0n);
+            def(t, "__iter__", 1, (a) => iter(list(singlesIn(a[0].cls, asInt(valueOf(a[0]))))));
+            def(t, "__len__", 1, (a) => { let v = asInt(valueOf(a[0])), n = 0n; for (; v > 0n; v &= v - 1n) n++; return n; });
+        }
+
+        g.set("Enum", Enum); g.set("ReprEnum", ReprEnum); g.set("IntEnum", IntEnum); g.set("StrEnum", StrEnum); g.set("Flag", Flag); g.set("IntFlag", IntFlag);
+        g.set("EnumType", EnumType); g.set("EnumMeta", EnumType);
+        g.set("auto", Auto); g.set("member", Member); g.set("nonmember", NonMember); g.set("property", T.property);
+        const choices = (name, names) => {
+            const ns = new Map([["__module__", "enum"], ["__qualname__", name]]);
+            rt.enumBody(ns, name, [StrEnum]);
+            for (const k of names) ns.store(k, k.toLowerCase());
+            const t = rt.makeClass(rt.TypeType, name, [StrEnum], ns, null);
+            g.set(name, t);
+            for (const k of names) g.set(k, t.enumData.byName.get(k));
+        };
+        choices("FlagBoundary", ["STRICT", "CONFORM", "EJECT", "KEEP"]);
         fn(g, "unique", 1, (a) => {
             const cls = a[0], dups = [];
-            for (const [k, m] of rt.dictEntryList(cls.dict.get("__members__") || dict())) if (m.dict.get("name") !== k) dups.push(k + " -> " + m.dict.get("name"));
-            if (dups.length) fail(E.ValueError, "duplicate values found in <enum '" + cls.name + "'>: " + dups.join(", "));
+            for (const [k, m] of cls.enumData.byName) if (nameOf(m) !== k) dups.push(k + " -> " + nameOf(m));
+            if (dups.length) fail(E.ValueError, "duplicate values found in " + repr(cls) + ": " + dups.join(", "));
             return cls;
         });
+        fn(g, "show_flag_values", 1, (a) => { const out = []; for (let v = asInt(isEnum(typeOf(a[0])) ? valueOf(a[0]) : needInt(a[0])); v > 0n; v &= v - 1n) out.push(v & -v); return list(out); });
     });
 
     // ---- types --------------------------------------------------------------------------------------
@@ -4969,7 +6617,8 @@
 
     // ---- zlib ------------------------------------------------------------------------------------------------------------------------
     mod("zlib", (g) => {
-        const ZlibError = pyClass("error", "zlib", {}, [E.Exception]);
+        const ZlibError = rt.newType("error", [E.Exception], new Map(), "zlib");
+        rt.allocators.set(ZlibError, rt.excAlloc);
         g.set("error", ZlibError);
         g.set("DEFLATED", 8n);
         g.set("MAX_WBITS", 15n);
@@ -4992,10 +6641,9 @@
         let ZLIB_NATIVE = null;
         try { ZLIB_NATIVE = typeof __zipp_py_zlib === "function" ? __zipp_py_zlib : null; } catch (e) { ZLIB_NATIVE = null; }
         function needBytesItems(v) {
-            if (v !== null && typeof v === "object" && (v.cls === T.bytes || v.cls === T.bytearray || v.cls === T.memoryview)) {
-                return v.cls === T.memoryview ? v.items : v.items;
-            }
-            fail(E.TypeError, "a bytes-like object is required, not '" + typeOf(v).name + "'");
+            const items = rt.bufItems(v);
+            if (items === undefined) fail(E.TypeError, "a bytes-like object is required, not '" + typeOf(v).name + "'");
+            return items;
         }
         function callNative(op, items, a, b) {
             if (ZLIB_NATIVE === null) fail(ZlibError, "native zlib backend unavailable");

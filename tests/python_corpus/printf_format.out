@@ -1,0 +1,117 @@
+'00005'
+'  005'
+'0'
+'00a'
+'0x000a'
+'0o10'
+'0XFF'
+'+03'
+' 3'
+'+3'
+'3    |'
+'3    |'
+'-0003'
+'0x0000ff'
+'-ff'
+'-0xff'
+'    a|b    |cd'
+'    a'
+"'a"
+"'\\xe9'"
+'Ab'
+TypeError | %c requires int or char
+TypeError | %c requires int or char
+OverflowError | %c arg not in range(0x110000)
+OverflowError | %c arg not in range(0x110000)
+'    a|'
+'1'
+TypeError | %d format: a real number is required, not str
+OverflowError | cannot convert float infinity to integer
+ValueError | cannot convert float NaN to integer
+'7'
+'9'
+TypeError | %x format: an integer is required, not N
+'7'
+TypeError | %x format: an integer is required, not float
+'2.500000'
+TypeError | must be real number, not str
+'7.000000'
+'00inf'
+'+inf'
+'INF'
+'1E-10'
+'1e+20'
+'1.00000'
+'2'
+'2.'
+'1.234568e+04'
+'0.000E+00'
+'-000003.14'
+'3.14      |'
+'    3'
+'3    |'
+'3    |'
+'3.14'
+'3'
+TypeError | * wants int
+'%'
+TypeError | not enough arguments for format string
+ValueError | incomplete format
+TypeError | not enough arguments for format string
+TypeError | not enough arguments for format string
+TypeError | not all arguments converted during string formatting
+TypeError | not all arguments converted during string formatting
+'abc'
+'abc'
+'abc'
+'[1, 2]'
+'1'
+'(1, 2)'
+ValueError | unsupported format character 'y' (0x79) at index 1
+ValueError | unsupported format character 'q' (0x71) at index 4
+'1'
+TypeError | format requires a mapping
+ValueError | incomplete format key
+'1'
+'aa'
+'1 2'
+KeyError | 'x'
+"{'a': 1}"
+'1 2 3'
+'1 2'
+'5'
+'2'
+'None'
+'-5'
+ValueError | unsupported format character '?' (0x1) at index 1
+ValueError | unsupported format character 'b' (0x62) at index 1
+"'a'"
+'50%'
+' 1.234e+03|'
+'1'
+'True'
+'a|'
+ValueError | unsupported format character 'l' (0x6c) at index 2
+"b'a'"
+ValueError | unsupported format character 'q' (0x71) at index 2
+'x x'
+'1000000000000000000000000000000'
+'1000000000000'
+'+5'
+'0.0001'
+True
+b'005|    a|b    |'
+ValueError | unsupported format character 'q' (0x71) at index 1
+b'5'
+KeyError | b'k'
+b'1.500000'
+ValueError | incomplete format
+b'x'
+TypeError | not enough arguments for format string
+b'x'
+b'    A|'
+b'a'
+b'1'
+b"b'a'"
+abc xy
+O(<in 1>, 002.0)-O(<in 1>, 002.0)-5 O(<in 1>, 002.0) <in 1> b'O(<in 1>, 002.0) 3'

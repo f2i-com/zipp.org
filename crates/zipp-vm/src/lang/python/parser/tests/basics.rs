@@ -358,3 +358,42 @@ fn tree_nodes() {
     let value = r.value.unwrap();
     assert_eq!(&source[value.start() as usize..value.end() as usize], "-a");
 }
+
+/// In a class body `__x` is `_Class__x` wherever it names something, but a
+/// function keeps the name it is written with, and a keyword argument is not
+/// a name.
+#[test]
+fn private_names_carry_their_class() {
+    use zipp_pyparse::tree::{self, Bump, Expr, Stmt};
+    let source = "__out = 1\nclass __A:\n    __x = f(__k=__y)\n    def __m(self, __p): return self.__q.__d__\n    class __:\n        __x = 1\n__out\n";
+    let module = module(source);
+    let bump = Bump::new();
+    let body = tree::build(&module, &bump).unwrap();
+    let target = |s: &Stmt| match s {
+        Stmt::Assign(a) => match a.targets[0] {
+            Expr::Name(n) => n.id.as_str().to_owned(),
+            ref e => panic!("{e:?}"),
+        },
+        s => panic!("{s:?}"),
+    };
+    assert_eq!(target(&body[0]), "__out");
+    let Stmt::ClassDef(class) = &body[1] else { panic!("no class") };
+    assert_eq!((class.name.as_str(), class.bound.as_str()), ("__A", "__A"));
+    assert_eq!(target(&class.body[0]), "_A__x");
+    let Stmt::Assign(a) = &class.body[0] else { unreachable!() };
+    let Expr::Call(call) = &*a.value else { panic!("no call") };
+    assert_eq!(call.keywords[0].arg.unwrap().as_str(), "__k");
+    let Expr::Name(y) = &call.keywords[0].value else { panic!("no name") };
+    assert_eq!(y.id.as_str(), "_A__y");
+    let Stmt::FunctionDef(m) = &class.body[1] else { panic!("no method") };
+    assert_eq!((m.name.as_str(), m.bound.as_str()), ("__m", "_A__m"));
+    assert_eq!(m.args.args[1].def.arg.as_str(), "_A__p");
+    let Stmt::Return(r) = &m.body[0] else { panic!("no return") };
+    let Expr::Attribute(d) = r.value.unwrap() else { panic!("no attribute") };
+    let Expr::Attribute(q) = &*d.value else { panic!("no attribute") };
+    assert_eq!((d.attr.as_str(), q.attr.as_str()), ("__d__", "_A__q"));
+    // A class named with underscores alone has no private names of its own.
+    let Stmt::ClassDef(inner) = &class.body[2] else { panic!("no class") };
+    assert_eq!((inner.name.as_str(), inner.bound.as_str()), ("__", "__"));
+    assert_eq!(target(&inner.body[0]), "__x");
+}

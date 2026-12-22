@@ -145,15 +145,27 @@ pub(crate) mod python_packages {
     }
 }
 
+// The runtime's text is only for a build that compiles it at startup.
+#[cfg(not(feature = "precompile-runtime"))]
 static PY_RUNTIME_BASE_ZLZ1: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/py_runtime_base.zlz1"));
+#[cfg(not(feature = "precompile-runtime"))]
 static PY_RUNTIME_ENTRY_ZLZ1: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/py_runtime_entry.zlz1"));
+#[cfg(not(feature = "precompile-runtime"))]
 static PY_RUNTIME_TENSOR_ZLZ1: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/py_runtime_tensor.zlz1"));
+#[cfg(not(feature = "precompile-runtime"))]
 static PY_RUNTIME_BASE_TEXT: OnceLock<String> = OnceLock::new();
+#[cfg(not(feature = "precompile-runtime"))]
 static PY_RUNTIME_TORCH_TEXT: OnceLock<String> = OnceLock::new();
 
+#[cfg(feature = "precompile-runtime")]
+pub(crate) fn expand_runtime_marker(src: &str) -> &str {
+    src
+}
+
+#[cfg(not(feature = "precompile-runtime"))]
 pub(crate) fn expand_runtime_marker(src: &str) -> &str {
     if src.contains("/*ZIPP_PY_TORCH*/") {
         PY_RUNTIME_TORCH_TEXT
@@ -241,7 +253,8 @@ pub(crate) fn compile_only(source: &str, is_module: bool) -> Result<bytecode::Pr
         return Ok(empty_program());
     }
     #[cfg(feature = "precompile-runtime")]
-    if !is_module && source.contains("/*ZIPP_PY_TORCH*/") {
+    if !is_module && source.contains("/*ZIPP_PY_BASE*/") {
+        // The one prebuilt runtime has torch's part as well.
         return precompiled::load();
     }
     let real_src = expand_runtime_marker(source);
@@ -314,9 +327,9 @@ pub(crate) mod code_cache {
             return None;
         }
         let mut h = zipp_plugin_api::sha256::Sha256::new();
-        h.update(b"zipp-plugin-py-zbc-v2:");
+        h.update(b"zipp-plugin-py-zbc-v3:");
         h.update(&zipp_bytecode::codec::FORMAT.to_le_bytes());
-        h.update(crate::PY_RUNTIME_BASE_ZLZ1);
+        h.update(include_bytes!(concat!(env!("OUT_DIR"), "/code_key.bin")));
         for p in parts {
             h.update(p);
         }
@@ -443,8 +456,6 @@ fn compile_python_zbc_and_lazy(
     let mut modules = vec![("__main__".to_owned(), src.to_owned())];
     let mut files = Vec::new();
     project::load(file, &mut modules, &mut files, project)?;
-    let mut full_argv: Vec<String> = vec![file.to_owned()];
-    full_argv.extend_from_slice(argv);
 
     let mut prog = with_host(host, || {
         lang::compile_project(
@@ -452,7 +463,7 @@ fn compile_python_zbc_and_lazy(
             Some(file),
             &modules,
             files,
-            &full_argv,
+            argv,
             false,
         )
     })?;
@@ -470,7 +481,7 @@ fn compile_python_zbc_and_lazy(
         .map(|b| *b)
         .ok_or_else(|| "zipp-lang-python: missing PyLazy".to_owned())?;
     #[cfg(feature = "precompile-runtime")]
-    let zbc = precompiled::encode(&prog, expand_runtime_marker("/*ZIPP_PY_TORCH*/"));
+    let zbc = precompiled::encode(&prog);
     #[cfg(not(feature = "precompile-runtime"))]
     let zbc = zipp_bytecode::codec::encode(&prog, None);
     let zbc = zbc
@@ -580,6 +591,26 @@ extern "C" fn python_run_source(
     )
 }
 
+/// A program's text, or why the file cannot be run.
+fn read_program(path: &str, print_bc: bool) -> Result<String, String> {
+    let dir = std::path::Path::new(path);
+    if dir.is_dir() {
+        return Err(if print_bc {
+            format!("--bc takes a file, and '{path}' is a folder")
+        } else {
+            let main = dir.join("main.py");
+            let hint = if main.is_file() { main } else { dir.join("SCRIPT.py") };
+            format!("'{path}' is a folder: name the script to run, as in `zipp py {}`", hint.display())
+        });
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|e| {
+            format!("{path}: not UTF-8 text (at byte {})", e.utf8_error().valid_up_to())
+        }),
+        Err(e) => Err(format!("cannot read '{path}': {e}")),
+    }
+}
+
 extern "C" fn python_run_cli(
     host: *const ZippHostVtable,
     argc: u32,
@@ -610,8 +641,10 @@ extern "C" fn python_run_cli(
             }
             "-c" => {
                 if let Some(code) = args.get(idx + 1) {
+                    // What follows the code belongs to the program.
                     inline_code = Some(code.clone());
                     idx += 2;
+                    break;
                 } else {
                     eprintln!("zipp py: -c requires Python code argument");
                     return 1;
@@ -638,10 +671,10 @@ extern "C" fn python_run_cli(
                 }
             }
         } else {
-            match std::fs::read_to_string(path) {
+            match read_program(path, print_bc) {
                 Ok(s) => (path.clone(), s, &args[idx + 1..]),
                 Err(e) => {
-                    eprintln!("zipp py: cannot read '{path}': {e}");
+                    eprintln!("zipp py: {e}");
                     return 1;
                 }
             }
@@ -671,9 +704,7 @@ extern "C" fn python_run_cli(
         }
     };
     let mut decls = Vec::from(natives::native_decls(&mut lazy as *mut bytecode::PyLazy as *mut c_void));
-    if project.root.is_some() {
-        decls.push(natives::project_decl(&mut project));
-    }
+    decls.push(natives::project_decl(&mut project));
     let host_ref = unsafe { &*host };
     let mut out = ZippOwnedBuf::empty();
     let mut err = ZippOwnedBuf::empty();

@@ -529,6 +529,9 @@ nodes! {
 
     pub struct StmtFunctionDef<'a> {
         pub name: Identifier<'a>,
+        // The name it is bound to: `name`, or for a private name in a
+        // class body `_Class__name`.
+        pub bound: Identifier<'a>,
         pub args: &'a Arguments<'a>,
         pub body: Seq<'a, Stmt<'a>>,
         pub decorator_list: Seq<'a, Expr<'a>>,
@@ -537,6 +540,9 @@ nodes! {
     }
     pub struct StmtAsyncFunctionDef<'a> {
         pub name: Identifier<'a>,
+        // The name it is bound to: `name`, or for a private name in a
+        // class body `_Class__name`.
+        pub bound: Identifier<'a>,
         pub args: &'a Arguments<'a>,
         pub body: Seq<'a, Stmt<'a>>,
         pub decorator_list: Seq<'a, Expr<'a>>,
@@ -545,6 +551,9 @@ nodes! {
     }
     pub struct StmtClassDef<'a> {
         pub name: Identifier<'a>,
+        // The name it is bound to: `name`, or for a private name in a
+        // class body `_Class__name`.
+        pub bound: Identifier<'a>,
         pub bases: Seq<'a, Expr<'a>>,
         pub keywords: Seq<'a, Keyword<'a>>,
         pub body: Seq<'a, Stmt<'a>>,

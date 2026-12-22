@@ -14,7 +14,7 @@ def _bytes_from_decode_data(s):
             return s.encode("ascii")
         except Exception:
             raise ValueError("string argument should contain only ASCII characters")
-    if isinstance(s, (bytes, bytearray)):
+    if isinstance(s, (bytes, bytearray, memoryview)):
         return bytes(s)
     raise TypeError("argument should be a bytes-like object or ASCII string, not %r" % type(s).__name__)
 
@@ -56,8 +56,8 @@ def urlsafe_b64decode(s):
 
 
 def encodebytes(s):
-    if not isinstance(s, (bytes, bytearray)):
-        raise TypeError("expected bytes-like object")
+    if not isinstance(s, (bytes, bytearray, memoryview)):
+        raise TypeError("expected bytes-like object, not " + type(s).__name__)
     b = bytes(s)
     pieces = []
     for i in range(0, len(b), 57):

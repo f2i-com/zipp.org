@@ -110,3 +110,32 @@ fn corpus_body() {
     }
     assert!(failures.is_empty(), "\n{}\n", failures.join("\n"));
 }
+
+/// `strftime` codes and flags that only some C libraries have: every host
+/// gives what CPython gives on Linux. (Recorded there, so not a corpus
+/// program: CPython on Windows refuses most of them.)
+#[test]
+fn strftime_has_the_codes_of_linux() {
+    let source = r##"
+import time
+from datetime import datetime
+g = time.gmtime(1704067200 + 86400 * 5)
+print(g.tm_zone, time.gmtime(-86400 * 365 * 30)[:6])
+for f in ['%-d|%-m|%-H|%-j|%-I', '%_d|%_m|%_H|%_j', '%03d|%5Y|%_6Y|%010F', '%^a|%^B|%#p|%#Z|%#a', '%Q|%J|%1|%', 'x%', '%Ey|%Od|%EY', '%e|%k|%l|%P|%C|%h']:
+    print(repr(time.strftime(f, g)))
+print(repr(datetime(2024, 2, 9, 7, 5).strftime('%e|%k|%l|%P|%-d %^b')))
+"##;
+    let expected = r##"GMT (1940, 1, 9, 0, 0, 0)
+'6|1|0|6|12'
+' 6| 1| 0|  6'
+'006|02024|  2024|2024-01-06'
+'SAT|JANUARY|am|GMT|SAT'
+'%Q|%J|%1|%'
+'x%'
+'24|06|2024'
+' 6| 0|12|am|20|Jan'
+' 9| 7| 7|am|9 FEB'"##;
+    let (got, ok) = big_stack(move || run(source));
+    assert_eq!(got.join("\n"), expected);
+    assert!(ok);
+}

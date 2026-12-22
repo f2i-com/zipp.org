@@ -117,6 +117,7 @@ pub(super) const BUILTIN_MODULES: &[&str] = &[
     "_zipp_gpu",
     "_zipp_tensor",
     "_zipp_crc",
+    "_codecs",
 ];
 
 /// A library module written in Python and bundled with the frontend

@@ -1,0 +1,43 @@
+('A.priv', 9, 1, 'dunder', 3, 4)
+(('A.priv', 1, 1, 'dunder', 3, 4), 2, 'B.priv')
+['_A__x', '_B__x']
+9
+AttributeError | 'A' object has no attribute '__x'
+{'__k': 1, 'k2': 2}
+(1, 2)
+(1, 2)
+TypeError | A.param() got an unexpected keyword argument '__a'
+TypeError | A.param() got an unexpected keyword argument '__a'
+(3, ['_A__l', 'f', 'self'])
+2
+'made'
+'made'
+[0, 1, 2]
+NameError | name '_A__g' is not defined
+'v'
+False
+10
+'1'
+(1, {'b': 2})
+(1, [2, 3])
+'10 self.__x=10'
+('static', 'static', 7)
+10
+None
+5
+['_U__x']
+['__x']
+['_Lead__x']
+1
+('__a', 'b', '__c__')
+1
+AttributeError | 'Sl' object has no attribute '__a' and no __dict__ for setting new attributes
+'__priv'
+'A.__priv'
+'__Inner'
+<class '__main__.A.__Inner'>
+['_A__p', '_A__q', '_A___t', '_A__u_', '_A__priv', '_A__Inner', '_A__st']
+{'_A__q': <class 'int'>}
+'no'
+TypeError | B.__init__() takes 1 positional argument but 2 were given
+module g

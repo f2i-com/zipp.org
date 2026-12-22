@@ -232,7 +232,7 @@ impl<'a> Emitter<'a> {
                     &s.type_params,
                     depth + 1,
                 )?;
-                self.store_name(s.name.as_str(), value)?;
+                self.store_name(s.bound.as_str(), value)?;
             }
             ast::Stmt::AsyncFunctionDef(s) => {
                 let value = self.function_def(
@@ -245,11 +245,11 @@ impl<'a> Emitter<'a> {
                     &s.type_params,
                     depth + 1,
                 )?;
-                self.store_name(s.name.as_str(), value)?;
+                self.store_name(s.bound.as_str(), value)?;
             }
             ast::Stmt::ClassDef(s) => {
                 let value = self.class_def(stmt, s, depth + 1)?;
-                self.store_name(s.name.as_str(), value)?;
+                self.store_name(s.bound.as_str(), value)?;
             }
             ast::Stmt::TypeAlias(s) => self.type_alias_stmt(stmt, s, depth + 1)?,
             ast::Stmt::Import(s) => {
@@ -2546,19 +2546,19 @@ impl<'a> Emitter<'a> {
             for s in stmts {
                 match s {
                     ast::Stmt::FunctionDef(f) => {
-                        cands.remove(f.name.as_str());
+                        cands.remove(f.bound.as_str());
                         for d in &f.decorator_list {
                             scan_expr(d, cands);
                         }
                     }
                     ast::Stmt::AsyncFunctionDef(f) => {
-                        cands.remove(f.name.as_str());
+                        cands.remove(f.bound.as_str());
                         for d in &f.decorator_list {
                             scan_expr(d, cands);
                         }
                     }
                     ast::Stmt::ClassDef(c) => {
-                        cands.remove(c.name.as_str());
+                        cands.remove(c.bound.as_str());
                         for d in &c.decorator_list {
                             scan_expr(d, cands);
                         }

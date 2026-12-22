@@ -27,7 +27,9 @@ zipp php --bc app.php
 ```
 
 The first two commands render the template. The last prints the compiled
-bytecode. The v0.0.50 native plugin accepts files and inline code. Its
+bytecode. The native plugin accepts files, inline code and, after v0.0.51,
+`-` for a program on standard input. After v0.0.51 it also ends with PHP's
+exit status: the number given to `exit()`, or 255 after a fatal error. Its
 command parser treats `-S` and `--worker` as filenames. For browser-hosted
 PHP applications, use the [PHP Wasm module](PROFILES.md#browser-downloads)
 with the host's `PhpApp` interface.

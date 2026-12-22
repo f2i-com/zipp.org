@@ -125,7 +125,7 @@ var __zipp_php = (function () {
         while (shutdownFns.length > 0) {
             const item = shutdownFns.shift();
             try { rt.call(item.cb, item.args, null, null, false); } catch (e) {
-                if (e && e.isPhpExit) break;
+                if (e && e.isPhpExit) { rt.setExitStatus(e.code); break; }
             }
         }
     };

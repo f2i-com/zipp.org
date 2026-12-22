@@ -1,0 +1,47 @@
+2 ; 'llo' ; 5 ; 0 ; 'HEllo world' ; '' ; => 'HEllo world' 11
+'ab\n' ; 'c' ; ['d\n', 'ef'] ; '' ; => 'ab\ncd\nef' 8
+'ab\n' ; ['cd\n', 'ef'] ; 0 ; ['ab\n', 'cd\n', 'ef'] ; None ; => 'ab\ncd\nef' 8
+['ab\n', 'cd\n'] ; '' ; 'ef' ; => 'ab\ncd\nef' 8
+3 ; 3 ; 1 ; 1 ; 1 ; 0 ; 1 ; => '\x00x' 2
+5 ; 1 ; 'abc\x00\x00z' ; => 'abc\x00\x00z' 6
+ValueError | Negative seek position -1 ; OSError | Can't do nonzero cur-relative seeks ; 0 ; OSError | Can't do nonzero cur-relative seeks ; ValueError | Invalid whence (3, should be 0, 1 or 2) ; TypeError | 'float' object cannot be interpreted as an integer ; TypeError | 'str' object cannot be interpreted as an integer ; ValueError | Negative size value -1 ; TypeError | argument should be integer or None, not 'str' ; TypeError | argument should be integer or None, not 'float' ; => 'abc' 0
+TypeError | string argument expected, got 'int' ; TypeError | string argument expected, got 'bytes' ; TypeError | string argument expected, got 'NoneType' ; None ; TypeError | string argument expected, got 'int' ; None ; => 'abxy' 4
+None ; True ; ValueError | I/O operation on closed file ; ValueError | I/O operation on closed file ; ValueError | I/O operation on closed file ; None ; ValueError | I/O operation on closed file ; ValueError | I/O operation on closed file ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file ; ValueError | I/O operation on closed file ; None ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file
+(True, True, True, False, False, None, None, None, False) ; UnsupportedOperation | fileno ; None ; UnsupportedOperation | detach ; => 'abc' 0
+TypeError | initial_value must be str or None, not int
+TypeError | initial_value must be str or None, not int
+TypeError | initial_value must be str or None, not bytes
+ValueError | illegal newline value: 'x'
+TypeError | newline must be str or None, not int
+''
+'q'
+'a\nb\nc\nd'
+('\r', '\n', '\r\n')
+['a\r\n', 'b\r', 'c\n', 'd']
+['a\r\n', 'b\rc\n', 'd']
+'a\r\nb'
+['a\r\n', 'b']
+['a\r', 'b\r', 'c']
+'a😀' ; 2 ; 2 ; 1 ; 1 ; 4 ; 1 ; => 'aZXY😀' 5
+a
+True
+'x 1\ny'
+2 ; b'llo' ; 5 ; 0 ; b'HEllo world' ; b'' ; 9 ; b'l' ; b'd' ; => b'HEllo world' 11
+b'ab\n' ; b'c' ; [b'd\n', b'ef'] ; b'' ; => b'ab\ncd\nef' 8
+b'ab\n' ; [b'cd\n', b'ef'] ; 0 ; [b'ab\n'] ; => b'ab\ncd\nef' 3
+5 ; 1 ; b'abc\x00\x00z' ; ValueError | negative seek value -1 ; 0 ; 0 ; ValueError | invalid whence (5, should be 0, 1 or 2) ; 2 ; 0 ; b'ab' ; ValueError | negative size value -1 ; 10 ; 0 ; => b'ab' 2
+4 ; 4 ; TypeError | readinto() argument must be read-write bytes-like object, not bytes ; 1 ; 3 ; TypeError | a bytes-like object is required, not 'str' ; TypeError | a bytes-like object is required, not 'int' ; None ; => b'abcdQRST12' 10
+None ; True ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file. ; None ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file. ; ValueError | I/O operation on closed file.
+(True, True, True, False, False) ; UnsupportedOperation | fileno ; None ; UnsupportedOperation | detach ; b'abc' ; False ; => b'abc' 0
+TypeError | a bytes-like object is required, not 'str'
+TypeError | a bytes-like object is required, not 'int'
+b'q'
+b''
+b'q'
+TypeError | a bytes-like object is required, not 'list'
+b'Zbc'
+b'a'
+True
+0 1 2 (<class 'io.UnsupportedOperation'>, <class 'OSError'>, <class 'ValueError'>, <class 'Exception'>, <class 'BaseException'>, <class 'object'>) 8192
+True True True False
+'ABC\n'

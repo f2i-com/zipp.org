@@ -78,6 +78,78 @@ pub fn set_auto_gpu_attach(f: Option<AutoAttachFn>) {
     AUTO_GPU_ATTACH.store(ptr, std::sync::atomic::Ordering::Release);
 }
 
+/// Finds an accelerator plugin's `attach_vm` hook, or `None` without one.
+pub type GpuAttachLoader = Box<dyn FnOnce() -> Option<AutoAttachFn> + Send>;
+
+static LAZY_GPU_ATTACH: std::sync::Mutex<Option<GpuAttachLoader>> = std::sync::Mutex::new(None);
+
+/// Like [`set_auto_gpu_attach`], for an accelerator that is only looked for
+/// when a program first calls the native GPU bridge: most never do, and the
+/// plugin is large. `None` disarms it.
+pub fn set_lazy_gpu_attach(load: Option<GpuAttachLoader>) {
+    *LAZY_GPU_ATTACH.lock().unwrap_or_else(|e| e.into_inner()) = load;
+}
+
+/// `__zippHostCall` until the accelerator is there: loads and attaches it,
+/// which registers its own native of that name, and passes the call on.
+extern "C" fn lazy_gpu_call(
+    host: *const ZippHostVtable,
+    vm: *mut c_void,
+    _user_data: *mut c_void,
+    argc: u32,
+    argv: *const ZippVal,
+    out_ret: *mut ZippVal,
+) -> i32 {
+    let load = LAZY_GPU_ATTACH.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(attach) = load.and_then(|load| load()) {
+        // A later program of this process attaches it as it starts.
+        set_auto_gpu_attach(Some(attach));
+        let _ = attach(host, vm);
+    }
+    let stub = lazy_gpu_call as ZippNativeFn as usize;
+    let attached = unsafe { vm_mut(vm) }
+        .plugin_natives
+        .iter()
+        .rev()
+        .find(|e| e.name == crate::vm::native::HOST_CALL_NAME && e.func as usize != stub)
+        .map(|e| (e.func, e.user_data));
+    match attached {
+        Some((func, user_data)) => func(host, vm, user_data, argc, argv, out_ret),
+        None => {
+            unsafe { vm_mut(vm) }.plugin_last_error = Some("Error: no GPU host is attached".into());
+            ZippStatus::RuntimeError as i32
+        }
+    }
+}
+
+static LEAVE_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For a command that runs one program and exits: the next program run
+/// through the plugin host leaves its heap to the process's exit, which
+/// reclaims it in one step (see [`crate::run_then_exit`]). Its plugin state
+/// is destroyed all the same, and a program after it is dropped as usual.
+pub fn leave_next_heap() {
+    LEAVE_HEAP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What the language runtime's function `name` says the program ends with.
+fn exit_value(vm: &mut Vm, name: &str) -> Option<Value> {
+    let f = vm.global_by_name(name).filter(|f| f.is_heap())?;
+    vm.call_value(f, Value::UNDEFINED, &[]).ok()
+}
+
+/// A number as the byte a process's exit status is.
+fn as_exit_code(v: Value) -> Option<u8> {
+    v.is_number().then(|| {
+        let n = if v.is_int() { (v.bits() as u32 as i32) as i64 } else { f64::from_bits(v.bits()) as i64 };
+        (n & 0xff) as u8
+    })
+}
+
+fn exit_code(vm: &mut Vm, name: &str) -> Option<u8> {
+    exit_value(vm, name).and_then(as_exit_code)
+}
+
 impl<'p> Vm<'p> {
     /// Register a dynamic plugin native function on this VM.
     /// If the VM has already booted globals, immediately binds it into the
@@ -787,8 +859,10 @@ extern "C" fn host_run_zbc_program(
             use crate::bytecode::Instr;
             main.code.iter().any(|i| matches!(i, Instr::Await { .. } | Instr::ForAwaitNext { .. }))
         });
-        let arena = crate::vm::eval_arena::EvalArena::default();
-        let mut vm = Vm::new_with_arena(&program, &arena);
+        use std::mem::ManuallyDrop;
+        let program = ManuallyDrop::new(program);
+        let arena = ManuallyDrop::new(crate::vm::eval_arena::EvalArena::default());
+        let mut vm = ManuallyDrop::new(Vm::new_with_arena(&program, &arena));
         vm.host_262 = false;
         if stream_stdout != 0 {
             vm.console_sink = Some(Box::new(|stream, line| {
@@ -815,12 +889,17 @@ extern "C" fn host_run_zbc_program(
                 }
             }
         }
-        let gpu_attach = AUTO_GPU_ATTACH.load(std::sync::atomic::Ordering::Acquire);
-        if !gpu_attach.is_null() && program.global_names.iter().any(|g| g == "__zipp_ngpu_up") {
-            let attach_fn: AutoAttachFn = unsafe { std::mem::transmute(gpu_attach) };
-            let _ = attach_fn(host_vtable_ptr(), (&mut vm as *mut Vm) as *mut c_void);
+        if program.global_names.iter().any(|g| g == "__zipp_ngpu_up") {
+            let gpu_attach = AUTO_GPU_ATTACH.load(std::sync::atomic::Ordering::Acquire);
+            if !gpu_attach.is_null() {
+                let attach_fn: AutoAttachFn = unsafe { std::mem::transmute(gpu_attach) };
+                let _ = attach_fn(host_vtable_ptr(), (&mut *vm as *mut Vm) as *mut c_void);
+            } else if LAZY_GPU_ATTACH.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                let name = crate::vm::native::HOST_CALL_NAME;
+                let _ = vm.register_plugin_native(name, 4, lazy_gpu_call, std::ptr::null_mut());
+            }
         }
-        match if awaits { vm.run_module() } else { vm.run() } {
+        let status = match if awaits { vm.run_module() } else { vm.run() } {
             Ok(_) => {
                 if !out_stdout.is_null() {
                     let text = if stream_stdout == 0 {
@@ -838,34 +917,50 @@ extern "C" fn host_run_zbc_program(
                     };
                     unsafe { *out_stdout = ZippOwnedBuf::from_string(text) };
                 }
-                ZippStatus::Ok as i32
+                // `exit(4)` ends these languages' programs without an error.
+                match exit_code(&mut vm, "__zipp_php_exit_status").or_else(|| exit_code(&mut vm, "__zipp_rs_exit_status")) {
+                    Some(code) if code != 0 => {
+                        if !out_err.is_null() {
+                            unsafe { *out_err = ZippOwnedBuf::from_string(format!("__ZIPP_EXIT_CODE__:{code}")) };
+                        }
+                        ZippStatus::RuntimeError as i32
+                    }
+                    _ => ZippStatus::Ok as i32,
+                }
             }
             Err(e) => {
                 let mut msg = e.0;
-                if let Some(exit_fn) = vm.global_by_name("__zipp_py_exit_status") {
-                    if exit_fn.is_heap() {
-                        if let Ok(v) = vm.call_value(exit_fn, Value::UNDEFINED, &[]) {
-                            if v.is_number() {
-                                let n = if v.is_int() {
-                                    (v.bits() as u32 as i32) as i64
-                                } else {
-                                    f64::from_bits(v.bits()) as i64
-                                };
-                                msg = format!("__ZIPP_EXIT_CODE__:{}", (n & 0xff) as u8);
-                            } else if v.is_heap() {
-                                if let Ok(text) = vm.to_js_string(v) {
-                                    msg = format!("__ZIPP_EXIT_TEXT__:{text}");
-                                }
-                            }
+                if let Some(v) = exit_value(&mut vm, "__zipp_py_exit_status") {
+                    if let Some(code) = as_exit_code(v) {
+                        msg = format!("__ZIPP_EXIT_CODE__:{code}");
+                    } else if v.is_heap() {
+                        if let Ok(text) = vm.to_js_string(v) {
+                            msg = format!("__ZIPP_EXIT_TEXT__:{text}");
                         }
                     }
+                } else if let Some(code) = exit_code(&mut vm, "__zipp_rs_exit_status") {
+                    // A panic, which the runtime has already reported.
+                    msg = format!("__ZIPP_EXIT_CODE__:{code}");
                 }
                 if !out_err.is_null() {
                     unsafe { *out_err = ZippOwnedBuf::from_string(msg) };
                 }
                 ZippStatus::RuntimeError as i32
             }
+        };
+        // The heap's own statistics are printed as it is dropped.
+        let leave = LEAVE_HEAP.swap(false, std::sync::atomic::Ordering::Relaxed) && crate::env_var_os("ZIPP_GCSTATS").is_none();
+        if leave {
+            vm.plugin_states.clear();
+        } else {
+            // SAFETY: each is dropped once, the VM before what it borrows.
+            unsafe {
+                ManuallyDrop::drop(&mut vm);
+                ManuallyDrop::drop(&mut { arena });
+                ManuallyDrop::drop(&mut { program });
+            }
         }
+        status
     }
 }
 

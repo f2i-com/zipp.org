@@ -1,0 +1,157 @@
+(1970, 1, 1, 0, 0, 0, 3, 1, 0) 1970 1 0
+Thu|Thursday|Jan|January|Thu Jan  1 00:00:00 1970|19|01|01/01/70| 1|1970-01-01|70|1970|Jan|00|12|001|01|00|
+|AM|12:00:00 AM|00:00|00|	|00:00:00|4|00|01|4|00|01/01/70|00:00:00|70|1970|%
+(2000, 2, 29, 0, 0, 0, 1, 60, 0) 2000 60 0
+Tue|Tuesday|Feb|February|Tue Feb 29 00:00:00 2000|20|29|02/29/00|29|2000-02-29|00|2000|Feb|00|12|060|02|00|
+|AM|12:00:00 AM|00:00|00|	|00:00:00|2|09|09|2|09|02/29/00|00:00:00|00|2000|%
+(2000, 12, 31, 23, 59, 59, 6, 366, 0) 2000 366 0
+Sun|Sunday|Dec|December|Sun Dec 31 23:59:59 2000|20|31|12/31/00|31|2000-12-31|00|2000|Dec|23|11|366|12|59|
+|PM|11:59:59 PM|23:59|59|	|23:59:59|7|53|52|0|52|12/31/00|23:59:59|00|2000|%
+(2004, 2, 28, 23, 59, 59, 5, 59, 0) 2004 59 0
+Sat|Saturday|Feb|February|Sat Feb 28 23:59:59 2004|20|28|02/28/04|28|2004-02-28|04|2004|Feb|23|11|059|02|59|
+|PM|11:59:59 PM|23:59|59|	|23:59:59|6|08|09|6|08|02/28/04|23:59:59|04|2004|%
+(2009, 1, 1, 0, 0, 0, 3, 1, 0) 2009 1 0
+Thu|Thursday|Jan|January|Thu Jan  1 00:00:00 2009|20|01|01/01/09| 1|2009-01-01|09|2009|Jan|00|12|001|01|00|
+|AM|12:00:00 AM|00:00|00|	|00:00:00|4|00|01|4|00|01/01/09|00:00:00|09|2009|%
+(2010, 1, 1, 0, 0, 0, 4, 1, 0) 2010 1 0
+Fri|Friday|Jan|January|Fri Jan  1 00:00:00 2010|20|01|01/01/10| 1|2010-01-01|09|2009|Jan|00|12|001|01|00|
+|AM|12:00:00 AM|00:00|00|	|00:00:00|5|00|53|5|00|01/01/10|00:00:00|10|2010|%
+(2016, 12, 31, 23, 59, 59, 5, 366, 0) 2016 366 0
+Sat|Saturday|Dec|December|Sat Dec 31 23:59:59 2016|20|31|12/31/16|31|2016-12-31|16|2016|Dec|23|11|366|12|59|
+|PM|11:59:59 PM|23:59|59|	|23:59:59|6|52|52|6|52|12/31/16|23:59:59|16|2016|%
+(2024, 1, 1, 0, 0, 0, 0, 1, 0) 2024 1 0
+Mon|Monday|Jan|January|Mon Jan  1 00:00:00 2024|20|01|01/01/24| 1|2024-01-01|24|2024|Jan|00|12|001|01|00|
+|AM|12:00:00 AM|00:00|00|	|00:00:00|1|00|01|1|01|01/01/24|00:00:00|24|2024|%
+(2024, 2, 29, 12, 0, 0, 3, 60, 0) 2024 60 0
+Thu|Thursday|Feb|February|Thu Feb 29 12:00:00 2024|20|29|02/29/24|29|2024-02-29|24|2024|Feb|12|12|060|02|00|
+|PM|12:00:00 PM|12:00|00|	|12:00:00|4|08|09|4|09|02/29/24|12:00:00|24|2024|%
+(2024, 12, 31, 0, 0, 0, 1, 366, 0) 2024 366 0
+Tue|Tuesday|Dec|December|Tue Dec 31 00:00:00 2024|20|31|12/31/24|31|2024-12-31|25|2025|Dec|00|12|366|12|00|
+|AM|12:00:00 AM|00:00|00|	|00:00:00|2|52|01|2|53|12/31/24|00:00:00|24|2024|%
+(2100, 1, 1, 0, 0, 0, 4, 1, 0) 2100 1 0
+Fri|Friday|Jan|January|Fri Jan  1 00:00:00 2100|21|01|01/01/00| 1|2100-01-01|99|2099|Jan|00|12|001|01|00|
+|AM|12:00:00 AM|00:00|00|	|00:00:00|5|00|53|5|00|01/01/00|00:00:00|00|2100|%
+(2023, 11, 14, 22, 13, 20, 1, 318, 0) 2023 318 0
+Tue|Tuesday|Nov|November|Tue Nov 14 22:13:20 2023|20|14|11/14/23|14|2023-11-14|23|2023|Nov|22|10|318|11|13|
+|PM|10:13:20 PM|22:13|20|	|22:13:20|2|46|46|2|46|11/14/23|22:13:20|23|2023|%
+time.struct_time(tm_year=1970, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=3, tm_yday=1, tm_isdst=0)
+'x%y'
+''
+'no codes'
+'é2024日'
+TypeError | strftime(): illegal time tuple argument
+ValueError | month out of range
+'2024-01-01 00:00:00 Mon 001'
+ValueError | hour out of range
+TypeError | Tuple or struct_time argument required
+ValueError | minute out of range
+ValueError | seconds out of range
+ValueError | day of month out of range
+'2024-01-01 00:00:00 Wed 001'
+ValueError | day of year out of range
+Thu|Thursday|Feb|February|Thu Feb 29 13:05:09 2024|20|29|02/29/24|29|2024-02-29|24|2024|Feb|13|01|060|02|05|
+|PM|01:05:09 PM|13:05|09|	|13:05:09|4|08|09|4|09|02/29/24|13:05:09|24|2024|%|001234|+0530|UTC+05:30
+'+05:30 001234 %f 08-09-09'
+'29 20 02/29/24'
+Sun|Sunday|Jan|January|Sun Jan  1 00:00:00 2023|20|01|01/01/23| 1|2023-01-01|22|2022|Jan|00|12|001|01|00|
+|AM|12:00:00 AM|00:00|00|	|00:00:00|7|01|52|0|00|01/01/23|00:00:00|23|2023|%|000000||
+' 000000 %f 01-00-52'
+'01 20 01/01/23'
+Sun|Sunday|Dec|December|Sun Dec 31 00:00:00 2023|20|31|12/31/23|31|2023-12-31|23|2023|Dec|00|12|365|12|00|
+|AM|12:00:00 AM|00:00|00|	|00:00:00|7|53|52|0|52|12/31/23|00:00:00|23|2023|%|000000||
+' 000000 %f 53-52-52'
+'31 20 12/31/23'
+Sun|Sunday|Jan|January|Sun Jan  3 00:00:00 2021|20|03|01/03/21| 3|2021-01-03|20|2020|Jan|00|12|003|01|00|
+|AM|12:00:00 AM|00:00|00|	|00:00:00|7|01|53|0|00|01/03/21|00:00:00|21|2021|%|000000||
+' 000000 %f 01-00-53'
+'03 20 01/03/21'
+Mon|Monday|Jan|January|Mon Jan  1 07:08:09 1900|19|01|01/01/00| 1|1900-01-01|00|1900|Jan|07|07|001|01|08|
+|AM|07:08:09 AM|07:08|09|	|07:08:09|1|00|01|1|01|01/01/00|07:08:09|00|1900|%|000005||
+' 000005 %f 00-01-01'
+'01 19 01/01/00'
+'2024'
+datetime.datetime(2024, 2, 29, 13, 5, 9, 500000)
+(2024, 2, 29, 13, 5, 9, 3, 60, -1)
+datetime.datetime(2024, 2, 29, 0, 0)
+(2024, 2, 29, 0, 0, 0, 3, 60, -1)
+datetime.datetime(2024, 2, 29, 0, 0)
+(2024, 2, 29, 0, 0, 0, 3, 60, -1)
+datetime.datetime(2024, 2, 29, 0, 0)
+(2024, 2, 29, 0, 0, 0, 3, 60, -1)
+datetime.datetime(2024, 3, 11, 0, 0)
+(2024, 3, 11, 0, 0, 0, 0, 71, -1)
+datetime.datetime(2024, 3, 4, 0, 0)
+(2024, 3, 4, 0, 0, 0, 0, 64, -1)
+datetime.datetime(2021, 1, 1, 0, 0)
+(2021, 1, 1, 0, 0, 0, 4, 1, -1)
+ValueError | Invalid week: 53
+ValueError | Invalid week: 53
+datetime.datetime(1900, 1, 1, 12, 30)
+(1900, 1, 1, 12, 30, 0, 0, 1, -1)
+datetime.datetime(1900, 1, 1, 0, 30)
+(1900, 1, 1, 0, 30, 0, 0, 1, -1)
+datetime.datetime(1970, 1, 2, 0, 0)
+(1970, 1, 2, 0, 0, 0, 4, 2, -1)
+datetime.datetime(1900, 1, 1, 10, 11, 12)
+(1900, 1, 1, 10, 11, 12, 0, 1, -1)
+datetime.datetime(2024, 2, 29, 13, 5, 9)
+(2024, 2, 29, 13, 5, 9, 3, 60, -1)
+datetime.datetime(2024, 1, 1, 0, 0, tzinfo=datetime.timezone(datetime.timedelta(seconds=19800)))
+(2024, 1, 1, 0, 0, 0, 0, 1, -1)
+datetime.datetime(2024, 1, 1, 0, 0, tzinfo=datetime.timezone(datetime.timedelta(days=-1, seconds=66585)))
+(2024, 1, 1, 0, 0, 0, 0, 1, -1)
+datetime.datetime(2024, 1, 1, 0, 0, tzinfo=datetime.timezone.utc)
+(2024, 1, 1, 0, 0, 0, 0, 1, -1)
+datetime.datetime(2024, 1, 1, 0, 0)
+(2024, 1, 1, 0, 0, 0, 0, 1, 0)
+ValueError | time data '2024-13-01' does not match format '%Y-%m-%d'
+ValueError | time data '2024-13-01' does not match format '%Y-%m-%d'
+ValueError | day is out of range for month
+ValueError | day is out of range for month
+ValueError | unconverted data remains: x
+ValueError | unconverted data remains: x
+ValueError | time data '2024' does not match format '%Y-%m'
+ValueError | time data '2024' does not match format '%Y-%m'
+ValueError | 'Q' is a bad directive in format '%Q'
+ValueError | 'Q' is a bad directive in format '%Q'
+ValueError | stray % in format '%'
+ValueError | stray % in format '%'
+datetime.datetime(1900, 1, 1, 0, 0)
+(1900, 1, 1, 0, 0, 0, 0, 1, -1)
+ValueError | day is out of range for month
+(1900, 2, 29, 0, 0, 0, 0, 60, -1)
+datetime.datetime(1900, 1, 10, 0, 0)
+(1900, 1, 10, 0, 0, 0, 2, 10, -1)
+datetime.datetime(1900, 1, 7, 0, 0)
+(1900, 1, 7, 0, 0, 0, 6, 7, -1)
+ValueError | time data '2024-01-01 24:00' does not match format '%Y-%m-%d %H:%M'
+ValueError | time data '2024-01-01 24:00' does not match format '%Y-%m-%d %H:%M'
+ValueError | ISO week directive '%V' must be used with the ISO year directive '%G' and a weekday directive ('%A', '%a', '%w', or '%u').
+ValueError | ISO week directive '%V' must be used with the ISO year directive '%G' and a weekday directive ('%A', '%a', '%w', or '%u').
+ValueError | ISO week directive '%V' is incompatible with the year directive '%Y'. Use the ISO year '%G' instead.
+ValueError | ISO week directive '%V' is incompatible with the year directive '%Y'. Use the ISO year '%G' instead.
+TypeError | strptime() argument 1 must be str, not int
+TypeError | strptime() argument 1 must be str, not <class 'int'>
+time.struct_time(tm_year=2024, tm_mon=2, tm_mday=29, tm_hour=13, tm_min=5, tm_sec=9, tm_wday=3, tm_yday=60, tm_isdst=-1)
+datetime.timedelta(seconds=19800)
+'Thu Jan  1 00:00:00 1970'
+'Fri Feb  9 01:02:03 2024'
+time.struct_time(tm_year=2024, tm_mon=1, tm_mday=2, tm_hour=3, tm_min=4, tm_sec=5, tm_wday=6, tm_yday=7, tm_isdst=0)
+1
+(2, 3)
+True
+TypeError | time.struct_time() takes an at least 9-sequence (2-sequence given)
+True
+None
+9
+True
+True
+True
+TypeError | 'str' object cannot be interpreted as an integer
+True
+True
+4
+True
+True
+'2024'
+ValueError | Invalid value NaN (not a number)

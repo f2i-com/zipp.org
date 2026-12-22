@@ -1,0 +1,10 @@
+ParseResult(scheme='http', netloc='a:1', path='/b', params='c', query='d', fragment='e') SplitResult(scheme='http', netloc='x', path='/y', query='z', fragment='')
+//h/p h
+{'a': ['1', '2']} DefragResult(url='http://a/b', fragment='c')
+http://a/z True a 6 None
+cannot access local variable 'x' where it is not associated with a value
+cannot access local variable 'x' where it is not associated with a value
+NameError cannot access free variable 'y' where it is not associated with a value in enclosing scope
+name 'zz' is not defined
+Ας Σας They'Re Bill'S ας ὀδυσσεύς ας Ας Ss ǅ ʼN i̇ Fi A1B Ας1
+<r 1>-<r 1>-5 <r 1> <r 1>

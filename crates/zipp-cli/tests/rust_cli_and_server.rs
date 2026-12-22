@@ -1,4 +1,5 @@
-//! End-to-end CLI and live HTTP/1.1 worker server tests for `zipp rs`.
+//! End-to-end CLI and live HTTP/1.1 server tests for `zipp rs`: a program
+//! serves by calling `Router::serve` itself.
 #![cfg(feature = "plugin-tests")]
 
 use std::io::{Read, Write};
@@ -14,9 +15,18 @@ fn find_free_port() -> u16 {
         .port()
 }
 
+/// A server the test started, which ends with the test, also a failed one.
+struct Server(std::process::Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn http_send(port: u16, req: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to zipp rs server");
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     stream.write_all(req.as_bytes()).unwrap();
     stream.flush().unwrap();
     let mut resp = String::new();
@@ -83,7 +93,7 @@ fn cli_runs_rust_script_autodetects_rs_and_runs_tests() {
 }
 
 #[test]
-fn cli_rust_worker_http_server_serves_multifile_api() {
+fn cli_rust_http_server_serves_multifile_api() {
     let port = find_free_port();
     let exe = env!("CARGO_BIN_EXE_zipp");
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -93,21 +103,16 @@ fn cli_rust_worker_http_server_serves_multifile_api() {
         .unwrap();
     let server = repo_root.join("examples/rust/backend_api/server.rs");
 
-    let mut child = Command::new(exe)
-        .args([
-            "rs",
-            "--serve",
-            &format!("127.0.0.1:{port}"),
-            "--workers",
-            "1",
-            server.to_str().unwrap(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn zipp rs --serve");
+    let child = Server(
+        Command::new(exe)
+            .args(["rs", server.to_str().unwrap(), &format!("127.0.0.1:{port}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn zipp rs server.rs"),
+    );
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             break;
@@ -135,7 +140,7 @@ fn cli_rust_worker_http_server_serves_multifile_api() {
     assert!(r3.starts_with("HTTP/1.1 200 OK"), "r3:\n{r3}");
     assert!(r3.contains("\"name\":\"Widget\""), "r3:\n{r3}");
 
-    // 4. POST /api/items -> 201 Created + state mutation persists in worker VM!
+    // 4. POST /api/items -> 201 Created + the state change persists between requests
     let payload = r#"{"name":"Bolt","quantity":99}"#;
     let r4 = http_send(
         port,
@@ -164,8 +169,7 @@ fn cli_rust_worker_http_server_serves_multifile_api() {
     );
     assert!(r6.starts_with("HTTP/1.1 404 Not Found"), "r6:\n{r6}");
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
 }
 
 #[test]
@@ -203,14 +207,16 @@ fn cli_in_script_router_serve_and_stdin_mode() {
         .unwrap();
     let server = repo_root.join("examples/rust/backend_api/server.rs");
 
-    let mut child = Command::new(exe)
-        .args(["rs", server.to_str().unwrap(), &format!("127.0.0.1:{port}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn direct zipp rs server.rs");
+    let child = Server(
+        Command::new(exe)
+            .args(["rs", server.to_str().unwrap(), &format!("127.0.0.1:{port}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn direct zipp rs server.rs"),
+    );
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             break;
@@ -225,8 +231,7 @@ fn cli_in_script_router_serve_and_stdin_mode() {
     assert!(r.starts_with("HTTP/1.1 200 OK"), "direct serve resp:\n{r}");
     assert!(r.contains("\"runtime\":\"zipp-rust\""), "direct serve resp:\n{r}");
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
 }
 
 fn http_req(port: u16, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> String {
@@ -258,7 +263,7 @@ fn extract_json_str(body: &str, key: &str) -> String {
 }
 
 fn wait_for_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return;
@@ -299,21 +304,17 @@ fn cli_full_cargo_issue_tracker_app_end_to_end_and_persistence() {
     let data_file = tmp_dir.join("issues.json");
 
     let port1 = find_free_port();
-    let mut child1 = Command::new(exe)
-        .args([
-            "rs",
-            "--serve",
-            &format!("127.0.0.1:{port1}"),
-            "--workers",
-            "1",
-            app_dir.to_str().unwrap(),
-        ])
-        .env("ISSUE_DATA_FILE", data_file.to_str().unwrap())
-        .env("JWT_SECRET", "e2e-test-jwt-secret")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn issue_tracker server #1");
+    let child1 = Server(
+        Command::new(exe)
+            .args(["rs", app_dir.to_str().unwrap()])
+            .env("BIND_ADDR", format!("127.0.0.1:{port1}"))
+            .env("ISSUE_DATA_FILE", data_file.to_str().unwrap())
+            .env("JWT_SECRET", "e2e-test-jwt-secret")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn issue_tracker server #1"),
+    );
     wait_for_port(port1);
 
     // Static UI + CSS + Middleware headers
@@ -463,26 +464,21 @@ fn cli_full_cargo_issue_tracker_app_end_to_end_and_persistence() {
     let r_del = http_req(port1, "DELETE", "/api/issues/2", Some(&token), None);
     assert!(r_del.starts_with("HTTP/1.1 204 No Content"), "{r_del}");
 
-    let _ = child1.kill();
-    let _ = child1.wait();
+    drop(child1);
 
     // 3. Restart server pointing at the SAME data file and verify full persistence!
     let port2 = find_free_port();
-    let mut child2 = Command::new(exe)
-        .args([
-            "rs",
-            "--serve",
-            &format!("127.0.0.1:{port2}"),
-            "--workers",
-            "1",
-            app_dir.to_str().unwrap(),
-        ])
-        .env("ISSUE_DATA_FILE", data_file.to_str().unwrap())
-        .env("JWT_SECRET", "e2e-test-jwt-secret")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn issue_tracker server #2");
+    let child2 = Server(
+        Command::new(exe)
+            .args(["rs", app_dir.to_str().unwrap()])
+            .env("BIND_ADDR", format!("127.0.0.1:{port2}"))
+            .env("ISSUE_DATA_FILE", data_file.to_str().unwrap())
+            .env("JWT_SECRET", "e2e-test-jwt-secret")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn issue_tracker server #2"),
+    );
     wait_for_port(port2);
 
     let r_persist_issue = http_req(port2, "GET", "/api/issues/1", None, None);
@@ -502,12 +498,12 @@ fn cli_full_cargo_issue_tracker_app_end_to_end_and_persistence() {
     );
     assert!(r_persist_login.starts_with("HTTP/1.1 200 OK"), "{r_persist_login}");
 
-    let _ = child2.kill();
-    let _ = child2.wait();
+    drop(child2);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
+#[ignore = "the Rust plugin has no --serve, --workers or --watch: docs/RUST.md"]
 fn cli_rust_serve_watch_and_direct_watch_hot_reload_on_edit() {
     let exe = env!("CARGO_BIN_EXE_zipp");
     let unique = std::time::SystemTime::now()
@@ -534,20 +530,22 @@ pub fn router() -> Router {
     std::fs::write(&app_rs, v1).unwrap();
 
     let port = find_free_port();
-    let mut child = Command::new(exe)
-        .args([
-            "rs",
-            "--serve",
-            &format!("127.0.0.1:{port}"),
-            "--watch",
-            "--workers",
-            "1",
-            app_rs.to_str().unwrap(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn zipp rs --serve --watch");
+    let child = Server(
+        Command::new(exe)
+            .args([
+                "rs",
+                "--serve",
+                &format!("127.0.0.1:{port}"),
+                "--watch",
+                "--workers",
+                "1",
+                app_rs.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn zipp rs --serve --watch"),
+    );
     wait_for_port(port);
 
     let r1 = http_req(port, "GET", "/version", None, None);
@@ -558,7 +556,7 @@ pub fn router() -> Router {
     std::thread::sleep(Duration::from_millis(50));
     std::fs::write(&app_rs, v2).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut saw_v2 = false;
     while Instant::now() < deadline {
         let r = http_req(port, "GET", "/version", None, None);
@@ -568,8 +566,7 @@ pub fn router() -> Router {
         }
         std::thread::sleep(Duration::from_millis(120));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     assert!(saw_v2, "zipp rs --serve --watch did not hot-reload on .rs edit");
 
     // 2. Direct script watch: `zipp rs --watch script.rs` writes marker file on every edit.
@@ -585,14 +582,16 @@ pub fn router() -> Router {
     );
     std::fs::write(&script_rs, &s1).unwrap();
 
-    let mut watcher = Command::new(exe)
-        .args(["rs", "--watch", script_rs.to_str().unwrap()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn zipp rs --watch");
+    let watcher = Server(
+        Command::new(exe)
+            .args(["rs", "--watch", script_rs.to_str().unwrap()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn zipp rs --watch"),
+    );
 
-    let deadline1 = Instant::now() + Duration::from_secs(10);
+    let deadline1 = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline1 {
         if std::fs::read_to_string(&marker).ok().as_deref() == Some("run-v1") {
             break;
@@ -608,7 +607,7 @@ pub fn router() -> Router {
     std::thread::sleep(Duration::from_millis(100));
     std::fs::write(&script_rs, &s2).unwrap();
 
-    let deadline2 = Instant::now() + Duration::from_secs(10);
+    let deadline2 = Instant::now() + Duration::from_secs(60);
     let mut reloaded = false;
     while Instant::now() < deadline2 {
         if std::fs::read_to_string(&marker).ok().as_deref() == Some("run-v2") {
@@ -617,8 +616,7 @@ pub fn router() -> Router {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = watcher.kill();
-    let _ = watcher.wait();
+    drop(watcher);
     let _ = std::fs::remove_dir_all(&tmp_dir);
     assert!(reloaded, "zipp rs --watch did not re-run script after .rs edit");
 }

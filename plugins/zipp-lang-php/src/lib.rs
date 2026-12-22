@@ -293,7 +293,7 @@ fn compile_php_zbc_and_ctx(
         .ok_or_else(|| "zipp-lang-php: missing PhpCtx".to_owned())?;
     prog.php_natives = false;
     #[cfg(feature = "precompile-runtime")]
-    let zbc = precompiled::encode(&prog, runtime_js_text());
+    let zbc = precompiled::encode(&prog);
     #[cfg(not(feature = "precompile-runtime"))]
     let zbc = zipp_bytecode::codec::encode(&prog, None);
     let zbc = zbc
@@ -421,7 +421,7 @@ extern "C" fn php_run_cli(
         }
     }
     if args.is_empty() {
-        eprintln!("usage: zipp php [--bc] [-r <code>] <file.php> [args...]");
+        eprintln!("usage: zipp php [--bc] [-r <code>] <file.php|-> [args...]");
         return 1;
     }
     let mut print_bc = false;
@@ -449,10 +449,15 @@ extern "C" fn php_run_cli(
         ("<inline>".to_owned(), code, args[idx..].to_vec())
     } else {
         let Some(path) = args.get(idx) else {
-            eprintln!("usage: zipp php [--bc] [-r <code>] <file.php> [args...]");
+            eprintln!("usage: zipp php [--bc] [-r <code>] <file.php|-> [args...]");
             return 1;
         };
-        match std::fs::read_to_string(path) {
+        let read = if path == "-" {
+            std::io::read_to_string(std::io::stdin())
+        } else {
+            std::fs::read_to_string(path)
+        };
+        match read {
             Ok(s) => (path.clone(), s, args[idx + 1..].to_vec()),
             Err(e) => {
                 eprintln!("zipp php: cannot read '{path}': {e}");
@@ -498,10 +503,15 @@ extern "C" fn php_run_cli(
     let _ = out.to_vec_and_free();
     if rc != ZippStatus::Ok as i32 {
         let msg = err.to_string_and_free();
+        // `exit(4)`
+        if let Some(code) = msg.strip_prefix("__ZIPP_EXIT_CODE__:") {
+            return code.parse().unwrap_or(1);
+        }
         if !msg.is_empty() {
             eprintln!("zipp php: {msg}");
         }
-        return 1;
+        // PHP's own status for a fatal error.
+        return 255;
     }
     let _ = err.to_vec_and_free();
     0

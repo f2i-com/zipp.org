@@ -10,7 +10,7 @@ pub fn load() -> Result<Program, String> {
     codec::decode(&header, None)
 }
 
-pub fn encode(program: &Program, source: &str) -> Option<Vec<u8>> {
+pub fn encode(program: &Program) -> Option<Vec<u8>> {
     // Runtime variants compiled by the host have a real root function.
     // Only the matching build-time skeleton has an empty root.
     if !program.functions.first()?.code.is_empty() {
@@ -23,7 +23,7 @@ pub fn encode(program: &Program, source: &str) -> Option<Vec<u8>> {
     codec::encode_with_runtime(
         program,
         codec::RuntimeFunctions {
-            source,
+            source: "",
             entry,
             count,
             before,

@@ -1927,6 +1927,11 @@ impl<'a> Emitter<'a> {
                 return self.hasattr_intrinsic(c, attr.as_str(), depth);
             }
         }
+        if let ("globals" | "locals" | "vars" | "dir", 0) = (name, c.args.len() + c.keywords.len()) {
+            if self.sym_kind(name) == SymKind::Global {
+                return self.scope_call(name).map(Some);
+            }
+        }
         let (builtin, direct) = match (name, c.args.len()) {
             ("len", 1) => ("BLEN", "len1"),
             ("isinstance", 2) => ("BISINSTANCE", "isinst"),
@@ -1981,6 +1986,52 @@ impl<'a> Emitter<'a> {
             self.patch(j, here)?;
         }
         Ok(Some(dst))
+    }
+
+    /// `globals()`, `locals()`, `vars()` or `dir()`: these answer for the
+    /// scope that calls them, so the call hands over its globals and, in a
+    /// class body, the namespace, in a function, its variables (the runtime
+    /// drops the unbound ones). A name bound to something else is called.
+    fn scope_call(&mut self, name: &str) -> R<Reg> {
+        let f = self.load_name(name)?;
+        let globals = self.globals()?;
+        let none = self.none()?;
+        let (mut ns, mut names, mut values) = (none, none, none);
+        if self.kind() == ScopeKind::Class {
+            ns = self.r_ns.ok_or("Python emitter: class body without a namespace")?;
+        } else if self.kind() == ScopeKind::Function && name != "globals" {
+            // An inline comprehension sees the variables of the code it is in.
+            let mut visible = Vec::new();
+            let mut at = Some(self.scope());
+            while let Some(scope) = at {
+                let params = scope.params.iter().filter_map(|p| scope.symbols.get_key_value(p));
+                let others = scope.symbols.iter().filter(|(n, _)| !scope.params.contains(n));
+                visible.extend(params.chain(others).map(|(n, k)| (n.clone(), *k)));
+                at = scope.parent.filter(|_| scope.inline).map(|p| &self.table.scopes[p]);
+            }
+            let (mut keys, mut regs, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
+            for (n, kind) in visible {
+                if n.starts_with(['.', '\u{0}']) || !seen.insert(n.clone()) {
+                    continue;
+                }
+                let value = match kind {
+                    SymKind::Local | SymKind::Outer => match self.locals.get(&n) {
+                        Some(reg) => *reg,
+                        None => continue,
+                    },
+                    SymKind::Cell | SymKind::Free => match self.cell_reg(&n) {
+                        Ok(cell) => self.cell_get(cell)?,
+                        Err(_) => continue,
+                    },
+                    _ => continue,
+                };
+                keys.push(self.string(&n)?);
+                regs.push(value);
+            }
+            names = self.array(&keys)?;
+            values = self.array(&regs)?;
+        }
+        self.helper("scope", &[f, globals, ns, names, values])
     }
 
     /// `super().name(args...)` and `super(Cls, self).name(args...)` with

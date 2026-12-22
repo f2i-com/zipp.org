@@ -1,0 +1,109 @@
+UnicodeDecodeError | 'utf-16-le' codec can't decode byte 0x61 in position 0: truncated data | ('utf-16-le', b'a', 0, 1, 'truncated data')
+UnicodeDecodeError | 'utf-16-le' codec can't decode bytes in position 0-1: unexpected end of data | ('utf-16-le', b'\x00\xd8', 0, 2, 'unexpected end of data')
+UnicodeDecodeError | 'utf-16-le' codec can't decode bytes in position 0-1: illegal UTF-16 surrogate | ('utf-16-le', b'\x00\xd8a\x00', 0, 2, 'illegal UTF-16 surrogate')
+UnicodeDecodeError | 'utf-16-le' codec can't decode bytes in position 0-1: illegal encoding | ('utf-16-le', b'\x00\xdca\x00', 0, 2, 'illegal encoding')
+'�a'
+'�'
+UnicodeDecodeError | 'utf-16-le' codec can't decode bytes in position 0-2: unexpected end of data | ('utf-16-le', b'\x00\xd8a', 0, 3, 'unexpected end of data')
+UnicodeDecodeError | 'utf-16-be' codec can't decode bytes in position 0-1: illegal UTF-16 surrogate | ('utf-16-be', b'\xd8\x00\x00a', 0, 2, 'illegal UTF-16 surrogate')
+UnicodeDecodeError | 'utf-32-le' codec can't decode bytes in position 4-7: code point not in range(0x110000) | ('utf-32-le', b'\xff\xfe\x00\x00\x00\x00\x11\x00', 4, 8, 'code point not in range(0x110000)')
+UnicodeDecodeError | 'utf-32-le' codec can't decode bytes in position 4-7: code point in surrogate code point range(0xd800, 0xe000) | ('utf-32-le', b'\xff\xfe\x00\x00\x00\xd8\x00\x00', 4, 8, 'code point in surrogate code point range(0xd800, 0xe000)')
+UnicodeDecodeError | 'utf-32-le' codec can't decode byte 0x00 in position 4: truncated data | ('utf-32-le', b'\xff\xfe\x00\x00\x00', 4, 5, 'truncated data')
+'�'
+UnicodeDecodeError | 'charmap' codec can't decode byte 0x81 in position 0: character maps to <undefined> | ('charmap', b'\x81', 0, 1, 'character maps to <undefined>')
+'��'
+UnicodeEncodeError | 'charmap' codec can't encode characters in position 1-2: character maps to <undefined> | ('charmap', '€☃☄x', 1, 3, 'character maps to <undefined>')
+UnicodeEncodeError | 'charmap' codec can't encode character '\u2603' in position 1: character maps to <undefined> | ('charmap', '€☃x', 1, 2, 'character maps to <undefined>')
+'\ud800x'
+UnicodeDecodeError | 'utf-8' codec can't decode byte 0xed in position 0: invalid continuation byte | ('utf-8', b'\xed\xa0\x80x', 0, 1, 'invalid continuation byte')
+'���x'
+UnicodeDecodeError | 'utf-8' codec can't decode bytes in position 0-1: unexpected end of data | ('utf-8', b'\xe2\x82', 0, 2, 'unexpected end of data')
+UnicodeDecodeError | 'utf-8' codec can't decode bytes in position 0-1: invalid continuation byte | ('utf-8', b'\xe2\x82x', 0, 2, 'invalid continuation byte')
+UnicodeDecodeError | 'utf-8' codec can't decode byte 0xe2 in position 0: invalid continuation byte | ('utf-8', b'\xe2x', 0, 1, 'invalid continuation byte')
+UnicodeDecodeError | 'utf-8' codec can't decode byte 0xe2 in position 0: unexpected end of data | ('utf-8', b'\xe2', 0, 1, 'unexpected end of data')
+UnicodeDecodeError | 'utf-8' codec can't decode byte 0x80 in position 0: invalid start byte | ('utf-8', b'\x80', 0, 1, 'invalid start byte')
+UnicodeDecodeError | 'utf-8' codec can't decode bytes in position 0-2: invalid continuation byte | ('utf-8', b'\xf0\x9f\x98x', 0, 3, 'invalid continuation byte')
+'�x'
+'����x'
+'x'
+'\\xf0\\x9f\\x98x'
+'\udcf0\udc9f\udc98x'
+'\udcf0\udc9f\udc98x'
+'\\xf0\\x9f\\x98x'
+UnicodeDecodeError | 'ascii' codec can't decode byte 0xf0 in position 0: ordinal not in range(128) | ('ascii', b'\xf0\x9f\x98x', 0, 1, 'ordinal not in range(128)')
+TypeError | don't know how to handle UnicodeDecodeError in error callback | ("don't know how to handle UnicodeDecodeError in error callback",)
+LookupError | unknown error handler name 'nope' | ("unknown error handler name 'nope'",)
+'x'
+b'x'
+LookupError | unknown error handler name 'nope' | ("unknown error handler name 'nope'",)
+UnicodeEncodeError | 'ascii' codec can't encode characters in position 0-1: ordinal not in range(128) | ('ascii', 'éè', 0, 2, 'ordinal not in range(128)')
+UnicodeEncodeError | 'ascii' codec can't encode character '\xe9' in position 1: ordinal not in range(128) | ('ascii', 'aé', 1, 2, 'ordinal not in range(128)')
+UnicodeEncodeError | 'latin-1' codec can't encode character '\u1234' in position 1: ordinal not in range(256) | ('latin-1', 'aሴ', 1, 2, 'ordinal not in range(256)')
+UnicodeEncodeError | 'latin-1' codec can't encode character '\U0001f600' in position 1: ordinal not in range(256) | ('latin-1', 'a😀', 1, 2, 'ordinal not in range(256)')
+b'a&#128512;'
+b'a\\U0001f600\\xe9\\u1234'
+b'a???'
+LookupError | unknown encoding: nope | ('unknown encoding: nope',)
+LookupError | unknown encoding: nope | ('unknown encoding: nope',)
+LookupError | unknown encoding: nope | ('unknown encoding: nope',)
+TypeError | encode() argument 'encoding' must be str, not int | ("encode() argument 'encoding' must be str, not int",)
+TypeError | decode() argument 'encoding' must be str, not int | ("decode() argument 'encoding' must be str, not int",)
+TypeError | decode() argument 'errors' must be str, not int | ("decode() argument 'errors' must be str, not int",)
+TypeError | decode() argument 'encoding' must be str, not bytes | ("decode() argument 'encoding' must be str, not bytes",)
+LookupError | 'hex' is not a text encoding; use codecs.encode() to handle arbitrary codecs | ("'hex' is not a text encoding; use codecs.encode() to handle arbitrary codecs",)
+LookupError | 'hex' is not a text encoding; use codecs.decode() to handle arbitrary codecs | ("'hex' is not a text encoding; use codecs.decode() to handle arbitrary codecs",)
+LookupError | 'rot13' is not a text encoding; use codecs.encode() to handle arbitrary codecs | ("'rot13' is not a text encoding; use codecs.encode() to handle arbitrary codecs",)
+b'\xef\xbb\xbfa'
+'a'
+b"h\\xe9\\n\\u1234\\U0001f600\\\\'"
+'hé\nሴ😀\\\\q'
+UnicodeDecodeError | 'unicodeescape' codec can't decode bytes in position 0-1: truncated \xXX escape | ('unicodeescape', b'\\x', 0, 2, 'truncated \\xXX escape')
+UnicodeDecodeError | 'unicodeescape' codec can't decode bytes in position 0-3: truncated \uXXXX escape | ('unicodeescape', b'\\u12', 0, 4, 'truncated \\uXXXX escape')
+UnicodeDecodeError | 'unicodeescape' codec can't decode byte 0x5c in position 3: \ at end of string | ('unicodeescape', b'abc\\', 3, 4, '\\ at end of string')
+UnicodeDecodeError | 'unicodeescape' codec can't decode bytes in position 0-9: illegal Unicode character | ('unicodeescape', b'\\U00110000', 0, 10, 'illegal Unicode character')
+'A\x07'
+b'h\xe9\\u1234\\U0001f600\\'
+'hሴ😀\\x'
+TypeError | function takes exactly 5 arguments (1 given) | ('function takes exactly 5 arguments (1 given)',)
+"'utf-8' codec can't decode bytes in position 0-1: why"
+"UnicodeDecodeError('utf-8', b'abc', 0, 2, 'why')"
+"'utf-8' codec can't encode character '\\x61' in position 0: why"
+TypeError | argument 2 must be str, not bytes | ('argument 2 must be str, not bytes',)
+"can't translate character '\\x61' in position 0: why"
+"can't translate characters in position 0-1: why"
+TypeError | a bytes-like object is required, not 'str' | ("a bytes-like object is required, not 'str'",)
+utf-8 b'\xff' 0 1 invalid start byte ('utf-8', b'\xff', 0, 1, 'invalid start byte')
+UnicodeEncodeError 1 3 ordinal not in range(128)
+b'a<2>b'
+UnicodeDecodeError 1 2 ordinal not in range(128)
+UnicodeDecodeError 2 3 ordinal not in range(128)
+'a<1><1>b'
+UnicodeDecodeError 1 2 invalid continuation byte
+UnicodeDecodeError 2 3 invalid continuation byte
+'a<1><1>b'
+UnicodeEncodeError 1 3 ordinal not in range(256)
+b'a<2>b'
+'utf-8'
+'utf-8'
+'utf-8'
+'iso8859-1'
+'iso8859-1'
+'iso8859-1'
+'cp1252'
+'cp1252'
+'ascii'
+'ascii'
+'utf-16'
+'utf-16-le'
+'utf-16-be'
+'utf-8-sig'
+'iso8859-15'
+'iso8859-15'
+'cp437'
+'koi8-r'
+'utf-8'
+'utf-8'
+'iso8859-2'
+'cp850'
+'cp1251'
+utf-8

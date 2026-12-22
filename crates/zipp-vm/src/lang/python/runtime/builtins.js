@@ -15,6 +15,10 @@
     function defkw(name, code) { const f = builtin(name, -1, code); f.kwnames = true; B.set(name, f); }
     function method(type, name, arity, code, minArity) { type.dict.set(name, builtin(name, arity, code, minArity)); }
     function methodkw(type, name, code) { const f = builtin(name, -1, code); f.kwnames = true; type.dict.set(name, f); }
+    // Names the parameters of builtins already defined, which lets a call
+    // give them as keywords ("-": a positional-only one, "*x": keyword-only).
+    function namedParams(owner, table) { for (const name of Object.keys(table)) { const f = owner.get(name); (f.func || f).params = table[name].split(" "); } }
+    rt.namedParams = namedParams;
     function drain(iterable) {
         // Exact builtin containers/iterators skip generic iter()+fornext() dispatch.
         if (iterable !== null && typeof iterable === "object") {
@@ -55,7 +59,20 @@
         return null;
     }
     function kwget(kw, name, dflt) { if (kw === null) return dflt; const v = kw.get(name); return v === undefined ? dflt : v; }
-    function needInt(v, what) { if (isInt(v)) return asInt(v); if (v !== null && typeof v === "object" && typeof v.pyval === "bigint") return v.pyval; fail(E.TypeError, "'" + typeOf(v).name + "' object cannot be interpreted as an integer" + (what ? " (" + what + ")" : "")); }
+    // The int an argument stands for: an int, an int subclass or `__index__`.
+    function needInt(v, what) {
+        if (isInt(v)) return asInt(v);
+        if (v !== null && typeof v === "object") {
+            if (typeof v.pyval === "bigint") return v.pyval;
+            const m = v.cls === undefined ? undefined : typeMethod(v, "__index__");
+            if (m !== undefined && m !== null) {
+                const r = call(descrGet(m, v, typeOf(v)), [], null);
+                if (isInt(r) || (r !== null && typeof r === "object" && typeof r.pyval === "bigint")) return needInt(r);
+                fail(E.TypeError, "__index__ returned non-int (type " + typeOf(r).name + ")");
+            }
+        }
+        fail(E.TypeError, "'" + typeOf(v).name + "' object cannot be interpreted as an integer" + (what ? " (" + what + ")" : ""));
+    }
     function needStr(v, what) { if (typeof v === "string") return v; if (v !== null && typeof v === "object" && typeof v.pyval === "string") return v.pyval; fail(E.TypeError, (what || "argument") + " must be str, not " + typeOf(v).name); }
     function toIndex(v) { return Number(rt.indexOf(v)); }
     rt.needInt = needInt; rt.needStr = needStr; rt.kwOf = kwOf; rt.kwget = kwget;
@@ -95,7 +112,8 @@
     function dirOf(v) {
         const names = new Set();
         const t = typeOf(v);
-        for (const c of t.mro) for (const k of c.dict.keys()) names.add(k);
+        // A class lists its own attributes, not those of its metaclass.
+        if (v === null || typeof v !== "object" || !v.isType) for (const c of t.mro) for (const k of c.dict.keys()) names.add(k);
         if (v !== null && typeof v === "object" && v.dict) for (const k of v.dict.keys()) names.add(k);
         if (v !== null && typeof v === "object" && v.isType) for (const c of v.mro) for (const k of c.dict.keys()) names.add(k);
         if (v !== null && typeof v === "object" && v.cls === T.module) for (const k of v.globals.keys()) names.add(k);
@@ -132,6 +150,34 @@
         if (d.get("errno") !== undefined && d.get("errno") !== null && self.args.items.length === 2) return "[Errno " + str(d.get("errno")) + "] " + str(d.get("strerror"));
         const it = self.args.items; return it.length === 0 ? "" : it.length === 1 ? str(it[0]) : repr(self.args);
     });
+    // UnicodeEncodeError and UnicodeDecodeError(encoding, object, start, end,
+    // reason): five attributes, and the message made from them.
+    // UnicodeTranslateError has no encoding.
+    const UNICODE_ERROR_ATTRS = ["encoding", "object", "start", "end", "reason"];
+    for (const [cls, first] of [[E.UnicodeEncodeError, 0], [E.UnicodeDecodeError, 0], [E.UnicodeTranslateError, 1]]) {
+        const names = UNICODE_ERROR_ATTRS.slice(first), decoding = cls === E.UnicodeDecodeError;
+        method(cls, "__init__", -1, function (args) {
+            const self = args[0], a = args.slice(1);
+            if (a.length !== names.length) fail(E.TypeError, "function takes exactly " + names.length + " arguments (" + a.length + " given)");
+            names.forEach((name, i) => {
+                if (name === "start" || name === "end") a[i] = needInt(a[i]);
+                else if (name !== "object" || !decoding) { if (typeof rt.unbox(a[i]) !== "string") fail(E.TypeError, "argument " + (i + 1) + " must be str, not " + typeOf(a[i]).name); }
+                else if (rt.bufItems(a[i]) === undefined) fail(E.TypeError, "a bytes-like object is required, not '" + typeOf(a[i]).name + "'");
+                self.dict.set(name, a[i]);
+            });
+            self.args = tuple(a);
+            return null;
+        });
+        method(cls, "__str__", 1, function (args) {
+            const d = args[0].dict;
+            if (d.get("reason") === undefined) return "";
+            const start = Number(d.get("start")), end = Number(d.get("end")), object = d.get("object");
+            const who = first === 0 ? "'" + str(d.get("encoding")) + "' codec can't " + (decoding ? "decode" : "encode") : "can't translate";
+            const units = decoding ? rt.bufItems(object) : codepoints(rt.unbox(object)), what = decoding ? "byte" : "character";
+            const at = end === start + 1 && start < units.length ? " " + what + " " + (decoding ? "0x" + units[start].toString(16).padStart(2, "0") : "'" + charEscape(units[start].codePointAt(0)) + "'") + " in position " + start : " " + what + "s in position " + start + "-" + (end - 1);
+            return who + at + ": " + str(d.get("reason"));
+        });
+    }
     method(E.BaseException, "with_traceback", 2, function (args) { return args[0]; });
     method(E.BaseException, "add_note", 2, function (args) {
         const self = args[0], note = args[1];
@@ -540,7 +586,7 @@
     method(TypeType, "__prepare__", -1, function () { return dict(); });
     method(TypeType, "__repr__", 1, function (args) { return repr(args[0]); });
     method(TypeType, "mro", 1, function (args) { return list(args[0].mro.slice()); });
-    method(TypeType, "__subclasses__", 1, function () { return list([]); });
+    method(TypeType, "__subclasses__", 1, function (args) { const out = []; rt.liveSubclasses(args[0], (s) => { if (s.bases.includes(args[0])) out.push(s); }); return list(out); });
     method(TypeType, "__instancecheck__", 2, function (args) { return isInstance(args[1], args[0]); });
     rt.constructors.set(T.property, (args, kw) => {
         const k = kw; const get = (n, i) => { if (k && k.has(n)) return k.get(n); return args[i] === undefined ? null : args[i]; };
@@ -603,7 +649,22 @@
         }
         return neg ? -v : v;
     }
-    rt.constructors.set(T.int, (args, kw) => {
+    // A number written in a bytes-like object: ASCII text, and an error that shows the bytes.
+    function fromByteText(items, parse, message) {
+        try { return parse(rt.bytesToLatin1({ items: items.map((c) => c < 128 ? c : 0) })); }
+        catch (e) { if (e !== null && typeof e === "object" && e.cls === E.ValueError) fail(E.ValueError, message + rt.bytesRepr({ items: items })); throw e; }
+    }
+    // Builtin types whose constructors take at most `max` values and no
+    // keywords. A subclass may take more: its own __init__ gets them.
+    const plainArgs = (type, max, args, kw, cls) => {
+        if (cls !== undefined && cls !== type) return;
+        if (kw !== null && kw !== undefined && kw.size) fail(E.TypeError, type.name + "() takes no keyword arguments");
+        if (args.length > max) fail(E.TypeError, type.name + " expected at most " + max + " argument" + (max === 1 ? "" : "s") + ", got " + args.length);
+    };
+    rt.constructors.set(T.int, (args, kw, cls) => {
+        if (kw && (cls === undefined || cls === T.int)) for (const k of kw.keys()) if (k !== "base") fail(E.TypeError, "int() got an unexpected keyword argument '" + k + "'");
+        if (args.length > 2) plainArgs(T.int, 2, args, null, cls);
+        if (args.length === 0 && kw && kw.has("base")) fail(E.TypeError, "int() missing string argument");
         const k = kw; let base = 10;
         if (k && k.has("base")) base = Number(needInt(k.get("base")));
         if (args.length === 0) return 0n;
@@ -611,10 +672,11 @@
         if (base !== 0 && (base < 2 || base > 36)) fail(E.ValueError, "int() base must be >= 2 and <= 36, or 0");
         const v = typeof args[0] === "object" && args[0] !== null && typeof args[0].pyval === "string" ? args[0].pyval : args[0];
         if (typeof v === "string") return parseIntLiteral(v, base);
-        if (args.length === 2 || (k && k.has("base"))) fail(E.TypeError, "int() can't convert non-string with explicit base");
+        if ((args.length === 2 || (k && k.has("base"))) && rt.bufItems(v) === undefined) fail(E.TypeError, "int() can't convert non-string with explicit base");
         if (isInt(v)) return asInt(v);
         if (typeof v === "number") return rt.floatToInt(v);
-        if (v !== null && typeof v === "object" && v.cls === T.bytes) return parseIntLiteral(String.fromCharCode(...v.items), base);
+        const raw = rt.bufItems(v);
+        if (raw !== undefined) return fromByteText(raw, (text) => parseIntLiteral(text, base), "invalid literal for int() with base " + base + ": ");
         const m = typeMethod(v, "__int__") || typeMethod(v, "__index__") || typeMethod(v, "__trunc__");
         if (m !== undefined) return call(descrGet(m, v, typeOf(v)), [], null);
         fail(E.TypeError, "int() argument must be a string, a bytes-like object or a real number, not '" + typeOf(v).name + "'");
@@ -628,21 +690,29 @@
         if (!/^[+-]?(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:e[+-]?\d(?:_?\d)*)?$/.test(t)) fail(E.ValueError, "could not convert string to float: " + repr(s));
         return Number(t.replace(/_/g, ""));
     }
-    rt.constructors.set(T.float, (args) => {
+    rt.constructors.set(T.float, (args, kw, cls) => {
+        if (args.length > 1 || kw) plainArgs(T.float, 1, args, kw, cls);
         if (args.length === 0) return 0.0;
         const v = typeof args[0] === "object" && args[0] !== null && typeof args[0].pyval === "string" ? args[0].pyval : args[0];
         if (typeof v === "number") return v;
         if (isInt(v)) return toFloat(v);
         if (typeof v === "string") return parseFloatLiteral(v);
+        const raw = rt.bufItems(v);
+        if (raw !== undefined) return fromByteText(raw, parseFloatLiteral, "could not convert string to float: ");
         const m = typeMethod(v, "__float__");
         if (m !== undefined) return call(descrGet(m, v, typeOf(v)), [], null);
         fail(E.TypeError, "float() argument must be a string or a real number, not '" + typeOf(v).name + "'");
     });
-    rt.constructors.set(T.bool, (args) => args.length === 0 ? false : truth(args[0]));
+    rt.constructors.set(T.bool, (args, kw, cls) => { if (args.length > 1 || kw) plainArgs(T.bool, 1, args, kw, cls); return args.length === 0 ? false : truth(args[0]); });
     rt.constructors.set(T.str, (args, kw) => {
+        if (args.length === 0 && kw && kw.has("object")) args = [kw.get("object")];
         if (args.length === 0) return "";
-        if (args[0] !== null && typeof args[0] === "object" && args[0].cls === T.bytes && (args.length > 1 || (kw && kw.size))) return rt.decodeBytes(args[0], args[1] === undefined ? "utf-8" : args[1]);
-        return str(args[0]);
+        const encoding = args[1] === undefined ? kwget(kw, "encoding", undefined) : args[1], errors = args[2] === undefined ? kwget(kw, "errors", undefined) : args[2];
+        if (encoding === undefined && errors === undefined) return str(args[0]);
+        if (typeof rt.unbox(args[0]) === "string") fail(E.TypeError, "decoding str is not supported");
+        const items = rt.bufItems(args[0]);
+        if (items === undefined) fail(E.TypeError, "decoding to str: need a bytes-like object, " + typeOf(args[0]).name + " found");
+        return rt.decodeBytes(args[0].cls === T.bytes ? args[0] : rt.bytes(items), encoding === undefined ? "utf-8" : encoding, errors);
     });
     for (const t of [T.int, T.float, T.str, T.bool]) rt.allocators.set(t, null), rt.allocators.delete(t);
     method(T.int, "__index__", 1, (a) => asInt(a[0]));
@@ -672,23 +742,33 @@
     method(T.int, "conjugate", 1, (a) => asInt(a[0]));
     method(T.int, "__repr__", 1, (a) => asInt(a[0]).toString());
     method(T.int, "__hash__", 1, (a) => rt.hashInt(a[0]));
-    method(T.int, "to_bytes", -1, (a) => {
-        const kw = kwOf(a, ["length", "byteorder", "signed"]);
-        let v = asInt(a[0]); const length = Number(a[1] !== undefined ? needInt(a[1]) : kwget(kw, "length", 1n));
-        const order = a[2] !== undefined ? a[2] : kwget(kw, "byteorder", "big");
-        if (v < 0n) v += 1n << BigInt(8 * length);
-        const out = []; for (let i = 0; i < length; i++) { out.push(Number(v & 0xFFn)); v >>= 8n; }
-        if (order === "big") out.reverse();
+    // Both conversions go through hexadecimal text, so a long one stays linear.
+    const byteOrder = (order) => { if (order === undefined || order === "big") return false; if (order === "little") return true; if (typeof rt.unbox(order) !== "string") fail(E.TypeError, "byteorder must be str, not " + typeOf(order).name); if (rt.unbox(order) === "big" || rt.unbox(order) === "little") return rt.unbox(order) === "little"; fail(E.ValueError, "byteorder must be either 'little' or 'big'"); };
+    method(T.int, "to_bytes", 3, (a) => {
+        const length = a[1] === undefined ? 1 : Number(needInt(a[1])), little = byteOrder(a[2]), signed = a[3] !== undefined && truth(a[3]);
+        let v = asInt(a[0]);
+        if (length < 0) fail(E.ValueError, "length argument must be non-negative");
+        if (v < 0n && !signed) fail(E.OverflowError, "can't convert negative int to unsigned");
+        if (length > rt.MAX_ITEMS) fail(E.MemoryError, "sequence limit exceeded");
+        const bits = BigInt(8 * length);
+        // The bits of the magnitude, so that no huge power of two is made to compare with.
+        const need = (v < 0n ? -v - 1n : v).toString(16).length * 4;
+        if (need > 8 * length + 4 || (signed ? v !== 0n && BigInt.asIntN(8 * length, v) !== v : v >> bits !== 0n)) fail(E.OverflowError, "int too big to convert");
+        const text = length === 0 ? "" : BigInt.asUintN(8 * length, v).toString(16).padStart(2 * length, "0"), out = [];
+        for (let i = 0; i < length; i++) out.push(parseInt(text.slice(2 * i, 2 * i + 2), 16));
+        if (little) out.reverse();
         return rt.bytes(out);
-    });
-    T.int.dict.set("from_bytes", { cls: T.classmethod, func: builtin("from_bytes", -1, (a) => {
-        const kw = kwOf(a, ["byteorder", "signed"]);
-        const b = a[1].items.slice(); const order = a[2] !== undefined ? a[2] : kwget(kw, "byteorder", "big");
-        if (order === "little") b.reverse();
-        let v = 0n; for (const x of b) v = (v << 8n) | BigInt(x);
-        if (truth(kwget(kw, "signed", false)) && b.length && (b[0] & 0x80)) v -= 1n << BigInt(8 * b.length);
-        return v;
-    }) });
+    }, 1);
+    T.int.dict.set("from_bytes", { cls: T.classmethod, func: builtin("from_bytes", 3, (a) => {
+        const little = byteOrder(a[2]), signed = a[3] !== undefined && truth(a[3]);
+        if (typeof rt.unbox(a[1]) === "string" || (rt.bufItems(a[1]) === undefined && !rt.isIterable(a[1]))) fail(E.TypeError, "cannot convert '" + typeOf(a[1]).name + "' object to bytes");
+        const b = bytesFrom([a[1]], null, "bytes");
+        if (little) b.reverse();
+        let v = b.length === 0 ? 0n : BigInt("0x" + rt.bytesHex(b));
+        if (signed && b.length && (b[0] & 0x80)) v = BigInt.asIntN(8 * b.length, v);
+        return a[0] === T.int ? v : call(a[0], [v], null);
+    }, 2) });
+    namedParams(T.int.dict, { to_bytes: "self length byteorder *signed", from_bytes: "cls bytes byteorder *signed" });
     method(T.float, "is_integer", 1, (a) => Number.isInteger(a[0]));
     method(T.float, "__int__", 1, (a) => BigInt(Math.trunc(a[0])));
     method(T.float, "__float__", 1, (a) => a[0]);
@@ -783,7 +863,16 @@
     method(S, "upper", 1, (a) => strSelf(a).toUpperCase());
     method(S, "lower", 1, (a) => strSelf(a).toLowerCase());
     method(S, "casefold", 1, (a) => strSelf(a).toLowerCase().replace(/ß/g, "ss").replace(/ſ/g, "s").replace(/ﬁ/g, "fi").replace(/ﬂ/g, "fl"));
-    method(S, "swapcase", 1, (a) => Array.from(strSelf(a), (c) => c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase()).join(""));
+    // Lower case one character at a time: a capital sigma takes the form its
+    // place in the whole string gives it (U+03C2 at the end of a word).
+    const lowerAt = (s, ch, i) => ch !== "\u03a3" ? ch.toLowerCase()
+        : /\p{Cased}\p{Case_Ignorable}*$/u.test(s.slice(0, i)) && !/^\p{Case_Ignorable}*\p{Cased}/u.test(s.slice(i + 1)) ? "\u03c2" : "\u03c3";
+    method(S, "swapcase", 1, (a) => {
+        const s = strSelf(a);
+        let out = "", i = 0;
+        for (const c of s) { out += c !== c.toUpperCase() ? c.toUpperCase() : lowerAt(s, c, i); i += c.length; }
+        return out;
+    });
     // Titlecase mappings that differ from uppercase (Unicode's Lt digraphs,
     // SpecialCasing titlecase forms, and Georgian, whose letters titlecase to
     // themselves); everything else titlecases like toUpperCase.
@@ -798,12 +887,20 @@
         return (cp >= 0x10d0 && cp <= 0x10fa) || (cp >= 0x10fd && cp <= 0x10ff) ? ch : ch.toUpperCase();
     }
     const CASED_CHAR = /^[\p{Lowercase}\p{Uppercase}\p{Lt}]$/u;
-    method(S, "capitalize", 1, (a) => { const s = strSelf(a); if (!s.length) return s; const cps = codepoints(s); return titleChar(cps[0]) + cps.slice(1).join("").toLowerCase(); });
+    method(S, "capitalize", 1, (a) => {
+        const s = strSelf(a);
+        if (!s.length) return s;
+        const first = codepoints(s)[0], rest = s.slice(first.length);
+        if (!rest.includes("\u03a3")) return titleChar(first) + rest.toLowerCase();
+        let out = titleChar(first), i = first.length;
+        for (const c of rest) { out += lowerAt(s, c, i); i += c.length; }
+        return out;
+    });
     method(S, "title", 1, (a) => {
         const s = strSelf(a);
         if (/^[\x00-\x7f]*$/.test(s)) return s.replace(/[A-Za-z]+/g, (w) => w[0].toUpperCase() + w.slice(1).toLowerCase());
-        let out = "", prevCased = false;
-        for (const ch of s) { out += prevCased ? ch.toLowerCase() : titleChar(ch); prevCased = CASED_CHAR.test(ch); }
+        let out = "", prevCased = false, i = 0;
+        for (const ch of s) { out += prevCased ? lowerAt(s, ch, i) : titleChar(ch); prevCased = CASED_CHAR.test(ch); i += ch.length; }
         return out;
     });
     // Python's whitespace (`rt.PY_WS`): one character of it, a run of it, a
@@ -830,11 +927,9 @@
     method(S, "strip", 2, (a) => stripChars(strSelf(a), a[1], 0), 1);
     method(S, "lstrip", 2, (a) => stripChars(strSelf(a), a[1], -1), 1);
     method(S, "rstrip", 2, (a) => stripChars(strSelf(a), a[1], 1), 1);
-    // sep and maxsplit may also come as keywords.
-    methodkw(S, "split", (a) => {
-        const kw = kwOf(a, ["sep", "maxsplit"]);
-        const s = strSelf(a); const sep = a[1] !== undefined ? a[1] : kwget(kw, "sep", null);
-        let maxsplit = Number(needInt(a[2] !== undefined ? a[2] : kwget(kw, "maxsplit", -1n)));
+    method(S, "split", 3, (a) => {
+        const s = strSelf(a), sep = a[1] === undefined ? null : a[1];
+        const maxsplit = a[2] === undefined ? -1 : Number(needInt(a[2]));
         if (sep === null) {
             const parts = s.split(WS_RUN).filter((x) => x.length);
             if (maxsplit < 0 || parts.length <= maxsplit) return list(parts);
@@ -850,11 +945,10 @@
         const parts = s.split(sep);
         if (maxsplit >= 0 && parts.length > maxsplit + 1) { const head = parts.slice(0, maxsplit); head.push(parts.slice(maxsplit).join(sep)); return list(head); }
         return list(parts);
-    });
-    methodkw(S, "rsplit", (a) => {
-        const kw = kwOf(a, ["sep", "maxsplit"]);
-        const s = strSelf(a); const sep = a[1] !== undefined ? a[1] : kwget(kw, "sep", null);
-        const maxsplit = Number(needInt(a[2] !== undefined ? a[2] : kwget(kw, "maxsplit", -1n)));
+    }, 1);
+    method(S, "rsplit", 3, (a) => {
+        const s = strSelf(a), sep = a[1] === undefined ? null : a[1];
+        const maxsplit = a[2] === undefined ? -1 : Number(needInt(a[2]));
         if (sep === null) {
             const parts = s.split(WS_RUN).filter((x) => x.length);
             if (maxsplit < 0 || parts.length <= maxsplit) return list(parts);
@@ -865,10 +959,14 @@
             if (rest.length) out.unshift(rest);
             return list(out);
         }
-        const parts = s.split(needStr(sep));
-        if (maxsplit >= 0 && parts.length > maxsplit + 1) { const tail = parts.slice(parts.length - maxsplit); tail.unshift(parts.slice(0, parts.length - maxsplit).join(sep)); return list(tail); }
-        return list(parts);
-    });
+        if (needStr(sep) === "") fail(E.ValueError, "empty separator");
+        // Found from the right: 'aaa'.rsplit('aa') is ['a', ''].
+        const parts = [];
+        let end = s.length;
+        while (parts.length !== maxsplit) { const at = end < sep.length ? -1 : s.lastIndexOf(sep, end - sep.length); if (at < 0) break; parts.push(s.slice(at + sep.length, end)); end = at; }
+        parts.push(s.slice(0, end));
+        return list(parts.reverse());
+    }, 1);
     // Every line boundary str.splitlines recognizes.
     method(S, "splitlines", 2, (a) => { const keep = a[1] !== undefined && truth(a[1]); const s = strSelf(a); const out = []; const re = /([^\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]*)(\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]|$)/g; let m; while ((m = re.exec(s)) !== null && (m[1].length || m[2].length)) { out.push(keep ? m[1] + m[2] : m[1]); if (m[2] === "") break; } return list(out); }, 1);
     method(S, "join", 2, (a) => { const parts = drain(a[1]); for (let i = 0; i < parts.length; i++) if (typeof parts[i] !== "string") { const u = rt.unbox(parts[i]); if (typeof u !== "string") fail(E.TypeError, "sequence item " + i + ": expected str instance, " + typeOf(parts[i]).name + " found"); parts[i] = u; } return rt.checkedText(parts.join(strSelf(a))); });
@@ -1135,13 +1233,14 @@
     method(S, "zfill", 2, (a) => { const s = strSelf(a); const width = Number(needInt(a[1])); const n = rt.strLen(s); if (n >= width) return s; const sign = s[0] === "-" || s[0] === "+" ? s[0] : ""; return sign + "0".repeat(width - n) + s.slice(sign.length); });
     method(S, "partition", 2, (a) => { const s = strSelf(a), sep = needStr(a[1]); const i = s.indexOf(sep); return i < 0 ? tuple([s, "", ""]) : tuple([s.slice(0, i), sep, s.slice(i + sep.length)]); });
     method(S, "rpartition", 2, (a) => { const s = strSelf(a), sep = needStr(a[1]); const i = s.lastIndexOf(sep); return i < 0 ? tuple(["", "", s]) : tuple([s.slice(0, i), sep, s.slice(i + sep.length)]); });
-    method(S, "encode", -1, (a) => { const kw = kwOf(a, ["encoding", "errors"]); return rt.encodeStr(strSelf(a), a[1] === undefined ? kwget(kw, "encoding", "utf-8") : a[1], a[2] === undefined ? kwget(kw, "errors", "strict") : a[2]); });
+    method(S, "encode", 3, (a) => rt.encodeStr(strSelf(a), a[1] === undefined ? "utf-8" : a[1], a[2] === undefined ? "strict" : a[2]), 1);
     method(S, "format", -1, (a) => { const kw = kwOf(a, null) === null ? null : null; return rt.strFormat(strSelf(a), a.slice(1), a.kwmap || null); });
     S.dict.get("format").kwnames = true;
     S.dict.set("format", builtin("format", -1, (a) => { const last = a[a.length - 1]; let kw = null; if (last instanceof Map) { kw = last; a.pop(); } return rt.strFormat(strSelf(a), a.slice(1), kw); }));
     S.dict.get("format").kwnames = true;
     method(S, "format_map", 2, (a) => rt.strFormat(strSelf(a), [], rt.mapFromDict(rt.asDict(a[1]))));
     method(S, "expandtabs", 2, (a) => { const size = a[1] === undefined ? 8 : Number(needInt(a[1])); let out = "", col = 0; for (const ch of strSelf(a)) { if (ch === "\t") { const n = size > 0 ? size - (col % size) : 0; out += " ".repeat(n); col += n; } else { out += ch; col = ch === "\n" || ch === "\r" ? 0 : col + 1; } } return out; }, 1);
+    namedParams(S.dict, { encode: "self encoding errors", split: "self sep maxsplit", rsplit: "self sep maxsplit", splitlines: "self keepends", expandtabs: "self tabsize", replace: "self - - count" });
     method(S, "removeprefix", 2, (a) => { const s = strSelf(a), p = needStr(a[1]); return s.startsWith(p) ? s.slice(p.length) : s; });
     method(S, "removesuffix", 2, (a) => { const s = strSelf(a), p = needStr(a[1]); return p.length && s.endsWith(p) ? s.slice(0, s.length - p.length) : s; });
     S.dict.set("maketrans", { cls: T.staticmethod, func: builtin("maketrans", 3, (a) => {
@@ -1188,56 +1287,359 @@
         if (!Number.isFinite(r)) fail(E.OverflowError, "hexadecimal value too large to represent as a float");
         return m[1] === "-" ? -r : r;
     };
-    rt.encodeStr = function (s, encoding, errors) {
-        const enc = String(encoding).toLowerCase().replace("-", "");
-        const out = [];
-        if (enc === "ascii" || enc === "latin1" || enc === "latin_1" || enc === "iso88591") {
-            const limit = enc === "ascii" ? 127 : 255;
-            let pos = 0;
-            for (const ch of s) {
-                const cp = ch.codePointAt(0);
-                if (cp > limit) {
-                    switch (errors === undefined ? "strict" : errors) {
-                        case "ignore": break;
-                        case "replace": out.push(63); break;
-                        case "backslashreplace": for (const c of (cp > 0xffff ? "\\U" + cp.toString(16).padStart(8, "0") : cp > 0xff ? "\\u" + cp.toString(16).padStart(4, "0") : "\\x" + cp.toString(16).padStart(2, "0"))) out.push(c.charCodeAt(0)); break;
-                        case "xmlcharrefreplace": for (const c of "&#" + cp + ";") out.push(c.charCodeAt(0)); break;
-                        default: fail(E.UnicodeEncodeError, "'" + encoding + "' codec can't encode character " + rt.quoteStr(ch) + " in position " + pos + ": ordinal not in range(" + (limit + 1) + ")");
-                    }
-                }
-                else out.push(cp);
-                pos++;
-            }
-            return rt.bytes(out);
+    // ---- text encodings ------------------------------------------------------------------------------------------
+    // What str.encode, bytes.decode, text files and the codecs module share.
+    // A name is matched as CPython does: case folded, with every run of other
+    // characters taken as one underscore. The names are codecs.lookup()'s.
+    const CODEC_NAMES = "utf-8:utf_8 utf8 u8 utf utf8_ucs2 utf8_ucs4 cp65001;utf-8-sig:utf_8_sig;utf-16:utf_16 utf16 u16;"
+        + "utf-16-le:utf_16_le utf_16le unicodelittleunmarked;utf-16-be:utf_16_be utf_16be unicodebigunmarked;utf-32:utf_32 utf32 u32;"
+        + "utf-32-le:utf_32_le utf_32le;utf-32-be:utf_32_be utf_32be;"
+        + "ascii:ascii 646 ansi_x3.4_1968 ansi_x3_4_1968 ansi_x3.4_1986 cp367 csascii ibm367 iso646_us iso_646.irv_1991 iso_ir_6 us us_ascii;"
+        + "iso8859-1:latin_1 latin1 latin l1 8859 cp819 csisolatin1 ibm819 iso8859 iso8859_1 iso_8859_1 iso_8859_1_1987 iso_ir_100;"
+        + "cp1252:cp1252 1252 windows_1252;cp1250:cp1250 1250 windows_1250;cp1251:cp1251 1251 windows_1251;cp437:cp437 437 cspc8codepage437 ibm437;"
+        + "cp850:cp850 850 cspc850multilingual ibm850;koi8-r:koi8_r cskoi8r;"
+        + "iso8859-2:iso8859_2 iso_8859_2 iso_8859_2_1987 iso_ir_101 l2 latin2 csisolatin2;iso8859-15:iso8859_15 iso_8859_15 l9 latin9;"
+        + "unicode_escape:unicode_escape unicodeescape;raw_unicode_escape:raw_unicode_escape rawunicodeescape;"
+        // Codecs that are not text encodings: only codecs.encode/decode take them.
+        + "hex:hex hex_codec;base64:base64 base64_codec base_64;rot13:rot13 rot_13;zlib:zlib zlib_codec zip;"
+        + "bz2:bz2 bz2_codec;quopri:quopri quopri_codec quoted_printable quotedprintable;uu:uu uu_codec";
+    // Bytes 128-255 of the single-byte codecs; U+FFFE marks an unassigned one.
+    const CHARMAPS = {
+        "cp1252": "€\ufffe‚ƒ„…†‡ˆ‰Š‹Œ\ufffeŽ\ufffe\ufffe‘’“”•–—˜™š›œ\ufffežŸ\u00a0¡¢£¤¥¦§¨©ª«¬\u00ad®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ",
+        "cp1250": "€\ufffe‚\ufffe„…†‡\ufffe‰Š‹ŚŤŽŹ\ufffe‘’“”•–—\ufffe™š›śťžź\u00a0ˇ˘Ł¤Ą¦§¨©Ş«¬\u00ad®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙",
+        "cp1251": "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\ufffe™љ›њќћџ\u00a0ЎўЈ¤Ґ¦§Ё©Є«¬\u00ad®Ї°±Ііґµ¶·ё№є»јЅѕїАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя",
+        "cp437": "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0",
+        "cp850": "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ðÐÊËÈıÍÎÏ┘┌█▄¦Ì▀ÓßÔÒõÕµþÞÚÛÙýÝ¯´\u00ad±‗¾¶§÷¸°¨·¹³²■\u00a0",
+        "koi8-r": "─│┌┐└┘├┤┬┴┼▀▄█▌▐░▒▓⌠■∙√≈≤≥\u00a0⌡°²·÷═║╒ё╓╔╕╖╗╘╙╚╛╜╝╞╟╠╡Ё╢╣╤╥╦╧╨╩╪╫╬©юабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ",
+        "iso8859-2": "\u0080\u0081\u0082\u0083\u0084\u0085\u0086\u0087\u0088\u0089\u008a\u008b\u008c\u008d\u008e\u008f\u0090\u0091\u0092\u0093\u0094\u0095\u0096\u0097\u0098\u0099\u009a\u009b\u009c\u009d\u009e\u009f\u00a0Ą˘Ł¤ĽŚ§¨ŠŞŤŹ\u00adŽŻ°ą˛ł´ľśˇ¸šşťź˝žżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙",
+        "iso8859-15": "\u0080\u0081\u0082\u0083\u0084\u0085\u0086\u0087\u0088\u0089\u008a\u008b\u008c\u008d\u008e\u008f\u0090\u0091\u0092\u0093\u0094\u0095\u0096\u0097\u0098\u0099\u009a\u009b\u009c\u009d\u009e\u009f\u00a0¡¢£€¥Š§š©ª«¬\u00ad®¯°±²³Žµ¶·ž¹º»ŒœŸ¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ",
+    };
+    let codecNames = null;
+    const codecOf = (encoding) => {
+        if (codecNames === null) {
+            codecNames = new Map();
+            for (const entry of CODEC_NAMES.split(";")) { const [name, all] = entry.split(":"); for (const alias of all.split(" ")) codecNames.set(alias, name); }
         }
-        for (const ch of s) { let cp = ch.codePointAt(0); if (cp < 0x80) out.push(cp); else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 63)); else if (cp < 0x10000) out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)); else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)); }
+        return codecNames.get(encoding.toLowerCase().replace(/[^a-z0-9.]+/g, "_").replace(/^_|_$/g, ""));
+    };
+    const NOT_TEXT = ["hex", "base64", "rot13", "zlib", "bz2", "quopri", "uu"];
+    // Codecs and error handlers a program registered through codecs.
+    const codecHooks = rt.codecHooks = { search: null, errors: new Map(), nameOf: codecOf };
+    function unicodeError(cls, codec, object, start, end, reason) {
+        const args = [codec, object, BigInt(start), BigInt(end), reason], e = rt.makeExc(cls, args);
+        UNICODE_ERROR_ATTRS.forEach((name, i) => e.dict.set(name, args[i]));
+        return e;
+    }
+    // A codec this file does not have: one the program registered, or an error.
+    function otherCodec(which, value, encoding, errors, codec) {
+        if (codec === undefined && codecHooks.search !== null) {
+            const info = call(codecHooks.search, [encoding], null);
+            if (info !== null) {
+                const r = call(rt.getattr(info, which), [value, errors], null), out = r.items[0];
+                if (which === "encode" ? rt.bufItems(out) === undefined : typeof out !== "string") fail(E.TypeError, "'" + encoding + "' " + which + "r returned '" + typeOf(out).name + "' instead of '" + (which === "encode" ? "bytes" : "str") + "'; use codecs." + which + "() to " + which + " to arbitrary types");
+                return out;
+            }
+        }
+        if (codec !== undefined) fail(E.LookupError, "'" + encoding + "' is not a text encoding; use codecs." + which + "() to handle arbitrary codecs");
+        fail(E.LookupError, "unknown encoding: " + encoding);
+    }
+    function codecArgs(which, encoding, errors) {
+        if (typeof encoding !== "string") encoding = codecArg(which, "encoding", encoding);
+        if (typeof errors !== "string") errors = codecArg(which, "errors", errors);
+        return [encoding, errors];
+    }
+    function codecArg(which, name, v) {
+        const u = rt.unbox(v);
+        if (typeof u !== "string") fail(E.TypeError, which + "() argument '" + name + "' must be str, not " + (v === null ? "None" : typeOf(v).name));
+        return u;
+    }
+    // The answer of a registered error handler: its replacement and the
+    // position it says to go on from.
+    function customFix(errors, exc, size) {
+        const h = codecHooks.errors.get(errors);
+        if (h === undefined) fail(E.LookupError, "unknown error handler name '" + errors + "'");
+        const what = exc.cls === E.UnicodeEncodeError ? "encoding error handler must return (str/bytes, int) tuple" : "decoding error handler must return (str, int) tuple";
+        const r = call(h, [exc], null);
+        if (r === null || typeof r !== "object" || r.cls !== T.tuple || r.items.length !== 2 || !isInt(r.items[1])) fail(E.TypeError, what);
+        const rep = r.items[0], bytes = typeof rep === "string" ? undefined : rt.bufItems(rep);
+        if (typeof rep !== "string" && (bytes === undefined || exc.cls === E.UnicodeDecodeError)) fail(E.TypeError, what);
+        let next = Number(asInt(r.items[1]));
+        if (next < 0) next += size;
+        if (next < 0 || next > size) fail(E.IndexError, "position " + Number(asInt(r.items[1])) + " from error handler out of bounds");
+        return [bytes === undefined ? rep : bytes, next];
+    }
+    const hexPad = (n, width) => n.toString(16).padStart(width, "0");
+    const charEscape = (cp) => cp > 0xffff ? "\\U" + hexPad(cp, 8) : cp > 0xff ? "\\u" + hexPad(cp, 4) : "\\x" + hexPad(cp, 2);
+    const isSurrogate = (cp) => cp >= 0xd800 && cp < 0xe000;
+    const putWide = (cp, out, size, big) => { for (let k = 0; k < size; k++) out.push((cp >>> (8 * (big ? size - 1 - k : k))) & 255); };
+    // Each codec's `put(cp, out)` appends one character's bytes, or answers
+    // false for a character it has no form for.
+    const putUtf8 = (cp, out) => {
+        if (cp < 0x80) out.push(cp);
+        else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 63));
+        else if (cp < 0x10000) { if (isSurrogate(cp)) return false; out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)); }
+        else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+        return true;
+    };
+    const putUtf16 = (big) => (cp, out) => {
+        if (isSurrogate(cp)) return false;
+        if (cp > 0xffff) { cp -= 0x10000; putWide(0xd800 + (cp >> 10), out, 2, big); putWide(0xdc00 + (cp & 0x3ff), out, 2, big); }
+        else putWide(cp, out, 2, big);
+        return true;
+    };
+    const putUtf32 = (big) => (cp, out) => { if (isSurrogate(cp)) return false; putWide(cp, out, 4, big); return true; };
+    const putBelow = (limit) => (cp, out) => { if (cp >= limit) return false; out.push(cp); return true; };
+    const charmapIndex = new Map();
+    const putCharmap = (codec) => {
+        let index = charmapIndex.get(codec);
+        if (index === undefined) {
+            index = new Map();
+            for (let i = 0; i < 128; i++) if (CHARMAPS[codec][i] !== "\ufffe") index.set(CHARMAPS[codec].charCodeAt(i), 128 + i);
+            charmapIndex.set(codec, index);
+        }
+        return (cp, out) => { if (cp < 128) { out.push(cp); return true; } const b = index.get(cp); if (b === undefined) return false; out.push(b); return true; };
+    };
+    const putText = (out, s) => { for (let i = 0; i < s.length; i++) out.push(s.charCodeAt(i)); };
+    const putEscape = (raw) => (cp, out) => {
+        if (raw) { if (cp < 256) out.push(cp); else putText(out, charEscape(cp)); }
+        else if (cp === 92) out.push(92, 92); else if (cp === 10) out.push(92, 110); else if (cp === 13) out.push(92, 114); else if (cp === 9) out.push(92, 116);
+        else if (cp >= 32 && cp < 127) out.push(cp); else putText(out, charEscape(cp));
+        return true;
+    };
+    // The bytes a codec opens with, its `put`, and the name and reason its errors give.
+    function encoderOf(codec) {
+        switch (codec) {
+            case "utf-8": return [[], putUtf8, codec, "surrogates not allowed"];
+            case "utf-8-sig": return [[0xef, 0xbb, 0xbf], putUtf8, "utf-8", "surrogates not allowed"];
+            case "utf-16": return [[0xff, 0xfe], putUtf16(false), codec, "surrogates not allowed"];
+            case "utf-16-le": case "utf-16-be": return [[], putUtf16(codec === "utf-16-be"), codec, "surrogates not allowed"];
+            case "utf-32": return [[0xff, 0xfe, 0, 0], putUtf32(false), codec, "surrogates not allowed"];
+            case "utf-32-le": case "utf-32-be": return [[], putUtf32(codec === "utf-32-be"), codec, "surrogates not allowed"];
+            case "ascii": return [[], putBelow(128), codec, "ordinal not in range(128)"];
+            case "iso8859-1": return [[], putBelow(256), "latin-1", "ordinal not in range(256)"];
+            case "unicode_escape": case "raw_unicode_escape": return [[], putEscape(codec === "raw_unicode_escape"), codec, ""];
+        }
+        return [[], putCharmap(codec), "charmap", "character maps to <undefined>"];
+    }
+    // Encodes cps[start:end], which `put` refused: the bytes go to `out`, and
+    // the answer is the position to go on from.
+    function encodeFix(errors, codec, s, cps, start, end, reason, put, out) {
+        let rep = "", next = end;
+        switch (errors) {
+            case "ignore": return end;
+            case "replace": rep = "?".repeat(end - start); break;
+            case "backslashreplace": for (let i = start; i < end; i++) rep += charEscape(cps[i]); break;
+            case "xmlcharrefreplace": for (let i = start; i < end; i++) rep += "&#" + cps[i] + ";"; break;
+            case "surrogateescape": case "surrogatepass": {
+                const escape = errors === "surrogateescape", unit = codec.startsWith("utf-") ? codec.slice(4) : "";
+                for (let i = start; i < end; i++) {
+                    const cp = cps[i];
+                    if (escape ? cp < 0xdc80 || cp > 0xdcff || (unit !== "8" && unit !== "") : !isSurrogate(cp) || unit === "") throw unicodeError(E.UnicodeEncodeError, codec, s, i, end, reason);
+                    if (escape) out.push(cp - 0xdc00);
+                    else if (unit === "8") out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+                    else putWide(cp, out, unit.startsWith("16") ? 2 : 4, unit.endsWith("be"));
+                }
+                return end;
+            }
+            case "namereplace": fail(E.NotImplementedError, "the 'namereplace' error handler needs the Unicode character names, which are not included");
+            default: {
+                const exc = unicodeError(E.UnicodeEncodeError, codec, s, start, end, reason);
+                if (errors === "strict") throw exc;
+                [rep, next] = customFix(errors, exc, cps.length);
+            }
+        }
+        if (typeof rep !== "string") { for (const b of rep) out.push(b); return next; }
+        for (const ch of rep) if (!put(ch.codePointAt(0), out)) throw unicodeError(E.UnicodeEncodeError, codec, s, start, end, reason);
+        return next;
+    }
+    rt.encodeStr = function (s, encoding, errors) {
+        if (errors === undefined) errors = "strict";
+        if (typeof encoding !== "string" || typeof errors !== "string") [encoding, errors] = codecArgs("encode", encoding, errors);
+        const codec = encoding === "utf-8" ? encoding : codecOf(encoding);
+        if (codec === undefined || NOT_TEXT.includes(codec)) return otherCodec("encode", s, encoding, errors, codec);
+        const out = [], n = s.length;
+        let i = 0;
+        if (codec === "utf-8") {
+            for (; i < n; i++) {
+                const c = s.charCodeAt(i);
+                if (c < 0x80) out.push(c);
+                else if (c < 0x800) out.push(0xC0 | (c >> 6), 0x80 | (c & 63));
+                else if (c < 0xd800 || c > 0xdfff) out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+                else {
+                    const cp = s.codePointAt(i);
+                    if (cp < 0x10000) break;
+                    putUtf8(cp, out); i++;
+                }
+            }
+            if (i === n) return rt.bytes(out);
+            out.length = 0; i = 0;
+        } else if (CHARMAPS[codec] !== undefined || codec === "ascii" || codec === "iso8859-1") {
+            // ASCII text is the same bytes in these.
+            for (; i < n; i++) { const c = s.charCodeAt(i); if (c > 127) break; out.push(c); }
+            if (i === n) return rt.bytes(out);
+        }
+        const [mark, put, shown, reason] = encoderOf(codec);
+        for (const b of mark) out.push(b);
+        // Characters go one by one until one has no form in the codec; it is
+        // then handled together with those like it that follow.
+        const cps = [];
+        for (const ch of s) cps.push(ch.codePointAt(0));
+        const runs = !shown.startsWith("utf-16") && !shown.startsWith("utf-32");
+        while (i < cps.length) {
+            if (put(cps[i], out)) { i++; continue; }
+            let end = i + 1;
+            if (runs) for (const spare = []; end < cps.length && !put(cps[end], spare);) end++;
+            i = encodeFix(errors, shown, s, cps, i, end, reason, put, out);
+        }
         return rt.bytes(out);
     };
     let DECODE_NATIVE = null;
     try { DECODE_NATIVE = typeof __zipp_py_decode === "function" ? __zipp_py_decode : null; } catch (e) { DECODE_NATIVE = null; }
+    // Decodes items[start:end], which the codec refused: the text and the
+    // position to go on from.
+    function decodeFix(errors, codec, b, start, end, reason) {
+        const items = b.items;
+        const exc = () => unicodeError(E.UnicodeDecodeError, codec, b.cls === undefined ? rt.bytes(rt.bytesFromU8(items)) : b, start, end, reason);
+        switch (errors) {
+            case "strict": throw exc();
+            case "ignore": return ["", end];
+            case "replace": return ["\ufffd", end];
+            case "backslashreplace": { let out = ""; for (let i = start; i < end; i++) out += "\\x" + hexPad(items[i], 2); return [out, end]; }
+            case "xmlcharrefreplace": case "namereplace": fail(E.TypeError, "don't know how to handle UnicodeDecodeError in error callback");
+            case "surrogateescape": {
+                let out = "", i = start;
+                for (; i < end && i < start + 4 && items[i] >= 128; i++) out += String.fromCharCode(0xdc00 + items[i]);
+                if (i === start) throw exc();
+                return [out, i];
+            }
+            case "surrogatepass": {
+                const size = codec === "utf-8" ? 3 : codec.startsWith("utf-16") ? 2 : codec.startsWith("utf-32") ? 4 : 0, u = items.slice(start, start + size);
+                if (size === 0 || u.length < size) throw exc();
+                if (size !== 3 && codec.endsWith("le")) u.reverse();
+                let cp = 0;
+                if (size === 3) { if (u[0] === 0xed && (u[1] & 0xc0) === 0x80 && (u[2] & 0xc0) === 0x80) cp = ((u[0] & 15) << 12) | ((u[1] & 63) << 6) | (u[2] & 63); }
+                else for (const x of u) cp = cp * 256 + x;
+                if (!isSurrogate(cp)) throw exc();
+                return [String.fromCharCode(cp), start + size];
+            }
+        }
+        return customFix(errors, exc(), items.length);
+    }
+    // One UTF-8 sequence at i, as [code point, its end], or
+    // [-1, the end of the ill-formed part, why].
+    function utf8At(items, i) {
+        const c = items[i], n = items.length;
+        if (c < 0x80) return [c, i + 1];
+        const size = c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
+        if (size === 0) return [-1, i + 1, "invalid start byte"];
+        let cp = c & (0x7f >> size);
+        for (let k = 1; k < size; k++) {
+            if (i + k >= n) return [-1, n, "unexpected end of data"];
+            const x = items[i + k];
+            // The second byte's range rules out overlong forms, surrogates and what is past U+10FFFF.
+            const low = k > 1 ? 0x80 : c === 0xE0 ? 0xA0 : c === 0xF0 ? 0x90 : 0x80, high = k > 1 ? 0xBF : c === 0xED ? 0x9F : c === 0xF4 ? 0x8F : 0xBF;
+            if (x < low || x > high) return [-1, i + k, "invalid continuation byte"];
+            cp = (cp << 6) | (x & 63);
+        }
+        return [cp, i + size];
+    }
+    function utf16At(big) {
+        const unit = (items, i) => big ? (items[i] << 8) | items[i + 1] : items[i] | (items[i + 1] << 8);
+        return (items, i) => {
+            const n = items.length;
+            if (n - i < 2) return [-1, n, "truncated data"];
+            const u = unit(items, i);
+            if (!isSurrogate(u)) return [u, i + 2];
+            if (u >= 0xdc00) return [-1, i + 2, "illegal encoding"];
+            if (n - i < 4) return [-1, n, "unexpected end of data"];
+            const low = unit(items, i + 2);
+            return low >= 0xdc00 && low < 0xe000 ? [0x10000 + ((u - 0xd800) << 10) + (low - 0xdc00), i + 4] : [-1, i + 2, "illegal UTF-16 surrogate"];
+        };
+    }
+    const utf32At = (big) => (items, i) => {
+        const n = items.length;
+        if (n - i < 4) return [-1, n, "truncated data"];
+        let cp = 0;
+        for (let k = 0; k < 4; k++) cp = cp * 256 + items[i + (big ? k : 3 - k)];
+        if (cp > 0x10ffff) return [-1, i + 4, "code point not in range(0x110000)"];
+        return isSurrogate(cp) ? [-1, i + 4, "code point in surrogate code point range(0xd800, 0xe000)"] : [cp, i + 4];
+    };
+    const ESCAPED = new Map([[10, ""], [92, "\\"], [39, "'"], [34, "\""], [98, "\b"], [102, "\f"], [116, "\t"], [110, "\n"], [114, "\r"], [118, "\x0b"], [97, "\x07"]]);
+    // A backslash escape of the (raw) unicode_escape codecs; text comes back as a string.
+    const escapeAt = (raw) => (items, i) => {
+        const c = items[i], n = items.length;
+        if (c !== 92) return [c, i + 1];
+        if (i + 1 >= n) return raw ? [c, i + 1] : [-1, n, "\\ at end of string"];
+        const e = items[i + 1], digits = e === 120 && !raw ? 2 : e === 117 ? 4 : e === 85 ? 8 : 0;
+        if (digits > 0) {
+            let cp = 0, k = i + 2;
+            for (; k < i + 2 + digits && k < n; k++) { const d = parseInt(String.fromCharCode(items[k]), 16); if (d !== d) break; cp = cp * 16 + d; }
+            if (k < i + 2 + digits) return [-1, k, "truncated " + (digits === 2 ? "\\xXX" : digits === 4 ? "\\uXXXX" : "\\UXXXXXXXX") + " escape"];
+            return cp > 0x10ffff ? [-1, k, raw ? "\\Uxxxxxxxx out of range" : "illegal Unicode character"] : [cp, k];
+        }
+        if (raw) return [c, i + 1];
+        if (e >= 48 && e < 56) {
+            let cp = 0, k = i + 1;
+            for (; k < i + 4 && k < n && items[k] >= 48 && items[k] < 56; k++) cp = cp * 8 + items[k] - 48;
+            return [cp, k];
+        }
+        if (e === 78) return [-1, i + 2, "unknown Unicode character name"];
+        const text = ESCAPED.get(e);
+        return text === undefined ? [c, i + 1] : [text, i + 2];
+    };
+    // A codec's `at(items, i)`, the first byte to decode, and the name its errors give.
+    function decoderOf(codec, items) {
+        const marked = (...mark) => mark.every((x, i) => items[i] === x);
+        switch (codec) {
+            case "utf-8": return [utf8At, 0, codec];
+            case "utf-8-sig": return [utf8At, marked(0xef, 0xbb, 0xbf) ? 3 : 0, "utf-8"];
+            case "utf-16": { const big = marked(0xfe, 0xff); return [utf16At(big), big || marked(0xff, 0xfe) ? 2 : 0, big ? "utf-16-be" : "utf-16-le"]; }
+            case "utf-16-le": case "utf-16-be": return [utf16At(codec === "utf-16-be"), 0, codec];
+            case "utf-32": { const big = marked(0, 0, 0xfe, 0xff); return [utf32At(big), big || marked(0xff, 0xfe, 0, 0) ? 4 : 0, big ? "utf-32-be" : "utf-32-le"]; }
+            case "utf-32-le": case "utf-32-be": return [utf32At(codec === "utf-32-be"), 0, codec];
+            case "ascii": return [(it, i) => it[i] < 128 ? [it[i], i + 1] : [-1, i + 1, "ordinal not in range(128)"], 0, codec];
+            case "iso8859-1": return [(it, i) => [it[i], i + 1], 0, "latin-1"];
+            case "unicode_escape": return [escapeAt(false), 0, "unicodeescape"];
+            case "raw_unicode_escape": return [escapeAt(true), 0, "rawunicodeescape"];
+        }
+        const table = CHARMAPS[codec];
+        return [(it, i) => { const c = it[i]; if (c < 128) return [c, i + 1]; const u = table.charCodeAt(c - 128); return u === 0xfffe ? [-1, i + 1, "character maps to <undefined>"] : [u, i + 1]; }, 0, "charmap"];
+    }
     rt.decodeBytes = function (b, encoding, errors) {
+        if (errors === undefined) errors = "strict";
+        if (typeof encoding !== "string" || typeof errors !== "string") [encoding, errors] = codecArgs("decode", encoding, errors);
         const items = b.items;
         if (DECODE_NATIVE !== null) {
-            const fast = DECODE_NATIVE(items, String(encoding), errors === undefined ? "strict" : String(errors));
+            const fast = DECODE_NATIVE(items, encoding, errors);
             if (fast !== undefined) return fast;
         }
-        const enc = String(encoding).toLowerCase().replace("-", "");
-        const mode = errors === undefined ? "strict" : String(errors);
-        if (enc === "ascii") { let out = ""; for (let i = 0; i < items.length; i++) { const c = items[i]; if (c < 128) out += String.fromCharCode(c); else if (mode === "replace") out += "�"; else if (mode !== "ignore") fail(E.UnicodeDecodeError, "'ascii' codec can't decode byte 0x" + c.toString(16) + " in position " + i + ": ordinal not in range(128)"); } return out; }
-        if (enc === "latin1" || enc === "latin_1" || enc === "iso88591") { let out = ""; for (let i = 0; i < items.length; i++) out += String.fromCharCode(items[i]); return out; }
-        let out = "", i = 0;
-        const cont = (k) => i + k < items.length && (items[i + k] & 0xC0) === 0x80;
+        const codec = codecOf(encoding);
+        if (codec === undefined || NOT_TEXT.includes(codec)) return otherCodec("decode", b.cls === undefined ? rt.bytes(rt.bytesFromU8(items)) : b, encoding, errors, codec);
+        const [at, first, shown] = decoderOf(codec, items);
+        const parts = [];
+        let out = "", i = first;
         while (i < items.length) {
-            const c = items[i];
-            if (c < 0x80) { out += String.fromCharCode(c); i++; }
-            else if (c >= 0xC2 && c < 0xE0 && cont(1)) { out += String.fromCodePoint(((c & 31) << 6) | (items[i + 1] & 63)); i += 2; }
-            else if (c >= 0xE0 && c < 0xF0 && cont(1) && cont(2)) { out += String.fromCodePoint(((c & 15) << 12) | ((items[i + 1] & 63) << 6) | (items[i + 2] & 63)); i += 3; }
-            else if (c >= 0xF0 && c < 0xF5 && cont(1) && cont(2) && cont(3)) { out += String.fromCodePoint(((c & 7) << 18) | ((items[i + 1] & 63) << 12) | ((items[i + 2] & 63) << 6) | (items[i + 3] & 63)); i += 4; }
-            else if (mode === "replace") { out += "�"; i++; }
-            else if (mode === "ignore") { i++; }
-            else fail(E.UnicodeDecodeError, "'utf-8' codec can't decode byte 0x" + c.toString(16) + " in position " + i + ": invalid start byte");
+            const r = at(items, i);
+            if (r[0] === -1) { const fixed = decodeFix(errors, shown, b, i, r[1], r[2]); out += fixed[0]; i = fixed[1]; }
+            else { out += typeof r[0] === "string" ? r[0] : String.fromCodePoint(r[0]); i = r[1]; }
+            if (out.length > 4096) { parts.push(out); out = ""; }
         }
-        return out;
+        return parts.length ? parts.join("") + out : out;
+    };
+    // The text encoding a file is opened with: its name for the codec functions, checked.
+    rt.checkEncoding = function (encoding) {
+        if (encoding === "locale") return "utf-8";
+        const codec = codecOf(encoding);
+        if (codec === undefined && codecHooks.search !== null && call(codecHooks.search, [encoding], null) !== null) return encoding;
+        if (codec === undefined) fail(E.LookupError, "unknown encoding: " + encoding);
+        if (NOT_TEXT.includes(codec)) fail(E.LookupError, "'" + encoding + "' is not a text encoding; use codecs.open() to handle arbitrary codecs");
+        return encoding;
+    };
+    // Past a file's first byte, text is written without the mark that opens it.
+    rt.unmarkedEncoding = function (encoding) {
+        if (encoding === "utf-8") return encoding;
+        const codec = codecOf(encoding);
+        return codec === "utf-8-sig" ? "utf-8" : codec === "utf-16" ? "utf-16-le" : codec === "utf-32" ? "utf-32-le" : encoding;
     };
     // Double quotes when the bytes hold ' but no ", like str's repr;
     // bytearray's repr (`array`) still escapes ' inside them, as CPython's does.
@@ -1266,27 +1668,90 @@
     rt.bytesFromU8 = function (u8) {
         const out = []; for (let i = 0; i < u8.length; i++) out.push(u8[i]); return out;
     };
-    rt.constructors.set(T.bytes, (args) => {
-        if (args.length === 0) return rt.bytes([]);
-        const v = args[0];
-        if (typeof v === "string") return rt.encodeStr(v, args[1] === undefined ? "utf-8" : args[1]);
-        if (isInt(v)) return rt.bytes(rt.zeroBytes(Number(asInt(v))));
-        if (v !== null && typeof v === "object" && v.cls === T.bytes) return rt.bytes(v.items.slice());
-        return rt.bytes(drain(v).map((x) => { const n = Number(needInt(x)); if (n < 0 || n > 255) fail(E.ValueError, "bytes must be in range(0, 256)"); return n; }));
-    });
-    methodkw(T.bytes, "decode", (a) => { const kw = kwOf(a, ["encoding", "errors"]); return rt.decodeBytes(a[0], a[1] === undefined ? kwget(kw, "encoding", "utf-8") : a[1], a[2] === undefined ? kwget(kw, "errors", "strict") : a[2]); });
+    // The bytes of a bytes-like object (bytes, bytearray, memoryview), or
+    // undefined for anything else. For bytes and bytearray it is their own
+    // array, which a caller only reads.
+    rt.bufItems = function (v) {
+        if (v === null || typeof v !== "object") return undefined;
+        if (v.cls === T.bytes) return v.items;
+        if (v.cls === T.memoryview) return rt.viewBytes(v);
+        return v.items !== undefined && rt.isBytes(v) ? v.items : undefined;
+    };
+    // The same for an argument that has to be one.
+    const needBuffer = rt.needBuffer = (v) => { const items = rt.bufItems(v); if (items === undefined) fail(E.TypeError, "a bytes-like object is required, not '" + typeOf(v).name + "'"); return items; };
+    const byteOf = (v, what) => { const n = needInt(v); if (n < 0n || n > 255n) fail(E.ValueError, what + " must be in range(0, 256)"); return Number(n); };
+    const byteList = (v, what) => { const xs = drain(v); for (let i = 0; i < xs.length; i++) xs[i] = byteOf(xs[i], what); return xs; };
+    // bytes(source=b'', encoding='utf-8', errors='strict') and bytearray's
+    // constructor: the bytes made, in an array of their own.
+    function bytesFrom(args, kw, typeName) {
+        const v = args[0] !== undefined ? args[0] : kwget(kw, "source", undefined), encoding = args[1] !== undefined ? args[1] : kwget(kw, "encoding", undefined), errors = args[2] !== undefined ? args[2] : kwget(kw, "errors", undefined);
+        const text = typeof v === "string" ? v : v !== null && typeof v === "object" && typeof v.pyval === "string" ? v.pyval : undefined;
+        if (text !== undefined) {
+            if (encoding === undefined) fail(E.TypeError, "string argument without an encoding");
+            return rt.encodeStr(text, encoding, errors).items;
+        }
+        if (encoding !== undefined || errors !== undefined) fail(E.TypeError, (encoding !== undefined ? "encoding" : "errors") + " without a string argument");
+        if (v === undefined) return [];
+        const items = rt.bufItems(v);
+        const m = v !== null && typeof v === "object" && v.cls !== T.bytes ? typeMethod(v, "__bytes__") : undefined;
+        if (m !== undefined && m !== null) {
+            const r = call(descrGet(m, v, typeOf(v)), [], null), made = r !== null && typeof r === "object" && r.items !== undefined && rt.isBytes(r) ? r.items : undefined;
+            if (made === undefined) fail(E.TypeError, "__bytes__ returned non-bytes (type " + typeOf(r).name + ")");
+            return made.slice();
+        }
+        if (items !== undefined) return items.slice();
+        if (isInt(v) || (v !== null && typeof v === "object" && typeMethod(v, "__index__") !== undefined)) return rt.zeroBytes(Number(rt.indexOf(v)));
+        if (v === null || typeof v !== "object" || (typeMethod(v, "__iter__") === undefined && typeMethod(v, "__getitem__") === undefined && typeof v.next !== "function")) fail(E.TypeError, "cannot convert '" + typeOf(v).name + "' object to " + typeName);
+        return byteList(v, typeName === "bytes" ? "bytes" : "byte");
+    }
+    rt.constructors.set(T.bytes, (args, kw) => rt.bytes(bytesFrom(args, kw, "bytes")));
+    method(T.bytes, "decode", 3, (a) => rt.decodeBytes(a[0], a[1] === undefined ? "utf-8" : a[1], a[2] === undefined ? "strict" : a[2]), 1);
     method(T.bytes, "__len__", 1, (a) => BigInt(a[0].items.length));
     method(T.bytes, "__contains__", 2, (a) => rt.baseContains(a[0], a[1]));
-    method(T.bytes, "hex", 1, (a) => a[0].items.map((c) => c.toString(16).padStart(2, "0")).join(""));
+    method(T.bytes, "__getitem__", 2, (a) => rt.baseGetitem(a[0], a[1]));
+    method(T.bytes, "__iter__", 1, (a) => rt.baseIter(a[0]));
+    method(T.bytes, "__hash__", 1, (a) => rt.baseHash(a[0]));
+    method(T.bytes, "__add__", 2, (a) => { const r = rt.baseBinop("add", a[0], a[1], false); return r !== NOTIMPL ? r : fail(E.TypeError, "can't concat " + typeOf(a[1]).name + " to " + typeOf(a[0]).name); });
+    method(T.bytes, "__mul__", 2, (a) => rt.baseBinop("mul", a[0], a[1], false));
+    method(T.bytes, "__rmul__", 2, (a) => rt.baseBinop("mul", a[0], a[1], false));
+    // bytes compare with bytes only; a bytearray's own methods take any buffer.
+    const byteCompare = (cls, other) => {
+        const both = (a, answer) => { const items = other(a[1]); return items === undefined ? NOTIMPL : answer(a[0].items, items); };
+        const same = (x, y) => x.length === y.length && x.every((v, i) => v === y[i]);
+        method(cls, "__eq__", 2, (a) => both(a, same));
+        method(cls, "__ne__", 2, (a) => both(a, (x, y) => !same(x, y)));
+        for (const op of ["lt", "le", "gt", "ge"]) method(cls, "__" + op + "__", 2, (a) => both(a, (x, y) => rt.cmp(op, rt.bytes(x), rt.bytes(y))));
+    };
+    byteCompare(T.bytes, (v) => v !== null && typeof v === "object" && v.items !== undefined && isInstance(v, T.bytes) ? v.items : undefined);
+    // hex([sep[, bytes_per_sep]]): groups count from the right, or from the
+    // left when the count is negative.
+    rt.bytesHex = function (items, sep, group) {
+        const out = [];
+        for (let i = 0; i < items.length; i++) out.push(hexPad(items[i], 2));
+        if (sep === undefined) return out.join("");
+        const s = typeof sep === "string" ? sep : rt.bufItems(sep) !== undefined ? b2s({ items: rt.bufItems(sep) }) : fail(E.TypeError, "sep must be str or bytes.");
+        if (s.length !== 1) fail(E.ValueError, "sep must be length 1.");
+        if (s.charCodeAt(0) > 127) fail(E.ValueError, "sep must be ASCII.");
+        const k = group === undefined ? 1 : Number(needInt(group)), n = out.length;
+        if (k === 0) return out.join("");
+        const parts = [], size = Math.abs(k);
+        let first = k > 0 && n % size !== 0 ? n % size : size;
+        for (let i = 0; i < n; i += first, first = size) parts.push(out.slice(i, i + first).join(""));
+        return parts.join(s);
+    };
+    method(T.bytes, "hex", 3, (a) => rt.bytesHex(a[0].items, a[1], a[2]), 1);
     // Byte strings borrow the str algorithms through a Latin-1 view.
-    const b2s = (b) => { let s = ""; for (const c of b.items) s += String.fromCharCode(c); return s; };
+    const b2s = (b) => {
+        if (DECODE_NATIVE !== null) { const r = DECODE_NATIVE(b.items, "latin-1", "strict"); if (r !== undefined) return r; }
+        let s = ""; for (const c of b.items) s += String.fromCharCode(c); return s;
+    };
     const s2b = (s) => { const out = []; for (let i = 0; i < s.length; i++) out.push(s.charCodeAt(i) & 255); return rt.bytes(out); };
-    const bArg = (v, what) => { if (v !== null && typeof v === "object" && v.cls === T.bytes) return b2s(v); if (isInt(v)) return String.fromCharCode(Number(asInt(v))); fail(E.TypeError, (what || "argument") + " should be integer or bytes-like object, not '" + typeOf(v).name + "'"); };
+    const bArg = (v) => b2s({ items: needBuffer(v) });
     const bIdx = (v) => v === undefined || v === null ? undefined : Number(needInt(v));
     // Searches run on the byte arrays themselves (the engine's native
     // indexOf/lastIndexOf finds each candidate first byte), with start/end
     // clamped like slice bounds.
-    const bNeedle = (v) => { if (v !== null && typeof v === "object" && v.items !== undefined && isInstance(v, T.bytes)) return v.items; if (isInt(v)) { const n = Number(asInt(v)); if (n < 0 || n > 255) fail(E.ValueError, "byte must be in range(0, 256)"); return [n]; } fail(E.TypeError, "argument should be integer or bytes-like object, not '" + typeOf(v).name + "'"); };
+    const bNeedle = (v) => { const items = rt.bufItems(v); if (items !== undefined) return items; if (isInt(v)) return [byteOf(v, "byte")]; fail(E.TypeError, "argument should be integer or bytes-like object, not '" + typeOf(v).name + "'"); };
     const bBounds = (len, s, e) => {
         let start = s === undefined || s === null ? 0 : Number(rt.indexOf(s)), end = e === undefined || e === null ? len : Number(rt.indexOf(e));
         if (start < 0) { start += len; if (start < 0) start = 0; }
@@ -1324,9 +1789,61 @@
         for (let i = bFind(hay, needle, start, end); i >= 0; i = bFind(hay, needle, i + needle.length, end)) n++;
         return BigInt(n);
     }, 2);
-    method(T.bytes, "startswith", 4, (a) => { const s = b2s(a[0]).slice(bIdx(a[2]) || 0, bIdx(a[3])); const p = a[1]; if (p !== null && typeof p === "object" && p.cls === T.tuple) return p.items.some((x) => s.startsWith(bArg(x))); return s.startsWith(bArg(p)); }, 2);
-    method(T.bytes, "endswith", 4, (a) => { const s = b2s(a[0]).slice(bIdx(a[2]) || 0, bIdx(a[3])); const p = a[1]; if (p !== null && typeof p === "object" && p.cls === T.tuple) return p.items.some((x) => s.endsWith(bArg(x))); return s.endsWith(bArg(p)); }, 2);
-    method(T.bytes, "split", 3, (a) => { const s = b2s(a[0]); const max = a[2] === undefined ? -1 : Number(needInt(a[2])); let parts; if (a[1] === undefined || a[1] === null) { parts = s.split(/[ \t\n\r\x0b\x0c]+/).filter((x) => x !== ""); if (max >= 0 && parts.length > max + 1) { const head = parts.slice(0, max); const rest = s.replace(/^[ \t\n\r\x0b\x0c]+/, ""); let pos = 0; for (let i = 0; i < max; i++) { pos = rest.indexOf(head[i], pos) + head[i].length; } parts = head.concat([rest.slice(pos).replace(/^[ \t\n\r\x0b\x0c]+/, "")]); } } else { const sep = bArg(a[1]); if (sep === "") fail(E.ValueError, "empty separator"); parts = s.split(sep); if (max >= 0 && parts.length > max + 1) parts = parts.slice(0, max).concat([parts.slice(max).join(sep)]); } return list(parts.map(s2b)); }, 1);
+    // startswith/endswith(prefix or a tuple of them, start, end)
+    const bTail = (name, atEnd) => method(T.bytes, name, 4, (a) => {
+        const hay = a[0].items, [start, end] = bBounds(hay.length, a[2], a[3]), p = a[1];
+        const test = (needle) => {
+            const n = needle.length, at = atEnd ? end - n : start;
+            if (start > hay.length || end - start < n) return false;
+            return n === 0 || (hay[at] === needle[0] && bMatchAt(hay, needle, at));
+        };
+        if (p !== null && typeof p === "object" && p.cls === T.tuple) return p.items.some((x) => test(needBuffer(x)));
+        const items = rt.bufItems(p);
+        if (items === undefined) fail(E.TypeError, name + " first arg must be bytes or a tuple of bytes, not " + (p === null ? "NoneType" : typeOf(p).name));
+        return test(items);
+    }, 2);
+    bTail("startswith", false); bTail("endswith", true);
+    const B_SPACE = " \t\n\r\x0b\x0c";
+    const lstrip = (s, cs) => { let i = 0; while (i < s.length && cs.indexOf(s[i]) >= 0) i++; return s.slice(i); };
+    const rstrip = (s, cs) => { let j = s.length; while (j > 0 && cs.indexOf(s[j - 1]) >= 0) j--; return s.slice(0, j); };
+    method(T.bytes, "split", 3, (a) => {
+        const s = b2s(a[0]), max = a[2] === undefined ? -1 : Number(needInt(a[2]));
+        let parts;
+        if (a[1] === undefined || a[1] === null) {
+            if (max < 0) parts = s.split(/[ \t\n\r\x0b\x0c]+/).filter((x) => x !== "");
+            else {
+                parts = [];
+                let rest = lstrip(s, B_SPACE);
+                while (rest !== "" && parts.length < max) { const i = rest.search(/[ \t\n\r\x0b\x0c]/); if (i < 0) break; parts.push(rest.slice(0, i)); rest = lstrip(rest.slice(i), B_SPACE); }
+                if (rest !== "") parts.push(rest);
+            }
+        } else {
+            const sep = bArg(a[1]);
+            if (sep === "") fail(E.ValueError, "empty separator");
+            parts = s.split(sep);
+            if (max >= 0 && parts.length > max + 1) parts = parts.slice(0, max).concat([parts.slice(max).join(sep)]);
+        }
+        return list(parts.map(s2b));
+    }, 1);
+    method(T.bytes, "rsplit", 3, (a) => {
+        const s = b2s(a[0]), max = a[2] === undefined ? -1 : Number(needInt(a[2]));
+        if (max < 0) return call(T.bytes.dict.get("split"), [a[0], a[1] === undefined ? null : a[1]], null);
+        let parts = [];
+        if (a[1] === undefined || a[1] === null) {
+            let rest = rstrip(s, B_SPACE);
+            while (rest !== "" && parts.length < max) { let i = rest.length; while (i > 0 && B_SPACE.indexOf(rest[i - 1]) < 0) i--; if (i === 0) break; parts.push(rest.slice(i)); rest = rstrip(rest.slice(0, i), B_SPACE); }
+            if (rest !== "") parts.push(rest);
+            parts.reverse();
+        } else {
+            const sep = bArg(a[1]);
+            if (sep === "") fail(E.ValueError, "empty separator");
+            let end = s.length;
+            while (parts.length < max) { const i = end < sep.length ? -1 : s.lastIndexOf(sep, end - sep.length); if (i < 0) break; parts.push(s.slice(i + sep.length, end)); end = i; }
+            parts.push(s.slice(0, end));
+            parts.reverse();
+        }
+        return list(parts.map(s2b));
+    }, 1);
     // Concatenates the parts' byte arrays with the engine's native concat,
     // up to 1024 arrays per call, so a join of many parts stays linear.
     const concatArrays = (arrs) => {
@@ -1341,42 +1858,109 @@
     rt.concatByteArrays = concatArrays;
     method(T.bytes, "join", 2, (a) => {
         const src = a[1], sep = a[0].items, arrs = [];
-        const parts = src !== null && typeof src === "object" && (src.cls === T.list || src.cls === T.tuple) ? src.items : drain(src);
-        const bytesType = T.bytes;
+        if (src === null || (typeof src !== "object" && typeof src !== "string")) fail(E.TypeError, "can only join an iterable");
+        const parts = typeof src === "object" && (src.cls === T.list || src.cls === T.tuple) ? src.items : drain(src);
         for (let i = 0; i < parts.length; i++) {
-            const x = parts[i];
-            if (x === null || typeof x !== "object" || (x.cls !== bytesType && (x.items === undefined || !isInstance(x, bytesType)))) fail(E.TypeError, "sequence item " + i + ": expected a bytes-like object, " + typeOf(x).name + " found");
+            const x = parts[i], items = x !== null && typeof x === "object" && x.cls === T.bytes ? x.items : rt.bufItems(x);
+            if (items === undefined) fail(E.TypeError, "sequence item " + i + ": expected a bytes-like object, " + typeOf(x).name + " found");
             if (i > 0 && sep.length) arrs.push(sep);
-            arrs.push(x.items);
+            arrs.push(items);
         }
         const out = concatArrays(arrs);
         if (out.length > rt.MAX_ITEMS) fail(E.MemoryError, "sequence limit exceeded");
         return rt.bytes(out);
     });
-    const bStrip = (name, fnc) => method(T.bytes, name, 2, (a) => { const s = b2s(a[0]); const chars = a[1] === undefined || a[1] === null ? " \t\n\r\x0b\x0c" : bArg(a[1]); return s2b(fnc(s, chars)); }, 1);
-    const lstrip = (s, cs) => { let i = 0; while (i < s.length && cs.indexOf(s[i]) >= 0) i++; return s.slice(i); };
-    const rstrip = (s, cs) => { let j = s.length; while (j > 0 && cs.indexOf(s[j - 1]) >= 0) j--; return s.slice(0, j); };
+    const bStrip = (name, fnc) => method(T.bytes, name, 2, (a) => s2b(fnc(b2s(a[0]), a[1] === undefined || a[1] === null ? B_SPACE : bArg(a[1]))), 1);
     bStrip("strip", (s, cs) => rstrip(lstrip(s, cs), cs)); bStrip("lstrip", lstrip); bStrip("rstrip", rstrip);
-    method(T.bytes, "replace", 4, (a) => { const s = b2s(a[0]), old = bArg(a[1]), nw = bArg(a[2]); const max = a[3] === undefined ? -1 : Number(needInt(a[3])); if (max < 0) return s2b(s.split(old).join(nw)); let out = "", rest = s, n = 0; while (n < max) { const i = rest.indexOf(old); if (i < 0) break; out += rest.slice(0, i) + nw; rest = rest.slice(i + old.length); n++; } return s2b(out + rest); }, 3);
-    method(T.bytes, "lower", 1, (a) => s2b(b2s(a[0]).replace(/[A-Z]/g, (c) => c.toLowerCase())));
-    method(T.bytes, "upper", 1, (a) => s2b(b2s(a[0]).replace(/[a-z]/g, (c) => c.toUpperCase())));
-    method(T.bytes, "isdigit", 1, (a) => a[0].items.length > 0 && a[0].items.every((c) => c >= 48 && c <= 57));
-    method(T.bytes, "isalpha", 1, (a) => a[0].items.length > 0 && a[0].items.every((c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122)));
-    method(T.bytes, "isalnum", 1, (a) => a[0].items.length > 0 && a[0].items.every((c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)));
-    method(T.bytes, "isspace", 1, (a) => a[0].items.length > 0 && a[0].items.every((c) => c === 32 || (c >= 9 && c <= 13)));
-    method(T.bytes, "isupper", 1, (a) => /[A-Z]/.test(b2s(a[0])) && !/[a-z]/.test(b2s(a[0])));
-    method(T.bytes, "islower", 1, (a) => /[a-z]/.test(b2s(a[0])) && !/[A-Z]/.test(b2s(a[0])));
-    method(T.bytes, "zfill", 2, (a) => s2b(b2s(a[0]).padStart(Number(needInt(a[1])), "0")));
-    method(T.bytes, "partition", 2, (a) => { const s = b2s(a[0]), sep = bArg(a[1]); const i = s.indexOf(sep); return tuple(i < 0 ? [a[0], rt.bytes([]), rt.bytes([])] : [s2b(s.slice(0, i)), s2b(sep), s2b(s.slice(i + sep.length))]); });
-    method(T.bytes, "splitlines", 2, (a) => list(b2s(a[0]).split(/\r\n|\r|\n/).filter((x, i, arr) => !(i === arr.length - 1 && x === "")).map(s2b)), 1);
+    method(T.bytes, "replace", 4, (a) => {
+        const s = b2s(a[0]), old = bArg(a[1]), nw = bArg(a[2]), max = a[3] === undefined ? -1 : Number(needInt(a[3]));
+        if (old === "") { const n = max < 0 ? s.length + 1 : Math.min(max, s.length + 1); let out = ""; for (let i = 0; i < n; i++) out += nw + s.slice(i, i + 1); return s2b(out + s.slice(n)); }
+        if (max < 0) return s2b(s.split(old).join(nw));
+        let out = "", from = 0;
+        for (let n = 0; n < max; n++) { const i = s.indexOf(old, from); if (i < 0) break; out += s.slice(from, i) + nw; from = i + old.length; }
+        return s2b(out + s.slice(from));
+    }, 3);
+    // The ASCII letters change case; every other byte stays.
+    const bMap = (name, fnc) => method(T.bytes, name, 1, (a) => { const out = a[0].items.slice(); let cased = false; for (let i = 0; i < out.length; i++) { const c = out[i], up = c >= 65 && c <= 90, low = c >= 97 && c <= 122; if (up || low) out[i] = fnc(c | 32, up, cased, i); cased = up || low; } return rt.bytes(out); });
+    bMap("lower", (c) => c); bMap("upper", (c) => c - 32); bMap("swapcase", (c, up) => up ? c : c - 32);
+    bMap("title", (c, up, cased) => cased ? c : c - 32); bMap("capitalize", (c, up, cased, i) => i === 0 ? c - 32 : c);
+    const bEvery = (name, test) => method(T.bytes, name, 1, (a) => { const it = a[0].items; for (let i = 0; i < it.length; i++) if (!test(it[i])) return false; return it.length > 0 || name === "isascii"; });
+    bEvery("isdigit", (c) => c >= 48 && c <= 57); bEvery("isalpha", (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122));
+    bEvery("isalnum", (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)); bEvery("isspace", (c) => c === 32 || (c >= 9 && c <= 13)); bEvery("isascii", (c) => c < 128);
+    method(T.bytes, "isupper", 1, (a) => { const s = b2s(a[0]); return /[A-Z]/.test(s) && !/[a-z]/.test(s); });
+    method(T.bytes, "islower", 1, (a) => { const s = b2s(a[0]); return /[a-z]/.test(s) && !/[A-Z]/.test(s); });
+    method(T.bytes, "istitle", 1, (a) => { const s = b2s(a[0]); return /[A-Za-z]/.test(s) && !/[A-Za-z][A-Z]|(?:^|[^A-Za-z])[a-z]/.test(s); });
+    // ljust/rjust/center(width, fillchar=b' ')
+    const bPad = (name, left) => method(T.bytes, name, 3, (a) => {
+        const items = a[0].items, width = Number(needInt(a[1])), total = Math.max(0, width - items.length);
+        const fill = a[2] === undefined ? [32] : a[2] !== null && typeof a[2] === "object" && a[2].items !== undefined && rt.isBytes(a[2]) ? a[2].items : [];
+        if (fill.length !== 1) fail(E.TypeError, name + "() argument 2 must be a byte string of length 1, not " + typeOf(a[2]).name);
+        const before = left(total, width);
+        const run = (n) => { const out = rt.zeroBytes(n); return fill[0] === 0 ? out : out.map(() => fill[0]); };
+        return rt.bytes(run(before).concat(items, run(total - before)));
+    }, 2);
+    bPad("ljust", () => 0); bPad("rjust", (n) => n); bPad("center", (n, width) => Math.floor(n / 2) + (n & width & 1));
+    method(T.bytes, "zfill", 2, (a) => { const s = b2s(a[0]), sign = s[0] === "-" || s[0] === "+" ? s[0] : "", n = Number(needInt(a[1])) - sign.length; return s2b(sign + s.slice(sign.length).padStart(n, "0")); });
+    const bPartition = (name, last) => method(T.bytes, name, 2, (a) => {
+        const s = b2s(a[0]), sep = bArg(a[1]);
+        if (sep === "") fail(E.ValueError, "empty separator");
+        const i = last ? s.lastIndexOf(sep) : s.indexOf(sep), whole = rt.bytes(a[0].items), none = rt.bytes([]);
+        return tuple(i >= 0 ? [s2b(s.slice(0, i)), s2b(sep), s2b(s.slice(i + sep.length))] : last ? [none, none, whole] : [whole, none, none]);
+    });
+    bPartition("partition", false); bPartition("rpartition", true);
+    method(T.bytes, "splitlines", 2, (a) => {
+        const keep = a[1] !== undefined && truth(a[1]), out = [];
+        for (const line of b2s(a[0]).match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) || []) out.push(s2b(keep ? line : line.replace(/[\r\n]+$/, "")));
+        return list(out);
+    }, 1);
+    method(T.bytes, "expandtabs", 2, (a) => {
+        const size = a[1] === undefined ? 8 : Number(needInt(a[1])), out = [];
+        let col = 0;
+        for (const c of a[0].items) {
+            if (c === 9) { for (let n = size > 0 ? size - (col % size) : 0; n > 0; n--) { out.push(32); col++; } }
+            else { out.push(c); col = c === 10 || c === 13 ? 0 : col + 1; }
+        }
+        return rt.bytes(out);
+    }, 1);
+    method(T.bytes, "removeprefix", 2, (a) => { const s = b2s(a[0]), p = bArg(a[1]); return s2b(s.startsWith(p) ? s.slice(p.length) : s); });
+    method(T.bytes, "removesuffix", 2, (a) => { const s = b2s(a[0]), p = bArg(a[1]); return s2b(p !== "" && s.endsWith(p) ? s.slice(0, s.length - p.length) : s); });
+    T.bytes.dict.set("maketrans", { cls: T.staticmethod, func: builtin("maketrans", 2, (a) => {
+        const from = needBuffer(a[0]), to = needBuffer(a[1]), table = [];
+        if (from.length !== to.length) fail(E.ValueError, "maketrans arguments must have same length");
+        for (let i = 0; i < 256; i++) table.push(i);
+        for (let i = 0; i < from.length; i++) table[from[i]] = to[i];
+        return rt.bytes(table);
+    }) });
+    method(T.bytes, "translate", 3, (a) => {
+        const table = a[1] === null ? null : needBuffer(a[1]), drop = a[2] === undefined ? [] : needBuffer(a[2]), out = [];
+        if (table !== null && table.length !== 256) fail(E.ValueError, "translation table must be 256 characters long");
+        const dropped = new Set(drop);
+        for (const c of a[0].items) if (!dropped.has(c)) out.push(table === null ? c : table[c]);
+        return rt.bytes(out);
+    }, 2);
+    method(T.bytes, "__mod__", 2, (a) => rt.bytes(rt.percentBytes(b2s(a[0]), a[1])));
     rt.bytesToLatin1 = b2s; rt.latin1ToBytes = s2b;
     method(T.bytes, "__repr__", 1, (a) => rt.bytesRepr(a[0]));
-    T.bytes.dict.set("fromhex", { cls: T.classmethod, func: builtin("fromhex", 2, (a) => { const s = needStr(a[1]).replace(/\s+/g, ""); if (s.length % 2 || /[^0-9a-fA-F]/.test(s)) fail(E.ValueError, "non-hexadecimal number found in fromhex() arg"); const out = []; for (let i = 0; i < s.length; i += 2) out.push(parseInt(s.slice(i, i + 2), 16)); return rt.bytes(out); }) });
+    method(T.bytes, "__bytes__", 1, (a) => rt.bytes(a[0].items.slice()));
+    // fromhex skips whitespace between bytes; the class it is called on is the result's.
+    T.bytes.dict.set("fromhex", { cls: T.classmethod, func: builtin("fromhex", 2, (a) => {
+        if (typeof rt.unbox(a[1]) !== "string") fail(E.TypeError, "fromhex() argument must be str, not " + typeOf(a[1]).name);
+        const s = rt.unbox(a[1]), out = [];
+        const digit = (i) => { const c = s.charCodeAt(i), d = c >= 48 && c < 58 ? c - 48 : c >= 65 && c < 71 ? c - 55 : c >= 97 && c < 103 ? c - 87 : -1; if (d < 0) fail(E.ValueError, "non-hexadecimal number found in fromhex() arg at position " + i); return d; };
+        for (let i = 0; i < s.length;) {
+            const c = s.charCodeAt(i);
+            if (c === 32 || (c >= 9 && c <= 13)) { i++; continue; }
+            out.push(digit(i) * 16 + digit(i + 1));
+            i += 2;
+        }
+        return a[0] === T.bytes ? rt.bytes(out) : call(a[0], [rt.bytes(out)], null);
+    }) });
+    namedParams(T.bytes.dict, { decode: "self encoding errors", hex: "self sep bytes_per_sep", split: "self sep maxsplit", rsplit: "self sep maxsplit", splitlines: "self keepends", expandtabs: "self tabsize", translate: "self - delete" });
 
     // ---- list ---------------------------------------------------------------------------------------------------
     const L = T.list;
     function listSelf(a) { const v = a[0]; if (v !== null && typeof v === "object" && v.items !== undefined && (v.cls === T.list || isInstance(v, T.list))) return v; fail(E.TypeError, "descriptor requires a 'list' object but received '" + typeOf(v).name + "'"); }
-    rt.constructors.set(T.list, (args, kw, cls) => { const out = cls === T.list ? list([]) : rt.allocInstance(cls); if (args.length) out.items = drain(args[0]); return out; });
+    rt.constructors.set(T.list, (args, kw, cls) => { if (args.length > 1 || kw) plainArgs(T.list, 1, args, kw, cls); const out = cls === T.list ? list([]) : rt.allocInstance(cls); if (args.length) out.items = drain(args[0]); return out; });
     rt.allocators.set(T.list, (cls) => ({ cls: cls, items: [] }));
     rt.allocators.set(T.tuple, (cls) => ({ cls: cls, items: [] }));
     rt.allocators.set(T.dict, (cls) => rt.dict(cls));
@@ -1542,7 +2126,7 @@
     });
 
     // ---- tuple ------------------------------------------------------------------------------------------------------
-    rt.constructors.set(T.tuple, (args, kw, cls) => { const out = cls === T.tuple ? tuple([]) : rt.allocInstance(cls); if (args.length) out.items = drain(args[0]); return out; });
+    rt.constructors.set(T.tuple, (args, kw, cls) => { if (args.length > 1 || kw) plainArgs(T.tuple, 1, args, kw, cls); const out = cls === T.tuple ? tuple([]) : rt.allocInstance(cls); if (args.length) out.items = drain(args[0]); return out; });
     method(T.tuple, "__len__", 1, (a) => rt.baseLen(a[0]));
     method(T.tuple, "__getitem__", 2, (a) => rt.baseGetitem(a[0], a[1]));
     method(T.tuple, "__contains__", 2, (a) => rt.baseContains(a[0], a[1]));
@@ -1669,6 +2253,7 @@
     for (const [type, frozen] of [[T.set, false], [T.frozenset, true]]) {
         rt.constructors.set(type, (args, kw, cls) => {
             if (cls === type) {
+                if (args.length > 1 || kw) plainArgs(type, 1, args, kw);
                 if (!args.length) return set(type);
                 return frozen && args[0] !== null && typeof args[0] === "object" && args[0].cls === T.frozenset ? args[0] : setFrom(args[0], type);
             }
@@ -1710,8 +2295,9 @@
     }
 
     // ---- range / slice / iterator types --------------------------------------------------------------------------------------------
-    rt.constructors.set(T.range, (args) => {
-        if (args.length < 1 || args.length > 3) fail(E.TypeError, "range expected at most 3 arguments, got " + args.length);
+    rt.constructors.set(T.range, (args, kw) => {
+        if (kw) plainArgs(T.range, 3, args, kw);
+        if (args.length < 1 || args.length > 3) fail(E.TypeError, "range expected at " + (args.length < 1 ? "least 1 argument" : "most 3 arguments") + ", got " + args.length);
         const start = args.length === 1 ? 0n : rt.indexOf(args[0], "range");
         const stop = rt.indexOf(args[args.length === 1 ? 0 : 1], "range");
         const step = args.length === 3 ? rt.indexOf(args[2], "range") : 1n;
@@ -1775,6 +2361,9 @@
         this.i = Infinity; return STOP;
     }
     rt.constructors.set(T.enumerate, (args, kw) => {
+        if (args.length + (kw ? kw.size : 0) > 2) fail(E.TypeError, "enumerate() takes at most 2 arguments (" + (args.length + (kw ? kw.size : 0)) + " given)");
+        if (kw) for (const [k, v] of kw) { if (k === "iterable" && args.length === 0) args = [v]; else if (k !== "start" || args.length === 2) fail(E.TypeError, "'" + k + "' is an invalid keyword argument for enumerate()"); }
+        if (args.length === 0) fail(E.TypeError, "enumerate() missing required argument 'iterable'");
         let start = kw && kw.has("start") ? needInt(kw.get("start")) : args[1] === undefined ? 0n : needInt(args[1]);
         const src = args[0];
         if (src !== null && typeof src === "object" && (src.cls === T.list || src.cls === T.tuple) && src.items !== undefined) {
@@ -1799,6 +2388,7 @@
             return { cls: T.zip, next: rt.iterStep !== null ? rt.iterStep : zipNext, jnext: zipNext,
                 kind: 4, a: args.slice(), i: 0, b: null, size: 0, pick: 0, tmpl: rt.iterTmpl, ttype: T.tuple };
         }
+        if (kw) for (const k of kw.keys()) if (k !== "strict") fail(E.TypeError, "zip() got an unexpected keyword argument '" + k + "'");
         const strict = kw && kw.has("strict") ? truth(kw.get("strict")) : false;
         const its = args.map(iter);
         return { cls: T.zip, next: () => {
@@ -1808,21 +2398,27 @@
             return tuple(out);
         } };
     });
-    rt.constructors.set(T.map, (args) => {
+    rt.constructors.set(T.map, (args, kw) => {
+        if (kw) plainArgs(T.map, Infinity, args, kw);
+        if (args.length < 2) fail(E.TypeError, "map() must have at least two arguments.");
         const f = args[0]; const its = args.slice(1).map(iter);
         return { cls: T.map, next: () => { const vals = []; for (const it of its) { const v = fornext(it); if (v === STOP) return STOP; vals.push(v); } return vals.length === 1 ? rt.call1(f, vals[0]) : call(f, vals, null); } };
     });
-    rt.constructors.set(T.filter, (args) => {
+    rt.constructors.set(T.filter, (args, kw) => {
+        if (args.length !== 2 || kw) { plainArgs(T.filter, 2, args, kw); if (args.length < 2) fail(E.TypeError, "filter expected 2 arguments, got " + args.length); }
         const f = args[0]; const it = iter(args[1]);
         return { cls: T.filter, next: () => { for (;;) { const v = fornext(it); if (v === STOP) return STOP; if (f === null ? truth(v) : truth(rt.call1(f, v))) return v; } } };
     });
-    rt.constructors.set(T.reversed, (args) => {
+    rt.constructors.set(T.reversed, (args, kw) => {
+        if (args.length !== 1 || kw) { plainArgs(T.reversed, 1, args, kw); if (args.length !== 1) fail(E.TypeError, "reversed expected 1 argument, got " + args.length); }
         const v = args[0];
         if (v !== null && typeof v === "object" && (v.cls === T.list || v.cls === T.tuple)) { let i = v.items.length; return { cls: T.reversed, next: () => i > 0 ? v.items[--i] : STOP }; }
+        if (v !== null && typeof v === "object" && v.items !== undefined && rt.isBytes(v)) { let i = v.items.length; return { cls: T.reversed, next: () => i > 0 ? BigInt(v.items[--i]) : STOP }; }
         if (typeof v === "string") { const cps = codepoints(v); let i = cps.length; return { cls: T.reversed, next: () => i > 0 ? cps[--i] : STOP }; }
         if (v !== null && typeof v === "object" && v.map !== undefined && isInstance(v, T.dict)) { const ks = rt.dictEntryList(v).map((e) => e[0]); let i = ks.length; return { cls: T.reversed, next: () => i > 0 ? ks[--i] : STOP }; }
         if (v !== null && typeof v === "object" && (v.cls === T.dict_keys || v.cls === T.dict_values || v.cls === T.dict_items)) { const xs = drain(v); let i = xs.length; return { cls: T.reversed, next: () => i > 0 ? xs[--i] : STOP }; }
-        const m = typeMethod(v, "__reversed__");
+        const m = isType(v) ? undefined : typeMethod(v, "__reversed__"), of = isType(v) ? rt.classDunder(v, "__reversed__") : undefined;
+        if (of !== undefined) return call(of, [], null);
         if (m !== undefined) return call(descrGet(m, v, typeOf(v)), [], null);
         if (typeMethod(v, "__len__") !== undefined && typeMethod(v, "__getitem__") !== undefined) { let i = len(v); return { cls: T.reversed, next: () => i > 0n ? getitem(v, --i) : STOP }; }
         fail(E.TypeError, "'" + typeOf(v).name + "' object is not reversible");
@@ -2075,7 +2671,7 @@
     B.set("complex", CX);
 
     // `__new__` of the immutable builtins, for subclasses (`super().__new__(cls, v)`).
-    for (const base of [T.int, T.float, T.complex, T.str, T.tuple, T.frozenset, T.bytes]) {
+    const immutableNew = (base) => {
         const f = builtin("__new__", -1, (a) => {
             const kw = a.length && a[a.length - 1] instanceof Map ? a.pop() : null;
             if (a.length === 0) fail(E.TypeError, base.name + ".__new__(): not enough arguments");
@@ -2091,7 +2687,8 @@
             };
         }
         base.dict.set("__new__", { cls: T.staticmethod, func: f, builtinBase: base });
-    }
+    };
+    for (const base of [T.int, T.float, T.complex, T.str, T.tuple, T.frozenset, T.bytes]) immutableNew(base);
 
     // ---- builtin functions ---------------------------------------------------------------------------------------------------
     let PY_WRITE_NATIVE = null;
@@ -2172,6 +2769,7 @@
     function minmax(a, op, name) {
         const kw = kwOf(a, ["key", "default"]);
         const key = kwget(kw, "key", null);
+        if (a.length > 1 && kw && kw.has("default")) fail(E.TypeError, "Cannot specify a default for " + name + "() with multiple positional arguments");
         let items;
         if (a.length === 1) { items = drain(a[0]); if (!items.length) { if (kw && kw.has("default")) return kw.get("default"); fail(E.ValueError, name + "() iterable argument is empty"); } }
         else { if (a.length === 0) fail(E.TypeError, name + " expected at least 1 argument, got 0"); items = a; }
@@ -2202,7 +2800,7 @@
         }
         return floating ? fsum + comp : acc;
     });
-    defkw("sorted", (a) => { const kw = kwOf(a, ["key", "reverse"]); return list(rt.sortItems(drain(a[0]), kwget(kw, "key", null), truth(kwget(kw, "reverse", false)))); });
+    defkw("sorted", (a) => { if (a.length !== (a[a.length - 1] instanceof Map ? 2 : 1)) fail(E.TypeError, "sorted expected 1 argument, got " + (a.length - (a[a.length - 1] instanceof Map ? 1 : 0))); const kw = kwOf(a, ["key", "reverse"]); return list(rt.sortItems(drain(a[0]), kwget(kw, "key", null), truth(kwget(kw, "reverse", false)))); });
     def("any", 1, (a) => { const it = iter(a[0]); for (;;) { const v = fornext(it); if (v === STOP) return false; if (truth(v)) return true; } });
     B.get("any").c1 = function (x) {
         if (x !== null && typeof x === "object") {
@@ -2301,16 +2899,14 @@
             if (ic !== undefined && ic !== TypeType.dict.get("__instancecheck__")) return truth(call(descrGet(ic, t, t.cls), [v], null));
         }
         if (t === T.int && typeof v === "boolean") return true;
-        return isInstance(v, t) && (t !== T.bytes || !isInstance(v, T.bytearray));
+        return isInstance(v, t);
     };
-    // bytearray reuses bytes' storage and methods by subclassing it here;
-    // Python-visible checks keep them unrelated, as in CPython.
     const subclassCheck = (a, b) => {
         if (b.cls !== undefined && b.cls !== TypeType) {
             const sc = rt.lookupType(b.cls, "__subclasscheck__");
             if (sc !== undefined && sc !== TypeType.dict.get("__subclasscheck__")) return truth(call(descrGet(sc, b, b.cls), [a], null));
         }
-        return isSubclass(a, b) && (b !== T.bytes || !isSubclass(a, T.bytearray));
+        return isSubclass(a, b);
     };
     const subclassOfAny = (c, t) => {
         if (t !== null && typeof t === "object" && t.cls === T.tuple) return t.items.some((x) => subclassOfAny(c, x));
@@ -2444,17 +3040,41 @@
         }
         return R.binop("pow", a[0], a[1]);
     }, 2);
-    def("bin", 1, (a) => { const v = rt.indexOf(a[0]); return (v < 0n ? "-0b" : "0b") + (v < 0n ? -v : v).toString(2); });
-    def("oct", 1, (a) => { const v = rt.indexOf(a[0]); return (v < 0n ? "-0o" : "0o") + (v < 0n ? -v : v).toString(8); });
-    def("hex", 1, (a) => { const v = rt.indexOf(a[0]); return (v < 0n ? "-0x" : "0x") + (v < 0n ? -v : v).toString(16); });
+    namedParams(B, { round: "number ndigits", pow: "base exp mod" });
+    def("bin", 1, (a) => { const v = rt.indexOf(a[0], "integer"); return (v < 0n ? "-0b" : "0b") + (v < 0n ? -v : v).toString(2); });
+    def("oct", 1, (a) => { const v = rt.indexOf(a[0], "integer"); return (v < 0n ? "-0o" : "0o") + (v < 0n ? -v : v).toString(8); });
+    def("hex", 1, (a) => { const v = rt.indexOf(a[0], "integer"); return (v < 0n ? "-0x" : "0x") + (v < 0n ? -v : v).toString(16); });
     def("format", 2, (a) => rt.formatValue(a[0], a[1] === undefined ? "" : needStr(a[1], "format() argument 2")), 1);
     def("input", 1, (a) => { if (a.length) rt.writeOut(str(a[0]), null); fail(E.EOFError, "input() is not available: no interactive console in this environment"); }, 0);
     // ---- open(): files of the program's virtual filesystem -----------------------------------------
     // Text and binary modes, read/write/append/exclusive, with the usual
     // read/readline/readlines/write/iteration and context-manager protocol.
     // Writes stay in the sandbox; the host collects them afterwards.
-    const FileType = rt.newType("TextIOWrapper", [rt.ObjectType], new Map(), "io");
-    const BinType = rt.newType("BufferedReader", [rt.ObjectType], new Map(), "io");
+    // The classes of the io module that files, StringIO and BytesIO derive from.
+    const IOBase = rt.newType("IOBase", [rt.ObjectType], new Map(), "io");
+    const TextIOBase = rt.newType("TextIOBase", [IOBase], new Map(), "io"), BufferedIOBase = rt.newType("BufferedIOBase", [IOBase], new Map(), "io");
+    const RawIOBase = rt.newType("RawIOBase", [IOBase], new Map(), "io");
+    const Unsupported = rt.newType("UnsupportedOperation", [E.OSError, E.ValueError], new Map(), "io");
+    rt.allocators.set(Unsupported, excAlloc);
+    {
+        const ioClosed = (o) => { if (truth(rt.getattr(o, "closed"))) fail(E.ValueError, "I/O operation on closed file."); };
+        for (const name of ["fileno", "seek", "truncate"]) method(IOBase, name, -1, () => fail(Unsupported, name));
+        for (const name of ["read", "readline", "write", "detach"]) { method(TextIOBase, name, -1, () => fail(Unsupported, name)); if (name !== "readline") method(BufferedIOBase, name, -1, () => fail(Unsupported, name)); }
+        for (const name of ["readable", "writable", "seekable", "isatty"]) method(IOBase, name, 1, (a) => { ioClosed(a[0]); return false; });
+        method(IOBase, "tell", 1, (a) => callMethod(a[0], "seek", [0n, 1n]));
+        method(IOBase, "flush", 1, (a) => { ioClosed(a[0]); return null; });
+        method(IOBase, "close", 1, (a) => { a[0].ioClosed = true; return null; });
+        IOBase.dict.set("closed", { cls: T.property, fget: builtin("closed", 1, (a) => a[0].ioClosed === true), fset: null, fdel: null, doc: null });
+        method(IOBase, "__enter__", 1, (a) => { ioClosed(a[0]); return a[0]; });
+        method(IOBase, "__exit__", -1, (a) => { callMethod(a[0], "close", []); return null; });
+        method(IOBase, "__iter__", 1, (a) => { ioClosed(a[0]); return a[0]; });
+        method(IOBase, "__next__", 1, (a) => { const line = callMethod(a[0], "readline", []); if (!truth(line)) throw rt.makeExc(E.StopIteration, []); return line; });
+        method(IOBase, "readlines", 2, (a) => list(drain(a[0])), 1);
+        method(IOBase, "writelines", 2, (a) => { ioClosed(a[0]); const it = iter(a[1]); for (;;) { const line = fornext(it); if (line === STOP) return null; callMethod(a[0], "write", [line]); } });
+    }
+    const FileType = rt.newType("TextIOWrapper", [TextIOBase], new Map(), "io");
+    const BinType = rt.newType("BufferedReader", [BufferedIOBase], new Map(), "io");
+    rt.ioTypes = [IOBase, RawIOBase, BufferedIOBase, TextIOBase, Unsupported, FileType, BinType];
     const fstate = (self) => { const s = self.dict.get("_f"); if (s.closed) fail(E.ValueError, "I/O operation on closed file."); return s; };
     const flush = (s) => { if (s.dirty) { rt.vfs.set(s.path, new Uint8Array(s.buf)); s.dirty = false; } };
     // Writable handles still open. CPython flushes a file when its last
@@ -2474,8 +3094,9 @@
     const MAX_FILE = 8 * 1024 * 1024;
     const fileTooLarge = () => fail(E.OSError, "[Errno 27] File too large");
     function openFile(args) {
-        const kw = kwOf(args, ["mode", "buffering", "encoding", "errors", "newline"]);
-        let path = args[0];
+        const kw = kwOf(args, ["file", "mode", "buffering", "encoding", "errors", "newline", "closefd", "opener"]);
+        let path = args.length ? args[0] : kwget(kw, "file", undefined);
+        if (path === undefined) fail(E.TypeError, "open() missing required argument 'file' (pos 1)");
         if (path !== null && typeof path === "object" && path.cls !== T.bytes && rt.typeMethod(path, "__fspath__") !== undefined) path = rt.callMethod(path, "__fspath__", []);
         if (typeof path !== "string") fail(E.TypeError, "expected str, bytes or os.PathLike object, not " + typeOf(path).name);
         const mode = args[1] === undefined ? needStr(kwget(kw, "mode", "r")) : needStr(args[1]);
@@ -2505,7 +3126,7 @@
             path: norm, buf: buf, u8: u8, pos: kind === "a" ? buf.length : 0,
             binary: binary, readable: kind === "r" || plus, writable: writable,
             closed: false, dirty: kind === "w" || kind === "x" || kind === "a" && existing === undefined,
-            mode: mode, encoding: encArg === null ? "utf-8" : needStr(encArg),
+            mode: mode, encoding: encArg === null ? "utf-8" : rt.checkEncoding(needStr(encArg)),
             errors: errArg === null ? "strict" : needStr(errArg),
             newline: binary ? null : nlArg, rawText: null, rawBasePos: 0, tpos: 0, seenNl: 0,
         };
@@ -2515,7 +3136,9 @@
     }
     const ensureBuf = (s) => { if (s.buf === null) s.buf = s.u8 === null ? [] : rt.bytesFromU8(s.u8); return s.buf; };
     const byteLen = (s) => s.buf !== null ? s.buf.length : (s.u8 !== null ? s.u8.length : 0);
-    const bytesOfText = (s, text) => rt.encodeStr(text, s.encoding, s.errors).items;
+    // `at` is the file position the text goes to: only the start of a file
+    // carries the mark some encodings open with.
+    const bytesOfText = (s, text, at) => rt.encodeStr(text, at > 0 ? rt.unmarkedEncoding(s.encoding) : s.encoding, s.errors).items;
     const readAllBin = (s) => {
         if (s.buf === null) { const out = rt.bytesFromU8(s.pos === 0 ? s.u8 : s.u8.subarray(s.pos)); s.pos = s.u8.length; return out; }
         const out = s.buf.slice(s.pos); s.pos = s.buf.length; return out;
@@ -2548,7 +3171,7 @@
     };
     const syncTextBytePos = (s) => {
         if (s.rawText !== null && s.tpos > 0) {
-            s.pos = s.tpos >= s.rawText.length ? byteLen(s) : s.rawBasePos + bytesOfText(s, s.rawText.slice(0, s.tpos)).length;
+            s.pos = s.tpos >= s.rawText.length ? byteLen(s) : s.rawBasePos + bytesOfText(s, s.rawText.slice(0, s.tpos), s.rawBasePos).length;
         }
     };
     const advanceCp = (str, start, count) => {
@@ -2661,18 +3284,18 @@
     };
     for (const [type, binary] of [[FileType, false], [BinType, true]]) {
         type.dict.set("read", builtin("read", 2, (a) => {
-            const s = fstate(a[0]); if (!s.readable) fail(E.OSError, "not readable");
+            const s = fstate(a[0]); if (!s.readable) fail(Unsupported, "not readable");
             const n = a[1] === undefined || a[1] === null ? -1 : Number(needInt(a[1]));
             if (binary) return rt.bytes(n < 0 ? readAllBin(s) : readNBin(s, n));
             return n < 0 ? readTextAll(s) : readTextN(s, n);
         }, 1));
         type.dict.set("readline", builtin("readline", 2, (a) => {
-            const s = fstate(a[0]); if (!s.readable) fail(E.OSError, "not readable");
+            const s = fstate(a[0]); if (!s.readable) fail(Unsupported, "not readable");
             const limit = a[1] === undefined || a[1] === null ? -1 : Number(needInt(a[1]));
             return binary ? rt.bytes(readLineBin(s, limit)) : readTextLine(s, limit);
         }, 1));
         type.dict.set("readlines", builtin("readlines", 2, (a) => {
-            const s = fstate(a[0]); if (!s.readable) fail(E.OSError, "not readable");
+            const s = fstate(a[0]); if (!s.readable) fail(Unsupported, "not readable");
             const out = [];
             if (binary) { while (s.pos < byteLen(s)) out.push(rt.bytes(readLineBin(s, -1))); }
             else { const raw = ensureText(s); while (s.tpos < raw.length) out.push(readTextLine(s, -1)); }
@@ -2683,19 +3306,23 @@
             if (binary) return { cls: T.iterator, next: () => s.pos < byteLen(s) ? rt.bytes(readLineBin(s, -1)) : STOP };
             return { cls: T.iterator, next: () => { const raw = ensureText(s); return s.tpos < raw.length ? readTextLine(s, -1) : STOP; } };
         }));
+        type.dict.set("__next__", builtin("__next__", 1, (a) => {
+            const s = fstate(a[0]); if (!s.readable) fail(Unsupported, "not readable");
+            if (binary ? s.pos >= byteLen(s) : s.tpos >= ensureText(s).length) throw rt.makeExc(E.StopIteration, []);
+            return binary ? rt.bytes(readLineBin(s, -1)) : readTextLine(s, -1);
+        }));
         type.dict.set("write", builtin("write", 2, (a) => {
-            const s = fstate(a[0]); if (!s.writable) fail(E.OSError, "not writable");
+            const s = fstate(a[0]); if (!s.writable) fail(Unsupported, "not writable");
             let bytes, writtenLen;
             if (binary) {
-                if (a[1] === null || typeof a[1] !== "object" || a[1].cls !== T.bytes) fail(E.TypeError, "a bytes-like object is required, not '" + typeOf(a[1]).name + "'");
-                bytes = a[1].items; writtenLen = bytes.length;
+                bytes = needBuffer(a[1]); writtenLen = bytes.length;
             } else {
                 let text = needStr(a[1]);
                 writtenLen = rt.strLen(text);
                 syncTextBytePos(s);
                 if (s.newline === "\r" && text.indexOf("\n") !== -1) text = text.replace(/\n/g, "\r");
                 else if (s.newline === "\r\n" && text.indexOf("\n") !== -1) text = text.replace(/\n/g, "\r\n");
-                bytes = bytesOfText(s, text);
+                bytes = bytesOfText(s, text, s.pos);
             }
             const buf = ensureBuf(s);
             if (s.pos + bytes.length > MAX_FILE) fileTooLarge();
@@ -2728,6 +3355,17 @@
         type.dict.set("truncate", builtin("truncate", 2, (a) => { const s = fstate(a[0]); if (!binary) syncTextBytePos(s); const buf = ensureBuf(s); const n = a[1] === undefined || a[1] === null ? s.pos : Number(needInt(a[1])); if (n < 0) fail(E.OSError, "[Errno 22] Invalid argument"); if (n > MAX_FILE) fileTooLarge(); if (n < buf.length) buf.length = n; else while (buf.length < n) buf.push(0); s.dirty = true; s.rawText = null; s.tpos = 0; return BigInt(n); }, 1));
         type.dict.set("readable", builtin("readable", 1, (a) => fstate(a[0]).readable));
         type.dict.set("writable", builtin("writable", 1, (a) => fstate(a[0]).writable));
+        type.dict.set("seekable", builtin("seekable", 1, (a) => { fstate(a[0]); return true; }));
+        if (binary) {
+            type.dict.set("readinto", builtin("readinto", 2, (a) => {
+                const s = fstate(a[0]); if (!s.readable) fail(Unsupported, "not readable");
+                if (!rt.bufWritable(a[1])) fail(E.TypeError, "readinto() argument must be read-write bytes-like object, not " + typeOf(a[1]).name);
+                const got = readNBin(s, rt.bufItems(a[1]).length);
+                rt.bufStore(a[1], 0, got);
+                return BigInt(got.length);
+            }));
+            type.dict.set("read1", type.dict.get("read"));
+        }
         type.dict.set("__enter__", builtin("__enter__", 1, (a) => a[0]));
         type.dict.set("__exit__", builtin("__exit__", 4, (a) => { rt.callMethod(a[0], "close", []); return false; }));
         type.dict.set("closed", { cls: T.property, fget: builtin("closed", 1, (a) => a[0].dict.get("_f").closed), fset: null, fdel: null, doc: null });
@@ -2820,50 +3458,253 @@
     for (const name of ["isinstance", "issubclass", "hasattr", "getattr", "setattr", "delattr", "divmod", "iter", "next", "format"]) B.get(name).unpackArgs = true;
     def("dir", 1, (a) => list(a.length ? dirOf(a[0]) : []), 0);
     def("globals", 0, () => { const m = rt.entryModule(); return m ? rt.namespaceView(m.globals) : dict(); });
-    def("locals", 0, () => dict());
+    // A call of one of these by its name passes the scope it is in.
+    def("locals", 0, () => call(B.get("globals"), [], null));
+    const OWN_SCOPE = { globals: B.get("globals"), locals: B.get("locals"), vars: B.get("vars"), dir: B.get("dir") };
+    R.scope = function (f, globals, ns, names, values) {
+        if (f === OWN_SCOPE.globals) return rt.namespaceView(globals);
+        if (f !== OWN_SCOPE.locals && f !== OWN_SCOPE.vars && f !== OWN_SCOPE.dir) return call(f, [], null);
+        let d;
+        if (names === null) d = rt.namespaceView(ns !== null ? ns : globals);
+        else { d = dict(); for (let i = 0; i < names.length; i++) if (values[i] !== rt.UNBOUND) dictSet(d, names[i], values[i]); }
+        return f === OWN_SCOPE.dir ? list(drain(d).sort(rt.compareStrings)) : d;
+    };
     def("type", 3, (a) => a.length === 1 ? typeOf(a[0]) : rt.buildclass(null, rt.mapFromDict(rt.asDict(a[2])), needStr(a[0]), drain(a[1]), null), 1);
     B.set("type", TypeType);
     def("__import__", -1, (a) => R.import(needStr(a[0]), null));
     def("__build_class__", -1, () => fail(E.RuntimeError, "__build_class__ is internal"));
     def("breakpoint", -1, () => null);
     def("help", -1, () => { rt.writeOut("help() is not available in this environment\n", null); return null; });
-    def("memoryview", 1, (a) => a[0]);
-    // bytearray: a mutable bytes (a subtype here, so every bytes method and
-    // structural operation applies; CPython keeps them distinct).
+    // ---- memoryview ----------------------------------------------------------------------------------------------
+    // A view of a bytes or bytearray object's memory: `count` elements of
+    // `size` bytes, `step` bytes apart from `start`, read and written in
+    // place. One dimension only; the format is a native struct character.
     {
-        const BA = rt.newType("bytearray", [T.bytes], new Map(), "builtins");
+        const MV = T.memoryview;
+        const SIZES = { c: 1, b: 1, B: 1, "?": 1, h: 2, H: 2, i: 4, I: 4, l: 4, L: 4, q: 8, Q: 8, n: 8, N: 8, P: 8, f: 4, d: 8 };
+        const LIMITS = { b: [-128n, 127n], B: [0n, 255n], h: [-32768n, 32767n], H: [0n, 65535n], i: [-2147483648n, 2147483647n], I: [0n, 4294967295n], q: [-9223372036854775808n, 9223372036854775807n], Q: [0n, 18446744073709551615n] };
+        LIMITS.l = LIMITS.i; LIMITS.L = LIMITS.I; LIMITS.n = LIMITS.q; LIMITS.N = LIMITS.P = LIMITS.Q;
+        const cell = new DataView(new ArrayBuffer(8));
+        const view = (src, start, step, count, fmt, readonly) => ({ cls: MV, src: src, start: start, step: step, count: count, fmt: fmt, size: SIZES[fmt], whole: src.items.length, readonly: readonly, released: false });
+        const alive = (v) => { if (v.released) fail(E.ValueError, "operation forbidden on released memoryview object"); return v; };
+        // The memory viewed. CPython refuses to resize an object while a view
+        // of it exists; here the view finds out when it is next used.
+        const memory = (v) => { const items = alive(v).src.items; if (items.length !== v.whole) fail(E.BufferError, "the object under this memoryview was resized"); return items; };
+        rt.viewBytes = (v) => {
+            const items = memory(v), out = [];
+            if (v.step === v.size) return items.slice(v.start, v.start + v.count * v.size);
+            for (let i = 0, at = v.start; i < v.count; i++, at += v.step) for (let k = 0; k < v.size; k++) out.push(items[at + k]);
+            return out;
+        };
+        // Writing to a bytes-like object: whether it can be, and `bytes` put
+        // at byte offset `at` of it.
+        rt.bufWritable = (v) => v !== null && typeof v === "object" && (v.cls === MV ? !alive(v).readonly : v.items !== undefined && isInstance(v, T.bytearray));
+        rt.bufStore = (v, at, bytes) => {
+            const items = v.cls === MV ? memory(v) : v.items;
+            for (let k = 0; k < bytes.length; k++, at++) items[v.cls === MV ? v.start + Math.floor(at / v.size) * v.step + at % v.size : at] = bytes[k];
+        };
+        const load = (v, items, i) => {
+            const at = v.start + i * v.step, x = items[at];
+            switch (v.fmt) { case "B": return BigInt(x); case "c": return rt.bytes([x]); case "?": return x !== 0; case "b": return BigInt(x > 127 ? x - 256 : x); }
+            for (let k = 0; k < v.size; k++) cell.setUint8(k, items[at + k]);
+            switch (v.fmt) {
+                case "h": return BigInt(cell.getInt16(0, true)); case "H": return BigInt(cell.getUint16(0, true));
+                case "i": case "l": return BigInt(cell.getInt32(0, true)); case "I": case "L": return BigInt(cell.getUint32(0, true));
+                case "f": return cell.getFloat32(0, true); case "d": return cell.getFloat64(0, true);
+                case "q": case "n": return cell.getBigInt64(0, true);
+            }
+            return cell.getBigUint64(0, true);
+        };
+        const store = (v, items, i, x) => {
+            const at = v.start + i * v.step, f = v.fmt;
+            const bad = (cls, what) => fail(cls, "memoryview: invalid " + what + " for format '" + f + "'");
+            if (f === "c") { const b = x !== null && typeof x === "object" && x.cls === T.bytes ? x.items : bad(E.TypeError, "type"); if (b.length !== 1) bad(E.ValueError, "value"); items[at] = b[0]; return; }
+            if (f === "?") { items[at] = truth(x) ? 1 : 0; return; }
+            if (f === "f" || f === "d") {
+                if (!isNum(x)) { const m = x !== null && typeof x === "object" ? typeMethod(x, "__float__") : undefined; if (m === undefined) bad(E.TypeError, "type"); x = call(descrGet(m, x, typeOf(x)), [], null); }
+                if (f === "f") cell.setFloat32(0, toFloat(x), true); else cell.setFloat64(0, toFloat(x), true);
+            } else {
+                if (!isInt(x) && (x === null || typeof x !== "object" || typeMethod(x, "__index__") === undefined)) bad(E.TypeError, "type");
+                const n = rt.indexOf(x), [low, high] = LIMITS[f];
+                if (n < low || n > high) bad(E.ValueError, "value");
+                cell.setBigInt64(0, BigInt.asIntN(64, n), true);
+            }
+            for (let k = 0; k < v.size; k++) items[at + k] = cell.getUint8(k);
+        };
+        rt.constructors.set(MV, (args, kw) => {
+            const o = args[0] !== undefined ? args[0] : kwget(kw, "object", undefined);
+            if (o === undefined) fail(E.TypeError, "memoryview() missing required argument 'object' (pos 1)");
+            if (o !== null && typeof o === "object" && o.cls === MV) { memory(o); return Object.assign({}, o); }
+            if (rt.bufItems(o) === undefined) fail(E.TypeError, "memoryview: a bytes-like object is required, not '" + typeOf(o).name + "'");
+            return view(o, 0, 1, o.items.length, "B", !isInstance(o, T.bytearray));
+        });
+        const isSliceObj = (k) => k !== null && typeof k === "object" && k.cls === T.slice;
+        const sliced = (v, k) => { const [start, , step, count] = rt.sliceIndices(k, v.count); return Object.assign({}, v, { start: v.start + start * v.step, step: v.step * step, count: count }); };
+        const place = (v, k) => {
+            if (k !== null && typeof k === "object" && k.cls === T.tuple) fail(E.NotImplementedError, "multi-dimensional indexing is not implemented");
+            if (!isInt(k) && (k === null || typeof k !== "object" || typeMethod(k, "__index__") === undefined)) fail(E.TypeError, "memoryview: invalid slice key");
+            let i = Number(rt.indexOf(k));
+            if (i < 0) i += v.count;
+            if (i < 0 || i >= v.count) fail(E.IndexError, "index out of bounds on dimension 1");
+            return i;
+        };
+        const values = (v) => { const items = memory(v), out = []; for (let i = 0; i < v.count; i++) out.push(load(v, items, i)); return out; };
+        method(MV, "__len__", 1, (a) => BigInt(alive(a[0]).count));
+        method(MV, "__getitem__", 2, (a) => { const v = a[0], items = memory(v); return isSliceObj(a[1]) ? sliced(v, a[1]) : load(v, items, place(v, a[1])); });
+        method(MV, "__setitem__", 3, (a) => {
+            const v = a[0], items = memory(v);
+            if (v.readonly) fail(E.TypeError, "cannot modify read-only memory");
+            if (!isSliceObj(a[1])) { store(v, items, place(v, a[1]), a[2]); return null; }
+            const to = sliced(v, a[1]), from = needBuffer(a[2]), fmt = a[2].cls === MV ? a[2].fmt : "B";
+            if (fmt !== v.fmt || from.length !== to.count * to.size) fail(E.ValueError, "memoryview assignment: lvalue and rvalue have different structures");
+            const src = from === items ? from.slice() : from;
+            for (let i = 0, at = to.start, n = 0; i < to.count; i++, at += to.step) for (let k = 0; k < to.size; k++) items[at + k] = src[n++];
+            return null;
+        });
+        method(MV, "__delitem__", 2, (a) => fail(E.TypeError, a[0].readonly ? "cannot modify read-only memory" : "cannot delete memory"));
+        method(MV, "__iter__", 1, (a) => { const v = a[0]; memory(v); let i = 0; return { cls: T.iterator, next: () => i < v.count ? load(v, memory(v), i++) : STOP }; });
+        method(MV, "__eq__", 2, (a) => {
+            const v = a[0], o = a[1];
+            if (v === o) return true;
+            const items = v.released ? undefined : rt.bufItems(o);
+            if (items === undefined) return NOTIMPL;
+            const fmt = o.cls === MV ? o.fmt : "B";
+            if (fmt === v.fmt && fmt !== "f" && fmt !== "d") { const mine = rt.viewBytes(v); return mine.length === items.length && mine.every((x, i) => x === items[i]); }
+            const x = values(v), y = o.cls === MV ? values(o) : items.map(BigInt);
+            return x.length === y.length && x.every((e, i) => eq(e, y[i]));
+        });
+        method(MV, "__hash__", 1, (a) => {
+            if (!alive(a[0]).readonly) fail(E.ValueError, "cannot hash writable memoryview object");
+            if (!"Bbc".includes(a[0].fmt)) fail(E.ValueError, "memoryview: hashing is restricted to formats 'B', 'b' or 'c'");
+            return rt.hashInt(rt.bytes(rt.viewBytes(a[0])));
+        });
+        method(MV, "__repr__", 1, (a) => "<" + (a[0].released ? "released " : "") + "memory at 0x" + rt.ident(a[0]).toString(16).padStart(16, "0") + ">");
+        method(MV, "__enter__", 1, (a) => alive(a[0]));
+        method(MV, "__exit__", -1, (a) => { a[0].released = true; return null; });
+        method(MV, "release", 1, (a) => { a[0].released = true; return null; });
+        method(MV, "tobytes", 2, (a) => { if (a[1] !== undefined && a[1] !== null && !["C", "F", "A"].includes(a[1])) fail(E.ValueError, "order must be 'C', 'F' or 'A'"); return rt.bytes(rt.viewBytes(a[0])); }, 1);
+        method(MV, "tolist", 1, (a) => list(values(a[0])));
+        method(MV, "hex", 3, (a) => rt.bytesHex(rt.viewBytes(a[0]), a[1], a[2]), 1);
+        method(MV, "toreadonly", 1, (a) => { memory(a[0]); return Object.assign({}, a[0], { readonly: true }); });
+        method(MV, "cast", 3, (a) => {
+            const v = a[0], whole = memory(v), bytes = v.count * v.size;
+            let fmt = needStr(a[1]);
+            if (fmt[0] === "@") fmt = fmt.slice(1);
+            if (SIZES[fmt] === undefined) fail(E.ValueError, "memoryview: destination format must be a native single character format prefixed with an optional '@'");
+            if (v.step !== v.size) fail(E.TypeError, "memoryview: casts are restricted to C-contiguous views");
+            if (!"Bbc".includes(fmt) && !"Bbc".includes(v.fmt)) fail(E.TypeError, "memoryview: cannot cast between two non-byte formats");
+            if (bytes % SIZES[fmt] !== 0) fail(E.TypeError, "memoryview: length is not a multiple of itemsize");
+            const out = Object.assign({}, v, { fmt: fmt, size: SIZES[fmt], step: SIZES[fmt], count: bytes / SIZES[fmt], whole: whole.length });
+            if (a[2] !== undefined) {
+                const shape = drain(a[2]).map((x) => Number(needInt(x)));
+                if (shape.length !== 1) fail(E.NotImplementedError, "memoryview: only one-dimensional views are supported");
+                if (shape[0] !== out.count) fail(E.TypeError, "memoryview: product(shape) * itemsize != buffer size");
+            }
+            return out;
+        }, 2);
+        namedParams(MV.dict, { tobytes: "self order", hex: "self sep bytes_per_sep", cast: "self format shape" });
+        const attr = (name, get) => MV.dict.set(name, { cls: T.property, fget: builtin(name, 1, (a) => get(alive(a[0]))), fset: null, fdel: null, doc: null });
+        attr("obj", (v) => v.src); attr("nbytes", (v) => BigInt(v.count * v.size)); attr("itemsize", (v) => BigInt(v.size));
+        attr("format", (v) => v.fmt); attr("ndim", () => 1n); attr("readonly", (v) => v.readonly); attr("suboffsets", () => tuple([]));
+        attr("shape", (v) => tuple([BigInt(v.count)])); attr("strides", (v) => tuple([BigInt(v.step)]));
+        for (const name of ["c_contiguous", "f_contiguous", "contiguous"]) attr(name, (v) => v.step === v.size || v.count < 2);
+        B.set("memoryview", MV);
+    }
+    // bytearray: a mutable bytes, with its own copy of the methods of bytes.
+    {
+        const BA = rt.newType("bytearray", [ObjectType], new Map(T.bytes.dict), "builtins");
+        BA.dict.delete("__new__"); BA.dict.delete("__bytes__");
         T.bytearray = BA;
-        rt.constructors.set(BA, (args, kw, cls) => { const b = rt.constructors.get(T.bytes)(args, kw, T.bytes); return { cls: cls, items: b.items.slice(), dict: new Map() }; });
-        const item = (v) => { const n = Number(needInt(v)); if (n < 0 || n > 255) fail(E.ValueError, "byte must be in range(0, 256)"); return n; };
-        const items = (v) => { if (v !== null && typeof v === "object" && v.items !== undefined && isInstance(v, T.bytes)) return v.items; if (typeof v === "string") fail(E.TypeError, "a bytes-like object is required, not 'str'"); return drain(v).map(item); };
+        const array = (items) => ({ cls: BA, items: items, dict: new Map() });
+        rt.constructors.set(BA, (args, kw, cls) => ({ cls: cls, items: bytesFrom(args, kw, "bytearray"), dict: new Map() }));
+        const item = (v) => byteOf(v, "byte");
+        const isSliceObj = (k) => k !== null && typeof k === "object" && k.cls === T.slice;
+        const place = (arr, k, what) => { let i = Number(rt.indexOf(k, "bytearray")); if (i < 0) i += arr.length; if (i < 0 || i >= arr.length) fail(E.IndexError, what); return i; };
+        // Replaces arr[start:stop] in place.
+        const splice = (arr, start, stop, values) => {
+            const rest = arr.slice(Math.max(start, stop)), put = values === arr ? values.slice() : values;
+            arr.length = start;
+            for (let i = 0; i < put.length; i++) arr.push(put[i]);
+            for (let i = 0; i < rest.length; i++) arr.push(rest[i]);
+        };
+        // The methods it shares with bytes give bytearrays back.
+        const asArrays = (r) => {
+            if (r === null || typeof r !== "object") return r;
+            if (r.cls === T.bytes) return array(r.items);
+            if (r.cls === T.list || r.cls === T.tuple) r.items = r.items.map(asArrays);
+            return r;
+        };
+        for (const name of ["capitalize", "center", "expandtabs", "join", "ljust", "lower", "lstrip", "partition", "removeprefix", "removesuffix", "replace", "rjust", "rpartition", "rsplit", "rstrip", "split", "splitlines", "strip", "swapcase", "title", "translate", "upper", "zfill", "__mod__"]) {
+            const f = T.bytes.dict.get(name), g = builtin(name, f.arity, (a) => asArrays(f.code(a)), f.minArity);
+            g.params = f.params;
+            BA.dict.set(name, g);
+        }
         BA.dict.set("append", builtin("append", 2, (a) => { a[0].items.push(item(a[1])); return null; }));
-        BA.dict.set("extend", builtin("extend", 2, (a) => { for (const x of items(a[1])) a[0].items.push(x); return null; }));
+        BA.dict.set("extend", builtin("extend", 2, (a) => {
+            const v = a[1], arr = a[0].items;
+            let values = rt.bufItems(v);
+            if (values === undefined) {
+                if (typeof v === "string") fail(E.TypeError, "expected iterable of integers; got: 'str'");
+                if (!rt.isIterable(v)) fail(E.TypeError, "can't extend bytearray with " + typeOf(v).name);
+                values = byteList(v, "byte");
+            }
+            for (let i = 0, n = values.length; i < n; i++) arr.push(values[i]);
+            return null;
+        }));
         BA.dict.set("insert", builtin("insert", 3, (a) => { let i = Number(needInt(a[1])); const n = a[0].items.length; if (i < 0) i = Math.max(0, i + n); a[0].items.splice(Math.min(i, n), 0, item(a[2])); return null; }));
-        BA.dict.set("pop", builtin("pop", 2, (a) => { const arr = a[0].items; if (!arr.length) fail(E.IndexError, "pop from empty bytearray"); let i = a[1] === undefined ? arr.length - 1 : Number(needInt(a[1])); if (i < 0) i += arr.length; if (i < 0 || i >= arr.length) fail(E.IndexError, "pop index out of range"); return BigInt(arr.splice(i, 1)[0]); }, 1));
+        BA.dict.set("pop", builtin("pop", 2, (a) => { const arr = a[0].items; if (!arr.length) fail(E.IndexError, "pop from empty bytearray"); let i = a[1] === undefined ? arr.length - 1 : Number(needInt(a[1])); if (i < 0) i += arr.length; if (i < 0 || i >= arr.length) fail(E.IndexError, "pop index out of range"); return BigInt(i === arr.length - 1 ? arr.pop() : arr.splice(i, 1)[0]); }, 1));
         BA.dict.set("remove", builtin("remove", 2, (a) => { const i = a[0].items.indexOf(item(a[1])); if (i < 0) fail(E.ValueError, "value not found in bytearray"); a[0].items.splice(i, 1); return null; }));
         BA.dict.set("clear", builtin("clear", 1, (a) => { a[0].items.length = 0; return null; }));
         BA.dict.set("reverse", builtin("reverse", 1, (a) => { a[0].items.reverse(); return null; }));
-        BA.dict.set("copy", builtin("copy", 1, (a) => ({ cls: BA, items: a[0].items.slice(), dict: new Map() })));
+        BA.dict.set("copy", builtin("copy", 1, (a) => array(a[0].items.slice())));
         BA.dict.set("__setitem__", builtin("__setitem__", 3, (a) => {
             const arr = a[0].items;
-            if (a[1] !== null && typeof a[1] === "object" && a[1].cls === T.slice) { const [start, stop, step, count] = rt.sliceIndices(a[1], arr.length); const values = items(a[2]); if (step === 1) { arr.splice(start, Math.max(0, stop - start), ...values); return null; } if (values.length !== count) fail(E.ValueError, "attempt to assign bytes of size " + values.length + " to extended slice of size " + count); for (let i = 0, j = start; i < count; i++, j += step) arr[j] = values[i]; return null; }
-            let i = Number(needInt(a[1])); if (i < 0) i += arr.length; if (i < 0 || i >= arr.length) fail(E.IndexError, "bytearray index out of range"); arr[i] = item(a[2]); return null;
+            if (!isSliceObj(a[1])) { const i = place(arr, a[1], "bytearray index out of range"); arr[i] = item(a[2]); return null; }
+            let values = rt.bufItems(a[2]);
+            if (values === undefined) {
+                if (typeof a[2] === "string" || !rt.isIterable(a[2])) fail(E.TypeError, "can assign only bytes, buffers, or iterables of ints in range(0, 256)");
+                values = byteList(a[2], "byte");
+            }
+            const [start, stop, step, count] = rt.sliceIndices(a[1], arr.length);
+            if (step === 1) { splice(arr, start, stop, values); return null; }
+            if (values.length === 0) { dropSlice(a[0], start, step, count); return null; }
+            if (values.length !== count) fail(E.ValueError, "attempt to assign bytes of size " + values.length + " to extended slice of size " + count);
+            if (values === arr) values = values.slice();
+            for (let i = 0, j = start; i < count; i++, j += step) arr[j] = values[i];
+            return null;
         }));
-        BA.dict.set("__delitem__", builtin("__delitem__", 2, (a) => { const arr = a[0].items; if (a[1] !== null && typeof a[1] === "object" && a[1].cls === T.slice) { const [start, stop, step, count] = rt.sliceIndices(a[1], arr.length); if (step === 1) { arr.splice(start, Math.max(0, stop - start)); return null; } const drop = new Set(); for (let i = 0, j = start; i < count; i++, j += step) drop.add(j); a[0].items = arr.filter((_, i) => !drop.has(i)); return null; } let i = Number(needInt(a[1])); if (i < 0) i += arr.length; if (i < 0 || i >= arr.length) fail(E.IndexError, "bytearray index out of range"); arr.splice(i, 1); return null; }));
-        BA.dict.set("__iadd__", builtin("__iadd__", 2, (a) => { for (const x of items(a[1])) a[0].items.push(x); return a[0]; }));
-        BA.dict.set("__add__", builtin("__add__", 2, (a) => ({ cls: BA, items: a[0].items.concat(items(a[1])), dict: new Map() })));
+        const dropSlice = (b, start, step, count) => {
+            const arr = b.items, drop = new Set();
+            for (let i = 0, j = start; i < count; i++, j += step) drop.add(j);
+            const kept = arr.filter((_, i) => !drop.has(i));
+            splice(arr, 0, arr.length, kept);
+        };
+        BA.dict.set("__delitem__", builtin("__delitem__", 2, (a) => {
+            const arr = a[0].items;
+            if (!isSliceObj(a[1])) { arr.splice(place(arr, a[1], "bytearray index out of range"), 1); return null; }
+            const [start, stop, step, count] = rt.sliceIndices(a[1], arr.length);
+            if (step === 1) splice(arr, start, stop, []); else dropSlice(a[0], start, step, count);
+            return null;
+        }));
+        BA.dict.set("__iadd__", builtin("__iadd__", 2, (a) => { const arr = a[0].items, more = rt.bufItems(a[1]); if (more === undefined) fail(E.TypeError, "can't concat " + typeOf(a[1]).name + " to " + typeOf(a[0]).name); for (let i = 0, n = more.length; i < n; i++) arr.push(more[i]); return a[0]; }));
+        BA.dict.set("__add__", builtin("__add__", 2, (a) => { const more = rt.bufItems(a[1]); return more === undefined ? NOTIMPL : array(a[0].items.concat(more)); }));
         // Repetition keeps the bytearray type, from either side.
         const repeated = (ba, n) => rt.baseBinop("mul", { cls: T.bytes, items: ba.items }, n, false).items;
-        const times = (a) => isInt(a[1]) ? { cls: BA, items: repeated(a[0], a[1]), dict: new Map() } : NOTIMPL;
+        const times = (a) => isInt(a[1]) ? array(repeated(a[0], a[1])) : NOTIMPL;
         BA.dict.set("__mul__", builtin("__mul__", 2, times));
         BA.dict.set("__rmul__", builtin("__rmul__", 2, times));
         BA.dict.set("__imul__", builtin("__imul__", 2, (a) => { if (!isInt(a[1])) return NOTIMPL; a[0].items = repeated(a[0], a[1]); return a[0]; }));
-        BA.dict.set("__repr__", builtin("__repr__", 1, (a) => "bytearray(" + rt.bytesRepr(a[0], true) + ")"));
+        BA.dict.set("__repr__", builtin("__repr__", 1, (a) => typeOf(a[0]).name + "(" + rt.bytesRepr(a[0], true) + ")"));
         BA.dict.set("__hash__", null);
         BA.dict.set("__iter__", builtin("__iter__", 1, (a) => iter({ cls: T.bytes, items: a[0].items })));
         // A slice of a bytearray is a bytearray.
-        BA.dict.set("__getitem__", builtin("__getitem__", 2, (a) => { const r = getitem({ cls: T.bytes, items: a[0].items }, a[1]); return r !== null && typeof r === "object" && r.cls === T.bytes ? { cls: BA, items: r.items, dict: new Map() } : r; }));
-        BA.dict.set("__eq__", builtin("__eq__", 2, (a) => a[1] !== null && typeof a[1] === "object" && a[1].items !== undefined && isInstance(a[1], T.bytes) && a[0].items.length === a[1].items.length && a[0].items.every((x, i) => x === a[1].items[i])));
+        BA.dict.set("__getitem__", builtin("__getitem__", 2, (a) => {
+            const arr = a[0].items;
+            if (!isSliceObj(a[1])) return BigInt(arr[place(arr, a[1], "bytearray index out of range")]);
+            return array(getitem({ cls: T.bytes, items: arr }, a[1]).items);
+        }));
+        byteCompare(BA, rt.bufItems);
+        immutableNew(BA);
         B.set("bytearray", BA);
     }
     B.set("__name__", "builtins");

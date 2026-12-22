@@ -1,0 +1,93 @@
+'"a\nb"' -> JSONDecodeError | Invalid control character at: line 1 column 3 (char 2) ('Invalid control character at: line 1 column 3 (char 2)',)
+'"a\x00b"' -> JSONDecodeError | Invalid control character at: line 1 column 3 (char 2) ('Invalid control character at: line 1 column 3 (char 2)',)
+'["ok","a\tb"]' -> JSONDecodeError | Invalid control character at: line 1 column 9 (char 8) ('Invalid control character at: line 1 column 9 (char 8)',)
+'{"a\n":1}' -> JSONDecodeError | Invalid control character at: line 1 column 4 (char 3) ('Invalid control character at: line 1 column 4 (char 3)',)
+'"abc' -> JSONDecodeError | Unterminated string starting at: line 1 column 1 (char 0) ('Unterminated string starting at: line 1 column 1 (char 0)',)
+'"\\' -> JSONDecodeError | Unterminated string starting at: line 1 column 1 (char 0) ('Unterminated string starting at: line 1 column 1 (char 0)',)
+'"\\q"' -> JSONDecodeError | Invalid \escape: line 1 column 2 (char 1) ('Invalid \\escape: line 1 column 2 (char 1)',)
+'"\\u12"' -> JSONDecodeError | Invalid \uXXXX escape: line 1 column 3 (char 2) ('Invalid \\uXXXX escape: line 1 column 3 (char 2)',)
+'"\\u12G4"' -> JSONDecodeError | Invalid \uXXXX escape: line 1 column 3 (char 2) ('Invalid \\uXXXX escape: line 1 column 3 (char 2)',)
+'"\\ud83d\\ude00"' -> '😀'
+'"\\ud83d"' -> '\ud83d'
+'"\\ud83dx"' -> '\ud83dx'
+'"\\ud83d\\u0041"' -> '\ud83dA'
+'[1,]' -> JSONDecodeError | Illegal trailing comma before end of array: line 1 column 3 (char 2) ('Illegal trailing comma before end of array: line 1 column 3 (char 2)',)
+'{"a":1,}' -> JSONDecodeError | Illegal trailing comma before end of object: line 1 column 7 (char 6) ('Illegal trailing comma before end of object: line 1 column 7 (char 6)',)
+'{"a" 1}' -> JSONDecodeError | Expecting ':' delimiter: line 1 column 6 (char 5) ("Expecting ':' delimiter: line 1 column 6 (char 5)",)
+'{a:1}' -> JSONDecodeError | Expecting property name enclosed in double quotes: line 1 column 2 (char 1) ('Expecting property name enclosed in double quotes: line 1 column 2 (char 1)',)
+'[1 2]' -> JSONDecodeError | Expecting ',' delimiter: line 1 column 4 (char 3) ("Expecting ',' delimiter: line 1 column 4 (char 3)",)
+'' -> JSONDecodeError | Expecting value: line 1 column 1 (char 0) ('Expecting value: line 1 column 1 (char 0)',)
+'  ' -> JSONDecodeError | Expecting value: line 1 column 3 (char 2) ('Expecting value: line 1 column 3 (char 2)',)
+'nul' -> JSONDecodeError | Expecting value: line 1 column 1 (char 0) ('Expecting value: line 1 column 1 (char 0)',)
+'tru' -> JSONDecodeError | Expecting value: line 1 column 1 (char 0) ('Expecting value: line 1 column 1 (char 0)',)
+'01' -> JSONDecodeError | Extra data: line 1 column 2 (char 1) ('Extra data: line 1 column 2 (char 1)',)
+'1.' -> JSONDecodeError | Extra data: line 1 column 2 (char 1) ('Extra data: line 1 column 2 (char 1)',)
+'-' -> JSONDecodeError | Expecting value: line 1 column 1 (char 0) ('Expecting value: line 1 column 1 (char 0)',)
+'1e' -> JSONDecodeError | Extra data: line 1 column 2 (char 1) ('Extra data: line 1 column 2 (char 1)',)
+'-Infinity' -> -inf
+'NaN' -> nan
+'[1' -> JSONDecodeError | Expecting ',' delimiter: line 1 column 3 (char 2) ("Expecting ',' delimiter: line 1 column 3 (char 2)",)
+'{"a"' -> JSONDecodeError | Expecting ':' delimiter: line 1 column 5 (char 4) ("Expecting ':' delimiter: line 1 column 5 (char 4)",)
+'{"a":' -> JSONDecodeError | Expecting value: line 1 column 6 (char 5) ('Expecting value: line 1 column 6 (char 5)',)
+'{' -> JSONDecodeError | Expecting property name enclosed in double quotes: line 1 column 2 (char 1) ('Expecting property name enclosed in double quotes: line 1 column 2 (char 1)',)
+'[' -> JSONDecodeError | Expecting value: line 1 column 2 (char 1) ('Expecting value: line 1 column 2 (char 1)',)
+'1 2' -> JSONDecodeError | Extra data: line 1 column 3 (char 2) ('Extra data: line 1 column 3 (char 2)',)
+"{'a':1}" -> JSONDecodeError | Expecting property name enclosed in double quotes: line 1 column 2 (char 1) ('Expecting property name enclosed in double quotes: line 1 column 2 (char 1)',)
+'\ufeff1' -> JSONDecodeError | Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0) ('Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)',)
+'{"a":1,"a":2}' -> {'a': 2}
+'1e400' -> inf
+'-0' -> 0
+'-0.0' -> -0.0
+'123456789012345678901234567890' -> 123456789012345678901234567890
+'1E5' -> 100000.0
+'[[]' -> JSONDecodeError | Expecting ',' delimiter: line 1 column 4 (char 3) ("Expecting ',' delimiter: line 1 column 4 (char 3)",)
+'"\x7f"' -> '\x7f'
+'"é😀"' -> 'é😀'
+' \n\t [1 ,\r 2 ] ' -> [1, 2]
+'[1,\n2,\n x]' -> JSONDecodeError | Expecting value: line 3 column 2 (char 8) ('Expecting value: line 3 column 2 (char 8)',)
+'{"a":[1,2}' -> JSONDecodeError | Expecting ',' delimiter: line 1 column 10 (char 9) ("Expecting ',' delimiter: line 1 column 10 (char 9)",)
+'"a\\\nb"' -> JSONDecodeError | Invalid \escape: line 1 column 3 (char 2) ('Invalid \\escape: line 1 column 3 (char 2)',)
+'{"a":1' -> JSONDecodeError | Expecting ',' delimiter: line 1 column 7 (char 6) ("Expecting ',' delimiter: line 1 column 7 (char 6)",)
+'[1,2' -> JSONDecodeError | Expecting ',' delimiter: line 1 column 5 (char 4) ("Expecting ',' delimiter: line 1 column 5 (char 4)",)
+'"\\u00e9"' -> 'é'
+'[1,,2]' -> JSONDecodeError | Expecting value: line 1 column 4 (char 3) ('Expecting value: line 1 column 4 (char 3)',)
+'{,}' -> JSONDecodeError | Expecting property name enclosed in double quotes: line 1 column 2 (char 1) ('Expecting property name enclosed in double quotes: line 1 column 2 (char 1)',)
+'{"a":}' -> JSONDecodeError | Expecting value: line 1 column 6 (char 5) ('Expecting value: line 1 column 6 (char 5)',)
+'\x0b1' -> JSONDecodeError | Expecting value: line 1 column 1 (char 0) ('Expecting value: line 1 column 1 (char 0)',)
+'a\nb'
+[1]
+[1]
+[1]
+[1]
+TypeError | the JSON object must be str, bytes or bytearray, not int ('the JSON object must be str, bytes or bytearray, not int',)
+TypeError | the JSON object must be str, bytes or bytearray, not NoneType ('the JSON object must be str, bytes or bytearray, not NoneType',)
+[1]
+[1]
+Expecting value '[1,\n x]' 5 2 2 ('Expecting value: line 2 column 2 (char 5)',)
+JSONDecodeError('m: line 2 column 1 (char 2)')
+'m: line 2 column 1 (char 2)'
+'{"1": 4, "null": 3, "1.5": 5}'
+TypeError | keys must be str, int, float, bool or None, not tuple ('keys must be str, int, float, bool or None, not tuple',)
+'{}'
+'NaN'
+ValueError | Out of range float values are not JSON compliant: inf ('Out of range float values are not JSON compliant: inf',)
+TypeError | Object of type set is not JSON serializable ('Object of type set is not JSON serializable',)
+TypeError | Object of type bytes is not JSON serializable ('Object of type bytes is not JSON serializable',)
+'"\\u00e9\\u2028\\u007f\\u0000\\"\\\\/"'
+'"é😀"'
+'[\n  1,\n  [\n    2,\n    {\n      "a": []\n    }\n  ],\n  {}\n]'
+'[1,2]'
+'{"a": 2, "b": 1}'
+'[]'
+'1e+16'
+'1e-07'
+'[1, 2]'
+'{\n"a": 1\n}'
+'[\n  1,\n  2\n]'
+'"x"'
+'{\n--"a": {\n----"1": 2\n--}\n}'
+ValueError | Circular reference detected ('Circular reference detected',)
+'"D"'
+'[\n 1\n]'
+[1]
+([1], 3)

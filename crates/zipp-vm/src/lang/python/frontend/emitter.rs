@@ -1815,7 +1815,8 @@ impl<'a> Emitter<'a> {
         })?;
         let skip = self.jump_if_false(cond)?;
         let key = self.string(name)?;
-        self.helper("unboundlocal", &[key])?;
+        let free = self.sym_kind(name) == SymKind::Free;
+        self.helper(if free { "unboundfree" } else { "unboundlocal" }, &[key])?;
         let end = self.here();
         self.patch(skip, end)?;
         Ok(())
@@ -1960,12 +1961,19 @@ impl<'a> Emitter<'a> {
                     .locals
                     .get(name)
                     .ok_or_else(|| format!("Python emitter: unreserved local {name}"))?;
+                if !self.is_definite(name) {
+                    self.check_bound(dst, name)?;
+                }
                 let unbound = self.unbound()?;
                 self.emit(Instr::Move { dst, src: unbound })?;
                 self.definite.remove(name);
             }
             SymKind::Cell | SymKind::Free => {
                 let cell = self.cell_reg(name)?;
+                if !self.is_definite(name) {
+                    let value = self.cell_get(cell)?;
+                    self.check_bound(value, name)?;
+                }
                 let unbound = self.unbound()?;
                 self.cell_set(cell, unbound)?;
                 self.definite.remove(name);

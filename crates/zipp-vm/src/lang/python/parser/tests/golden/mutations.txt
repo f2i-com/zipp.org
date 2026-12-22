@@ -51,7 +51,7 @@
 10.0 "defdefdefdef f(): return\n\n  x\n": err "invalid syntax. Got unexpected token 'f'" at 13
 10.1 "def (): return\nb'b'0x\n": err "invalid syntax. Got unexpected token '('" at 4
 10.2 "def   (): return\nfx\n": err "invalid syntax. Got unexpected token '('" at 6
-10.3 "def ff(): return\nxx\n": ok 90f76deb88fdef55
+10.3 "def ff(): return\nxx\n": ok 98c2417a8210b927
 10.4 "1.5 f(): returnx  \n\n": err "invalid syntax. Got unexpected token 'f'" at 4
 11.0 "if \n    pass\n": err "invalid syntax. Got unexpected token Newline" at 3
 11.1 "if xbimport  pass\n": err "invalid syntax. Got unexpected token 'pass'" at 13
@@ -93,8 +93,8 @@
 18.2 "for x y: passpass\n": err "invalid syntax. Got unexpected token 'y'" at 6
 18.3 "for  y| pass\n": err "invalid syntax. Got unexpected token 'pass'" at 8
 18.4 "for x : passu": err "invalid syntax. Got unexpected token ':'" at 6
-19.0 "class A    :\n  pass\n": ok caff7a8103120e5d
-19.1 "class A:\n  pass\n": ok 8cf9ee2a890cdea9
+19.0 "class A    :\n  pass\n": ok bed267451ac3fea2
+19.1 "class A:\n  pass\n": ok c3b8b35dcfabe6e6
 19.2 "- 0x(:\n  \n": err "ParseBigIntError { kind: Empty }" at 2
 19.3 "await A(:\n  passpass\n": err "invalid syntax. Got unexpected token ':'" at 8
 19.4 "class Af'{':\n  ,\n": err "invalid syntax. Got unexpected token \"{\"" at 8
@@ -283,7 +283,7 @@
 56.2 ")\n": err "Got unexpected nesting" at 1
 56.3 "asyncasyncasyncasync \n": ok ccde6ef613d954bd
 56.4 ":= \n": err "invalid syntax. Got unexpected token ':='" at 0
-57.0 "async def ff(): awaitawait": ok cbe48375a81da9e6
+57.0 "async def ff(): awaitawait": ok 4738c3552be71a2c
 57.1 "async def f(): await1.5": err "invalid syntax. Got unexpected token '0.5'" at 21
 57.2 "async def oror(): \n": err "unindent does not match any outer indentation level" at 19
 57.3 "1.5 def f(): await\n": err "invalid syntax. Got unexpected token 'def'" at 4
@@ -1129,7 +1129,7 @@
 225.3 "d(a, *b, c=1, **print, e=2)\n": ok a77edf2605822d09
 225.4 "(d, *b, c=1, **a, e=2)\n": err "invalid syntax. Got unexpected token '='" at 9
 226.0 "def f(a, /, bdef1, *c, d e=2, **ff): pass\n": err "invalid syntax. Got unexpected token 'e'" at 25
-226.1 "def f(a, /, b=f\"{x!r:>{y}}\", *c, d, e=2, **f): pass\n": ok 9c6f52cb64f30ece
+226.1 "def f(a, /, b=f\"{x!r:>{y}}\", *c, d, e=2, **f): pass\n": ok 9a634b07d752a2bc
 226.2 "def b(a, /, f=1) *c, d, e2, **f,: pass\n": err "invalid syntax. Got unexpected token '*'" at 17
 226.3 "def f('\\N{DASH}', /, b=1, *c, d, e=2, **f): pass\n": err "invalid syntax. Got unexpected token \"\\N{DASH}\"" at 6
 226.4 "def f(a, /, b=1, *c, d, raise==2, **f): pass\n": err "invalid syntax. Got unexpected token 'raise'" at 24
@@ -1141,7 +1141,7 @@
 228.0 "def f(a, fromfinally' pass\n": err "EOL while scanning string literal" at 27
 228.1 "def faa** ,): pass\n": err "invalid syntax. Got unexpected token '**'" at 7
 228.2 "def f(a, **)f'{'f'{' pass\n": err "invalid syntax. Got unexpected token f\"{\"" at 12
-228.3 "def f(a, **): casecase\n": ok 3dd320cff402b011
+228.3 "def f(a, **): casecase\n": ok 7b4bf3387ea6b63b
 228.4 "= f(a, **): pass\n\n": err "invalid syntax. Got unexpected token '='" at 0
 229.0 "defdef f*, a): pass\n": err "invalid syntax. Got unexpected token 'f'" at 7
 229.1 "def |(*,, a): pass\n": err "invalid syntax. Got unexpected token '|'" at 4
@@ -1458,7 +1458,7 @@
 291.2 "def f[T = int](x: T): \n": err "unindent does not match any outer indentation level" at 23
 291.3 "def f[T = \"\"\"](x: T): pass\n": err "unexpected EOF while parsing" at 27
 291.4 "def [T = T](x: int): pass\n": err "invalid syntax. Got unexpected token '['" at 4
-292.0 "class A[T: int = bool, *Ts = (), **P = [int]]: pass": ok 5d1fae1e94269b17
+292.0 "class A[T: int = bool, *Ts = (), **P = [int]]: pass": ok b6255679a4e247fa
 292.1 "class A[T: int = bool, *Ts = (), **P = importint]]: pass\n": err "Got unexpected nesting" at 50
 292.2 "class A[T: int = bool, *Ts = (), **:= = [int]]: pass\n": err "invalid syntax. Got unexpected token ':='" at 35
 292.3 "class A[T: int = , *Ts = ()async **P = [int]]: pass\n": err "invalid syntax. Got unexpected token ','" at 17

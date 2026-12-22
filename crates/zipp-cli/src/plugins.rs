@@ -175,27 +175,41 @@ fn gpu_disabled_by_env() -> bool {
         .unwrap_or(false)
 }
 
-/// If running Python with GPU enabled, lazily load the optional `zipp_plugin_gpu`
-/// accelerator under `policy` and arm its `attach_vm` hook for `run_zbc_program`.
-/// Never errors when the GPU plugin is absent (Python falls back to CPU kernels).
+/// If running Python with GPU enabled, arm the optional `zipp_plugin_gpu`
+/// accelerator: a program's first GPU call finds it under `policy`, checks it
+/// like any plugin and attaches it. Never errors when the GPU plugin is absent
+/// or refused (Python falls back to CPU kernels); `ZIPP_GPU_LOG` says why.
 fn maybe_arm_gpu_accelerator(plugin_id: &str, args: &[String], policy: &PluginPolicy) {
     if plugin_id != "python"
         || policy.disabled
         || gpu_disabled_by_env()
         || args.iter().any(|a| a == "--no-gpu")
     {
-        zipp_vm::plugin_host::set_auto_gpu_attach(None);
+        disarm_gpu_accelerator();
         return;
     }
-    let mut gm = PluginManager::with_policy(policy.clone());
-    if let Ok(gpu) = gm.load_by_stem("zipp_plugin_gpu") {
-        if let Some(attach) = gpu.descriptor().attach_vm {
-            gpu.pin_for_process();
-            zipp_vm::plugin_host::set_auto_gpu_attach(Some(attach));
-            return;
+    let policy = policy.clone();
+    zipp_vm::plugin_host::set_lazy_gpu_attach(Some(Box::new(move || {
+        let mut gm = PluginManager::with_policy(policy);
+        match gm.load_by_stem("zipp_plugin_gpu") {
+            Ok(gpu) => {
+                let attach = gpu.descriptor().attach_vm?;
+                gpu.pin_for_process();
+                Some(attach)
+            }
+            Err(e) => {
+                if std::env::var_os("ZIPP_GPU_LOG").is_some() {
+                    eprintln!("zipp gpu: running on the CPU: {e}");
+                }
+                None
+            }
         }
-    }
+    })));
+}
+
+fn disarm_gpu_accelerator() {
     zipp_vm::plugin_host::set_auto_gpu_attach(None);
+    zipp_vm::plugin_host::set_lazy_gpu_attach(None);
 }
 
 /// Dispatch an explicit language command (`zipp ts ...`, `zipp php ...`,
@@ -209,7 +223,7 @@ pub fn run_plugin_by_name(
     let plugin = mgr.find_by_name(lang_name)?;
     maybe_arm_gpu_accelerator(plugin.id(), args, policy);
     let res = invoke_plugin_cli_or_file(plugin, args);
-    zipp_vm::plugin_host::set_auto_gpu_attach(None);
+    disarm_gpu_accelerator();
     res
 }
 
@@ -231,7 +245,7 @@ fn dispatch_plugin_file(
     } else {
         run_plugin_file(plugin, file, extra_args)
     };
-    zipp_vm::plugin_host::set_auto_gpu_attach(None);
+    disarm_gpu_accelerator();
     res
 }
 
@@ -297,6 +311,8 @@ pub fn run_file_with_plugin(
 
 fn invoke_plugin_cli_or_file(plugin: &LoadedPlugin, args: &[String]) -> Result<(), String> {
     let host = zipp_vm::plugin_host::host_vtable_ptr();
+    // The process ends with the program.
+    zipp_vm::plugin_host::leave_next_heap();
     let desc = plugin.descriptor();
 
     // Prefer plugin's full CLI entrypoint if provided (supports language-specific flags).

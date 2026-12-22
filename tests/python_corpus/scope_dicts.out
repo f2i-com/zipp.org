@@ -1,0 +1,16 @@
+{'a': 1, 'k': 3, 'args': (9,), 'kw': {'z': 4}, 'x': 3}
+([('v', 1), ('w', 2)], ['v', 'w'], ['v', 'w'])
+Bob is 5
+q-3
+['a'] 5
+True True True True True
+7
+8
+mine
+['vars']
+{'q': 1}
+(2, ['c', 'h'])
+True
+{} False
+({}, ['d', 'z'])
+['__abs__', '__add__'] True

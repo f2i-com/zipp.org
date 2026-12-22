@@ -127,6 +127,7 @@ var __zipp_py = (function () {
         }
     }
     // Calls `visit` on every live subclass of `c` and compacts the list.
+    rt.liveSubclasses = liveSubclasses;
     function liveSubclasses(c, visit) {
         const subs = c.subclasses;
         if (subs === undefined) return;
@@ -156,7 +157,7 @@ var __zipp_py = (function () {
         "frozenset", "range", "function", "builtin_function_or_method", "method", "module",
         "generator", "coroutine", "coroutine_wrapper", "async_generator", "async_generator_asend",
         "NotImplementedType", "ellipsis", "slice", "property", "staticmethod",
-        "classmethod", "super", "cell", "bytes", "list_iterator", "dict_keys", "dict_values",
+        "classmethod", "super", "cell", "bytes", "memoryview", "list_iterator", "dict_keys", "dict_values",
         "dict_items", "enumerate", "zip", "map", "filter", "reversed", "iterator", "code", "traceback", "frame"]) {
         T[name] = newType(name, [], new Map());
     }
@@ -187,6 +188,9 @@ var __zipp_py = (function () {
         return false;
     }
     rt.isInstance = isInstance; rt.isSubclass = isSubclass;
+    // bytes, bytearray and their subclasses keep their bytes in `items`.
+    function isBytes(v) { return isInstance(v, T.bytes) || isInstance(v, T.bytearray); }
+    rt.isBytes = isBytes;
     function isType(v) { return v !== null && typeof v === "object" && v.isType === true; }
     rt.isType = isType;
     function ident(v) {
@@ -213,7 +217,7 @@ var __zipp_py = (function () {
     defExc("OverflowError", E.ArithmeticError); defExc("ZeroDivisionError", E.ArithmeticError); defExc("FloatingPointError", E.ArithmeticError);
     defExc("FileNotFoundError", E.OSError); defExc("PermissionError", E.OSError); defExc("TimeoutError", E.OSError);
     defExc("FileExistsError", E.OSError); defExc("IsADirectoryError", E.OSError); defExc("NotADirectoryError", E.OSError);
-    defExc("UnicodeError", E.ValueError); defExc("UnicodeDecodeError", E.UnicodeError); defExc("UnicodeEncodeError", E.UnicodeError);
+    defExc("UnicodeError", E.ValueError); defExc("UnicodeDecodeError", E.UnicodeError); defExc("UnicodeEncodeError", E.UnicodeError); defExc("UnicodeTranslateError", E.UnicodeError);
     defExc("IndentationError", E.SyntaxError);
     for (const w of ["DeprecationWarning", "PendingDeprecationWarning", "RuntimeWarning", "SyntaxWarning", "UserWarning", "FutureWarning", "ImportWarning", "UnicodeWarning", "BytesWarning", "EncodingWarning", "ResourceWarning"]) defExc(w, E.Warning);
     defExc("StopAsyncIteration"); defExc("JSONDecodeError", E.ValueError);
@@ -656,6 +660,11 @@ var __zipp_py = (function () {
         throw e;
     };
     R.assertfail = function (msg) { throw makeExc(E.AssertionError, msg === null ? [] : [msg]); };
+    R.unboundfree = function (name) {
+        const e = makeExc(E.NameError, ["cannot access free variable '" + name + "' where it is not associated with a value in enclosing scope"]);
+        e.dict.set("name", name);
+        throw e;
+    };
     R.unboundlocal = function (name) {
         fail(E.UnboundLocalError, "cannot access local variable '" + name + "' where it is not associated with a value");
     };
@@ -897,7 +906,7 @@ var __zipp_py = (function () {
         if (meta !== undefined) {
             if (meta !== null && typeof meta === "object" && meta.cls === T.property && t.cls !== null && t.cls !== TypeType && getPlan(t.cls)) {
                 const g = meta.fget;
-                if (g !== null && typeof g === "object" && g.cls === T.function && typeof g.c1 === "function") {
+                if (g !== null && typeof g === "object" && (g.cls === T.function || g.cls === T.builtin_function_or_method) && typeof g.c1 === "function") {
                     t.cls.gp[name] = g; if (t.cls.flagged !== true) noteFlagged(t.cls);
                 }
             }
@@ -1011,7 +1020,7 @@ var __zipp_py = (function () {
             if (ac === T.property || (ac !== undefined && ac !== T.function && lookupType(ac, "__set__") !== undefined)) {
                 if (ac === T.property && t.userClass === true && dict !== undefined && dict !== null) {
                     const g = attr.fget;
-                    if (g !== null && typeof g === "object" && g.cls === T.function && typeof g.c1 === "function") { t.gp[name] = g; if (t.flagged !== true) noteFlagged(t); }
+                    if (g !== null && typeof g === "object" && (g.cls === T.function || g.cls === T.builtin_function_or_method) && typeof g.c1 === "function") { t.gp[name] = g; if (t.flagged !== true) noteFlagged(t); }
                 }
                 return descrGet(attr, obj, t);
             }
@@ -1076,7 +1085,7 @@ var __zipp_py = (function () {
             if (obj.isType) {
                 if (name === "__name__") { obj.name = str(value); return null; }
                 // An enum class's members are fixed.
-                if (obj.members !== undefined && obj.members.includes(obj.dict.get(name))) fail(E.AttributeError, "cannot reassign member '" + name + "'");
+                if (obj.enumData !== undefined && obj.enumData.byName.has(name)) fail(E.AttributeError, "cannot reassign member '" + name + "'");
                 obj.dict.set(name, value); typeChanged(obj, name); return null;
             }
             if (name === "__dict__" && obj.dict !== undefined && obj.dict !== null && obj.cls !== T.module && (obj.cls || ObjectType).noDict !== true) { rt.setInstanceDict(obj, value); return null; }
@@ -1128,6 +1137,7 @@ var __zipp_py = (function () {
     function delattr(obj, name) {
         if (obj !== null && typeof obj === "object" && obj.cls === T.function && (name === "__defaults__" || name === "__kwdefaults__")) { setFuncDefaults(obj, name, null); return null; }
         if (obj !== null && typeof obj === "object" && obj.isType) {
+            if (obj.enumData !== undefined && obj.enumData.byName.has(name)) fail(E.AttributeError, "'" + obj.name + "' cannot delete member '" + name + "'.");
             if (!obj.dict.delete(name)) fail(E.AttributeError, "type object '" + obj.name + "' has no attribute '" + name + "'");
             typeChanged(obj, name);
             return null;
@@ -1990,8 +2000,28 @@ var __zipp_py = (function () {
         fail(TypeError, f.qualname + "() takes " + f.positional + " positional argument" + (f.positional === 1 ? "" : "s") + " but " + got + " " + (got === 1 ? "was" : "were") + " given");
     }
     const listNames = (m) => m.length === 1 ? "'" + m[0] + "'" : m.length === 2 ? "'" + m[0] + "' and '" + m[1] + "'" : m.slice(0, -1).map((x) => "'" + x + "'").join(", ") + ", and '" + m[m.length - 1] + "'";
+    // A builtin that names its parameters (`f.params`) takes each keyword in
+    // its parameter's place; one left out in between is `undefined`.
+    function namedArgs(f, args, kwargs) {
+        const names = f.params, out = args.slice(), self = names[0] === "self" ? 1 : 0;
+        for (const [k, v] of kwargs) {
+            let i = names.indexOf(k);
+            if (i < 0) i = names.indexOf("*" + k);
+            if (i < 0 || (i === 0 && self === 1)) fail(TypeError, f.name + "() got an unexpected keyword argument '" + k + "'");
+            if (i < args.length) fail(TypeError, "argument for " + f.name + "() given by name ('" + k + "') and position (" + (i + 1 - self) + ")");
+            while (out.length < i) out.push(undefined);
+            out[i] = v;
+        }
+        for (let i = 0; i < f.minArity; i++) {
+            if (out[i] !== undefined) continue;
+            if (names[i] === "-") fail(TypeError, f.name + "() takes at least " + (f.minArity - self) + " positional argument" + (f.minArity - self === 1 ? "" : "s") + " (" + (args.length - self) + " given)");
+            fail(TypeError, f.name + "() missing required argument '" + names[i] + "' (pos " + (i + 1 - self) + ")");
+        }
+        return out;
+    }
     function builtinArgs(f, args, kwargs) {
         if (kwargs !== null && kwargs.size) {
+            if (f.params !== undefined && args.length <= f.arity) return namedArgs(f, args, kwargs);
             if (!f.kwnames) fail(TypeError, f.name + "() takes no keyword arguments");
             // A builtin that accepts keywords takes them as a trailing Map.
             args = args.slice(); args.push(kwargs);
@@ -2436,7 +2466,7 @@ var __zipp_py = (function () {
         const newf = lookupType(cls, "__new__"), init = lookupType(cls, "__init__");
         let alloc;
         for (const c of cls.mro) { alloc = rt.allocators.get(c); if (alloc !== undefined) break; }
-        plan = { ctor: rt.constructors.get(cls),
+        plan = { ctor: cls.enumData !== undefined ? rt.enumCall : rt.constructors.get(cls),
             builtinBase: newf !== undefined && newf !== null ? newf.builtinBase : undefined,
             newf: newf !== undefined && newf !== ObjectType.dict.get("__new__") ? newf : undefined,
             init: init !== undefined && init !== ObjectType.dict.get("__init__") ? init : undefined,
@@ -2485,19 +2515,34 @@ var __zipp_py = (function () {
     R.gdel = function (g, name) { if (!g.delete(name)) fail(E.NameError, "name '" + name + "' is not defined"); return null; };
     R.newns = function () { return new Map(); };
     R.nsinit = function (ns, name, qualname, module) { ns.set("__module__", module); ns.set("__qualname__", qualname); return null; };
+    // A class body's namespace is a Map; one that must see its names stored
+    // (an enumeration's, or what a metaclass's `__prepare__` returned) has
+    // `store`, and `load` when it answers for them too.
     R.nsload = function (ns, g, name) {
-        const v = ns.get(name);
+        const v = ns.load === undefined ? ns.get(name) : ns.load(name);
         if (v !== undefined) return v;
         return R.gload(g, name);
     };
-    R.nsstore = function (ns, name, v) { ns.set(name, v); return null; };
+    R.nsstore = function (ns, name, v) { if (ns.store === undefined) ns.set(name, v); else ns.store(name, v); return null; };
     R.annotate = function (container, name, value) {
         let ann = container.get("__annotations__");
         if (ann === undefined) { ann = rt.dict(); container.set("__annotations__", ann); }
         rt.dictSet(ann, name, value);
         return null;
     };
-    R.nsdel = function (ns, name) { if (!ns.delete(name)) fail(E.NameError, name); return null; };
+    R.nsdel = function (ns, name) {
+        if (!ns.delete(name)) fail(E.NameError, "name '" + name + "' is not defined");
+        if (ns.mapping !== undefined) rt.delitem(ns.mapping, name);
+        return null;
+    };
+    // The body's names go to the mapping `__prepare__` made as well.
+    function useMapping(ns, mapping) {
+        const put = (name, v) => { ns.set(name, v); rt.setitem(mapping, name, v); };
+        for (const [k, v] of Array.from(ns)) put(k, v);
+        ns.mapping = mapping;
+        ns.store = put;
+        ns.load = (name) => { try { return rt.getitem(mapping, name); } catch (e) { if (!isInstance(e, E.KeyError)) throw e; return undefined; } };
+    }
 
     // ---- classes -----------------------------------------------------------------------------------
     // `type.__new__(metaclass, name, bases, namespace, **kw)`: the class
@@ -2519,6 +2564,9 @@ var __zipp_py = (function () {
         const slots = ns.get("__slots__");
         if (slots !== undefined) {
             const names = typeof slots === "string" ? [slots] : rt.drain(slots).map((s) => { if (typeof s !== "string") fail(TypeError, "__slots__ items must be strings, not '" + typeOf(s).name + "'"); return s; });
+            // A private name is the class's own, as in its methods.
+            const owner = name.replace(/^_+/, "");
+            if (owner !== "") names.forEach((s, i) => { if (s.startsWith("__") && !s.endsWith("__")) names[i] = "_" + owner + s; });
             const all = new Set(names);
             let sealed = true;
             for (const b of bases) {
@@ -2540,6 +2588,7 @@ var __zipp_py = (function () {
             const f = ns.get(implicit);
             if (f !== undefined && f !== null && typeof f === "object" && f.cls === T.function) ns.set(implicit, { cls: T.classmethod, func: f });
         }
+        for (const b of bases) if (b.enumData !== undefined) { rt.enumFinish(cls, ns, kw); break; }
         // Descriptors learn their attribute name.
         for (const [k, v] of ns) {
             if (v === null || typeof v !== "object" || v.cls === undefined || v.isType) continue;
@@ -2557,12 +2606,6 @@ var __zipp_py = (function () {
         return cls;
     };
     R.buildclass = function (bodyFn, ns, name, bases, kwargs) {
-        let cell = null;
-        if (bodyFn !== null) {
-            const p = prepare(bodyFn, [], null);
-            // The class body runs with its namespace as the only argument.
-            cell = p.self.code(ns);
-        }
         let metaclass = null, kw = null;
         if (kwargs !== null && kwargs.size) {
             for (const [k, v] of kwargs) {
@@ -2602,10 +2645,21 @@ var __zipp_py = (function () {
                 else if (!isSubclass(metaclass, m)) fail(TypeError, "metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases");
             }
         }
+        const prep = bodyFn === null || metaclass === TypeType || !isType(metaclass) ? undefined : lookupType(metaclass, "__prepare__");
+        if (prep !== undefined && prep !== TypeType.dict.get("__prepare__")) {
+            const mapping = call(descrGet(prep, null, metaclass), [name, tuple(bases.slice())], kw);
+            if (rt.lookupType(typeOf(mapping), "__getitem__") === undefined) fail(TypeError, metaclass.name + ".__prepare__() must return a mapping, not " + typeOf(mapping).name);
+            useMapping(ns, mapping);
+        } else if (bodyFn !== null) {
+            for (const b of bases) if (b.enumData !== undefined) { rt.enumBody(ns, name, bases); break; }
+        }
+        // The body runs with its namespace as the only argument and returns
+        // its `__class__` cell, or None.
+        const cell = bodyFn === null ? null : prepare(bodyFn, [], null).self.code(ns);
+        if (ns.mapping !== undefined && ns.has("__annotations__")) rt.setitem(ns.mapping, "__annotations__", ns.get("__annotations__"));
         let cls;
         if (metaclass === TypeType) cls = rt.makeClass(TypeType, name, bases, ns, kw);
-        else if (isType(metaclass)) cls = call(metaclass, [name, tuple(bases.slice()), rt.dictFromMap(ns)], kw);
-        else cls = call(metaclass, [name, tuple(bases.slice()), rt.dictFromMap(ns)], kw);
+        else cls = call(metaclass, [name, tuple(bases.slice()), ns.mapping !== undefined ? ns.mapping : rt.dictFromMap(ns)], kw);
         if (cell !== null && typeof cell === "object" && "v" in cell) cell.v = cls;
         return cls;
     };
@@ -2694,7 +2748,7 @@ var __zipp_py = (function () {
         if (v.map !== undefined) return rt.setIter(v);
         if (v.pyval !== undefined) return baseIter(v.pyval);
         if (isInstance(v, T.range)) return rangeIter(v);
-        if (isInstance(v, T.bytes)) { let i = 0; return { cls: T.iterator, next: () => i < v.items.length ? BigInt(v.items[i++]) : STOP }; }
+        if (rt.isBytes(v)) { let i = 0; return { cls: T.iterator, next: () => i < v.items.length ? BigInt(v.items[i++]) : STOP }; }
         fail(TypeError, "'" + typeOf(v).name + "' object is not iterable");
     }
     rt.baseIter = baseIter;
@@ -2844,7 +2898,7 @@ var __zipp_py = (function () {
     R.meq = function (subject, value) { return rt.eq(subject, value); };
     function sequenceItems(subject) {
         if (subject === null || typeof subject !== "object") return null;
-        if (subject.items !== undefined && Array.isArray(subject.items) && !isInstance(subject, T.bytes)) return subject.items;
+        if (subject.items !== undefined && Array.isArray(subject.items) && !rt.isBytes(subject)) return subject.items;
         if (isInstance(subject, T.range)) return rt.drain(subject);
         return null;
     }

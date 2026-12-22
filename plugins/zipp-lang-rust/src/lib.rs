@@ -323,7 +323,7 @@ fn compile_rust_zbc_and_ctx(
     // Natives are registered dynamically via ZippNativeDecl on core zipp.exe!
     prog.rust_natives = false;
     #[cfg(feature = "precompile-runtime")]
-    let zbc = precompiled::encode(&prog, runtime_js_text());
+    let zbc = precompiled::encode(&prog);
     #[cfg(not(feature = "precompile-runtime"))]
     let zbc = zipp_bytecode::codec::encode(&prog, None);
     let zbc = zbc.ok_or_else(|| "zipp-lang-rust: failed to encode ZBC".to_owned())?;
@@ -492,21 +492,30 @@ extern "C" fn rust_run_cli(
         }
     }
     let Some(target) = args.get(idx) else {
-        eprintln!("usage: zipp rs [--test] [--bc] <file.rs|project-dir> [args...]");
+        eprintln!("usage: zipp rs [--test] [--bc] <file.rs|project-dir|-> [args...]");
         return 1;
     };
-    let entry = match resolve_entry(Path::new(target), test_mode) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("zipp rs: {e}");
+    let (entry, src) = if target == "-" {
+        let mut src = String::new();
+        if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut src) {
+            eprintln!("zipp rs: cannot read stdin: {e}");
             return 1;
         }
-    };
-    let src = match std::fs::read_to_string(&entry) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("zipp rs: cannot read '{}': {e}", entry.display());
-            return 1;
+        (PathBuf::from("<stdin>"), src)
+    } else {
+        let entry = match resolve_entry(Path::new(target), test_mode) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("zipp rs: {e}");
+                return 1;
+            }
+        };
+        match std::fs::read_to_string(&entry) {
+            Ok(s) => (entry, s),
+            Err(e) => {
+                eprintln!("zipp rs: cannot read '{}': {e}", entry.display());
+                return 1;
+            }
         }
     };
     let mode = if test_mode { "test" } else { "run" };
@@ -554,6 +563,10 @@ extern "C" fn rust_run_cli(
     let _ = out.to_vec_and_free();
     if rc != ZippStatus::Ok as i32 {
         let msg = err.to_string_and_free();
+        // `process::exit(4)`, an error from `main`, a failed test or a panic.
+        if let Some(code) = msg.strip_prefix("__ZIPP_EXIT_CODE__:") {
+            return code.parse().unwrap_or(1);
+        }
         if !msg.is_empty() {
             eprintln!("zipp rs: {msg}");
         }

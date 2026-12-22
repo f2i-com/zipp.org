@@ -450,12 +450,16 @@
         if ((ta === "object" && a !== null && a.pyval !== undefined) || (tb === "object" && b !== null && b.pyval !== undefined)) return binop(op, rt.unbox(a), rt.unbox(b), inplace);
         if (op === "add" && ta === "string") fail(E.TypeError, 'can only concatenate str (not "' + typeOf(b).name + '") to str');
         if (op === "add" && a !== null && ta === "object" && (a.cls === T.list || a.cls === T.tuple)) fail(E.TypeError, 'can only concatenate ' + a.cls.name + ' (not "' + typeOf(b).name + '") to ' + a.cls.name);
+        if (op === "add" && a !== null && ta === "object" && a.items !== undefined && rt.isBytes(a)) fail(E.TypeError, "can't concat " + typeOf(b).name + " to " + typeOf(a).name);
         if (op === "mul") {
-            const isSeq = (v) => typeof v === "string" || (v !== null && typeof v === "object" && v.items !== undefined && (isInstance(v, T.list) || isInstance(v, T.tuple) || isInstance(v, T.bytes)));
+            const isSeq = (v) => typeof v === "string" || (v !== null && typeof v === "object" && v.items !== undefined && (isInstance(v, T.list) || isInstance(v, T.tuple) || rt.isBytes(v)));
             const other = isSeq(a) ? b : isSeq(b) ? a : undefined;
-            if (other !== undefined && !isInt(other)) fail(E.TypeError, "can't multiply sequence by non-int of type '" + typeOf(other).name + "'");
+            if (other !== undefined && !isInt(other)) {
+                if (other === null || typeof other !== "object" || typeMethod(other, "__index__") === undefined) fail(E.TypeError, "can't multiply sequence by non-int of type '" + typeOf(other).name + "'");
+                return other === b ? binop(op, a, rt.needInt(b), inplace) : binop(op, rt.needInt(a), b, inplace);
+            }
         }
-        fail(E.TypeError, "unsupported operand type(s) for " + opSymbol(op) + (inplace ? "=" : "") + ": '" + typeOf(a).name + "' and '" + typeOf(b).name + "'");
+        fail(E.TypeError, "unsupported operand type(s) for " + opSymbol(op) + (inplace ? "=" : op === "pow" ? " or pow()" : "") + ": '" + typeOf(a).name + "' and '" + typeOf(b).name + "'");
     }
     // The builtin containers' arithmetic, structural (works for subclasses).
     function baseBinop(op, a, b, inplace) {
@@ -483,9 +487,10 @@
             return NOTIMPL;
         }
         if (a.map !== undefined && b !== null && typeof b === "object" && b.map !== undefined && !isInstance(b, T.dict)) return rt.setBinop(op, a, b, inplace);
-        if (isInstance(a, T.bytes) && op === "add" && b !== null && typeof b === "object" && isInstance(b, T.bytes)) return { cls: T.bytes, items: a.items.concat(b.items) };
-        if (isInstance(a, T.bytes) && op === "mul" && isInt(b)) return { cls: T.bytes, items: repeat({ cls: T.bytes, items: a.items }, b).items };
-        if (isInstance(b, T.bytes) && op === "mul" && isInt(a)) return { cls: T.bytes, items: repeat({ cls: T.bytes, items: b.items }, a).items };
+        if (rt.isBytes(a) && op === "add") { const more = rt.bufItems(b); return more === undefined ? NOTIMPL : { cls: T.bytes, items: a.items.concat(more) }; }
+        if (rt.isBytes(a) && op === "mod") return rt.bytes(rt.percentBytes(rt.bytesToLatin1(a), b));
+        if (rt.isBytes(a) && op === "mul" && isInt(b)) return { cls: T.bytes, items: repeat({ cls: T.bytes, items: a.items }, b).items };
+        if (rt.isBytes(b) && op === "mul" && isInt(a)) return { cls: T.bytes, items: repeat({ cls: T.bytes, items: b.items }, a).items };
         return NOTIMPL;
     }
     rt.baseBinop = baseBinop;
@@ -905,14 +910,14 @@
             if (typeof needle === "string" || needle === null) return false;
             return iterContains(container, needle);
         }
-        if (isInstance(container, T.bytes)) {
+        if (rt.isBytes(container)) {
             // bytes and bytearray (a subtype here), as _Py_bytes_contains: an
             // integer (anything with __index__) is one byte, in range(0, 256);
             // anything else must be bytes-like, and is a subsequence.
             let byte;
             if (isInt(needle)) byte = asInt(needle);
             else if (typeMethod(needle, "__index__") !== undefined) byte = rt.indexOf(needle);
-            else if (needle !== null && typeof needle === "object" && needle.items !== undefined && isInstance(needle, T.bytes)) return rt.bytesToLatin1(container).indexOf(rt.bytesToLatin1(needle)) >= 0;
+            else if (rt.bufItems(needle) !== undefined) return rt.bytesToLatin1(container).indexOf(rt.bytesToLatin1({ items: rt.bufItems(needle) })) >= 0;
             else fail(E.TypeError, "a bytes-like object is required, not '" + typeOf(needle).name + "'");
             if (byte < 0n || byte > 255n) fail(E.ValueError, "byte must be in range(0, 256)");
             return container.items.indexOf(Number(byte)) >= 0;
@@ -1036,7 +1041,7 @@
             return s + ")";
         }
         if (isInstance(v, T.frozenset)) { const ks = []; for (const x of rt.setValues(v)) ks.push(keyStr(x)); ks.sort(); return "F{" + ks.join(",") + "}"; }
-        if (isInstance(v, T.bytes)) return "b" + v.items.join(",");
+        if (rt.isBytes(v)) return "b" + v.items.join(",");
         // Equal ranges hash alike: by length, then start and step only where they matter.
         if (isInstance(v, T.range)) { const n = rangeLength(v); return "r" + n + (n === 0n ? "" : ":" + v.start + (n === 1n ? "" : ":" + v.step)); }
         if (typeof v === "string" || isNum(v) || v === null) return keyStr(v);
@@ -1553,16 +1558,22 @@
         return infoLen;
     }
     rt.strLen = strLen;
+    // The UTF-16 index of code point `n`.
+    rt.unitIndex = function (s, n) {
+        if (!hasSurrogate(s)) return n;
+        strInfo(s);
+        return infoPairs === null ? n : utf16FromCp(infoPairs, n);
+    };
     function normIndex(i, length, what) {
         let n = Number(rt.indexOf(i, what));
         if (n < 0) n += length;
-        if (n < 0 || n >= length) fail(E.IndexError, what + " index out of range");
+        if (n < 0 || n >= length) fail(E.IndexError, (what === "byte" ? "" : what + " ") + "index out of range");
         return n;
     }
     rt.indexOf = function (v, what) {
         if (isInt(v)) return asInt(v);
         const m = typeMethod(v, "__index__");
-        if (m !== undefined) return asInt(call(descrGet(m, v, typeOf(v)), [], null));
+        if (m !== undefined) return rt.needInt(v);
         fail(E.TypeError, (what || "sequence") + " indices must be integers or slices, not " + typeOf(v).name);
     };
     function isSlice(k) { return k !== null && typeof k === "object" && k.cls === T.slice; }
@@ -1628,9 +1639,9 @@
             if (i < 0n || i >= n) fail(E.IndexError, "range object index out of range");
             return o.start + i * o.step;
         }
-        if (isInstance(o, T.bytes)) {
+        if (rt.isBytes(o)) {
             if (isSlice(k)) return { cls: T.bytes, items: sliceArray(o.items, k) };
-            return BigInt(o.items[normIndex(k, o.items.length, "bytes")]);
+            return BigInt(o.items[normIndex(k, o.items.length, "byte")]);
         }
         fail(E.TypeError, "'" + typeOf(o).name + "' object is not subscriptable");
     }
@@ -1828,7 +1839,7 @@
         if (c === T.bytes) return rt.bytesRepr(v);
         if (c === T.cell) return "<cell>";
         if (c === T.dict_keys || c === T.dict_values || c === T.dict_items) { const parts = []; const it = v.iter(); for (;;) { const x = it.next(); if (x === STOP) break; parts.push(repr(x)); } return c.name + "([" + parts.join(", ") + "])"; }
-        if (v.isType) return "<class '" + (v.module === "builtins" ? "" : v.module + ".") + v.qualname + "'>";
+        if (v.isType) return v.enumData !== undefined ? "<" + (v.mro.some((c) => c.name === "Flag" && c.module === "enum") ? "flag" : "enum") + " '" + v.name + "'>" : "<class '" + (v.module === "builtins" ? "" : v.module + ".") + v.qualname + "'>";
         const m = typeMethod(v, "__repr__");
         if (m !== undefined && m !== rt.ObjectType.dict.get("__repr__")) {
             const r = call(descrGet(m, v, c), [], null);
@@ -1953,7 +1964,8 @@
                 if (name === "__traceback__") return rt.tracebackOf(obj);
                 if (name === "__suppress_context__") return obj.suppress;
             }
-        } else if (isNum(obj)) {
+        }
+        if (isNum(obj = rt.unbox(obj))) {
             if (name === "real") return obj;
             if (name === "imag") return isInt(obj) ? 0n : 0.0;
             if (name === "numerator" && isInt(obj)) return asInt(obj);

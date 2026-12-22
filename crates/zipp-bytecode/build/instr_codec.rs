@@ -159,22 +159,22 @@ fn variants(body: &str) -> Vec<(String, Shape, bool)> {
 fn codec(ty: &str, context: &str) -> (String, String) {
     let t = ty.replace(' ', "");
     match t.as_str() {
-        "Reg" | "u16" => ("w.u16(*x)".into(), "r.u16()?".into()),
-        "u32" => ("w.u32(*x)".into(), "r.u32()?".into()),
-        "u8" => ("w.u8(*x)".into(), "r.u8()?".into()),
-        "bool" => ("w.bool(*x)".into(), "r.bool()?".into()),
-        "i32" => ("w.i64(*x as i64)".into(), "r.i64()? as i32".into()),
-        "i16" => ("w.i64(*x as i64)".into(), "r.i64()? as i16".into()),
-        "OptReg" => ("w.opt_u16(x.get())".into(), "OptReg::new(r.opt_u16()?)".into()),
-        "i64" => ("w.i64(*x)".into(), "r.i64()?".into()),
-        "BigLit" => ("w.i64(x.get() as i64)".into(), "BigLit::new(r.i64()?)".into()),
-        "EvalFlags" => ("w.u16(x.0)".into(), "EvalFlags(r.u16()?)".into()),
-        "f64" => ("w.f64(*x)".into(), "r.f64()?".into()),
-        "Option<Reg>" | "Option<u16>" => ("w.opt_u16(*x)".into(), "r.opt_u16()?".into()),
-        "Option<u32>" => ("w.opt_u32(*x)".into(), "r.opt_u32()?".into()),
+        "Reg" | "u16" => ("w.u16(*x)".into(), "r.u16()".into()),
+        "u32" => ("w.u32(*x)".into(), "r.u32()".into()),
+        "u8" => ("w.u8(*x)".into(), "r.u8()".into()),
+        "bool" => ("w.bool(*x)".into(), "r.bool()".into()),
+        "i32" => ("w.i64(*x as i64)".into(), "r.i64() as i32".into()),
+        "i16" => ("w.i64(*x as i64)".into(), "r.i64() as i16".into()),
+        "OptReg" => ("w.opt_u16(x.get())".into(), "OptReg::new(r.opt_u16())".into()),
+        "i64" => ("w.i64(*x)".into(), "r.i64()".into()),
+        "BigLit" => ("w.i64(x.get() as i64)".into(), "BigLit::new(r.i64())".into()),
+        "EvalFlags" => ("w.u16(x.0)".into(), "EvalFlags(r.u16())".into()),
+        "f64" => ("w.f64(*x)".into(), "r.f64()".into()),
+        "Option<Reg>" | "Option<u16>" => ("w.opt_u16(*x)".into(), "r.opt_u16()".into()),
+        "Option<u32>" => ("w.opt_u32(*x)".into(), "r.opt_u32()".into()),
         _ if SMALL_ENUMS.contains(&t.as_str()) => (
             format!("w.u8(enc_{t}(*x))"),
-            format!("dec_{t}(r.u8()?)?"),
+            format!("dec_{t}(r)"),
         ),
         _ => panic!(
             "instr_codec: {context} has a field of type `{ty}`, which build/instr_codec.rs cannot encode yet"
@@ -211,11 +211,11 @@ pub fn generate(bytecode_rs: &str) -> String {
         if lite_excl {
             writeln!(out, "#[cfg(not(feature = \"wasm-lite\"))]").unwrap();
         }
-        writeln!(out, "#[inline]\n#[allow(non_snake_case)]\nfn dec_{name}(b: u8) -> Result<{name}, String> {{\n    Ok(match b {{").unwrap();
+        writeln!(out, "#[inline]\n#[allow(non_snake_case)]\nfn dec_{name}(r: &mut Reader) -> {name} {{\n    match r.u8() {{").unwrap();
         for (i, (v, _, _)) in vs.iter().enumerate() {
             writeln!(out, "        {i} => {name}::{v},").unwrap();
         }
-        writeln!(out, "        _ => return Err(format!(\"bad {name} {{b}}\")),\n    }})\n}}").unwrap();
+        writeln!(out, "        _ => {{\n            r.fail(\"bad {name}\");\n            {name}::{}\n        }}\n    }}\n}}", vs[0].0).unwrap();
     }
     let vs = variants(enum_body(&src, "Instr"));
     writeln!(out, "pub(crate) const INSTR_VARIANTS: usize = {};", vs.len()).unwrap();
@@ -247,7 +247,7 @@ pub fn generate(bytecode_rs: &str) -> String {
         }
     }
     out.push_str("    }\n}\n");
-    out.push_str("#[cold]\nfn decode_instr(r: &mut Reader) -> Result<Instr, String> {\n    let tag = r.u16()?;\n    Ok(match tag {\n");
+    out.push_str("#[inline(never)]\nfn decode_instr(r: &mut Reader) -> Instr {\n    let tag = r.u16();\n    match tag {\n");
     for (tag, (name, shape, lite_excl)) in vs.iter().enumerate() {
         if *lite_excl {
             out.push_str("        #[cfg(not(feature = \"wasm-lite\"))]\n");
@@ -273,11 +273,12 @@ pub fn generate(bytecode_rs: &str) -> String {
         if *lite_excl {
             writeln!(
                 out,
-                "        #[cfg(feature = \"wasm-lite\")]\n        {tag} => return Err(\"instruction {name} is not enabled in wasm-lite builds\".into()),"
+                "        #[cfg(feature = \"wasm-lite\")]\n        {tag} => bad_instr(r, \"instruction {name} is not enabled in wasm-lite builds\"),"
             )
             .unwrap();
         }
     }
-    out.push_str("        _ => return Err(format!(\"bad instruction tag {tag}\")),\n    })\n}\n");
+    out.push_str("        _ => bad_instr(r, \"bad instruction tag\"),\n    }\n}\n");
+    out.push_str("#[cold]\nfn bad_instr(r: &mut Reader, why: &'static str) -> Instr {\n    r.fail(why);\n    Instr::ReturnUndefined\n}\n");
     out
 }

@@ -1,0 +1,238 @@
+[('A', ['A', 'A']), ('B', ['b', 'B', 'B', 'B'])]
+[('a', ['A', 'A']), ('b', ['B', 'B'])]
+[('A', ['A', 'A']), ('B', ['B', 'B'])]
+[(1, 2), (2, 1)]
+(1, [], 2, [2, 2])
+[('A', 'A'), ('B', 'b')]
+1
+TypeError | groupby() got an unexpected keyword argument 'foo'
+[(0, 3), (1, 3), (2, 3), (3, 3), (4, 3), (5, 3)]
+[0, 1, 2, 3, 4, 5]
+[5, 6, 7, 8, 9, 10]
+[2, 5, 8, 11, 14, 17]
+[1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
+[5, 4, 3, 2, 1, 0]
+[0, 2, 4, 6, 8, 10]
+TypeError | a number is required
+['a', 'b', 'a', 'b', 'a', 'b']
+[]
+[5, 5]
+[5, 5]
+[]
+[]
+['a', 'b', 1]
+[]
+['a', 'b', 'c']
+['a', 'b', 'a', 'b', 'a', 'b']
+1
+['a', 'b']
+['c', 'd']
+['a', 'b', 'c', 'd', 'e', 'f']
+['c', 'd', 'e', 'f']
+['a', 'c', 'e']
+ValueError | Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.
+ValueError | Step for islice() must be a positive integer or None.
+ValueError | Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.
+['a', 'b', 'c', 'd', 'e', 'f']
+[('a', 'c'), ('b', None)]
+[('a', 'c'), ('b', '-')]
+[]
+[('a', 1), ('a', 2), ('b', 1), ('b', 2)]
+[('a', 'a'), ('a', 'b'), ('b', 'a'), ('b', 'b')]
+[()]
+[()]
+ValueError | repeat argument cannot be negative
+[]
+[('a', 'b'), ('a', 'c'), ('b', 'a'), ('b', 'c'), ('c', 'a'), ('c', 'b')]
+[('a', 'b'), ('b', 'a')]
+[('a',), ('b',)]
+[('a', 'b'), ('b', 'a')]
+[]
+ValueError | r must be non-negative
+3
+[('a', 'b'), ('a', 'c'), ('b', 'c')]
+[('a', 'b'), ('a', 'c'), ('b', 'c')]
+[()]
+[]
+ValueError | r must be non-negative
+(28, 30)
+[('a', 'a'), ('a', 'b'), ('b', 'b')]
+[('a', 'a'), ('a', 'b'), ('b', 'b')]
+[()]
+[1, 3, 6]
+[1, 2, 6]
+[1, 2, 6]
+[10, 11, 13, 16]
+[10]
+[]
+[1, 3]
+[1, 3]
+[0, 1, 3, 6, 10, 15]
+[1, -1]
+[None, None]
+['a', 'c']
+['a', 'c']
+[1, 2]
+[3, 1]
+[0]
+[0, 2, 4]
+[8, 9]
+[8]
+[('a', 'b'), ('b', 'c'), ('c', 'd')]
+[]
+[('a', 'b', 'c'), ('d', 'e', 'f'), ('g',)]
+[('a', 'b', 'c'), ('d', 'e', 'f'), ('g',)]
+ValueError | batched(): incomplete batch
+ValueError | n must be at least one
+[('a', 'b')]
+[['a', 'b'], ['a', 'b']]
+[['a', 'b'], ['a', 'b'], ['a', 'b']]
+ValueError | n must be >= 0
+()
+0
+[3, 2, 1]
+TypeError | sorted expected 1 argument, got 0
+13
+[1, 2]
+TypeError | sum() can't sum strings [use ''.join(seq) instead]
+[(5, 'a'), (6, 'b')]
+[(1, 'a'), (2, 'b')]
+TypeError | enumerate() missing required argument 'iterable'
+[('a', 1), ('b', 2)]
+ValueError | zip() argument 2 is shorter than argument 1
+ValueError | zip() argument 2 is longer than argument 1
+TypeError | zip() got an unexpected keyword argument 'foo'
+[4]
+2
+0
+ValueError | max() iterable argument is empty
+1
+TypeError | max expected at least 1 argument, got 0
+'a'
+TypeError | 'int' object is not iterable
+TypeError | Cannot specify a default for max() with multiple positional arguments
+2.6
+2
+3
+8
+3
+ValueError | base is not invertible for the given modulus
+ValueError | pow() 3rd argument cannot be 0
+255
+TypeError | int() got an unexpected keyword argument 'x'
+TypeError | float() takes no keyword arguments
+'5'
+TypeError | list() takes no keyword arguments
+TypeError | tuple() takes no keyword arguments
+{'a': 1, 'b': 2}
+TypeError | bool() takes no keyword arguments
+(1+2j)
+(-4, -1)
+TypeError | abs() takes no keyword arguments
+TypeError | isinstance expected 2 arguments, got 3
+TypeError | len() takes no keyword arguments
+TypeError | iter expected at most 2 arguments, got 3
+slice(1, 2, 3)
+TypeError | format() takes no keyword arguments
+TypeError | ord() takes no keyword arguments
+TypeError | chr() takes no keyword arguments
+TypeError | hash() takes no keyword arguments
+5
+TypeError | any() takes no keyword arguments
+TypeError | vars() takes no keyword arguments
+TypeError | open() missing required argument 'file' (pos 1)
+TypeError | set() takes no keyword arguments
+TypeError | frozenset expected at most 1 argument, got 2
+TypeError | getattr() takes no keyword arguments
+TypeError | range() takes no keyword arguments
+TypeError | reversed() takes no keyword arguments
+1
+['a', 'b c']
+['a', 'b,c']
+['a,b', 'c']
+TypeError | argument for split() given by name ('sep') and position (1)
+TypeError | split() got an unexpected keyword argument 'foo'
+ValueError | empty separator
+['a\n', 'b']
+'a   b'
+'baa'
+b'abc'
+'1'
+None
+TypeError | sort() takes no positional arguments
+None
+KeyError | 'a'
+13
+TypeError | reduce() takes no keyword arguments
+TypeError | reduce() takes no keyword arguments
+TypeError | reduce() of empty iterable with no initial value
+[1, 2]
+[1]
+[1, 2, 3]
+[3, 2, 1]
+[]
+1
+2
+1
+None
+True
+True
+6
+3.0
+1.0000000000000004
+11
+7.0
+5.0
+0
+12
+'{"a": 1}'
+[1]
+'[\n\t1\n]'
+[1]
+'a b\nc'
+'a'
+'-a'
+'a b.'
+'A B'
+[1]
+[1]
+1.5
+1.0
+[1.5, 2.0, 2.5]
+0.6229016948897019
+[2, 2]
+[3, 2]
+3
+1.622901694889702
+2
+2
+None
+-1.1788417512306717
+['c', 'b']
+[3, 2]
+deque([2], maxlen=1)
+Counter({'a': 1})
+[('a', 2)]
+None
+A(a=5, b=1)
+defaultdict(None, {'default_factory': <class 'int'>})
+ChainMap({'b': 1}, {'a': 1})
+True
+False
+True
+True
+True
+False
+True
+TypeError | '<=' not supported between instances of 'Counter' and 'dict'
+True
+Counter({'b': 2})
+Counter({'a': 1})
+Counter({'a': 2})
+Counter({'a': 1})
+Counter({'a': 3, 'b': 1})
+3
+['a', 'a', 'b']
+NotImplementedError | Counter.fromkeys() is undefined.  Use Counter(iterable) instead.
+None
+True

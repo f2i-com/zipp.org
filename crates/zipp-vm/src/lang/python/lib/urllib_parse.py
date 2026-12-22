@@ -92,8 +92,27 @@ class _NetlocResultMixin:
         return port
 
 
+# What the result classes have as named tuples.
+def _make(cls, iterable):
+    return cls(*iterable)
+
+
+def _asdict(self):
+    return dict(zip(self._fields, self))
+
+
+def _replace(self, /, **kw):
+    values = [kw.pop(name, value) for name, value in zip(self._fields, self)]
+    if kw:
+        raise TypeError("Got unexpected field names: %r" % (list(kw),))
+    return self.__class__(*values)
+
+
 class SplitResult(tuple, _NetlocResultMixin):
     _fields = ("scheme", "netloc", "path", "query", "fragment")
+    _make = classmethod(_make)
+    _asdict = _asdict
+    _replace = _replace
 
     def __new__(cls, scheme, netloc, path, query, fragment):
         return tuple.__new__(cls, (scheme, netloc, path, query, fragment))
@@ -121,21 +140,15 @@ class SplitResult(tuple, _NetlocResultMixin):
     def geturl(self):
         return urlunsplit(self)
 
-    def _replace(self, **kw):
-        return SplitResult(
-            kw.get("scheme", self[0]),
-            kw.get("netloc", self[1]),
-            kw.get("path", self[2]),
-            kw.get("query", self[3]),
-            kw.get("fragment", self[4]),
-        )
-
     def __repr__(self):
         return "SplitResult(scheme=%r, netloc=%r, path=%r, query=%r, fragment=%r)" % self
 
 
 class ParseResult(tuple, _NetlocResultMixin):
     _fields = ("scheme", "netloc", "path", "params", "query", "fragment")
+    _make = classmethod(_make)
+    _asdict = _asdict
+    _replace = _replace
 
     def __new__(cls, scheme, netloc, path, params, query, fragment):
         return tuple.__new__(cls, (scheme, netloc, path, params, query, fragment))
@@ -167,22 +180,15 @@ class ParseResult(tuple, _NetlocResultMixin):
     def geturl(self):
         return urlunparse(self)
 
-    def _replace(self, **kw):
-        return ParseResult(
-            kw.get("scheme", self[0]),
-            kw.get("netloc", self[1]),
-            kw.get("path", self[2]),
-            kw.get("params", self[3]),
-            kw.get("query", self[4]),
-            kw.get("fragment", self[5]),
-        )
-
     def __repr__(self):
         return "ParseResult(scheme=%r, netloc=%r, path=%r, params=%r, query=%r, fragment=%r)" % self
 
 
 class DefragResult(tuple):
     _fields = ("url", "fragment")
+    _make = classmethod(_make)
+    _asdict = _asdict
+    _replace = _replace
 
     def __new__(cls, url, fragment):
         return tuple.__new__(cls, (url, fragment))
@@ -199,6 +205,9 @@ class DefragResult(tuple):
         if self[1]:
             return self[0] + "#" + self[1]
         return self[0]
+
+    def __repr__(self):
+        return "DefragResult(url=%r, fragment=%r)" % self
 
 
 def _remove_unsafe_bytes_from_url(url):

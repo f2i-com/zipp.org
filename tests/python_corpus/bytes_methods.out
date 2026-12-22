@@ -1,0 +1,253 @@
+b'***ab'
+b'ab   '
+b'--ab-'
+b'-abc--'
+TypeError | rjust() argument 2 must be a byte string of length 1, not str
+TypeError | rjust() argument 2 must be a byte string of length 1, not bytes
+TypeError | ljust() argument 2 must be a byte string of length 1, not int
+[b'hello', b'World', b'x']
+[b'hello World', b'x']
+[b'hello', b'World  \t x']
+[b'hello', b'World', b'x']
+[b'hello World', b'x']
+[b'a,b', b'c']
+[b'a', b'b,c']
+TypeError | a bytes-like object is required, not 'str'
+ValueError | empty separator
+TypeError | a bytes-like object is required, not 'int'
+[]
+[b'']
+[b' a']
+[b'a b ']
+(b'a-b', b'-', b'c')
+(b'', b'', b'abc')
+(b'abc', b'', b'')
+ValueError | empty separator
+TypeError | a bytes-like object is required, not 'str'
+b"They'Re Bill'S"
+b'Hello world'
+b'hELLO'
+b'a   b\n    c'
+b'a b'
+True
+False
+True
+False
+False
+True
+b'bar'
+b'foo'
+b'x'
+b'_`xyzdef'
+b'xxyyzz'
+b'aacc'
+b'aacc'
+ValueError | translation table must be 256 characters long
+ValueError | maketrans arguments must have same length
+b"3 ab 'q' z ff  1.50% AB"
+TypeError | %b requires a bytes-like object, or an object that implements __bytes__, not 'str'
+b"'\\xe9'"
+b'1'
+OverflowError | %c arg not in range(256)
+TypeError | %c requires an integer in range(256) or a single byte
+TypeError | %b requires a bytes-like object, or an object that implements __bytes__, not 'int'
+bytearray(b'5')
+TypeError | %d format: a real number is required, not str
+b'00003|4    |+5'
+TypeError | not all arguments converted during bytes formatting
+TypeError | not all arguments converted during bytes formatting
+b'ab'
+'01-ab-cd-ef-12'
+'01:abcd:ef12'
+'01ab:cdef:12'
+'01-ab'
+ValueError | sep must be length 1.
+'01.ab'
+b'\xab\xcd'
+ValueError | non-hexadecimal number found in fromhex() arg at position 1
+ValueError | non-hexadecimal number found in fromhex() arg at position 2
+ValueError | non-hexadecimal number found in fromhex() arg at position 3
+TypeError | fromhex() argument must be str, not bytes
+bytearray(b'\xab\xcd')
+b''
+ValueError | non-hexadecimal number found in fromhex() arg at position 0
+[99, 98, 97]
+b'cba'
+IndexError | index out of range
+TypeError | byte indices must be integers or slices, not str
+TypeError | byte indices must be integers or slices, not float
+TypeError | bytearray indices must be integers or slices, not str
+b'\x00\x00\x00'
+ValueError | negative count
+ValueError | bytes must be in range(0, 256)
+TypeError | 'str' object cannot be interpreted as an integer
+TypeError | string argument without an encoding
+b'\xe9'
+b'?'
+TypeError | encoding without a string argument
+TypeError | cannot convert 'float' object to bytes
+TypeError | cannot convert 'NoneType' object to bytes
+b'a'
+b''
+b'a'
+TypeError | encoding without a string argument
+b'\x00\x01\x02'
+b'\x00'
+b'\x01'
+b'\x01'
+bytearray(b'\x00\x00\x00')
+TypeError | string argument without an encoding
+bytearray(b'\xc3\xa9')
+bytearray(b'a')
+ValueError | byte must be in range(0, 256)
+ValueError | negative count
+TypeError | cannot convert 'float' object to bytearray
+[bytearray(b'a'), bytearray(b'b'), bytearray(b''), bytearray(b'c')]
+bytearray(b'a;b;;c')
+(bytearray(b'a'), bytearray(b','), bytearray(b'b,,c'))
+bytearray(b'A,B,,C')
+bytearray(b',b,,c')
+[bytearray(b'a,b,,c')]
+bytearray(b'xa,b,,cy')
+b'x,y'
+TypeError | sequence item 1: expected a bytes-like object, str found
+TypeError | sequence item 0: expected a bytes-like object, str found
+TypeError | sequence item 0: expected a bytes-like object, int found
+TypeError | can only join an iterable
+bytearray(b'a,b,,cx')
+b'xa,b,,c'
+TypeError | can't concat str to bytes
+TypeError | can't concat int to bytes
+TypeError | can't concat str to bytearray
+TypeError | can only concatenate str (not "bytes") to str
+b'abab'
+bytearray(b'a,b,,ca,b,,c')
+TypeError | can't multiply sequence by non-int of type 'str'
+b''
+True
+True
+TypeError | a bytes-like object is required, not 'str'
+ValueError | byte must be in range(0, 256)
+True
+TypeError | a bytes-like object is required, not 'float'
+TypeError | argument should be integer or bytes-like object, not 'str'
+1
+ValueError | byte must be in range(0, 256)
+ValueError | subsection not found
+ValueError | subsection not found
+2
+2
+4
+-1
+TypeError | argument should be integer or bytes-like object, not 'NoneType'
+TypeError | startswith first arg must be bytes or a tuple of bytes, not str
+True
+TypeError | a bytes-like object is required, not 'str'
+False
+False
+True
+TypeError | startswith first arg must be bytes or a tuple of bytes, not int
+True
+TypeError | endswith first arg must be bytes or a tuple of bytes, not int
+TypeError | a bytes-like object is required, not 'str'
+b'b'
+TypeError | a bytes-like object is required, not 'int'
+b'a '
+b'-a-b-c-'
+b'-a-bc'
+b'bab'
+TypeError | a bytes-like object is required, not 'str'
+TypeError | a bytes-like object is required, not 'str'
+b'-0005'
+b'+0005'
+b'5'
+[b'a', b'b', b'c']
+[b'a\r\n', b'b\r', b'c\n']
+[b'a\n', b'b']
+[b'']
+[b'a\x0bb']
+True
+TypeError | unhashable type: 'bytearray'
+True
+True
+True
+TypeError | '<' not supported between instances of 'bytes' and 'str'
+False
+True
+'abc'
+'abc'
+'abc'
+'abc'
+'�'
+''
+"b'abc'"
+TypeError | decoding str is not supported
+TypeError | decoding to str: need a bytes-like object, int found
+'ab'
+'a'
+False
+(<class 'bytearray'>, <class 'object'>)
+1
+AttributeError | 'bytes' object has no attribute 'copy'
+['capitalize', 'center', 'count', 'decode', 'endswith', 'expandtabs', 'find', 'fromhex', 'hex', 'index', 'isalnum', 'isalpha', 'isascii', 'isdigit', 'islower', 'isspace', 'istitle', 'isupper', 'join', 'ljust', 'lower', 'lstrip', 'maketrans', 'partition', 'removeprefix', 'removesuffix', 'replace', 'rfind', 'rindex', 'rjust', 'rpartition', 'rsplit', 'rstrip', 'split', 'splitlines', 'startswith', 'strip', 'swapcase', 'title', 'translate', 'upper', 'zfill']
+['append', 'capitalize', 'center', 'clear', 'copy', 'count', 'decode', 'endswith', 'expandtabs', 'extend', 'find', 'fromhex', 'hex', 'index', 'insert', 'isalnum', 'isalpha', 'isascii', 'isdigit', 'islower', 'isspace', 'istitle', 'isupper', 'join', 'ljust', 'lower', 'lstrip', 'maketrans', 'partition', 'pop', 'remove', 'removeprefix', 'removesuffix', 'replace', 'reverse', 'rfind', 'rindex', 'rjust', 'rpartition', 'rsplit', 'rstrip', 'split', 'splitlines', 'startswith', 'strip', 'swapcase', 'title', 'translate', 'upper', 'zfill']
+12
+12
+ValueError | invalid literal for int() with base 10: b'x1'
+1.5
+1.5
+255
+ValueError | invalid literal for int() with base 10: b''
+ValueError | byte must be in range(0, 256)
+TypeError | 'str' object cannot be interpreted as an integer
+None bytearray(b'abcdefA')
+TypeError | expected iterable of integers; got: 'str'
+None bytearray(b'abcdef\x01\x02')
+None bytearray(b'abcdefzz')
+ValueError | byte must be in range(0, 256)
+TypeError | can't extend bytearray with int
+None bytearray(b'abcdeAf')
+None bytearray(b'abcdefA')
+102 bytearray(b'abcde')
+97 bytearray(b'bcdef')
+IndexError | pop index out of range
+102 bytearray(b'abcde')
+None bytearray(b'bcdef')
+ValueError | value not found in bytearray
+None bytearray(b'fedcba')
+None bytearray(b'')
+bytearray(b'abcdef') bytearray(b'abcdef')
+ValueError | byte must be in range(0, 256)
+TypeError | 'str' object cannot be interpreted as an integer
+IndexError | bytearray index out of range
+None bytearray(b'aXYZdef')
+None bytearray(b'XbYdZf')
+ValueError | attempt to assign bytes of size 2 to extended slice of size 3
+None bytearray(b'a\x01\x02def')
+TypeError | can assign only bytes, buffers, or iterables of ints in range(0, 256)
+TypeError | can assign only bytes, buffers, or iterables of ints in range(0, 256)
+None bytearray(b'aabcdefdef')
+None bytearray(b'ab__cdef')
+None bytearray(b'bcdef')
+None bytearray(b'adef')
+None bytearray(b'bdf')
+None bytearray(b'ace')
+bytearray(b'abcdefx') bytearray(b'abcdefx')
+TypeError | can't concat str to bytearray
+TypeError | can't concat list to bytearray
+bytearray(b'abcdefabcdef') bytearray(b'abcdefabcdef')
+bytearray(b'bc') bytearray(b'abcdef')
+97 bytearray(b'abcdef')
+[97, 98, 99, 100, 101, 102] bytearray(b'abcdef')
+None bytearray(b'abcdefabcdef')
+2 bytearray(b'abcdef')
+True bytearray(b'abcdef')
+True bytearray(b'abcdef')
+'616263646566' bytearray(b'abcdef')
+TypeError | 'str' object cannot be interpreted as an integer
+[b'a', bytearray(b'aa'), b'b']
+b'abc' BS b'ABC' bytes b'abcd' True b'bc' 3 1 1 b'abc'
+BA(b'abc') BA bytearray(b'ABC') 3 bytearray(b'abcd')
+b'hh'
+b'\x00\x00\x00' b'\x03'
+b'hh'

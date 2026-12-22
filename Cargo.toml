@@ -62,11 +62,13 @@ opt-level = "z"
 [profile.release.package.zipp-numparse]
 opt-level = "z"
 
+# Not cold: every run of a language plugin unpacks, decodes and validates its
+# runtime with these before the program starts.
 [profile.release.package.zipp-plugin-api]
-opt-level = "z"
+opt-level = 2
 
 [profile.release.package.zipp-bytecode]
-opt-level = "z"
+opt-level = 2
 
 [profile.release.package.zipp-cli]
 opt-level = "z"

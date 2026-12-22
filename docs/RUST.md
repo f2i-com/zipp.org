@@ -18,9 +18,14 @@ Use a file or project directory as the entry point. The first two commands
 run the same program. The `--test` commands run the project's tests,
 including async tests, and `--bc` prints register bytecode.
 
+After v0.0.51, `zipp rs -` runs a program from standard input, and the
+process ends with the program's exit status: the number given to
+`std::process::exit`, 1 when `main` returns an error, and 101 after a panic
+or a failed test.
+
 For HTTP applications, let `main()` call `Router::serve`. The native Rust
-plugin in v0.0.50 accepts `--test` and `--bc` before the path. It interprets
-`--serve` and `-` as filenames. The [backend example](../examples/rust/backend_api/server.rs)
+plugin accepts `--test` and `--bc` before the path, and interprets `--serve`
+as a filename. The [backend example](../examples/rust/backend_api/server.rs)
 accepts the address as an argument after its filename.
 
 ```sh

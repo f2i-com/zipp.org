@@ -15,12 +15,7 @@ _EPOCH_ORD = 719163
 _MONTH_LEN = (0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 _MONTH_ACC = (0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334)
 _WD_SHORT = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-_WD_LONG = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _MON_SHORT = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-_MON_LONG = (
-    "", "January", "February", "March", "April", "May", "June",
-    "July", "August", "September", "October", "November", "December",
-)
 
 
 def _leap(y):
@@ -215,88 +210,39 @@ def _parse_iso_time_str(s):
 
 
 def _strftime(obj, fmt):
-    is_dt = isinstance(obj, datetime)
     is_d = isinstance(obj, date)
-    y = obj.year if is_d else 1900
-    mo = obj.month if is_d else 1
-    da = obj.day if is_d else 1
-    hh = obj.hour if (is_dt or isinstance(obj, time)) else 0
-    mi = obj.minute if (is_dt or isinstance(obj, time)) else 0
-    ss = obj.second if (is_dt or isinstance(obj, time)) else 0
-    us = obj.microsecond if (is_dt or isinstance(obj, time)) else 0
-    wd = obj.weekday() if is_d else 0
-    yday = (_ymd_to_ord(y, mo, da) - _ymd_to_ord(y, 1, 1) + 1) if is_d else 1
-    out = []
-    i = 0
-    n = len(fmt)
-    while i < n:
-        c = fmt[i]
-        if c != "%" or i + 1 >= n:
-            out.append(c)
-            i += 1
-            continue
-        code = fmt[i + 1]
-        i += 2
-        if code == "%":
-            out.append("%")
-        elif code == "Y":
-            out.append("%04d" % y)
-        elif code == "y":
-            out.append("%02d" % (y % 100))
-        elif code == "m":
-            out.append("%02d" % mo)
-        elif code == "d":
-            out.append("%02d" % da)
-        elif code == "H":
-            out.append("%02d" % hh)
-        elif code == "I":
-            h12 = hh % 12
-            out.append("%02d" % (12 if h12 == 0 else h12))
-        elif code == "M":
-            out.append("%02d" % mi)
-        elif code == "S":
-            out.append("%02d" % ss)
-        elif code == "f":
-            out.append("%06d" % us)
-        elif code == "p":
-            out.append("AM" if hh < 12 else "PM")
-        elif code == "a":
-            out.append(_WD_SHORT[wd])
-        elif code == "A":
-            out.append(_WD_LONG[wd])
-        elif code == "w":
-            out.append(str((wd + 1) % 7))
-        elif code == "u":
-            out.append(str(wd + 1))
-        elif code == "b" or code == "h":
-            out.append(_MON_SHORT[mo])
-        elif code == "B":
-            out.append(_MON_LONG[mo])
-        elif code == "j":
-            out.append("%03d" % yday)
-        elif code == "z":
-            off = obj.utcoffset() if (is_dt or isinstance(obj, time)) else None
-            out.append(_fmt_offset(off, colon=False))
-        elif code == "Z":
-            tn = obj.tzname() if (is_dt or isinstance(obj, time)) else None
-            out.append(tn or "")
-        elif code == "F":
-            out.append("%04d-%02d-%02d" % (y, mo, da))
-        elif code == "T":
-            out.append("%02d:%02d:%02d" % (hh, mi, ss))
-        elif code == "G":
-            out.append("%04d" % (obj.isocalendar()[0] if is_d else 1900))
-        elif code == "V":
-            out.append("%02d" % (obj.isocalendar()[1] if is_d else 1))
-        elif code == "c":
-            out.append("%s %s %2d %02d:%02d:%02d %04d" % (_WD_SHORT[wd], _MON_SHORT[mo], da, hh, mi, ss, y))
-        elif code == "x":
-            out.append("%02d/%02d/%02d" % (mo, da, y % 100))
-        elif code == "X":
-            out.append("%02d:%02d:%02d" % (hh, mi, ss))
-        else:
-            out.append("%" + code)
-    return "".join(out)
+    timed = not is_d or isinstance(obj, datetime)
+    if "%" in fmt and ("f" in fmt or "z" in fmt or "Z" in fmt):
+        # The parts the C library does not know: microseconds and the zone.
+        out = []
+        i = 0
+        while True:
+            j = fmt.find("%", i)
+            if j < 0 or j + 1 >= len(fmt):
+                out.append(fmt[i:])
+                break
+            out.append(fmt[i:j])
+            code = fmt[j + 1]
+            i = j + 2
+            if code == "f":
+                out.append("%06d" % (obj.microsecond if timed else 0))
+            elif code == "z":
+                out.append(_fmt_offset(obj.utcoffset() if timed else None, colon=False))
+            elif code == ":" and fmt[i:i + 1] == "z":
+                out.append(_fmt_offset(obj.utcoffset() if timed else None, colon=True))
+                i += 1
+            elif code == "Z":
+                out.append(((obj.tzname() if timed else None) or "").replace("%", "%%"))
+            else:
+                out.append("%" + code)
+        fmt = "".join(out)
+    if type(obj) is datetime and obj._tzinfo is None:
+        t = (obj._year, obj._month, obj._day, obj._hour, obj._minute, obj._second)
+    elif is_d:
+        t = obj.timetuple()
+    else:
+        t = (1900, 1, 1, obj.hour, obj.minute, obj.second, 0, 1, -1)
+    return _time._format(fmt, t)
 
 
 class timedelta:
@@ -658,8 +604,8 @@ class date:
     def ctime(self):
         return "%s %s %2d 00:00:00 %04d" % (_WD_SHORT[self.weekday()], _MON_SHORT[self._month], self._day, self._year)
 
-    def strftime(self, fmt):
-        return _strftime(self, fmt)
+    def strftime(self, format):
+        return _strftime(self, format)
 
     def __format__(self, fmt):
         if not fmt:
@@ -802,8 +748,8 @@ class time:
 
     __str__ = isoformat
 
-    def strftime(self, fmt):
-        return _strftime(self, fmt)
+    def strftime(self, format):
+        return _strftime(self, format)
 
     def __format__(self, fmt):
         if not fmt:
@@ -993,88 +939,18 @@ class datetime(date):
         return cls(y, mo, da, hh, mi, ss, us, tz)
 
     @classmethod
-    def strptime(cls, date_string, fmt):
-        tokens = []
-        i = 0
-        n = len(fmt)
-        while i < n:
-            if fmt[i] == "%" and i + 1 < n:
-                c = fmt[i + 1]
-                i += 2
-                if c == "%":
-                    tokens.append("%")
-                elif c == "Y":
-                    tokens.append(r"(?P<Y>\d{4})")
-                elif c == "y":
-                    tokens.append(r"(?P<y>\d{2})")
-                elif c == "m":
-                    tokens.append(r"(?P<m>\d{1,2})")
-                elif c == "d":
-                    tokens.append(r"(?P<d>\d{1,2})")
-                elif c == "H":
-                    tokens.append(r"(?P<H>\d{1,2})")
-                elif c == "I":
-                    tokens.append(r"(?P<I>\d{1,2})")
-                elif c == "M":
-                    tokens.append(r"(?P<M>\d{1,2})")
-                elif c == "S":
-                    tokens.append(r"(?P<S>\d{1,2})")
-                elif c == "f":
-                    tokens.append(r"(?P<f>\d{1,6})")
-                elif c == "p":
-                    tokens.append(r"(?P<p>AM|PM|am|pm)")
-                elif c == "b":
-                    tokens.append(r"(?P<b>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)")
-                elif c == "B":
-                    tokens.append(r"(?P<B>January|February|March|April|May|June|July|August|September|October|November|December)")
-                elif c == "z":
-                    tokens.append(r"(?P<z>[Zz]|[+-]\d{2}:?\d{2}(?::?\d{2}(?:\.\d+)?)?)")
-                elif c == "Z":
-                    tokens.append(r"(?P<Z>[A-Za-z_/+0-9-]+)")
-                elif c == "j":
-                    tokens.append(r"(?P<j>\d{1,3})")
-                else:
-                    tokens.append(re.escape("%" + c))
-            elif fmt[i].isspace():
-                while i < n and fmt[i].isspace():
-                    i += 1
-                tokens.append(r"\s+")
-            else:
-                tokens.append(re.escape(fmt[i]))
-                i += 1
-        m = re.fullmatch("".join(tokens), date_string)
-        if not m:
-            raise ValueError("time data %r does not match format %r" % (date_string, fmt))
-        gd = m.groupdict()
-        year = 1900
-        if gd.get("Y"):
-            year = int(gd["Y"])
-        elif gd.get("y"):
-            yy = int(gd["y"])
-            year = 1900 + yy if yy >= 69 else 2000 + yy
-        month = 1
-        if gd.get("m"):
-            month = int(gd["m"])
-        elif gd.get("b"):
-            month = _MON_SHORT.index(gd["b"])
-        elif gd.get("B"):
-            month = _MON_LONG.index(gd["B"])
-        day = int(gd["d"]) if gd.get("d") else 1
-        if gd.get("j") and not gd.get("m") and not gd.get("d"):
-            d_obj = date.fromordinal(_ymd_to_ord(year, 1, 1) + int(gd["j"]) - 1)
-            month, day = d_obj.month, d_obj.day
-        hour = int(gd["H"]) if gd.get("H") else 0
-        if gd.get("I"):
-            hour = int(gd["I"]) % 12
-            if gd.get("p") and gd["p"].upper() == "PM":
-                hour += 12
-        minute = int(gd["M"]) if gd.get("M") else 0
-        second = int(gd["S"]) if gd.get("S") else 0
-        microsecond = _parse_frac_us(gd["f"]) if gd.get("f") else 0
-        tz = _parse_iso_tz(gd["z"]) if gd.get("z") else None
-        if tz is None and gd.get("Z") in ("UTC", "GMT", "Z"):
-            tz = timezone.utc
-        return cls(year, month, day, hour, minute, second, microsecond, tz)
+    def strptime(cls, date_string, format):
+        for i, v in enumerate((date_string, format)):
+            if not isinstance(v, str):
+                raise TypeError("strptime() argument %d must be str, not %s" % (i + 1, type(v).__name__))
+        parts, micro, off, off_micro, zone = _time._parse(date_string, format)
+        tz = None
+        if off is not None:
+            delta = timedelta(seconds=off, microseconds=off_micro)
+            tz = timezone(delta, zone) if zone else timezone(delta)
+            if zone is None and not delta:
+                tz = timezone.utc
+        return cls(*parts, micro, tz)
 
     def date(self):
         return date(self._year, self._month, self._day)

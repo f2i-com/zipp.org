@@ -1,0 +1,208 @@
+<C.RED: 1>
+'C.RED'
+<C.RED: 1>
+ValueError | 9 is not a valid C
+<C.RED: 1>
+KeyError | 'q'
+[<C.RED: 1>, <C.GREEN: 2>, <C.BLUE: 3>]
+3
+<C.RED: 1>
+True
+[('RED', <C.RED: 1>), ('GREEN', <C.GREEN: 2>), ('BLUE', <C.BLUE: 3>), ('CRIMSON', <C.RED: 1>)]
+<enum 'C'>
+'RED'
+1
+'RED'
+1
+True
+True
+False
+False
+False
+True
+True
+TypeError | '<' not supported between instances of 'C' and 'C'
+1
+True
+True
+<enum 'C'>
+True
+'C.RED'
+'C.RED'
+AttributeError | cannot reassign member 'RED'
+AttributeError | 'C' cannot delete member 'RED'.
+AttributeError | <enum 'Enum'> cannot set attribute 'value'
+[<C.BLUE: 3>, <C.GREEN: 2>, <C.RED: 1>]
+AttributeError | type object 'C' has no attribute 'NOPE'
+AttributeError | 'C' object has no attribute 'foo'
+ValueError | (1, 2) is not a valid C
+TypeError | EnumType.__call__() missing 1 required positional argument: 'value'
+True
+True
+<C.BLUE: 3>
+[<A.X: 1>, <A.Y: 2>, <A.Z: 10>, <A.W: 11>]
+<A.X: 1>
+[1, 2, 10, 11]
+<F.RW: 3>
+[<F.R: 1>, <F.W: 2>, <F.X: 4>]
+3
+[<F.R: 1>, <F.W: 2>]
+[<F.R: 1>, <F.W: 2>, <F.X: 4>]
+<F.RW: 3>
+<F.R|X: 5>
+'R|X'
+5
+<F.NONE: 0>
+<F.NONE: 0>
+<F.W|X: 6>
+<F.ALL: 7>
+<F.W: 2>
+True
+False
+False
+True
+3
+<F.RW: 3>
+<F.NONE: 0>
+<F.R|X: 5>
+ValueError | <flag 'F'> invalid value 16
+    given 0b0 10000
+  allowed 0b0 00111
+<F.ALL: 7>
+'F.R|X'
+'F.RW'
+['R', 'W', 'X', 'RW', 'ALL', 'NONE']
+TypeError | unsupported operand type(s) for |: 'F' and 'int'
+TypeError | unsupported operand type(s) for |: 'int' and 'F'
+False
+<F.RW: 3>
+3
+True
+False
+TypeError | '<' not supported between instances of 'F' and 'F'
+True
+True
+[]
+ValueError | 'x' is not a valid F
+True
+TypeError | unsupported operand type(s) for 'in': 'int' and 'F'
+<IF.AB: 3>
+[<IF.A: 1>, <IF.B: 2>, <IF.C: 8>]
+[<IF.A: 1>, <IF.B: 2>]
+3
+<IF.A|B|C: 11>
+<IF: 4>
+<IF.A|4: 5>
+<IF: 0>
+<IF.B|C|4: 14>
+<IF.A|4: 5>
+<IF.A|4: 5>
+<IF: 0>
+3
+'1'
+'3'
+True
+True
+8
+<IF.A|B|C|AB|4: 15>
+<IF.A|B|C|AB|4: 15>
+'A|C'
+1
+True
+'0x8'
+<IF.A|B|AB|4: 7>
+<IF.B|C|4: 14>
+<S.ONE: 'one'>
+'two'
+True
+<S.T: 'x'>
+'xy'
+'ONE'
+'"one"'
+'{"one": 5}'
+'[1, 5]'
+'  one'
+True
+<I.A: 1>
+2
+'1'
+True
+[<I.A: 1>, <I.B: 5>]
+<I.B: 5>
+True
+20
+'005'
+'5'
+1
+range(0, 5)
+'q'
+True
+5
+5.0
+<M.A: 'a'>
+'M.A'
+True
+<M.B: 'b'>
+'M.A'
+2
+'N.A'
+'N.A'
+'az'
+[<Names.P: 'p0[]'>, <Names.Q: "q1['p0[]']">]
+<Miss.B: 2>
+ValueError | 'c' is not a valid Miss
+<Miss.A: 1>
+<Planet.EARTH: (5.9, 6.3)>
+5.9
+0.182
+<Planet.MARS: (0.6, 3.3)>
+<Co.A: 1>
+'two'
+'one'
+[<Co.A: 1>, <Co.B: 2>]
+[<Und._x: 1>, <Und.A: 2>]
+[<Tup.A: (1, 'x')>, <Tup.B: (2, 'y')>]
+(2, 'y')
+[<Expr.A: 1>, <Expr.B: 5>, <Expr.C: 6>]
+<Inv.NOTA: 6>
+[<Inv.A: 1>, <Inv.B: 2>, <Inv.C: 4>]
+<Inv.NOTA: 6>
+('A', 1, <Fn.A: 1>)
+5
+<Fn.A: 1>
+'fn:A'
+5
+'fn:A'
+<enum 'G'>
+[<G.A: 1>, <G.B: 2>, <G.C: 3>]
+[<G.A: 5>, <G.B: 6>]
+[<G.A: 1>, <G.B: 'x'>]
+[<G.A: 1>, <G.B: 2>, <G.C: 4>]
+[<G.A: 1>, <G.B: 2>]
+[<G.A: 1>, <G.B: 2>]
+'mm'
+[<G.A: 'a'>, <G.B: 'b'>]
+prep UsesPM () {'flag': 1}
+store a
+store f
+store b
+Log ['a', 'f', 'seed']
+8 7 {'b': <class 'int'>} False
+Nm.name 2 z name
+ValueError | duplicate values found in <enum 'Q'>: B -> A
+TypeError | <enum 'Q'> cannot extend <enum 'C'>
+TypeError | 'A' already defined as 1
+TypeError | 5 is not a string
+None
+('hi A', <Q.A: 1>, [<Q.A: 1>])
+[<Q.A: 1>]
+<Q.A: 5>
+('v', <Q.A: 1>)
+<Q.A|4: 5>
+(<Q.B: [1]>, <Q.B: [1]>, <Q.C: None>, <Q.D: 1.5>, <Q.E: True>, <Q.E: True>, <Q.C: None>)
+True
+[<Q.A: 1>]
+(<Q.A: 1>, [1, 2], <Q.B: 2>, <Q.B: 2>)
+([<Q.A: 5>], 6)
+red
+True True ['GREEN', 'BLUE'] <enum 'C'> C None

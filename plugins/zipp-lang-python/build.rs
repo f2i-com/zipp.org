@@ -59,19 +59,23 @@ fn main() {
     // torch. Its seed must match expand_runtime_marker even for short scripts.
     #[cfg(feature = "precompile-runtime")]
     runtime_seed::write(&out, &format!("{base_js}\n{tensor_js}\n\n\n{entry_js}"), "__zipp_py_entry");
+    #[cfg(not(feature = "precompile-runtime"))]
+    for (name, text) in [("base", &base_js), ("entry", &entry_js), ("tensor", &tensor_js)] {
+        write_bytes_if_changed(
+            &out.join(format!("py_runtime_{name}.zlz1")),
+            &zipp_plugin_api::lz::compress(text.as_bytes()),
+        );
+    }
 
-    write_bytes_if_changed(
-        &out.join("py_runtime_base.zlz1"),
-        &zipp_plugin_api::lz::compress(base_js.as_bytes()),
-    );
-    write_bytes_if_changed(
-        &out.join("py_runtime_entry.zlz1"),
-        &zipp_plugin_api::lz::compress(entry_js.as_bytes()),
-    );
-    write_bytes_if_changed(
-        &out.join("py_runtime_tensor.zlz1"),
-        &zipp_plugin_api::lz::compress(tensor_js.as_bytes()),
-    );
+    // What compiled code on disk belongs to: the runtime it calls and the
+    // compiler that made it.
+    let mut key = zipp_plugin_api::sha256::Sha256::new();
+    for text in [&base_js, &entry_js, &tensor_js] {
+        key.update(text.as_bytes());
+    }
+    hash_sources(&py_root.join("frontend"), &mut key);
+    hash_sources(&py_root.join("parser/src"), &mut key);
+    write_bytes_if_changed(&out.join("code_key.bin"), &key.finalize());
 
     // The frontend needs the import graph up front. Keep bodies compressed
     // in bounded groups so adjacent files can share compression history.
@@ -130,6 +134,22 @@ fn pack_block(blob: &mut Vec<u8>, block: &mut String) -> String {
     blob.extend(zipp_plugin_api::lz::compress(block.as_bytes()));
     block.clear();
     format!("    Block {{ start: {start}, end: {}, text: OnceLock::new() }},\n", blob.len())
+}
+
+fn hash_sources(dir: &Path, key: &mut zipp_plugin_api::sha256::Sha256) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|entry| entry.expect("read folder entry").path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            hash_sources(&path, key);
+        } else {
+            key.update(&std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())));
+        }
+    }
 }
 
 fn write_if_changed(path: &Path, text: &str) {

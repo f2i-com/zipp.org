@@ -1,0 +1,155 @@
+P(x=1, y=0)
+P(x=1, y=2)
+P(x=1, y=0)
+P(x=1, y=2)
+TypeError | P.__init__() missing 1 required positional argument: 'x'
+TypeError | P.__init__() takes from 2 to 3 positional arguments but 4 were given
+TypeError | P.__init__() got multiple values for argument 'x'
+TypeError | P.__init__() got an unexpected keyword argument 'z'
+TypeError | P.__init__() got an unexpected keyword argument 'z'
+TypeError | P.__init__() got multiple values for argument 'y'
+TypeError | P.__init__() missing 1 required positional argument: 'x'
+TypeError | P.__init__() got an unexpected keyword argument 'z'
+E0()
+TypeError | E0.__init__() takes 1 positional argument but 2 were given
+TypeError | E0.__init__() got an unexpected keyword argument 'x'
+L(a=1, b=[], d=9)
+L(a=1, b=[2], d=9)
+5
+TypeError | L.__init__() got an unexpected keyword argument 'd'
+TypeError | L.__init__() takes from 2 to 4 positional arguments but 5 were given
+True
+False
+9
+SubP(x=1, y=0)
+False
+False
+True
+TypeError | P.__init__() got an unexpected keyword argument 'q'
+P3(x=1, y=0, z=5)
+P3(x=1, y=2, z=3)
+P3(x=1, y=0, z=9)
+False
+False
+False
+TypeError | '<' not supported between instances of 'P' and 'P'
+TypeError | unhashable type: 'P'
+F(x=1, y='a')
+True
+True
+[F(x=1, y='a'), F(x=2, y='a'), F(x=3, y='a')]
+TypeError | '<' not supported between instances of 'F' and 'int'
+True
+2
+FrozenInstanceError | cannot assign to field 'x'
+FrozenInstanceError | cannot assign to field 'q'
+FrozenInstanceError | cannot delete field 'x'
+True
+False
+IV(x=1, total=7)
+IV(x=1, total=6)
+TypeError | IV.__init__() missing 1 required positional argument: 'k'
+IV(x=1, total=12)
+TypeError | IV.__init__() takes from 3 to 5 positional arguments but 6 were given
+4
+AttributeError | 'IV' object has no attribute 'k'
+7
+K(a=1, b=2)
+TypeError | K.__init__() takes 1 positional argument but 2 were given
+TypeError | K.__init__() missing 1 required keyword-only argument: 'a'
+TypeError | K.__init__() missing 1 required keyword-only argument: 'a'
+K(a=1, b=3)
+TypeError | K.__init__() takes 1 positional argument but 3 were given
+M(a=1, b=2, c=3)
+TypeError | M.__init__() takes 2 positional arguments but 3 positional arguments (and 1 keyword-only argument) were given
+TypeError | M.__init__() missing 1 required keyword-only argument: 'c'
+TypeError | M.__init__() missing 1 required keyword-only argument: 'c'
+M(a=2, b=2, c=1)
+Big(a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8, i=9, j=10)
+TypeError | Big.__init__() missing 1 required positional argument: 'h'
+Big(a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=1, i=9, j=2)
+TypeError | Big.__init__() takes from 9 to 11 positional arguments but 12 were given
+Big(a=1, b=1, c=1, d=1, e=1, f=1, g=1, h=1, i=9, j=10)
+['x', 'y']
+['x', 'total']
+TypeError | must be called with a dataclass type or instance
+TypeError | must be called with a dataclass type or instance
+True
+True
+False
+True
+<class 'list'>
+1
+{'x': 1, 'y': 0}
+{'a': 1, 'b': [{'x': 2, 'y': 0}], 'c': 3, 'd': 9}
+{'x': {'k': {'x': 1, 'y': 0}}, 'y': ({'x': 2, 'y': 0},)}
+TypeError | asdict() should be called on dataclass instances
+TypeError | asdict() should be called on dataclass instances
+[('x', 1), ('y', 0)]
+(1, 0)
+([(1, 0)], {'a': (3, 0)})
+[1, 0]
+TypeError | astuple() should be called on dataclass instances
+{'x': 1, 'total': 7}
+[('a', 1)]
+P(x=5, y=0)
+TypeError | P.__init__() got an unexpected keyword argument 'z'
+TypeError | field d is declared with init=False, it cannot be specified with replace()
+L(a=4, b=[], d=9)
+TypeError | InitVar 'k' must be specified with replace()
+IV(x=5, total=10)
+TypeError | replace() should be called on dataclass instances
+F(x=1, y='z')
+P(x=9, y=0)
+TypeError | replace() takes 1 positional argument but 2 were given
+('x', 'y')
+()
+('a',)
+('x', 'k', 'm', 'total')
+('a', 'b', 'c')
+'P.__init__'
+'__init__'
+1
+None
+True
+False
+0
+AttributeError | type object 'L' has no attribute 'b'
+ValueError | cannot specify both default and default_factory
+TypeError | field() takes 0 positional arguments but 1 was given
+NotImplemented
+X(a=1, b=2, c=5)
+8
+TypeError | Field name duplicated: 'a'
+TypeError | Field names must be valid identifiers: '1a'
+Y(x=1, y=0, z=3)
+FrozenInstanceError | cannot assign to field 'a'
+TypeError | non-default argument 'y' follows default argument 'x'
+ValueError | mutable default <class 'list'> for field x is not allowed: use default_factory
+TypeError | cannot inherit frozen dataclass from a non-frozen one
+TypeError | cannot inherit non-frozen dataclass from a frozen one
+ValueError | eq must be true if order is true
+TypeError | Cannot overwrite attribute __lt__ in class A Consider using functools.total_ordering
+TypeError | 'x' is a field but has no type annotation
+TypeError | Cannot overwrite attribute __setattr__ in class A
+AttributeError | 'int' object has no attribute '__module__'
+TypeError | Cannot overwrite attribute __hash__ in class A
+TypeError | field x cannot have a default factory
+([s1.<locals>.A(x=1, y=3), ('x', 'y'), False, 'AE'], True, s1.<locals>.A(x=2, y=3), 's1.<locals>.A')
+(False, True, True)
+(True, True)
+s4.<locals>.N(v=1, nx=...)
+(mine, True, None)
+(s6.<locals>.A(x=5, y=1), [('x', 5), ('y', 1)])
+(s7.<locals>.B(x=6), 6, {'_x': 3}, 8, s7.<locals>.A(x=7))
+(s8.<locals>.B(x=2), 4, 1)
+(s9.<locals>.A(x=2), s9.<locals>.A(x=6))
+(s10.<locals>.C(x=1, y=0, z=10), s10.<locals>.C(x=5, y=0, z=10), ['x', 'y', 'z'])
+(s11.<locals>.A(x=1), 2, ['x'])
+({'x': NT(a=1, b={'x': 2})}, 'NT', (NT(a=1, b=(2,)),), {'x': defaultdict(<class 'list'>, {'a': [{'x': 1}]})})
+(P(x=[1, 2], y=0), {'x': {1, 2}, 'y': 0})
+(1, 2)
+('<__ma', P(x=1, y=0), P(x=[1], y=0), {'x': 1, 'y': 0}, {'x': 1, 'y': 0})
+(True, False)
+Field(name='y',type=<class 'int'>,default=0,default_factory= x
+4498500

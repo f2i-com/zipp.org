@@ -281,7 +281,7 @@ impl Builder {
                     self.expr(d)?;
                 }
                 self.arg_defaults(&f.args)?;
-                self.bind(f.name.as_str());
+                self.bind(f.bound.as_str());
                 if !f.type_params.is_empty() {
                     let rk = range_key(f);
                     let tp_id = self.enter_key(
@@ -308,7 +308,7 @@ impl Builder {
                     self.expr(d)?;
                 }
                 self.arg_defaults(&f.args)?;
-                self.bind(f.name.as_str());
+                self.bind(f.bound.as_str());
                 if !f.type_params.is_empty() {
                     let rk = range_key(f);
                     let tp_id = self.enter_key(
@@ -333,7 +333,7 @@ impl Builder {
                 for d in &c.decorator_list {
                     self.expr(d)?;
                 }
-                self.bind(c.name.as_str());
+                self.bind(c.bound.as_str());
                 if !c.type_params.is_empty() {
                     let rk = range_key(c);
                     let tp_id = self.enter_key(

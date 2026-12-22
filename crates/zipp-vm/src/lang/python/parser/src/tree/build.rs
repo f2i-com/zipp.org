@@ -1,6 +1,8 @@
 //! Laying a parsed [`Module`] out as a [`tree`](super) in a bump arena.
 
 use super::*;
+use crate::intern::Sym;
+use rustc_hash::FxHashMap;
 
 /// The module's statements as a tree in `bump`, or the one error CPython's
 /// compiler reports that its parser does not and ZIPP's compiler would not:
@@ -10,6 +12,8 @@ pub fn build<'a>(module: &Module, bump: &'a Bump) -> Result<Seq<'a, Stmt<'a>>, E
         m: module,
         bump,
         names: vec![None; module.names.len()],
+        class: "",
+        private: FxHashMap::default(),
         work: Vec::new(),
         values: Vec::new(),
         children: Vec::new(),
@@ -75,13 +79,34 @@ struct Builder<'m, 's, 'a> {
     bump: &'a Bump,
     /// Each interned name, copied into the arena once.
     names: Vec<Option<&'a str>>,
+    /// The class whose body is being laid out, without its leading
+    /// underscores (empty outside a class): a private name there, `__x`,
+    /// stands for `_Class__x`.
+    class: &'a str,
+    /// The private names met in that body, as they read there.
+    private: FxHashMap<Sym, &'a str>,
     work: Vec<Work>,
     values: Vec<Expr<'a>>,
     children: Vec<ExprId>,
 }
 
 impl<'a> Builder<'_, '_, 'a> {
-    fn id(&mut self, sym: crate::intern::Sym) -> Identifier<'a> {
+    /// A name the program reads, binds or looks up.
+    fn id(&mut self, sym: Sym) -> Identifier<'a> {
+        let name = self.bare(sym);
+        if self.class.is_empty() || !name.starts_with("__") || name.ends_with("__") {
+            return name;
+        }
+        if let Some(name) = self.private.get(&sym) {
+            return Identifier(name);
+        }
+        let name: &'a str = self.bump.alloc_str(&format!("_{}{}", self.class, name));
+        self.private.insert(sym, name);
+        Identifier(name)
+    }
+
+    /// A name as it is written.
+    fn bare(&mut self, sym: Sym) -> Identifier<'a> {
         let i = sym.0 as usize;
         if let Some(name) = self.names[i] {
             return Identifier(name);
@@ -289,7 +314,7 @@ impl<'a> Builder<'_, '_, 'a> {
             ExprKind::Call { keywords, .. } => {
                 for k in m.list(keywords) {
                     if let Some(s) = k.arg {
-                        self.id(s);
+                        self.bare(s);
                     }
                 }
             }
@@ -318,8 +343,9 @@ impl<'a> Builder<'_, '_, 'a> {
         };
         let at = self.values.len() - count;
         let bump = self.bump;
-        let names = &self.names;
-        let name = |s: crate::intern::Sym| Identifier(names[s.0 as usize].unwrap());
+        let (names, private) = (&self.names, &self.private);
+        let bare = |s: Sym| Identifier(names[s.0 as usize].unwrap());
+        let name = |s: Sym| private.get(&s).map_or_else(|| bare(s), |name| Identifier(name));
         let mut kids = self.values.drain(at..);
         let mut next = || kids.next().unwrap();
         let seq = |n: usize, next: &mut dyn FnMut() -> Expr<'a>| -> Seq<'a, Expr<'a>> {
@@ -502,7 +528,7 @@ impl<'a> Builder<'_, '_, 'a> {
                 } else {
                     Seq(
                         &*bump.alloc_slice_fill_iter(keywords.iter().map(|k| Keyword {
-                            arg: k.arg.map(name),
+                            arg: k.arg.map(bare),
                             value: next(),
                             range: tr(k.range),
                         })),
@@ -690,7 +716,7 @@ impl<'a> Builder<'_, '_, 'a> {
             .list(list)
             .iter()
             .map(|k| Keyword {
-                arg: k.arg.map(|s| self.id(s)),
+                arg: k.arg.map(|s| self.bare(s)),
                 value: self.expr(k.value),
                 range: tr(k.range),
             })
@@ -717,10 +743,11 @@ impl<'a> Builder<'_, '_, 'a> {
                 let args = self.arguments(args);
                 let returns = self.opt_expr(returns);
                 let body = self.stmts(body)?;
-                let name = self.id(name);
+                let (bound, name) = (self.id(name), self.bare(name));
                 if is_async {
                     StmtAsyncFunctionDef {
                         name,
+                        bound,
                         args,
                         body,
                         decorator_list,
@@ -732,6 +759,7 @@ impl<'a> Builder<'_, '_, 'a> {
                 } else {
                     StmtFunctionDef {
                         name,
+                        bound,
                         args,
                         body,
                         decorator_list,
@@ -754,11 +782,20 @@ impl<'a> Builder<'_, '_, 'a> {
                 let type_params = self.type_params(type_params)?;
                 let bases = self.exprs(bases);
                 let keywords = self.keywords(keywords);
+                let (bound, name) = (self.id(name), self.bare(name));
+                // Private names in the body are the innermost class's.
+                let outer = (
+                    std::mem::replace(&mut self.class, name.as_str().trim_start_matches('_')),
+                    std::mem::take(&mut self.private),
+                );
+                let body = self.stmts(body);
+                (self.class, self.private) = outer;
                 StmtClassDef {
-                    name: self.id(name),
+                    name,
+                    bound,
                     bases,
                     keywords,
-                    body: self.stmts(body)?,
+                    body: body?,
                     decorator_list,
                     type_params,
                     range,
@@ -963,7 +1000,7 @@ impl<'a> Builder<'_, '_, 'a> {
                 names,
                 level,
             } => StmtImportFrom {
-                module: module.map(|s| self.id(s)),
+                module: module.map(|s| self.bare(s)),
                 names: self.aliases(names),
                 level: Some(Int::new(level)),
                 range,
@@ -1002,7 +1039,7 @@ impl<'a> Builder<'_, '_, 'a> {
         })
     }
 
-    fn idents(&mut self, list: a::List<crate::intern::Sym>) -> Seq<'a, Identifier<'a>> {
+    fn idents(&mut self, list: a::List<Sym>) -> Seq<'a, Identifier<'a>> {
         let m = self.m;
         let built: Vec<_> = m.list(list).iter().map(|&s| self.id(s)).collect();
         self.seq(built.into_iter())
@@ -1013,10 +1050,16 @@ impl<'a> Builder<'_, '_, 'a> {
         let built: Vec<_> = m
             .list(list)
             .iter()
-            .map(|alias| Alias {
-                name: self.id(alias.name),
-                asname: alias.asname.map(|s| self.id(s)),
-                range: tr(alias.range),
+            .map(|alias| {
+                let (bound, name) = (self.id(alias.name), self.bare(alias.name));
+                Alias {
+                    name,
+                    asname: match alias.asname {
+                        Some(s) => Some(self.id(s)),
+                        None => (bound != name).then_some(bound),
+                    },
+                    range: tr(alias.range),
+                }
             })
             .collect();
         self.seq(built.into_iter())
@@ -1071,7 +1114,11 @@ impl<'a> Builder<'_, '_, 'a> {
             } => PatternMatchClass {
                 cls: self.boxed_expr(cls),
                 patterns: self.patterns(patterns),
-                kwd_attrs: self.idents(kwd_attrs),
+                kwd_attrs: {
+                    let m = self.m;
+                    let built: Vec<_> = m.list(kwd_attrs).iter().map(|&s| self.bare(s)).collect();
+                    self.seq(built.into_iter())
+                },
                 kwd_patterns: self.patterns(kwd_patterns),
                 range,
             }
@@ -1104,7 +1151,7 @@ impl<'a> Builder<'_, '_, 'a> {
 fn lambda_arguments<'a>(
     m: &Module,
     bump: &'a Bump,
-    name: &dyn Fn(crate::intern::Sym) -> Identifier<'a>,
+    name: &dyn Fn(Sym) -> Identifier<'a>,
     id: a::ArgsId,
     next: &mut dyn FnMut() -> Expr<'a>,
 ) -> Arguments<'a> {

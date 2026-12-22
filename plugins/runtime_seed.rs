@@ -6,6 +6,11 @@ use zipp_vm::bytecode_ir::codec;
 pub fn write(out: &Path, source: &str, entry_name: &str) {
     let bytes = zipp_vm::zbc::encode_js_source(source, false).expect("compile bundled runtime");
     let mut program = codec::decode(&bytes, None).expect("decode compiled runtime");
+    // A program never sees the runtime's functions as JavaScript text, which
+    // is two thirds of the bytecode: `toString` gives their native form.
+    program.functions.iter_mut().for_each(|f| f.source = Default::default());
+    program.classes.iter_mut().for_each(|c| c.source = Default::default());
+    let bytes = codec::encode(&program, None).expect("encode compiled runtime");
     let entry = program
         .functions
         .iter()
@@ -13,14 +18,14 @@ pub fn write(out: &Path, source: &str, entry_name: &str) {
         .expect("runtime has an entry");
     assert_ne!(entry, 0, "runtime root must remain distinct from the entry");
     let count = program.functions.len();
-    let (mut functions, after) = codec::split_runtime(&mut program, entry, source);
-    // Verify every compiled runtime, including source text, against the
-    // unmodified compiler output. A codec change must fail the build rather
-    // than silently corrupt references to immutable functions.
+    let (mut functions, after) = codec::split_runtime(&mut program, entry, "");
+    // Verify every compiled runtime against the compiler's output. A codec
+    // change must fail the build rather than silently corrupt references to
+    // immutable functions.
     let restored = codec::encode_with_runtime(
         &program,
         codec::RuntimeFunctions {
-            source,
+            source: "",
             entry,
             count,
             before: &functions,

@@ -99,135 +99,194 @@ impl Writer {
     }
 }
 
+/// Reading does not stop at a mistake. The first one is kept in `bad`; every
+/// later read gives zero, or nothing. Whoever reads a function, a class or a
+/// program looks at `bad` before using it, so no single number has to be
+/// checked for one: a program is a million of them.
 pub struct Reader<'a> {
     data: &'a [u8],
     at: usize,
+    bad: Option<&'static str>,
 }
 
 type R<T> = Result<T, String>;
 
 impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Reader { data, at: 0, bad: None }
+    }
+    #[cold]
+    fn fail(&mut self, why: &'static str) {
+        self.bad.get_or_insert(why);
+        // Nothing is left to read.
+        self.at = self.data.len();
+    }
+    fn check(&self) -> R<()> {
+        match self.bad {
+            None => Ok(()),
+            Some(why) => Err(why.into()),
+        }
+    }
     #[inline]
-    fn byte(&mut self) -> R<u8> {
-        let b = *self
-            .data
-            .get(self.at)
-            .ok_or_else(|| "truncated bytecode".to_owned())?;
-        self.at += 1;
-        Ok(b)
+    fn byte(&mut self) -> u8 {
+        match self.data.get(self.at) {
+            Some(&b) => {
+                self.at += 1;
+                b
+            }
+            None => {
+                self.fail("truncated bytecode");
+                0
+            }
+        }
     }
     #[inline(never)]
-    fn u64(&mut self) -> R<u64> {
+    fn u64(&mut self) -> u64 {
         // Most numbers (registers, small indices) take one byte.
         if let Some(&b) = self.data.get(self.at) {
             if b < 0x80 {
                 self.at += 1;
-                return Ok(b as u64);
+                return b as u64;
             }
         }
         self.u64_slow()
     }
-    #[cold]
-    fn u64_slow(&mut self) -> R<u64> {
+    #[inline(never)]
+    fn u64_slow(&mut self) -> u64 {
         let mut v = 0u64;
         let mut shift = 0;
         loop {
-            let b = self.byte()?;
+            let b = self.byte();
             if shift >= 64 {
-                return Err("bad varint".into());
+                self.fail("bad varint");
+                return 0;
             }
             v |= ((b & 0x7F) as u64) << shift;
             if b & 0x80 == 0 {
-                return Ok(v);
+                return v;
             }
             shift += 7;
         }
     }
     #[inline(never)]
-    fn u32(&mut self) -> R<u32> {
-        u32::try_from(self.u64()?).map_err(|_| "u32 out of range".into())
+    fn u32(&mut self) -> u32 {
+        let v = self.u64();
+        if v > u32::MAX as u64 {
+            self.fail("u32 out of range");
+            return 0;
+        }
+        v as u32
     }
     #[inline(never)]
-    fn u16(&mut self) -> R<u16> {
-        u16::try_from(self.u64()?).map_err(|_| "u16 out of range".into())
+    fn u16(&mut self) -> u16 {
+        if let Some(&b) = self.data.get(self.at) {
+            if b < 0x80 {
+                self.at += 1;
+                return b as u16;
+            }
+        }
+        let v = self.u64_slow();
+        if v > u16::MAX as u64 {
+            self.fail("u16 out of range");
+            return 0;
+        }
+        v as u16
     }
     #[inline(never)]
-    fn u8(&mut self) -> R<u8> {
+    fn u8(&mut self) -> u8 {
         self.byte()
     }
     #[inline(never)]
-    fn bool(&mut self) -> R<bool> {
-        match self.byte()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            b => Err(format!("bad bool {b}")),
+    fn bool(&mut self) -> bool {
+        let b = self.byte();
+        if b > 1 {
+            self.fail("bad bool");
         }
+        b == 1
     }
     #[inline(never)]
-    fn i64(&mut self) -> R<i64> {
-        let v = self.u64()?;
-        Ok(((v >> 1) as i64) ^ -((v & 1) as i64))
+    fn i64(&mut self) -> i64 {
+        let v = self.u64();
+        ((v >> 1) as i64) ^ -((v & 1) as i64)
     }
     #[allow(dead_code)]
     #[inline]
-    fn f64(&mut self) -> R<f64> {
-        let bytes = self
-            .data
-            .get(self.at..self.at + 8)
-            .ok_or_else(|| "truncated bytecode".to_owned())?;
-        self.at += 8;
-        Ok(f64::from_bits(u64::from_le_bytes(bytes.try_into().unwrap())))
-    }
-    #[inline]
-    fn opt_u16(&mut self) -> R<Option<u16>> {
-        match self.u64()? {
-            0 => Ok(None),
-            v => u16::try_from(v - 1)
-                .map(Some)
-                .map_err(|_| "u16 out of range".into()),
+    fn f64(&mut self) -> f64 {
+        match self.data.get(self.at..self.at + 8) {
+            Some(bytes) => {
+                self.at += 8;
+                f64::from_bits(u64::from_le_bytes(bytes.try_into().unwrap()))
+            }
+            None => {
+                self.fail("truncated bytecode");
+                0.0
+            }
         }
     }
     #[inline]
-    fn opt_u32(&mut self) -> R<Option<u32>> {
-        match self.u64()? {
-            0 => Ok(None),
-            v => u32::try_from(v - 1)
-                .map(Some)
-                .map_err(|_| "u32 out of range".into()),
+    fn opt_u16(&mut self) -> Option<u16> {
+        let v = self.u64().checked_sub(1)?;
+        if v > u16::MAX as u64 {
+            self.fail("u16 out of range");
         }
+        Some(v as u16)
     }
-    fn len(&mut self) -> R<usize> {
-        let n = self.u64()? as usize;
+    #[inline]
+    fn opt_u32(&mut self) -> Option<u32> {
+        let v = self.u64().checked_sub(1)?;
+        if v > u32::MAX as u64 {
+            self.fail("u32 out of range");
+        }
+        Some(v as u32)
+    }
+    fn len(&mut self) -> usize {
+        let n = self.u64();
         // No list is longer than the bytes left (every element takes one).
-        if n > self.data.len() - self.at {
-            return Err("bad length".into());
+        if n > (self.data.len() - self.at) as u64 {
+            self.fail("bad length");
+            return 0;
         }
-        Ok(n)
+        n as usize
     }
-    fn str(&mut self) -> R<String> {
-        let n = self.len()?;
+    fn bytes(&mut self) -> &'a [u8] {
+        let n = self.len();
         let bytes = &self.data[self.at..self.at + n];
         self.at += n;
-        String::from_utf8(bytes.to_vec()).map_err(|_| "bad UTF-8".into())
+        bytes
     }
-    fn opt_str(&mut self) -> R<Option<String>> {
-        Ok(match self.u8()? {
-            0 => None,
-            1 => Some(self.str()?),
-            b => return Err(format!("bad option {b}")),
-        })
+    fn str(&mut self) -> String {
+        match std::str::from_utf8(self.bytes()) {
+            Ok(s) => s.to_owned(),
+            Err(_) => {
+                self.fail("bad UTF-8");
+                String::new()
+            }
+        }
     }
-    fn strs(&mut self) -> R<Vec<String>> {
-        let n = self.len()?;
-        (0..n).map(|_| self.str()).collect()
+    fn some(&mut self) -> bool {
+        let b = self.u8();
+        if b > 1 {
+            self.fail("bad option");
+        }
+        b == 1
     }
-    fn u32s(&mut self) -> R<Vec<u32>> {
-        let n = self.len()?;
-        (0..n).map(|_| self.u32()).collect()
+    /// A list: its length, then the elements.
+    #[inline]
+    fn list<T>(&mut self, mut element: impl FnMut(&mut Self) -> T) -> Vec<T> {
+        let n = self.len();
+        (0..n).map(|_| element(self)).collect()
     }
-    fn named(&mut self) -> R<Vec<(String, u32)>> {
-        let n = self.len()?;
-        (0..n).map(|_| Ok((self.str()?, self.u32()?))).collect()
+    fn strs(&mut self) -> Vec<String> {
+        self.list(Self::str)
+    }
+    fn u32s(&mut self) -> Vec<u32> {
+        self.list(Self::u32)
+    }
+    fn named(&mut self) -> Vec<(String, u32)> {
+        self.list(|r| (r.str(), r.u32()))
+    }
+    fn str_pairs(&mut self) -> Vec<(String, String)> {
+        self.list(|r| (r.str(), r.str()))
     }
 }
 
@@ -310,23 +369,23 @@ impl<'a> Sources<'a> {
         w.str(source);
     }
 
-    fn decode(&self, r: &mut Reader) -> R<SourceText> {
-        match r.u8()? {
-            0 => Ok(SourceText::from(r.str()?)),
+    fn decode(&self, r: &mut Reader) -> SourceText {
+        match r.u8() {
+            0 => return SourceText::from(r.str()),
             1 => {
-                let at = r.u64()? as usize;
-                let len = r.u64()? as usize;
-                let end = at.checked_add(len);
-                match (self.base, end) {
-                    (Some(base), Some(end)) if base.get(at..end).is_some() => {
+                let at = r.u64() as usize;
+                let len = r.u64() as usize;
+                if let (Some(base), Some(end)) = (self.base, at.checked_add(len)) {
+                    if base.get(at..end).is_some() {
                         let shared = self.shared.get_or_init(|| std::sync::Arc::from(base));
-                        Ok(SourceText::slice(shared, at, end))
+                        return SourceText::slice(shared, at, end);
                     }
-                    _ => Err("source range outside the program's source".into()),
                 }
+                r.fail("source range outside the program's source");
             }
-            b => Err(format!("bad source kind {b}")),
+            _ => r.fail("bad source kind"),
         }
+        SourceText::from(String::new())
     }
 }
 
@@ -462,95 +521,54 @@ fn encode_func(w: &mut Writer, f: &FuncProto, sources: &mut Sources) -> std::ops
     span
 }
 
-fn decode_func(r: &mut Reader, sources: &Sources) -> R<FuncProto> {
-    let name = r.str()?;
-    let n = r.len()?;
-    let mut code = Vec::with_capacity(n);
-    for _ in 0..n {
-        code.push(decode_instr(r)?);
-    }
-    let reg_count = r.u16()?;
-    let param_count = r.u16()?;
-    let length = r.u16()?;
-    let rest_reg = r.opt_u16()?;
-    let arguments_reg = r.opt_u16()?;
-    let args_count_only = r.bool()?;
-    let is_generator = r.bool()?;
-    let is_async = r.bool()?;
-    let non_constructable = r.bool()?;
-    let lexical_this = r.bool()?;
-    let super_static = r.bool()?;
-    let is_strict = r.bool()?;
-    let simple_params = r.bool()?;
-    let n = r.len()?;
-    let mut constants = Vec::with_capacity(n);
-    for _ in 0..n {
-        constants.push(Value::from_bits(r.u64()?));
-    }
-    let string_constants = r.strs()?;
-    let n = r.len()?;
-    let mut static_key_plans = Vec::with_capacity(n);
-    for _ in 0..n {
-        static_key_plans.push(StaticKeyPlan::new(r.strs()?));
-    }
-    let n = r.len()?;
-    let mut bigint_consts = Vec::with_capacity(n);
-    for _ in 0..n {
-        let len = r.len()?;
-        let bytes = &r.data[r.at..r.at + len];
-        r.at += len;
-        bigint_consts.push(num_bigint::BigInt::from_signed_bytes_le(bytes));
-    }
-    let wtf8_consts = r.u32s()?;
-    let name_global = r.opt_u32()?;
-    let n = r.len()?;
-    let mut upvalues = Vec::with_capacity(n);
-    for _ in 0..n {
-        upvalues.push(match r.u8()? {
-            0 => UpvalSource::ParentLocal(r.u16()?),
-            1 => UpvalSource::ParentUpval(r.u16()?),
-            2 => UpvalSource::ParentLocalVal(r.u16()?),
-            3 => UpvalSource::ParentUpvalVal(r.u16()?),
-            b => return Err(format!("bad upvalue kind {b}")),
-        });
-    }
-    let n = r.len()?;
-    let mut val_capture_regs = Vec::with_capacity(n);
-    for _ in 0..n {
-        val_capture_regs.push(r.u16()?);
-    }
-    let n = r.len()?;
-    let mut eval_calls = Vec::with_capacity(n);
-    for _ in 0..n {
-        eval_calls.push(EvalCall { home_class: r.u32()?, flags: EvalFlags(r.u16()?), site: r.u16()? });
-    }
-    let n = r.len()?;
-    let mut eval_sites = Vec::with_capacity(n);
-    for _ in 0..n {
-        let m = r.len()?;
-        let mut bindings = Vec::with_capacity(m);
-        for _ in 0..m {
-            bindings.push((r.str()?, r.u8()?, r.u16()?));
+/// Not to be used while `r.bad` is set (see [`Reader`]).
+fn decode_func(r: &mut Reader, sources: &Sources) -> FuncProto {
+    let name = r.str();
+    let code = r.list(decode_instr);
+    let reg_count = r.u16();
+    let param_count = r.u16();
+    let length = r.u16();
+    let rest_reg = r.opt_u16();
+    let arguments_reg = r.opt_u16();
+    let args_count_only = r.bool();
+    let is_generator = r.bool();
+    let is_async = r.bool();
+    let non_constructable = r.bool();
+    let lexical_this = r.bool();
+    let super_static = r.bool();
+    let is_strict = r.bool();
+    let simple_params = r.bool();
+    let constants = r.list(|r| Value::from_bits(r.u64()));
+    let string_constants = r.strs();
+    let static_key_plans = r.list(|r| StaticKeyPlan::new(r.strs()));
+    let bigint_consts = r.list(|r| num_bigint::BigInt::from_signed_bytes_le(r.bytes()));
+    let wtf8_consts = r.u32s();
+    let name_global = r.opt_u32();
+    let upvalues = r.list(|r| match r.u8() {
+        0 => UpvalSource::ParentLocal(r.u16()),
+        1 => UpvalSource::ParentUpval(r.u16()),
+        2 => UpvalSource::ParentLocalVal(r.u16()),
+        3 => UpvalSource::ParentUpvalVal(r.u16()),
+        _ => {
+            r.fail("bad upvalue kind");
+            UpvalSource::ParentLocal(0)
         }
-        let collisions = match r.u8()? {
-            0 => None,
-            1 => Some(r.strs()?),
-            b => return Err(format!("bad option {b}")),
-        };
-        eval_sites.push((bindings, collisions, r.strs()?));
-    }
-    let source = sources.decode(r)?;
-    let n = r.len()?;
-    let mut call_sites = Vec::with_capacity(n);
-    for _ in 0..n {
-        call_sites.push(CallSite {
-            start: r.u32()?,
-            end: r.u32()?,
-            line: r.u32()?,
-            col: r.u32()?,
-        });
-    }
-    Ok(FuncProto {
+    });
+    let val_capture_regs = r.list(Reader::u16);
+    let eval_calls = r.list(|r| EvalCall { home_class: r.u32(), flags: EvalFlags(r.u16()), site: r.u16() });
+    let eval_sites = r.list(|r| {
+        let bindings = r.list(|r| (r.str(), r.u8(), r.u16()));
+        let collisions = r.some().then(|| r.strs());
+        (bindings, collisions, r.strs())
+    });
+    let source = sources.decode(r);
+    let call_sites = r.list(|r| CallSite {
+        start: r.u32(),
+        end: r.u32(),
+        line: r.u32(),
+        col: r.u32(),
+    });
+    FuncProto {
         name,
         code,
         reg_count,
@@ -579,7 +597,7 @@ fn decode_func(r: &mut Reader, sources: &Sources) -> R<FuncProto> {
         source,
         fused: Default::default(),
         call_sites: call_sites.into_boxed_slice(),
-    })
+    }
 }
 
 fn encode_class(w: &mut Writer, c: &ClassDef, sources: &mut Sources) {
@@ -644,48 +662,38 @@ fn encode_class(w: &mut Writer, c: &ClassDef, sources: &mut Sources) {
     }
 }
 
-fn decode_class(r: &mut Reader, sources: &Sources) -> R<ClassDef> {
-    Ok(ClassDef {
-        name: r.str()?,
-        ctor: r.opt_u32()?,
-        has_explicit_ctor: r.bool()?,
-        field_thunk: r.opt_u32()?,
-        methods: r.named()?,
-        getters: r.named()?,
-        setters: r.named()?,
-        proto_order: r.strs()?,
-        static_order: r.strs()?,
-        statics: r.named()?,
-        static_getters: r.named()?,
-        static_setters: r.named()?,
-        source: sources.decode(r)?,
-        instance_field_names: r.strs()?,
-        static_field_names: r.strs()?,
-        dec_plan: match r.u8()? {
-            0 => None,
-            1 => {
-                let class_decorators = r.u32()?;
-                let n = r.len()?;
-                let mut elements = Vec::with_capacity(n);
-                for _ in 0..n {
-                    elements.push(DecElemDef {
-                        kind: r.u8()?,
-                        is_static: r.bool()?,
-                        is_private: r.bool()?,
-                        name: r.str()?,
-                        computed: r.bool()?,
-                        sym_key: r.bool()?,
-                        storage: r.str()?,
-                    });
-                }
-                Some(Box::new(DecPlan {
-                    class_decorators,
-                    elements,
-                }))
-            }
-            b => return Err(format!("bad option {b}")),
-        },
-    })
+fn decode_class(r: &mut Reader, sources: &Sources) -> ClassDef {
+    ClassDef {
+        name: r.str(),
+        ctor: r.opt_u32(),
+        has_explicit_ctor: r.bool(),
+        field_thunk: r.opt_u32(),
+        methods: r.named(),
+        getters: r.named(),
+        setters: r.named(),
+        proto_order: r.strs(),
+        static_order: r.strs(),
+        statics: r.named(),
+        static_getters: r.named(),
+        static_setters: r.named(),
+        source: sources.decode(r),
+        instance_field_names: r.strs(),
+        static_field_names: r.strs(),
+        dec_plan: r.some().then(|| {
+            Box::new(DecPlan {
+                class_decorators: r.u32(),
+                elements: r.list(|r| DecElemDef {
+                    kind: r.u8(),
+                    is_static: r.bool(),
+                    is_private: r.bool(),
+                    name: r.str(),
+                    computed: r.bool(),
+                    sym_key: r.bool(),
+                    storage: r.str(),
+                }),
+            })
+        }),
+    }
 }
 
 fn encode_import(w: &mut Writer, i: &ImportEntry) {
@@ -712,22 +720,39 @@ fn encode_import(w: &mut Writer, i: &ImportEntry) {
     w.opt_str(mtype);
 }
 
-fn decode_import(r: &mut Reader) -> R<ImportEntry> {
-    Ok(ImportEntry {
-        local_slot: r.u32()?,
-        import: match r.u8()? {
-            0 => ImportName::Named(r.str()?),
+fn decode_import(r: &mut Reader) -> ImportEntry {
+    ImportEntry {
+        local_slot: r.u32(),
+        import: match r.u8() {
+            0 => ImportName::Named(r.str()),
             1 => ImportName::Default,
             2 => ImportName::Namespace,
             3 => ImportName::SideEffect,
             4 => ImportName::LoadOnly,
             5 => ImportName::Source,
             6 => ImportName::DeferNamespace,
-            b => return Err(format!("bad import kind {b}")),
+            _ => {
+                r.fail("bad import kind");
+                ImportName::SideEffect
+            }
         },
-        specifier: r.str()?,
-        mtype: r.opt_str()?,
-    })
+        specifier: r.str(),
+        mtype: r.some().then(|| r.str()),
+    }
+}
+
+/// The header every encoding starts with, and the functions after it.
+fn decode_header(r: &mut Reader, sources: &Sources) -> R<Vec<FuncProto>> {
+    if r.u32() != FORMAT || r.u32() != INSTR_VARIANTS as u32 {
+        return Err("bytecode from another format".into());
+    }
+    let n = r.len();
+    let mut functions = Vec::with_capacity(n);
+    for _ in 0..n {
+        functions.push(decode_func(r, sources));
+        r.check()?;
+    }
+    Ok(functions)
 }
 
 /// A list of functions (a compiled Python library module or PHP OPcache unit)
@@ -750,16 +775,9 @@ pub fn encode_functions(functions: &[FuncProto]) -> Vec<u8> {
 
 /// The functions `bytes` encode (from [`encode_functions`] of this build).
 pub fn decode_functions(bytes: &[u8]) -> R<Vec<FuncProto>> {
-    let mut r = Reader { data: bytes, at: 0 };
-    if r.u32()? != FORMAT || r.u32()? != INSTR_VARIANTS as u32 {
-        return Err("bytecode from another format".into());
-    }
-    let sources = Sources::new(None);
-    let n = r.len()?;
-    let mut functions = Vec::with_capacity(n);
-    for _ in 0..n {
-        functions.push(decode_func(&mut r, &sources)?);
-    }
+    let mut r = Reader::new(bytes);
+    let functions = decode_header(&mut r, &Sources::new(None))?;
+    r.check()?;
     if r.at != bytes.len() {
         return Err("trailing bytes after the functions".into());
     }
@@ -812,35 +830,31 @@ pub fn split_runtime(program: &mut Program, entry: usize, source: &str) -> (Vec<
 }
 
 fn append_runtime(w: &mut Writer, data: &[u8], source: &str) -> Option<()> {
-    let mut r = Reader { data, at: 0 };
+    let mut r = Reader::new(data);
     while r.at < data.len() {
-        let head = r.len().ok()?;
-        let tail = r.len().ok()?;
+        let head = r.len();
+        let tail = r.len();
         w.out.extend_from_slice(data.get(r.at..r.at.checked_add(head)?)?);
         r.at += head;
         // The host receives normal inline source text, including when it
         // predates the plugin. The span format stays private to this build.
-        let text = match r.u8().ok()? {
-            0 => {
-                let n = r.len().ok()?;
-                let bytes = data.get(r.at..r.at + n)?;
-                r.at += n;
-                bytes
-            }
+        let text = match r.u8() {
+            0 => r.bytes(),
             1 => {
-                let at = usize::try_from(r.u64().ok()?).ok()?;
-                let len = usize::try_from(r.u64().ok()?).ok()?;
+                let at = usize::try_from(r.u64()).ok()?;
+                let len = usize::try_from(r.u64()).ok()?;
                 source.get(at..at.checked_add(len)?)?.as_bytes()
             }
             _ => return None,
         };
+        r.check().ok()?;
         w.u8(0);
         w.len(text.len());
         w.out.extend_from_slice(text);
         w.out.extend_from_slice(data.get(r.at..r.at.checked_add(tail)?)?);
         r.at += tail;
     }
-    Some(())
+    r.check().ok()
 }
 
 pub fn encode_with_runtime(program: &Program, runtime: RuntimeFunctions<'_>) -> Option<Vec<u8>> {
@@ -941,52 +955,26 @@ fn encode_program(
 #[cold]
 pub fn decode(bytes: &[u8], source: Option<&str>) -> R<Program> {
     let sources = Sources::new(source);
-    let mut r = Reader { data: bytes, at: 0 };
-    if r.u32()? != FORMAT || r.u32()? != INSTR_VARIANTS as u32 {
-        return Err("bytecode from another format".into());
-    }
-    let n = r.len()?;
-    let mut functions = Vec::with_capacity(n);
-    for _ in 0..n {
-        functions.push(decode_func(&mut r, &sources)?);
-    }
-    let global_count = r.u32()?;
-    let n = r.len()?;
-    let mut classes = Vec::with_capacity(n);
-    for _ in 0..n {
-        classes.push(decode_class(&mut r, &sources)?);
-    }
-    let global_names = r.strs()?;
-    let hoisted_globals = r.u32s()?;
-    let decl_globals = r.u32s()?;
-    let lexical_globals = r.u32s()?;
-    let const_globals = r.u32s()?;
-    let eval_dynamic_names = r.strs()?;
-    let n = r.len()?;
-    let mut module_exports = Vec::with_capacity(n);
-    for _ in 0..n {
-        module_exports.push((r.str()?, r.str()?));
-    }
-    let n = r.len()?;
-    let mut module_reexports = Vec::with_capacity(n);
-    for _ in 0..n {
-        module_reexports.push((r.str()?, r.str()?, r.str()?));
-    }
-    let module_star_reexports = r.strs()?;
-    let n = r.len()?;
-    let mut module_ns_reexports = Vec::with_capacity(n);
-    for _ in 0..n {
-        module_ns_reexports.push((r.str()?, r.str()?));
-    }
-    let n = r.len()?;
-    let mut module_imports = Vec::with_capacity(n);
-    for _ in 0..n {
-        module_imports.push(decode_import(&mut r)?);
-    }
-    let module_decl_globals = r.u32s()?;
-    let python_natives = r.bool()?;
-    let php_natives = r.bool()?;
-    let rust_natives = r.bool()?;
+    let mut r = Reader::new(bytes);
+    let functions = decode_header(&mut r, &sources)?;
+    let global_count = r.u32();
+    let classes = r.list(|r| decode_class(r, &sources));
+    let global_names = r.strs();
+    let hoisted_globals = r.u32s();
+    let decl_globals = r.u32s();
+    let lexical_globals = r.u32s();
+    let const_globals = r.u32s();
+    let eval_dynamic_names = r.strs();
+    let module_exports = r.str_pairs();
+    let module_reexports = r.list(|r| (r.str(), r.str(), r.str()));
+    let module_star_reexports = r.strs();
+    let module_ns_reexports = r.str_pairs();
+    let module_imports = r.list(decode_import);
+    let module_decl_globals = r.u32s();
+    let python_natives = r.bool();
+    let php_natives = r.bool();
+    let rust_natives = r.bool();
+    r.check()?;
     if r.at != bytes.len() {
         return Err("trailing bytes after the program".into());
     }

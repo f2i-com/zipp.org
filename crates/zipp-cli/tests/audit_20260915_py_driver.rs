@@ -7,14 +7,15 @@
 //! - A Python file run by name is the entry of its project whatever its name:
 //!   an extensionless shebang script (R236), `my-script.py`, `2024_report.py`,
 //!   a script under a non-identifier, dot or skipped folder (R238).
-//! - The script's folder shadows a same-named module elsewhere in the tree,
-//!   as `sys.path[0]` does, instead of aborting (R239).
+//! - The script's folder is the project: a same-named module above it is
+//!   neither imported nor opened, and does not stop the run (R239).
 //! - Every change is checked before anything is written, a refused change
 //!   does not stop the others, and the program's own error and traceback
 //!   stay the run's result (R240).
-//! - An unreadable folder in the tree is noted and skipped, and a script run
-//!   from the home folder is rooted at its own folder (R241).
-//! - `--bc DIR` is refused rather than running the project (R242).
+//! - An unreadable folder beside the script's does not stop the run, and a
+//!   script run from the home folder is rooted at its own folder (R241).
+//! - `--bc DIR` is refused rather than running the project, and so is `--bc`
+//!   for a language with no bytecode listing (R242).
 //! - On a case-insensitive disk two spellings of one name are one file: a
 //!   case-only rename keeps the file (R243).
 //! - Console output streams while the program runs, with the two streams in
@@ -216,8 +217,8 @@ fn r239_the_script_folder_shadows_a_same_named_module() {
     f.write("sub/main_helper.py", "W = 'helper'\n");
     let output = f.zipp(&["py", "sub/main.py"]);
     assert!(output.status.success(), "{}", stderr(&output));
-    // The shadowed root file stays readable through the filesystem.
-    assert_eq!(stdout(&output), "util is sub helper\nW = 'root'\n");
+    // Files open from the script's folder too, whatever the working folder.
+    assert_eq!(stdout(&output), "util is sub helper\nW = 'sub'\n");
 }
 
 #[test]
@@ -285,7 +286,7 @@ fn r240_a_windows_stream_name_is_refused_without_a_partial_write() {
 }
 
 #[test]
-fn r241_an_unreadable_folder_is_noted_and_skipped() {
+fn r241_an_unreadable_folder_beside_the_script_does_not_stop_it() {
     let f = Fixture::new("r241");
     f.write("app/main.py", "print('app ran')\n");
     f.write("locked/f.txt", "x");
@@ -303,12 +304,6 @@ fn r241_an_unreadable_folder_is_noted_and_skipped() {
         .args(["/deny", &format!("{user}:(RX)")])
         .output()
         .is_ok_and(|o| o.status.success());
-    // Applying the rule is not the same as losing access: an ADMINISTRATOR
-    // reads through a deny entry (SeBackupPrivilege), exactly as root ignores
-    // mode 0, and CI runs elevated. Probe the folder rather than trust the
-    // command exit status, so the notice is required only when the read
-    // really fails.
-    let unreadable = fs::read_dir(&locked).is_err() || fs::read(locked.join("f.txt")).is_err();
     let output = f.zipp(&["py", "app/main.py"]);
     #[cfg(unix)]
     {
@@ -324,15 +319,8 @@ fn r241_an_unreadable_folder_is_noted_and_skipped() {
     }
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "app ran\n");
-    // Required exactly when the probe proved the folder unreadable, on
-    // either platform — not when a command merely reported success.
-    if unreadable {
-        assert!(
-            stderr(&output).contains("left out of the project: locked"),
-            "{}",
-            stderr(&output)
-        );
-    }
+    // Only the script's own folder is indexed, so there is nothing to note.
+    assert_eq!(stderr(&output), "");
 }
 
 /// A script below the home folder is rooted at its own folder, so the run
@@ -381,13 +369,13 @@ fn r242_bytecode_inspection_of_javascript_does_not_run_it() {
 export {};
 ");
     let output = f.zipp(&["run", "--bc", "a.js"]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!output.status.success());
     assert!(!stdout(&output).lines().any(|l| l == "EXECUTED"), "{}", stdout(&output));
-    assert!(!stdout(&output).is_empty());
+    assert!(stderr(&output).contains("--bc"), "{}", stderr(&output));
     let output = f.zipp(&["run", "--bc", "m.mjs"]);
     assert!(!output.status.success());
     assert!(!stdout(&output).lines().any(|l| l == "EXECUTED"), "{}", stdout(&output));
-    assert!(stderr(&output).contains("--bc takes a script"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--bc"), "{}", stderr(&output));
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -572,4 +560,132 @@ fn a_data_file_that_cannot_be_read_when_opened_is_missing_and_kept() {
     assert_eq!(f.read("secret.dat"), "secret");
     // The refusal does not stop the program's other changes.
     assert_eq!(f.read("other.txt"), "written");
+}
+
+/// `args` with `input` on standard input.
+fn zipp_with_input(args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zipp"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// `sys.argv` is the program and its arguments, once each, however it is given.
+#[test]
+fn sys_argv_is_the_program_and_its_arguments() {
+    let f = Fixture::new("argv");
+    f.write("app/main.py", "import sys\nprint(sys.argv, __name__)\n");
+    let run = f.zipp(&["py", "app/main.py", "a", "--flag", "-c"]);
+    assert_eq!(stdout(&run), "['app/main.py', 'a', '--flag', '-c'] __main__\n", "{}", stderr(&run));
+    let run = f.zipp(&["py", "app/main.py"]);
+    assert_eq!(stdout(&run), "['app/main.py'] __main__\n", "{}", stderr(&run));
+    // Whatever follows the code is the program's, options of `zipp py` included.
+    let code = "import sys; print(sys.argv)";
+    let run = f.zipp(&["py", "-c", code, "x", "--bc", "y"]);
+    assert_eq!(stdout(&run), "['-c', 'x', '--bc', 'y']\n", "{}", stderr(&run));
+    let run = zipp_with_input(&["py", "-", "z"], code);
+    assert_eq!(stdout(&run), "['-', 'z']\n", "{}", stderr(&run));
+}
+
+/// Every byte written and the exit status reach the parent, however the
+/// program ends.
+#[test]
+fn a_program_that_ends_early_keeps_its_output_and_status() {
+    let f = Fixture::new("exit");
+    f.write(
+        "main.py",
+        "import sys\n\
+         for i in range(20000): print('line', i)\n\
+         open('log.txt', 'w').write('kept')\n\
+         sys.stdout.write('no newline')\n\
+         how = sys.argv[1]\n\
+         if how == 'code': sys.exit(3)\n\
+         if how == 'text': sys.exit('gone')\n\
+         if how == 'raise': raise ValueError('boom')\n",
+    );
+    for (how, code, err) in [("end", 0, ""), ("code", 3, ""), ("text", 1, "gone\n"), ("raise", 1, "ValueError: boom\n")] {
+        let _ = fs::remove_file(f.0.join("log.txt"));
+        let run = f.zipp(&["py", "main.py", how]);
+        assert_eq!(run.status.code(), Some(code), "{how}: {}", stderr(&run));
+        assert!(stderr(&run).ends_with(err) && stderr(&run).is_empty() == err.is_empty(), "{how}: {}", stderr(&run));
+        let out = stdout(&run);
+        assert!(out.ends_with("line 19999\nno newline"), "{how}: {}", &out[out.len().saturating_sub(60)..]);
+        assert_eq!(out.lines().count(), 20001, "{how}");
+        assert_eq!(f.read("log.txt"), "kept", "{how}");
+    }
+}
+
+/// A folder and a file that is not text say so, and name what to do.
+#[test]
+fn what_cannot_be_run_is_named() {
+    let f = Fixture::new("named");
+    f.write("proj/main.py", "print('ran')\n");
+    let run = f.zipp(&["py", "proj"]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(stderr(&run).contains("'proj' is a folder"), "{}", stderr(&run));
+    f.write("latin1.py", b"# caf\xe9\nprint('ran')\n");
+    let run = f.zipp(&["py", "latin1.py"]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(stderr(&run).contains("not UTF-8 text (at byte 5)"), "{}", stderr(&run));
+    assert_eq!(stdout(&run), "");
+}
+
+/// A program with no folder is told when what it wrote is thrown away.
+#[test]
+fn a_program_with_no_folder_says_its_files_are_discarded() {
+    let run = zipp_with_input(&["py", "-"], "open('made.txt', 'w').write('x')\nprint('ok')\n");
+    assert_eq!(stdout(&run), "ok\n");
+    assert!(stderr(&run).contains("discarded: made.txt"), "{}", stderr(&run));
+    let run = zipp_with_input(&["py", "-"], "print('ok')\n");
+    assert_eq!((stdout(&run), stderr(&run)), ("ok\n".into(), String::new()));
+}
+
+/// `-` is standard input for every language.
+#[test]
+fn php_and_rust_programs_are_read_from_standard_input() {
+    let run = zipp_with_input(&["php", "-", "a"], "<?php\necho 6 * 7, ' ', $argv[1], PHP_EOL;\nexit(4);\n");
+    assert_eq!((stdout(&run).as_str(), run.status.code()), ("42 a\n", Some(4)), "{}", stderr(&run));
+    let run = zipp_with_input(&["rs", "-"], "fn main() { println!(\"{}\", 6 * 7); std::process::exit(4); }\n");
+    assert_eq!((stdout(&run).as_str(), run.status.code()), ("42\n", Some(4)), "{}", stderr(&run));
+}
+
+/// A PHP or Rust program's exit status is the process's, as `php` and a
+/// compiled program give it.
+#[test]
+fn php_and_rust_programs_keep_their_exit_status() {
+    let f = Fixture::new("status");
+    let php = |body: &str| format!("<?php\necho \"out\\n\";\n{body}\n");
+    let rust = |body: &str| format!("fn main() {{\n    println!(\"out\");\n    {body}\n}}\n");
+    let result = "fn main() -> Result<(), String> {\n    println!(\"out\");\n    Err(\"bad\".to_string())\n}\n".to_owned();
+    for (lang, text, code, err) in [
+        ("php", php("exit(3);"), 3, ""),
+        ("php", php("exit(0);"), 0, ""),
+        ("php", php("exit('');"), 0, ""),
+        ("php", php("register_shutdown_function(function () { exit(5); }); exit(3);"), 5, ""),
+        ("php", php("throw new Exception('boom');"), 255, "Uncaught Exception: boom"),
+        ("rs", rust("std::process::exit(3);"), 3, ""),
+        ("rs", rust(""), 0, ""),
+        ("rs", rust("let v: Vec<i32> = vec![]; println!(\"{}\", v[0]);"), 101, "index out of bounds"),
+        ("rs", result, 1, "Error: \"bad\"\n"),
+    ] {
+        let file = format!("main.{lang}");
+        f.write(&file, &text);
+        let run = f.zipp(&[lang, &file]);
+        assert_eq!(run.status.code(), Some(code), "{text}\n{}", stderr(&run));
+        assert_eq!(stdout(&run), "out\n", "{text}");
+        // Said once.
+        let said = if err.is_empty() { usize::from(stderr(&run).is_empty()) } else { stderr(&run).matches(err).count() };
+        assert_eq!(said, 1, "{text}\n{}", stderr(&run));
+    }
+    f.write("t.rs", "#[test]\nfn good() {}\n#[test]\nfn bad() { assert_eq!(1, 2); }\n");
+    let run = f.zipp(&["rs", "--test", "t.rs"]);
+    assert_eq!(run.status.code(), Some(101), "{}", stdout(&run));
+    f.write("t.rs", "#[test]\nfn good() {}\n");
+    assert_eq!(f.zipp(&["rs", "--test", "t.rs"]).status.code(), Some(0));
 }
