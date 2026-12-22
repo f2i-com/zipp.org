@@ -1748,6 +1748,7 @@ impl<'a> FnCompiler<'a> {
         }
 
         let obj_reg = self.declare_local("<forin.obj>");
+        self.clear_stale_regs();
         // The right-hand expression sees the loop's `let`/`const` binding(s) in their
         // TDZ (`for (let x in x) {}` throws a ReferenceError), per ForIn/OfHeadEvaluation.
         let tdz_added: Vec<String> = match left {

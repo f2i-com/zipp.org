@@ -751,6 +751,14 @@ impl<'a> FnCompiler<'a> {
     /// (An inner loop's leftovers are overwritten as the outer loop goes
     /// round.)
     pub(crate) fn loop_head(&mut self) -> u32 {
+        self.clear_stale_regs();
+        self.here()
+    }
+
+    /// What `loop_head` clears. A `for-in` asks ahead of its set-up too:
+    /// `vm/enum_stream.rs` knows its loops by the instructions from there to
+    /// the first test, and the set-up itself seldom leaves anything.
+    pub(crate) fn clear_stale_regs(&mut self) {
         if !self.loop_ctx.iter().any(|l| l.is_loop) {
             let written = self.code[self.stale_scanned..].iter().filter_map(object_dst);
             self.stale_regs.extend(written.filter(|&r| r < BOOL_BASE));
@@ -771,7 +779,6 @@ impl<'a> FnCompiler<'a> {
             }
             self.stale_scanned = self.code.len();
         }
-        self.here()
     }
 
     pub(crate) fn push_scope(&mut self) {
