@@ -765,6 +765,7 @@ impl<'p> Vm<'p> {
                 _ => {}
             }
         }
+        self.reserve_argument_roots(args)?;
         self.with_host_roots(&[callee, this], |vm| {
             vm.with_host_roots(args, |vm| vm.call_value_exotic(callee, this, args))
         })
@@ -782,6 +783,7 @@ impl<'p> Vm<'p> {
         if !this.is_heap() && !args.iter().any(|a| a.is_heap()) {
             return self.call_native(id, this, args);
         }
+        self.reserve_argument_roots(args)?;
         self.with_host_roots(args, |vm| {
             vm.push_host_root(this);
             vm.call_native(id, this, args)

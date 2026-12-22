@@ -594,6 +594,7 @@ impl<'p> Vm<'p> {
             // message ToString, the errors iteration, and the `has` trap /
             // `cause` getter all run guest code that can collect, so keep every
             // one of them rooted.
+            self.reserve_argument_roots(args)?;
             let (e, over) = self.with_host_roots(args, |vm| {
                 let over = vm.newtarget_proto_override(new_target, cv, vm.error_protos[k])?;
                 let over_root = over.unwrap_or(Value::UNDEFINED);

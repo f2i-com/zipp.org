@@ -546,6 +546,19 @@ impl<'p> Vm<'p> {
         Ok(())
     }
 
+    /// [`Vm::reserve_host_roots`] for the heap values of an argument list,
+    /// which can be millions long, and for the receiver, the callee and the
+    /// few temporaries a built-in roots beside them.
+    #[inline]
+    pub(crate) fn reserve_argument_roots(&mut self, args: &[Value]) -> Result<(), Thrown> {
+        const SPARE: usize = 16;
+        let free = self.host_result_roots.capacity() - self.host_result_roots.len();
+        if free >= args.len() + SPARE {
+            return Ok(());
+        }
+        self.reserve_host_roots(args.iter().filter(|value| value.is_heap()).count() + SPARE)
+    }
+
     /// Admit a dense result of `len` elements sized by a LENGTH rather than by
     /// elements that exist — a virtual array, an array-like `length`: past
     /// `MAX_MATERIALIZED_ARRAY_LEN` a RangeError (never a truncation), then

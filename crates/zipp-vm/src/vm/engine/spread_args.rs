@@ -64,11 +64,8 @@ impl<'p> Vm<'p> {
         call: impl FnOnce(&mut Self, &[Value]) -> Result<T, Thrown>,
     ) -> Result<T, Thrown> {
         let args = self.spread_arguments(list.heap_index())?;
-        let rooted = self.host_result_roots.len();
-        self.host_result_roots.extend_from_slice(&args);
-        let r = call(self, &args);
-        self.host_result_roots.truncate(rooted);
-        r
+        self.reserve_argument_roots(&args)?;
+        self.with_host_roots(&args, |vm| call(vm, &args))
     }
 
     /// Copy the elements of the Array `list` above the window at `base`, a hole
