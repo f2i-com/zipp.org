@@ -732,7 +732,7 @@ impl CollIndex {
 
     /// The caller has already resolved the flat key. Use its cached hash
     /// directly and only compare bytes after a tag hit.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     fn find_flat_str(&self, heap: &Heap, keys: &[Value], key: Value, s: &crate::heap::JsStr) -> Option<usize> {
         self.probe(Self::tag(s.seeded_hash()), |slot| {
@@ -1286,7 +1286,7 @@ impl<'p> Vm<'p> {
     /// Fused WeakMap.get / WeakMap.has / WeakSet.has lookup for proven JIT lanes:
     /// reads `keys` and `vals` in a single `heap.get(idx)` with zero `heap.objs[key_idx]`
     /// probes. `op`: 0 = WeakMap.get, 1 = WeakMap.has, 2 = WeakSet.has.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn weak_lookup_proven_fast(&mut self, idx: u32, key: Value, op: u64) -> u64 {
         if !key.is_heap() || !self.heap.is_weak_key(key.heap_index()) {
@@ -1341,7 +1341,7 @@ impl<'p> Vm<'p> {
     /// Fused `WeakMap.prototype.set(key, val)` for proven JIT lanes where
     /// `idx` is already verified `HeapObj::WeakMap` and `key` is verified
     /// `can_be_held_weakly`. Avoids string dispatch and duplicate checks.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn weak_set_proven_fast(
         &mut self,
@@ -1537,7 +1537,7 @@ impl<'p> Vm<'p> {
     /// Fused Map.get / Map.has / Set.has lookup for proven JIT collection lanes:
     /// reads `keys` and `vals` in a single `heap.get(idx)` without re-fetching
     /// `HeapObj::Map` after `coll_find`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn coll_lookup_proven_fast(&mut self, idx: u32, key: Value, op: u64) -> u64 {
         if key.is_heap() {

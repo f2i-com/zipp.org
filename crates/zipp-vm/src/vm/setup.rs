@@ -732,7 +732,7 @@ impl<'p> Vm<'p> {
             ],
             Some(obj_proto),
         );
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             self.object_ctor = object_ctor;
         }
@@ -2020,7 +2020,7 @@ impl<'p> Vm<'p> {
         // global slots by name (see get_prop/set_prop/has_own_property).
         let global_this = self.setup_object(ObjMap::new());
         self.global_this = global_this;
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             self.global_this_bits = Value::heap(global_this).bits();
         }
@@ -2050,7 +2050,7 @@ impl<'p> Vm<'p> {
             }
             (d262_detach, d262_gc, d262_create_realm, d262_htmldda)
         };
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             self.typeof_special_max = if self.htmldda_scalar_enabled && self.is_htmldda.len() <= 1 {
                 let mut m = self.fn_proto.max(self.symbol_ctor).max(self.bigint_ctor);
@@ -2118,7 +2118,7 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        #[cfg(any(feature = "node", all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(any(feature = "node", jit_native))]
         if self.obj_proto != 0 {
             // Recorded as a guarded chain member's (`Heap::guard_version`),
             // which `%Object.prototype%` becomes with the first cached
@@ -2421,7 +2421,7 @@ impl<'p> Vm<'p> {
             self.heap.set_str_proto_idx(self.str_proto);
             if self.realm_global_objs.is_empty() {
                 self.heap.hot.str_proto_flags = crate::heap::STR_PROTO_SETUP_CLEAN;
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 if let Some(&expected_bits) = self.str_proto_baseline.get("charCodeAt") {
                     if let HeapObj::Object(map) = self.heap.get(self.str_proto) {
                         if let Some(slot) = map.pos("charCodeAt") {
@@ -2441,7 +2441,7 @@ impl<'p> Vm<'p> {
     }
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(test, jit_native, not(feature = "safe-sandbox")))]
 mod setup_version_tests {
     use crate::vm::Vm;
 

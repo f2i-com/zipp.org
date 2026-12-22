@@ -77,7 +77,7 @@
 //! suite instead of making it vacuous.
 
 //! Pins x86-64 JIT mechanisms from the engine's logs and counters, which the interpreter-only profiles never emit; compiled only where that tier exists, like the other tier-pinning suites.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use std::process::Command;
 

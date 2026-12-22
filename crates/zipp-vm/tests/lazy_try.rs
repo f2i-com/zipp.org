@@ -2,7 +2,7 @@
 //! Every way out of one, hot enough to compile: a throw here and from a callee,
 //! a native, a getter and a coercion, a bail on each operand type, rethrows,
 //! `finally`, loops, deep recursion and overflow. Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"3999
 b3999

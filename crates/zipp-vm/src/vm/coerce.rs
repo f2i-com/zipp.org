@@ -222,7 +222,7 @@ fn str_append_index_reserve_enabled() -> bool {
 /// layout: the begin helper publishes explicit source/output allocation
 /// pointers and lengths, and the shared epilogue hands this record back to the
 /// commit helper before any JavaScript can observe the builder.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct StrAppendCursor {
@@ -237,7 +237,7 @@ pub(crate) struct StrAppendCursor {
     out_capacity: usize,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl StrAppendCursor {
     #[inline]
     fn empty() -> Self {
@@ -260,7 +260,7 @@ impl StrAppendCursor {
 /// that raw capacity would let generated stores bypass the ordinary
 /// `inplace_string_growth_fits` check. Each direct ASCII byte consumes one
 /// physical byte and one UTF-16 unit.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn str_append_cursor_logical_capacity(
     current_bytes: usize,
@@ -274,42 +274,42 @@ fn str_append_cursor_logical_capacity(
 
 /// The cursor record is 72 bytes; native frames reserve the next 16-byte
 /// multiple so their Win64 call alignment is unchanged.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const STR_APPEND_CURSOR_FRAME_BYTES: i32 = 80;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const STR_APPEND_CURSOR_ACTIVE_OFF: i32 =
     core::mem::offset_of!(StrAppendCursor, active) as i32;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const STR_APPEND_CURSOR_ACC_BITS_OFF: i32 =
     core::mem::offset_of!(StrAppendCursor, acc_bits) as i32;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const STR_APPEND_CURSOR_SOURCE_BITS_OFF: i32 =
     core::mem::offset_of!(StrAppendCursor, source_bits) as i32;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const STR_APPEND_CURSOR_SOURCE_VERSION_OFF: i32 =
     core::mem::offset_of!(StrAppendCursor, source_version) as i32;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const STR_APPEND_CURSOR_SOURCE_PTR_OFF: i32 =
     core::mem::offset_of!(StrAppendCursor, source_ptr) as i32;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const STR_APPEND_CURSOR_SOURCE_LEN_OFF: i32 =
     core::mem::offset_of!(StrAppendCursor, source_len) as i32;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const STR_APPEND_CURSOR_OUT_PTR_OFF: i32 =
     core::mem::offset_of!(StrAppendCursor, out_ptr) as i32;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const STR_APPEND_CURSOR_OUT_LEN_OFF: i32 =
     core::mem::offset_of!(StrAppendCursor, out_len) as i32;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const STR_APPEND_CURSOR_OUT_CAPACITY_OFF: i32 =
     core::mem::offset_of!(StrAppendCursor, out_capacity) as i32;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     assert!(core::mem::size_of::<StrAppendCursor>() == 72);
     assert!(STR_APPEND_CURSOR_FRAME_BYTES % 16 == 0);
 };
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn markdown_push_escaped_ascii(out: &mut Vec<u8>, bytes: &[u8]) {
     for &b in bytes {
@@ -590,7 +590,7 @@ impl<'p> Vm<'p> {
     /// ASCII primitive string. The source recogniser licenses the state
     /// machine; these live guards preserve every remaining observable lookup.
     /// Any mismatch is a side-effect-free decline to the ordinary Tier-C body.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn markdown_inline_reduce(
         &mut self,
         plan: crate::codegen::MarkdownInlinePlan,
@@ -1125,7 +1125,7 @@ impl std::fmt::Write for InspectBuffer {
 /// Native emitters inline the allocation-free hit unless counters are enabled;
 /// an ICSTATS run deliberately routes hits through the shared helper so the
 /// mechanism census remains exact without burdening production code.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn pad2_concat_stats_enabled() -> bool {
     pad2stats::enabled()
 }
@@ -1172,7 +1172,7 @@ impl<'p> Vm<'p> {
         if self.arr_proto != 0 && idx == self.arr_proto {
             return Ok(true);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.heap.arr_mirror_live(idx) {
             return Ok(true);
         }
@@ -2574,7 +2574,7 @@ impl<'p> Vm<'p> {
     /// append succeeds, failure to establish a cursor merely leaves `active`
     /// clear and returns that already-committed result; the next iteration may
     /// retry this helper without replaying the first byte.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn str_append_cursor_begin(
         &mut self,
         acc: Value,
@@ -2662,7 +2662,7 @@ impl<'p> Vm<'p> {
     /// This is called from the single shared native epilogue, so returns,
     /// guard deopts, committed throws, and metering/defensive exits all pass
     /// through it before interpreter code can inspect the string.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn str_append_cursor_commit(&mut self, state: &mut StrAppendCursor) -> bool {
         if state.active == 0 {
             return true;
@@ -2997,7 +2997,7 @@ impl<'p> Vm<'p> {
             // Packed ASCII and closures share the high bit. Distinct closures
             // can capture the same cells and receiver, so only two strings
             // may compare equal by their packed bytes and length.
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if self.jit_enabled {
                 let ua = self.heap.upvals_mirror_of(ai);
                 let ub = self.heap.upvals_mirror_of(bi);
@@ -4283,8 +4283,8 @@ pub(crate) fn append_site(func_id: u32, dst: u16, a: u16) -> u64 {
 /// Native prefix for [`Vm::str_append_index_ascii_fast`]. A miss is the normal
 /// deopt sentinel: no state changed, so the interpreter can execute the fused
 /// opcode's exact GetIndex + append fallback once.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_append_index_ascii(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_append_index_ascii(
     vm: *mut core::ffi::c_void,
     acc_bits: u64,
     obj_bits: u64,
@@ -4306,8 +4306,8 @@ pub(crate) extern "win64" fn jit_str_append_index_ascii(
 /// fifth Win64 argument points at the cursor's stack record. A miss returns the
 /// ordinary pristine deopt sentinel; a served append returns its result even
 /// when cursor setup conservatively declines after the append committed.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_append_cursor_begin(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_append_cursor_begin(
     vm: *mut core::ffi::c_void,
     acc_bits: u64,
     obj_bits: u64,
@@ -4335,8 +4335,8 @@ pub(crate) extern "win64" fn jit_str_append_cursor_begin(
 /// Shared-epilogue boundary for Tier C's deferred ASCII append cursor. The
 /// third argument/return value preserves the whole-function result in `rax`
 /// while the helper publishes the pending `Vec` length and cached JS units.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_append_cursor_commit(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_append_cursor_commit(
     vm: *mut core::ffi::c_void,
     state: *mut StrAppendCursor,
     result_bits: u64,
@@ -5001,7 +5001,7 @@ mod str_append_index_ascii_tests {
         assert_eq!(vm.display(out), "000");
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[test]
     fn zeroed_cursor_record_is_a_valid_empty_state() {
         // SAFETY: every field is an integer, usize, or raw pointer; all-zero is
@@ -5018,7 +5018,7 @@ mod str_append_index_ascii_tests {
         assert_eq!(cursor.out_capacity, 0);
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[test]
     fn cursor_capacity_is_capped_by_bytes_units_and_allocation() {
         assert_eq!(
@@ -5038,7 +5038,7 @@ mod str_append_index_ascii_tests {
         );
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[test]
     fn deferred_cursor_publishes_direct_bytes_only_at_commit() {
         let mut vm = vm();
@@ -5083,7 +5083,7 @@ mod str_append_index_ascii_tests {
         }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[test]
     fn deferred_cursor_declines_a_mutable_source_alias_pristinely() {
         let mut vm = vm();
@@ -5265,7 +5265,7 @@ mod pad2_pinned_mutation_tests {
         assert_eq!(vm.display(cached), "07");
 
         // Native chain-fast gate is a separate direct mutation path.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             let vm_ptr = (&mut vm as *mut Vm<'_>).cast::<core::ffi::c_void>();
             let bits = crate::vm::jit_concat_chain_fast(vm_ptr, cached.bits(), x.bits(), 0);
@@ -5276,7 +5276,7 @@ mod pad2_pinned_mutation_tests {
         }
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn memo_frozen_user_strings_decline_pair_mutation() {
         let mut vm = vm();

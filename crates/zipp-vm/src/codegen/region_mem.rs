@@ -7399,6 +7399,7 @@ fn emit_cross3_invoke(
             );
         }
         dynasm!(ops
+            ;; crate::codegen::mark_body(ops)
             ; call rax
         );
     }

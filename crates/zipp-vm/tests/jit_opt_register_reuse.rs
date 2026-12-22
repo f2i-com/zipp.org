@@ -1,6 +1,6 @@
 //! Keep more accumulators live than there are registers. A guard exit must
 //! still see the original inputs when the result reuses an input location.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 #[test]
 fn last_use_preserves_values_across_overflow_and_getters() {

@@ -102,7 +102,7 @@ impl ProtoSet {
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) enum FnPropFastRead {
     Own {
         bits: u64,
@@ -1600,7 +1600,7 @@ impl<'p> Vm<'p> {
     /// first non-element insert (`ZIPP_NO_SIDE_TABLE_PLANNED_ARR=1` disables).
     #[inline]
     pub(crate) fn set_arr_prop_entry(&mut self, idx: u32, key: &str, val: Value) -> bool {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if matches!(key, "@@iterator" | "return")
             && matches!(self.heap.get(idx), HeapObj::Array(_))
         {
@@ -1627,7 +1627,7 @@ impl<'p> Vm<'p> {
     /// `Closure` property (e.g. `query.shouldTestNextSiblings`). Avoids
     /// `PROP_VIA_IC` -> `jit_opt_get_prop_slow` -> `get_member_slow` on both
     /// present and absent `fn_props` reads.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn fn_prop_read_or_absent_fast(
         &self,
@@ -1706,7 +1706,7 @@ impl<'p> Vm<'p> {
     /// True when every dynamic function sub-prototype (`AsyncFunction.prototype`,
     /// `GeneratorFunction.prototype`, `AsyncGeneratorFunction.prototype`) is on
     /// its default `%Function.prototype%` link, has no `arr_props`, and lacks `key`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn fn_dynfn_protos_lack_key(&self, key: &str) -> bool {
         let fp = self.fn_proto;
         if fp == 0 {

@@ -14,7 +14,7 @@ use crate::bytecode::FuncProto;
 impl<'p> Vm<'p> {
     /// Give this VM the session that compiles its program's deferred bodies.
     pub(crate) fn set_lazy_session(&mut self, session: crate::compile::LazySession<'p>) {
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+        #[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]
         if session.has_skipped_bodies() {
             let est = self.funcs.len().max(session.source_len() / 1024);
             self.jit.set_large_program_thresholds(
@@ -273,7 +273,7 @@ impl<'p> Vm<'p> {
         if let Some(g) = self.gen_inline_ok.get_mut(f) {
             *g = 0;
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             self.ctor_stores.remove(&fid);
             if self.ctor_store_last.0 == fid {

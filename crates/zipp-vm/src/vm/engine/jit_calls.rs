@@ -7,17 +7,17 @@ use super::*;
 
 env_off_switch! {
     /// Disable the dense Array.prototype.push spread shortcut.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn push_spread_enabled() = "ZIPP_NO_PUSH_SPREAD"
 }
 
 env_off_switch! {
     /// Send Set spreads through the generic array append helper.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_set_spread_enabled() = "ZIPP_NO_JIT_SET_SPREAD"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 pub(crate) fn set_spread_enabled() -> bool {
     jit_set_spread_enabled()
@@ -26,7 +26,7 @@ pub(crate) fn set_spread_enabled() -> bool {
 env_off_switch! {
     /// `ZIPP_NO_JIT_CTOR_CALL=1`: a compiled call of a built-in constructor
     /// as a function deopts, as before `jit_native_like_callee`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_ctor_call_enabled() = "ZIPP_NO_JIT_CTOR_CALL"
 }
 
@@ -34,14 +34,14 @@ env_off_switch! {
     /// `ZIPP_NO_NATIVE_PLAIN_LANE=1`: a compiled plain call of a native
     /// function value takes the general call helper, as before
     /// `Vm::jit_plain_native_call`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn native_plain_lane_enabled() = "ZIPP_NO_NATIVE_PLAIN_LANE"
 }
 
 env_off_switch! {
     /// `ZIPP_NO_STATIC_CROSS=1`: a compiled `C.m()` on a class value declines
     /// to the generic method helper, as before `jit_class_static_callee`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn static_cross_enabled() = "ZIPP_NO_STATIC_CROSS"
 }
 
@@ -49,7 +49,7 @@ env_off_switch! {
     /// `ZIPP_NO_PRIVATE_CROSS=1`: compiled `this.#m` reads and `this.#m()`
     /// calls take the generic private paths, as before
     /// (`jit_private_method_callee`, the way-0 method read).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn private_cross_enabled() = "ZIPP_NO_PRIVATE_CROSS"
 }
 
@@ -60,7 +60,7 @@ impl<'p> Vm<'p> {
     /// `Boolean(v)`), which is a constructor object on the heap. It deopted
     /// before, so `randBig`'s `x << 32n | BigInt(u32())` left every call's
     /// loop to the interpreter.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn jit_native_like_callee(&self, cv: Value) -> bool {
         cv.is_heap()
@@ -75,7 +75,7 @@ impl<'p> Vm<'p> {
     /// invoked dynamically via `jit_region_call_impl` (e.g. indirect calls or
     /// `Call` sites not lowered to `CallGlobalFn`), bypassing `with_argv` +
     /// `call_value` + `#[cold] call_value_exotic` + `call_ctor_as_function`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn jit_builtin_ctor_call(
         &mut self,
@@ -151,7 +151,7 @@ impl<'p> Vm<'p> {
     /// region gate reads it), `String` / `Boolean` / `Number` answered
     /// directly, a main-realm native through `call_native`, anything else
     /// through `call_value` with `this` undefined.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn jit_plain_native_call(
         &mut self,
@@ -179,7 +179,7 @@ impl<'p> Vm<'p> {
 
     /// [`Vm::jit_plain_native_call`] once the callee is known to be one it
     /// completes.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(never)]
     fn jit_plain_native_call_run(
         &mut self,
@@ -251,7 +251,7 @@ impl<'p> Vm<'p> {
     /// (the codegen now calls its own entry directly, no per-call Rust). Retained
     /// for reference / potential reuse; not on any hot path.
     #[allow(dead_code)]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_self_call_impl(
         &mut self,
         func_id: u32,
@@ -321,7 +321,10 @@ impl<'p> Vm<'p> {
         let (bits, bail) = {
             let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Jit);
             unsafe {
-                let f: extern "win64" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
+                #[cfg(target_arch = "aarch64")]
+let f = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry as usize, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
+#[cfg(not(target_arch = "aarch64"))]
+let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                     core::mem::transmute(entry);
                 let mut bail: u32 = crate::codegen::NO_BAIL;
                 let r = f(regs_ptr, &mut bail as *mut u32, vm_ptr);
@@ -391,7 +394,7 @@ impl<'p> Vm<'p> {
     /// # Safety
     /// `caller_base_ptr` is the caller's window base within `self.regs`; `args`
     /// points to `argc` valid `Value` bits.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_self_call_at_impl(
         &mut self,
         func_id: u32,
@@ -553,7 +556,7 @@ impl<'p> Vm<'p> {
     /// call helpers (each level is a real Rust/native stack frame); past the
     /// cap the call deopts to the interpreter's flat frames, which enforce
     /// MAX_FRAMES → catchable RangeError.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_cross_call_impl<const SAME_PROTO_ARROW2: bool>(
         &mut self,
         caller_base_ptr: *const u64,
@@ -1011,7 +1014,10 @@ impl<'p> Vm<'p> {
         let (bits, bail) = {
             let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Jit);
             unsafe {
-                let f: extern "win64" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
+                #[cfg(target_arch = "aarch64")]
+let f = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry as usize, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
+#[cfg(not(target_arch = "aarch64"))]
+let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                     core::mem::transmute(entry);
                 let mut b: u32 = crate::codegen::NO_BAIL;
                 let route = self.route_run_begin();
@@ -1167,7 +1173,7 @@ impl<'p> Vm<'p> {
     /// `offset_from`: malformed helper arguments fail closed instead of invoking
     /// pointer-provenance UB. Generated code always supplies the pinned caller
     /// window and its instruction-declared argument subwindow.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_cross_own_method_preflight(
         &self,
         caller_base_ptr: *const u64,
@@ -1236,7 +1242,7 @@ impl<'p> Vm<'p> {
     /// half of `jit_cross_method_call_impl`, without its helper-driven call.
     /// `SELF_CALL_DEOPT` for a primitive receiver or a member the cache does
     /// not resolve to a user function, before any effect.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_method_callee_impl(&mut self, recv_bits: u64, packed_fip: u64) -> u64 {
         use crate::codegen::SELF_CALL_DEOPT;
         let func_id = (packed_fip >> 32) as u32;
@@ -1329,7 +1335,7 @@ impl<'p> Vm<'p> {
     /// dictionary receiver, an own property of the key, a stale class or
     /// prototype epoch, or a getter that is not a plain user function:
     /// `SELF_CALL_DEOPT`, before any effect.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_getter_callee_impl(&mut self, recv_bits: u64, packed_fip: u64) -> u64 {
         use crate::codegen::SELF_CALL_DEOPT;
         let recv = Value::from_bits(recv_bits);
@@ -1427,7 +1433,7 @@ impl<'p> Vm<'p> {
     /// `this`. This is a pure prefix: accessors, proxies/exotics, primitives,
     /// natives and non-callables decline before user code, after which generated
     /// code runs the unchanged generic method helper.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_cross_method_call_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -1545,7 +1551,7 @@ impl<'p> Vm<'p> {
     /// the brand check (the generic path throws its TypeError) and a callee
     /// that is not a plain function. The generic helper resolved the method
     /// without the site on every call and ran it through `call_value`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_private_method_callee(
         &mut self,
         func_id: u32,
@@ -1585,7 +1591,7 @@ impl<'p> Vm<'p> {
     /// class-static lane reads it (`class_static_data_read`); `None` for an
     /// accessor, a getter or setter of the name, a generator, async or
     /// non-function value, and while that lane is off.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn jit_class_static_callee(&self, recv: Value, key: &str) -> Option<Value> {
         // A private name (`this.#m()` in a static method) is a private
@@ -1605,7 +1611,7 @@ impl<'p> Vm<'p> {
     /// `[Symbol.hasInstance]`, read as `instance_of_op` reads it (no static
     /// getter or setter of the name, not an accessor); `None` for anything
     /// else, which keeps that path.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn jit_own_has_instance(&self, c: Value) -> Option<Value> {
         if !c.is_heap() || !static_cross_enabled() {
@@ -1639,7 +1645,7 @@ impl<'p> Vm<'p> {
     /// `setup_call`, which is load-bearing for an arrow's captured lexical
     /// `this`. The array receiver is nevertheless supplied as the ordinary
     /// method `this` for non-arrow functions.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_call_computed_dense_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -1769,7 +1775,7 @@ impl<'p> Vm<'p> {
     /// An arrow ignores the receiver for the `this` it captured, which is what
     /// its frame's setup would put in register 0. `None` for a sloppy
     /// function given a primitive (the setup boxes it).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn frame_free_this(&self, fid: u32, callee: Value, this: Value) -> Option<Value> {
         let proto = self.func(fid as usize);
         if proto.lexical_this {
@@ -1789,7 +1795,7 @@ impl<'p> Vm<'p> {
     /// window, which stays the GC root for them (the argument `Vec` is a copy,
     /// as the interpreter's is). `SELF_CALL_DEOPT` only at the region call
     /// depth cap, before anything ran; a throw is `CALL_THREW`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_new_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -1813,7 +1819,7 @@ impl<'p> Vm<'p> {
 
     /// `new cv(...)` from compiled code, the arguments `argc` registers of the
     /// window at `base` from `arg_base`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_new_value(&mut self, cv: Value, base: usize, arg_base: u16, argc: u16, packed_fip: u64) -> u64 {
         if cv.is_heap() {
             let ci = cv.heap_index();
@@ -1931,7 +1937,7 @@ impl<'p> Vm<'p> {
     /// The implementation behind [`jit_iter_op_ic`]: the interpreter's arms
     /// for `GetIterator`, `IterPrime`, `IterClose`, `IterCloseQuiet` and
     /// `IterCloseFinally`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_iter_op_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -2006,7 +2012,7 @@ impl<'p> Vm<'p> {
     /// `StaticFn` arm for the instruction at `packed_fip` — the intrinsic
     /// when the callee and receiver captured before the arguments are still
     /// it (`static_fn_is_intrinsic`), else a call of that captured callee.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_static_fn_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -2112,7 +2118,7 @@ impl<'p> Vm<'p> {
     /// The implementation behind [`jit_array_ctor_ic`]: the interpreter's
     /// `ArrayCtor` arm (a replaced `Array` is called or constructed through
     /// the ordinary value paths).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_array_ctor_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -2159,7 +2165,7 @@ impl<'p> Vm<'p> {
 
     /// The implementation behind [`jit_obj_init_ic`]: the interpreter's
     /// `ObjectSpread`, `InitDataProp` and `FinalizeObjectKeyed` arms.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_obj_init_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -2236,7 +2242,7 @@ impl<'p> Vm<'p> {
     }
 
     /// The implementation behind `jit_global_fn_ic`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_global_fn_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -2294,7 +2300,7 @@ impl<'p> Vm<'p> {
     /// class expression evaluated more than once) is resolved from the top
     /// frame, as `class_value_for` does, so unless that frame is this code's
     /// it declines before any effect.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_super_get_impl(&mut self, caller_base_ptr: *const u64, packed_fip: u64, packed_args: u64) -> u64 {
         use crate::codegen::SELF_CALL_DEOPT;
         let func_id = (packed_fip >> 32) as u32;
@@ -2344,7 +2350,7 @@ impl<'p> Vm<'p> {
     /// in place of the top frame's). A non-object right side (a TypeError)
     /// and a name the private memo cannot resolve (the textual fallback)
     /// decline before any effect, so the interpreter re-executes them.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_private_in_impl(&mut self, caller_base_ptr: *const u64, packed_fip: u64, packed_args: u64) -> u64 {
         use crate::codegen::SELF_CALL_DEOPT;
         let func_id = (packed_fip >> 32) as u32;
@@ -2387,7 +2393,7 @@ impl<'p> Vm<'p> {
     /// the running callee, as the interpreter's own hit takes it. `None` for
     /// everything else, which the general path answers. Nothing here can
     /// throw, call user code or allocate.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     pub(crate) fn jit_private_way0_hit(
         &mut self,
@@ -2438,7 +2444,7 @@ impl<'p> Vm<'p> {
     /// body runs on, or a frame-free body's activation). A name that does not
     /// resolve to a declaring class (the interpreter's textual fallback) and
     /// a callee that cannot be named decline before any effect.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_private_prop_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -2500,7 +2506,7 @@ impl<'p> Vm<'p> {
     }
 
     /// The implementation behind `jit_new_regexp_ic`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_new_regexp_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -2539,7 +2545,7 @@ impl<'p> Vm<'p> {
 
     /// The implementation behind `jit_regexp_lit_test_ic`: the interpreter's
     /// `RegExpLitTest` arm (`Vm::regexp_literal_test`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_regexp_lit_test_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -2573,7 +2579,7 @@ impl<'p> Vm<'p> {
     /// The implementation behind [`jit_obj_enum_ic`]: the interpreter's arms
     /// for `ObjectKeys`/`ObjectValues`/`ObjectEntries` (without the
     /// interpreter-only whole-loop reductions), `ForInKeys` and `LenOf`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_obj_enum_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -2654,7 +2660,7 @@ impl<'p> Vm<'p> {
     /// The argument list has already been evaluated and iterated. Use the
     /// actual captured native, never a second lookup of the "push" property.
     /// No user code can run between checking the arrays and extending dst.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn jit_push_spread(&mut self, callee: Value, recv: Value, args: u32) -> Option<Value> {
         if !callee.is_heap()
             || !recv.is_heap()
@@ -2715,7 +2721,7 @@ impl<'p> Vm<'p> {
     /// - `op = 9`: `JsonStringify`
     /// - `op = 10`: `JsonParse`
     /// Every decline precedes the first effect.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_cold_op_impl(&mut self, op: u32, caller_base_ptr: *const u64, packed_fip: u64, packed_args: u64) -> u64 {
         use crate::codegen::SELF_CALL_DEOPT;
         if self.at_call_cap() {
@@ -3156,7 +3162,7 @@ impl<'p> Vm<'p> {
     /// The implementation behind [`jit_iter_to_array_ic`] (`op` 0),
     /// [`jit_array_append_ic`] (1) and [`jit_call_spread_ic`] (2). Every
     /// decline precedes the first effect.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_spread_op_impl<const OP: u8>(
         &mut self,
         caller_base_ptr: *const u64,
@@ -3251,7 +3257,7 @@ impl<'p> Vm<'p> {
 
     /// The implementation behind [`jit_to_str_ic`]: `to_concat_piece` on the
     /// caller's register, the result's bits.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_to_str_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -3285,7 +3291,7 @@ impl<'p> Vm<'p> {
 
     /// The implementation behind [`jit_instanceof_ic`]: `instance_of_op` on the
     /// caller's two registers, its result as a boolean's bits.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_instanceof_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -3355,7 +3361,7 @@ impl<'p> Vm<'p> {
     /// frame that cannot be set up (only the stack's depth can refuse one)
     /// throws its RangeError here instead of declining, as the interpreter's
     /// own flat `new` does.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_new_base_class(
         &mut self,
         cv: Value,
@@ -3449,7 +3455,7 @@ impl<'p> Vm<'p> {
     /// Dedicated implementation behind [`jit_super_ctor_ic`]: executes
     /// `Instr::SuperCtor` directly from its register-packed operands without
     /// bytecode re-decode and polls GC only when `gc_requested()`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_super_ctor_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -3484,7 +3490,7 @@ impl<'p> Vm<'p> {
     /// `new D(...)` of a derived class (either with its own explicit
     /// constructor or a plain ctor-less subclass chain leading to an explicit
     /// derived/base ancestor or empty base class), from compiled code.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_new_derived_class(
         &mut self,
         cv: Value,
@@ -3569,7 +3575,7 @@ impl<'p> Vm<'p> {
             };
             self.note_array_custom_proto(aidx, false);
             self.proto_of.insert(aidx, sub_proto);
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
             if (entry.flags & crate::vm::CTOR_CHAIN_NEW_CLASS_OK) == 0 {
                 self.derived_ctor_chain_cache[chain_slot].flags |=
                     crate::vm::CTOR_CHAIN_NEW_CLASS_OK;
@@ -3744,7 +3750,7 @@ impl<'p> Vm<'p> {
     /// built-in arms and `call_value` around each body. `None`, with nothing
     /// done, for anything else (a class, a bound function, a proxy, a
     /// built-in, a function that cannot construct, a second realm alive).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_new_plain_fn(
         &mut self,
         cv: Value,
@@ -3856,7 +3862,7 @@ impl<'p> Vm<'p> {
     /// through region call sites is capped at `JIT_REGION_CALL_MAX`; past it
     /// the call deopts to the interpreter's flat frames (and sets
     /// `osr_deopt_exempt` so the region isn't punished for legal recursion).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_region_call_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -4457,7 +4463,7 @@ impl<'p> Vm<'p> {
     /// interpreter's next step), then a ctor-object data prop holding a NATIVE
     /// (`Math.floor`, `JSON.parse`, … — a side-effect-free resolution) invoked
     /// via `call_value`. Anything else deopts BEFORE doing anything.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_method_builtin_fallback(
         &mut self,
         func_id: u32,
@@ -4561,7 +4567,7 @@ impl<'p> Vm<'p> {
     /// resolved method VALUE `prop`: the ctor-object route (`this = undefined`),
     /// the interpreter's TypeError for a non-callable, then `call_value` with
     /// `this = recv`. Runs to completion (the B184 contract above).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_call_method_value(
         &mut self,
         recv: Value,
@@ -4600,7 +4606,7 @@ impl<'p> Vm<'p> {
     /// a frame-free Tier-C body carves its window above it and is named by the
     /// active Tier-C activation instead (the same identification the frame-free
     /// closure lane uses). `None` when neither provably matches.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_running_callee(&self, func_id: u32, base: usize) -> Option<Value> {
         if let Some(frame) = self.frames.last() {
             if frame.func == func_id && frame.base == base {
@@ -4657,7 +4663,7 @@ impl<'p> Vm<'p> {
     ///   method inliner uses (`method_body_inlinable`), and pass 2 declines on
     ///   any per-execution surprise before any side effect — so the fallback
     ///   frame call never double-runs anything.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_fn_call_apply_inline(
         &mut self,
@@ -4868,7 +4874,7 @@ impl<'p> Vm<'p> {
     /// is pending), then signal `CALL_THREW` so the region exits and the
     /// interpreter unwinds. Exempt from deopt accounting (a throw is not a
     /// region-quality signal).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_thrown_to_sentinel(&mut self, t: Thrown) -> u64 {
         if self.pending_throw.is_none() {
             let v = self.alloc_error_from_message(&t.0);
@@ -4896,7 +4902,7 @@ impl<'p> Vm<'p> {
     /// is ALREADY enforced by `ic_get_prop` (the `ClassGetter` validate arm
     /// requires `own.is_none()`), which ran before this — so a same-name instance
     /// own-write correctly never reaches here.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn accessor_fast_get(&self, fid: u32, recv: Value) -> Option<u64> {
         // This helper executes the getter's bytecode semantics without entering
         // `run_loop`. Its callers do not own an exact nested-body charge, so a
@@ -4943,7 +4949,7 @@ impl<'p> Vm<'p> {
     /// also stores in place without a bump). The outer own-shadow guard (G3b) is
     /// already enforced by `ic_set_prop`'s `ClassSetter` validate arm
     /// (`own.is_none()`), which ran before this.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn accessor_fast_set(&mut self, fid: u32, recv: Value, val: Value) -> Option<u64> {
         // As for the getter fast path, bypassing the setter frame would omit its
         // body from the instruction budget. Decline before the write so the
@@ -5005,18 +5011,18 @@ impl<'p> Vm<'p> {
     /// before deopting to the full frame call. Class hierarchies deeper than
     /// this are rare; the bound keeps the recursion (a plain Rust call per hop)
     /// trivially safe and bounds the validation cost.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) const METHOD_INLINE_MAX_SUPER: u32 = 6;
 
     /// Capacity of the off-frame method evaluator's STACK register window. A body
     /// with `reg_count` above this declines to the frame call. Trivial method
     /// bodies are tiny; the cap keeps the per-call stack array small and avoids
     /// any heap allocation on the hot path.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) const MI_MAX_REGS: usize = 24;
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod own_method_preflight_tests {
     use super::*;
 

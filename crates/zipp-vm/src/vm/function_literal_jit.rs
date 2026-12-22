@@ -10,12 +10,12 @@ use super::*;
 
 env_off_switch! {
     /// Same-binary ablation for capture-free `MakeFunc` and `SetHomeObject`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_makefunc_home_enabled() = "ZIPP_NO_TIERC_MAKEFUNC_HOME"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 struct MakeFuncPlan {
     child: u32,
@@ -26,7 +26,7 @@ struct MakeFuncPlan {
 /// Revalidate the immutable MakeFunc descriptor and the exact active callable.
 /// This phase is read-only, so any failure remains safe to replay at the
 /// original bytecode.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn make_func_preflight(vm: &Vm<'_>, packed_fip: u64) -> Option<MakeFuncPlan> {
     let caller = (packed_fip >> 32) as u32 as usize;
     let ip = packed_fip as u32 as usize;
@@ -83,8 +83,8 @@ fn make_func_preflight(vm: &Vm<'_>, packed_fip: u64) -> Option<MakeFuncPlan> {
 /// Every declining check is completed before the GC/allocation commit. A panic
 /// after that point is fail-stop: translating it into SELF_CALL_DEOPT could
 /// replay an allocation whose Realm/EvalScope side-table writes partly landed.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_make_func(vm: *mut core::ffi::c_void, packed_fip: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_make_func(vm: *mut core::ffi::c_void, packed_fip: u64) -> u64 {
     if vm.is_null() {
         return crate::codegen::SELF_CALL_DEOPT;
     }
@@ -125,8 +125,8 @@ pub(crate) extern "win64" fn jit_make_func(vm: *mut core::ffi::c_void, packed_fi
 /// lookup, the bytecode re-read and the two probes are gone. The bytes are
 /// re-checked here as a pure-prefix decline so a malformed direct call
 /// cannot mint an unstamped function.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_make_func_plain(vm: *mut core::ffi::c_void, child: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_make_func_plain(vm: *mut core::ffi::c_void, child: u64) -> u64 {
     if vm.is_null() {
         return crate::codegen::SELF_CALL_DEOPT;
     }
@@ -153,8 +153,8 @@ pub(crate) extern "win64" fn jit_make_func_plain(vm: *mut core::ffi::c_void, chi
 /// A non-heap method is the interpreter's explicit no-op. Heap indices are
 /// validated before the write barrier or HashMap mutation; after that commit
 /// point any panic is fail-stop, never interpreter replay.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_set_home_object(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_set_home_object(
     vm: *mut core::ffi::c_void,
     method_bits: u64,
     home_bits: u64,
@@ -181,7 +181,7 @@ pub(crate) extern "win64" fn jit_set_home_object(
     })
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod tests {
     use super::*;
 

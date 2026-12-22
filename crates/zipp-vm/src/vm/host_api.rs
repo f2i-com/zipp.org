@@ -106,12 +106,12 @@ fn merge_probe() {
 /// `Call`, and bails to the interpreter's frame-reuse arm at the cap. The
 /// field is private to `vm`, so the offset is computed here, inside the module
 /// tree that can see it (the `JIT_RECURSE_DEPTH_OFFSET` precedent).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_CALL_DEPTH_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, call_depth);
 /// Remaining pure-D3 tail-call hops (`JitHotTables::d3_tail_budget`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_D3_TAIL_BUDGET_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, d3_tail_budget);
@@ -119,16 +119,16 @@ pub(crate) const JIT_D3_TAIL_BUDGET_OFFSET: usize = core::mem::offset_of!(Vm<'st
 /// over a frame at a time (`Em::d3_ran_out`), so it is all the field holds: far
 /// past the depth other engines throw at, and a few milliseconds of a runaway
 /// chain at most.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const D3_TAIL_HOPS: u16 = u16::MAX;
 /// A chain of tail calls this long that a transient deopt ends has run out as
 /// well: one that allocates at each hop takes a whole batch of the ready pool
 /// (`READY_BATCH_MAX`) and never gets further on the next.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const D3_TAIL_HOPS_LONG: u16 = 120;
 /// `1` when the last D3 deopt was permanent/tainting, `0` when transient
 /// (`JitHotTables::d3_last_deopt_tainted`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_D3_LAST_DEOPT_TAINTED_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, jit)
         + core::mem::offset_of!(crate::codegen::Jit, hot)
@@ -139,40 +139,38 @@ pub(crate) const JIT_D3_LAST_DEOPT_TAINTED_OFFSET: usize =
 /// `ScriptState` is movable, so compiled code must derive these addresses from
 /// the live VM argument (`rdi`) on every entry. Baking `&vm.field` would leave a
 /// dangling/stale address after an embedder moves the state between calls.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_GLOBAL_ROUTE_EPOCH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, global_route_epoch);
 /// `JitHotTables::route_dirty`: a global's route changed under running native code
 /// (colocated on hot CL0 with `globals_raw` and `d3_table_raw`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ROUTE_DIRTY_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, route_dirty);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_MI_CLASS_EPOCH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, mi_class_epoch);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_CLASS_PROTO_EPOCH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, class_proto_epoch);
 /// `Vm::ab_detach_epoch`: bumped on every GC, ArrayBuffer detach/transfer/resize,
 /// and Wasm memory grow (never 0). Guards inline `TaPinCache` hits in reg-homed
 /// region prologues.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_AB_DETACH_EPOCH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, ab_detach_epoch);
 /// Stable raw base pointer of `Vm::ta_read_cache` (`*const TaReadSlot`),
 /// probed directly by `<stub:keyed_get>`, `<stub:ta_fill_cache>`, and region
 /// TA pin prologues.
 #[cfg(all(
-    feature = "jit",
-    target_arch = "x86_64",
+    jit_native,
     not(any(feature = "meter-only", feature = "safe-sandbox"))
 ))]
 pub(crate) const JIT_TA_READ_CACHE_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, ta_read_cache_raw);
 #[cfg(all(
-    feature = "jit",
-    target_arch = "x86_64",
+    jit_native,
     not(any(feature = "meter-only", feature = "safe-sandbox"))
 ))]
 const _: () = {
@@ -186,9 +184,9 @@ const _: () = {
     assert!(core::mem::offset_of!(TaReadSlot, writable) == 25);
 };
 /// `Vm::jit_enabled`: byte flag checked by Tier C direct `yield_entry` guards.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ENABLED_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit_enabled);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     assert!(core::mem::size_of::<bool>() == 1);
 };
@@ -196,14 +194,14 @@ const _: () = {
 /// comparisons. The companion byte preserves `ZIPP_NO_HTMLDDA_SCALAR`'s
 /// HashSet/counter ablation by routing heap operands back to the helper when
 /// the scalar lane is disabled.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_HTMLDDA_IDX_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, htmldda_idx);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_HTMLDDA_SCALAR_ENABLED_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, htmldda_scalar_enabled);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_TYPEOF_SPECIAL_MAX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, typeof_special_max);
 
@@ -212,26 +210,26 @@ pub(crate) const JIT_TYPEOF_SPECIAL_MAX_OFFSET: usize =
 /// stable `Vec` layout. Globals never grow after boot; the versions and IC
 /// mirrors are refreshed at their sole growth sites.
 /// `JitHotTables::globals_raw` (`Vm::globals` base pointer on hot CL0).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_GLOBALS_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, globals_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_VERSIONS_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, versions_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_IC_TABLE_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, ic_table_raw);
 /// The heap's atom bitmap base and length in words (`Heap::atoms`), for
 /// `region_poly_eq`'s compare of two different strings.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ATOMS_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, atoms_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ATOMS_WORDS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, atoms_words);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     assert!(JIT_GLOBALS_RAW_OFFSET % core::mem::align_of::<u64>() == 0);
     assert!(JIT_VERSIONS_RAW_OFFSET % core::mem::align_of::<u64>() == 0);
@@ -239,35 +237,35 @@ const _: () = {
 };
 
 /// Base pointer of the heap's fixed-size array of slab classes.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_VAL_SLAB_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap) + crate::heap::VAL_SLAB_OFFSET;
 /// The heap's ready objects (`Heap::ready`): each class's `next` and `end`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_READY_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, ready);
 /// The heap's ready cells (`Heap::ready_cells`): `next` at +0, `end` at +8.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_READY_CELLS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, ready_cells);
 /// The heap's ready closures (`Heap::ready_closures`): `next` at +0, `end` at +8.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_READY_CLOSURES_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, ready_closures);
 /// The heap's ready plain functions (`Heap::ready_funcs`): `next` at +0, `end` at +8.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_READY_FUNCS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, ready_funcs);
 /// The heap's ready arrays (`Heap::ready_arrays`): `next` at +0, `end` at +8.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_READY_ARRAYS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, ready_arrays);
 /// Raw pointer to `Heap::objs` (`*const HeapObj`), refreshed on every reallocation.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_OBJS_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, objs_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     use crate::heap::{ReadyArrays, ReadyCells, ReadyClosures, ReadyFuncs};
     assert!(core::mem::offset_of!(ReadyCells, next) == 0);
@@ -281,44 +279,44 @@ const _: () = {
 };
 
 /// `proto_of`'s values (`ProtoTable::raw`), for an instance's entry.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_PROTO_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, proto_of)
     + core::mem::offset_of!(crate::slot_table::ProtoTable, raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_PROTO_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, proto_of)
     + core::mem::offset_of!(crate::slot_table::ProtoTable, raw_len);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_PROTO_COUNT_OFFSET: usize = core::mem::offset_of!(Vm<'static>, proto_of)
     + core::mem::offset_of!(crate::slot_table::ProtoTable, count);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_PROTO_BLOOM_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, proto_of)
     + core::mem::offset_of!(crate::slot_table::ProtoTable, bloom_raw);
 /// `Heap::chain_epoch` for inline stamped prototype-method guards (`emit_proto_read_guard`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_CHAIN_EPOCH_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, chain_epoch);
 /// `Vm::this_tdz.len` (`usize`) and `Vm::super_this.nonempty` (`u8`) for the
 /// zero-FFI inline `ThisCheck` fast path in Tier C.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_THIS_TDZ_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, this_tdz)
     + core::mem::offset_of!(crate::slot_table::SlotSet, len);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_SUPER_THIS_NE_OFFSET: usize = core::mem::offset_of!(Vm<'static>, super_this)
     + core::mem::offset_of!(crate::slot_table::SlotTable<crate::value::Value>, nonempty);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_PENDING_CTOR_PROTO_NE_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, pending_ctor_proto)
         + core::mem::offset_of!(crate::slot_table::SlotTable<crate::value::Value>, nonempty);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_DERIVED_STACK_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, derived_ctor_stack_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_FRAMES_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, frames)
     + core::mem::offset_of!(crate::vm::FrameStack, len);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_DERIVED_CTOR_CHAIN_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, derived_ctor_chain_cache);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     use crate::vm::engine::DerivedCtorChainEntry as E;
     use crate::vm::{DerivedCtorStack as St, DerivedCtorState as S};
@@ -361,27 +359,27 @@ const _: () = {
 /// on EVERY access — the mirror vectors grow when helpers allocate, and
 /// unlike the pinned `r13` versions base nothing re-derives these, so a
 /// baked address would dangle after growth.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_HOT_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, hot_mirror_raw);
 /// Number of valid entries behind `JIT_HOT_MIRROR_RAW_OFFSET`.  A tagged heap
 /// payload is still bounds-checked before emitted code indexes the mirror,
 /// matching the defensive check made by the helper fallback.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_HOT_MIRROR_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, hot_mirror_len);
 /// B195: the hot record's compile-checked layout — the emitted probes
 /// address `base + idx*16` (one `lea` doubling the scale-8 index) and then
 /// read the shape at +0, the fid at +4 and the vals base at +8.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_HOT_SHAPE_OFF: usize = 0;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_HOT_FID_OFF: usize = 4;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_HOT_VALS_OFF: usize = 8;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     use crate::heap::HotMirror as H;
     assert!(core::mem::offset_of!(H, shape) == JIT_HOT_SHAPE_OFF);
@@ -392,38 +390,38 @@ const _: () = {
 };
 /// VM-relative byte offset of the heap's cell-value mirror base (B189): same
 /// derive-per-access rule as the mirrors above.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_CELL_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, cell_vals_mirror_raw);
 /// B201: the sticky nonempty bytes gating the emitted inline cell ops.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_CONST_CELLS_NE_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, const_cells_nonempty);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_FN_NAME_CELLS_NE_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, fn_name_cells_nonempty);
 /// VM-relative byte offset of the running Tier-C activation's cached upvalue
 /// base pointer (0 = none). Set per native entry, restored per exit; the
 /// emitted `UpvalGet` derives it from the live VM argument on every access.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ACT_UPVALS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, jit_tierc_activation)
         + core::mem::offset_of!(crate::vm::TiercActivationState, upvals_raw);
 /// VM-relative byte offsets into `Vm::exec_spans` for Tier O escape-free `re.exec()`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_EXEC_SPANS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, exec_spans);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_EXEC_SPANS_NGROUPS_OFF: usize =
     core::mem::offset_of!(crate::vm::ExecSpansCache, ngroups);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_EXEC_SPANS_VALID_OFF: usize =
     core::mem::offset_of!(crate::vm::ExecSpansCache, valid);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_EXEC_SPANS_INDEX_OFF: usize =
     core::mem::offset_of!(crate::vm::ExecSpansCache, match_index_u16);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     assert!(core::mem::offset_of!(crate::vm::ExecSpansCache, spans) == 0);
     assert!(JIT_EXEC_SPANS_NGROUPS_OFF == 72);
@@ -434,10 +432,10 @@ const _: () = {
 /// B189b: base of the whole Tier-C activation state (24 repr(C) bytes the
 /// emitted call lane saves, installs and restores as three qwords), plus the
 /// compile-checked layout contract it depends on.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ACTIVATION_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, jit_tierc_activation);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     use crate::vm::TiercActivationState as A;
     assert!(core::mem::offset_of!(A, active) == 0);
@@ -455,40 +453,40 @@ const _: () = {
 /// `this` bits and (B243, emitted again) its upvalue base, which the inline
 /// activation install reads per call exactly as `jit_cross3_enter` did
 /// through `upvals_mirror_of`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_THIS_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, this_mirror_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_UPVALS_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, upvals_mirror_raw);
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 pub(crate) const JIT_PACKED_ASCII_SLOTS_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap)
         + core::mem::offset_of!(crate::heap::Heap, packed_ascii_slots_raw);
 
 /// While a builder allocates directly into the old generation, leave the
 /// young-string exclusion to the heap's packed-ASCII lookup.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 pub(crate) const JIT_PRETENURE_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, pretenure);
 
 /// VM-relative offsets of the heap's array mirror base and entry count (see
 /// `Heap::arr_mirror`): loaded through the VM on every access, as the shape
 /// mirror's are, since a helper's allocation can move the mirror.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARR_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, arr_mirror_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARR_MIRROR_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, arr_mirror_len);
 /// Sticky protector byte (`Vm::array_proto_has_index`): 0 while neither
 /// `%Array.prototype%` nor `%Object.prototype%` carries an indexed property,
 /// licensing inline `undefined` on out-of-bounds plain dense Array reads.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARRAY_PROTO_HAS_INDEX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, array_proto_has_index);
 
@@ -496,18 +494,18 @@ pub(crate) const JIT_ARRAY_PROTO_HAS_INDEX_OFFSET: usize =
 /// Emitted code reads this scalar after a native cross call; equality with its
 /// stack-cached copy licenses reuse of Array raw bases only when the value is
 /// not `u64::MAX` (the permanently-dirty saturation state).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, array_snapshot_epoch);
 /// VM-relative offset of `Heap::gen_raw` (B264 inline dense store lane).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_GEN_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, gen_raw);
 /// VM-relative offset of `Heap::concat_memo_raw` (inline string+int memo probe).
-#[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(not(feature = "safe-sandbox"), jit_native))]
 pub(crate) const JIT_CONCAT_MEMO_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, concat_memo_raw);
-#[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(not(feature = "safe-sandbox"), jit_native))]
 const _: () = {
     use crate::heap::ConcatMemoEntry as E;
     assert!(core::mem::size_of::<E>() == 20);
@@ -518,9 +516,9 @@ const _: () = {
     assert!(core::mem::offset_of!(E, res_ver) == 16);
     assert!(JIT_CONCAT_MEMO_RAW_OFFSET % core::mem::align_of::<u64>() == 0);
 };
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = assert!(JIT_GEN_RAW_OFFSET % core::mem::align_of::<u64>() == 0);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     assert!(core::mem::size_of::<u64>() == 8);
     assert!(JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET % core::mem::align_of::<u64>() == 0);
@@ -530,17 +528,17 @@ const _: () = {
 /// window open/close. Native code reads the mirrored exposed allocation address
 /// and writes only the logical length; it never depends on `Vec`'s private
 /// layout or retains a Rust raw pointer across safe element references.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_REGS_PTR_OFFSET: usize = core::mem::offset_of!(Vm<'static>, regs)
     + core::mem::offset_of!(crate::vm::RegisterFile, ptr_mirror);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_REGS_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, regs)
     + core::mem::offset_of!(crate::vm::RegisterFile, logical_len);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_REGS_HW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, regs_hw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_REGS_END_OFFSET: usize = core::mem::offset_of!(Vm<'static>, regs_end_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     use crate::vm::RegisterFile as R;
     assert!(core::mem::offset_of!(R, ptr_mirror) == 0);
@@ -553,15 +551,15 @@ const _: () = {
 /// B243: the activation root stack, scanned by the GC as `slots[..depth]`
 /// and pushed/popped by the emitted lane as `rdi + SLOTS + depth*24` /
 /// `inc`/`sub` on `depth`. Layout contract, compile-checked below.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ROOT_DEPTH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, jit_tierc_activation_stack)
         + core::mem::offset_of!(crate::vm::ActivationRootStack, depth);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ROOT_SLOTS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, jit_tierc_activation_stack)
         + core::mem::offset_of!(crate::vm::ActivationRootStack, slots);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     use crate::vm::ActivationRootStack as R;
     assert!(core::mem::offset_of!(R, depth) == 0);
@@ -573,14 +571,14 @@ const _: () = {
 /// B189b native GC-due guard: the emitted lane calls only when NO collection
 /// is pending (`maybe_gc` would be a no-op); a pending request routes to the
 /// helper, whose safe point runs it.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_GC_REQUESTED_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, gc_requested);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_GC_STRESS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, gc_stress);
 /// Packed bitmask of the 7 rare JIT guards (`JIT_SLOW_*` in `heap.rs`):
 /// `gc_requested | gc_stress | obj_realm | closure_eval_scope | realm_global_objs | truthy_heap | deferred_ns`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_SLOW_FLAGS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, jit_slow_flags);
@@ -589,215 +587,215 @@ pub(crate) const JIT_SLOW_FLAGS_OFFSET: usize = core::mem::offset_of!(Vm<'static
 /// mask_gen @+8, dyn_flags @+12, uninit_mask @+16, reg_count @+24,
 /// param_count @+26, fid @+28 — static lanes address `[base + fid*32 (+8)]`
 /// and `cross3_dyn_stub` shifts `fid << 5`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_CROSS_TABLE_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, cross_table_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_CROSS_TABLE_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, cross_table_len);
 /// Direct Tier-O-to-Tier-O register-call entry table (`Jit::d3_table`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_D3_TABLE_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, d3_table_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_D3_TABLE_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, d3_table_len);
 /// Monotonic generation bumped on any `d3_table` eviction, overwrite, or disarm.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_D3_EVICT_GEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, d3_evict_gen);
 /// Direct-mapped 256-slot tainted non-leaf D3 closure index table (`Jit::d3_tainted`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_D3_TAINTED_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, d3_tainted);
 /// Hot-line latch byte (`JitHotTables::d3_tainted_any`): `0` means `d3_tainted` is all zeros.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_D3_TAINTED_ANY_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, d3_tainted_any);
 /// Hot-line monotonic latch (`JitHotTables::array_reproto`): `0` means no
 /// `NewArrayLit` / `IterToArray` array has ever received a `proto_of` entry.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARRAY_REPROTO_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, array_reproto);
 /// Hot-line monotonic latch (`JitHotTables::any_array_custom_proto`): `0`
 /// means no `HeapObj::Array` anywhere on the heap has a `proto_of` entry.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, any_array_custom_proto);
 /// Direct-mapped 256-slot partial-D3 consecutive miss streak bytes (`Jit::d3_partial_streak`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_D3_PARTIAL_STREAK_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, d3_partial_streak);
 /// Direct-mapped 256-slot counts of D3 descents that ran out (`Jit::d3_ran_out`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_D3_RAN_OUT_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, d3_ran_out);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_GLOBAL_THIS_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, global_this_bits);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_FN_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, fn_proto);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_FN_PROTO_SHAPE_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, fn_proto_shape);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_FN_PROTO_CALL_SLOT_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, fn_proto_call_slot);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_FN_CALL_NATIVE_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, fn_call_native_bits);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_FN_PROPS_HAS_CALL_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, fn_props_has_call);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_FN_PROTO_APPLY_SLOT_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, fn_proto_apply_slot);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_FN_APPLY_NATIVE_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, fn_apply_native_bits);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_FN_PROPS_HAS_APPLY_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, fn_props_has_apply);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARRAY_CTOR_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, array_ctor_bits);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_PROTO_HAS_OWN_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, proto_has_own_bits);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARRAY_IS_ARRAY_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, array_is_array_bits);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_STRING_CTOR_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, global_fn_intrinsics)
         + crate::bytecode::GlobalFn::String.index() * core::mem::size_of::<u32>();
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_NUMBER_CTOR_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, global_fn_intrinsics)
         + crate::bytecode::GlobalFn::Number.index() * core::mem::size_of::<u32>();
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_BOOLEAN_CTOR_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, global_fn_intrinsics)
         + crate::bytecode::GlobalFn::Boolean.index() * core::mem::size_of::<u32>();
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_OBJ_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, obj_proto);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_OBJ_PROTO_SETUP_VER_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, obj_proto_setup_ver);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_SYM_ITERATOR_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, sym_iterator_bits);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARR_PROTO_ITER_SLOT_PTR_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, arr_proto_iter_slot_ptr);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARR_PROTO_ITER_VER_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, arr_proto_iter_ver);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARR_SUB_PROTO_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, arr_sub_proto_bits);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARR_SUB_PROTO_VER_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, arr_sub_proto_ver);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARR_SUB_PROTO_EPOCH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, arr_sub_proto_epoch);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_STR_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, str_proto);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_STR_PROTO_CCA_SLOT_PTR_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, str_proto_cca_slot_ptr);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_STR_PROTO_CCA_FN_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, str_proto_cca_fn_bits);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_DEFAULT_ARRAY_ITER_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, default_array_iter);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_HAS_TYPED_ARRAY_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, has_typed_array);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_HAS_NON_INTERNED_FALSY_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, has_non_interned_falsy);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_STR_PROTO_FLAGS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, str_proto_flags);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_GLOBAL_THIS_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, global_this);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_KEYED_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, keyed_slot_memo_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_SHAPE_PROP_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, shape_prop_memo_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_DICT_PROP_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, dict_prop_memo_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ES5_PROTO_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, es5_proto_memo_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_CLASS_PROP_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, class_prop_memo_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_COLL_LOOKUP_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, coll_lookup_memo_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ADD_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, jit_add_memo_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_OPT_HARVEST_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, opt_harvest_budget_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_SYM_ADD_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, sym_add_memo_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ADD_RUN_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, add_run_memo_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[allow(dead_code)]
 pub(crate) const JIT_DEFERRED_NS_NONEMPTY_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, deferred_ns_nonempty);
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 pub(crate) const JIT_INSTANCEOF_PAIR_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, instanceof_pair_memo_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_FN_PROPS_GEN_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, fn_props_gen);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_ARR_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, arr_proto);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_MAP_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, map_proto);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_SET_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, set_proto);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_WEAKMAP_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, weakmap_proto);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_WEAKSET_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, weakset_proto);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_REGEXP_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, regexp_proto);
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 const _: () = {
     use crate::vm::InstanceofPairMemo as I;
     assert!(core::mem::size_of::<I>() == 32);
@@ -808,7 +806,7 @@ const _: () = {
     assert!(core::mem::offset_of!(I, class_proto_epoch) == 16);
     assert!(core::mem::offset_of!(I, result) == 20);
 };
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     use crate::vm::indexing_date::KeyedSlotMemo as K;
     use crate::vm::{ClassPropMemo as C, DictPropMemo as D, Es5ProtoMemo as E, ShapePropMemo as S};
@@ -871,7 +869,7 @@ const _: () = {
     assert!(core::mem::offset_of!(SA, slot) == 40);
     assert!(core::mem::offset_of!(SA, flags) == 44);
 };
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     use crate::codegen::CrossEntryRec as R;
     assert!(core::mem::offset_of!(R, entry) == 0);
@@ -889,17 +887,17 @@ const _: () = {
 /// same-proto call lane requires all three to read 0 — a non-empty map means
 /// realm transitions or eval scopes may apply to this callee, which only the
 /// helper's full preflight can decide.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[allow(dead_code)] // consumed by the B189b emitted same-proto call lane
 pub(crate) const JIT_OBJ_REALM_NONEMPTY_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, obj_realm)
         + core::mem::offset_of!(crate::vm::JitGuardedMap, nonempty_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[allow(dead_code)] // consumed by the B189b emitted same-proto call lane
 pub(crate) const JIT_EVAL_SCOPE_NONEMPTY_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, closure_eval_scope)
         + core::mem::offset_of!(crate::vm::JitGuardedMap, nonempty_raw);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[allow(dead_code)] // consumed by the B189b emitted same-proto call lane
 pub(crate) const JIT_REALM_GLOBALS_NONEMPTY_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, realm_global_objs)
@@ -1486,7 +1484,7 @@ impl HostValueBudget {
     }
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod layout_tests {
     use super::*;
     use crate::value::Value;

@@ -178,7 +178,7 @@ impl<'p> Vm<'p> {
             return Ok(Value::NULL);
         }
         let count = protos.len() as u32;
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.jit.php_functions_installed(base_id as usize, &protos);
         for f in protos {
             let node = self.eval_arena.funcs.push(self.eval_func_tail, f);

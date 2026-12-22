@@ -1,7 +1,7 @@
 //! A `return` through `finally` in compiled code: nested and replaced finallys,
 //! break and continue out of one, catch, for-of closing, generators, constructors
 //! and recursion. Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"8997 3 9 4 3003
 9165 4 5 9007

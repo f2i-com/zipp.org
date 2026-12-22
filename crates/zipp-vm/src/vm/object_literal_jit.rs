@@ -17,7 +17,7 @@ env_off_switch! {
     /// Latching once keeps environment access out of both compilation and native
     /// execution.  The feature is default-on; `ZIPP_NO_TIERC_OBJECT_LITERAL=1`
     /// restores the old whole-function rejection.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_object_literal_enabled() = "ZIPP_NO_TIERC_OBJECT_LITERAL"
 }
@@ -26,21 +26,21 @@ env_off_switch! {
     /// Independent same-binary ablation for the exact planned-next absence proof
     /// in `jit_append_data_prop`. Off restores the historical unconditional
     /// `ObjMap::pos` probe without disabling Tier C or static-key plans themselves.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_planned_append_probe_enabled() = "ZIPP_NO_TIERC_PLANNED_APPEND_PROBE"
 }
 
 env_off_switch! {
     /// Independent ablation for fixed-block array literals in Tier C.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_new_array_enabled() = "ZIPP_NO_TIERC_NEW_ARRAY"
 }
 
 env_off_switch! {
     /// Independent ablation for the exact null/undefined subset of loose equality.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_loose_null_eq_enabled() = "ZIPP_NO_TIERC_LOOSE_NULL_EQ"
 }
@@ -50,7 +50,7 @@ env_off_switch! {
 /// but restores the incumbent `jit_loose_null_eq` call for isolated A/B.
 /// `ZIPP_ICSTATS=1` also keeps the helper so its public HTMLDDA mechanism
 /// counters remain complete.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn tierc_loose_null_inline_enabled() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -70,12 +70,12 @@ pub(crate) fn tierc_loose_null_inline_enabled() -> bool {
 env_off_switch! {
     /// Independent same-binary ablation for Tier C's primitive tagged-Int
     /// `String(value)` lane.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_int_string_enabled() = "ZIPP_NO_TIERC_INT_STRING"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn regs_window_valid(vm: &Vm<'_>, regs: *const u64, reg_count: usize) -> bool {
     if regs.is_null() {
@@ -110,8 +110,8 @@ pub(crate) fn regs_window_valid(vm: &Vm<'_>, regs: *const u64, reg_count: usize)
 /// `hint` is defensively bounded even though well-formed bytecode stores a
 /// `u16`; a corrupt direct call cannot request an attacker-sized reserve.
 /// Panics are caught inside the FFI boundary.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_new_object(vm: *mut core::ffi::c_void, hint: u32) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_new_object(vm: *mut core::ffi::c_void, hint: u32) -> u64 {
     if vm.is_null() || hint > u16::MAX as u32 {
         return crate::codegen::SELF_CALL_DEOPT;
     }
@@ -129,8 +129,8 @@ pub(crate) extern "win64" fn jit_new_object(vm: *mut core::ffi::c_void, hint: u3
 /// Allocate the ordinary object described by one immutable compiler key plan.
 /// `packed = (func_id << 32) | plan_index`. All table checks precede the GC
 /// safe point; malformed direct calls decline without observable effects.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_new_planned_object(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_new_planned_object(
     vm: *mut core::ffi::c_void,
     packed: u64,
 ) -> u64 {
@@ -172,7 +172,7 @@ pub(crate) extern "win64" fn jit_new_planned_object(
 /// in place, so no later bail can observe an incomplete literal. Validation
 /// failures decline as a pure prefix and the interpreter replays the exact
 /// `FinalizeObject` bytecode.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 /// B182: the BAKED form of [`jit_finalize_object`], emitted when the site's
 /// plan resolved at COMPILE time: `plan_ptr` is the address of the exact
 /// `StaticKeyPlan` inside its function's `static_key_plans` table (stable
@@ -187,8 +187,8 @@ pub(crate) extern "win64" fn jit_new_planned_object(
 ///
 /// `packed = (shape << 32) | (val_base << 16) | count`; `reg_count` arrives
 /// as the 5th (stack) argument.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_finalize_object_baked(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_finalize_object_baked(
     vm: *mut core::ffi::c_void,
     regs: *const u64,
     plan_ptr: u64,
@@ -242,7 +242,7 @@ pub(crate) extern "win64" fn jit_finalize_object_baked(
 /// thin form carries no `reg_count` (the 5th, stack) argument. Returns the
 /// first slot's address; `None` declines (only a malformed direct call can
 /// fail this — the emitted site never does).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn window_read_range(
     vm: &Vm<'_>,
@@ -279,8 +279,8 @@ fn window_read_range(
 /// the latch restores the baked helper above.
 ///
 /// `packed = (shape << 32) | (val_base << 16) | count`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_finalize_object_thin(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_finalize_object_thin(
     vm: *mut core::ffi::c_void,
     regs: *const u64,
     plan_ptr: u64,
@@ -321,7 +321,7 @@ pub(crate) extern "win64" fn jit_finalize_object_thin(
     })
 }
 
-pub(crate) extern "win64" fn jit_finalize_object(
+pub(crate) extern "efiapi" fn jit_finalize_object(
     vm: *mut core::ffi::c_void,
     regs: *const u64,
     packed_plan: u64,
@@ -383,8 +383,8 @@ pub(crate) extern "win64" fn jit_finalize_object(
 /// contiguous register block.  Spread literals use later `ArrayAppend`
 /// bytecodes and holey literals contain `LoadHole`; neither operation is
 /// admitted by Tier C, so those functions stay on the interpreter path.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_new_array(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_new_array(
     vm: *mut core::ffi::c_void,
     regs: *const u64,
     packed: u64,
@@ -437,8 +437,8 @@ pub(crate) extern "win64" fn jit_new_array(
 /// Allocate a dense `HeapObj::Array` initialized from `vals_ptr[0..count]` for
 /// `Op::NewFlatArray` (Step 27B scalarized stack-of-literals slow path). Runs
 /// under `gc_lock_guard` so unrooted stack `vals_ptr` entries cannot be swept.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_opt_new_flat_array(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_opt_new_flat_array(
     vm: *mut core::ffi::c_void,
     vals_ptr: *const u64,
     count: u32,
@@ -469,8 +469,8 @@ pub(crate) extern "win64" fn jit_opt_new_flat_array(
 /// handles old-generation write barriers / B6 oracle). Returns `0` on success,
 /// `1` if `Array.prototype` gained an indexed property, a secondary realm became
 /// active, or `len + count > i32::MAX` (with zero mutation on decline).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_opt_arr_push_flat(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_opt_arr_push_flat(
     vm: *mut core::ffi::c_void,
     arr_bits: u64,
     vals_ptr: *const u64,
@@ -507,8 +507,8 @@ pub(crate) extern "win64" fn jit_opt_arr_push_flat(
 
 /// Cold bail helper for `Op::ArrPushFlat`: materialize a single suppressed
 /// fixed-shape object `Literal` from `vals_ptr[0..count]` under `gc_lock_guard`.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_opt_materialize_literal(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_opt_materialize_literal(
     vm: *mut core::ffi::c_void,
     plan_ptr: u64,
     packed_shape_count: u64,
@@ -532,8 +532,8 @@ pub(crate) extern "win64" fn jit_opt_materialize_literal(
 /// Cold bail helper for `Func::virt_obj_stacks`: expand a flat stride-`count`
 /// `HeapObj::Array` (`[f0, f1, ...]`) in place into finalized objects
 /// (`[{k0: f0, k1: f1}, ...]`) preserving its exact `heap_index`.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_opt_materialize_obj_stack(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_opt_materialize_obj_stack(
     vm: *mut core::ffi::c_void,
     arr_bits: u64,
     plan_ptr: u64,
@@ -590,8 +590,8 @@ pub(crate) extern "win64" fn jit_opt_materialize_obj_stack(
 /// all other i32 values take a GC safe point and allocate one flat ASCII
 /// primitive string.  A panic after that safe point may follow committed GC or
 /// allocation state, so the FFI boundary is fail-stop rather than replaying.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_int_string(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_int_string(
     vm: *mut core::ffi::c_void,
     value_bits: u64,
     callee_bits: u64,
@@ -648,9 +648,9 @@ pub(crate) extern "win64" fn jit_int_string(
 /// operand is nullish.  That subset cannot coerce or execute user code; its only
 /// special case is the engine's rooted `[[IsHTMLDDA]]` exotic.  If neither
 /// operand is currently nullish, decline before effects.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) extern "win64" fn jit_loose_null_eq(
+pub(crate) extern "efiapi" fn jit_loose_null_eq(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -678,8 +678,8 @@ pub(crate) extern "win64" fn jit_loose_null_eq(
 /// numbers, booleans, Symbols, and BigInts) without invoking JS user code.
 /// Declines ONLY object-vs-non-nullish-primitive (which may invoke observable
 /// `ToPrimitive` / `valueOf` / `toString`) before any effects.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_loose_eq(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_loose_eq(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -716,8 +716,8 @@ pub(crate) extern "win64" fn jit_loose_eq(
 /// fast path: handles arbitrary doubles (NaN, ±Inf, outside i32), null,
 /// undefined, booleans, and string primitives without allocating or invoking
 /// user JS. Declines BigInt, Symbol, and objects to the interpreter.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_bit_not_slow(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_bit_not_slow(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
 ) -> u64 {
@@ -746,8 +746,8 @@ pub(crate) extern "win64" fn jit_bit_not_slow(
 /// Pure unary `+a` fallback for Tier C when `a` is not already a Number:
 /// handles null, undefined, booleans, and string primitives without invoking
 /// user JS or throwing. Declines BigInt, Symbol, and objects to the interpreter.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_to_num_slow(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_to_num_slow(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
 ) -> u64 {
@@ -781,8 +781,8 @@ pub(crate) extern "win64" fn jit_to_num_slow(
 /// `Vm::jit_tierc_activation` (which is always installed because `LoadCallee`
 /// is excluded from `activation_free`). Declines cleanly if no callee/closure
 /// handle is recorded (so the interpreter synthesizes a fresh Func if needed).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_load_callee(vm: *mut core::ffi::c_void) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_load_callee(vm: *mut core::ffi::c_void) -> u64 {
     if vm.is_null() {
         return crate::codegen::SELF_CALL_DEOPT;
     }
@@ -806,8 +806,8 @@ pub(crate) extern "win64" fn jit_load_callee(vm: *mut core::ffi::c_void) -> u64 
 /// cross-entries (`proto_has_new_target`), so every call either runs under a
 /// real `Frame` or inside a matching `derived_ctor_stack` entry. Declines
 /// cleanly otherwise.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_load_new_target(vm: *mut core::ffi::c_void) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_load_new_target(vm: *mut core::ffi::c_void) -> u64 {
     if vm.is_null() {
         return crate::codegen::SELF_CALL_DEOPT;
     }
@@ -825,8 +825,8 @@ pub(crate) extern "win64" fn jit_load_new_target(vm: *mut core::ffi::c_void) -> 
 /// identity/table checks happen before the write, making `SELF_CALL_DEOPT` a
 /// pure prefix.  Only an exact plain `HeapObj::Object` is mutated; exotic
 /// receivers go back to the interpreter's generic `set_prop` path.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_append_data_prop(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_append_data_prop(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     packed_name: u64,
@@ -929,8 +929,8 @@ pub(crate) extern "win64" fn jit_append_data_prop(
 /// Without it a constructor or field initializer holding a `DefineField`
 /// was never compiled, so constructing a class that declares its fields ran
 /// several times slower than one assigning them in its constructor.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_define_field(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_define_field(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     packed_name: u64,
@@ -970,7 +970,7 @@ pub(crate) extern "win64" fn jit_define_field(
     })
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod tests {
     use super::*;
 

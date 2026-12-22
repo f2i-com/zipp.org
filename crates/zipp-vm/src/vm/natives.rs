@@ -5798,7 +5798,7 @@ impl<'p> Vm<'p> {
                             r.subj_units = subj_units;
                             r.fbits = fbits;
                             r.done = false;
-                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            #[cfg(jit_native)]
                             {
                                 r.scalar_pending = None;
                             }
@@ -5836,7 +5836,7 @@ impl<'p> Vm<'p> {
                         fbits,
                         done: false,
                         born: self.gc_runs,
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         scalar_pending: None,
                     },
                 );
@@ -5903,7 +5903,7 @@ impl<'p> Vm<'p> {
                 fbits,
                 done: false,
                 born: self.gc_runs,
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 scalar_pending: None,
             },
         );

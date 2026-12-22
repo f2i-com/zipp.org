@@ -75,7 +75,7 @@ ZIPP bytecode and executes on the single host VM and JIT
 | | |
 | --- | --- |
 | **One VM, many languages** | JavaScript, TypeScript, Python, PHP 8.x, Rust and Lua share one runtime, one object model and one garbage collector. Write the part that suits each language in that language. |
-| **Performance** | A register VM with inline caches and a native JIT on x86-64 and Arm64. [Compare both Windows releases with Node.js](#performance) or [explore the wider suites](docs/PERFORMANCE.md). |
+| **Performance** | A register VM with inline caches and a native JIT on x86-64. [Compare both Windows releases with Node.js](#performance) or [explore the wider suites](docs/PERFORMANCE.md). |
 | **Correct** | 99.999% of the pinned test262 corpus, unmodified; the one failure is a documented upstream expectation. [Correctness](docs/CORRECTNESS.md) |
 | **Sandboxed by default** | Embedded programs reach nothing you have not allowed: no storage, files, network or host functions until you grant each one, with step and time limits. Powers multi-VM browser app containers like [SoftN](https://softn.com) and [FormLogic](https://formlogic.com) ([live container demo](https://www.zipp.org/container-demo/)). |
 | **Portable** | Windows (x86-64), Linux (x86-64, arm64, armv7), and WebAssembly for every browser and server runtime. One `.wasm` file per engine. |
@@ -361,7 +361,7 @@ flowchart LR
     RS[Rust] --> B
     LUA[Lua] --> B
     B --> VM[Interpreter]
-    VM --> JIT[Native JIT: x86-64, arm64]
+    VM --> JIT[Native JIT: x86-64]
     VM <--> RT[One runtime: objects, GC, inline caches]
     VM --> E[CLI · Rust library · WebAssembly]
 ```

@@ -19,7 +19,7 @@ For machine-readable benchmark & binary artifact metrics, see [bench/results/lat
                      |  - Shared ZBC IR & Codec (zipp-bytecode)      |
                      |  - NaN-Boxed Register VM + Inline Caches      |
                      |  - Generational Nursery Mark-Sweep GC + Roots |
-                     |  - Tiered Native x86-64 / ARM64 JIT           |
+                     |  - Tiered Native x86-64 JIT                   |
                      |  - ECMA-262 / Temporal / Intl / RegExp        |
                      |  - Hardened C-ABI v2 Loader + SHA-256 Policy  |
                      +-----------------------+-----------------------+
@@ -91,7 +91,7 @@ Any third-party language can plug into ZIPP with a small Rust crate (see `plugin
 |---|---|
 | `crates/zipp-plugin-api` | Zero-dependency C-ABI v2 contract, `ZLZ1` codec, SHA-256 verifier, hardened `PluginPolicy` + OS loader |
 | `crates/zipp-bytecode` | Shared NaN-boxed `Value`, `Instr`, `FuncProto`, and `ZBC` binary codec shared by `zipp-vm` and plugins |
-| `crates/zipp-vm` | Lean ES2025 register VM, generational nursery GC, native x86-64/ARM64 JIT, ABI v2 plugin host + rooting |
+| `crates/zipp-vm` | Lean ES2025 register VM, generational nursery GC, native x86-64 JIT, ABI v2 plugin host + rooting |
 | `crates/zipp-cli` | Minimal CLI entrypoint (`js`, `mjs`, `run`, `plugin`, `sandbox`, `bc`, `ast`) with plugin security flags |
 | `crates/zipp-regress` | ECMA-262 RegExp engine (Unicode property escapes, lookbehind, JIT, WASM compact/bounded-backtracking modes) |
 | `crates/zipp-numparse` | Spec-exact fast float/integer string parsing |

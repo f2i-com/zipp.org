@@ -1014,7 +1014,7 @@ mod fused_code_tests {
         let ast = crate::front::parse_auto(src).expect("parse");
         let program = crate::compile::compile_program(&ast, src).expect("compile");
         let mut vm = crate::vm::Vm::new(&program);
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         vm.set_jit_enabled(false);
         vm.run().expect("run");
         assert_eq!(vm.output, ["45"]);
@@ -1289,7 +1289,7 @@ impl PlanHandle {
     }
 
     /// The word a borrowed handle on `plan` is, for compiled code to store.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn borrowed_bits(plan: &StaticKeyPlan) -> u64 {
         std::sync::Arc::as_ptr(&plan.0).expose_provenance() as u64 | Self::BORROWED as u64
     }

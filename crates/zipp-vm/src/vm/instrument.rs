@@ -74,7 +74,7 @@
 //! moves a row onto a different polynomial constraint. Add at the end.
 
 use crate::bytecode::Instr;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 use crate::codegen::meter::NATIVE_CHUNK;
 #[cfg(not(feature = "meter-only"))]
 use crate::value::Value;
@@ -83,7 +83,7 @@ use crate::value::Value;
 /// is only referenced by the metering loan path, which no build without
 /// `codegen` can reach. Keep the value in step with `codegen::meter` anyway, so
 /// the two never silently disagree about the unit.
-#[cfg(all(test, not(all(feature = "jit", target_arch = "x86_64"))))]
+#[cfg(all(test, not(jit_native)))]
 const NATIVE_CHUNK: i64 = 1 << 20;
 
 /// The trace opcode set — one per AIR selector column. A wire contract with the
@@ -579,7 +579,7 @@ pub(crate) struct Recorder {
     /// polls. Compiled code never reaches the dispatch loop's tick stride, so
     /// `Vm::meter_lend` advances the walk stride by the work done since —
     /// one poll per `HEAP_AUDIT_MASK + 1` steps, the interpreter's cadence.
-    #[cfg(any(test, all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(any(test, jit_native))]
     used_at_heap_poll: u64,
     /// Retained growth that is absent from `Heap::resident_bytes` and of a
     /// size its writer does not know (a rope flattened in place, a compiled
@@ -636,7 +636,7 @@ impl Recorder {
             preflight_bytes_since_audit: PREFLIGHT_AUDIT_BYTES,
             ticks_since_heap_walk: HEAP_WALK_STRIDE,
             walk_footprint_floor: 0,
-            #[cfg(any(test, all(feature = "jit", target_arch = "x86_64")))]
+            #[cfg(any(test, jit_native))]
             used_at_heap_poll: 0,
             external_heap_dirty: false,
             heap_audit_non_heap: std::cell::Cell::new(0),
@@ -1842,7 +1842,7 @@ impl super::Vm<'_> {
     /// The caller MUST pair this with [`Self::meter_return`], and must save and
     /// restore `jit_steps` around the pair — native code re-enters Rust through
     /// its call helpers, and that Rust can enter native again.
-    #[cfg(any(test, all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(any(test, jit_native))]
     #[must_use]
     pub(crate) fn meter_lend(&mut self) -> i64 {
         let Some(rec) = rec_mut!(self) else {
@@ -1974,7 +1974,7 @@ impl super::Vm<'_> {
     /// nested run's own `meter_lend` sees it. Returns what
     /// [`Self::meter_unpark`] needs to hand the enclosing run its counter
     /// back afterwards.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn meter_park(&mut self) -> (i64, bool) {
         let outer = self.jit_steps;
         let parked = self.meter_reclaim();
@@ -1985,7 +1985,7 @@ impl super::Vm<'_> {
     /// run gets back as much of its parked loan as the budget still holds
     /// (less, when the nested work spent into it), or its own counter
     /// unchanged when nothing was parked.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn meter_unpark(&mut self, (outer, parked): (i64, bool)) {
         if !parked {
             self.jit_steps = outer;
@@ -2007,7 +2007,7 @@ impl super::Vm<'_> {
     /// A negative `jit_steps` is the overshoot of the block that tripped the
     /// check; it is absorbed rather than refunded, so the budget is never
     /// credited for work that happened.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn meter_return(&mut self) {
         let unspent = self.jit_steps.max(0);
         if let Some(rec) = rec_mut!(self) {
@@ -2308,7 +2308,7 @@ impl super::Vm<'_> {
     /// Whether the last native run stopped because it ran out of lent steps
     /// rather than because a type guard failed. A metering exit says nothing
     /// about the region's quality, so it must not count toward eviction.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn meter_exhausted(&self) -> bool {
         self.instr_rec.is_some() && self.jit_steps < 0
     }
@@ -2316,7 +2316,7 @@ impl super::Vm<'_> {
     /// The displacement of [`Self::jit_steps`] from the VM pointer, for the
     /// compilers to bake into `[rdi + off]`. `None` leaves the compiled code
     /// byte-identical to an unmetered build.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn meter_offset(&self) -> Option<i32> {
         self.instr_rec.as_ref()?;
         let base = self as *const Self as usize;
@@ -3309,7 +3309,7 @@ fn classify(instr: &Instr) -> (u8, Claim, Option<u16>, Option<u16>, u64, Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(all(feature = "meter-only", feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "meter-only", jit_native))]
     use crate::value::Value;
 
     fn program(src: &str) -> &'static crate::bytecode::Program {
@@ -3817,7 +3817,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn exact_final_native_block_succeeds_and_the_next_attempt_fails() {
         const SRC: &str = "function add1(x) { return x + 1; }";
 

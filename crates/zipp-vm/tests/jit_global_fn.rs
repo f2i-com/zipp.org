@@ -1,7 +1,7 @@
 //! The bare global functions in compiled code: each one's values, coercion order
 //! and throws, a replaced global, and a typed array the replacement moves. Node's
 //! output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"0|0|0|0|false|true|false
 -0|0|0|0|false|true|false

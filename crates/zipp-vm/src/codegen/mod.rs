@@ -25,20 +25,64 @@
 //!
 //! ## ABI
 //!
-//! `extern "win64" fn(regs: *mut u64, bail_ip: *mut u32) -> u64`
+//! `extern "efiapi" fn(regs: *mut u64, bail_ip: *mut u32) -> u64`
 //! * `rcx = regs` — pointer to this frame's register window (`Value` bits).
 //! * `rdx = bail_ip` — out-param. Native writes `u32::MAX` here on a normal
 //!   `Return` (and returns the result Value bits in rax), or the instruction
 //!   index to resume at on a bail (rax is then ignored).
 //!
-//! Only `feature = "jit"` + `target_arch = "x86_64"` compiles this; other
+//! Only `cfg(jit_native)` (`build.rs`) compiles this; other
 //! configs fall back to the pure interpreter.
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(jit_native)]
 
+macro_rules! x86_has {
+    ($f:tt) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!($f)
+        }
+        // The A64 back end lowers every form these name, except the wide vectors.
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            !matches!($f, "avx" | "avx2" | "avx512f" | "avx512vl" | "avx512dq" | "fma")
+        }
+    }};
+}
+pub(crate) use x86_has;
+#[cfg(target_arch = "aarch64")]
+#[path = "a64.rs"]
+pub(crate) mod a64;
+#[cfg(not(target_arch = "aarch64"))]
 use std::mem;
 
-use dynasmrt::{dynasm, DynasmApi, DynasmLabelApi, ExecutableBuffer};
+/// A clock in x86-64 timestamp ticks: the thresholds compared with it
+/// ([`TIERC_OSR_SHORT_CYCLES`]) were chosen on a 4 GHz part. ARM64's counter
+/// runs at a fixed rate of its own (24 MHz to 1 GHz), so it is scaled to the same.
+#[inline(always)]
+pub(crate) fn cycle_stamp() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let (t, hz): (u64, u64);
+        core::arch::asm!("mrs {}, cntvct_el0", "mrs {}, cntfrq_el0", out(reg) t, out(reg) hz, options(nomem, nostack, preserves_flags));
+        (u128::from(t) * 4_000_000_000 / u128::from(hz.max(1))) as u64
+    }
+}
+
+/// Before `call rax` or `jmp rax` whose target is compiled code. The A64 back
+/// end takes rax for a Rust helper, and r10 and r11 for compiled code; a REX.W
+/// prefix (which x86-64 ignores here) says the opposite. Nothing on x86-64.
+#[inline(always)]
+pub(crate) fn mark_body(_ops: &mut X64Asm) {
+    #[cfg(target_arch = "aarch64")]
+    DynasmApi::push(_ops, 0x48);
+}
+
+use dynasmrt::{DynasmApi, DynasmLabelApi, ExecutableBuffer};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bytecode::{FuncProto, Instr, MathFn};
@@ -1429,7 +1473,7 @@ pub enum NewLaneVal {
 
 /// Compile-time plan for inline `ReadyClosures` emission at a `MakeClosure` /
 /// `MakeArrow` site whose child proto needs no lexical home/new.target/brands.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone)]
 pub(crate) struct PlainClosurePlan {
     pub(crate) child: u32,
@@ -1440,7 +1484,7 @@ pub(crate) struct PlainClosurePlan {
 }
 
 /// Per-function callable creation plans passed to Tier-C compilation.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Default)]
 pub(crate) struct CallableMakePlan {
     pub(crate) plain_makefunc: FxHashMap<usize, u32>,
@@ -1470,7 +1514,7 @@ pub struct NewLanePlan {
 }
 
 /// One store of a fused run of appends (`AddRunSite`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AddRunKey {
     /// `this.name = v`.
@@ -1484,7 +1528,7 @@ pub(crate) enum AddRunKey {
 /// together (`Op::AddRun`): its keys in order, and the counters that stop a
 /// site that never proves. Leaked with the body that names it, as the
 /// other plans a body bakes are.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 pub(crate) struct AddRunSite {
     /// Nonzero once the site is given up: the emitted code reads it first.
@@ -1496,13 +1540,13 @@ pub(crate) struct AddRunSite {
     pub(crate) keys: Box<[AddRunKey]>,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = assert!(core::mem::offset_of!(AddRunSite, dead) == 0);
 
 /// Baked native-to-native `super(...)` plan for a compiled derived constructor
 /// calling a known frame-free base or derived parent constructor through
 /// `<stub:super_ctor>` without a Win64 FFI round-trip.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SuperCtorPlan {
@@ -1519,7 +1563,7 @@ pub struct SuperCtorPlan {
     pub _pad: [u8; 7],
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     assert!(core::mem::offset_of!(SuperCtorPlan, parent_bits) == 0);
     assert!(core::mem::offset_of!(SuperCtorPlan, target_val_bits) == 8);
@@ -2241,7 +2285,7 @@ pub struct MathIntrinsicGuard {
 
 /// One planned constant enum-object switch chain (`UpvalGet`/`LoadGlobal` +
 /// `GetProp` + `Eq` + `JumpIfTrue` runs with `>= 4` dense Int cases).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone)]
 pub(crate) struct EnumSwitchPlan {
     pub(crate) x: u16,
@@ -2675,7 +2719,7 @@ impl HeapHelperAddrs {
 /// and bench ALL_CORRECT); opt out with `ZIPP_NO_FNJIT_MEM` to fall back to the
 /// prior tiers only. (`ZIPP_NOJIT` disables the whole JIT upstream of here.) Read
 /// once per `Jit::compile` call (compiles are rare relative to execution).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn fnjit_mem_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::env_var_os("ZIPP_NO_FNJIT_MEM").is_none())
@@ -2684,14 +2728,14 @@ fn fnjit_mem_enabled() -> bool {
 /// Whether Tier C will try `proto` (it may still decline in the emitter).
 /// `ZIPP_TIER_A_LEAVES=1` keeps a non-recursive body on Tier A, as before.
 fn tier_c_may_compile(proto: &FuncProto, const_strs: &FxHashMap<u32, u64>) -> bool {
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     {
         static LEAVES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*LEAVES.get_or_init(|| crate::env_var_os("ZIPP_TIER_A_LEAVES").is_some())
             && fnjit_mem_enabled()
             && mem_can_compile(proto, const_strs)
     }
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     {
         let _ = (proto, const_strs);
         false
@@ -2704,7 +2748,7 @@ env_off_switch! {
     /// site, so Tier C admits it and emits nothing — see the `mem_can_compile`
     /// arm. `ZIPP_NO_TIERC_TAILCALL=1` restores the blacklist. Read only inside
     /// `mem_can_compile` (per-compile, cold), never on generated code paths.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn tierc_tailcall_enabled() = "ZIPP_NO_TIERC_TAILCALL"
 }
 
@@ -3008,7 +3052,7 @@ env_off_switch! {
 /// uninit mask to `u64::MAX`, so the helper zero-fills the whole callee window
 /// per call exactly as before W7. Read once per `Jit::compile` (compiles are
 /// rare relative to execution) — zero per-call cost either way.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn crosscall2_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::env_var_os("ZIPP_NO_CROSSCALL2").is_none())
@@ -3018,7 +3062,7 @@ pub(crate) fn crosscall2_enabled() -> bool {
 /// Tier-C functions whose register file spans more than one `u64` mask word.
 /// The wide analysis remains subordinate to `ZIPP_NO_CROSSCALL2`: disabling
 /// W7 still restores the pre-W7 full-fill path for every function.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn crosscall_wide_mask_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::env_var_os("ZIPP_NO_CROSSCALL_WIDE_MASK").is_none())
@@ -3751,6 +3795,12 @@ mod win_wx {
         static CODE_POOL: RefCell<WxSlabPool> = const { RefCell::new(WxSlabPool { current: None }) };
     }
 
+    /// Make every core fetch `len` bytes at the executable address `rx` anew.
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn flush(rx: *const u8, len: usize) -> bool {
+        unsafe { FlushInstructionCache(GetCurrentProcess(), rx.cast(), len) != 0 }
+    }
+
     pub(super) fn alloc_from_slab(
         bytes: &mut [u8],
         link: &dyn Fn(&mut [u8], usize) -> usize,
@@ -3782,6 +3832,10 @@ mod win_wx {
                             );
                             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                             let rx_ptr = slab.rx.add(start);
+                            #[cfg(target_arch = "aarch64")]
+                            if !flush(rx_ptr, len) {
+                                return None;
+                            }
                             *used = start + len;
                             return Some((Rc::clone(slab), rx_ptr, len));
                         }
@@ -3796,6 +3850,10 @@ mod win_wx {
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             }
             let rx_ptr = slab.rx;
+            #[cfg(target_arch = "aarch64")]
+            if !flush(rx_ptr, len) {
+                return None;
+            }
             pool.current = Some((Rc::clone(&slab), len));
             Some((slab, rx_ptr, len))
         })
@@ -3811,9 +3869,66 @@ pub(crate) enum CodeBuf {
         len: usize,
     },
     Owned(ExecutableBuffer),
+    /// A lowered body: where each x86-64 offset it can be entered at went.
+    #[cfg(target_arch = "aarch64")]
+    A64 {
+        code: Box<CodeBuf>,
+        map: Box<[(u32, u32)]>,
+    },
 }
 
 impl CodeBuf {
+    #[cfg(target_arch = "aarch64")]
+    fn from_bytes(bytes: &mut [u8], _link: &dyn Fn(&mut [u8], usize) -> usize) -> Option<Self> {
+        if bytes.is_empty() {
+            return None;
+        }
+        a64::lower_body(bytes, |words, map| {
+            // SAFETY: plain words, little-endian like the instruction stream.
+            let code = unsafe {
+                core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 4)
+            };
+            let code = Self::publish_a64(code)?;
+            let at = code.as_ptr() as usize;
+            Some((
+                CodeBuf::A64 {
+                    code: Box::new(code),
+                    map: map.into_boxed_slice(),
+                },
+                at,
+            ))
+        })
+    }
+
+    /// Copy finished A64 code to executable memory and make this and every
+    /// other core fetch it from there. The only way ARM64 code is published;
+    /// published code is never patched.
+    #[cfg(target_arch = "aarch64")]
+    fn publish_a64(code: &mut [u8]) -> Option<Self> {
+        // The slab flushes what it publishes. EL0 cache maintenance traps on Windows.
+        #[cfg(windows)]
+        if let Some((slab, ptr, len)) = win_wx::alloc_from_slab(code, &|b, _| b.len()) {
+            return Some(CodeBuf::Slab {
+                _slab: slab,
+                ptr,
+                len,
+            });
+        }
+        let mut mb = dynasmrt::mmap::MutableBuffer::new(code.len()).ok()?;
+        mb.set_len(code.len());
+        mb[..code.len()].copy_from_slice(code);
+        let exec = mb.make_exec().ok()?;
+        #[cfg(windows)]
+        if !win_wx::flush(exec.as_ptr(), exec.len()) {
+            return None;
+        }
+        #[cfg(not(windows))]
+        dynasmrt::cache_control::synchronize_icache(&exec[..]);
+        dynasmrt::cache_control::prepare_for_execution(&exec[..]);
+        Some(CodeBuf::Owned(exec))
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
     fn from_bytes(bytes: &mut [u8], _link: &dyn Fn(&mut [u8], usize) -> usize) -> Option<Self> {
         if bytes.is_empty() {
             return None;
@@ -3839,6 +3954,8 @@ impl CodeBuf {
             #[cfg(windows)]
             CodeBuf::Slab { ptr, .. } => *ptr,
             CodeBuf::Owned(buf) => buf.as_ptr(),
+            #[cfg(target_arch = "aarch64")]
+            CodeBuf::A64 { code, .. } => code.as_ptr(),
         }
     }
 
@@ -3848,11 +3965,20 @@ impl CodeBuf {
             #[cfg(windows)]
             CodeBuf::Slab { len, .. } => *len,
             CodeBuf::Owned(buf) => buf.len(),
+            #[cfg(target_arch = "aarch64")]
+            CodeBuf::A64 { code, .. } => code.len(),
         }
     }
 
     #[inline]
     pub(crate) fn ptr(&self, offset: dynasmrt::AssemblyOffset) -> *const u8 {
+        #[cfg(target_arch = "aarch64")]
+        if let CodeBuf::A64 { code, map } = self {
+            let k = map
+                .binary_search_by_key(&(offset.0 as u32), |m| m.0)
+                .expect("an entry offset is in the map");
+            return unsafe { code.as_ptr().add(map[k].1 as usize * 4) };
+        }
         debug_assert!(offset.0 <= self.len());
         // SAFETY: `offset` lies within `[0, self.len()]` of the backing RX mapping.
         unsafe { self.as_ptr().add(offset.0) }
@@ -3936,7 +4062,10 @@ impl JitFn {
     pub(crate) unsafe fn run_at(&self, regs: *mut u64, vm: *mut core::ffi::c_void, ip: u32) -> (u64, u32) {
         debug_assert!(self.osr_head(ip));
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Jit);
-        let f: extern "win64" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
+        #[cfg(target_arch = "aarch64")]
+let f = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(self.entry as usize, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
+#[cfg(not(target_arch = "aarch64"))]
+let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             mem::transmute(self.entry);
         let mut bail: u32 = ip;
         let r = f(regs, &mut bail as *mut u32, vm);
@@ -3977,7 +4106,10 @@ impl JitFn {
     /// slots; `vm` must be a valid `*mut Vm`; the buffer outlives the call.
     pub unsafe fn run(&self, regs: *mut u64, vm: *mut core::ffi::c_void) -> (u64, u32) {
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Jit);
-        let f: extern "win64" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
+        #[cfg(target_arch = "aarch64")]
+let f = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(self.entry as usize, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
+#[cfg(not(target_arch = "aarch64"))]
+let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             mem::transmute(self.entry);
         let mut bail: u32 = NO_BAIL;
         let r = f(regs, &mut bail as *mut u32, vm);
@@ -4924,7 +5056,7 @@ pub struct Jit {
     opt_inlined_callees: FxHashMap<u32, Vec<u32>>,
     /// VM-wide shared JIT helper stubs (compiled once per `Jit` instance and
     /// kept alive after `compiled`/`retired_fns` drop).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     shared_stubs: [Option<proto_mem::SharedStubs>; 2],
     /// One-entry cache of the most recent self-call target `(func_id, native
     /// entry)`. A self-recursive function (e.g. `fib`) always recurses into the
@@ -5049,12 +5181,12 @@ pub struct Jit {
 }
 
 impl Jit {
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn fn_slow_global_loads(&self, func_id: u32) -> Option<&FxHashSet<u32>> {
         self.slow_global_loads.get(&func_id)
     }
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn cross_dyn_ok(&self, fid: u32) -> bool {
         self.cross_table
@@ -6669,7 +6801,7 @@ impl Jit {
         // fib-shaped int self-recursion). Try the call-heavy / recursive-descent
         // path before blacklisting. Gated behind ZIPP_FNJIT_MEM (default-ON;
         // opt out with ZIPP_NO_FNJIT_MEM).
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if crate::jitlog_enabled() && !mem_can_compile(proto, const_strs) {
             eprintln!(
                 "[jit] fn{func_id} mem_can_compile=false ({} ops)",
@@ -6684,7 +6816,7 @@ impl Jit {
         } else {
             yield_heads
         };
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let yield_heads: &[u32] = if proto.rest_reg.is_some()
             && crate::codegen::proto_mem::proto_rest_apply_only(proto)
         {
@@ -6692,7 +6824,7 @@ impl Jit {
         } else {
             yield_heads
         };
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if fnjit_mem_enabled() && mem_can_compile(proto, const_strs) {
             // One inline-cache site per GetProp/SetProp in the whole function
             // (0 for the call/arith-only functions of v1). reserve_ic_sites never
@@ -7282,9 +7414,9 @@ impl Jit {
     /// true had `helpers.opt_tier_up == 0` and would otherwise stay permanently
     /// trapped in Tier C. Evict and re-arm it once so it recompiles with a live
     /// tier-up counter.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(unused_variables))]
+    #[cfg_attr(not(jit_native), allow(unused_variables))]
     fn rescue_tier_c_after_reg_evict(&mut self, func_id: u32) {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if region_evict_tier_rescue_enabled()
             && !self.has_reg_region(func_id)
             && self.compiled.contains_key(&func_id)

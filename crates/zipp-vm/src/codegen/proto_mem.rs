@@ -284,7 +284,7 @@ env_off_switch! {
     /// integer-valued Number operands; zero divisors, fractional values, BigInts,
     /// and observable ToNumeric coercions decline before doing any work and resume
     /// at the original bytecode.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_mod_enabled() = "ZIPP_NO_TIERC_MOD"
 }
@@ -294,7 +294,7 @@ env_off_switch! {
     /// except null/undefined; those two exact bit patterns exit before effects so
     /// the interpreter remains responsible for constructing and throwing the
     /// TypeError.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_check_coercible_enabled() = "ZIPP_NO_TIERC_CHECK_COERCIBLE"
 }
@@ -303,14 +303,14 @@ env_off_switch! {
     /// Admit the two non-callback Map mutations used by warm application code.
     /// Generated code still proves the live receiver resolves to the main-realm
     /// intrinsic before the helper performs any mutation.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_coll_mutate_enabled() = "ZIPP_NO_TIERC_COLL_MUTATE"
 }
 
 env_off_switch! {
     /// Admit guarded primitive-string `toUpperCase()` into Tier C.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_string_upper_enabled() = "ZIPP_NO_TIERC_STRING_UPPER"
 }
@@ -321,7 +321,7 @@ env_off_switch! {
     /// property on every IC miss, so replacing `Math.random` is still observable.
     /// The same-binary switch isolates the whole-function-entry benefit from the
     /// arrow-local/string changes used by the NanoID workload.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_random_method_enabled() = "ZIPP_NO_TIERC_RANDOM_METHOD"
 }
@@ -331,7 +331,7 @@ env_off_switch! {
     /// resolves the live data property through the interpreter IC and declines to
     /// the unchanged generic call helper unless the current callee has a Tier-C
     /// entry. Kept separately switchable from admission for direct A/B evidence.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_method_crosscall_enabled() = "ZIPP_NO_METHOD_CROSSCALL"
 }
@@ -341,7 +341,7 @@ env_off_switch! {
     /// `OwnData { shape, slot }` IC way without cloning/hashing the property name.
     /// The runtime helper revalidates exact shape/slot/key/descriptor and re-reads
     /// the live callee before delegating to the unchanged Tier-C cross-call.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_method_own_slot_direct_enabled() = "ZIPP_NO_METHOD_OWN_SLOT_DIRECT"
 }
@@ -365,7 +365,7 @@ env_off_switch! {
 env_off_switch! {
     /// `ZIPP_NO_TIERC_YIELD_ENTRY=1`: a Tier C body bails at every yield
     /// head, as before `jit_tierc_run_region`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn tierc_yield_entry_enabled() = "ZIPP_NO_TIERC_YIELD_ENTRY"
 }
 
@@ -379,14 +379,14 @@ env_off_switch! {
 env_off_switch! {
     /// `ZIPP_NO_TIERC_DV_LANE=1`: a Tier C DataView accessor call takes the
     /// general method route, as before `jit_dv_method_call`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn tierc_dv_lane_enabled() = "ZIPP_NO_TIERC_DV_LANE"
 }
 
 env_off_switch! {
     /// `ZIPP_NO_TIERC_BITWISE_SLOW=1`: a Tier C bitwise op whose operand is
     /// off the inline path bails, as before `jit_bitwise_slow`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn tierc_bitwise_slow_enabled() = "ZIPP_NO_TIERC_BITWISE_SLOW"
 }
 
@@ -394,7 +394,7 @@ env_off_switch! {
     /// Admit unary numeric negation into Tier C. The emitted path flips the f64
     /// sign bit (preserving JavaScript's `-(+0) === -0`) and side-effectlessly
     /// declines non-numeric operands to the exact interpreter instruction.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_neg_enabled() = "ZIPP_NO_TIERC_NEG"
 }
@@ -406,7 +406,7 @@ env_off_switch! {
     /// operation and resumes the interpreter at that bytecode.  This preserves
     /// ToObject, configurability, strict-mode throwing and proxy semantics without
     /// duplicating any of them in native code.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_cold_delete_enabled() = "ZIPP_NO_TIERC_COLD_DELETE"
 }
@@ -418,7 +418,7 @@ env_off_switch! {
     /// still contain identical `Value` bits. This removes one win64 helper crossing
     /// per hostile-pipeline activation while retaining an exact-ip TDZ guard.
     /// `ZIPP_NO_TIERC_UPVAL_FORWARD=1` restores the helper call for A/B evidence.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_upval_forward_enabled() = "ZIPP_NO_TIERC_UPVAL_FORWARD"
 }
@@ -429,7 +429,7 @@ env_off_switch! {
     /// metered VM by the planner below: skipping five bytecodes must never reduce a
     /// sandbox's instruction charge. `ZIPP_NO_TIERC_UPVAL_INC_I32=1` restores the
     /// unfused sequence for a same-binary A/B.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_upval_inc_i32_enabled() = "ZIPP_NO_TIERC_UPVAL_INC_I32"
 }
@@ -438,7 +438,7 @@ env_off_switch! {
     /// B189: emit `UpvalGet` as three inline loads (activation upvalue base →
     /// cell index → cell-value mirror) instead of the resolving helper call.
     /// `ZIPP_NO_TIERC_UPVAL_INLINE=1` restores the helper for a same-binary A/B.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_upval_inline_enabled() = "ZIPP_NO_TIERC_UPVAL_INLINE"
 }
@@ -452,7 +452,7 @@ env_off_switch! {
     /// The planner declines under instruction metering because one helper replaces
     /// several bytecodes. `ZIPP_NO_TIERC_UPVAL_XORSHIFT=1` keeps a same-binary
     /// unfused route for performance and semantic differential testing.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_upval_xorshift_enabled() = "ZIPP_NO_TIERC_UPVAL_XORSHIFT"
 }
@@ -461,12 +461,12 @@ env_off_switch! {
     /// Direct-slot counterpart used by module/top-level lexical bindings. It has a
     /// distinct switch because a real workload may exercise the global shape while
     /// a closure microbenchmark exercises only the captured-cell helper.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_global_xorshift_enabled() = "ZIPP_NO_TIERC_GLOBAL_XORSHIFT"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 struct TiercUpvalIncI32 {
     idx: u16,
@@ -477,7 +477,7 @@ struct TiercUpvalIncI32 {
     new_dst: u16,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn tierc_upval_inc_i32_at(code: &[Instr], ip: usize) -> Option<TiercUpvalIncI32> {
     let [Instr::UpvalGet { dst: old_dst, idx }, Instr::LoadInt {
         dst: one_dst,
@@ -518,10 +518,10 @@ fn tierc_upval_inc_i32_at(code: &[Instr], ip: usize) -> Option<TiercUpvalIncI32>
     })
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const TIER_C_XORSHIFT_MAX_STEPS: usize = 8;
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 struct TiercUpvalXorShiftStep {
     first_dst: u16,
@@ -535,7 +535,7 @@ struct TiercUpvalXorShiftStep {
     amount: u8,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const EMPTY_TIER_C_XORSHIFT_STEP: TiercUpvalXorShiftStep = TiercUpvalXorShiftStep {
     first_dst: 0,
     second_dst: 0,
@@ -547,7 +547,7 @@ const EMPTY_TIER_C_XORSHIFT_STEP: TiercUpvalXorShiftStep = TiercUpvalXorShiftSte
     amount: 0,
 };
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 struct TiercUpvalXorShift {
     idx: u16,
@@ -558,7 +558,7 @@ struct TiercUpvalXorShift {
     steps: [TiercUpvalXorShiftStep; TIER_C_XORSHIFT_MAX_STEPS],
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn tierc_upval_xorshift_step_at(
     code: &[Instr],
     ip: usize,
@@ -628,7 +628,7 @@ fn tierc_upval_xorshift_step_at(
     ))
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn tierc_upval_xorshift_at(
     code: &[Instr],
     targeted: &[bool],
@@ -671,7 +671,7 @@ fn tierc_upval_xorshift_at(
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 struct TiercGlobalXorShift {
     idx: u32,
@@ -679,7 +679,7 @@ struct TiercGlobalXorShift {
     steps: [TiercUpvalXorShiftStep; TIER_C_XORSHIFT_MAX_STEPS],
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn tierc_global_xorshift_step_at(
     code: &[Instr],
     ip: usize,
@@ -753,7 +753,7 @@ fn tierc_global_xorshift_step_at(
     ))
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn tierc_global_xorshift_at(
     code: &[Instr],
     targeted: &[bool],
@@ -790,7 +790,7 @@ fn tierc_global_xorshift_at(
 /// a recognized xorshift chain in exact bytecode order. The raw current i32 is
 /// kept in R11D. The final boxed result remains in RAX for a direct global-slot
 /// commit (the captured-cell helper has already committed its copy).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn emit_tierc_xorshift_registers(
     ops: &mut crate::codegen::X64Asm,
     steps: &[TiercUpvalXorShiftStep],
@@ -856,14 +856,14 @@ env_off_switch! {
     /// Same-binary switch: `ZIPP_NO_TIERC_ARGUMENTS=1` keeps every function that
     /// uses `arguments` out of Tier C again (it then runs interpreted, as every
     /// such function did).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn tierc_arguments_enabled() = "ZIPP_NO_TIERC_ARGUMENTS"
 }
 
 env_off_switch! {
     /// Same-binary switch: `ZIPP_NO_TIERC_REST=1` keeps every function with a rest
     /// parameter out of Tier C again (and so out of every frame-free entry).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn tierc_rest_enabled() = "ZIPP_NO_TIERC_REST"
 }
 
@@ -874,7 +874,7 @@ env_off_switch! {
 /// `Some(true)` for ultra-cold ops (`JSON.stringify` / `JSON.parse`, typically
 /// error-message builders), `Some(false)` for conditional-branch ops, and
 /// `None` for everything else.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn tierc_cold_bail_op(_instr: &Instr) -> Option<bool> {
     None
@@ -884,7 +884,7 @@ fn tierc_cold_bail_op(_instr: &Instr) -> Option<bool> {
 /// MathOp/Bitwise/Cell/etc. yet — those are later increments). Rejects
 /// generators/async, rest/`arguments` (materialized by call setup, not emitted
 /// code), and any op the emitter below doesn't implement.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn mem_can_compile(proto: &FuncProto, const_strs: &FxHashMap<u32, u64>) -> bool {
     if proto.code.is_empty() || proto.reg_count == 0 || proto.param_count >= proto.reg_count {
         return false;
@@ -1575,7 +1575,7 @@ fn tierc_operands_in_bounds(instr: &Instr, reg_count: u16, code_len: usize) -> b
 /// any op this table doesn't recognize declines the whole analysis. USES must
 /// be exact (a missed use could leave a readable stale slot unzeroed); DEFS
 /// may be under-approximated (only costs precision).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn cross_uninit_mask(proto: &FuncProto) -> u64 {
     // Delegates to the shared fixpoint with the CROSS ud table verbatim —
     // W11 (B124) extracted the core so the leaf-splice fill could reuse the
@@ -1599,7 +1599,7 @@ pub(crate) fn cross_uninit_mask(proto: &FuncProto) -> u64 {
 /// Qualifying callees accept a zero-alloc `(rest_slot << 8) | rest_argc`
 /// `TAG_INT` token from `cross3_dyn_stub` and unpack directly to `fn_apply_dyn`,
 /// materializing the real Array lazily only on decline or mid-body bail.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn proto_rest_apply_only(proto: &FuncProto) -> bool {
     let Some(rreg) = proto.rest_reg else {
         return false;
@@ -1760,7 +1760,7 @@ pub(crate) fn proto_rest_apply_only(proto: &FuncProto) -> bool {
 /// Whether the call at `ip` is an `apply(thisArg, rest)` site of a
 /// [`proto_rest_apply_only`] function whose rest parameter is `rreg`. Its
 /// second argument may be the token, which only that call's own lane may read.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn rest_apply_site(code: &[Instr], ip: usize, rreg: u16) -> bool {
     let Some(&Instr::CallMethod { arg_base, argc: 2, .. }) = code.get(ip) else {
         return false;
@@ -1780,7 +1780,7 @@ pub(crate) fn rest_apply_site(code: &[Instr], ip: usize, rreg: u16) -> bool {
 /// which serves private names and declines on a function-id mismatch.)
 /// Nothing the listed ops' helpers do reads it; `Error.stack` is built from
 /// interpreter frames only.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn activation_free(proto: &FuncProto) -> bool {
     if proto.is_generator
         || proto.is_async
@@ -1869,7 +1869,7 @@ pub(crate) fn activation_free(proto: &FuncProto) -> bool {
 /// wide. Each returned bit has the exact same may-read-before-write meaning as
 /// its W7 counterpart; keeping the words owned by the JIT avoids embedding any
 /// bytecode or heap pointers in cross-call metadata.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn cross_uninit_wide_mask(proto: &FuncProto) -> Option<Box<[u64]>> {
     let regs = (proto.reg_count as usize).max(1);
     if regs <= 64 {
@@ -1887,7 +1887,7 @@ pub(crate) fn cross_uninit_wide_mask(proto: &FuncProto) -> Option<Box<[u64]>> {
 /// table simply never needed; `UpvalSet` uses its src at its position (sound
 /// for the deferred buffered commit because admission only allows it in
 /// branch-free bodies). Unknown ops decline to full fill, as ever.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn splice_uninit_mask(code: &[Instr], reg_count: usize, param_count: usize) -> u64 {
     fn ud(i: &Instr) -> Option<(smallvec::Uses, Option<u16>)> {
         use smallvec::Uses;
@@ -1906,7 +1906,7 @@ pub(crate) fn splice_uninit_mask(code: &[Instr], reg_count: usize, param_count: 
 /// W11 (B124): the set of callee regs any body op DEFINES, for the arg-alias
 /// proof (a param never defined may alias the caller's arg slot). `None` on
 /// any op the splice table does not model — fail-closed, aliasing declines.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn splice_body_defs(code: &[Instr]) -> Option<u64> {
     fn ud(i: &Instr) -> Option<(smallvec::Uses, Option<u16>)> {
         use smallvec::Uses;
@@ -1935,7 +1935,7 @@ pub(crate) fn splice_body_defs(code: &[Instr]) -> Option<u64> {
 /// The shared may-read-before-write fixpoint (see `cross_uninit_mask`'s doc
 /// for the contract: USES exact, DEFS may under-approximate, unknown op ⇒
 /// `u64::MAX` ⇒ full fill). `ud` supplies the per-op use/def table.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn uninit_mask_over(
     code: &[Instr],
     regs: usize,
@@ -1953,7 +1953,7 @@ fn uninit_mask_over(
 
 /// The CROSS ud table — verbatim from the pre-W11 `cross_uninit_mask` (see
 /// its doc for why USES must be exact and unlisted ops decline).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn cross_ud(i: &Instr) -> Option<(smallvec::Uses, Option<u16>)> {
     {
         use smallvec::Uses;
@@ -2299,7 +2299,7 @@ fn cross_ud(i: &Instr) -> Option<(smallvec::Uses, Option<u16>)> {
 }
 
 /// A tiny inline use-list (compile-time only; avoids per-op Vec churn).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 mod smallvec {
     pub(super) struct Uses {
         regs: [u16; 4],
@@ -2397,7 +2397,7 @@ mod smallvec {
 /// unchanged: an allocation becomes a benign tagged zero and each proved
 /// projection becomes a register move. Unlike region-local SROA this lane has
 /// no deopt materializer, so its live range admits only non-bailing transfers.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Default)]
 struct TiercBlockSroaPlan {
     alloc_dst: Vec<Option<u16>>,
@@ -2407,7 +2407,7 @@ struct TiercBlockSroaPlan {
     reads: usize,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl TiercBlockSroaPlan {
     fn ensure_slots(&mut self, n: usize) {
         if self.alloc_dst.is_empty() {
@@ -2421,7 +2421,7 @@ impl TiercBlockSroaPlan {
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 enum TiercBlockAggregate<'a> {
     Array {
         arg_base: u16,
@@ -2436,7 +2436,7 @@ enum TiercBlockAggregate<'a> {
 /// `reg` must still contain the bits copied by the erased allocation. A write
 /// at the projection itself is conservatively rejected too; accepting the
 /// self-move case is not worth widening this proof.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn tierc_block_sroa_source_unchanged(
     code: &[Instr],
     after: usize,
@@ -2453,7 +2453,7 @@ fn tierc_block_sroa_source_unchanged(
 /// Require the array index to be an immediate loaded after the allocation in
 /// this same straight-line block. This deliberately does not propagate Moves
 /// or constants across predecessors.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn tierc_block_sroa_reaching_int(code: &[Instr], after: usize, at: usize, reg: u16) -> Option<i32> {
     for instr in code.get(after..at)?.iter().rev() {
         let (_, dst) = cross_ud(instr)?;
@@ -2470,7 +2470,7 @@ fn tierc_block_sroa_reaching_int(code: &[Instr], after: usize, at: usize, reg: u
 /// Prove one allocation and return its exact projection map. The 64-op cap is
 /// both a profitability gate and an attacker-work bound; the public planner
 /// also considers at most 16 aggregate sites per function.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn plan_tierc_block_sroa_site(
     proto: &FuncProto,
     targeted: &[bool],
@@ -2649,7 +2649,7 @@ fn plan_tierc_block_sroa_site(
     Some(reads)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn plan_tierc_block_sroa(
     proto: &FuncProto,
     targeted: &[bool],
@@ -2743,7 +2743,7 @@ fn plan_tierc_block_sroa(
     out
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod tierc_block_sroa_tests {
     use super::*;
 
@@ -2995,7 +2995,7 @@ mod tierc_block_sroa_tests {
 /// prefix pure, each fallback unchanged, `CALL_THREW` unwinding at this ip.
 /// Extracted so the `random` intrinsic arm and every non-intrinsic name emit
 /// the identical protocol.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[allow(clippy::too_many_arguments)]
 fn emit_tierc_general_method(
     ops: &mut crate::codegen::X64Asm,
@@ -3087,7 +3087,7 @@ fn emit_tierc_general_method(
 }
 
 /// Passes 1-3 of the mask analysis (see `cross_uninit_mask`'s doc).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn do_mask_passes(
     code: &[Instr],
     params: usize,
@@ -3174,26 +3174,26 @@ fn do_mask_passes(
 /// file spans multiple words. This runs once when a function is compiled, so
 /// the small owned vectors keep the execution path simple without adding any
 /// per-call allocation or pointer lifetime.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const WIDE_MASK_MAX_REGS: usize = 1_024;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const WIDE_MASK_MAX_WORDS: usize = WIDE_MASK_MAX_REGS.div_ceil(64);
 /// Maximum backing storage for the reached-state bitsets alone. The fixed
 /// tables are capped separately below; both checks run before allocation.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const WIDE_MASK_MAX_STATE_BYTES: usize = 2 * 1024 * 1024;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const WIDE_MASK_MAX_ANALYSIS_BYTES: usize = 8 * 1024 * 1024;
 /// Operand visits cover both the validation and final marking passes.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const WIDE_MASK_MAX_OPERAND_VISITS: usize = 4 * 1024 * 1024;
 /// A pass clones at most one state and meets it into at most two successors.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const WIDE_MASK_MAX_FIXPOINT_WORK: usize = 16 * 1024 * 1024;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const WIDE_MASK_MAX_FIXPOINT_PASSES: usize = 256;
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn do_wide_mask_passes(
     code: &[Instr],
     regs: usize,
@@ -3807,7 +3807,7 @@ fn lazy_tries_with(code: &[Instr], allow_back_edges: bool, yield_heads: &[u32]) 
 /// `back + 1`, kept only where they are jump targets of the body (where the
 /// emitted code assumes nothing cached). Any other resume ip leaves through a
 /// dynamic bail. `None`: the plain yield bail.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn yield_entry_exits(proto: &FuncProto, head: usize, targeted: &[bool]) -> Option<Vec<u32>> {
     let code = &proto.code;
     let back = code
@@ -3882,7 +3882,7 @@ fn yield_entry_exits(proto: &FuncProto, head: usize, targeted: &[bool]) -> Optio
 /// body is ineligible. v1 uses NO inline caches / TA pins / inline plans, so
 /// r13/r14 are saved-but-unused and no post-call re-fetch is emitted (the
 /// globals pin r12 stays valid across calls — `self.globals` never reallocates).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[cold]
 pub(crate) fn compile_proto_mem(
     proto: &FuncProto,
@@ -5180,6 +5180,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, rsi
                     ; mov r8, rdi
                     ; mov rax, QWORD dt.entry as i64
+                    ;; crate::codegen::mark_body(&mut ops)
                     ; call rax
                     ; mov eax, DWORD [rsi]
                     ; mov DWORD [rsi], NO_BAIL as i32
@@ -11238,7 +11239,8 @@ pub(crate) fn compile_proto_mem(
             ; lea rdx, [rsp + cursor_off]
             ; mov r8, rax
             ; mov r11, QWORD crate::vm::jit_str_append_cursor_commit as *const () as usize as i64
-            ; call r11
+            // `call r11`, marked as a call to Rust for the A64 back end
+            ;; if cfg!(target_arch = "aarch64") { ops.extend(&[0x49u8, 0xff, 0xd3]) } else { dynasm!(ops ; call r11) }
         );
     }
     for k in 0..fc_slots {
@@ -15043,6 +15045,7 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov rcx, r9
         ; lea rdx, [rsp + 84]
         ; mov r8, rdi
+        ;; crate::codegen::mark_body(ops)
         ; call rax
 
         ; mov rdx, [rsp + 64]
@@ -15923,6 +15926,7 @@ impl SharedStubs {
             ; mov r9, [rsp + 56]
             ; mov r10, [rsp + 64]
             ; mov WORD [rdi + crate::vm::host_api::JIT_D3_TAIL_BUDGET_OFFSET as i32], crate::vm::host_api::D3_TAIL_HOPS as i16
+            ;; crate::codegen::mark_body(&mut ops)
             ; call rax
             ; pop rdi
             ; ret
@@ -17154,6 +17158,7 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; mov rcx, r9
         ; lea rdx, [rsp + 104]
         ; mov r8, rdi
+        ;; crate::codegen::mark_body(ops)
         ; call rax
 
         ; mov r11, [rsp + 40]
@@ -17512,6 +17517,7 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; mov rcx, r9
             ; lea rdx, [rsp + 104]
             ; mov r8, rdi
+            ;; crate::codegen::mark_body(ops)
             ; call rax
 
             ; mov r11, [rsp + 48]
@@ -18266,6 +18272,7 @@ pub(crate) fn emit_int_case_jtab(
         ; mov [rbx + dreg(plan.t_reg)], r11
         ; lea r10, [=> jtab]
         ; lea rax, [r10 + rdx * 8]
+        ;; crate::codegen::mark_body(ops)
         ; jmp rax
         ; => no_match
         ; mov r10, QWORD last_bits as i64
@@ -18358,6 +18365,7 @@ pub(crate) fn emit_enum_case_jtab(
         ; mov [rbx + dreg(plan.t_reg)], r11
         ; lea r10, [=> jtab]
         ; lea rax, [r10 + rdx * 8]
+        ;; crate::codegen::mark_body(ops)
         ; jmp rax
         ; => no_match
     );

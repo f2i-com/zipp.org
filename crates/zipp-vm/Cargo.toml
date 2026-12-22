@@ -167,6 +167,9 @@ wasm-jit = ["webassembly", "dep:wasmtime", "dep:wasmparser"]
 # JavaScript module does not carry it.
 typescript = []
 jit = ["dep:dynasm", "dep:dynasmrt", "regress/rx-jit"]
+# The JIT on ARM64 (`src/codegen/a64.rs` translates what the x86-64 generator
+# emits). Without it an ARM64 build interprets JavaScript. Nothing elsewhere.
+jit-a64 = ["jit"]
 regex-linear = ["regress/linear-ascii"]
 # The storage census (`ZIPP_CENSUS`, vm/census.rs): what code, caches, frames,
 # heap and JIT hold at the end of a run. Diagnostics only; off in every

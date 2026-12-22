@@ -1,7 +1,7 @@
 //! Calls whose method name has a builtin lane, on receivers the lane does not
 //! serve: user classes, subclasses, own shadows, replaced prototype methods,
 //! getters, throwing methods and non-callables, in hot loops. Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"40507499 6000
 36000

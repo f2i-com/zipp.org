@@ -161,11 +161,11 @@ pub(crate) const FID_MIRROR_CTOR: u32 = FID_MIRROR_CLASS - 1;
 pub(crate) const FID_MIRROR_STR: u32 = FID_MIRROR_CTOR - 1;
 /// Bit 63 tag in `Heap::upvals_mirror[i]` for a pinned `1..=8`-byte flat-ASCII
 /// string whose bytes are packed little-endian into bits `0..62` (zero-padded).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const STR_MIRROR_INLINE_BIT: u64 = 1u64 << 63;
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 pub(crate) const PACKED_ASCII_SLOTS_LEN: usize = 4096;
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 pub(crate) const PACKED_ASCII_SLOTS_SHIFT: u32 = 52;
 
 /// Bit 63 tag in `Heap::upvals_mirror[i]` for a closure with `1..=2` upvalues:
@@ -2005,7 +2005,7 @@ mod static_key_stats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(super) fn jit_object() {
         if enabled() {
             JIT_OBJECTS.fetch_add(1, Ordering::Relaxed);
@@ -2032,7 +2032,7 @@ pub fn static_key_plan_stats() -> (u64, u64, u64, u64) {
 /// Record that Tier C executed its planned allocation helper. Kept distinct
 /// from `OBJECTS` so tests can prove native execution rather than only native
 /// compilation; the comparator may still route that helper to owned storage.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn note_static_key_jit_object() {
     static_key_stats::jit_object();
 }
@@ -2452,10 +2452,10 @@ pub(crate) const OBJ_FLAG_INLINE_ADD: u8 = 1 << 2;
 /// Little-endian 32-bit mask/value for the packed `[is_ctor, class_proto,
 /// extensible, extra_flags]` dword at `ReadyLayout::is_ctor`: requires
 /// `!is_ctor && !class_proto && extensible && (extra_flags & OBJ_FLAG_INLINE_ADD) != 0`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const INLINE_ADD_FLAGS_MASK: u32 =
     ((OBJ_FLAG_INLINE_ADD as u32) << 24) | 0x00FF_FFFF;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const INLINE_ADD_FLAGS_WANT: u32 =
     ((OBJ_FLAG_INLINE_ADD as u32) << 24) | 0x0001_0000;
 
@@ -2920,13 +2920,13 @@ const _: () = assert!(std::mem::size_of::<ValSlabClass>().is_power_of_two());
 
 /// The fixed-size slab array is boxed, so the JIT loads its base from the
 /// current heap instead of embedding an owner address in generated code.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const VAL_SLAB_OFFSET: usize = core::mem::offset_of!(Heap, val_slab);
 
 /// A ready window contains only cells owned by its slab class, including
 /// recycled maps. Adding this displacement to the aligned array base sets
 /// both the owner and the initial length without reading the cold map.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn ready_owner_disp(n: usize) -> i32 {
     let class = val_slab_class(n).expect("ready object has a slab class");
     assert!(n <= VAL_SLAB_OWNER_LEN_MASK);
@@ -3163,7 +3163,7 @@ pub(crate) type ReadyArrays = ReadyWindow<u32>;
 /// Probed byte offsets of `HeapObj::Array(Vec<Value>)`'s `ptr`, `cap`, and `len`
 /// fields within a 64-byte `HeapObj` slot, for inline `NewArray`, `Array.push`,
 /// and `Array.pop`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) struct ArrayLayout {
     pub(crate) cap_off: i32,
@@ -3172,7 +3172,7 @@ pub(crate) struct ArrayLayout {
 
 /// Probe and verify [`ArrayLayout`] once; returns `None` (fail-closed to the
 /// helper) if this binary's enum/Vec layout disagrees with the probe.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn array_layout() -> Option<ArrayLayout> {
     static LAYOUT: std::sync::OnceLock<Option<ArrayLayout>> = std::sync::OnceLock::new();
     *LAYOUT.get_or_init(|| {
@@ -3218,7 +3218,7 @@ pub(crate) fn array_layout() -> Option<ArrayLayout> {
 
 /// Probed byte offsets of `HeapObj::Closure`'s inline fields within a `HeapObj`
 /// slot, for inline `MakeClosure`/`MakeArrow` and `Upvals::Vals` reads.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) struct ClosureLayout {
     pub(crate) func_off: i32,
@@ -3233,7 +3233,7 @@ pub(crate) struct ClosureLayout {
 
 /// Probe and verify [`ClosureLayout`] once; returns `None` (fail-closed to the
 /// helper) if this binary's enum layout disagrees with the probe.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn closure_layout() -> Option<ClosureLayout> {
     static LAYOUT: std::sync::OnceLock<Option<ClosureLayout>> = std::sync::OnceLock::new();
     *LAYOUT.get_or_init(|| {
@@ -3377,7 +3377,7 @@ pub(crate) fn closure_layout() -> Option<ClosureLayout> {
 
 /// Byte offset of the `u32` function ID inside `HeapObj::Func(u32)` when
 /// `size_of::<HeapObj>() == 64`, self-verified at startup for inline JIT `MakeFunc`.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 pub(crate) fn func_layout() -> Option<i32> {
     static LAYOUT: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *LAYOUT.get_or_init(|| {
@@ -3420,7 +3420,7 @@ fn empty_key_plan() -> &'static StaticKeyPlan {
 }
 
 /// [`ReadyLayout`], from a map in the form a ready object has.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn ready_layout() -> ReadyLayout {
     let mut m = ObjMap::new();
     m.ready_keys();
@@ -3536,7 +3536,7 @@ pub(crate) fn small_cons_concat_enabled() -> bool {
 
 env_off_switch! {
     /// Handle field appends past the packed ASCII limit before the generic concat path.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     fn field_rope_append_enabled() = "ZIPP_NO_FIELD_ROPE_APPEND"
 }
 
@@ -3648,7 +3648,7 @@ env_off_switch! {
 
 env_off_switch! {
     /// Keep the 24-byte capacity estimate even for a result that fits inline.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn short_chain_inline_enabled() = "ZIPP_NO_SHORT_CHAIN_INLINE"
 }
 
@@ -3671,7 +3671,7 @@ env_off_switch! {
 
 /// Where compiled code writes in a ready object's map. Enum payloads have no
 /// `offset_of!`, so these are read off a real map once.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) struct ReadyLayout {
     pub(crate) shape: i32,
@@ -3691,7 +3691,7 @@ pub(crate) struct ReadyLayout {
 
 /// The `ObjMap::class` word and the hot record's fid word of an instance of
 /// `class`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn class_words(class: u32) -> (u64, u32) {
     let mut m = ObjMap::new();
     m.class = Some(class);
@@ -3870,7 +3870,7 @@ impl PropAttrs {
         }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn get(&self, i: usize) -> Option<PropAttr> {
         match self {
@@ -4074,7 +4074,7 @@ impl ObjMap {
 
     /// Make a new empty map's key list the empty plan, the form a ready
     /// object is filled from (see [`ReadyClass`]).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn ready_keys(&mut self) {
         self.keys = PropKeys::Planned {
             all: PlanHandle::of_static(empty_key_plan()),
@@ -4330,7 +4330,7 @@ impl ObjMap {
         self.attrs.is_writable_data(i)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub fn attr_get(&self, i: usize) -> Option<PropAttr> {
         self.attrs.get(i)
@@ -4377,7 +4377,7 @@ impl ObjMap {
 
     /// Raw base for value-mirror maintenance and IC fills (the non-cfg'd twin
     /// of [`ObjMap::vals_ptr`]).
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     #[inline]
     pub fn vals_ptr_raw(&self) -> *const Value {
         self.vals.as_ptr()
@@ -4426,7 +4426,7 @@ impl ObjMap {
     /// Number of attribute slots. Equals `len()` for a consistent map; the
     /// parallel vectors can disagree transiently mid-append, which is exactly
     /// what the callers that ask this are checking.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     #[inline]
     pub fn attrs_len(&self) -> usize {
         self.attrs.len()
@@ -4446,7 +4446,7 @@ impl ObjMap {
     /// stores it and loads through it on later hits (guarded by the object
     /// version, which every key add bumps). Only meaningful for a slot that
     /// holds an accessor — callers check `attr_at(i).accessor` first.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub fn setter_ref(&self, i: usize) -> &Value {
         match &self.attrs {
@@ -4622,7 +4622,7 @@ impl ObjMap {
     /// indexed load through this — are greppable. A shape migration must keep
     /// `vals` exactly this shape; that constraint is why the values stay in a
     /// per-object vector while the KEYS move into the shared descriptor.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub fn vals_ptr(&self) -> *const Value {
         self.vals.as_ptr()
@@ -5604,7 +5604,7 @@ impl ObjMap {
     /// present and the helper may skip `pos()` before committing it. Every
     /// invariant is rechecked here so malformed internal state falls back to
     /// the ordinary lookup/deopt path rather than licensing an unchecked push.
-    #[cfg(any(test, all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(any(test, jit_native))]
     #[inline]
     pub(crate) fn planned_next_static_key(&self, key: &str) -> bool {
         if self.planned_append_failed() {
@@ -5981,7 +5981,7 @@ impl ObjMap {
     /// [`ObjMap::push_static_data`] with a VM-cached post-append shape
     /// (`cached_after != 0`), bypassing thread-local `shape::add` (`LocalKey::with`)
     /// on repeated object-literal appends. Returns the resulting shape.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub fn push_static_data_cached(&mut self, key: &str, val: Value, cached_after: u32) -> u32 {
         if !self.planned_append_failed() && self.keys.advance_if_next(key) {
@@ -6660,7 +6660,7 @@ impl StrBytes {
         false
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn replace_with_vec(&mut self, buf: Vec<u8>, wellformed: bool) -> Option<Vec<u8>> {
         let old = match std::mem::replace(
@@ -6677,13 +6677,13 @@ impl StrBytes {
         (old.capacity() > 0).then_some(old)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn shrink_to_inline(&mut self) -> Option<Vec<u8>> {
         None
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn ensure_heap_capacity(&mut self, target_capacity: usize) -> (*mut u8, usize, usize) {
         let bytes = self.wtf8_mut();
@@ -6693,7 +6693,7 @@ impl StrBytes {
         (bytes.as_mut_ptr(), bytes.len(), bytes.capacity())
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     unsafe fn commit_heap_len(&mut self, allocation: *mut u8, new_len: usize) -> bool {
         let bytes = self.wtf8_mut();
@@ -6803,20 +6803,20 @@ impl StrBytes {
         self.0
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn replace_with_vec(&mut self, buf: Vec<u8>, _wellformed: bool) -> Option<Vec<u8>> {
         let old = std::mem::replace(&mut self.0, buf);
         (old.capacity() > 0).then_some(old)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn shrink_to_inline(&mut self) -> Option<Vec<u8>> {
         None
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn ensure_heap_capacity(&mut self, target_capacity: usize) -> (*mut u8, usize, usize) {
         if self.0.capacity() < target_capacity {
@@ -6825,7 +6825,7 @@ impl StrBytes {
         (self.0.as_mut_ptr(), self.0.len(), self.0.capacity())
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     unsafe fn commit_heap_len(&mut self, allocation: *mut u8, new_len: usize) -> bool {
         if self.0.as_mut_ptr() != allocation || new_len < self.0.len() || new_len > self.0.capacity() {
@@ -7243,7 +7243,7 @@ impl StrBytes {
         Self::from_slice(&self.as_slice()[a..b])
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn replace_with_vec(&mut self, buf: Vec<u8>, _wellformed: bool) -> Option<Vec<u8>> {
         let old = if self.is_inline() {
@@ -7256,7 +7256,7 @@ impl StrBytes {
         old
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn shrink_to_inline(&mut self) -> Option<Vec<u8>> {
         if self.is_inline() {
@@ -7271,7 +7271,7 @@ impl StrBytes {
         (old.capacity() > 0).then_some(old)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn ensure_heap(&mut self) {
         if self.is_inline() {
@@ -7280,7 +7280,7 @@ impl StrBytes {
         }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn ensure_heap_capacity(&mut self, target_capacity: usize) -> (*mut u8, usize, usize) {
         if self.is_inline() {
@@ -7297,7 +7297,7 @@ impl StrBytes {
         unsafe { (self.heap.ptr, self.heap.len, self.heap.cap) }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     unsafe fn commit_heap_len(&mut self, allocation: *mut u8, new_len: usize) -> bool {
         if self.is_inline() {
@@ -8179,7 +8179,7 @@ impl JsStr {
     /// True only for a size-bounded B212 `const + int` result. B253 may use
     /// this stable head once; its own frozen results deliberately clear the
     /// provenance so suffix chaining remains bounded to one link.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[inline]
     fn suffix_memo_head(&self) -> bool {
         self.memo_state & STR_MEMO_SUFFIX_HEAD != 0
@@ -8286,7 +8286,7 @@ impl JsStr {
         self.bytes.capacity()
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn ensure_heap(&mut self) {
         #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
@@ -8323,7 +8323,7 @@ impl JsStr {
     /// `target_capacity` is advisory. Reserving here, while the `Vec` length
     /// is still authoritative, makes every later native byte store a simple
     /// capacity-guarded write into initialized-on-commit spare storage.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn prepare_ascii_append_cursor(
         &mut self,
         target_capacity: usize,
@@ -8343,7 +8343,7 @@ impl JsStr {
     /// and no safe reference may have observed the string while its physical
     /// bytes were ahead of its logical length. The Tier-C cursor planner and
     /// shared native epilogue jointly establish those conditions.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) unsafe fn commit_ascii_append_cursor(
         &mut self,
         allocation: *mut u8,
@@ -8405,7 +8405,7 @@ impl JsStr {
     /// Append bytes whose UTF-16 length and well-formedness metadata are
     /// already known (from another `JsStr`), skipping `is_ascii` / `wtf8_units`
     /// / `wtf8_is_wellformed` scans on `jit_concat_chain_fast`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn push_known(
         &mut self,
@@ -9621,11 +9621,11 @@ pub struct RegExpData {
     /// Required byte for a negative ASCII exec probe, cached on the receiver
     /// so a miss need not chase the shared core and lazy dispatch. Reset on
     /// every change of core, including a throwing RegExp.prototype.compile.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     exec_byte: Cell<Option<u8>>,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     fn regex_exec_hint_enabled() = "ZIPP_NO_REGEX_EXEC_HINT"
 }
@@ -9635,18 +9635,18 @@ impl RegExpData {
         Self {
             core,
             last_index,
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
             exec_byte: Cell::new(None),
         }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     pub(crate) fn exec_byte(&self) -> Option<u8> {
         self.exec_byte.get()
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn remember_exec_byte(&self, dispatch: &RegExpAsciiDispatch) {
         use RegExpAsciiPrefilter as Filter;
@@ -10027,7 +10027,7 @@ impl RegExpAsciiPlan {
     /// the caller's frame: for the caller that runs once per `exec` or
     /// `test`, where the dispatch over every plan was a call of its own.
     /// `hay` is ASCII, as for every search of a plan.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     pub fn find_next_checked_direct(&self, hay: &[u8], pos: usize, sticky: bool) -> AsciiPlanMatch {
         if let RegExpAsciiPlan::DetSeq {
@@ -10104,7 +10104,7 @@ impl RegExpAsciiPlan {
     // A fused slice match can search an anchored run directly in its
     // ASCII tail. Keep this separate from the general exec/test fast paths
     // so their larger deterministic and sticky searches stay out of line.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     pub(crate) fn find_next_checked_slice(&self, hay: &[u8], pos: usize, sticky: bool) -> AsciiPlanMatch {
         match self {
@@ -12400,7 +12400,7 @@ pub enum RegExpAsciiPrefilter {
     ClassCapture(
         [u64; 2],
         // Only the x86-64 JIT replacement path consumes the captured class.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))] [u64; 2],
+        #[cfg(jit_native)] [u64; 2],
     ),
     /// Non-multiline `^`: every match MUST start at `pos == 0` with `bytes`.
     MustStartPrefix { bytes: Box<[u8]>, ci: bool },
@@ -12840,7 +12840,7 @@ impl RegExpAsciiPrefilter {
         let (_second, end) = RegExpAsciiPlan::parse_class(source, i + 1, false, false)?;
         (end + 1 == bytes.len()).then_some(Self::ClassCapture(
             first,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             _second,
         ))
     }
@@ -13516,7 +13516,7 @@ pub(crate) struct ConcatMemoEntry {
 /// B253: one weak `frozen-left + pinned-ASCII-suffix` concat memo entry.
 /// The pinned RHS needs no version: slots 0..127 are permanent immutable
 /// single-byte strings. The left and result retain B212's full ABA defence.
-#[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(not(feature = "safe-sandbox"), jit_native))]
 #[derive(Clone, Copy)]
 struct ConcatSuffixMemoEntry {
     left_idx: u32,
@@ -13533,11 +13533,11 @@ struct ConcatSuffixMemoEntry {
 /// results remain frozen for their own memo but cannot seed the bridge:
 /// freezing the bridge result there would replace the next chain link's
 /// in-place int append with a rope allocation.
-#[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(not(feature = "safe-sandbox"), jit_native))]
 const CONCAT_SUFFIX_MEMO_MAX_LEFT_UNITS: usize =
     crate::vm::SMALL_CONCAT_FLAT_UNITS - 1 - "-2147483648".len();
 
-#[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(not(feature = "safe-sandbox"), jit_native))]
 impl ConcatSuffixMemoEntry {
     const EMPTY: ConcatSuffixMemoEntry = ConcatSuffixMemoEntry {
         left_idx: u32::MAX,
@@ -13567,7 +13567,7 @@ fn concat_memo_slot(li: u32, n: i32) -> usize {
 }
 
 /// B253: direct-map slot for a (frozen left, pinned one-byte RHS) key.
-#[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(not(feature = "safe-sandbox"), jit_native))]
 #[inline]
 fn concat_suffix_memo_slot(li: u32, ri: u32) -> usize {
     ((li ^ ri.wrapping_mul(0x85EB_CA6B)) as usize) & (CONCAT_SUFFIX_MEMO_SLOTS - 1)
@@ -13664,12 +13664,12 @@ fn shell_cell_default() -> bool {
 const CONCAT_MEMO_SLOTS: usize = 2048;
 
 /// B253: 256 x 20B = 5KB, allocated only after the first eligible miss.
-#[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(not(feature = "safe-sandbox"), jit_native))]
 const CONCAT_SUFFIX_MEMO_SLOTS: usize = 256;
 
 env_off_switch! {
     /// Permit a same-binary comparison of repeated ASCII slices.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     fn ascii_piece_memo_enabled() = "ZIPP_NO_ASCII_PIECE_MEMO"
 }
 
@@ -13685,11 +13685,11 @@ env_off_switch! {
     /// same binary isolates only the stable-suffix bridge between two int memos.
     /// The JIT emitters consult it too, so disabling the bridge also removes its
     /// next-leaf tag proof from generated code.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     fn concat_suffix_memo_enabled() = "ZIPP_NO_CONCAT_SUFFIX_MEMO"
 }
 
-#[cfg(all(feature = "safe-sandbox", feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "safe-sandbox", jit_native))]
 #[inline]
 pub(crate) fn concat_suffix_memo_enabled() -> bool {
     false
@@ -14469,7 +14469,7 @@ pub struct Heap {
     /// code never skips a refresh at that value. The field is absent from
     /// interpreter-only/safe-sandbox builds, where there is no raw Array pin
     /// to validate and no mutation-path tax to pay.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) array_snapshot_epoch: u64,
     /// SHAPE MIRROR, parallel to `objs`: the object's hidden class as of the
     /// last settling event, or [`crate::shape::DICT`] (0). The emitted
@@ -14532,7 +14532,7 @@ pub struct Heap {
     /// read from the dense store with no side-table overlay and no mapped
     /// `arguments`, REPAIRS it. An in-place element overwrite moves nothing
     /// and needs no clear.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     arr_mirror: Vec<[u64; 2]>,
     /// CELL-VALUE MIRROR (B189), parallel to `objs`: a live copy of
     /// `HeapObj::Cell` payloads (UNDEFINED bits everywhere else), so the
@@ -14556,9 +14556,9 @@ pub struct Heap {
     /// literal caches.
     atoms: Vec<u64>,
     /// `atoms`' base and length in words, for the emitted compare.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) atoms_raw: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) atoms_words: u64,
     #[cfg(feature = "jit")]
     pub(crate) this_mirror_raw: u64,
@@ -14595,7 +14595,7 @@ pub struct Heap {
     /// holder's generation byte through it -- a YOUNG holder (state bits 0)
     /// needs no barrier in either barrier mode. Refreshed wherever `gen` can
     /// reallocate; 0 while the nursery is off (the lane is then not emitted).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) gen_raw: u64,
     /// Dead payloads collected by the CURRENT sweep, shipped to the courier
     /// thread at `note_gc_done`/`note_minor_done` (see [`gc_courier`]).
@@ -14609,27 +14609,27 @@ pub struct Heap {
     concat_memo: Vec<ConcatMemoEntry>,
     /// Raw base of `concat_memo` for the inline `emit_concat_memo_fast` probe
     /// (0 when disabled or when oracle telemetry needs exact hit/miss counts).
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     pub(crate) concat_memo_raw: u64,
     /// B212 oracle telemetry: [hits, misses]. Printed at heap drop.
     #[cfg(not(feature = "safe-sandbox"))]
     concat_memo_stats: [u64; 2],
     /// B253 weak suffix table, allocated only after the first eligible insert.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     concat_suffix_memo: Option<Box<[ConcatSuffixMemoEntry; CONCAT_SUFFIX_MEMO_SLOTS]>>,
     /// Weak (slot, version) hints for slices too long for the packed mirror.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     ascii_pieces: Option<Box<[(u32, u32); 1024]>>,
     /// Weak hints for repeated short ASCII results. A hit requires the live
     /// string's packed mirror (only published for immutable bytes).
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     packed_ascii_slots: Box<[u32; PACKED_ASCII_SLOTS_LEN]>,
     /// Fixed raw pointer mirror of `packed_ascii_slots` for inline JIT probes
     /// (`Op::StrCase` 2..=8B SWAR case flip, Step 38C).
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     pub(crate) packed_ascii_slots_raw: usize,
     /// B253 oracle telemetry: [hits, misses]. Printed at heap drop.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     concat_suffix_memo_stats: [u64; 2],
     /// B210 oracle telemetry: [flushes, shipped items, shipped bytes,
     /// inline-gated items, inline-gated bytes, max batch len]. Bytes are the
@@ -15043,7 +15043,7 @@ const GEN_DIRTY: u8 = 2;
 pub(crate) const GEN_STATE: u8 = 0b11;
 /// `GEN_STATE` for the emitted store lane's `test byte` (a holder whose
 /// state bits are zero is YOUNG and needs no barrier).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_GEN_STATE_MASK: u8 = GEN_STATE;
 /// Sticky "registered in `Heap::scan_roots`" bit (call-free store target).
 const GEN_SCAN: u8 = 0b100;
@@ -15541,15 +15541,15 @@ impl Heap {
             courier_stats: [0; 6],
             #[cfg(not(feature = "safe-sandbox"))]
             concat_memo: vec![ConcatMemoEntry::EMPTY; CONCAT_MEMO_SLOTS],
-            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
             concat_memo_raw: 0,
             #[cfg(not(feature = "safe-sandbox"))]
             concat_memo_stats: [0; 2],
-            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
             concat_suffix_memo: None,
-            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
             ascii_pieces: None,
-            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
             packed_ascii_slots: {
                 let mut t = Box::new([INTERN_EMPTY; PACKED_ASCII_SLOTS_LEN]);
                 for n in 0..100usize {
@@ -15561,9 +15561,9 @@ impl Heap {
                 }
                 t
             },
-            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
             packed_ascii_slots_raw: 0,
-            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
             concat_suffix_memo_stats: [0; 2],
             courier_small_mass: 0,
             courier_bulk: false,
@@ -15630,9 +15630,9 @@ impl Heap {
             },
             cell_vals_mirror: vec![Value::UNDEFINED.bits(); versions.len()],
             atoms: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             atoms_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             atoms_words: 0,
             #[cfg(feature = "jit")]
             this_mirror: {
@@ -15667,7 +15667,7 @@ impl Heap {
                 }
                 um
             },
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             arr_mirror: vec![[0, 0]; versions.len()],
             hot: HeapHot::new(),
             #[cfg(feature = "jit")]
@@ -15695,14 +15695,14 @@ impl Heap {
                 && thin_alloc_default()
                 && attrs_elide_enabled()
                 && crate::bytecode::plan_borrow_enabled(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             gen_raw: 0,
             versions,
             spare: 0,
             chain_epoch: 1,
             str_proto_idx: u32::MAX,
             cp_strs: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             array_snapshot_epoch: 0,
             free: Vec::new(),
             live,
@@ -15776,7 +15776,7 @@ impl Heap {
         let w = (idx >> 6) as usize;
         if self.atoms.len() <= w {
             self.atoms.resize((w + 1).next_power_of_two().max(8), 0);
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             {
                 self.atoms_raw = self.atoms.as_ptr() as u64;
                 self.atoms_words = self.atoms.len() as u64;
@@ -15786,7 +15786,7 @@ impl Heap {
         if self.nursery {
             self.gen[idx as usize] |= GEN_ATOM;
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             self.pin_ascii_str_mirror(idx, false);
             #[cfg(not(feature = "safe-sandbox"))]
@@ -15828,14 +15828,14 @@ impl Heap {
             self.this_mirror_raw = self.this_mirror.as_ptr() as u64;
             self.hot.upvals_mirror_raw = self.upvals_mirror.as_ptr() as u64;
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             self.hot.hot_mirror_len = self.hot_mirror.len() as u32;
             self.hot.arr_mirror_raw = self.arr_mirror.as_ptr() as u64;
             self.hot.arr_mirror_len = self.arr_mirror.len() as u32;
         }
         self.hot.cell_vals_mirror_raw = self.cell_vals_mirror.as_ptr() as u64;
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             self.hot.versions_raw = self.versions.as_ptr() as u64;
             self.hot.objs_raw = self.objs.as_ptr() as u64;
@@ -15845,7 +15845,7 @@ impl Heap {
                 0
             };
         }
-        #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
         {
             self.concat_memo_raw = if concat_memo_enabled() && !self.oracle {
                 self.concat_memo.as_ptr() as u64
@@ -15931,7 +15931,7 @@ impl Heap {
     /// True iff slot `idx` holds a settled dense `HeapObj::Array` with a live
     /// `arr_mirror` entry (no element overlay, no mapped `arguments`, no
     /// virtual length).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     pub(crate) fn arr_mirror_live(&self, idx: u32) -> bool {
         self.arr_mirror[idx as usize][0] != 0
@@ -15939,7 +15939,7 @@ impl Heap {
 
     /// Read dense present element `i` directly through `arr_mirror` when live
     /// (zero `Heap::objs` deref, zero side-table checks).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     pub(crate) fn arr_mirror_get_fast(&self, idx: u32, i: usize) -> Option<Value> {
         let [ptr, len] = self.arr_mirror[idx as usize];
@@ -15955,7 +15955,7 @@ impl Heap {
 
     /// Read length of a settled dense `HeapObj::Array` directly through
     /// `arr_mirror` (excludes mapped `arguments` and virtual-length arrays).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     pub(crate) fn arr_mirror_len_fast(&self, idx: u32) -> Option<usize> {
         let [ptr, len] = self.arr_mirror[idx as usize];
@@ -15966,7 +15966,7 @@ impl Heap {
     /// move the buffer; `recache_mirror_raws` runs BEFORE the push in `alloc`).
     #[inline]
     fn recache_gen_raw(&mut self) {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             self.gen_raw = if self.nursery {
                 self.gen.as_ptr() as u64
@@ -15978,13 +15978,13 @@ impl Heap {
 
     /// The B189b upvalue-base mirror entry for `idx` (0 = none) — the
     /// emitted call lane's activation install reads it helper-side too.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn upvals_mirror_of(&self, idx: u32) -> u64 {
         self.upvals_mirror[idx as usize]
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn this_mirror_of(&self, idx: u32) -> u64 {
         self.this_mirror[idx as usize]
@@ -16396,7 +16396,7 @@ impl Heap {
 
     /// Warm the next array slot while scanning a prospective short result.
     /// This is only a hint. A scan can decline or allocate a larger array.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn prefetch_ready_array(&self) {
         let ra = &self.ready_arrays;
@@ -16474,7 +16474,7 @@ impl Heap {
                         if nursery {
                             prefetch_line(self.gen.as_ptr().wrapping_add(a));
                         }
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         prefetch_line(self.arr_mirror.as_ptr().wrapping_add(a));
                     }
                     let items = self.take_ready_arr_buf();
@@ -16485,10 +16485,10 @@ impl Heap {
                         HotMirror::CLEAR,
                         "free_slot leaves a recycled slot's mirror cleared"
                     );
-                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    #[cfg(jit_native)]
                     let arr_entry = [items.as_ptr() as u64, 0u64];
                     self.reuse_slot_write_array(idx, items);
-                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    #[cfg(jit_native)]
                     {
                         self.arr_mirror[i] = arr_entry;
                     }
@@ -16571,7 +16571,7 @@ impl Heap {
         };
         debug_assert!(items.is_empty() && items.capacity() >= src.len());
         items.extend_from_slice(src);
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             self.arr_mirror[i] = [items.as_ptr() as u64, items.len() as u64];
         }
@@ -17069,7 +17069,7 @@ impl Heap {
         if self.nursery && self.gen[di] & GEN_STATE == GEN_OLD {
             self.dirty(dst);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let was_live = {
             self.dirty_array_snapshots();
             self.arr_mirror[di][0] != 0
@@ -17089,14 +17089,14 @@ impl Heap {
                 fresh.extend_from_slice(s);
             }
             if let HeapObj::Array(d) = &mut self.objs[di] {
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 let mirror = if was_live {
                     [fresh.as_ptr() as u64, fresh.len() as u64]
                 } else {
                     [0, 0]
                 };
                 let old = std::mem::replace(d, fresh);
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 {
                     self.arr_mirror[di] = mirror;
                 }
@@ -17116,19 +17116,19 @@ impl Heap {
         };
         if let (HeapObj::Array(d), HeapObj::Array(s)) = (d_obj, s_obj) {
             d.extend_from_slice(s);
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             let mirror = if was_live {
                 [d.as_ptr() as u64, d.len() as u64]
             } else {
                 [0, 0]
             };
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             {
                 self.arr_mirror[di] = mirror;
             }
             true
         } else {
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             {
                 self.arr_mirror[di] = [0, 0];
             }
@@ -17158,7 +17158,7 @@ impl Heap {
         if self.nursery && self.gen[di] & GEN_STATE == GEN_OLD {
             self.dirty(dst);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let was_live = {
             self.dirty_array_snapshots();
             self.arr_mirror[di][0] != 0
@@ -17184,14 +17184,14 @@ impl Heap {
                 }
             }
             if let HeapObj::Array(d) = &mut self.objs[di] {
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 let mirror = if was_live {
                     [fresh.as_ptr() as u64, fresh.len() as u64]
                 } else {
                     [0, 0]
                 };
                 let old = std::mem::replace(d, fresh);
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 {
                     self.arr_mirror[di] = mirror;
                 }
@@ -17216,19 +17216,19 @@ impl Heap {
                     d.push(v);
                 }
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             let mirror = if was_live {
                 [d.as_ptr() as u64, d.len() as u64]
             } else {
                 [0, 0]
             };
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             {
                 self.arr_mirror[di] = mirror;
             }
             true
         } else {
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             {
                 self.arr_mirror[di] = [0, 0];
             }
@@ -17258,7 +17258,7 @@ impl Heap {
                     };
                     if let (HeapObj::Array(d), HeapObj::Array(s)) = (d_obj, s_obj) {
                         d.extend_from_slice(s);
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         {
                             self.arr_mirror[di] = [d.as_ptr() as u64, d.len() as u64];
                         }
@@ -17418,7 +17418,7 @@ impl Heap {
     /// Allocate a settled 1-element dense Array, reusing a recycled young
     /// `ready_arrays` slot when available to skip `arr_pool` pop/push and
     /// `alloc_array_settled`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn alloc_array_single_thin(&mut self, v: Value) -> u32 {
         #[cfg(not(feature = "safe-sandbox"))]
@@ -17793,7 +17793,7 @@ impl Heap {
     /// `units`/`ascii`/`wellformed`/`memo_state` without rescanning UTF-8, and
     /// recycles the replaced buffer back to `byte_pool`. Never allocates a VM
     /// heap slot (`self.objs` does not move).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn reseat_str_buf(&mut self, ai: u32, cap: usize, last: bool, extra: usize) -> bool {
         if last || cap == 0 {
@@ -17838,7 +17838,7 @@ impl Heap {
     /// and skips copying when the buffer is already in the tightest `byte_pool`
     /// bucket, recycling the oversized buffer back to `byte_pool` without
     /// rescanning UTF-8 or allocating a VM heap slot.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn trim_str_buf(&mut self, ai: u32, cap: usize) -> bool {
         let (len, actual_cap) = match self.objs.get(ai as usize) {
@@ -18034,7 +18034,7 @@ impl Heap {
 
     /// A Python instance record always has the same two keys and slab class.
     /// Keep the large generic allocation fallback out of the constructor loop.
-    #[cfg(all(feature = "python", feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(feature = "python", jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     pub(crate) fn alloc_py_instance_record(&mut self, cls: Value, dict: Value, shape: u32) -> u32 {
         let plan = crate::vm::py_inst_static_plan();
@@ -19279,12 +19279,12 @@ impl Heap {
                     HotMirror::CLEAR,
                     "free_slot leaves a recycled slot's mirror cleared"
                 );
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 let arr_entry = [items.as_ptr() as u64, items.len() as u64];
                 self.reuse_slot_begin();
                 self.reuse_slot_write_array(idx, items);
                 self.reuse_slot_stamp(idx);
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 {
                     self.arr_mirror[idx as usize] = arr_entry;
                 }
@@ -19295,7 +19295,7 @@ impl Heap {
             }
         }
         let idx = self.alloc(HeapObj::Array(items));
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.repair_arr_mirror(idx);
         idx
     }
@@ -19577,7 +19577,7 @@ impl Heap {
     /// before collecting just to seed the pool. The estimate can be wrong
     /// (early exit, branch, nested loop), so only defer this optional request
     /// by at most one batch. Normal slot, byte and footprint limits still win.
-    #[cfg(all(feature = "python", feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(feature = "python", jit_native, not(feature = "safe-sandbox")))]
     pub(crate) fn hint_py_attr_run(&mut self, remaining: usize) {
         if self.minors_since_major != 0 || self.majors_done != 0 || self.budget_pinned {
             return;
@@ -19672,7 +19672,7 @@ impl Heap {
     /// The mirror of an object given its class after its allocation
     /// (`ctor_store_new`): the fid word names the class (`FID_MIRROR_CLASS`),
     /// as `refresh_mirror` would write it, without re-reading the slot.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn note_instance_class(&mut self, idx: u32, class: u32) {
         self.hot_mirror[idx as usize].fid = class_mirror_fid(class);
@@ -20028,7 +20028,7 @@ impl Heap {
     ///   so bit 63 is free as a tag and never collides with user-space pointers).
     /// Ensure a `1..=8`-byte flat-ASCII `HeapObj::Str` at `idx` has its packed
     /// `(upvals_mirror, this_mirror)` entry populated and return `(key_a, key_b)`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn packed_ascii_mirror(&mut self, idx: u32) -> Option<(u64, u64)> {
         let i = idx as usize;
@@ -20050,7 +20050,7 @@ impl Heap {
         ((key_a as i64) < 0).then_some((key_a, self.this_mirror[i]))
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn pin_ascii_str_mirror(&mut self, idx: u32, promote_inline: bool) {
         let i = idx as usize;
@@ -20117,7 +20117,7 @@ impl Heap {
     /// or packed 1..=8B inline word on the very first iteration instead of
     /// calling `jit_char_code_at` per character. Returns `0` for non-ASCII /
     /// non-string values.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn pin_charcode_str_mirror(&mut self, idx: u32) -> u64 {
         let i = idx as usize;
         if i >= self.objs.len() {
@@ -20152,7 +20152,7 @@ impl Heap {
     /// (`pin_ascii_str_mirror`, from `charCodeAt`'s helper). A loop region
     /// that pinned such a string read that pointer's bytes as its characters.
     /// So an inline string gets its buffer here, before its address is taken.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ascii_str_buffer(&mut self, idx: u32) -> Option<(*const u8, usize)> {
         match self.objs.get_mut(idx as usize)? {
             HeapObj::Str(s) if s.is_ascii() => {
@@ -20311,7 +20311,7 @@ impl Heap {
             self.this_mirror.push(Value::UNDEFINED.bits());
             self.upvals_mirror.push(0);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.arr_mirror.push([0, 0]);
         self.recache_mirror_raws();
         #[cfg(feature = "jit")]
@@ -20382,7 +20382,7 @@ impl Heap {
             self.this_mirror.resize(len, Value::UNDEFINED.bits());
             self.upvals_mirror.resize(len, 0);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.arr_mirror.resize(len, [0, 0]);
         self.recache_mirror_raws();
         if self.nursery {
@@ -20492,7 +20492,7 @@ impl Heap {
             shrink(&mut self.this_mirror, target);
             shrink(&mut self.upvals_mirror, target);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         shrink(&mut self.arr_mirror, target);
         shrink(&mut self.gen, target);
         shrink(&mut self.born, target);
@@ -20529,7 +20529,7 @@ impl Heap {
             align(&mut self.this_mirror, cap);
             align(&mut self.upvals_mirror, cap);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         align(&mut self.arr_mirror, cap);
         if self.nursery {
             align(&mut self.gen, cap);
@@ -20583,7 +20583,7 @@ impl Heap {
                 .saturating_add(vec_capacity_bytes(&self.this_mirror))
                 .saturating_add(vec_capacity_bytes(&self.upvals_mirror));
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             n = n.saturating_add(vec_capacity_bytes(&self.arr_mirror));
         }
@@ -20702,7 +20702,7 @@ impl Heap {
             self.this_mirror.reserve_exact(step);
             self.upvals_mirror.reserve_exact(step);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.arr_mirror.reserve_exact(step);
         self.recache_mirror_raws();
         if self.nursery {
@@ -20749,7 +20749,7 @@ impl Heap {
     /// Whether a region may emit the inline dense-array store lane (B264): the
     /// nursery is on (so `gen` is materialised and a young holder provably
     /// needs no barrier) and the GC oracle is off (it counts helper stores).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn inline_store_lane_ok(&self) -> bool {
         self.nursery && !self.oracle
@@ -21012,7 +21012,7 @@ impl Heap {
         let slab_base = self.val_slab.as_ptr().expose_provenance();
         #[cfg(not(feature = "safe-sandbox"))]
         let nursery = self.nursery;
-        #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
         let mut swept_any_array = false;
         self.free.reserve(log.len());
         let n_objs = self.len();
@@ -21029,7 +21029,7 @@ impl Heap {
                 && self.this_mirror.len() >= n_objs
                 && self.upvals_mirror.len() >= n_objs
         );
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         assert!(self.arr_mirror.len() >= n_objs);
         // The log is in allocation order, which recycled slots scatter, so
         // each dead entry's slot is a cold line, and an ordinary object's map
@@ -21135,7 +21135,7 @@ impl Heap {
                                 }
                             }
                         }
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         HeapObj::Array(_) => {
                             prefetch_line(self.arr_mirror.as_ptr().wrapping_add(near));
                         }
@@ -21201,7 +21201,7 @@ impl Heap {
                         &mut ready_arr_want,
                         #[cfg(feature = "python")]
                         &mut ready_attrs_want,
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         &mut swept_any_array,
                     );
                     if res == 2 {
@@ -21244,7 +21244,7 @@ impl Heap {
                     | GEN_OLD;
             }
         }
-        #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
         if swept_any_array {
             self.dirty_array_snapshots();
         }
@@ -21389,7 +21389,7 @@ impl Heap {
     /// entry); bounded by the ≤8-arm method-inline plans. Not for IC ways: a
     /// receiver per fill, kept for the receiver's life, grew without bound.
     #[inline]
-    #[cfg(any(test, all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(any(test, jit_native))]
     pub fn register_scan_root(&mut self, holder: u32) {
         if self.nursery && self.gen[holder as usize] & GEN_SCAN == 0 {
             self.gen[holder as usize] |= GEN_SCAN;
@@ -21417,7 +21417,7 @@ impl Heap {
         &self.scan_roots
     }
 
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))), allow(dead_code))]
+    #[cfg_attr(not(all(jit_native, not(feature = "safe-sandbox"))), allow(dead_code))]
     #[inline]
     pub fn is_young(&self, idx: u32) -> bool {
         self.nursery && (self.gen[idx as usize] & GEN_STATE == GEN_YOUNG)
@@ -21831,7 +21831,7 @@ impl Heap {
                         }
                         + self.concat_memo.len() * std::mem::size_of::<ConcatMemoEntry>()
                         + {
-                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            #[cfg(jit_native)]
                             {
                                 std::mem::size_of_val(self.packed_ascii_slots.as_ref())
                                     + self.ascii_pieces.as_ref().map_or(0, |m| std::mem::size_of_val(m.as_ref()))
@@ -21839,7 +21839,7 @@ impl Heap {
                                         std::mem::size_of_val(memo.as_ref())
                                     })
                             }
-                            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+                            #[cfg(not(jit_native))]
                             {
                                 0
                             }
@@ -22009,7 +22009,7 @@ impl Heap {
         ready_func_want: &mut usize,
         ready_arr_want: &mut usize,
         #[cfg(feature = "python")] ready_attrs_want: &mut usize,
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))] swept_any_array: &mut bool,
+        #[cfg(jit_native)] swept_any_array: &mut bool,
     ) -> u8 {
         #[inline(always)]
         unsafe fn push_reserved<T>(v: &mut Vec<T>, item: T) {
@@ -22216,13 +22216,13 @@ impl Heap {
             HeapObj::Array(items) => {
                 #[cfg(feature = "jit")]
                 debug_assert_eq!(self.hot_mirror[i], HotMirror::CLEAR);
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 {
                     *swept_any_array = true;
                 }
                 if *ready_arr_want > 0 && (READY_ARRAY_CAP..=8).contains(&items.capacity()) {
                     items.clear();
-                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    #[cfg(jit_native)]
                     unsafe {
                         *self.arr_mirror.get_unchecked_mut(i) = [items.as_ptr() as u64, 0];
                     }
@@ -22234,7 +22234,7 @@ impl Heap {
                     *ready_arr_want -= 1;
                     return 2;
                 }
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 unsafe {
                     *self.arr_mirror.get_unchecked_mut(i) = [0, 0];
                 }
@@ -22522,7 +22522,7 @@ impl Heap {
             HeapObj::Array(_) => {
                 #[cfg(feature = "jit")]
                 debug_assert_eq!(self.hot_mirror[i], HotMirror::CLEAR);
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 {
                     self.dirty_array_snapshots();
                     self.arr_mirror[i] = [0, 0];
@@ -23356,7 +23356,7 @@ impl Heap {
 
     /// Invalidate every emitted dense-Array raw snapshot. Saturation is an
     /// intentional one-way transition to the always-refresh state.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn dirty_array_snapshots(&mut self) {
         self.array_snapshot_epoch = self.array_snapshot_epoch.saturating_add(1);
@@ -23416,7 +23416,7 @@ impl Heap {
         let old = std::mem::replace(&mut self.objs[idx as usize], obj);
         // Replacing an Array discards the storage a compiled snapshot may
         // still name. This also covers Array -> Array replacement/ABA.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if matches!(&old, HeapObj::Array(_)) {
             self.dirty_array_snapshots();
             self.arr_mirror[idx as usize] = [0, 0];
@@ -23517,7 +23517,7 @@ impl Heap {
     pub fn bump_version(&mut self, idx: u32) {
         // Array version bumps include descriptor/structural changes that can
         // invalidate a dense raw read even when the Vec itself did not grow.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if matches!(self.objs[idx as usize], HeapObj::Array(_)) {
             self.dirty_array_snapshots();
             self.arr_mirror[idx as usize] = [0, 0];
@@ -23672,7 +23672,7 @@ impl Heap {
     /// Base pointer of the parallel version array (for the JIT inline cache). The
     /// array does not reallocate during a native region run (a region never
     /// allocates a heap object), so this stays valid for the run.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub fn versions_ptr(&self) -> *const u32 {
         self.versions.as_ptr().cast::<u32>()
@@ -23733,7 +23733,7 @@ impl Heap {
     /// alone), for the helpers compiled code calls once per `exec`:
     /// [`Self::get_mut`] is a call in a size-first build, and looks first
     /// for an array whose snapshots it must drop.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn set_regexp_last_index(&mut self, idx: u32, v: Value) {
         if let HeapObj::RegExp(re) = &mut self.objs[idx as usize] {
@@ -23747,7 +23747,7 @@ impl Heap {
         // lending it out: callers can grow/shrink/reorder/overwrite an Array
         // without any further Heap call, and a conservative false positive is
         // only one later refresh. Non-JIT builds compile this branch away.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if matches!(self.objs[idx as usize], HeapObj::Array(_)) {
             self.dirty_array_snapshots();
             self.arr_mirror[idx as usize] = [0, 0];
@@ -23785,7 +23785,7 @@ impl Heap {
     /// Clear slot `idx`'s array mirror entry without touching the store: the
     /// Array's JS length is leaving its dense store's (a virtual length), which
     /// an emitted `.length` read from the entry would miss.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn clear_arr_mirror(&mut self, idx: u32) {
         if let Some(e) = self.arr_mirror.get_mut(idx as usize) {
@@ -23797,7 +23797,7 @@ impl Heap {
     /// Settle slot `idx`'s array mirror from its live dense store (see the
     /// field). The caller has proved the store answers element reads alone:
     /// no side-table overlay, no mapped `arguments`, no virtual length.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn repair_arr_mirror(&mut self, idx: u32) {
         if let HeapObj::Array(items) = &self.objs[idx as usize] {
@@ -23819,7 +23819,7 @@ impl Heap {
     /// Returns `false` (and writes nothing) when the slot is not a dense
     /// Array or `i` is not in range — the caller then takes the ordinary
     /// bumping path (an append reallocates).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn array_store_in_place(&mut self, idx: u32, i: usize, v: Value) -> bool {
         match &mut self.objs[idx as usize] {
@@ -23956,7 +23956,7 @@ impl Heap {
 
     /// Look up a 9..=256 byte ASCII result by value. A version check rejects
     /// retired slots and the full comparison covers collisions and appends.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[inline]
     fn ascii_piece_probe(&self, bytes: &[u8]) -> Result<u32, usize> {
         let head = u64::from_le_bytes(bytes[..8].try_into().unwrap());
@@ -23976,7 +23976,7 @@ impl Heap {
         Err(slot)
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[inline]
     fn remember_ascii_piece(&mut self, slot: usize, idx: u32) -> u32 {
         let entry = (idx, self.version_of(idx));
@@ -23986,7 +23986,7 @@ impl Heap {
 
     /// Reuse a short ASCII result after computing all its bytes. This also
     /// preserves key identity for the cache used by computed property reads.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     pub(crate) fn alloc_short_ascii_result(&mut self, bytes: &[u8]) -> u32 {
         debug_assert!(bytes.is_ascii() && (2..=STR_INLINE_CAP).contains(&bytes.len()));
         if bytes.len() <= 8 {
@@ -24008,7 +24008,7 @@ impl Heap {
     }
 
     /// Share a known-ASCII match or substring by value across subjects.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     pub(crate) fn memo_ascii_piece(&mut self, src: u32, r: std::ops::Range<usize>) -> Option<u32> {
         if !(9..=256).contains(&r.len()) || self.payload_accounting_enabled() || !ascii_piece_memo_enabled() {
             return None;
@@ -24172,7 +24172,7 @@ impl Heap {
 
     /// Pack `1..=8` ASCII bytes little-endian with [`STR_MIRROR_INLINE_BIT`] set
     /// using overlapping 1/4-byte loads (no per-byte loop; Step 47G).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     fn pack_ascii_le8(bytes: &[u8]) -> u64 {
         let len = bytes.len();
@@ -24195,7 +24195,7 @@ impl Heap {
     /// Allocate and pin a `1..=8`-byte flat ASCII string whose `(packed, slot)`
     /// hash probe in `packed_ascii_slots` has already missed (avoids re-packing
     /// and re-probing in `ascii_slice_value` and `try_concat_flat_wellformed`; Step 47G).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn alloc_str_settled_packed_ascii_known(
         &mut self,
@@ -24223,7 +24223,7 @@ impl Heap {
     /// creation so `===`, `toLowerCase`/`toUpperCase`, and `charCodeAt` hit
     /// inline zero-FFI lanes on the very first use without promoting the inline
     /// SSO buffer onto the Rust heap (`mi_malloc`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn alloc_str_settled_packed_ascii(&mut self, js: JsStr) -> u32 {
         let len = js.units();
@@ -24253,7 +24253,7 @@ impl Heap {
         }
     }
 
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     #[inline]
     pub(crate) fn alloc_str_settled_packed_ascii(&mut self, js: JsStr) -> u32 {
         self.alloc_str_settled(js)
@@ -24262,7 +24262,7 @@ impl Heap {
     /// The live string [`Self::alloc_str_settled_packed_ascii`] would hand
     /// back for these one to eight ASCII bytes, if its table still holds
     /// one: the same answer, without building the `JsStr` to ask with.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     pub(crate) fn packed_ascii_probe(&self, bytes: &[u8]) -> Result<u32, (u64, usize)> {
         self.packed_ascii_word_probe(Self::pack_ascii_le8(bytes), bytes.len())
@@ -24270,7 +24270,7 @@ impl Heap {
 
     // Death and replacement clear the mirrors. Closures can also have a
     // packed word, and trailing NULs make the exact length significant.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     fn packed_ascii_word_probe(&self, packed: u64, len: usize) -> Result<u32, (u64, usize)> {
         let slot =
@@ -24293,7 +24293,7 @@ impl Heap {
     /// The live string [`Self::alloc_str_settled_packed_ascii`] would hand
     /// back for these one to eight ASCII bytes, if its table still holds
     /// one: the same answer, without building the `JsStr` to ask with.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     pub(crate) fn packed_ascii_hit(&self, bytes: &[u8]) -> Option<u32> {
         self.packed_ascii_probe(bytes).ok()
@@ -24465,7 +24465,7 @@ impl Heap {
 
     /// Materialize a packed ASCII word after a failed probe. The length
     /// includes trailing NULs. Clear the tag before reading the eighth byte.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(never)]
     pub(crate) fn alloc_packed_ascii_word(&mut self, packed: u64, len: usize, slot: usize) -> u32 {
         let bytes = (packed & !STR_MIRROR_INLINE_BIT).to_le_bytes();
@@ -24475,7 +24475,7 @@ impl Heap {
 
     /// Extend a packed ASCII prefix without allocating on a hit. The
     /// suffix's own inline tag, if present, shifts out of the word.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     fn append_packed_ascii(&mut self, prefix: u64, len: usize, suffix: u64, total: usize) -> u32 {
         debug_assert!(0 < len && len < total && total <= 8);
@@ -24489,7 +24489,7 @@ impl Heap {
     /// A guarded field append can keep growing the same accumulator even
     /// when the suffix is a whole token. Keep existing ropes intact and
     /// stop copying a flat prefix once it outgrows inline storage.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[inline(always)]
     pub(crate) fn try_concat_field_strings(&mut self, left: u32, right: u32) -> Option<u32> {
         let small_cons = small_cons_concat_enabled();
@@ -24533,7 +24533,7 @@ impl Heap {
     }
 
     // Keep the packed word probe and flat-string allocation off the rope path.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[inline(never)]
     fn concat_field_fallback(&mut self, left: u32, right: u32, small_cons: bool) -> Option<u32> {
         let limit = if small_cons { STR_INLINE_CAP } else { crate::vm::SMALL_CONCAT_FLAT_UNITS };
@@ -24560,7 +24560,7 @@ impl Heap {
     /// Extend a rope by a pinned ASCII character without falling back to
     /// the general string helper. A character run can already be a rope
     /// below the normal flat-string cutoff.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[inline(always)]
     pub(crate) fn try_concat_d3_strings(&mut self, left: u32, right: u32) -> Option<u32> {
         if right < INTERN_EMPTY && left > INTERN_PINNED_END && !self.is_flat_str_mirror(left as usize) {
@@ -24573,7 +24573,7 @@ impl Heap {
 
     /// A failed flat-string mirror check still allows a rope, an empty
     /// string, or a non-string. Only the pinned ASCII suffix is known.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[inline(always)]
     pub(crate) fn try_append_ascii_to_rope(&mut self, left: u32, right: u32) -> Option<u32> {
         debug_assert!(right < INTERN_EMPTY);
@@ -24611,14 +24611,14 @@ impl Heap {
                     INTERN_PAD2_START + (b0 - b'0') as u32 * 10 + (b1 - b'0') as u32,
                 );
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
             return Some(self.append_packed_ascii(STR_MIRROR_INLINE_BIT | u64::from(left), 1, u64::from(right), 2));
-            #[cfg(not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))))]
+            #[cfg(not(all(jit_native, not(feature = "safe-sandbox"))))]
             return Some(
                 self.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(&[b0, b1])),
             );
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
         if right < 128 {
             let i = left as usize;
             let prefix = self.upvals_mirror[i];
@@ -24676,7 +24676,7 @@ impl Heap {
                 // A small pair can start an incremental token even when
                 // neither input has been pinned for a JIT string read.
                 // The interpreter's builder path needs a fresh result.
-                #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
                 if allow_empty_identity && units <= 8 && llen != 0 && rlen != 0 && l.is_ascii() && r.is_ascii() {
                     let prefix = Self::pack_ascii_le8(l.as_bytes());
                     let suffix = Self::pack_ascii_le8(r.as_bytes());
@@ -24869,9 +24869,9 @@ impl Heap {
         }
         match &mut self.objs[res as usize] {
             HeapObj::Str(js) => {
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 let suffix_head = js.units() <= CONCAT_SUFFIX_MEMO_MAX_LEFT_UNITS;
-                #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+                #[cfg(not(jit_native))]
                 let suffix_head = false;
                 js.freeze_for_concat_memo(suffix_head);
             }
@@ -24889,7 +24889,7 @@ impl Heap {
     /// B253: serve a weakly memoized `frozen_left + one_ascii_char` result.
     /// The exact key is checked before either version lookup, so an empty or
     /// collided direct-map entry cannot make its placeholder result observable.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[inline]
     pub fn concat_suffix_memo_get(&mut self, li: u32, ri: u32) -> Option<u32> {
         if !concat_suffix_memo_enabled() || ri >= INTERN_EMPTY {
@@ -24929,7 +24929,7 @@ impl Heap {
     /// is weak: neither index is traced, and free/reuse invalidates the entry
     /// through the same two-version ABA discipline as B212. The kill switch
     /// returns before both freezing and the lazy 5KB allocation.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[inline]
     pub fn concat_suffix_memo_put(&mut self, li: u32, ri: u32, res: u32) {
         if !concat_suffix_memo_enabled()
@@ -24969,7 +24969,7 @@ impl Heap {
     /// Return `(frozen, suffix-head)` for a flat string. The native chain
     /// helper uses both facts from one heap lookup: every memo result refuses
     /// mutation, while only a B212-origin result may key B253's one-link memo.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub fn str_memo_state(&self, idx: u32) -> (bool, bool) {
         #[cfg(not(feature = "safe-sandbox"))]
@@ -24990,7 +24990,7 @@ impl Heap {
     /// growth predicates call this; non-strings answer false (their arms
     /// re-match the kind anyway). (Its one caller today is the established JIT
     /// chain helper; B253's specialized sibling reads both memo bits above.)
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub fn str_frozen(&self, idx: u32) -> bool {
         #[cfg(not(feature = "safe-sandbox"))]
@@ -25427,7 +25427,7 @@ impl Heap {
     /// a fresh, **non-frozen** `HeapObj::Str` pre-reserved to `cap_hint`, so
     /// subsequent `StrConcatChain` links can append in place without mutating
     /// the original (possibly aliased) `Cons` slot.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn alloc_concat_cons_chain_seed(
         &mut self,
         cons_idx: u32,
@@ -25572,9 +25572,9 @@ pub(crate) mod gcoracle {
 
     pub(crate) const SET_PROP: usize = 0;
     pub(crate) const SET_INDEX: usize = 1;
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) const JIT_SET_PROP: usize = 2;
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) const JIT_SET_INDEX: usize = 3;
     pub(crate) const CELL_SET: usize = 4;
     pub(crate) const PROMISE_SETTLE: usize = 5;
@@ -25807,7 +25807,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[test]
     fn array_snapshot_epoch_covers_mutation_discard_reuse_and_saturates() {
         let mut h = Heap::new();
@@ -25871,7 +25871,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn field_concat_reuses_nonleaf_slots_and_preserves_packing() {
         if !small_cons_concat_enabled() {
@@ -25919,7 +25919,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn field_concat_token_boundaries_preserve_both_inputs() {
         let mut heap = Heap::new();
@@ -25942,7 +25942,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn field_concat_distinguishes_byte_and_utf16_limits() {
         let mut heap = Heap::new();
@@ -25962,7 +25962,7 @@ mod tests {
         assert!(unchanged != ascii || matches!(heap.get(ascii), HeapObj::Str(s) if s.frozen()));
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn field_concat_preserves_utf16_seams_and_input_aliases() {
         let mut heap = Heap::new();
@@ -25989,7 +25989,7 @@ mod tests {
         assert!(empty != high || matches!(heap.get(high), HeapObj::Str(s) if s.frozen()));
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn field_concat_declines_non_strings_and_overflow() {
         let mut heap = Heap::new();
@@ -26017,7 +26017,7 @@ mod tests {
         assert_eq!(heap.try_concat_field_strings(full, unit), None);
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn d3_ascii_append_extends_short_and_long_ropes() {
         let mut heap = Heap::new();
@@ -26037,7 +26037,7 @@ mod tests {
         assert!(matches!(heap.get(next), HeapObj::Cons { left, right: 0, .. } if *left == rope));
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn packed_ascii_append_checks_length_tag_and_operand_kind() {
         let mut heap = Heap::new();
@@ -26061,7 +26061,7 @@ mod tests {
         assert_eq!(heap.try_concat_flat_wellformed(closure, 98, 256, 9, true), None);
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn short_flat_pairs_reuse_only_matching_frozen_ascii() {
         let mut heap = Heap::new();
@@ -26084,7 +26084,7 @@ mod tests {
         assert!(matches!(heap.get(joined), HeapObj::Str(s) if s.as_bytes() == "éa".as_bytes()));
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn recycled_rope_clears_the_old_packed_identity_and_traces_children() {
         let mut heap = Heap::new();
@@ -26105,7 +26105,7 @@ mod tests {
         assert!(matches!(heap.get(rope), HeapObj::Str(s) if s.as_bytes() == b"abcdef" && s.frozen()));
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn short_ascii_results_share_only_identical_live_strings() {
         let mut heap = Heap::new();
@@ -26125,7 +26125,7 @@ mod tests {
         assert_ne!(heap.alloc_short_ascii_result(same_hash), reused);
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn pretenured_ascii_pieces_reject_young_results() {
         let mut heap = Heap::new();
@@ -26145,7 +26145,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn pretenured_split_cannot_reuse_a_young_packed_string() {
         let mut heap = Heap::new();
@@ -26166,7 +26166,7 @@ mod tests {
         assert_eq!(piece(&mut heap), old);
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn repeated_packed_ascii_results_verify_contents_and_recycled_slots() {
         let mut heap = Heap::new();
@@ -26191,7 +26191,7 @@ mod tests {
         assert!(matches!(heap.get(fresh), HeapObj::Str(s) if s.frozen()));
     }
 
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     #[test]
     fn concat_suffix_memo_is_lazy_exact_weak_and_bounded_to_b212_heads() {
         let suffix_allocated = |heap: &Heap| heap.concat_suffix_memo.is_some();
@@ -26630,7 +26630,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "python", feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(feature = "python", jit_native, not(feature = "safe-sandbox")))]
     #[test]
     fn py_constructor_hint_defers_only_the_optional_seed() {
         let mut heap = Heap::new();
@@ -28846,7 +28846,7 @@ impl Drop for Heap {
             );
             let [h, m] = self.concat_memo_stats;
             eprintln!("[concatmemo] hits={h} misses={m}");
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             {
                 let [sh, sm] = self.concat_suffix_memo_stats;
                 eprintln!("[concatsuffixmemo] hits={sh} misses={sm}");
@@ -29275,7 +29275,7 @@ mod birth_payload_tests {
             (r"abc:\61", Found(0, 3)),
         ] {
             assert_eq!(plan.find_next_checked(hay.as_bytes(), 0, false), expected, "{hay}");
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             for sticky in [false, true] {
                 assert_eq!(plan.find_next_checked_slice(hay.as_bytes(), 0, sticky), expected, "{hay}");
                 assert_eq!(plan.find_next_checked_slice(hay.as_bytes(), 1, sticky), Miss, "{hay}");

@@ -253,7 +253,7 @@ env_off_switch! {
     fn module_ic_enabled() = "ZIPP_NO_MODULE_IC"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[derive(Default)]
 pub(crate) struct Es5MemoIndex {
     /// `key_id -> [(first_proto, vals_ptr, slot, is_getter)]` from live `es5_proto_memo`.
@@ -530,7 +530,7 @@ const _: () = assert!(
 /// `(heap_idx, version)` guards to re-check, and the holder slot + baked fn bits
 /// (a same-slot reassignment value guard, in case an overwrite doesn't bump the
 /// hop version).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) struct MiSuperResolved {
     pub(crate) fid: u32,
     pub(crate) hops: Vec<(u32, u32)>,
@@ -918,9 +918,9 @@ pub(crate) enum Walked {
     #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
     ChainDeepAcc {
         // Only the x86-64 JIT caches the first link for deep accessors and misses.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(jit_native)]
         first: u8,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(jit_native)]
         first_hop: u32,
         holder: u32,
         slot: u32,
@@ -929,9 +929,9 @@ pub(crate) enum Walked {
     /// stamped via `Heap::guard_version` on every hop before sampling `epoch`.
     #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
     ChainDeepMiss {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(jit_native)]
         first: u8,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(jit_native)]
         first_hop: u32,
     },
     ChainAcc {
@@ -1116,7 +1116,7 @@ impl<'p> Vm<'p> {
     /// or `SetProp` at `(func_id, ip)`: its cache's first way when that is an
     /// own or a chain accessor keyed by a real shape, with the chain still as
     /// filled and, on the chain, a plain function as the getter or setter.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_acc_lane(&self, func_id: u32, ip: usize, name: u32, set: bool) -> Option<crate::codegen::AccLane> {
         use crate::codegen::{AccLane, ACC_FIRST_DEFAULT, ACC_FIRST_HEAP, ACC_OWN};
         let site = self.ic_site(func_id, ip)?;
@@ -1218,7 +1218,7 @@ impl<'p> Vm<'p> {
     /// `(func_id, ip)` last found its key at (`SiteCell`), and whether a write
     /// proved the slot writable: Tier C's known-shape lane (`PropShapePlan`)
     /// tries that shape before its probe.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_cell_own_pair(&self, func_id: u32, ip: usize) -> Option<(u32, u32, bool)> {
         let cell = self.ic_cell(func_id, ip)?;
         let shape = cell.own_shape.get();
@@ -1238,7 +1238,7 @@ impl<'p> Vm<'p> {
     /// prototype/reproto flags across the walked levels, allowing a cached
     /// `ClassMethod`/`ClassGetter` entry from an older `class_proto_epoch` to
     /// refresh to the current epoch without rebaking a guaranteed-stale guard.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn class_chain_member_still_valid(
         &self,
         class: u32,
@@ -1274,7 +1274,7 @@ impl<'p> Vm<'p> {
     /// (`ic_get_prop` way 0) and the method memo's (`jit_method_callee_impl`),
     /// the receiver's class read from its mirror (`FID_MIRROR_CLASS`).
     /// Never returns a stale `ver` or `epoch` that would unconditionally miss.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_class_method_read(&self, func_id: u32, ip: usize) -> Option<crate::codegen::ClassReadLane> {
         let site = self.ic_site(func_id, ip)?;
         if site.n == 0 {
@@ -1351,7 +1351,7 @@ impl<'p> Vm<'p> {
     /// Polymorphic same-callee class-method ways for Tier O: harvests up to
     /// `IC_WAYS` distinct `(recv_shape, class, ver)` guards from `site.entries`
     /// that all resolve to the same `(fid, callee.bits())`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_class_method_poly(&self, func_id: u32, ip: usize) -> Option<crate::codegen::ClassPolyLane> {
         let site = self.ic_site(func_id, ip)?;
         if site.n < 2 {
@@ -1422,7 +1422,7 @@ impl<'p> Vm<'p> {
     /// `GetProp` at `(func_id, ip)`'s interpreter cache and Tier-C/OSR 32-way
     /// native shape-pair IC hold, as `(receiver shape, slot)` pairs (with
     /// `SHAPE_PAIR_ABSENT_SLOT` for proved-absent shapes). Read-only.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_own_data_ways(&self, func_id: u32, ip: usize) -> Vec<(u32, u32)> {
         const MAX_POLY_WAYS: usize = 8;
         let mut ways: Vec<(u32, u32)> = Vec::new();
@@ -1475,7 +1475,7 @@ impl<'p> Vm<'p> {
     /// site, harvested from both its interpreter IC and its direct-form native
     /// shape-pair IC (both of which only admit writable own-data non-`class_proto`
     /// slots on `SetProp` sites).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_own_writable_ways(&self, func_id: u32, ip: usize) -> Vec<(u32, u32)> {
         const MAX_POLY_WAYS: usize = 8;
         let mut ways: Vec<(u32, u32)> = Vec::new();
@@ -1517,7 +1517,7 @@ impl<'p> Vm<'p> {
     /// Tier-C compile should emit the 32-shape direct probe immediately instead
     /// of compiling an 8-way identity probe and paying a `direct-miss site gate`
     /// eviction. Monomorphic single-shape sites return `false`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_site_is_rotating_own(&self, func_id: u32, ip: usize, is_set: bool) -> bool {
         let Some(cell) = self.ic_cell(func_id, ip) else {
             return false;
@@ -1579,7 +1579,7 @@ impl<'p> Vm<'p> {
     /// observed an accessor way (`OwnAcc`, `ProtoAcc`, `ClassGetter`, or
     /// `ClassSetter`), so a first-time Tier-C compile can emit accessor arms
     /// immediately instead of taking an `accessor site gate` eviction later.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_site_has_accessor(&self, func_id: u32, ip: usize) -> bool {
         let Some(cell) = self.ic_cell(func_id, ip) else {
             return false;
@@ -1602,7 +1602,7 @@ impl<'p> Vm<'p> {
     /// (way 0 an `IcEntry::ClassGetter` of a plain user function), with the
     /// guards of `ic_class_method_read`'s lane: Tier O inlines its body.
     /// `value` is the getter. Read-only.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_class_getter_read(&self, func_id: u32, ip: usize) -> Option<crate::codegen::ClassReadLane> {
         let site = self.ic_site(func_id, ip)?;
         if site.n == 0 {
@@ -1675,7 +1675,7 @@ impl<'p> Vm<'p> {
     /// Polymorphic same-callee class-getter ways for Tier O: harvests up to
     /// `IC_WAYS` distinct `(recv_shape, class, ver)` guards from `site.entries`
     /// that all resolve to the same plain user getter `(fid, getter.bits())`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_class_getter_poly(&self, func_id: u32, ip: usize) -> Option<crate::codegen::ClassPolyLane> {
         let site = self.ic_site(func_id, ip)?;
         if site.n < 2 {
@@ -1789,7 +1789,7 @@ impl<'p> Vm<'p> {
     /// no entry and four misses is a call the region cannot make itself),
     /// so a site that only ever calls such a callee ends in the same state
     /// without the scan of its ways on every call.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn ic_note_uncached_callee(&mut self, func_id: u32, ip: usize) {
         if crate::vm::cross_builtin_fast_enabled()
@@ -1926,7 +1926,7 @@ impl<'p> Vm<'p> {
     /// recorded receiver-bits to bake per-instance inline arms (the class-keyed
     /// IC records no instances). Deduped + capped; stale entries are harmless
     /// (rebuilt-from-live + runtime-guarded). See `mi_recv`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn mi_record_recv(&mut self, func_id: u32, ip: usize, recv: Value) {
         if !recv.is_heap() {
             return;
@@ -1940,7 +1940,7 @@ impl<'p> Vm<'p> {
             set.push(bits);
         }
     }
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     fn mi_record_recv(&mut self, _func_id: u32, _ip: usize, _recv: Value) {}
 
     // ── the fill walk ──
@@ -2054,7 +2054,7 @@ pub(crate) fn own_pos_in(cache: &[std::cell::Cell<OwnSlot>], m: &ObjMap, key: &s
 }
 
 /// Outcome of a single read-only probe into `Vm::own_slot_cache`.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnSlotProbe {
     /// Own data property `(slot, writable)`.
@@ -2073,7 +2073,7 @@ impl<'p> Vm<'p> {
     /// Single-lookup read-only probe of `(sh, key)` in `own_slot_cache`:
     /// distinguishes own DATA property (`Data(slot, writable)`), proved own absence
     /// (`Miss`), and cache miss / accessor (`Unknown`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     pub(crate) fn own_slot_probe(&self, sh: u32, key: &str) -> OwnSlotProbe {
         let b = key.as_bytes();
@@ -2099,7 +2099,7 @@ impl<'p> Vm<'p> {
     /// Whether `%Object.prototype%` is a plain unchained root object that does
     /// not have `key` as an own property (so an absent own property on any
     /// default-prototype plain object resolves directly to `undefined`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn obj_proto_lacks_key(&self, key: &str) -> bool {
         let op = self.obj_proto;
@@ -2376,9 +2376,9 @@ impl<'p> Vm<'p> {
                                     };
                                 }
                                 return Walked::ChainDeepAcc {
-                                    #[cfg(target_arch = "x86_64")]
+                                    #[cfg(jit_native)]
                                     first,
-                                    #[cfg(target_arch = "x86_64")]
+                                    #[cfg(jit_native)]
                                     first_hop,
                                     holder: cur_next,
                                     slot: i as u32,
@@ -2391,9 +2391,9 @@ impl<'p> Vm<'p> {
                             Some(_) => {
                                 if self.heap.chain_epoch != 0 {
                                     return Walked::ChainDeepMiss {
-                                        #[cfg(target_arch = "x86_64")]
+                                        #[cfg(jit_native)]
                                         first,
-                                        #[cfg(target_arch = "x86_64")]
+                                        #[cfg(jit_native)]
                                         first_hop,
                                     };
                                 }
@@ -2403,9 +2403,9 @@ impl<'p> Vm<'p> {
                                 if self.obj_proto == 0 || cur_next == self.obj_proto {
                                     if self.heap.chain_epoch != 0 {
                                         return Walked::ChainDeepMiss {
-                                            #[cfg(target_arch = "x86_64")]
+                                            #[cfg(jit_native)]
                                             first,
-                                            #[cfg(target_arch = "x86_64")]
+                                            #[cfg(jit_native)]
                                             first_hop,
                                         };
                                     }
@@ -2538,12 +2538,12 @@ impl<'p> Vm<'p> {
     #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
     #[inline(always)]
     fn ic_proto_stamped(&self, idx: u32, fid: u32, first: u8, hops: &IcHops, slot: u32) -> Option<Value> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(jit_native)]
         if fid != crate::heap::FID_MIRROR_NONE {
             return None;
         }
         // Only the x86-64 JIT marks every class instance's mirror.
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(jit_native))]
         {
             let _ = fid;
             if !matches!(self.heap.get(idx), HeapObj::Object(m) if m.class.is_none()) {
@@ -2603,11 +2603,11 @@ impl<'p> Vm<'p> {
         slot: u32,
         epoch: u32,
     ) -> Option<Value> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(jit_native)]
         if fid != crate::heap::FID_MIRROR_NONE {
             return None;
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(jit_native))]
         {
             let _ = fid;
             if !matches!(self.heap.get(idx), HeapObj::Object(m) if m.class.is_none()) {
@@ -2702,17 +2702,13 @@ impl<'p> Vm<'p> {
     /// safe-sandbox builds are interpreter-only by construction.
     #[inline]
     fn interp_own_resolve_vm_is_interpreter(&self) -> bool {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             // A Python program's runtime stays interpreted and builds no
             // native property plans from this training (`codegen::py`).
             !self.jit_enabled || self.jit.runtime_interpreted()
         }
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
-        {
-            !self.jit_enabled
-        }
-        #[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        #[cfg(not(jit_native))]
         {
             true
         }
@@ -3176,7 +3172,7 @@ impl<'p> Vm<'p> {
     /// `ctx` (compiled code, whose running callee is not the top frame's):
     /// what [`Self::ic_private_get_tail`] checks against the top frame. For the
     /// x86-64 JIT's region private reads.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn ic_private_way0(&self, func_id: u32, ip: usize, ctx: Value) -> Option<(u64, u32, u32)> {
         let Some(IcEntry::Private { head, brand, id, pos }) =
@@ -3191,7 +3187,7 @@ impl<'p> Vm<'p> {
     /// (`IcEntry::Private`, not an add), whatever callee filled it: what the
     /// private-field lane planner bakes (`Vm::build_priv_lane_plan`, which
     /// makes the brand sound by its declaration's evaluation count).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(crate) fn ic_private_field_way0_plan(&self, func_id: u32, ip: usize) -> Option<(u64, u32, u32)> {
         let site = self.ic_cell(func_id, ip)?.site_ref()?;
         if site.n == 0 {
@@ -3209,7 +3205,7 @@ impl<'p> Vm<'p> {
     /// for compiled code, whose running callee is not the top frame's. A
     /// compiled `this.#m` read only ever tried the field way, so every one
     /// resolved the method again and refilled this way.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn ic_private_method_way0(&self, func_id: u32, ip: usize, ctx: Value, idx: u32) -> Option<Value> {
         let Some(IcEntry::PrivateMethod {
@@ -4278,7 +4274,7 @@ impl<'p> Vm<'p> {
                         recv_shape,
                     },
                 );
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 if recv_shape != crate::shape::DICT {
                     if let Some(crate::bytecode::Instr::GetProp { name, .. }) =
                         self.func(func_id as usize).code.get(ip).copied()
@@ -6428,7 +6424,7 @@ impl<'p> Vm<'p> {
     /// remains valid, but `m.val_at(slot)` is read on every call. Delete,
     /// defineProperty/accessor transitions, dictionary mode, proxies/exotics,
     /// namespaces and realm-global objects all miss without effects.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_call_method_own_data_cached(
         &self,
         func_id: u32,
@@ -6554,7 +6550,7 @@ impl<'p> Vm<'p> {
     /// Whether `recv` still passes the guards of a class-method way the
     /// class-method lane's memo copied (`ic_class_method_guards`): the
     /// cache's own `ClassMethod` hit, receiver checks included.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn ic_class_method_guards_hold(&self, recv: Value, shape: u32, class: u32, ver: u32, epoch: u32) -> bool {
         let Some((_idx, m)) = self.ic_recv_map(recv) else {
@@ -6572,7 +6568,7 @@ impl<'p> Vm<'p> {
     /// Inlined into its one caller: returned through memory, the four words
     /// were stored one by one and read back with a 16-byte load that
     /// store-to-load forwarding cannot serve.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     pub(crate) fn ic_class_method_guards(
         &self,
@@ -6603,7 +6599,7 @@ impl<'p> Vm<'p> {
     /// `CallMethod` site's cache holds, when every way is one
     /// (`ic_site_only_class_or_proto_methods`); the emitted lane bakes an arm
     /// per id and revalidates it per call. Read-only, as `ic_call_mono`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_method_lane_fids(&self, func_id: u32, ip: usize) -> Vec<u32> {
         let Some(site) = self.ic_site(func_id, ip) else {
             return Vec::new();
@@ -6664,7 +6660,7 @@ impl<'p> Vm<'p> {
     /// holds, when it holds at least one way and every way is a class getter
     /// (`IcEntry::ClassGetter`); the emitted getter lane bakes an arm per id
     /// and revalidates it per read. Read-only, as `ic_class_method_fids`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_class_getter_fids(&self, func_id: u32, ip: usize) -> Vec<u32> {
         let Some(site) = self.ic_site(func_id, ip) else {
             return Vec::new();
@@ -6692,7 +6688,7 @@ impl<'p> Vm<'p> {
     /// class and the prototype epoch are where the way was filled -- the
     /// cache's own `ClassGetter` hit (`ic_get_acc_tail`). For the getter
     /// lane's memo (`Vm::jit_getter_callee_impl`). Read-only.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_class_getter_guards(
         &self,
         func_id: u32,
@@ -6728,7 +6724,7 @@ impl<'p> Vm<'p> {
     /// Whether the site's cache holds at least one way and every way is a
     /// class method or a non-miss inherited prototype method (a profitability
     /// signal: nothing is trusted from it).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_site_only_class_or_proto_methods(&self, func_id: u32, ip: usize) -> bool {
         self.ic_site(func_id, ip).is_some_and(|site| {
             site.n > 0
@@ -6749,7 +6745,7 @@ impl<'p> Vm<'p> {
     /// mode prototype holders (every hop is `VERSION_GUARD`-marked, so
     /// `holder_slot_addr` remains live and unmoved while `chain_epoch` stands
     /// still). Read-only.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_proto_method_read(
         &self,
         func_id: u32,
@@ -6915,7 +6911,7 @@ impl<'p> Vm<'p> {
     /// Pre-indexed snapshot of live `es5_proto_memo` entries for a single
     /// Tier-O compile (`key_id -> ...`), built once from `es5_proto_memo_occupied`
     /// so caller + callee ES5 prototype harvesting is O(1) per site.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(crate) fn build_es5_memo_index(&self) -> Es5MemoIndex {
         let mut idx = Es5MemoIndex::default();
         if self.es5_proto_memo_occupied.is_empty()
@@ -6945,7 +6941,7 @@ impl<'p> Vm<'p> {
     /// Harvest a polymorphic ES5 prototype getter, method, or inherited data
     /// lane for `(func_id, ip)` from `SiteIc` and `Es5MemoIndex`.
     /// `kind`: `0` = `GetProp` getter, `1` = `CallMethod` method, `2` = `GetProp` data.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(crate) fn ic_proto_poly(
         &self,
         func_id: u32,
@@ -7186,7 +7182,7 @@ impl<'p> Vm<'p> {
     /// for an empty / polymorphic / disabled site — the planner then declines to
     /// inline this call (it keeps the per-call helper). Performs NO fill and NO
     /// side effect (unlike `ic_call`), so it's safe to call at compile time.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_call_mono(&self, func_id: u32, ip: usize) -> Option<(u64, u32, u32, u32)> {
         let site = self.ic_site(func_id, ip)?;
         if site.n != 1 {
@@ -7210,7 +7206,7 @@ impl<'p> Vm<'p> {
     /// signal for planting Tier C's fully dynamic cross-call prefix; generated
     /// code never trusts the witness and the helper re-resolves the live callee
     /// Value on every invocation.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_call_same_proto(
         &self,
         func_id: u32,
@@ -7247,7 +7243,7 @@ impl<'p> Vm<'p> {
     /// emitted guard re-checks the live callee's proto on every call. A full
     /// site's latest fill is the way before its round-robin cursor (which a
     /// probation visit also advances: a heuristic, never a proof).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_call_latest(&self, func_id: u32, ip: usize) -> Option<(u64, u32, u32, u32)> {
         let site = self.ic_site(func_id, ip)?;
         if site.n < 2 {
@@ -7283,7 +7279,7 @@ impl<'p> Vm<'p> {
     /// profitability signal. A later replacement with any of those values is
     /// still correct: the live helper declines before effects and the ordinary
     /// call path runs unchanged.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_call_poly_fids(
         &self,
         func_id: u32,
@@ -7326,7 +7322,7 @@ impl<'p> Vm<'p> {
     /// inline plans: equal function ids are not equal JS function identities.
     /// `None` if no such way exists yet (unfilled site, or a different entry
     /// kind/class). Performs no fill / side effect.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_class_method_target(
         &self,
         func_id: u32,
@@ -7355,7 +7351,7 @@ impl<'p> Vm<'p> {
     /// Whether a `Class*` way filled against `class` at (`ver`, `epoch`) would
     /// still validate now. The JIT planners bake a way's member only when it
     /// does, and guard the arm on the current `class_proto_epoch`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn ic_class_way_live(&self, class: u32, ver: u32, epoch: u32) -> bool {
         self.heap.version_of(class) == ver && self.class_proto_epoch == epoch
@@ -7367,7 +7363,7 @@ impl<'p> Vm<'p> {
     /// guards the receiver's identity/version and `class_proto_epoch`, which
     /// together match the interpreter's `ClassGetter` hit. `None` if no such
     /// way / not a plain user fn.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_class_getter_fid(&self, func_id: u32, ip: usize, class: u32) -> Option<u32> {
         let site = self.ic_site(func_id, ip)?;
         for e in &site.entries[..site.n as usize] {
@@ -7390,7 +7386,7 @@ impl<'p> Vm<'p> {
     /// Read-only: the trivial class SETTER `fid` for a `SetProp` site whose
     /// receiver belongs to `class` (Stage 5), from a filled `ClassSetter` IC way
     /// that still validates.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_class_setter_fid(&self, func_id: u32, ip: usize, class: u32) -> Option<u32> {
         let site = self.ic_site(func_id, ip)?;
         for e in &site.entries[..site.n as usize] {
@@ -7418,7 +7414,7 @@ impl<'p> Vm<'p> {
     /// `setPrototypeOf` / method reassignment on the chain bumps one). `None` if
     /// no usable way (unfilled / chain mutated / accessor / not a plain fn).
     /// Performs no fill / side effect. Mirrors `ic_super_method`'s hit validation.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_super_method_baked(
         &self,
         func_id: u32,
@@ -7477,7 +7473,7 @@ impl<'p> Vm<'p> {
     /// Everything else transfers verbatim: the hop version guards catch
     /// `setPrototypeOf` and a holder realloc, and `mi_class_epoch` catches a
     /// re-executed class declaration.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_super_getter_baked(
         &self,
         func_id: u32,
@@ -7543,7 +7539,7 @@ impl<'p> Vm<'p> {
     /// swap of the setter half (`defineProperty` with a new `set`, keeping
     /// `get`) does NOT move the buffer — and is caught by the VALUE compare,
     /// which is the whole point of the re-check.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ic_super_setter_baked(
         &self,
         func_id: u32,

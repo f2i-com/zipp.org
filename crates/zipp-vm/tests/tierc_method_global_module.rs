@@ -2,7 +2,7 @@
 //! module functions through the shared immutable-code boundary, while ordinary
 //! eval and `Function` constructor bodies remain excluded.
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const CHILD_ENV: &str = "ZIPP_METHOD_GLOBAL_MODULE_CHILD";
 

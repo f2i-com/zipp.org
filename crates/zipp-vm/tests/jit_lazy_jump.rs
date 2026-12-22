@@ -2,7 +2,7 @@
 //! first lazy `finally` on the way with the jump completion the interpreter
 //! deposits, on from its `EndFinally`, and over to the frame's routing once a
 //! pushed bracket comes next. Every route, hot, against Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED_ROUTES: &str = r####"17033 399 843000
 6:6:6 91 31530 34830 1 1 157

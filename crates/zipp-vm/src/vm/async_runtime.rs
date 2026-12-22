@@ -105,7 +105,7 @@ mod asyncstats {
     static JOB_WINDOW_CALLS: AtomicU64 = AtomicU64::new(0);
 
     /// One reaction job run over the shared job window (`run_job_windowed`).
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     #[inline]
     pub(super) fn job_window_call() {
         if enabled() {
@@ -216,7 +216,7 @@ env_off_switch! {
 env_off_switch! {
     /// `ZIPP_NO_JOB_WINDOW=1` runs every reaction job through `run_current_microtask`
     /// again (see `Vm::run_job_windowed`). The two sides of a one-binary A/B.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn job_window_enabled() = "ZIPP_NO_JOB_WINDOW"
 }
@@ -229,7 +229,7 @@ env_off_switch! {
 /// PGO build (its training runs no job window) did with two `rep movsq`, a
 /// sixth of a promise chain's drain.
 #[derive(Clone, Copy)]
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(jit_native), allow(dead_code))]
 struct JobWindow {
     callee: Value,
     native: Option<super::misc_methods::NativeCb>,
@@ -539,7 +539,7 @@ impl<'p> Vm<'p> {
             callee: gen_callee,
         });
         let outcome = {
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if args_obj == u32::MAX
                 && self.jit_enabled
                 && self.jit_recurse_depth == 0
@@ -611,7 +611,7 @@ impl<'p> Vm<'p> {
             } else {
                 self.run_loop(stop)
             }
-            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            #[cfg(not(jit_native))]
             self.run_loop(stop)
         };
         if let Some((_v, genstart_ip)) = self.pending_yield.take() {
@@ -889,7 +889,7 @@ impl<'p> Vm<'p> {
                         resume_ip + 1
                     };
                     self.frames[stop].ip = ip;
-                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    #[cfg(jit_native)]
                     if self.jit_enabled
                         && self.jit_recurse_depth == 0
                         && !self.jit.metered()
@@ -954,7 +954,7 @@ impl<'p> Vm<'p> {
                     } else {
                         self.run_loop(stop)
                     }
-                    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+                    #[cfg(not(jit_native))]
                     self.run_loop(stop)
                 }
                 GenResumeMode::Throw(e) => {
@@ -1073,7 +1073,7 @@ impl<'p> Vm<'p> {
     /// already-pushed generator frame (`base`), compiling it once its resume
     /// count reaches the Tier-C threshold. Returns `None` if not compiled or
     /// ineligible, leaving the caller to execute `self.run_loop(stop)`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn try_run_gen_jit(
         &mut self,
         func_id: u32,
@@ -1215,11 +1215,11 @@ impl<'p> Vm<'p> {
                 }
                 let needed = new_base + reg_count;
                 let cap_ok = needed <= self.regs.capacity() && {
-                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    #[cfg(jit_native)]
                     {
                         self.reg_capacity == 0 || needed <= self.reg_capacity
                     }
-                    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+                    #[cfg(not(jit_native))]
                     {
                         true
                     }
@@ -4628,7 +4628,7 @@ impl<'p> Vm<'p> {
         let mut window: Option<JobWindow> = None;
         // The callback of the last reaction job the window path looked at.
         let mut last_callback = 0u64;
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         let mut numeric = None;
         let root_jobs = crate::vm::microtask_root_enabled();
         while let Some(t) = self.microtasks.pop_front() {
@@ -4639,7 +4639,7 @@ impl<'p> Vm<'p> {
             // and charges the callback at its normal FIFO turn. It produces
             // only a number or Boolean. Neither it nor settling that primitive
             // can re-enter JS or collect, so this job needs no temporary root.
-            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            #[cfg(not(jit_native))]
             if let Microtask::Reaction { callback, arg, dependent, finally: false, .. } = t {
                 if let Some(value) = self.try_unary_numeric_callback(callback, arg, &mut numeric) {
                     debug_assert!(!value.is_heap());
@@ -4649,7 +4649,7 @@ impl<'p> Vm<'p> {
                 }
             }
             // Ordinary jobs can run guest code. Do not carry a plan across them.
-            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            #[cfg(not(jit_native))]
             { numeric = None; }
             // A nested drain must keep the suspended job's dependent
             // promise and resolver functions reachable throughout.
@@ -4689,7 +4689,7 @@ impl<'p> Vm<'p> {
         window: &mut Option<JobWindow>,
         last: &mut u64,
     ) -> bool {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             let Some(&Microtask::Reaction {
                 callback,
@@ -4748,7 +4748,7 @@ impl<'p> Vm<'p> {
             }
             true
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         {
             let _ = (window, last);
             false

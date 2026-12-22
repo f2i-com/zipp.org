@@ -1270,7 +1270,7 @@ impl<'p> Vm<'p> {
             if v.bits() == stop.bits() {
                 return Ok(out_val);
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             let was_live = self.heap.arr_mirror_live(out_idx);
             if v.is_heap() {
                 self.heap.write_barrier_val(out_idx, v);
@@ -1278,7 +1278,7 @@ impl<'p> Vm<'p> {
             if let HeapObj::Array(items) = self.heap.get_mut(out_idx) {
                 items.push(v);
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if was_live {
                 self.heap.repair_arr_mirror(out_idx);
             }

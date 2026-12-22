@@ -1,7 +1,7 @@
 //! `<`, `<=`, `>`, `>=` in compiled code: two strings answer there, whatever
 //! their contents (ropes, surrogates, astral characters), and everything else
 //! keeps its coercions, in order, through the interpreter. Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"true,true,false,false,lt,-1,3
 false,false,true,true,gt,1,0

@@ -76,7 +76,7 @@ pub(crate) mod interp_stats {
     }
 
     // The only region runner is the x86-64 JIT's.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn bump_region(func_id: u32, entry_ip: u32, resume_ip: u32) {
         let mut guard = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
         *guard
@@ -140,7 +140,7 @@ const ARGS_ON_STACK: usize = 8;
 env_off_switch! {
     /// `ZIPP_NO_JIT_SHARED_CONSTS=1`: compiled code embeds a fresh string per
     /// literal, as before `Vm::jit_const_str_bits` took the shared one.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_shared_const_strs_enabled() = "ZIPP_NO_JIT_SHARED_CONSTS"
 }
 
@@ -999,7 +999,7 @@ impl<'p> Vm<'p> {
             // because the per-call native depth counter resets each return and
             // interpreter frames never reach MAX_FRAMES. Staying interpreted in
             // that subtree lets frames accumulate monotonically â†’ RangeError.
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if !LITE
                 && ip == 0
                 && self.jit_enabled
@@ -1054,30 +1054,7 @@ impl<'p> Vm<'p> {
             // deliberately call-free, so it needs neither the x86 self-call
             // depth guard nor heap/global helper plans: a guard miss simply
             // reports this instruction and the unchanged interpreter resumes.
-            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
-            if !LITE
-                && ip == 0
-                && self.jit_enabled
-                && self.jit_func_eligible(func_id)
-                && self.jit.fn_state(func_id) != crate::codegen::FN_DEAD
-                && !running.is_generator
-                && !running.is_async
-                && !matches!(running.code.first(), Some(Instr::LazyCompile))
-            {
-                if let Some((result, bail)) = self.try_run_jit(func_id, base) {
-                    if bail == crate::codegen::NO_BAIL {
-                        if self.pop_frame_with(result, stop_depth) {
-                            return Ok(result);
-                        }
-                        continue;
-                    }
-                    ip = bail as usize;
-                } else if self.jit.record_and_should_compile(func_id) {
-                    let proto: *const crate::bytecode::FuncProto = self.func(func_id as usize);
-                    // SAFETY: program bytecode is immutable for the VM's life.
-                    self.jit.compile(func_id, unsafe { &*proto });
-                }
-            }
+            
 
             // A simple function runs in the lite loop (`vm/lite.rs`), and so
             // do the simple frames it calls or returns to; it hands back what
@@ -1921,7 +1898,7 @@ impl<'p> Vm<'p> {
                         // variant): its GC safe point. With the JIT on, a
                         // back-edge also feeds the OSR tier, so the `Jump` arm
                         // takes it.
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         if !LITE && self.jit_enabled {
                             ip += 1;
                             continue;
@@ -2076,7 +2053,7 @@ impl<'p> Vm<'p> {
                             self.set(base, reg, r);
                             self.globals[idx as usize] = r;
                             // The backward `Jump` at `ip + 3`, as `FuseAddIntJump`'s.
-                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            #[cfg(jit_native)]
                             if !LITE && self.jit_enabled {
                                 ip += 3;
                                 continue;
@@ -2368,14 +2345,14 @@ impl<'p> Vm<'p> {
                         argc,
                     } => {
                         let cv = self.get(base, callee);
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         if self.jit_enabled {
                             self.note_new_site(ip, cv);
                         }
                         // A body that only stores: the finished instance.
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         let stored = self.new_stored(cv, base, arg_base, argc);
-                        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+                        #[cfg(not(jit_native))]
                         let stored: Option<Value> = None;
                         if let Some(v) = stored {
                             self.set(base, dst, v);
@@ -2531,7 +2508,7 @@ impl<'p> Vm<'p> {
                             // native code returns the ip to resume at (a clean loop
                             // exit or a guard bail). Gated like the function JIT:
                             // enabled, and not inside a native self-recursion.
-                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            #[cfg(jit_native)]
                             if !LITE
                                 && self.jit_enabled
                                 && self.jit_recurse_depth == 0
@@ -3063,7 +3040,7 @@ impl<'p> Vm<'p> {
                             continue;
                         }
                         let r = self.get_index(o, k)?;
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         if o.is_heap() && k.is_heap() && self.jit_enabled {
                             self.record_keyed_get_ic(func_id, ip as u32, o, k);
                         }
@@ -3160,7 +3137,7 @@ impl<'p> Vm<'p> {
                         }
                         let strict = self.func(func_id as usize).is_strict;
                         self.set_index(o, k, v, strict)?;
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         if o.is_heap() && k.is_heap() && self.jit_enabled {
                             self.record_keyed_set_ic(func_id, ip as u32, o, k);
                         }
@@ -3538,7 +3515,7 @@ impl<'p> Vm<'p> {
                         if let Some((fid, closure)) = plain {
                             let p = self.func(fid as usize);
                             if !p.is_generator && !p.is_async {
-                                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                                #[cfg(jit_native)]
                                 if self.jit_enabled && crate::codegen::cwt_leaf_enabled() {
                                     let _ = self.ic_call(func_id, ip, callee_v);
                                 }
@@ -3630,7 +3607,7 @@ impl<'p> Vm<'p> {
                             // receiver for a plain call. Keep the interpreted
                             // caller live while its compiled callee runs over
                             // a rooted register window, as JIT calls do.
-                            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
                             if !LITE
                                 && !STEP_HOOK
                                 && call.desc & (LEAN_DESC_OK | LEAN_DESC_SLOPPY) == LEAN_DESC_OK
@@ -4513,9 +4490,9 @@ impl<'p> Vm<'p> {
     }
 
     /// Bundle the win64 heap-helper addresses the JIT codegen needs (region path
-    /// and Tier C whole-function path). All entries are fixed `extern "win64" fn`
+    /// and Tier C whole-function path). All entries are fixed `extern "efiapi" fn`
     /// addresses — independent of `self` — so this is a pure constructor.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_math_imul_data_slot(&self, receiver_idx: u32) -> Option<(Value, u64, u32)> {
         let HeapObj::Object(map) = self.heap.get(receiver_idx) else {
             return None;
@@ -4534,7 +4511,7 @@ impl<'p> Vm<'p> {
     /// what `jit_math_imul_guard` bakes, for a guard that runs on every region
     /// entry. Rebuilding the whole guard there looked up every `Math` method, a
     /// fifth of `numbers-format-parse`, whose `fnv` enters its loop per string.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_math_imul_live(&self) -> Option<(u64, u64)> {
         let receiver_idx = self.builtin_ns_slots[0];
         if receiver_idx == u32::MAX {
@@ -4544,7 +4521,7 @@ impl<'p> Vm<'p> {
         Some((Value::heap(receiver_idx).bits(), callee.bits()))
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_math_imul_guard(&self) -> Option<crate::codegen::MathIntrinsicGuard> {
         // The generated Math.imul path can replace its per-call Rust identity
         // helper with local comparisons. In addition to the captured reference
@@ -4602,7 +4579,7 @@ impl<'p> Vm<'p> {
             })
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_heap_helper_addrs(&self) -> crate::codegen::HeapHelperAddrs {
         let math_imul_guard = self.jit_math_imul_guard();
         let (str_proto_ver, str_proto_slot_ptrs) = {
@@ -4875,17 +4852,7 @@ impl<'p> Vm<'p> {
     }
 
     /// Run the guarded ARM64 whole-function baseline over this frame window.
-    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
-    pub(crate) fn try_run_jit(&mut self, func_id: u32, base: usize) -> Option<(Value, u32)> {
-        let jitfn = self.jit.get(func_id)? as *const crate::codegen::JitFn;
-        let regs_ptr = unsafe { self.regs.as_mut_ptr().add(base) } as *mut u64;
-        let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
-        // SAFETY: the accepted ARM64 subset makes no calls or allocations, so
-        // the register Vec cannot move while its raw window is live.
-        let (bits, bail) = unsafe { (*jitfn).run(regs_ptr, vm_ptr) };
-        self.jit.note_bail(func_id, bail);
-        Some((Value::from_bits(bits), bail))
-    }
+    
 
     /// If `func_id` has compiled native code, run it over the register window
     /// at `base` and return `(result_bits_as_Value, bail_ip)`. `None` if there
@@ -4894,7 +4861,7 @@ impl<'p> Vm<'p> {
     /// The native code reads/writes `self.regs[base..]` directly via a raw
     /// pointer taken here and used ONLY for the duration of the call â€” nothing
     /// in between can resize `self.regs` (the JIT subset issues no calls/allocs).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn try_run_jit(&mut self, func_id: u32, base: usize) -> Option<(Value, u32)> {
         // ── global-route revalidation ── the compile-time `globals_ok` scan below
         // proved every global this body touches directly was a live, plain, writable
@@ -5013,7 +4980,7 @@ impl<'p> Vm<'p> {
     /// are the ones its handler ops work on, and both operand caches start
     /// empty at a loop head. `None` keeps interpreting; otherwise
     /// `(result, bail)` as `try_run_jit` returns it.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(never)]
     pub(crate) fn try_run_tierc_osr(&mut self, func_id: u32, head: u32, base: usize) -> Option<(Value, u32)> {
         let has_head = |vm: &Self| vm.jit.get(func_id).is_some_and(|f| f.osr_head(head));
@@ -5092,11 +5059,11 @@ impl<'p> Vm<'p> {
             self.enter_tierc_activation(active_closure, active_callee, false, upvals_raw)?;
         // SAFETY: `_rdtsc` has no preconditions on x86-64; the run is as
         // `try_run_jit`'s, and `head` is one of the body's heads.
-        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let t0 = crate::codegen::cycle_stamp();
         let route = self.route_run_begin();
         let (bits, bail) = unsafe { (*jitfn).run_at(regs_ptr, vm_ptr, head) };
         self.route_run_end(route);
-        let ticks = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+        let ticks = crate::codegen::cycle_stamp().wrapping_sub(t0);
         self.leave_tierc_activation(activation_token);
         if bail != crate::codegen::NO_BAIL
             && self.jit.tierc_osr_note_bail(func_id, ticks < crate::codegen::TIERC_OSR_SHORT_CYCLES)
@@ -5117,12 +5084,12 @@ impl<'p> Vm<'p> {
     /// function mem path to embed their bits as immediates), returning a
     /// `const-index → interned bits` map. Each interned Value is rooted for the
     /// VM's life in `jit_const_strings` (compiled code isn't GC-traced).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_build_const_strs(&mut self, func_id: u32) -> rustc_hash::FxHashMap<u32, u64> {
         self.jit_const_strs_in(func_id, &self.func(func_id as usize).code)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_const_strs_in(
         &mut self,
         func_id: u32,
@@ -5152,7 +5119,7 @@ impl<'p> Vm<'p> {
     /// code isn't traced by the GC), and frozen either way: every run of that
     /// code loads this one string, so `let out = "seed"; … out += x` must
     /// start a buffer of its own rather than grow it.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_const_str_bits(&mut self, func_id: u32, idx: u32) -> u64 {
         let v = if jit_shared_const_strs_enabled() {
             self.resolve_const_slot(func_id, idx)
@@ -5175,7 +5142,7 @@ impl<'p> Vm<'p> {
     /// `self.globals` directly (the latter via a base pointer it fetches in its
     /// prologue). The numeric region issues NO calls that push frames or grow
     /// `self.regs`/`self.globals`, so the raw pointers stay valid for the call.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn try_run_osr(
         &mut self,
         func_id: u32,
@@ -5292,7 +5259,10 @@ impl<'p> Vm<'p> {
                 crate::vm::prof::Phase::Jit
             });
             unsafe {
-                let f: extern "win64" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
+                #[cfg(target_arch = "aarch64")]
+let f = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry as usize, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
+#[cfg(not(target_arch = "aarch64"))]
+let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                     std::mem::transmute(entry);
                 let mut resume: u32 = crate::codegen::NO_BAIL;
                 let route = self.route_run_begin();
@@ -6231,7 +6201,7 @@ impl<'p> Vm<'p> {
         // again: the literal may have been promoted since this line.
         self.heap.write_barrier(aidx);
         if spread {
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if vv.is_heap() && crate::vm::spread_array_fast_enabled() {
                 let sidx = vv.heap_index();
                 // Pushes invalidate the array mirror. The backing array can
@@ -6581,7 +6551,7 @@ impl<'p> Vm<'p> {
     /// without this, `new.target` reads `undefined` for every arrow.
     #[inline]
     pub(crate) fn frame_new_target(&self) -> Value {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if let Some(top) = self.active_derived_ctor() {
             return top.new_target;
         }
@@ -6897,7 +6867,7 @@ impl<'p> Vm<'p> {
     /// parent works on the same instance and lifts the mark for itself.
     fn super_this_bound(&self, this: Value) -> bool {
         // (A body with an arrow or an `eval` never runs without a frame.)
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if let Some(top) = self.active_derived_ctor() {
             return top.super_done != 0;
         }
@@ -6922,7 +6892,7 @@ impl<'p> Vm<'p> {
     #[cold]
     #[inline(never)]
     fn super_ctor_threw(&mut self, this: Value) {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.active_derived_ctor().is_some_and(|top| top.this_tdz_skipped != 0) {
             return;
         }
@@ -7002,13 +6972,13 @@ impl<'p> Vm<'p> {
         // constructor, so checking it before `is_constructor` skips the
         // generic constructor test on every class `super()` chain; any
         // non-class or declined parent falls through with zero side effects.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let direct = if bound {
             None
         } else {
             self.super_parent_direct(parent, this, base, ip, arg_base, argc, nt)
         };
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         let direct: Option<Result<Value, Thrown>> = None;
         // super() PRODUCES `this`; completion rebinds reg 0 (return-override),
         // lifts the this-TDZ and runs this class's deferred field initializers.
@@ -7728,7 +7698,7 @@ impl<'p> Vm<'p> {
     /// `false` whenever this is `true`.
     #[inline(always)]
     fn regs_fit_now(&self, needed: usize) -> bool {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.reg_capacity_pub() != 0 && needed > self.reg_capacity_pub() {
             return false;
         }
@@ -7853,7 +7823,7 @@ env_off_switch! {
     /// `ZIPP_NO_DIRECT_MATH_GUARD=1`: compiled `Math.imul` keeps its per-call
     /// identity helper (`Vm::jit_math_imul_guard` answers `None`). Asked once:
     /// the guard is built for every compile and every typed lane.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn direct_math_guard_enabled() = "ZIPP_NO_DIRECT_MATH_GUARD"
 }
 

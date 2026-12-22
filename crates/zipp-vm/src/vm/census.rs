@@ -134,7 +134,7 @@ impl<'p> Vm<'p> {
         put("ic.own_slot_cache_bytes", size_of_val(&*self.own_slot_cache));
         put("ic.keyed_slot_memo_bytes", size_of_val(&*self.keyed_slot_memo));
         put("ic.private_memo_bytes", size_of_val(&*self.private_memo));
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         put("ic.mi_cache_bytes", self.mi_cache.capacity() * size_of::<i32>());
         let probe_bytes: usize = self.in_probe_sites.iter().flatten().map(|t| size_of_val(&**t)).sum();
         put("ic.in_probe_site_bytes", probe_bytes + self.in_probe_sites.capacity() * size_of::<Option<Box<[u32]>>>());
@@ -150,7 +150,7 @@ impl<'p> Vm<'p> {
         put("frames.capacity", self.frames.capacity());
         put("frames.bytes", self.frames.capacity() * size_of::<Frame>());
         // The register file's high-water mark is tracked for the JIT only.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             put("regs.high_water", self.regs_hw);
             put("regs.high_water_bytes", self.regs_hw * size_of::<Value>());
@@ -172,7 +172,7 @@ impl<'p> Vm<'p> {
         }
 
         // The JIT's machine code and its own caches.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         for (key, value) in self.jit.census() {
             out.push((format!("jit.{key}"), value));
         }

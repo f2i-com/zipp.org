@@ -1,7 +1,7 @@
 //! Tier O inlines callees whose branches the call's arguments decide
 //! (default parameters, === undefined of a Number), and calls the rest,
 //! against Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"21685694/13970026 224 x20NaN NaN 1 1 -1 s 13748700"####;
 

@@ -1026,7 +1026,7 @@ remain recoverable.
   than bypassing the host helper's counters.
 - The engine is interpreter-only here and selects zipp-vm's `safe-sandbox`
   profile, which rejects unsafe Rust in the VM and its regex engine at compile
-  time. The x86-64 and ARM64 JIT tiers emit native machine code and are excluded;
+  time. The JIT tiers emit native machine code and are excluded;
   js-sys's optional `unsafe-eval` constructors are disabled as well.
 - Build from this directory (or the repository root) so the checked-in Cargo
   configuration links a 1 GiB maximum on the exported WebAssembly memory, above

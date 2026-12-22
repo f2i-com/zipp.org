@@ -1205,9 +1205,9 @@ pub(crate) struct ProtoTable {
     vals: Vec<crate::value::Value>,
     /// `vals`'s base and length, for compiled code to store an instance's
     /// entry (`emit_new_lane`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) raw: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) raw_len: u64,
     /// Entries in `vals`.
     pub(crate) count: usize,
@@ -1231,7 +1231,7 @@ pub(crate) struct ProtoTable {
     /// `k >> 10`, bit `(k >> 4) & 63`). Sized whenever `vals` grows so JIT
     /// `emit_new_instance` can set bits directly via `bloom_raw`.
     bloom: Vec<u64>,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) bloom_raw: u64,
 }
 
@@ -1329,7 +1329,7 @@ impl ProtoTable {
             if want_bloom > self.bloom.len() {
                 self.bloom.resize(want_bloom, 0);
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             {
                 self.raw = self.vals.as_ptr() as u64;
                 self.raw_len = self.vals.len() as u64;

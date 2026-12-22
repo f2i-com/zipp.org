@@ -22,13 +22,13 @@ env_off_switch! {
     /// deopt edges now COMPLETE through the interpreter-equivalent slow path
     /// (`jit_method_builtin_fallback`'s general tail; `call_value` for the
     /// arrow rebinding), so the replay hazard those edges carried is gone.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_closure_make_enabled() = "ZIPP_NO_TIERC_CLOSURE_MAKE"
 }
 
 /// The verified execution context for one creation site.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 struct MakeSite {
     /// Heap index of the exact active callable (Func or Closure).
@@ -44,7 +44,7 @@ struct MakeSite {
 
 /// Validate the window pointer and the activation identity for `caller`.
 /// Read-only; every failure is safe to replay.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn make_site_preflight(
     vm: &Vm<'_>,
@@ -91,7 +91,7 @@ fn make_site_preflight(
     })
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl Vm<'_> {
     /// The callee of the Tier C activation running function `fid`, if one
     /// is (the identity `make_site_preflight` checks).
@@ -112,7 +112,7 @@ impl Vm<'_> {
 /// Resolve upvalues into a fixed stack buffer when `n <= READY_CLOSURE_UPVALS`
 /// so `jit_make_closure` / `jit_region_make_fn` avoid `take_upval_buf` and
 /// prime `Heap::ready_closures` on refill.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn resolve_upvalues_small(
     vm: &Vm<'_>,
@@ -158,7 +158,7 @@ fn resolve_upvalues_small(
 
 /// Resolve a direct-value child proto's capture sources (`UpvalSource::Parent{Local,Upval}Val`)
 /// into stack storage (`<= INLINE_VAL_UPVALS_CAP`). Read-only; `None` declines before any effect.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn resolve_upvalues_vals(
     vm: &Vm<'_>,
@@ -198,7 +198,7 @@ fn resolve_upvalues_vals(
 
 /// Resolve the child proto's capture sources against the live window and
 /// activation closure. Read-only; `None` declines before any effect.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn resolve_upvalues(
     vm: &mut Vm<'_>,
@@ -247,7 +247,7 @@ fn resolve_upvalues(
 /// `packed_fip = (caller_func_id << 32) | ip`. The op (and thus the child id,
 /// the cell register, `this_reg`) is re-read from immutable bytecode rather
 /// than trusted as generated side metadata.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn site_instr(vm: &Vm<'_>, packed_fip: u64) -> Option<(usize, Instr)> {
     let caller = (packed_fip >> 32) as u32 as usize;
@@ -263,8 +263,8 @@ fn site_instr(vm: &Vm<'_>, packed_fip: u64) -> Option<(usize, Instr)> {
 /// `MarkCellConst { reg }` — one helper, discriminated by the re-read op.
 /// Cell creation writes the fresh cell back into the live window slot, so a
 /// decline must happen before the allocation and the write together.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_make_cell(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_make_cell(
     vm: *mut core::ffi::c_void,
     regs: *mut u64,
     packed_fip: u64,
@@ -288,7 +288,7 @@ pub(crate) extern "win64" fn jit_make_cell(
 
 /// The commit half of [`jit_make_cell`] and [`jit_region_make_fn`]'s cell ops,
 /// once the activation is verified.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn make_cell_commit(vm: &mut Vm<'_>, regs: *mut u64, reg_count: usize, instr: Instr) -> u64 {
     {
         match instr {
@@ -341,8 +341,8 @@ fn make_cell_commit(vm: &mut Vm<'_>, regs: *mut u64, reg_count: usize, instr: In
 /// capture source, and then runs the interpreter's own code. Each decline
 /// precedes the first effect, so the interpreter replays the op. A function
 /// or closure returns its bits; a cell op writes the window and returns 0.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_region_make_fn(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_region_make_fn(
     vm: *mut core::ffi::c_void,
     regs: *mut u64,
     packed_fip: u64,
@@ -440,8 +440,8 @@ pub(crate) extern "win64" fn jit_region_make_fn(
 /// `[[HomeObject]]`, captured `new.target`, EvalScope stamp, realm tag —
 /// replicates the interpreter arms exactly, sourced from the verified
 /// activation instead of `frames.last()`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_make_closure(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_make_closure(
     vm: *mut core::ffi::c_void,
     regs: *mut u64,
     packed_fip: u64,
@@ -584,8 +584,8 @@ pub(crate) extern "win64" fn jit_make_closure(
 /// Tier O. The cell's live value is already stored in `regs[reg_idx]` (a GC
 /// root in this activation's window), so `maybe_gc()` is safe before reading
 /// it back and replacing `regs[reg_idx]` with the fresh `HeapObj::Cell`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_opt_materialize_cell(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_opt_materialize_cell(
     vm: *mut core::ffi::c_void,
     regs: *mut u64,
     reg_idx: u32,
@@ -602,8 +602,8 @@ pub(crate) extern "win64" fn jit_opt_materialize_cell(
 /// `MakeArrow` / `MakeFunc` in Tier O. Every captured `ParentLocal` cell (if
 /// scalar-replaced, already materialized by `jit_opt_materialize_cell`),
 /// `ParentLocalVal` value, and arrow `this_reg` already resides in `regs`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_opt_materialize_closure(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_opt_materialize_closure(
     vm: *mut core::ffi::c_void,
     regs: *mut u64,
     packed_fip: u64,
@@ -692,8 +692,8 @@ pub(crate) extern "win64" fn jit_opt_materialize_closure(
 /// path's `jit_cell_set`: a write to a lexical cell still in its TDZ declines
 /// so the interpreter throws its exact ReferenceError. The nursery barrier
 /// lives inside `Heap::cell_set`, exactly like the interpreter arm.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_cell_set_tdz_checked(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_cell_set_tdz_checked(
     vm: *mut core::ffi::c_void,
     cell_bits: u64,
     val_bits: u64,
@@ -723,8 +723,8 @@ pub(crate) extern "win64" fn jit_cell_set_tdz_checked(
 /// `packed = (guard_present << 63) | (reg_count << 32) |
 /// (arg_base << 16) | argc`. `guard_present` is explicit because every u64 bit
 /// pattern, including undefined/null, is a possible replaced JavaScript callee.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_ctor(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_ctor(
     vm: *mut core::ffi::c_void,
     regs: *const u64,
     packed: u64,
@@ -784,7 +784,7 @@ pub(crate) extern "win64" fn jit_array_ctor(
     })
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod tests {
     use super::*;
 

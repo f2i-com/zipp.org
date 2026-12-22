@@ -10,7 +10,7 @@ use crate::value::Value;
 /// A compiled callback an array builtin calls over one reused register
 /// window (see `Vm::native_cb_entry`), with what each call rechecks.
 #[derive(Clone, Copy)]
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(jit_native), allow(dead_code))]
 pub(crate) struct NativeCb {
     /// The body's native entry when the builtin started.
     entry: *const u8,
@@ -41,7 +41,7 @@ pub(crate) struct NativeCb {
     route_epoch: u32,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const NATIVE_CB_CACHE_SLOTS: usize = 64;
 
 /// Direct-mapped cache entry for [`Vm::native_cb_entry`]: caches per-`fid`
@@ -50,7 +50,7 @@ pub(crate) const NATIVE_CB_CACHE_SLOTS: usize = 64;
 /// Avoids re-scanning `proto.code` (`proto_has_handler_ops`) and re-probing
 /// `Jit::compiled` / `Jit::cross_entries` on every `Array.prototype.{map,filter,
 /// forEach,some,every,find,findIndex,reduce}` call.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) struct NativeCbCacheEntry {
     fid: u32,
@@ -68,7 +68,7 @@ pub(crate) struct NativeCbCacheEntry {
     flags: u8,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl NativeCbCacheEntry {
     pub(crate) const EMPTY: Self = Self {
         fid: u32::MAX,
@@ -330,7 +330,7 @@ impl<'p> Vm<'p> {
     /// primitive needs a FRESH wrapper per call, which `call_value` builds.
     /// Resolved here once, not per element: a sort comparator runs n·log n
     /// times, and a per-call binding measured ~2ns on each.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn native_cb_entry(&mut self, cb: Value, this_arg: Value) -> Option<NativeCb> {
         // Mirror the interpreter's JIT-entry guard: respect ZIPP_NOJIT and never
         // enter native code from a deopted self-call continuation (livelock).
@@ -666,7 +666,7 @@ impl<'p> Vm<'p> {
         })
     }
 
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     pub(crate) fn native_cb_entry(&mut self, _cb: Value, _this_arg: Value) -> Option<NativeCb> {
         None
     }
@@ -694,7 +694,7 @@ impl<'p> Vm<'p> {
     ///   `delete globalThis.g`, and returned NaN where it must throw.
     /// * A capturing closure's cells are installed as its activation, as the
     ///   native cross-call installs them.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn invoke_cb_windowed(
         &mut self,
         native: &NativeCb,
@@ -758,7 +758,10 @@ impl<'p> Vm<'p> {
         // (from JitFn::entry); the window has callee_regs ≥ param_count+1 valid
         // slots; `vm_ptr` is valid for the call. A self-recursive callee routes
         // through `jit_self_call` which is capacity-pinned (no regs realloc).
-        let f: extern "win64" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
+        #[cfg(target_arch = "aarch64")]
+let f = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry as usize, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
+#[cfg(not(target_arch = "aarch64"))]
+let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             unsafe { core::mem::transmute(entry) };
         // The native entry is a Rust-stack re-entry exactly like a nested
         // `run_loop`, but it never passes through one: a callback that recurses
@@ -824,13 +827,13 @@ impl<'p> Vm<'p> {
     /// Pure/CommitTailMut D3 bodies never throw directly and never trigger GC;
     /// on any deopt (`SELF_CALL_DEOPT`), zero observable side effects occurred
     /// so the caller seamlessly resumes at the same element via the windowed path.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn d3_cb_target(
         &self,
         cb: Value,
     ) -> Option<(
-        extern "win64" fn(
+        extern "efiapi" fn(
             usize,
             *mut core::ffi::c_void,
             u64,
@@ -868,7 +871,20 @@ impl<'p> Vm<'p> {
         }
         let bridge_addr = self.jit.d3_call_bridge()?;
         // SAFETY: `bridge_addr` is emitted by `SharedStubs::compile` with this exact win64 ABI.
-        let bridge: extern "win64" fn(
+        #[cfg(target_arch = "aarch64")]
+        let bridge = {
+            extern "efiapi" fn thunk(entry: usize, vm: *mut core::ffi::c_void, a: u64, b: u32, c: u64, d: u64, e: u64) -> u64 {
+                // SAFETY: the VM whose callback this is; its stubs are compiled (checked below) and live as long as it.
+                unsafe {
+                    let bridge = (*(vm as *const Vm)).jit.d3_call_bridge().unwrap_unchecked();
+                    crate::codegen::a64::enter(bridge, [entry as u64, vm as u64, a, u64::from(b), c, d, e])
+                }
+            }
+            let _ = bridge_addr;
+            thunk as extern "efiapi" fn(usize, *mut core::ffi::c_void, u64, u32, u64, u64, u64) -> u64
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let bridge: extern "efiapi" fn(
             usize,
             *mut core::ffi::c_void,
             u64,
@@ -883,12 +899,12 @@ impl<'p> Vm<'p> {
     /// Strict pure variant of [`Self::d3_cb_target`] (`d3_raw & 1 == 0`): rejects
     /// `d3-mut` bodies so multi-match drivers (`jit_str_replace_direct_reg`) can
     /// bail cleanly on any mid-loop deopt with zero observable side effects.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(crate) fn d3_cb_target_pure(
         &self,
         cb: Value,
     ) -> Option<(
-        extern "win64" fn(
+        extern "efiapi" fn(
             usize,
             *mut core::ffi::c_void,
             u64,
@@ -939,7 +955,7 @@ impl<'p> Vm<'p> {
         args: &[Value],
         this_val: Value,
     ) -> Result<Value, Thrown> {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if let Some(native) = native {
             let result = self.invoke_cb_windowed(native, win, cb, args);
             // A resumed interpreter frame releases the window when it pops;

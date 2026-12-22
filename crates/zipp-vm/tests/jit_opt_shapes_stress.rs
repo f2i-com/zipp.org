@@ -1,5 +1,5 @@
 //! jit_opt_shapes's program with every third Tier O guard check failing.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"63524 69071.606949 50000 59"####;
 

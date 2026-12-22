@@ -11,7 +11,7 @@ env_off_switch! {
     fn instanceof_memo_enabled() = "ZIPP_NO_INSTANCEOF_MEMO"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn instanceof_memo_on() -> bool {
     instanceof_memo_enabled()
@@ -247,7 +247,7 @@ impl<'p> Vm<'p> {
                 }
             };
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(jit_native)]
         if mir.shape != crate::shape::DICT && mir.fid == crate::heap::FID_MIRROR_NONE {
             return match self.proto_of.get_copied(vi) {
                 Some(p) if p.is_heap() => p.heap_index(),
@@ -255,7 +255,7 @@ impl<'p> Vm<'p> {
                 None => self.obj_proto,
             };
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(jit_native)]
         if self.heap.arr_mirror_live(vi) {
             return match self.proto_of.get_copied(vi) {
                 Some(p) if p.is_heap() => p.heap_index(),
@@ -956,7 +956,7 @@ impl<'p> Vm<'p> {
     /// while no class is evaluated again (`mi_class_epoch` unmoved): a class
     /// evaluated exactly once, undecorated or with no replacement. Tier O
     /// bakes it.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn class_value_fixed(&self, class_id: u32) -> Option<Value> {
         let slot = self.class_values.get(class_id as usize)?;
         let v = slot.latest.filter(|_| !slot.repeated)?;
@@ -969,7 +969,7 @@ impl<'p> Vm<'p> {
 
     /// Whether compile-time class `class_id` has been evaluated more than once.
     /// Asked by the frame-free JIT paths only.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) fn class_repeated(&self, class_id: u32) -> bool {
         self.class_values
             .get(class_id as usize)
@@ -1005,7 +1005,7 @@ impl<'p> Vm<'p> {
                 return slot.latest;
             }
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if let Some(top) = self.active_derived_ctor() {
             if top.home_class.is_heap() {
                 return Some(top.home_class);
@@ -1136,7 +1136,7 @@ impl<'p> Vm<'p> {
         produced: Value,
         home_class_id: u32,
     ) -> Result<(), Thrown> {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if let Some(top) = self.active_derived_ctor_mut() {
             top.super_done = 1;
             let home_cls = top.home_class;

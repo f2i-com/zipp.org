@@ -12,14 +12,14 @@ env_off_switch! {
     /// `ZIPP_NO_KERNEL_UPVALS=1`: a `map`/`filter`/`reduce` callback that
     /// captures a variable takes the per-element path again, as before the
     /// fused kernels read captured values (`Vm::kernel_upvals`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn kernel_upvals_enabled() = "ZIPP_NO_KERNEL_UPVALS"
 }
 
 env_off_switch! {
     /// `ZIPP_NO_SCAN_KERNEL=1`: `find`/`findIndex`/`some`/`every` call their
     /// predicate per element, without the fused scan kernel.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn scan_kernel_enabled() = "ZIPP_NO_SCAN_KERNEL"
 }
 
@@ -40,7 +40,7 @@ env_off_switch! {
 
 env_off_switch! {
     /// Compare against the ordinary stable merge on native builds.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn int_sub_sort_enabled() = "ZIPP_NO_INT_SUB_SORT"
 }
 
@@ -52,13 +52,13 @@ env_off_switch! {
 
 env_off_switch! {
     /// Run the full reverse search even for a match at the explicit start.
-    #[cfg(any(not(feature = "meter-only"), all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(any(not(feature = "meter-only"), jit_native))]
     fn last_index_start_enabled() = "ZIPP_NO_LAST_INDEX_START"
 }
 
 env_off_switch! {
     /// Defer the one-element map read and result-slot fetch until needed.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn map_one_prefetch_enabled() = "ZIPP_NO_MAP_ONE_PREFETCH"
 }
 
@@ -163,7 +163,7 @@ fn wtf8_code_unit_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 /// Pure numeric callbacks with a single arithmetic operation. Shape
 /// recognition below admits only the exact compiler output, and every operand
 /// miss falls back to the ordinary callback frame before doing any work.
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(jit_native))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NumericCallback {
     MapAdd(i32),
@@ -173,7 +173,7 @@ pub(super) enum NumericCallback {
     ReduceAdd,
 }
 
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(jit_native))]
 impl NumericCallback {
     #[cfg(feature = "instrument")]
     #[inline(always)]
@@ -194,7 +194,7 @@ impl NumericCallback {
     }
 }
 
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(jit_native))]
 fn exact_numeric_callback_proto(
     proto: &crate::bytecode::FuncProto,
 ) -> Option<NumericCallback> {
@@ -235,7 +235,7 @@ fn exact_numeric_callback_proto(
     (proto.reg_count as usize == plan.registers()).then_some(plan)
 }
 
-#[cfg(all(test, not(all(feature = "jit", target_arch = "x86_64"))))]
+#[cfg(all(test, not(jit_native)))]
 mod array_numeric_callback_shape_tests {
     use super::*;
 
@@ -353,7 +353,7 @@ mod array_numeric_callback_shape_tests {
 }
 
 /// What `Vm::scan_kernel_run` left `find`/`findIndex`/`some`/`every`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 enum ScanRun {
     /// The method's result: the predicate stopped, or it ran over every
     /// element without stopping.
@@ -385,7 +385,7 @@ impl<'p> Vm<'p> {
     /// `cb` is eligible, there is no `thisArg` and no index overlay. The
     /// predicate runs no code that could change the array, so the elements
     /// are read in place.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn scan_kernel_run(&mut self, name: &str, idx: u32, cb: Value, this_arg: Value, len: usize) -> ScanRun {
         if !scan_kernel_enabled()
             || !this_arg.is_undefined()
@@ -441,7 +441,10 @@ impl<'p> Vm<'p> {
             // window holds its registers and captured values; `elems` points
             // at `n` live elements that nothing moves while the call-free
             // kernel runs.
-            let kernel: extern "win64" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
+            #[cfg(target_arch = "aarch64")]
+let kernel = |a0: *mut u64, a1: *const u64, a2: usize, a3: *mut u64| -> usize { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry as usize, [a0 as u64, a1 as u64, a2 as u64, a3 as u64, 0, 0, 0]) as usize } };
+#[cfg(not(target_arch = "aarch64"))]
+let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
                 unsafe { core::mem::transmute(entry) };
             reached = kernel(window_ptr, elems, n, &mut status);
         }
@@ -473,7 +476,7 @@ impl<'p> Vm<'p> {
     /// nothing that could assign one. `None` (the per-element path) for more
     /// than eight, or for one still in its temporal dead zone, whose read
     /// throws.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn kernel_upvals(&self, ups: Option<&crate::heap::Upvals>) -> Option<([Value; 8], usize)> {
         let Some(ups) = ups else {
             return Some(([Value::UNDEFINED; 8], 0));
@@ -506,7 +509,7 @@ impl<'p> Vm<'p> {
     /// immutable proto metadata and the live callable's empty upvalue vector
     /// keeps this fail-closed for defaults/rest/arguments/eval, generators,
     /// async functions, ordinary functions, and capturing closures.
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     fn numeric_callback_fid(&self, cb: Value) -> Option<u32> {
         if !cb.is_heap() {
             return None;
@@ -518,7 +521,7 @@ impl<'p> Vm<'p> {
         Some(fid)
     }
 
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     fn numeric_callback_plan(&self, cb: Value) -> Option<NumericCallback> {
         exact_numeric_callback_proto(self.func(self.numeric_callback_fid(cb)? as usize))
     }
@@ -526,7 +529,7 @@ impl<'p> Vm<'p> {
     /// A Promise reaction has just one argument. The same pure arrow bodies
     /// as array callbacks need no frame here either. Missing operands (e.g.
     /// the second parameter of an addition) decline before charging any work.
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     pub(super) fn try_unary_numeric_callback(
         &mut self,
         cb: Value,
@@ -559,7 +562,7 @@ impl<'p> Vm<'p> {
     /// not, the caller enters the real frame, which preserves the exact opcode
     /// at which exhaustion occurs.  Ordinary tracing/abort instrumentation also
     /// uses the real frame so it retains one trace row and abort poll per op.
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     #[inline(always)]
     fn try_numeric_callback(
         &mut self,
@@ -1191,7 +1194,7 @@ impl<'p> Vm<'p> {
                 return None;
             }
             let removed = self.array_splice_dense(idx, args);
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if removed.is_some() {
                 self.heap.repair_arr_mirror(idx);
             }
@@ -1223,7 +1226,7 @@ impl<'p> Vm<'p> {
             };
             // Shifting can remove the old last index (and move holes).
             self.heap.bump_version(idx);
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             self.heap.repair_arr_mirror(idx);
             return Some(value);
         }
@@ -1245,7 +1248,7 @@ impl<'p> Vm<'p> {
                 _ => return None,
             };
             self.heap.bump_version(idx);
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             self.heap.repair_arr_mirror(idx);
             return Some(len_value(len));
         }
@@ -1258,7 +1261,7 @@ impl<'p> Vm<'p> {
     /// Search a plain dense store without running user code. The caller has
     /// excluded indexed overlays and inherited elements. Decline before any
     /// potentially observable fromIndex coercion.
-    #[cfg(any(not(feature = "meter-only"), all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(any(not(feature = "meter-only"), jit_native))]
     #[inline]
     pub(crate) fn array_search_dense(&mut self, idx: u32, name: &str, args: &[Value]) -> Option<Value> {
         let HeapObj::Array(items) = self.heap.get(idx) else {
@@ -1478,7 +1481,7 @@ impl<'p> Vm<'p> {
         this_arg: Value,
     ) -> Result<Option<Value>, Thrown> {
         let plain = crate::vm::array_cb_fast_path_enabled();
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
         if plain
             && matches!(mode, EachMode::Map)
             && self.heap.arr_mirror_len_fast(idx) == Some(1)
@@ -1516,7 +1519,7 @@ impl<'p> Vm<'p> {
 
     /// Return the single mapped element. The caller holds the GC lock and
     /// proved a one-element default-species map.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     fn map_one_d3(
         &mut self,
@@ -1692,9 +1695,9 @@ impl<'p> Vm<'p> {
         }
         // Non-plain receivers can first prove default species in the general
         // driver. Never retry a failed direct callback in the dense loop below.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let mut single_d3_deopted = _map_one_deopted;
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if !single_d3_deopted
             && snapshot_len == 1
             && matches!(mode, EachMode::Map)
@@ -1711,7 +1714,7 @@ impl<'p> Vm<'p> {
         // any of those (the per-element path below handles every case correctly).
         // A species target also rules them out: they fill `out` densely instead of
         // running CreateDataPropertyOrThrow per element.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let kernel_ok = this_arg.is_undefined() && species_target.is_none();
         let collect = matches!(mode, EachMode::Map | EachMode::Filter);
         let mut out: Vec<Value> = if collect && species_target.is_none() {
@@ -1719,7 +1722,7 @@ impl<'p> Vm<'p> {
         } else {
             Vec::new()
         };
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         let numeric_callback = if species_target.is_none() {
             use NumericCallback::*;
             self.numeric_callback_plan(cb).filter(|plan| matches!(
@@ -1739,20 +1742,20 @@ impl<'p> Vm<'p> {
         // the index it reached, having written results `[0, start)`; the
         // per-element loop below finishes `[start, len)` correctly (handling
         // coercions and other non-numeric inputs), so a mixed array can never give a wrong answer.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let mut start = 0usize;
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         let start = 0usize;
         // A species getter can install indexed descriptors. The kernels
         // borrow raw elements, so check overlays after that getter. Both
         // kernels guard number operands individually and accept doubles,
         // including the results of an earlier map.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let first_is_number = kernel_ok
             && snapshot_len >= 2
             && matches!(self.heap.get(idx), HeapObj::Array(items) if items.first().is_some_and(|v| v.is_number()))
             && !self.array_elements_overlaid(idx);
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if matches!(mode, EachMode::Map)
             && first_is_number
             && self.jit_fused_ok()
@@ -1801,7 +1804,10 @@ impl<'p> Vm<'p> {
                                 // window holds `reg_count` slots; `out` has capacity
                                 // `len` ≥ the returned count; the kernel is call-free
                                 // so none of these pointers move during the call.
-                                let kernel: extern "win64" fn(
+                                #[cfg(target_arch = "aarch64")]
+let kernel = |a0: *mut u64, a1: *const u64, a2: usize, a3: *mut u64| -> usize { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry as usize, [a0 as u64, a1 as u64, a2 as u64, a3 as u64, 0, 0, 0]) as usize } };
+#[cfg(not(target_arch = "aarch64"))]
+let kernel: extern "efiapi" fn(
                                     *mut u64,
                                     *const u64,
                                     usize,
@@ -1823,7 +1829,7 @@ impl<'p> Vm<'p> {
         // the leading numeric run, compacting kept elements into `out`. The
         // predicate result must be a Bool (a comparison); a non-Bool result bails
         // that element to the per-element tail (which evaluates JS truthiness).
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if matches!(mode, EachMode::Filter)
             && first_is_number
             && self.jit_fused_ok()
@@ -1870,7 +1876,10 @@ impl<'p> Vm<'p> {
                                 // SAFETY: valid win64 filter kernel; window has
                                 // reg_count slots; `out` capacity `len` ≥ kept; the
                                 // kernel is call-free so the pointers don't move.
-                                let kernel: extern "win64" fn(
+                                #[cfg(target_arch = "aarch64")]
+let kernel = |a0: *mut u64, a1: *const u64, a2: usize, a3: *mut u64, a4: *mut usize| -> usize { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry as usize, [a0 as u64, a1 as u64, a2 as u64, a3 as u64, a4 as u64, 0, 0]) as usize } };
+#[cfg(not(target_arch = "aarch64"))]
+let kernel: extern "efiapi" fn(
                                     *mut u64,
                                     *const u64,
                                     usize,
@@ -1900,7 +1909,7 @@ impl<'p> Vm<'p> {
         // register-window resize/clear, activation push/pop, and per-element GC
         // unlock/re-rooting. On any deopt (`SELF_CALL_DEOPT`), GC request, or hole,
         // stops cleanly at `start = i` and lets the windowed tail finish `[i, len)`.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if !single_d3_deopted
             && start < snapshot_len
             && species_target.is_none()
@@ -2010,7 +2019,7 @@ impl<'p> Vm<'p> {
             // An admitted numeric map/filter has no species target and both
             // its argument and result are immediate values. Keep the root
             // reservation above to preserve the normal memory preflight.
-            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            #[cfg(not(jit_native))]
             if let Some(result) = numeric_callback
                 .and_then(|plan| self.try_numeric_callback(plan, v, Value::UNDEFINED))
             {
@@ -2126,7 +2135,7 @@ impl<'p> Vm<'p> {
         original: Value,
         len: u64,
     ) -> Option<Value> {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             if original.is_heap()
                 && len <= u32::MAX as u64
@@ -2184,7 +2193,7 @@ impl<'p> Vm<'p> {
             }
             None
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         {
             let _ = (original, len);
             None
@@ -2404,7 +2413,7 @@ impl<'p> Vm<'p> {
 
     /// True iff `%Array%[@@species]` is still the intrinsic `SPECIES_GET` accessor
     /// (reusing `species_memo` so repeated subclass species checks do zero `ObjMap::pos`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn array_ctor_species_is_default(&self) -> bool {
         if self.array_ctor == 0 {
@@ -3216,7 +3225,7 @@ impl<'p> Vm<'p> {
                     return Ok(Some(r));
                 }
             } else if !self.array_elements_overlaid(idx) && !self.proto_of.contains_key(&idx) {
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 self.settle_arr_stub_mirrors(idx);
                 if let HeapObj::Array(items) = self.heap.get(idx) {
                     // Coercion may have shortened the array. Missing trailing
@@ -3902,12 +3911,12 @@ impl<'p> Vm<'p> {
         // dense Array with no index overlay runs the leading elements
         // natively; the loop below goes on where it stopped short
         // (a hole, a non-number, a non-Bool result).
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let start = match self.scan_kernel_run(kind.name(), idx, cb, this_arg, len) {
             ScanRun::Answer(v) => return Ok(Some(v)),
             ScanRun::From(i) => i,
         };
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let start = if start < len && len <= i32::MAX as usize {
             if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
                 let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
@@ -3949,7 +3958,7 @@ impl<'p> Vm<'p> {
         } else {
             start
         };
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         let start = 0usize;
         // A completed native scan needs no callback window.
         if start >= len {
@@ -4038,9 +4047,9 @@ impl<'p> Vm<'p> {
         }
         // Seed + first index to process: with an initial value, start at
         // element 0; otherwise the first element seeds and we start at 1.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let mut start = if has_init { 0 } else { 1 };
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         let start = if has_init { 0 } else { 1 };
         let mut acc = if has_init {
             args[1]
@@ -4055,7 +4064,7 @@ impl<'p> Vm<'p> {
                 "TypeError: Reduce of empty array with no initial value",
             ));
         };
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         let numeric_callback = self
             .numeric_callback_plan(cb)
             .filter(|p| *p == NumericCallback::ReduceAdd);
@@ -4065,7 +4074,7 @@ impl<'p> Vm<'p> {
         // per-element call. On a guard bail it returns the index reached
         // and the accumulated value (via the in/out acc pointer); the
         // per-element tail below finishes `[start, len)` correctly.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.jit_fused_ok()
             && self.jit_recurse_depth == 0
             && cb.is_heap()
@@ -4118,7 +4127,10 @@ impl<'p> Vm<'p> {
                                 // SAFETY: valid win64 reduce kernel; window has
                                 // reg_count slots; acc_bits is a live u64;
                                 // call-free ⇒ none of these pointers move.
-                                let kernel: extern "win64" fn(
+                                #[cfg(target_arch = "aarch64")]
+let kernel = |a0: *mut u64, a1: *const u64, a2: usize, a3: *mut u64| -> usize { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry as usize, [a0 as u64, a1 as u64, a2 as u64, a3 as u64, 0, 0, 0]) as usize } };
+#[cfg(not(target_arch = "aarch64"))]
+let kernel: extern "efiapi" fn(
                                     *mut u64,
                                     *const u64,
                                     usize,
@@ -4144,7 +4156,7 @@ impl<'p> Vm<'p> {
         // Zero-window D3 direct reducer loop (`d3_proto_ok` already requires
         // `param_count <= 3`, `rest_reg.is_none()`, and `arguments_reg.is_none()`,
         // so a D3 reducer can never observe the 4th `array` argument).
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if start < snapshot_len && snapshot_len <= i32::MAX as usize {
             if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
                 let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
@@ -4211,12 +4223,12 @@ impl<'p> Vm<'p> {
                 }
             };
             let direct = {
-                #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+                #[cfg(not(jit_native))]
                 {
                     numeric_callback
                         .and_then(|plan| self.try_numeric_callback(plan, acc, v))
                 }
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 {
                     None
                 }
@@ -4278,7 +4290,7 @@ impl<'p> Vm<'p> {
         {
             return None;
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if crate::vm::array_arm_plain_fast_enabled() && self.heap.arr_mirror_live(idx) {
             return Some(lane);
         }
@@ -5227,7 +5239,7 @@ impl<'p> Vm<'p> {
             "at" => {
                 // Negative index counts from the end; out of range → undefined.
                 // LengthOfArrayLike precedes ToIntegerOrInfinity(index).
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 self.settle_arr_stub_mirrors(idx);
                 let len = match self.heap.get(idx) {
                     HeapObj::Array(items) => items.len(),
@@ -6399,7 +6411,7 @@ impl<'p> Vm<'p> {
         // The preflight proved a pure subtraction with no per-call recorder.
         // Integer ties are identical JS values. Keep doubles (including -0
         // and NaN) on the stable merge, with its original comparison order.
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
         if numeric_sub_code.is_some() && int_sub_sort_enabled() && items.iter().all(|v| v.is_int()) {
             items.sort_unstable_by_key(|v| v.as_int());
             self.tail_reuse_streak = 0;
@@ -6408,7 +6420,7 @@ impl<'p> Vm<'p> {
         // Zero-window D3 direct comparator fast path: skips `native_cb_entry`,
         // register-window resize/clear, and activation push/pop unless `d3_cmp`
         // is absent or returns `SELF_CALL_DEOPT`.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let mut d3_cmp = if numeric_sub_code.is_none() {
             self.d3_cb_target(cmp)
         } else {
@@ -6482,7 +6494,7 @@ impl<'p> Vm<'p> {
                             break 'outer;
                         }
                         None => {
-                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            #[cfg(jit_native)]
                             let d3_res = if let Some((bridge, d3_entry, cb_idx)) = d3_cmp {
                                 if self.heap.gc_requested {
                                     d3_cmp = None;
@@ -6509,7 +6521,7 @@ impl<'p> Vm<'p> {
                             } else {
                                 None
                             };
-                            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+                            #[cfg(not(jit_native))]
                             let d3_res: Option<Value> = None;
                             let c = if let Some(c) = d3_res {
                                 c
@@ -6548,7 +6560,7 @@ impl<'p> Vm<'p> {
                             if c.is_number() {
                                 c.as_number_f64()
                             } else {
-                                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                                #[cfg(jit_native)]
                                 {
                                     // `ToNumber` on an object can run arbitrary JS
                                     // (`valueOf`), so drop the cached D3 fast path.
@@ -6884,7 +6896,7 @@ mod array_copy_elision_tests {
         );
     }
 
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     #[test]
     fn non_jit_callbacks_capture_only_length_and_seed_but_read_elements_live() {
         let outcome = crate::run(

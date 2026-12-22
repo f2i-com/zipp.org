@@ -13,7 +13,7 @@
 //! word, counts the deopt (`vm::jit_opt_deopt`, which may evict the body)
 //! and leaves through the epilogue: the interpreter goes on there.
 
-use dynasmrt::{dynasm, DynamicLabel, DynasmApi, DynasmLabelApi};
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi};
 
 use super::alloc::{Alloc, Loc};
 use super::build::{
@@ -252,7 +252,12 @@ impl CallTarget {
             dynasm!(ops ; mov r10, QWORD self.addr as i64 ; call r10);
         } else {
             debug_assert_eq!(scratch, RAX);
-            dynasm!(ops ; mov rax, QWORD self.addr as i64 ; call rax);
+            dynasm!(ops ; mov rax, QWORD self.addr as i64);
+            // The one target that is not a shared stub.
+            if self.addr != crate::vm::jit_opt_deopt as *const () as usize {
+                crate::codegen::mark_body(ops);
+            }
+            dynasm!(ops ; call rax);
         }
     }
 
@@ -20329,6 +20334,7 @@ impl Em<'_> {
                                 ; ja => def_lbl
                                 ; lea r10, [=> jtab]
                                 ; lea rax, [r10 + rdx * 8]
+                                ;; crate::codegen::mark_body(&mut self.ops)
                                 ; jmp rax
                             );
                             self.pending_jtabs.push((jtab, slot_labels));
@@ -20395,6 +20401,7 @@ impl Em<'_> {
                                 dynasm!(self.ops
                                     ; lea r10, [=> jtab]
                                     ; lea rax, [r10 + rdx * 8]
+                                    ;; crate::codegen::mark_body(&mut self.ops)
                                     ; jmp rax
                                 );
                                 self.pending_jtabs.push((jtab, slot_labels));
@@ -20423,6 +20430,7 @@ impl Em<'_> {
                                 ; ja => def_lbl
                                 ; lea r10, [=> jtab]
                                 ; lea rax, [r10 + rdx * 8]
+                                ;; crate::codegen::mark_body(&mut self.ops)
                                 ; jmp rax
                             );
                             self.pending_jtabs.push((jtab, slot_labels));
@@ -22806,7 +22814,8 @@ pub(crate) fn emit(
     // Count candidate sites during the existing walk. A lone call is
     // smaller with movabs. Some candidates fold away during emission, so
     // reserve a label only when a call actually survives.
-    let pool = opt_call_literals();
+    // The A64 back end reads code only: no addresses in between, no near calls.
+    let pool = opt_call_literals() && cfg!(target_arch = "x86_64");
     #[cfg(windows)]
     let near = pool && opt_near_calls() && crate::codegen::code_slab_enabled();
     #[cfg(not(windows))]
@@ -24267,6 +24276,8 @@ pub(crate) fn emit(
     ))
 }
 
+// x86-64 bytes; the A64 back end takes neither literals nor unmarked calls.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn tier_o_call_literals_share_aligned_targets() {
     let mut ops = Asm::new(0);

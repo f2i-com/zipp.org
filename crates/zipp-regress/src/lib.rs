@@ -157,6 +157,13 @@ regress has a parser, intermediate representation, optimizer which acts on the I
 #[macro_use]
 extern crate alloc;
 
+/// `dynasmrt::dynasm!` for the x86-64 emitters. Its default architecture is that of
+/// the machine the build runs on, so on an ARM64 one every block has to say x64.
+#[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
+macro_rules! dynasm {
+    ($ops:expr ; $($t:tt)*) => { ::dynasmrt::dynasm!($ops ; .arch x64 ; $($t)*) };
+}
+
 pub use crate::api::*;
 
 /// PATCH (see FORK.md): whether `c` has the Unicode property `ID_Start`, from

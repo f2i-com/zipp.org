@@ -150,11 +150,11 @@ impl<'p> Vm<'p> {
         // (with no arguments, `new.target` undefined). Run as a construction
         // here it is the same, unless something in it can see `new.target`
         // (the test the frame-free call makes, which is the JIT's).
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if !explicit && !self.ctor_body_framefree(fid) {
             return None;
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         if !explicit {
             return None;
         }

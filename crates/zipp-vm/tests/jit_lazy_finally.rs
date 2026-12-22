@@ -1,6 +1,6 @@
 //! `try ... finally` and for-of bodies with no handler pushed: every way out of
 //! one, over arrays, iterators, sets and typed arrays. Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"3000 8997 9 2999 undefined
 11 10t 11

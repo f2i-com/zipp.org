@@ -1,5 +1,5 @@
 //! Tier O calls (`ZIPP_OPT=1`) against Node: inlined plain, own-method and class-method callees behind their guards, call-outs, globals, throws through a call-out, recursion, objects held across allocating calls.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"1107931210.5 14 102.5 7.5 22 25521110 42x1NaN1 big 1950 1107952252.5 1107965264.5 1307674368000 1.5511210043330986e+25 51000"####;
 

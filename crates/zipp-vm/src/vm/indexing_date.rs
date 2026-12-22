@@ -23,7 +23,7 @@ pub(crate) enum ConcatSetFast {
 pub(crate) const KEYED_SLOT_MEMO_SLOTS: usize = 4096;
 
 /// Per-`(func_id, ip)` constant-key shaped `GetIndex` IC feedback for Tier O.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) struct KeyedGetSite {
     pub(crate) key_bits: u64,
@@ -178,14 +178,14 @@ impl<'p> Vm<'p> {
     /// excludes indexed overrides, mapped arguments and virtual lengths.
     #[inline]
     pub(crate) fn array_live_element(&self, idx: u32, i: usize) -> Option<Value> {
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
         if self.heap.arr_mirror_live(idx) {
             return self.heap.arr_mirror_get_fast(idx, i);
         }
         self.unmirrored_element(idx, i)
     }
 
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), inline(always))]
+    #[cfg_attr(not(jit_native), inline(always))]
     fn unmirrored_element(&self, idx: u32, i: usize) -> Option<Value> {
         let HeapObj::Array(items) = self.heap.get(idx) else {
             return None;
@@ -353,7 +353,7 @@ impl<'p> Vm<'p> {
                 if !crate::heap::fid_mirror_plain(mir.fid) {
                     return None;
                 }
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(jit_native)]
                 if self.heap.arr_mirror_live(oidx) {
                     return None;
                 }
@@ -476,7 +476,7 @@ impl<'p> Vm<'p> {
                 {
                     return Some(e.flags & KSM_CLASS_PRESENT != 0);
                 }
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(jit_native)]
                 if (e.flags & KSM_ES5_PROTO != 0)
                     && mir.fid == crate::heap::FID_MIRROR_NONE
                     && self.deferred_ns_state.is_empty()
@@ -513,7 +513,7 @@ impl<'p> Vm<'p> {
                 if !crate::heap::fid_mirror_plain(mir.fid) {
                     return None;
                 }
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(jit_native)]
                 if self.heap.arr_mirror_live(oidx) {
                     return None;
                 }
@@ -683,7 +683,7 @@ impl<'p> Vm<'p> {
     /// `arr_props` or plain prototype chain through `proto_of` / `%Array.prototype%`
     /// / `%Object.prototype%`). Returns `None` on accessors, exotics, or special
     /// keys so the caller deopts to the interpreter.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn array_string_prop_get(&self, oidx: u32, key: &str) -> Option<Value> {
         if key.is_empty()
             || key == "__proto__"
@@ -795,7 +795,7 @@ impl<'p> Vm<'p> {
         };
         if self.keyed_slot_memo.is_empty() {
             self.keyed_slot_memo = vec![KeyedSlotMemo::EMPTY; KEYED_SLOT_MEMO_SLOTS];
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             {
                 self.keyed_slot_memo_raw = self.keyed_slot_memo.as_ptr() as u64;
             }
@@ -817,7 +817,7 @@ impl<'p> Vm<'p> {
     /// Record a `KSM_PURE_SHAPE` own-data keyed read at `(func_id, ip)` for
     /// Tier O's inline constant-key `Op::GetIndex` lane. Kept `#[inline(never)]`
     /// so `dispatch_body` stays compact for interpreted/NOJIT execution.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     #[inline(never)]
     pub(crate) fn record_keyed_get_ic(&mut self, func_id: u32, ip: u32, obj: Value, key: Value) -> bool {
@@ -894,7 +894,7 @@ impl<'p> Vm<'p> {
     }
 
     /// Snapshot valid constant-key `GetIndex` plans for `func_id`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_keyed_get_plan(
         &self,
         func_id: u32,
@@ -938,7 +938,7 @@ impl<'p> Vm<'p> {
 
     /// Record a `KSM_PURE_SHAPE | KSM_WRITABLE_DATA` own-data keyed write at
     /// `(func_id, ip)` for Tier O's inline constant-key `Op::SetIndex` lane.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     #[inline(never)]
     pub(crate) fn record_keyed_set_ic(&mut self, func_id: u32, ip: u32, obj: Value, key: Value) {
@@ -1012,7 +1012,7 @@ impl<'p> Vm<'p> {
     }
 
     /// Snapshot valid constant-key writable `SetIndex` plans for `func_id`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_keyed_set_plan(
         &self,
         func_id: u32,
@@ -1056,7 +1056,7 @@ impl<'p> Vm<'p> {
 
     /// Snapshot inline shape/class IC plans for constant-string `HasProp` sites
     /// (`'tagName' in node`) in `func_id`, harvested from `Vm::keyed_slot_memo`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_has_prop_plan(
         &self,
         func_id: u32,
@@ -1281,7 +1281,7 @@ impl<'p> Vm<'p> {
             | if !by_object { KSM_PURE_SHAPE } else { 0 };
         if self.keyed_slot_memo.is_empty() {
             self.keyed_slot_memo = vec![KeyedSlotMemo::EMPTY; KEYED_SLOT_MEMO_SLOTS];
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             {
                 self.keyed_slot_memo_raw = self.keyed_slot_memo.as_ptr() as u64;
             }
@@ -1367,7 +1367,7 @@ impl<'p> Vm<'p> {
                 };
             if self.keyed_slot_memo.is_empty() {
                 self.keyed_slot_memo = vec![KeyedSlotMemo::EMPTY; KEYED_SLOT_MEMO_SLOTS];
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(jit_native)]
                 {
                     self.keyed_slot_memo_raw = self.keyed_slot_memo.as_ptr() as u64;
                 }
@@ -1391,14 +1391,14 @@ impl<'p> Vm<'p> {
     /// plain object `oidx`'s shape does not own immutable string key `kidx`,
     /// binding `(shape, kidx) -> key_id` so `<stub:has_prop>` can dispatch via
     /// `proto_of[oidx]` into `es5_proto_memo`.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))), allow(dead_code))]
+    #[cfg_attr(not(all(jit_native, not(feature = "safe-sandbox"))), allow(dead_code))]
     #[inline]
     pub(crate) fn keyed_memo_put_es5_has(&mut self, oidx: u32, kidx: u32, key_id: u32) {
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))))]
+        #[cfg(not(all(jit_native, not(feature = "safe-sandbox"))))]
         {
             let _ = (oidx, kidx, key_id);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
         {
             if key_id == 0
                 || !self.deferred_ns_state.is_empty()
@@ -2181,7 +2181,7 @@ impl<'p> Vm<'p> {
     /// `@@`-escaped. The two must change together: what this answers `true`
     /// for, the interpreter appends with `push_data` and a version bump, and
     /// so does the helper.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(super) fn plain_string_key_add_clear(&self, idx: u32, k: &str) -> bool {
         !(idx == self.global_this && self.global_this != 0)
             && !self.is_indexed_proto_anchor(idx)

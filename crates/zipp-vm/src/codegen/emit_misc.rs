@@ -1879,7 +1879,7 @@ pub(crate) fn emit_math_unary_inline(ops: &mut crate::codegen::X64Asm, op: MathF
     if !crate::codegen::math_inline_enabled() {
         return false;
     }
-    let sse41 = || std::arch::is_x86_feature_detected!("sse4.1");
+    let sse41 = || crate::codegen::x86_has!("sse4.1");
     match op {
         MathFn::Sqrt => dynasm!(ops ; sqrtsd xmm0, xmm0),
         MathFn::Abs => dynasm!(ops
@@ -1982,7 +1982,7 @@ pub(crate) fn emit_math_clz32(
         ; je => helper
         ; => int_path
     );
-    if std::arch::is_x86_feature_detected!("lzcnt") {
+    if crate::codegen::x86_has!("lzcnt") {
         dynasm!(ops ; lzcnt eax, eax);
     } else {
         let zero = ops.new_dynamic_label();

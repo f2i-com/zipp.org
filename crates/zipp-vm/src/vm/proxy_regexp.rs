@@ -375,19 +375,19 @@ fn byte_hits(byte: u8, hay: &[u8]) -> (usize, usize) {
     hits.next_back().map_or((0, 0), |last| (hits.count() + 1, last))
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// Use the general ASCII range collector even for short line splits.
     fn split_lines_enabled() = "ZIPP_NO_SPLIT_LINES"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// Leave the next ready array slot cold until the split is complete.
     fn split_array_prefetch_enabled() = "ZIPP_NO_SPLIT_ARRAY_PREFETCH"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// Decline the count-and-tail shortcut on non-ASCII subjects.
     fn split_unicode_summary_enabled() = "ZIPP_NO_SPLIT_UNICODE_SUMMARY"
@@ -395,7 +395,7 @@ env_off_switch! {
 
 /// CR and LF cannot occur inside a multibyte WTF-8 sequence. Both offsets
 /// are safe byte boundaries even when adjacent code points are lone surrogates.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline]
 fn next_line_cut(hay: &[u8], p: usize) -> Option<(usize, usize)> {
     let rest = &hay[p..];
@@ -411,7 +411,7 @@ fn next_line_cut(hay: &[u8], p: usize) -> Option<(usize, usize)> {
 /// Collect just enough complete CRLF, CR or LF separators to fill a small
 /// result. A limit reached on a separator suppresses the trailing piece.
 /// Overflow declines before publishing any matches or allocating strings.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline]
 fn short_line_cuts(
     hay: &[u8],
@@ -1632,7 +1632,7 @@ pub(crate) struct MatchallSpares {
     its: [u32; 4],
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) struct RegexpIterProtocolMemo {
     rsi_version: u32,
@@ -1795,7 +1795,7 @@ env_off_switch!(
     fn regexp_match_fast_enabled() = "ZIPP_NO_REGEXP_MATCH_FAST"
 );
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline]
 pub(crate) fn regexp_match_fast_on() -> bool {
     regexp_match_fast_enabled()
@@ -1911,7 +1911,7 @@ env_off_switch! {
     fn regexp_replace_ok_inline_enabled() = "ZIPP_NO_REGEXP_REPLACE_OK_INLINE"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     fn regexp_replace_warm_enabled() = "ZIPP_NO_OPT_REPLACE_WARM"
 }
@@ -1960,7 +1960,7 @@ pub(crate) const ITFB_SPLIT_SCAN: u8 = 1 << 5;
 /// iterator record's immutable flat-ASCII subject; `u32::MAX` in both capture
 /// cells denotes an unparticipating group. The exact plan admits at most four
 /// captures, so this contains no heap Values and adds no GC tracing work.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) struct RegexpScalarMatch {
     mstart: u32,
@@ -1972,7 +1972,7 @@ pub(crate) struct RegexpScalarMatch {
 /// One not-yet-observable result from the exact non-global exec region.  The
 /// subject is an explicit VM root; all remaining fields are byte ranges into
 /// that immutable flat-ASCII string.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) struct RegexpScalarExecPending {
     pub(crate) subject: Value,
@@ -1980,14 +1980,14 @@ pub(crate) struct RegexpScalarExecPending {
     matched: RegexpScalarMatch,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) enum RegexpScalarExecStep {
     Success([Value; 4]),
     Miss,
     Decline,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) enum RegexpScalarStep {
     Success,
     Done,
@@ -2021,13 +2021,13 @@ pub(crate) struct RegexpIterRec {
     /// it is still the current count neither object has been through a
     /// collection: both are young, and no table a collection prunes names them.
     #[cfg_attr(
-        not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))),
+        not(all(jit_native, not(feature = "safe-sandbox"))),
         allow(dead_code)
     )]
     pub born: u64,
     /// Range-only result held strictly inside an active exact scalar region.
     /// Every native exit/re-entry materialises and clears it.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) scalar_pending: Option<RegexpScalarMatch>,
 }
 
@@ -3784,7 +3784,7 @@ impl<'p> Vm<'p> {
     /// The monotonic latch rules out both custom prototypes and own
     /// properties. The memo validates descriptors, including the flags
     /// accessors. Writable methods still need their current values checked.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     fn regexp_protocol_warm(&self, re: u32, replace: bool) -> bool {
         if self.regexp_custom_state != 0 || !regexp_pristine_latch_enabled() {
@@ -3804,7 +3804,7 @@ impl<'p> Vm<'p> {
             && vals.get(c.exec_slot as usize).is_some_and(|v| v.bits() == c.exec_bits)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     pub(super) fn regexp_match_proto_warm(&self, re: u32) -> bool {
         self.regexp_protocol_warm(re, false)
@@ -3814,7 +3814,7 @@ impl<'p> Vm<'p> {
     /// global reset is unobservable. The pristine-instance proof also
     /// excludes a frozen lastIndex. Keep -0 and sticky patterns on the
     /// ordinary guard, which handles their different reset rules.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline(always)]
     pub(super) fn regexp_replace_nomatch_ok(&self, re: u32, data: &crate::heap::RegExpData) -> bool {
         if !regexp_replace_warm_enabled() || !regexp_replace_ok_inline_enabled() {
@@ -3829,7 +3829,7 @@ impl<'p> Vm<'p> {
         self.regexp_replace_nomatch_slow(re)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[cold]
     #[inline(never)]
     fn regexp_replace_nomatch_slow(&self, re: u32) -> bool {
@@ -4202,7 +4202,7 @@ impl<'p> Vm<'p> {
     /// A guarded, unlimited split used only for its length and last part.
     /// Return the count in the high word and the actual tail string index
     /// in the low word. The split array stays virtual even on multi-line input.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(super) fn split_line_summary(&mut self, re: u32, input: Value) -> Result<Option<u64>, Thrown> {
         use crate::heap::{RegExpAsciiDispatch, RegExpAsciiPlan};
         if !regexp_match_fast_enabled() || !self.regexp_split_fast_ok(re)
@@ -4254,7 +4254,7 @@ impl<'p> Vm<'p> {
     /// Reconstruct only the array for a frame leaving optimized code. The
     /// original split charged the work and set RegExp statics. Repeating the
     /// RegExp protocol here could perform observable calls a second time.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[cold]
     pub(super) fn materialize_split_lines(&mut self, input: Value) -> Value {
         let _gc = self.gc_lock_guard();
@@ -4285,7 +4285,7 @@ impl<'p> Vm<'p> {
 
     /// Publish a small capture-free split after its work has been charged.
     /// Zero-width attempts can change the statics without emitting a cut.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     fn regexp_ready_split(
         &mut self,
@@ -4344,7 +4344,7 @@ impl<'p> Vm<'p> {
         input: Value,
         limit: Value,
     ) -> Result<Option<Value>, Thrown> {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if split_array_prefetch_enabled() {
             self.heap.prefetch_ready_array();
         }
@@ -4389,7 +4389,7 @@ impl<'p> Vm<'p> {
             let dispatch = r.core.ascii_dispatch_cached();
             // Avoid the general collector and per-match plan dispatch for
             // short line splits. Bound the rescan cost on overflow.
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if matches!(dispatch, crate::heap::RegExpAsciiDispatch::AsciiPlan(crate::heap::RegExpAsciiPlan::Newline))
                 && ascii_units <= 512 && split_lines_enabled() && crate::vm::split_single_ready_enabled()
             {
@@ -4446,7 +4446,7 @@ impl<'p> Vm<'p> {
                 }
                 let spans = cuts.ranges();
                 let est = spans.len() + usize::from(!hit_lim);
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 if est <= crate::heap::READY_ARRAY_CAP && crate::vm::split_single_ready_enabled() {
                     return Ok(Some(self.regexp_ready_split(input, ascii_units, spans, hit_lim, last)));
                 }
@@ -4940,7 +4940,7 @@ impl<'p> Vm<'p> {
             }
         }
         self.arr_props.insert(idx, m);
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.heap.dirty_array_snapshots();
     }
 
@@ -5152,7 +5152,7 @@ impl<'p> Vm<'p> {
             Value::heap(self.heap.alloc_js(needle))
         };
         // Preserve the intrinsic array prototype for foreign-realm calls.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.native_callee_realm.is_none() {
             let arr = self.heap.alloc_array_single_thin(whole);
             return Ok(self.regexp_publish_result(
@@ -5918,7 +5918,7 @@ impl<'p> Vm<'p> {
     /// ASCII match (`slice_start > 0`). All offsets (`mstart`, `mend`, `caps`)
     /// are absolute byte indices inside `s_idx`, while `RegExp.input` is
     /// deferred (`regexp_last[0] = Value::UNDEFINED`, `lazy.input_start = slice_start`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn regexp_record_statics_sliced_ascii(
@@ -6168,7 +6168,7 @@ impl<'p> Vm<'p> {
                 Value::UNDEFINED
             };
             let indices_arr = self.alloc_array_current_realm(idx_elems).heap_index();
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             self.heap.clear_arr_mirror(indices_arr);
             self.arr_props
                 .entry(indices_arr)
@@ -6733,11 +6733,11 @@ impl<'p> Vm<'p> {
     #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn packed_slice_lane(&self, len: usize) -> bool {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             len <= 8 && self.jit_enabled
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         {
             let _ = len;
             false
@@ -6800,7 +6800,7 @@ impl<'p> Vm<'p> {
         #[cfg(not(feature = "safe-sandbox"))]
         {
             let len = sl.len();
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if subject_ascii && self.jit_enabled {
                 if len <= 8 {
                     match self.heap.packed_ascii_probe(sl) {
@@ -6862,7 +6862,7 @@ impl<'p> Vm<'p> {
                 } else {
                     None
                 };
-                #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
                 if !whole
                     && intern.is_none()
                     && sl.len() <= 8
@@ -6883,7 +6883,7 @@ impl<'p> Vm<'p> {
         if let Some(id) = interned {
             return Value::heap(id);
         }
-        #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
         if len > 8 && self.jit_enabled && crate::vm::slice_replace_inplace_enabled() {
             if let Some(id) = self.heap.memo_ascii_piece(s_idx, r.clone()) {
                 return Value::heap(id);
@@ -6898,13 +6898,13 @@ impl<'p> Vm<'p> {
                 HeapObj::Str(js) => crate::heap::JsStr::from_ascii_slice(&js.as_bytes()[r]),
                 _ => return Value::heap(crate::heap::INTERN_EMPTY),
             };
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             let idx = if len <= 8 && self.jit_enabled {
                 self.heap.alloc_str_settled_packed_ascii(js)
             } else {
                 self.heap.alloc_str_settled(js)
             };
-            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            #[cfg(not(jit_native))]
             let idx = self.heap.alloc_str_settled(js);
             return Value::heap(idx);
         }
@@ -7123,7 +7123,7 @@ impl<'p> Vm<'p> {
     /// [`Self::regexp_exec_fast_ok`], in one pass over what both read: the
     /// usual instance (no [[Prototype]] override, nothing own) on the warm
     /// slot memo. Anything else is the two checks themselves.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     pub(crate) fn regexp_test_and_exec_intrinsic(&self, re: u32) -> bool {
         if (regexp_pristine_latch_enabled() && self.regexp_custom_state == 0)
@@ -7248,7 +7248,7 @@ impl<'p> Vm<'p> {
     /// executes the exact `RegExp.prototype.exec` protocol (`lastIndex`, Annex-B
     /// statics, throws) with `build = false`, returning `Value::TRUE` on match
     /// and `Value::NULL` on miss.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn regexp_call_direct_exec_bool(
         &mut self,
         callee: Value,
@@ -7272,7 +7272,7 @@ impl<'p> Vm<'p> {
     /// Slice `[st..en)` from `self.exec_spans.subject` when `exec_spans.valid == 2`
     /// (UTF-16 code-unit spans on a non-ASCII subject). Uses the cached UTF-16 buffer
     /// in `O(en - st)` time without rescanning from the start of the string.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn exec_span_u16_value(&mut self, st: usize, en: usize) -> Value {
         if st == en {
             return Value::heap(crate::heap::INTERN_EMPTY);
@@ -7299,7 +7299,7 @@ impl<'p> Vm<'p> {
     /// Cold deopt/bail materializer for Tier O's `ExecSpansCache`: turns the
     /// cached raw byte/UTF-16 spans into the exact JS match Array + `RegexpResultProps`
     /// (+ `.groups` when `has_named != 0`). Idempotent via `exec_spans.materialized`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     #[inline(never)]
     pub(crate) fn materialize_exec_spans(&mut self) -> Value {
@@ -7416,7 +7416,7 @@ impl<'p> Vm<'p> {
 
     /// Cold deopt/bail materializer returning the `.groups` object of the
     /// active `ExecSpansCache` match.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     #[inline(never)]
     pub(crate) fn materialize_exec_spans_groups(&mut self) -> Value {
@@ -7939,7 +7939,7 @@ impl<'p> Vm<'p> {
 
     /// Whether `it` is a %RegExpStringIterator% as `matchAll` made it: its
     /// record, its embedded prototype, and no own property over either.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn regexp_string_iter_plain(&self, it: Value) -> bool {
         if !it.is_heap() {
@@ -7958,7 +7958,7 @@ impl<'p> Vm<'p> {
     /// added, deleted or reconfigured key moves one) and the two writable
     /// slots' values read live, as [`MatchallFastSlots`] does it. `None` is
     /// "not proven": the callers' full proofs decide.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn regexp_iter_protocol_memo(&self) -> Option<RegexpIterProtocolMemo> {
         let (rsi, root, obj) = (self.regexp_string_iter_proto, self.iterator_proto_root, self.obj_proto);
@@ -7984,7 +7984,7 @@ impl<'p> Vm<'p> {
 
     /// %RegExpStringIteratorPrototype% -> %Iterator.prototype% ->
     /// %Object.prototype% -> null, as the realm set them up.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn regexp_iter_protocol_links(&self) -> bool {
         let (rsi, root, obj) = (self.regexp_string_iter_proto, self.iterator_proto_root, self.obj_proto);
@@ -7999,7 +7999,7 @@ impl<'p> Vm<'p> {
             }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     fn regexp_iter_protocol_resolve(&self) -> Option<RegexpIterProtocolMemo> {
         let (rsi, root, obj) = (self.regexp_string_iter_proto, self.iterator_proto_root, self.obj_proto);
@@ -8043,7 +8043,7 @@ impl<'p> Vm<'p> {
     /// verifies `@@iterator` is pristine `ITER_SELF` and that no `"return"`
     /// property exists anywhere on its prototype chain (so `jit_iter_close_finally`
     /// skipping `IteratorClose` on normal/break completion is exact).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn regexp_string_iter_jit_fast_ok(&self, it: Value) -> bool {
         if self.regexp_string_iters.is_empty() {
             return false;
@@ -8099,11 +8099,11 @@ impl<'p> Vm<'p> {
             ..
         } = self.regexp_string_iters.get(&it_idx)?;
         let fast = matchall_drain_fast_enabled();
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let proto_verified = fast
             && self.regexp_string_iter_plain(it)
             && self.regexp_iter_protocol_memo().is_some();
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         let proto_verified = false;
         if !proto_verified {
             self.regexp_string_iter_intrinsic_method(
@@ -8375,7 +8375,7 @@ impl<'p> Vm<'p> {
     /// leaves `re.lastIndex` untouched, and records Annex-B statics once for the
     /// final match when `count > 0`. Returns `None` with zero observable effects
     /// on any mismatch so the caller deopts to the full ES protocol.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(crate) fn regexp_matchall_count_direct(&mut self, re_idx: u32, recv: Value) -> Option<i32> {
         if !recv.is_heap() {
             return None;
@@ -8517,7 +8517,7 @@ impl<'p> Vm<'p> {
     /// `RegExp`s. Leaves `re.lastIndex = 0` and records legacy `RegExp` statics
     /// for the last match (leaving statics untouched on 0 matches). Returns
     /// `None` before mutating `lastIndex` whenever any guard declines.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(crate) fn regexp_match_count_direct(
         &mut self,
         re_idx: u32,
@@ -8640,7 +8640,7 @@ impl<'p> Vm<'p> {
     /// Pure guard for the source `GetIterator` at the exact scalar outer-loop
     /// IP. A miss has executed no getter/call and therefore resumes that same
     /// bytecode; a hit is identity because the live @@iterator is ITER_SELF.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn regexp_scalar_get_iterator_identity(&self, it: Value) -> Option<Value> {
         let rec = it
             .is_heap()
@@ -8656,7 +8656,7 @@ impl<'p> Vm<'p> {
     /// Pure guard for the following `IterPrime` Get(it,"next"). It returns
     /// the actual live data-property Value only when it is the pristine
     /// ITER_NEXT native; a replacement/accessor declines before observation.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn regexp_scalar_iter_prime(&self, it: Value) -> Option<Value> {
         let rec = it
             .is_heap()
@@ -8673,7 +8673,7 @@ impl<'p> Vm<'p> {
     /// Every eligibility/protocol check precedes lastIndex/statics/pending/done
     /// mutation. A refill only installs a pure integer scan memo and is safe to
     /// retain across a decline.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn regexp_string_iter_step_scalar(&mut self, it_idx: u32) -> RegexpScalarStep {
         if !rx_scalar_matchall_enabled() {
             return RegexpScalarStep::Decline;
@@ -8862,7 +8862,7 @@ impl<'p> Vm<'p> {
     /// that the pair is as `native_regexp_sym_matchall`'s clone path makes
     /// one — nothing own on either object, the intrinsic prototypes, the
     /// main realm — and that no collection has run since it was allocated.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn matchall_spare_put(&mut self, it_idx: u32) {
         let (matcher, born) = match self.regexp_string_iters.get(&it_idx) {
             Some(r) if r.done => (r.matcher, r.born),
@@ -8908,7 +8908,7 @@ impl<'p> Vm<'p> {
     /// Bit 50 of `req_masks` is the compiler's word that the loop is the
     /// iterator's only holder, which lets the step that finishes it hand it
     /// to `matchall_spare_put`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(crate) fn regexp_string_iter_step_spans(&mut self, it_idx: u32, req_masks: u64) -> RegexpScalarStep {
         if !matchall_step_enabled() || !slim_exec_enabled() || !matchall_batch_enabled() {
             return RegexpScalarStep::Decline;
@@ -9031,7 +9031,7 @@ impl<'p> Vm<'p> {
     /// [`Vm::regexp_record_statics_caps`] for the match `vm.exec_spans.spans`
     /// holds (`ngroups` groups, an ASCII subject of `subj_units` bytes): the
     /// deferred Annex-B record written from the span cache as it lies.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn regexp_record_statics_spans(&mut self, input_val: Value, s_idx: u32, ngroups: usize, subj_units: u32) {
         Self::record_statics_from_spans(
@@ -9050,7 +9050,7 @@ impl<'p> Vm<'p> {
     /// span cache lays them out. A null-checked `exec` has a match to record
     /// and no claim on the cache, which may hold an earlier result still
     /// being read.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn record_statics_from_spans(
         regexp_last: &mut Vec<Value>,
@@ -9104,7 +9104,7 @@ impl<'p> Vm<'p> {
 
     /// Apply the exact unary-`+` consumer to capture `capture` (1-based)
     /// directly from the pending subject range. No capture string/Array exists.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn regexp_scalar_capture_number(&self, it_idx: u32, capture: u32) -> Option<Value> {
         let r = self.regexp_string_iters.get(&it_idx)?;
         let p = r.scalar_pending?;
@@ -9144,7 +9144,7 @@ impl<'p> Vm<'p> {
     /// the outer index, Annex-B statics and the final pending `km` are published
     /// only after every scan succeeds. Therefore every `None` is a pure prefix
     /// and the established scalar step can replay the current IterNext.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn regexp_dense_array_matchall_reduce(
         &mut self,
@@ -9449,7 +9449,7 @@ impl<'p> Vm<'p> {
     /// Materialise the one pending result into the exact skipped global
     /// binding. This intentionally does NOT record Annex-B statics again: the
     /// success step already published them once in source order.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn regexp_scalar_flush(
         &mut self,
         it_idx: u32,
@@ -9500,7 +9500,7 @@ impl<'p> Vm<'p> {
     /// scalar region.  Every guard and the complete one-match scan precede
     /// Annex-B/pending mutation, so `Decline` is a pure prefix and the original
     /// RegExpMethod may be replayed exactly once by the interpreter.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn regexp_scalar_exec_step(
         &mut self,
         callee: Value,
@@ -9675,7 +9675,7 @@ impl<'p> Vm<'p> {
     /// Materialize the direct-exec result skipped by the exact region.  Annex-B
     /// statics were already published by the success helper and are not touched
     /// again. `reason == 1` denotes an observable slow-Add/re-entry exit.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn regexp_scalar_exec_flush(&mut self, global: u32, reason: u32) -> bool {
         if global as usize >= self.globals.len() {
             return false;
@@ -10563,7 +10563,7 @@ impl<'p> Vm<'p> {
     /// pure D3 body produces zero observable JS side effects, any mid-loop deopt,
     /// non-string return, or GC request returns `None` with `re.lastIndex` and
     /// `RegExp.$1..$9` untouched so the caller falls back cleanly.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(crate) fn try_regex_replace_ascii_d3_pure(
         &mut self,
         s_idx: u32,
@@ -10990,7 +10990,7 @@ impl<'p> Vm<'p> {
         Some(result)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn regex_replace_ascii_str_pre(
         &mut self,
@@ -11024,7 +11024,7 @@ impl<'p> Vm<'p> {
     /// whole match. The caller has found the first match on an ASCII subject.
     /// If the result outgrows inline storage, retry the general path before
     /// recording any statics or publishing a string.
-    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
     fn replace_short_ascii_class(
         &mut self,
         s_idx: u32,
@@ -11192,7 +11192,7 @@ impl<'p> Vm<'p> {
                     if matches!(fast_first, Some((_, None))) {
                         return Ok(Value::heap(s_idx));
                     }
-                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    #[cfg(jit_native)]
                     if global && subj_len_hint < crate::heap::STR_INLINE_CAP {
                         if let Some((false, Some((first, _)))) = fast_first {
                             if let Some(value) = self.replace_short_ascii_class(s_idx, re, repl_idx, first) {
@@ -11594,14 +11594,14 @@ impl<'p> Vm<'p> {
                             true
                         }
                         let mut mi = 0usize;
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         let mut pending_non_str: Option<(usize, usize, Value)> = None;
                         // Phase 1: zero-window D3 direct callback fast path.
                         // Every D3 body guarantees `param_count <= 3`, no `arguments`,
                         // and no `...rest`, so extra arguments past index 2 are
                         // unobservable; on any deopt (`SELF_CALL_DEOPT`) zero visible
                         // side effects occurred and Phase 2 replays `mi`.
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(repl) {
                             let _gc = self.gc_lock_guard();
                             let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
@@ -11713,7 +11713,7 @@ impl<'p> Vm<'p> {
                                 }
                             }
                         }
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         if let Some((st, en, r)) = pending_non_str {
                             let saved_roots = self.host_result_roots.len();
                             if let Err(e) = self.reserve_host_roots(3) {
@@ -13015,7 +13015,7 @@ pub(crate) fn match_variant_enabled() -> bool {
 /// slim-exec and batch rungs are part of the proof: disabling any one restores
 /// the ordinary result-array path rather than a partially enabled protocol.
 #[inline]
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn rx_scalar_matchall_enabled() -> bool {
     if cfg!(feature = "safe-sandbox") {
         return false;
@@ -13046,7 +13046,7 @@ pub(crate) fn rx_scalar_matchall_enabled() -> bool {
 /// plan. `ZIPP_NO_RX_ARRAY_MATCHALL_REDUCE=1` restores the ordinary scalar
 /// iterator path on the same binary.
 #[inline]
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn rx_dense_array_matchall_reduce_enabled() -> bool {
     if crate::WASM_STATIC_SWITCHES {
         return true;
@@ -13072,7 +13072,7 @@ pub(crate) fn rx_dense_array_matchall_reduce_enabled() -> bool {
 /// string-number grammar, compact result representation, or slim ASCII exec
 /// restores the pre-scalar native byte stream rather than a partial package.
 #[inline]
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn rx_scalar_exec_enabled() -> bool {
     if cfg!(feature = "safe-sandbox") {
         return false;
@@ -13308,7 +13308,7 @@ pub(crate) mod rxstats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_success() {
         if enabled() {
             SCALAR_SUCCESS.fetch_add(1, Ordering::Relaxed);
@@ -13316,7 +13316,7 @@ pub(crate) mod rxstats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_capture_num() {
         if enabled() {
             SCALAR_CAPTURE_NUM.fetch_add(1, Ordering::Relaxed);
@@ -13324,7 +13324,7 @@ pub(crate) mod rxstats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_materialized(slow_reentry: bool) {
         if enabled() {
             SCALAR_MATERIALIZED.fetch_add(1, Ordering::Relaxed);
@@ -13335,7 +13335,7 @@ pub(crate) mod rxstats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_elided() {
         if enabled() {
             SCALAR_ELIDED.fetch_add(1, Ordering::Relaxed);
@@ -13345,7 +13345,7 @@ pub(crate) mod rxstats {
     /// Account for the observable operations represented by one successful
     /// outer-array reduction without putting an atomic/branch in its match loop.
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_array_reduce(matches: u64, subjects: u64) {
         if enabled() {
             SCALAR_SUCCESS.fetch_add(matches, Ordering::Relaxed);
@@ -13360,7 +13360,7 @@ pub(crate) mod rxstats {
 
     /// A scalar helper guard that declined before any observable operation.
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_guard_decline() {
         if enabled() {
             SCALAR_GUARD_DECLINE.fetch_add(1, Ordering::Relaxed);
@@ -13368,7 +13368,7 @@ pub(crate) mod rxstats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_exec_success() {
         if enabled() {
             SCALAR_EXEC_SUCCESS.fetch_add(1, Ordering::Relaxed);
@@ -13376,7 +13376,7 @@ pub(crate) mod rxstats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_exec_miss() {
         if enabled() {
             SCALAR_EXEC_MISS.fetch_add(1, Ordering::Relaxed);
@@ -13384,7 +13384,7 @@ pub(crate) mod rxstats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_exec_capture_nums(n: u64) {
         if enabled() {
             SCALAR_EXEC_CAPTURE_NUM.fetch_add(n, Ordering::Relaxed);
@@ -13392,7 +13392,7 @@ pub(crate) mod rxstats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_exec_materialized(slow_reentry: bool) {
         if enabled() {
             SCALAR_EXEC_MATERIALIZED.fetch_add(1, Ordering::Relaxed);
@@ -13403,7 +13403,7 @@ pub(crate) mod rxstats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_exec_elided() {
         if enabled() {
             SCALAR_EXEC_ELIDED.fetch_add(1, Ordering::Relaxed);
@@ -13411,7 +13411,7 @@ pub(crate) mod rxstats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_exec_guard_decline() {
         if enabled() {
             SCALAR_EXEC_GUARD_DECLINE.fetch_add(1, Ordering::Relaxed);
@@ -13419,7 +13419,7 @@ pub(crate) mod rxstats {
     }
 
     #[inline]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn count_scalar_exec_pin_decline() {
         if enabled() {
             SCALAR_EXEC_PIN_DECLINE.fetch_add(1, Ordering::Relaxed);

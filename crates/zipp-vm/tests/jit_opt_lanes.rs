@@ -2,7 +2,7 @@
 //! double into an integer kind declines the stub), class getters inlined and
 //! redefined, constructors through the allocation lane, calls through the
 //! cross-call lanes, against Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"6432509 NaN NaN 0abc 0 NaN 0.5 -16.5 2660shape 11shape 2350 -20shape 387400 6765 49"####;
 

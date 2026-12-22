@@ -29,6 +29,8 @@ python-ops = ["zipp-vm/python"]
 # WebAssembly runtime features (used by release CLIs; off by default for minimal core size).
 webassembly = ["zipp-vm/webassembly"]
 wasm-jit = ["zipp-vm/wasm-jit"]
+# The JavaScript JIT on ARM64 (see zipp-vm).
+jit-a64 = ["zipp-vm/jit-a64"]
 # Optional static bundling features (for all-in-one single-file builds when desired).
 static-typescript = ["zipp-vm/typescript"]
 static-python = ["zipp-vm/python"]

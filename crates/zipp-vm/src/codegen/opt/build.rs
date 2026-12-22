@@ -2940,7 +2940,7 @@ fn math_f1_inline(op: MathFn) -> bool {
     crate::codegen::math_inline_enabled()
         && match op {
             MathFn::Sqrt | MathFn::Abs => true,
-            MathFn::Floor | MathFn::Ceil | MathFn::Trunc => std::arch::is_x86_feature_detected!("sse4.1"),
+            MathFn::Floor | MathFn::Ceil | MathFn::Trunc => crate::codegen::x86_has!("sse4.1"),
             _ => false,
         }
 }

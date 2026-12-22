@@ -1,6 +1,6 @@
 //! Element reads of every typed-array kind in compiled code: in and out of bounds,
 //! views, subarrays, resize and detach. Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"Int8Array -7500 -97 undefined undefined undefined -26 8 undefined
 Uint8Array 376500 159 undefined undefined undefined 230 8 undefined

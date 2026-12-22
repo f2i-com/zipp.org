@@ -184,7 +184,7 @@ fn tierc_app_ops_child() {
     println!("tierc-app-result:{}", output.join("|"));
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn child(mode: &str, vars: &[(&str, &str)]) -> (String, String) {
     let exe = std::env::current_exe().expect("test binary path");
     let mut cmd = std::process::Command::new(exe);
@@ -218,7 +218,7 @@ fn child(mode: &str, vars: &[(&str, &str)]) -> (String, String) {
 
 /// The default JIT child must compile the closure/iterator bodies (not just
 /// interpret), and every mode must print byte-identical output.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn app_ops_match_comparators_interpreter_and_gc_paths() {
     // B181: the closure lane is default-off pending the cross-entry
@@ -255,7 +255,7 @@ fn app_ops_match_comparators_interpreter_and_gc_paths() {
 }
 
 /// The interpreter-only build runs the same program identically.
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[test]
 fn app_ops_match_interpreter_semantics_without_tier_c() {
     assert!(!run_source(SOURCE).is_empty());

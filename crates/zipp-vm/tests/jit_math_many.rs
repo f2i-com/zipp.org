@@ -1,5 +1,5 @@
 //! `Math.min`, `max` and `hypot` past two arguments, in compiled code, against Node.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"sum3 1921875
 hyp 1948179.8076530558

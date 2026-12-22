@@ -63,13 +63,13 @@ impl<'p> Vm<'p> {
                 stack[..len].make_ascii_lowercase();
             }
             let js = crate::heap::JsStr::from_ascii_slice(&stack[..len]);
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             let idx_out = if len <= 8 {
                 self.heap.alloc_str_settled_packed_ascii(js)
             } else {
                 self.heap.alloc_str_settled(js)
             };
-            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            #[cfg(not(jit_native))]
             let idx_out = self.heap.alloc_str_settled(js);
             idx_out
         } else {
@@ -1949,7 +1949,7 @@ impl<'p> Vm<'p> {
                                     + ((sl[0] - b'0') as u32 * 10 + (sl[1] - b'0') as u32),
                             ));
                         }
-                        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
                         if sl.len() <= 8 && self.jit_enabled {
                             if let Some(hit) = self.heap.packed_ascii_hit(sl) {
                                 return Some(Value::heap(hit));
@@ -1965,7 +1965,7 @@ impl<'p> Vm<'p> {
         };
         if let Some((a, b)) = ascii_fast {
             let slen = b - a;
-            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
             if inplace && slen > 8 && self.jit_enabled {
                 if let Some(id) = self.heap.memo_ascii_piece(idx, a..b) {
                     return Some(Value::heap(id));

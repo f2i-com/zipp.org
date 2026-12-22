@@ -87,7 +87,7 @@ impl<'p> Vm<'p> {
             self.heap.exclude_footprint_since(footprint_before);
             self.module_func_ranges
                 .push((base, base + functions.len() as u32, u32::MAX));
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             self.jit.python_functions_installed(base as usize, functions);
             let top = base + functions.len() as u32 - 1;
             let code = Value::heap(self.heap.alloc(HeapObj::Func(top)));

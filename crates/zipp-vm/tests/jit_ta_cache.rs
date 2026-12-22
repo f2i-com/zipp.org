@@ -1,5 +1,5 @@
 //! Typed-array element reads and writes through Tier C's receiver cache, against Node: every kind, views, detach, transfer, resize, slot reuse.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"Int8Array 44 0,0,-1,-1,-1,0,-1,7
 Uint8Array 1068 0,0,255,255,255,0,255,7

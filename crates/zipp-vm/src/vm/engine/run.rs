@@ -20,23 +20,23 @@ env_off_switch! {
     /// the frame stack is empty, as it did for every body: a promise reaction's
     /// int-tier callback then takes a frame of its own again. The two sides of a
     /// one-binary A/B.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn job_int_window_enabled() = "ZIPP_NO_JOB_INT_WINDOW"
 }
 
 /// What `Vm::call_compiled_windowed_raw` did (its report's first half).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const WINDOWED_NOT_RUN: u32 = 0;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const WINDOWED_DONE: u32 = 1;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const WINDOWED_THREW: u32 = 2;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const WINDOWED_BAILED: u32 = 3;
 
 /// Result of a frame-free derived constructor run (`Vm::call_derived_ctor_windowed`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) struct DerivedCtorOut {
     pub(crate) ret: Value,
     pub(crate) super_done: bool,
@@ -55,14 +55,14 @@ pub(crate) enum CtorChainTarget {
     EmptyBase,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const DERIVED_CTOR_CHAIN_SLOTS: usize = 256;
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const CTOR_CHAIN_PRIV: u8 = 1 << 0;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const CTOR_CHAIN_THUNK: u8 = 1 << 1;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const CTOR_CHAIN_NEW_CLASS_OK: u8 = 1 << 2;
 
 /// Cached O(1) entry for `Vm::resolve_ctor_chain_cached`: avoids re-walking
@@ -70,7 +70,7 @@ pub(crate) const CTOR_CHAIN_NEW_CLASS_OK: u8 = 1 << 2;
 /// -> Node`) and re-running `class_body_fn`/`ic_plain_fn` on every `new`/`super`.
 /// 64-byte `#[repr(C)]` layout so `<stub:new_class>` can probe it directly in
 /// native code (1 shift + 1 cacheline load).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct DerivedCtorChainEntry {
@@ -99,7 +99,7 @@ pub(crate) struct DerivedCtorChainEntry {
     pub(crate) cached_entry: usize,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl DerivedCtorChainEntry {
     pub(crate) const EMPTY: Self = Self {
         start_ci: u32::MAX,
@@ -130,7 +130,7 @@ impl DerivedCtorChainEntry {
     }
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod tier_a_module_pin_tests {
     use super::*;
 
@@ -201,6 +201,9 @@ console.log("module-rec:" + sum);
 
     #[test]
     fn module_entries_pin_before_tier_a_new_ground() {
+        if !crate::native_tier_on() {
+            return;
+        }
         let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "vm::engine::run::tier_a_module_pin_tests::module_pin_child",
@@ -250,6 +253,9 @@ console.log("module-rec:" + sum);
     /// getter's path brought it up to date.
     #[test]
     fn a_getter_entered_from_the_runtime_has_its_route_epoch_refreshed() {
+        if !crate::native_tier_on() {
+            return;
+        }
         let source = "var g = 1, other = 1;             var V = Symbol('v'); class Attr { constructor(v) { this[V] = v; } get value() { return this[V] + g; } }             class Wide extends Attr { constructor(v) { super(v); this.w = 1; } }             var nodes = []; for (var i = 0; i < 64; i++) nodes.push(i & 1 ? new Attr(i) : new Wide(i));             function sum(n) { var s = 0; for (var i = 0; i < n; i++) s += nodes[i & 63].value; return s; }             var first = sum(20000);             Object.defineProperty(globalThis, 'other', { value: 2 });             console.log(first, sum(20000), other);";
         let ast = crate::front::parse_script(source).expect("script parses");
         let program = crate::compile::compile_main_program(&ast, source).expect("script compiles");
@@ -370,7 +376,7 @@ impl<'p> Vm<'p> {
         // append callee windows without reallocating `self.regs` (which would
         // dangle the native code's window pointer). Must happen while regs holds
         // only the top frame so the reservation math is relative to a known base.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.reserve_jit_regs();
         self.frames.push(Frame {
             super_done: false,
@@ -472,7 +478,7 @@ impl<'p> Vm<'p> {
         // loader-installed function can retain a native window pointer. The
         // helper is idempotent for the ordinary `run(); run_module_entry()`
         // composition.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.reserve_jit_regs();
         self.set_module_entry(path, read);
         let r = self.import_module(path, None);
@@ -603,7 +609,7 @@ impl<'p> Vm<'p> {
         // Unlike `run_with_prelude`, this direct async module entry has no
         // top-level script frame on which to perform the native register pin.
         // Establish it before the async body can call a Tier-A function.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.reserve_jit_regs();
         // Module top-level `this` is undefined. alloc_async builds + drives the
         // activation to its first await; drain_microtasks runs it to completion.
@@ -672,7 +678,7 @@ impl<'p> Vm<'p> {
     /// If `callee` is an arrow function value, its lexically-captured `this`; else
     /// `None`. Used by call paths that hold the callee Value rather than its
     /// `(func_id, closure)` pair.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn arrow_captured_this(&self, callee: Value) -> Option<Value> {
         if callee.is_heap() {
             if let HeapObj::Closure { func, this_val, .. } = self.heap.get(callee.heap_index()) {
@@ -1367,7 +1373,7 @@ impl<'p> Vm<'p> {
         // Both native entries below want a compiled body, which a VM with its
         // JIT off has none of: the two calls were a twentieth of a Proxy trap
         // made from interpreted code.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.jit_enabled && self.jit.fn_state(func_id) == crate::codegen::FN_COMPILED {
             if let Some(r) =
                 self.call_compiled_windowed(callee, this, WinArgs::Slice(args), func_id, closure)
@@ -1469,7 +1475,7 @@ impl<'p> Vm<'p> {
             new_target,
             callee,
         });
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.jit_enabled && self.jit.fn_state(func_id) == crate::codegen::FN_COMPILED {
             if let Some(r) = self.frame_run_compiled(func_id, stop_depth) {
                 return r;
@@ -1497,7 +1503,7 @@ impl<'p> Vm<'p> {
     /// pending `new.target` and built the frame from the copy) and entered
     /// the body from there: two fifths of what a `super(...)` cost.
     /// Outcome of a frame-free derived constructor run (`call_derived_ctor_windowed`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn active_derived_ctor(&self) -> Option<&crate::vm::DerivedCtorState> {
         let top = self.derived_ctor_stack.last()?;
@@ -1512,7 +1518,7 @@ impl<'p> Vm<'p> {
         }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn active_derived_ctor_mut(&mut self) -> Option<&mut crate::vm::DerivedCtorState> {
         let fdepth = self.frames.len();
@@ -1533,11 +1539,11 @@ impl<'p> Vm<'p> {
 
     #[inline]
     pub(crate) fn in_derived_ctor_framefree(&self) -> bool {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             self.active_derived_ctor().is_some()
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         {
             false
         }
@@ -1589,7 +1595,7 @@ impl<'p> Vm<'p> {
     /// + `ic_plain_fn` for `jit_new_derived_class` and `super_parent_direct`,
     /// guarded by `versions[start_ci]` and `heap.chain_epoch` (with
     /// `guard_version` stamped on every walked class hop).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn resolve_ctor_chain_cached(
         &mut self,
@@ -1607,7 +1613,7 @@ impl<'p> Vm<'p> {
             .map(|entry| (slot, entry))
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     #[inline(never)]
     fn resolve_ctor_chain_cached_slow(
@@ -1770,7 +1776,7 @@ impl<'p> Vm<'p> {
     /// Promote a resolved `derived_ctor_chain_cache[slot]` entry so the zero-FFI
     /// `<stub:new_class>` stub can construct instances directly after the first
     /// construction has learned `ctor_field_hint[ctor_fid]`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn promote_ctor_chain_new_class(&mut self, slot: usize, ci: u32, ctor_fid: u32) {
         #[cfg(not(feature = "safe-sandbox"))]
@@ -1825,7 +1831,7 @@ impl<'p> Vm<'p> {
     /// - `2`: eligible with `this_tdz` tracked.
     /// - `3`: must run frame-backed (handlers, arrows, eval, `new.target`,
     ///   rest/arguments, legacy fn props, generator/async).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ctor_derived_ff(&mut self, fid: u32) -> u8 {
         let f = fid as usize;
         if let Some(&s) = self.ctor_derived_ff.get(f) {
@@ -1894,7 +1900,7 @@ impl<'p> Vm<'p> {
     /// in `mark_roots`). Returns `None` with no side effect if the body is not
     /// eligible/compiled or bails at `ip == 0`; on a mid-body bail (`bail > 0`),
     /// materializes the exact `Frame` and finishes on the interpreter.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn call_derived_ctor_windowed(
         &mut self,
@@ -2021,7 +2027,10 @@ impl<'p> Vm<'p> {
         }
         let regs_ptr = unsafe { self.regs.as_mut_ptr().add(win) } as *mut u64;
         let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
-        let f: extern "win64" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
+        #[cfg(target_arch = "aarch64")]
+let f = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry as usize, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
+#[cfg(not(target_arch = "aarch64"))]
+let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             unsafe { core::mem::transmute(entry) };
         let mut bail: u32 = crate::codegen::NO_BAIL;
         self.run_loop_depth += 1;
@@ -2065,7 +2074,7 @@ impl<'p> Vm<'p> {
     /// or threw inside a lazy handler bracket by materializing its exact `Frame`
     /// (including `super_done`, `new_target`, `this_tdz`, `super_called`,
     /// `super_this`, and any deferred lazy handlers) over the existing window.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     #[inline(never)]
     pub(crate) fn resume_frame_window_derived(
@@ -2147,7 +2156,7 @@ impl<'p> Vm<'p> {
         })
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(never)]
     fn super_array_direct(
         &mut self,
@@ -2234,7 +2243,7 @@ impl<'p> Vm<'p> {
         Some(Ok(obj))
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn super_parent_direct(
         &mut self,
@@ -2395,7 +2404,7 @@ impl<'p> Vm<'p> {
     /// in [`DerivedCtorChainEntry`]), reusing the cached native entry pointer
     /// (`cached_entry` / `derived_ff_mode`) so `super()` chains skip repeated
     /// `ctor_body_framefree`, `jit.fn_state`, `jit.cross_entry`, and `func()` lookups.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn call_base_ctor_windowed(
         &mut self,
         chain_slot: usize,
@@ -2499,7 +2508,10 @@ impl<'p> Vm<'p> {
         }
         let regs_ptr = unsafe { self.regs.as_mut_ptr().add(win) } as *mut u64;
         let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
-        let f: extern "win64" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
+        #[cfg(target_arch = "aarch64")]
+let f = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry as usize, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
+#[cfg(not(target_arch = "aarch64"))]
+let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             unsafe { core::mem::transmute(entry) };
         let mut bail: u32 = crate::codegen::NO_BAIL;
         self.run_loop_depth += 1;
@@ -2541,7 +2553,7 @@ impl<'p> Vm<'p> {
     /// nothing in it can observe the frame's `new.target` (a `new.target`
     /// read, an arrow that captures it, a direct `eval`). Scanned once per
     /// function (`ctor_framefree`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn ctor_body_framefree(&mut self, fid: u32) -> bool {
         let f = fid as usize;
         if let Some(&s) = self.ctor_framefree.get(f) {
@@ -2578,7 +2590,7 @@ impl<'p> Vm<'p> {
     /// `replace` function, a getter read by a builtin, and every other call
     /// a builtin makes paid a `Frame` push and pop and `try_run_jit`'s
     /// frame-backed entry around a body that needs none of it.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     pub(crate) fn call_compiled_windowed(
         &mut self,
@@ -2593,7 +2605,7 @@ impl<'p> Vm<'p> {
 
     /// Only dispatch knows the unwind boundary. When its caller will catch
     /// the pending value, no host-visible error string is needed.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     pub(crate) fn call_windowed_with_handler(
         &mut self,
@@ -2629,7 +2641,7 @@ impl<'p> Vm<'p> {
 
     /// The result of a windowed run that threw or bailed past its entry
     /// (`call_compiled_windowed_raw`'s `WINDOWED_THREW` / `WINDOWED_BAILED`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     #[inline(never)]
     pub(crate) fn finish_compiled_windowed(
@@ -2659,7 +2671,7 @@ impl<'p> Vm<'p> {
     /// bits for `WINDOWED_DONE`, the thrown value's for `WINDOWED_THREW`,
     /// `bail << 32 | window` for `WINDOWED_BAILED`, nothing for
     /// `WINDOWED_NOT_RUN` (nothing done).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(never)]
     fn call_compiled_windowed_raw(
         &mut self,
@@ -2788,7 +2800,10 @@ impl<'p> Vm<'p> {
         // bits` (mapped once, and parked rather than freed if the body is
         // evicted); the window has `callee_regs` valid slots in the pinned
         // register file; `vm_ptr` is valid for the call.
-        let f: extern "win64" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
+        #[cfg(target_arch = "aarch64")]
+let f = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry as usize, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
+#[cfg(not(target_arch = "aarch64"))]
+let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             unsafe { core::mem::transmute(entry) };
         let mut bail: u32 = crate::codegen::NO_BAIL;
         // A Rust-stack re-entry like a nested `run_loop`, charged like one.
@@ -2839,7 +2854,7 @@ impl<'p> Vm<'p> {
     /// comparator, an array callback that captures) paid for `run_loop` and
     /// the dispatch function's entry around every call only to reach this
     /// same native entry: a fifth of a reaction job.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn frame_run_compiled(&mut self, fid: u32, stop: usize) -> Option<Result<Value, Thrown>> {
         if !self.jit_enabled
@@ -2920,7 +2935,7 @@ impl<'p> Vm<'p> {
     /// no `this` binding, no argument copy, no `arguments` object (the native
     /// entry never compiles a callback that materialises one). Realm context
     /// is installed as `call_value_plain` installs it.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn resume_frame_window(
         &mut self,
         callee: Value,
@@ -2942,7 +2957,7 @@ impl<'p> Vm<'p> {
         result
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn resume_frame_window_body(
         &mut self,
         callee: Value,
@@ -3018,7 +3033,7 @@ impl<'p> Vm<'p> {
             )));
         }
         debug_assert_eq!(self.globals.len(), s);
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         debug_assert!(s < self.globals.capacity() && s < self.global_gens.capacity());
         self.globals.push(seed);
         self.global_gens.push(0);
@@ -3558,7 +3573,7 @@ impl<'p> Vm<'p> {
         }
         // Native code already running validated its routes before this.
         self.jit_route_dirty = 1;
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             self.jit.hot.route_dirty = 1;
         }
@@ -3568,7 +3583,7 @@ impl<'p> Vm<'p> {
     /// validated for the current epoch (`jit_globals_still_routable`): it
     /// runs with `jit_route_dirty` clear. Answers what the flag held, for
     /// [`Self::route_run_end`].
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     pub(crate) fn route_run_begin(&mut self) -> u8 {
         self.jit.hot.route_dirty = 0;
@@ -3578,7 +3593,7 @@ impl<'p> Vm<'p> {
     /// The native run [`Self::route_run_begin`] opened has ended: the code
     /// that called it is stale if it was before (`prev`), or if a route
     /// changed during the run.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     pub(crate) fn route_run_end(&mut self, prev: u8) {
         self.jit_route_dirty |= prev;
@@ -3652,7 +3667,7 @@ impl<'p> Vm<'p> {
     /// `$262.evalScript` installation can add a persistent const binding after
     /// native code was compiled, so this predicate is also used by epoch-time
     /// revalidation rather than only by cold planners.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn global_store_slot_directly_routable(&self, slot: u32) -> bool {
         self.global_slot_directly_routable(slot)
@@ -3672,7 +3687,7 @@ impl<'p> Vm<'p> {
     /// call interprets, exactly like the SROA shape guard in `try_run_osr`. If the
     /// binding is later re-created the next epoch bump re-validates it and native
     /// execution resumes on its own.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_globals_still_routable(&mut self, func_id: u32) -> bool {
         let epoch = self.global_route_epoch;
         let idx = func_id as usize;

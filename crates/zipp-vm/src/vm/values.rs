@@ -12,7 +12,7 @@ env_off_switch! {
     /// `ZIPP_NO_JIT_IN_PLAIN=1`: compiled `in` on a plain object asks
     /// `has_property` again instead of the interpreter's key-as-it-lies arms
     /// (`has_property_jit`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn jit_in_plain_enabled() = "ZIPP_NO_JIT_IN_PLAIN"
 }
@@ -45,7 +45,7 @@ enum PlainHas {
     ClassAbsent([u32; 8], u8),
     /// Found along an ordinary ES5 custom-prototype chain (`hops[0]` is
     /// `proto_of[idx]`, all hops plain non-ctor non-class objects).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     Es5Proto {
         hops: [u32; 8],
         nhops: u8,
@@ -55,7 +55,7 @@ enum PlainHas {
     },
     /// Proved absent along an ordinary ES5 custom-prototype chain (`hops[0]` is
     /// `proto_of[idx]`, all hops plain non-ctor non-class objects).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     Es5Absent([u32; 8], u8),
 }
 
@@ -153,7 +153,7 @@ impl<'p> Vm<'p> {
     /// main-realm intrinsic data property can be returned directly. Every own
     /// shadow, accessor, foreign prototype, or replacement declines before an
     /// observable effect and is replayed by the interpreter.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn captured_regexp_method_get_intrinsic(
         &self,
         op: crate::bytecode::RegExpMethod,
@@ -717,12 +717,12 @@ impl<'p> Vm<'p> {
     /// Whether `func_id` (or any nested function up to depth 4) can observe
     /// `new.target` (directly or via `DirectEval`). Used at JIT compile time
     /// to license inline `MakeArrow` allocation without `closure_new_target`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn func_needs_new_target(&self, func_id: u32) -> bool {
         self.func_needs_new_target_depth(func_id, 0)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn func_needs_new_target_depth(&self, func_id: u32, depth: u8) -> bool {
         let idx = func_id as usize;
         let func_count = self.main_func_count.saturating_add(self.eval_funcs.len());
@@ -926,7 +926,7 @@ impl<'p> Vm<'p> {
     /// Whether [`Vm::brand_instance`] installs a brand on an instance of the
     /// class at heap `class`: it declares private methods or accessors. (Only
     /// the native tiers' store-only `new` asks.)
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) fn class_brands_instances(&self, class: u32) -> bool {
         if self.brand_private_names.is_empty() {
             return false;
@@ -2054,7 +2054,7 @@ impl<'p> Vm<'p> {
         let mut tag = None;
         let mut saw_class = false;
         let mut recv_clean_class = false;
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
         let mut recv_es5_plain = false;
         let mut hops = [0u32; 8];
         let mut nhops: u8 = 0;
@@ -2076,7 +2076,7 @@ impl<'p> Vm<'p> {
             let HeapObj::Object(m) = self.heap.get(cur) else {
                 return None;
             };
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
             if depth == 0 {
                 recv_es5_plain = !m.is_ctor
                     && m.class.is_none()
@@ -2103,7 +2103,7 @@ impl<'p> Vm<'p> {
                 } else if recv_clean_class && nhops <= 8 {
                     PlainHas::ClassProto(hops, nhops)
                 } else {
-                    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
                     if recv_es5_plain && nhops <= 8 && (slot as usize) < m.vals_len() {
                         let is_getter = m.is_accessor_at(slot);
                         let val = m.val_at(slot);
@@ -2162,7 +2162,7 @@ impl<'p> Vm<'p> {
                             PlainHas::ClassAbsent([0; 8], u8::MAX)
                         }
                     } else {
-                        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
                         if recv_es5_plain && nhops > 0 && nhops <= 8 {
                             return Some(PlainHas::Es5Absent(hops, nhops));
                         }
@@ -2180,7 +2180,7 @@ impl<'p> Vm<'p> {
                             PlainHas::ClassAbsent([0; 8], u8::MAX)
                         }
                     } else {
-                        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
                         if recv_es5_plain && nhops > 0 && nhops <= 8 {
                             return Some(PlainHas::Es5Absent(hops, nhops));
                         }
@@ -2192,7 +2192,7 @@ impl<'p> Vm<'p> {
         None
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn plain_string_key_has(&self, idx: u32, key: Value) -> Option<bool> {
         self.plain_string_key_has_detail(idx, key)
             .map(|r| !matches!(r, PlainHas::Absent | PlainHas::ClassAbsent(..)))
@@ -2234,7 +2234,7 @@ impl<'p> Vm<'p> {
                 }
                 false
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
             PlainHas::Es5Proto {
                 hops,
                 nhops,
@@ -2275,7 +2275,7 @@ impl<'p> Vm<'p> {
                 }
                 true
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
             PlainHas::Es5Absent(hops, nhops) => {
                 if (nhops as usize) <= hops.len() && nhops > 0 && self.realm_global_objs.is_empty() {
                     let key_id = if let HeapObj::Str(js) = self.heap.get(kidx) {
@@ -2302,7 +2302,7 @@ impl<'p> Vm<'p> {
         })
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn jit_plain_has_memo(&mut self, idx: u32, key: Value) -> Option<bool> {
         if !jit_in_plain_enabled() {
@@ -2726,7 +2726,7 @@ impl<'p> Vm<'p> {
     /// for a non-Proxy chain. `has_property` is `&self`: it performs no VM-heap
     /// allocation (only a transient Rust `key_of` String for the rare arr_props
     /// overlay probe), so no GC safe point and no pinned-pointer concern.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn has_property_jit(&self, obj: Value, key: Value) -> Option<bool> {
         // Fast single-pass plain-object + flat-string path: `plain_string_key_has`
         // rejects non-Object receivers, Proxies, class instances, deferred
@@ -4037,7 +4037,7 @@ impl<'p> Vm<'p> {
 
     /// Materialize a fresh `RegExp` object for an elided inline literal on the
     /// slow fallback path (`jit_materialize_regexp_lit`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn regexp_literal_object_fresh(
         &mut self,
@@ -4053,7 +4053,7 @@ impl<'p> Vm<'p> {
     /// resetting `last_index` to `0` if dirty. Zero `FxHashMap` probe, zero
     /// `Arc` refcount churn, and zero heap allocation on hit. Returns `Ok(None)`
     /// for child realms or lone-surrogate exact-source literals.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn regexp_lit_cached_vehicle(
         &mut self,
@@ -4085,7 +4085,7 @@ impl<'p> Vm<'p> {
         self.regexp_lit_cached_vehicle_miss(slot, func_id, pat, flg)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     #[cold]
     #[inline(never)]
     fn regexp_lit_cached_vehicle_miss(

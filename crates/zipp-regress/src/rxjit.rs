@@ -41,7 +41,7 @@ use crate::insn::{CompiledRegex, Insn, StartPredicate};
 use crate::matchers::{ASCIICharProperties, CharProperties};
 use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer};
 use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
@@ -407,11 +407,11 @@ struct JitCtx {
 pub(crate) struct JitCode {
     /// Keeps the mapping alive; `entry` and optional `scan_entry` point into it.
     _buf: ExecutableBuffer,
-    entry: unsafe extern "win64" fn(*mut JitCtx) -> i64,
+    entry: unsafe extern "efiapi" fn(*mut JitCtx) -> i64,
     /// Optional fused search-loop entry that advances `rbx` across failed
     /// candidates natively (inlined SSE2 ByteSet1/2/3, ByteBracket table, or
     /// Arbitrary) without returning across the Win64 ABI per candidate.
-    scan_entry: Option<unsafe extern "win64" fn(*mut JitCtx) -> i64>,
+    scan_entry: Option<unsafe extern "efiapi" fn(*mut JitCtx) -> i64>,
     groups: usize,
     loops: usize,
     /// Whether the emitted prologue sets all `2 * groups` capture slots to
@@ -3827,12 +3827,12 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
     let buf = ops.finalize().ok()?;
     debug_assert_eq!(buf.ptr(dynasmrt::AssemblyOffset(0)) as usize & 15, 0);
     let entry = unsafe {
-        core::mem::transmute::<*const u8, unsafe extern "win64" fn(*mut JitCtx) -> i64>(
+        core::mem::transmute::<*const u8, unsafe extern "efiapi" fn(*mut JitCtx) -> i64>(
             buf.ptr(dynasmrt::AssemblyOffset(0)),
         )
     };
     let scan_entry = scan_offset.map(|off| unsafe {
-        core::mem::transmute::<*const u8, unsafe extern "win64" fn(*mut JitCtx) -> i64>(buf.ptr(off))
+        core::mem::transmute::<*const u8, unsafe extern "efiapi" fn(*mut JitCtx) -> i64>(buf.ptr(off))
     });
     COMPILED.fetch_add(1, Ordering::Relaxed);
     Some(JitCode {

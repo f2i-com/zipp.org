@@ -1,6 +1,6 @@
 //! A property read, a write and a for-of step that no cache answers finish in the`n//! helper: primitives, exotic receivers, proxies, frozen slots, every iterator,
 //! and each one's throw. Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"function,function,function,function,function,function,function,function,function,function,function,function,function
 TypeError Cannot read properties of null (reading 

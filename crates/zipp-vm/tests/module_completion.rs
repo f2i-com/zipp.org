@@ -15,7 +15,7 @@
 //! one observable completion value — is preserved, including through a hot
 //! loop as the final statement.
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const NEST: &str = r#"
 var s = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";

@@ -270,7 +270,7 @@ env_off_switch! {
 env_off_switch! {
     /// `ZIPP_NO_ALLOC_LEAF=1`: a leaf body with a `new` (`Vm::plan_alloc_leaf`)
     /// is not inlined, as before, for an A/B on one binary.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn alloc_leaf_enabled() = "ZIPP_NO_ALLOC_LEAF"
 }
 
@@ -380,7 +380,7 @@ fn scan_store_body(p: &crate::bytecode::FuncProto) -> Option<Vec<(String, StoreS
 /// of a name already stored is that store's register; any other read of
 /// `this`, a branch (the instance's shape would depend on it) or a capture
 /// (the plan bakes no cells) keeps the body's path.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn scan_compute_body(
     p: &crate::bytecode::FuncProto,
 ) -> Option<(Vec<Instr>, Vec<String>, Vec<crate::codegen::NewLaneVal>)> {
@@ -479,26 +479,26 @@ const NO_INSTANCE: u32 = u32::MAX;
 /// Sites [`Vm::note_new_site`] remembers, at first and at most. Direct-mapped,
 /// and doubled when two sites meet: a compile that finds another site in its
 /// place plans no lane.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const NEW_SITES: usize = 64;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const NEW_SITES_MAX: usize = 4096;
 
 /// Where `key` lives in a table of `len` (a power of two) sites.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn new_site_at(key: u64, len: usize) -> usize {
     (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & (len - 1)
 }
 
 /// One remembered `new` site: `(func << 32) | ip`, the callee's bits and its
 /// slot's version.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) type NewSite = (u64, u64, u32);
 
 impl<'p> Vm<'p> {
     /// The interpreter ran `new` at this ip of the running function with the
     /// callee `cv`: what a compile of the site plans against.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(never)]
     pub(crate) fn note_new_site(&mut self, ip: usize, cv: Value) {
         if !cv.is_heap() {
@@ -526,7 +526,7 @@ impl<'p> Vm<'p> {
 
     /// Plan a lane for each `New` site of `func_id` whose constructor, as last
     /// seen there, only stores its arguments (see [`crate::codegen::NewLanePlan`]).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn plan_new_lanes(
         &mut self,
         func_id: u32,
@@ -575,7 +575,7 @@ impl<'p> Vm<'p> {
     /// have been seen by the interpreter with the class it still holds and
     /// get a store-only lane (`plan_new_lane`); every class must have been
     /// evaluated once. `None` keeps the call. Off under `ZIPP_NO_ALLOC_LEAF`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn plan_alloc_leaf(
         &mut self,
@@ -641,7 +641,7 @@ impl<'p> Vm<'p> {
     /// What `new` of the callee `bits` makes: the constructor's fid, the
     /// instance's class (`u32::MAX` for a plain function's) and its
     /// [[Prototype]] if it is a plain function's.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn new_target(&mut self, bits: u64) -> Option<(u32, u32, Option<u32>)> {
         let cv = Value::from_bits(bits);
         let ci = cv.heap_index();
@@ -664,7 +664,7 @@ impl<'p> Vm<'p> {
 
     /// The lane for `new` of `bits`, given the `vals` its instance holds under
     /// `keys`: the proof `ctor_store_new` would make for those names now.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn new_lane_proved(
         &mut self,
         bits: u64,
@@ -695,7 +695,7 @@ impl<'p> Vm<'p> {
     }
 
     /// [`Self::plan_new_lanes`] for a callee whose body only stores.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn plan_new_lane(&mut self, bits: u64, callee_ver: u32, argc: u16) -> Option<crate::codegen::NewLanePlan> {
         use crate::codegen::NewLaneVal;
         let (fid, class, proto) = self.new_target(bits)?;
@@ -715,7 +715,7 @@ impl<'p> Vm<'p> {
     /// [`Self::plan_new_lanes`] for a callee whose body computes what it
     /// stores: a leaf inline of the body with the stores staged in registers
     /// past its own, around the lane that makes the instance from them.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn plan_new_leaf(
         &mut self,
         func_id: u32,

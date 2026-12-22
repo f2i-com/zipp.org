@@ -153,7 +153,7 @@ impl<'p> Vm<'p> {
         // either as the interpreter frame its region runs in, whose ip it
         // corrects, or as no frame at all.
         let (site, depth) = self.jit_new_site;
-        let compiled = cfg!(all(feature = "jit", target_arch = "x86_64"));
+        let compiled = cfg!(jit_native);
         let site = (compiled && site != NO_JIT_SITE && depth <= self.frames.len()).then(|| {
             let (func, ip) = ((site >> 32) as u32, site as u32 as u64);
             (depth, func, (func as u64) << 32 | ((ip + 1) & (NO_POS - 1)))

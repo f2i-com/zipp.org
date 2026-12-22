@@ -18,7 +18,7 @@ impl<'p> Vm<'p> {
     /// Estimate the remaining allocations in a counted range at OSR entry.
     /// This is only a nursery scheduling hint. Never specialise the generated
     /// code or assume that the trip count or the class will stay the same.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(crate) fn py_hint_constructor_loop(&mut self, fid: u32, base: usize, start: usize, end: usize) {
         use crate::bytecode::Instr;
         let body = &self.func(fid as usize).code[start..=end];
@@ -58,8 +58,8 @@ impl<'p> Vm<'p> {
     ///
     /// A GC safe point, like every allocating JIT helper: the frame's values
     /// all live in the register file.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_op(vm: *mut core::ffi::c_void, regs: *const u64, packed: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_op(vm: *mut core::ffi::c_void, regs: *const u64, packed: u64) -> u64 {
         use crate::codegen::{PY_BAIL, PY_NEXT, PY_SLOW, PY_TAKEN, PY_THREW};
         if vm.is_null() {
             return PY_BAIL;
@@ -156,8 +156,8 @@ impl<'p> Vm<'p> {
     /// `PyCall` (the native's fallback `j<n>` is guest code), a GC safe
     /// point as it is, and a raise leaves the frame's ip at the instruction
     /// as the step does.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_call(vm: *mut core::ffi::c_void, regs: *const u64, packed: u64, ops: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_call(vm: *mut core::ffi::c_void, regs: *const u64, packed: u64, ops: u64) -> u64 {
         use crate::codegen::{PY_BAIL, PY_NEXT, PY_THREW};
         if vm.is_null() {
             return PY_BAIL;
@@ -413,7 +413,7 @@ impl<'p> Vm<'p> {
     /// bypasses `jit_py_op` -> `py_step_call` -> `py_call_target` ->
     /// `jit_py_call_run` -> `jit_frame_run_native` -> `try_run_jit` ->
     /// `pop_frame_with` and both `Jit::compiled` HashMap probes.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn jit_py_call_lean_direct(
@@ -499,7 +499,7 @@ impl<'p> Vm<'p> {
 
     /// Unwrap a Python bound method (`{ cls: T.method, func, self }`) using the
     /// lazily learned `bound_shape` fast path (1 shape compare) when available.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn py_unwrap_bound_method(&self, fv: Value) -> Option<(Value, Value)> {
         let rt = self.py_rt.as_deref()?;
@@ -540,7 +540,7 @@ impl<'p> Vm<'p> {
 
     /// Execute a resolved bound Python method (`inner_f` + `bound_self`) natively
     /// through `jit_py_call_exec_native`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn jit_py_call_bound_exec(
@@ -622,7 +622,7 @@ impl<'p> Vm<'p> {
     /// Cached `ic::CALL_BOUND` fast hit path: validates `fv` is a bound method
     /// whose inner `func` matches `e.a` and reuses `py_lean_hit` with zero
     /// string-key scans.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn jit_py_call_bound_hit(
@@ -658,7 +658,7 @@ impl<'p> Vm<'p> {
     /// `{ cls: T.method, func, self }`) at a `PyCall` site when the inner
     /// Python function is already compiled (e.g. `self.out(data)` in `html2text`,
     /// `self._make_match_rules(...)` in `markdownify`). Populates `ic::CALL_BOUND`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn jit_py_call_bound_direct(
@@ -790,7 +790,7 @@ impl<'p> Vm<'p> {
         self.jit_py_call_bound_exec(&lean, inner_f, bound_self, base, arg_base, argc, dst, ip)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn jit_py_call_exec_native(
@@ -810,7 +810,10 @@ impl<'p> Vm<'p> {
         let regs_ptr = unsafe { self.regs.as_mut_ptr().add(new_base) } as *mut u64;
         let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
         let mut bail: u32 = crate::codegen::NO_BAIL;
-        let f_ptr: extern "win64" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
+        #[cfg(target_arch = "aarch64")]
+let f_ptr = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry_ptr as usize, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
+#[cfg(not(target_arch = "aarch64"))]
+let f_ptr: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             unsafe { std::mem::transmute(entry_ptr) };
         let bits = f_ptr(regs_ptr, &mut bail as *mut u32, vm_ptr);
         drop(_prof);
@@ -830,7 +833,7 @@ impl<'p> Vm<'p> {
         self.jit_py_call_bail_cold(base, dst, ip, stop, fid, bail)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     #[inline(never)]
     fn jit_py_call_bail_cold(
@@ -881,8 +884,8 @@ impl<'p> Vm<'p> {
     /// target (the frame's own innermost handler caught it), `PY_THREW` (the
     /// throw pending), as `jit_py_op` answers for it. A GC safe point, as
     /// `jit_py_op` is.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_raise(vm: *mut core::ffi::c_void, regs: *const u64, packed: u64, ops: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_raise(vm: *mut core::ffi::c_void, regs: *const u64, packed: u64, ops: u64) -> u64 {
         use crate::codegen::{PY_BAIL, PY_SLOW, PY_TAKEN, PY_THREW};
         if vm.is_null() {
             return PY_BAIL;
@@ -919,7 +922,7 @@ impl<'p> Vm<'p> {
     /// (`Vm::py_call_site_native`), for the call-bound gate
     /// (`codegen::set_py_native_calls`). Nothing for a body with no fused
     /// Python instruction, or outside a Python program.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn py_native_call_sites(&self, func_id: u32) {
         if self.py_rt.is_none() || func_id as usize >= self.main_func_count.saturating_add(self.eval_funcs.len()) {
             return;
@@ -943,7 +946,7 @@ impl<'p> Vm<'p> {
     /// `dst` when it has one (`run_loop` returns the stop frame's value
     /// without delivering it). On a throw the callee's frames are unwound
     /// and the exception is pending.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_py_call_run(&mut self, base: usize, dst: Option<u16>) -> Result<(), Thrown> {
         let stop = self.frames.len() - 1;
         let fid = self.frames[stop].func;
@@ -961,8 +964,8 @@ impl<'p> Vm<'p> {
     /// immediate itself): `make_bigint` of the literal at `packed = (func_id
     /// << 32) | ip`. An allocation, so a GC safe point. `SELF_CALL_DEOPT`
     /// (nothing ran) for anything but that instruction.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_load_bigint(vm: *mut core::ffi::c_void, packed: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_load_bigint(vm: *mut core::ffi::c_void, packed: u64) -> u64 {
         if vm.is_null() {
             return crate::codegen::SELF_CALL_DEOPT;
         }
@@ -983,8 +986,8 @@ impl<'p> Vm<'p> {
     /// (a catch handler on the active frame, which is this activation's own:
     /// a body with handler ops is only ever entered frame-backed).
     /// `packed = (catch_target << 16) | catch_reg`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_push_handler(vm: *mut core::ffi::c_void, packed: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_push_handler(vm: *mut core::ffi::c_void, packed: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let top = vm.frames.len() - 1;
         vm.frames[top].handlers.push(Handler::Catch {
@@ -1000,8 +1003,8 @@ impl<'p> Vm<'p> {
     /// (a BigInt without `upd` is the interpreter's TypeError; an object
     /// needs ToNumeric) is `SELF_CALL_DEOPT`: nothing ran. `packed` is
     /// `imm as u32 | upd << 32`. May allocate: a GC safe point.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_add_int(vm: *mut core::ffi::c_void, a_bits: u64, packed: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_add_int(vm: *mut core::ffi::c_void, a_bits: u64, packed: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let va = Value::from_bits(a_bits);
         let imm = packed as u32 as i32;
@@ -1045,8 +1048,8 @@ impl<'p> Vm<'p> {
     /// 0 when not, for two primitive numerics (Numbers and BigInts of either
     /// tier, which compare without any observable coercion);
     /// `SELF_CALL_DEOPT` (nothing ran) for anything else.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_rel(vm: *mut core::ffi::c_void, a_bits: u64, b_bits: u64, le: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_rel(vm: *mut core::ffi::c_void, a_bits: u64, b_bits: u64, le: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let (va, vb) = (Value::from_bits(a_bits), Value::from_bits(b_bits));
         // The common case: two ints in the i128 range.
@@ -1076,8 +1079,8 @@ impl<'p> Vm<'p> {
     /// (take the `slow` edge; nothing ran) or `CALL_THREW`. `op` is the
     /// `PyArithOp` discriminant. May allocate: a GC safe point (the operands
     /// are also in the frame's registers).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_arith(vm: *mut core::ffi::c_void, a_bits: u64, b_bits: u64, op: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_arith(vm: *mut core::ffi::c_void, a_bits: u64, b_bits: u64, op: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let Some(op) = crate::codegen::py_arith_op_from(op) else {
             return crate::codegen::PY_SLOW_BITS;
@@ -1092,8 +1095,8 @@ impl<'p> Vm<'p> {
 
     /// `PyAddImm` beyond the inline paths: `py_add_imm`. Outcomes as
     /// [`Vm::jit_py_arith`].
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_add_imm(vm: *mut core::ffi::c_void, a_bits: u64, imm: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_add_imm(vm: *mut core::ffi::c_void, a_bits: u64, imm: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         vm.maybe_gc();
         match vm.py_add_imm(Value::from_bits(a_bits), imm as u32 as i32) {
@@ -1108,8 +1111,8 @@ impl<'p> Vm<'p> {
     /// item's bits, `PY_SLOW_BITS` for the `slow` edge, `PY_ABSENT_BITS`
     /// for the `absent` edge (a key the dict lacks), `CALL_THREW` when it
     /// threw. Never allocates on the VM heap.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_get_item(vm: *mut core::ffi::c_void, o: u64, k: u64, seq: u64, dict: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_get_item(vm: *mut core::ffi::c_void, o: u64, k: u64, seq: u64, dict: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         match vm.py_get_item(Value::from_bits(o), Value::from_bits(k), Value::from_bits(seq), Value::from_bits(dict)) {
             Ok(Some(Some(v))) => v.bits(),
@@ -1121,8 +1124,8 @@ impl<'p> Vm<'p> {
 
     /// Non-allocating `PyGlobal` fast hit (`py_global_hit` only): takes all 4
     /// arguments in registers and never allocates (caller skips `refetch`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_global_hit(vm: *mut core::ffi::c_void, g: u64, rt: u64, packed: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_global_hit(vm: *mut core::ffi::c_void, g: u64, rt: u64, packed: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let (func_id, ip) = ((packed >> 32) as u32, packed as u32 as usize);
         match vm.py_global_hit(func_id, ip, Value::from_bits(g), Value::from_bits(rt)) {
@@ -1133,8 +1136,8 @@ impl<'p> Vm<'p> {
 
     /// `PyGlobal` from compiled code: `py_global_hit` first (no allocation),
     /// else `py_global`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_global(vm: *mut core::ffi::c_void, g: u64, rt: u64, packed: u64, key: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_global(vm: *mut core::ffi::c_void, g: u64, rt: u64, packed: u64, key: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let (func_id, ip) = ((packed >> 32) as u32, packed as u32 as usize);
         let (gv, rv) = (Value::from_bits(g), Value::from_bits(rt));
@@ -1149,8 +1152,8 @@ impl<'p> Vm<'p> {
     }
 
     /// `PyModGet` from compiled code: `py_mod_get` (see above).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_mod_get(vm: *mut core::ffi::c_void, o: u64, rt: u64, packed: u64, key: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_mod_get(vm: *mut core::ffi::c_void, o: u64, rt: u64, packed: u64, key: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let ov = Value::from_bits(o);
         let r = vm.py_mod_get((packed >> 32) as u32, packed as u32 as usize, ov, Value::from_bits(rt), key as u32);
@@ -1174,8 +1177,8 @@ impl<'p> Vm<'p> {
 
     /// `PyMethod` from compiled code: `py_method` (see above); `keys` is
     /// `key | gb << 32`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_method(vm: *mut core::ffi::c_void, o: u64, rt: u64, packed: u64, keys: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_method(vm: *mut core::ffi::c_void, o: u64, rt: u64, packed: u64, keys: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         // An inline site's guard found the receiver's class's mirror
         // cleared (`codegen::emit_py_method_inline`): settled first.
@@ -1196,8 +1199,8 @@ impl<'p> Vm<'p> {
     }
 
     /// `PyCallEntry` from compiled code: `py_call_entry` (never allocates).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_call_entry(vm: *mut core::ffi::c_void, f: u64, packed: u64, name: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_call_entry(vm: *mut core::ffi::c_void, f: u64, packed: u64, name: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let fv = Value::from_bits(f);
         match vm.py_call_entry((packed >> 32) as u32, packed as u32 as usize, fv, name as u32) {
@@ -1220,8 +1223,8 @@ impl<'p> Vm<'p> {
 
     /// Non-allocating `PyGetAttr` fast hit (`py_attr_get_hit`): avoids
     /// `jit_py_op` decode, `maybe_gc()`, and `refetch` on non-inlined sites.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_get_attr_hit(vm: *mut core::ffi::c_void, o: u64, packed: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_get_attr_hit(vm: *mut core::ffi::c_void, o: u64, packed: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         match vm.py_attr_get_hit((packed >> 32) as u32, packed as u32 as usize, Value::from_bits(o)) {
             Some(v) => v.bits(),
@@ -1232,8 +1235,8 @@ impl<'p> Vm<'p> {
     /// Non-allocating `PySetAttr` fast hit (`py_attr_set_hit`): returns `0`
     /// on hit, `1` on miss (falls back to `jit_py_op`). Never allocates a VM
     /// heap slot (so caller skips `refetch`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_set_attr_hit(vm: *mut core::ffi::c_void, o: u64, v: u64, packed: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_set_attr_hit(vm: *mut core::ffi::c_void, o: u64, v: u64, packed: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         if vm.py_attr_set_hit((packed >> 32) as u32, packed as u32 as usize, Value::from_bits(o), Value::from_bits(v)) {
             0
@@ -1243,8 +1246,8 @@ impl<'p> Vm<'p> {
     }
 
     /// `PyClassOf` from compiled code: `py_class_of` (never allocates).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_class_of(vm: *mut core::ffi::c_void, o: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_class_of(vm: *mut core::ffi::c_void, o: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         match vm.py_class_of(Value::from_bits(o)) {
             Some(c) => c.bits(),
@@ -1257,8 +1260,8 @@ impl<'p> Vm<'p> {
     /// fall-through that leaves `dst` untouched, `PY_SLOW_BITS`, or
     /// `CALL_THREW` (the frame's ip the instruction's, as the step leaves
     /// it).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_dict_get(vm: *mut core::ffi::c_void, o: u64, packed: u64, keys: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_dict_get(vm: *mut core::ffi::c_void, o: u64, packed: u64, keys: u64) -> u64 {
         use crate::vm::py_ops::PyDictGot;
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let (func_id, ip) = ((packed >> 32) as u32, packed as u32 as usize);
@@ -1294,8 +1297,8 @@ impl<'p> Vm<'p> {
     /// x86-64 guard already verified `this`, its shape, heap version, entry
     /// slot, and `strop == op`. `packed = (op as u16) | (argc << 16) | (at << 32)`.
     /// Returns the result bits or `PY_SLOW_BITS` to fall back to `jit_py_call`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_strm_noalloc(
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_strm_noalloc(
         vm: *mut core::ffi::c_void,
         this: u64,
         packed: u64,
@@ -1337,8 +1340,8 @@ impl<'p> Vm<'p> {
     /// Direct thin helper for planned allocating `__zipp_py_strm` ops
     /// (e.g. `strip`, `split`, `replace`, `join`, `lower`, `upper`, `fjoin`):
     /// polls GC once then dispatches directly to `py_strm_try_fast_op`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_strm_alloc(
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_strm_alloc(
         vm: *mut core::ffi::c_void,
         this: u64,
         packed: u64,
@@ -1393,8 +1396,8 @@ impl<'p> Vm<'p> {
     /// (`emit_py_leaf_inline`): inline guard already verified `fv`, shape,
     /// heap version, and entry slot. Never allocates or pushes a frame (so no
     /// GC poll and no `refetch`). Returns result bits or `PY_SLOW_BITS`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_leaf_noalloc(
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_leaf_noalloc(
         vm: *mut core::ffi::c_void,
         fv_bits: u64,
         packed: u64,
@@ -1436,8 +1439,8 @@ impl<'p> Vm<'p> {
     /// Fast non-allocating generator step (`py_gen_next_fast`) called before
     /// `jit_py_gen_next` so hot generator loops skip `maybe_gc()` and `refetch`.
     /// Returns yielded value bits or `PY_SLOW_BITS` to fall back.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_gen_next_fast(vm: *mut core::ffi::c_void, next: u64, this: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_gen_next_fast(vm: *mut core::ffi::c_void, next: u64, this: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let nv = Value::from_bits(next);
         if !nv.is_heap() || !matches!(vm.heap.get(nv.heap_index()), HeapObj::Native(id) if *id == crate::vm::native::PY_GEN) {
@@ -1453,8 +1456,8 @@ impl<'p> Vm<'p> {
     /// cached class/init/template versions directly from `PyRt::new_fused_plans`
     /// and allocates `PyAttrs` + instance `Object` via `alloc_finalized` in one
     /// shot. Returns the new instance bits or `PY_SLOW_BITS` on guard miss.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-    pub(crate) extern "win64" fn jit_py_new_fused_fast(
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    pub(crate) extern "efiapi" fn jit_py_new_fused_fast(
         vm: *mut core::ffi::c_void,
         plan_id: u64,
         cls_bits: u64,
@@ -1515,8 +1518,8 @@ impl<'p> Vm<'p> {
     }
 
     /// `PyDictLookup` from compiled code: `py_dict_lookup` (never allocates).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_dict_lookup(vm: *mut core::ffi::c_void, d: u64, k: u64, rt: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_dict_lookup(vm: *mut core::ffi::c_void, d: u64, k: u64, rt: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         match vm.py_dict_lookup(Value::from_bits(d), Value::from_bits(k), Value::from_bits(rt)) {
             Some(Some(v)) => v.bits(),
@@ -1528,8 +1531,8 @@ impl<'p> Vm<'p> {
     /// Use the existing register window, materialising every result that
     /// the original instructions define. The table operation cannot collect
     /// or change the register base. A miss leaves all registers untouched.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_dict_add<const SUBSCRIPT: bool>(
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_dict_add<const SUBSCRIPT: bool>(
         vm: *mut core::ffi::c_void, regs: *const u64, packed: u64, imm: i32,
     ) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
@@ -1564,8 +1567,8 @@ impl<'p> Vm<'p> {
     }
 
     /// `PyCaught` from compiled code: `py_caught` (never allocates).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_caught(vm: *mut core::ffi::c_void, e: u64, line: u64, rt: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_caught(vm: *mut core::ffi::c_void, e: u64, line: u64, rt: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         if vm.py_caught(Value::from_bits(e), Value::from_bits(line), Value::from_bits(rt)) {
             e
@@ -1575,8 +1578,8 @@ impl<'p> Vm<'p> {
     }
 
     /// `PyExcPop` from compiled code: `py_exc_pop` (never allocates).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_exc_pop(vm: *mut core::ffi::c_void, rt: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_exc_pop(vm: *mut core::ffi::c_void, rt: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         match vm.py_exc_pop(Value::from_bits(rt)) {
             Some(()) => 0,
@@ -1585,8 +1588,8 @@ impl<'p> Vm<'p> {
     }
 
     /// `PyIsInstance` from compiled code: `py_isinstance` (never allocates).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_isinstance(vm: *mut core::ffi::c_void, v: u64, t: u64, rt: u64, packed: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_isinstance(vm: *mut core::ffi::c_void, v: u64, t: u64, rt: u64, packed: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         match vm.py_isinstance((packed >> 32) as u32, packed as u32 as usize, Value::from_bits(v), Value::from_bits(t), Value::from_bits(rt)) {
             Some(r) => Value::bool(r).bits(),
@@ -1596,8 +1599,8 @@ impl<'p> Vm<'p> {
 
     /// `PyLen` from compiled code: `py_len` (never allocates; repairs
     /// `arr_mirror` for plain sequences so subsequent iterations hit inline).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_len(vm: *mut core::ffi::c_void, v: u64, rt: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_len(vm: *mut core::ffi::c_void, v: u64, rt: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let vv = Value::from_bits(v);
         if let Some((_, items)) = vm.py_seq_parts(vv) {
@@ -1612,8 +1615,8 @@ impl<'p> Vm<'p> {
     }
 
     /// `PyTruth` from compiled code: `py_truth` (never allocates).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_truth(vm: *mut core::ffi::c_void, v: u64, rt: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_truth(vm: *mut core::ffi::c_void, v: u64, rt: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         match vm.py_truth(Value::from_bits(v), Value::from_bits(rt)) {
             Some(b) => Value::bool(b).bits(),
@@ -1622,8 +1625,8 @@ impl<'p> Vm<'p> {
     }
 
     /// `PySeq` from compiled code: `py_seq` (see above); `tuple` is 0 or 1.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_seq(vm: *mut core::ffi::c_void, items: u64, rt: u64, tuple: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_seq(vm: *mut core::ffi::c_void, items: u64, rt: u64, tuple: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         vm.maybe_gc();
         match vm.py_seq(Value::from_bits(items), Value::from_bits(rt), tuple != 0) {
@@ -1634,8 +1637,8 @@ impl<'p> Vm<'p> {
 
     /// `PyUnpack` from compiled code: `py_unpack` (never allocates; repairs
     /// `arr_mirror` so subsequent iterations hit inline).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_unpack(vm: *mut core::ffi::c_void, v: u64, rt: u64, n: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_unpack(vm: *mut core::ffi::c_void, v: u64, rt: u64, n: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         match vm.py_unpack(Value::from_bits(v), Value::from_bits(rt), n as u32) {
             Some(items) => {
@@ -1649,8 +1652,8 @@ impl<'p> Vm<'p> {
     }
 
     /// `PyMakeExc` from compiled code: `py_make_exc` (see above).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_make_exc(vm: *mut core::ffi::c_void, cls: u64, args: u64, rt: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_make_exc(vm: *mut core::ffi::c_void, cls: u64, args: u64, rt: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         vm.maybe_gc();
         match vm.py_make_exc(Value::from_bits(cls), Value::from_bits(args), Value::from_bits(rt)) {
@@ -1671,8 +1674,8 @@ impl<'p> Vm<'p> {
     /// nothing pending resumes the interpreter at the instruction. The
     /// resume runs guest code on a nested interpreter loop, so it is bounded
     /// and exempted exactly as `jit_py_op` bounds a guest instruction.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_gen_next(vm: *mut core::ffi::c_void, next: u64, this: u64, ip: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_gen_next(vm: *mut core::ffi::c_void, next: u64, this: u64, ip: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let nv = Value::from_bits(next);
         let nat = if nv.is_heap() {
@@ -1719,8 +1722,8 @@ impl<'p> Vm<'p> {
     /// Fast non-allocating `PySetItem` for exact `dict` records (`d[k] = v`):
     /// takes operands directly in registers, skips `maybe_gc()` and `refetch`.
     /// Returns 0 on success or `PY_SLOW_BITS` to fall back to `jit_py_set_item`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_set_item_dict(
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_set_item_dict(
         vm: *mut core::ffi::c_void,
         o: u64,
         k: u64,
@@ -1747,8 +1750,8 @@ impl<'p> Vm<'p> {
     /// `regs[seq_dst]` and returns `0` on success, or `PY_SLOW_BITS` (with zero
     /// mutations) to fall through to the unfused pair.
     /// `packed = arr_dst | (seq_dst << 16) | (arg_base << 32) | (argc << 48) | (tuple << 52)`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_new_seq(
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_new_seq(
         vm: *mut core::ffi::c_void,
         regs: *const u64,
         packed: u64,
@@ -1816,8 +1819,8 @@ impl<'p> Vm<'p> {
     /// edge, `CALL_THREW` when it threw (`SELF_CALL_DEOPT`, nothing done,
     /// for a window that is not this VM's). A GC safe point, as `jit_py_op`
     /// is.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_set_item(vm: *mut core::ffi::c_void, regs: *const u64, packed: u64, dict: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_set_item(vm: *mut core::ffi::c_void, regs: *const u64, packed: u64, dict: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let start = vm.regs.as_ptr() as usize;
         let addr = regs as usize;
@@ -1848,8 +1851,8 @@ impl<'p> Vm<'p> {
     /// `PY_SLOW_BITS` for the `slow` edge (nothing done), `SELF_CALL_DEOPT`
     /// (nothing done) for a window that is not this VM's. A GC safe point,
     /// as `jit_py_op` is.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_new(vm: *mut core::ffi::c_void, regs: *const u64, site: u64, outs: u64, ins: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_new(vm: *mut core::ffi::c_void, regs: *const u64, site: u64, outs: u64, ins: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let start = vm.regs.as_ptr() as usize;
         let addr = regs as usize;
@@ -1881,8 +1884,8 @@ impl<'p> Vm<'p> {
     /// Returns `1` when fused construction+init completed (caller jumps past
     /// the following `PyCall`), `0` when plain `py_new` completed (caller
     /// executes `PyCall`), `PY_SLOW_BITS` for slow edge, `SELF_CALL_DEOPT` to bail.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_new_init(vm: *mut core::ffi::c_void, regs: *const u64, site: u64, outs: u64, ins: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_new_init(vm: *mut core::ffi::c_void, regs: *const u64, site: u64, outs: u64, ins: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let start = vm.regs.as_ptr() as usize;
         let addr = regs as usize;
@@ -1924,8 +1927,8 @@ impl<'p> Vm<'p> {
     /// 0 or 1 for the comparison's result, `PY_SLOW` (2) for the `slow` edge
     /// (nothing ran), `PY_BAIL` (3) when it threw (the exception is pending).
     /// `op` is the `PyCmpOp` discriminant. Never allocates.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_cmp(vm: *mut core::ffi::c_void, a_bits: u64, b_bits: u64, op: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_cmp(vm: *mut core::ffi::c_void, a_bits: u64, b_bits: u64, op: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let Some(op) = crate::codegen::py_cmp_op_from(op) else {
             return crate::codegen::PY_SLOW;
@@ -1943,8 +1946,8 @@ impl<'p> Vm<'p> {
     /// A plain `ArrayAppend` in a compiled Python body: the interpreter arm
     /// (a write barrier, then a push) when the literal is an Array, else
     /// `SELF_CALL_DEOPT` with nothing done.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_array_append(vm: *mut core::ffi::c_void, arr_bits: u64, val_bits: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_array_append(vm: *mut core::ffi::c_void, arr_bits: u64, val_bits: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         match vm.py_push_array(Value::from_bits(arr_bits), Value::from_bits(val_bits), usize::MAX) {
             Some(_) => 0,
@@ -1954,7 +1957,7 @@ impl<'p> Vm<'p> {
 
     /// Push on an internal array and return its previous length. The backing
     /// Vec may move, so repair any live mirror after the push.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn py_push_array(&mut self, arr: Value, val: Value, limit: usize) -> Option<usize> {
         if !arr.is_heap() {
@@ -1981,8 +1984,8 @@ impl<'p> Vm<'p> {
 
     /// Push on the guarded list's backing array. A virtual length or a
     /// full list falls through to the original append before any mutation.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_list_append(
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_list_append(
         vm: *mut core::ffi::c_void, arr: u64, val: u64, limit: u32,
     ) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
@@ -2004,7 +2007,7 @@ impl<'p> Vm<'p> {
     /// routes them. `None` for any other instruction (each step function
     /// answers an instruction it does not know by falling through, so the
     /// routing must be explicit).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn py_exec(&mut self, func_id: u32, base: usize, ip: usize, instr: &Instr) -> Option<Result<usize, Thrown>> {
         match instr {
             Instr::PyClassOf { .. }
@@ -2049,8 +2052,8 @@ impl<'p> Vm<'p> {
     /// extended Python region's out-of-line code: the interpreter's own
     /// memoized `resolve_const_slot` (the value `LoadConst` stores). May
     /// allocate the first time: a GC safe point.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) extern "win64" fn jit_py_load_const(vm: *mut core::ffi::c_void, packed: u64) -> u64 {
+    #[cfg(jit_native)]
+    pub(crate) extern "efiapi" fn jit_py_load_const(vm: *mut core::ffi::c_void, packed: u64) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         vm.maybe_gc();
         vm.resolve_const_slot((packed >> 32) as u32, packed as u32).bits()

@@ -74,7 +74,7 @@ now reserves a slot for each added global, fixing the demo.
 The following measurements describe earlier builds. The HTTP figures
 used an earlier CLI with Worker Mode enabled.
 
-ZIPP lowers PHP hot paths directly onto ZIPP's existing register VM and native x86-64/AArch64 JIT without adding custom PHP VM opcodes:
+ZIPP lowers PHP hot paths directly onto ZIPP's existing register VM and native x86-64 JIT without adding custom PHP VM opcodes:
 
 - **Selective native JIT (`set_php_program` + `fast_int.rs`):** ZIPP keeps the PHP runtime and generic `BigInt` bodies on the zero-overhead interpreter (avoiding startup JIT churn on large frameworks) while compiling guarded JS-`Number` companion functions and pure-int OOP methods (`__php_fi_*`) natively through Tier-A (`±(2^30 - 1024)` self-recursion) and Tier-C (`±(2^52 - 1024)` loops, non-escaping local arrays with hoisted `Map.set`/`Map.get` captured method lanes + single-probe `map_set_fast`, ASCII string concat/`strlen`, and non-escaping local OOP objects). Any overflow or non-fast edge case transparently falls back to exact 64-bit `BigInt` PHP with 100% parity.
 - **Persistent disk bytecode cache & lazy builtins (`code_cache.rs`):** CLI invocations share ZIPP's `code_cache` (`ZIPP_CACHE_DIR` / platform cache dir) to cache the compiled PHP runtime seed and a single-file per-entry OPcache pack (`ZPO2`) validated per included `.php` file against a hash of its text, with lazy blob decode and zero-clone in-place relocation. Inside one process, a file that is included again is taken from memory by its `(mtime_nanos, file_len)` alone once it is at least two seconds old, as PHP's `opcache.file_update_protection` does. Reflection, SPL, DateTime, and Intl builtin classes are materialized lazily on first access.

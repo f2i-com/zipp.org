@@ -10,7 +10,7 @@ use crate::value::Value;
 /// Where a frame-free call's arguments come from (`Vm::call_compiled_windowed`):
 /// a slice a builtin holds, or `argc` registers of the caller's window from
 /// absolute register `at` (a compiled `new`, which reads them in place).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) enum WinArgs<'a> {
     Slice(&'a [Value]),
@@ -19,7 +19,7 @@ pub(crate) enum WinArgs<'a> {
 
 /// Cached `ZIPP_CALLLOG` flag (an env read per call-site miss would dominate
 /// the miss path — Windows scans the whole environment block per query).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn jit_call_log() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| crate::env_var_os("ZIPP_CALLLOG").is_some())
@@ -30,7 +30,7 @@ fn jit_call_log() -> bool {
 /// and only a real `Func`/`Closure` is accepted; natives, proxies, bound
 /// functions and every other exotic retain the existing interpreter fallback.
 /// The switch makes the mechanism independently measurable on hostile corpora.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn jit_poly_call_fallback_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| crate::env_var_os("ZIPP_NO_POLY_CALL_FALLBACK").is_none())
@@ -45,7 +45,7 @@ fn jit_poly_call_fallback_enabled() -> bool {
 /// Cached because the eligibility predicate runs at every module-function
 /// entry and hot loop backedge; querying the environment there is measurable,
 /// especially on Windows.
-#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(jit_native)]
 fn jit_module_functions_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| crate::env_var_os("ZIPP_NO_MODULE_JIT").is_none())
@@ -54,7 +54,7 @@ fn jit_module_functions_enabled() -> bool {
 /// Run a JavaScript frame call's compiled body straight from
 /// `jit_frame_call` (see `Vm::jit_frame_run_native`) instead of through the
 /// interpreter loop. Off switch for parity testing.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn js_frame_native_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| crate::env_var_os("ZIPP_NO_JS_FRAME_NATIVE").is_none())
@@ -68,7 +68,7 @@ fn js_frame_native_enabled() -> bool {
 /// an EvalScope stamp is refused by `closure_eval_scope`, and the dynamic
 /// name ops a direct eval compiles to are not admitted. Off switch for
 /// parity testing.
-#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(jit_native)]
 fn jit_eval_functions_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| crate::env_var_os("ZIPP_NO_EVAL_JIT").is_none())
@@ -76,11 +76,11 @@ fn jit_eval_functions_enabled() -> bool {
 
 // submodules (split out of the former monolithic engine.rs)
 mod boot;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) mod ctor_store;
 mod eval_prog;
 mod jit_calls;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use jit_calls::set_spread_enabled;
 mod jit_frame;
 mod jit_plans;
@@ -109,13 +109,13 @@ pub(crate) use modules::{file_url, strip_verbatim, ModuleText};
 #[cfg(feature = "python")]
 #[path = "../../lang/python/jit/py_jit.rs"]
 mod py_jit;
-#[cfg(all(feature = "python", feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "python", jit_native))]
 #[path = "../../lang/python/jit/py_jit_attr.rs"]
 mod py_jit_attr;
 mod run;
 mod spread_args;
 pub(crate) use run::{CtorChainTarget, GLOBAL_OWN_INLINE_WORDS};
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use run::{
     DerivedCtorChainEntry, CTOR_CHAIN_NEW_CLASS_OK, DERIVED_CTOR_CHAIN_SLOTS, WINDOWED_BAILED,
 };

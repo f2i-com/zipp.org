@@ -272,7 +272,14 @@ impl<'p> Vm<'p> {
     pub(crate) fn wasm_runtime(&mut self) -> &mut WasmRuntime {
         if self.wasm.is_none() {
             #[cfg(all(feature = "wasm-jit", feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
-            let compiled = !self.jit_refused && !wasm_interp_forced();
+            let compiled = {
+                #[cfg(jit_native)]
+                let refused = self.jit_refused;
+                // An ARM64 build whose JavaScript is interpreted.
+                #[cfg(not(jit_native))]
+                let refused = crate::env_var_os("ZIPP_NOJIT").is_some();
+                !refused && !wasm_interp_forced()
+            };
             #[cfg(not(all(feature = "wasm-jit", feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
             let compiled = false;
             // A VM with a meter gets a store that counts fuel, for good.

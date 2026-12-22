@@ -2,12 +2,24 @@ name: ARM64 native JIT
 
 # Manual-trigger only because ARM64 runners are comparatively expensive.
 #   gh workflow run arm64-native.yml
+# The speed of the ARM64 JIT, instead of the tests:
+#   gh workflow run arm64-native.yml --ref BRANCH -f speed=true
 on:
   workflow_dispatch:
+    inputs:
+      speed:
+        description: Measure the JIT instead of running the tests
+        type: boolean
+        default: false
+      baseline:
+        description: "Speed only: also build and measure this commit, the engine without the JIT (empty: none)"
+        type: string
+        default: f4607af9
 
 jobs:
   native-arm64:
     name: ${{ matrix.os }}
+    if: ${{ !inputs.speed }}
     strategy:
       fail-fast: false
       matrix:
@@ -35,15 +47,28 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $test = 'codegen::tests::native_loop_executes_and_returns_x0'
-          $listed = cargo +stable test --locked -p zipp-vm --lib -- --list
+          $test = 'codegen::a64::tests::a64_published_code_is_what_runs'
+          $listed = cargo +stable test --locked -p zipp-vm --features jit-a64 --lib -- --list
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($listed -notcontains "${test}: test") {
             throw "required Windows ARM64 publication smoke test is missing: $test"
           }
-          cargo +stable test --locked -p zipp-vm --lib $test -- --exact --nocapture --test-threads=1
+          cargo +stable test --locked -p zipp-vm --features jit-a64 --lib $test -- --exact --nocapture --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: ARM64 VM unit and mechanism tests
+        run: cargo +stable test --locked -p zipp-vm --features jit-a64 --lib
+      - name: The same tests with the JIT on
+        env:
+          ZIPP_A64_JIT: "1"
+        run: cargo +stable test --locked -p zipp-vm --features jit-a64 --lib
+      # A crash in the parallel run does not say which test it was.
+      - name: Name the test that crashed
+        if: failure()
+        env:
+          ZIPP_A64_JIT: "1"
+        run: cargo +stable test --locked -p zipp-vm --features jit-a64 --lib -- --test-threads=1
+      - name: The same tests of the build without a JIT
+        if: runner.os == 'Linux'
         run: cargo +stable test --locked -p zipp-vm --lib
       - name: ARM64 tier differential slice
         if: runner.os == 'Linux'
@@ -51,11 +76,144 @@ jobs:
         run: |
           set -euo pipefail
           tests=(tier_differential_ci_slice node_oracle_slice)
-          listed=$(cargo +stable test --locked -p zipp-vm --test jit_tier_fuzz -- --list)
+          listed=$(cargo +stable test --locked -p zipp-vm --features jit-a64 --test jit_tier_fuzz -- --list)
           for name in "${tests[@]}"; do
             grep -qx "$name: test" <<<"$listed" || { echo "$name is not compiled on this target" >&2; exit 1; }
           done
-          cargo +stable test --locked -p zipp-vm --test jit_tier_fuzz -- --exact --nocapture "${tests[@]}"
+          for on in "" 1; do
+            ZIPP_A64_JIT=$on cargo +stable test --locked -p zipp-vm --features jit-a64 --test jit_tier_fuzz -- --exact --nocapture "${tests[@]}"
+          done
       - name: Sandboxed CLI integration tests
         if: runner.os == 'Linux'
         run: cargo +stable test --locked -p zipp-cli --test sandbox
+
+  # One build, measured with the JIT off and on, next to Node.
+  speed:
+    name: Speed (${{ matrix.os }})
+    if: inputs.speed
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, windows-11-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTUP_TOOLCHAIN: "1.92.0"
+      BASELINE: ${{ inputs.baseline }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.19.0
+      - name: Install the release toolchain
+        run: rustup toolchain install 1.92.0 --profile minimal --no-self-update
+      - name: Machine
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) lscpu; getconf PAGESIZE ;;
+            macOS) sysctl machdep.cpu.brand_string hw.ncpu hw.perflevel0.physicalcpu hw.pagesize hw.memsize kern.osversion || true ;;
+            Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,Manufacturer,Caption,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed; [Environment]::OSVersion.VersionString" ;;
+          esac
+          node --version; node -p "process.arch + ' ' + process.versions.v8"
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -vV
+          rustc --print cfg | grep -qx 'target_arch="aarch64"'
+          exe=; pre=lib; ext=so
+          case "$RUNNER_OS" in
+            Windows) exe=.exe; pre=; ext=dll ;;
+            macOS) ext=dylib ;;
+          esac
+          build() {
+            git checkout -q "$2" &&
+            cargo build --locked --release -p zipp-cli -p zipp-plugin-node ${3:-} &&
+            mkdir -p "speed-bin/$1/plugins" &&
+            cp "target/release/zipp$exe" "speed-bin/$1/" &&
+            cp "target/release/${pre}zipp_plugin_node.$ext" "speed-bin/$1/plugins/" &&
+            "speed-bin/$1/zipp$exe" plugin manifest "speed-bin/$1/plugins" > "speed-bin/$1/plugins/plugins.sha256" &&
+            echo "$1 = $(git rev-parse --short HEAD), $("speed-bin/$1/zipp$exe" --version | head -1)"
+          }
+          build this "$GITHUB_SHA" "--features zipp-cli/jit-a64"
+          # The same recipe at another commit: is "jit-off" as fast?
+          if [ -n "$BASELINE" ] && ! build baseline "$BASELINE"; then
+            echo "::warning::the baseline did not build and is not measured"
+            rm -rf speed-bin/baseline
+          fi
+          git checkout -q "$GITHUB_SHA"
+      - name: Install the applications
+        run: npm ci --prefix bench/apps
+      - name: The switch works
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=; [ "$RUNNER_OS" != Windows ] || exe=.exe
+          zipp="$PWD/speed-bin/this/zipp$exe"
+          cat > speed-bin/loop.js <<'JS'
+          function f(o, n) { let s = 0; for (let i = 0; i < n; i++) s = (s + o.a * i) | 0; return s; }
+          let r = 0; for (let k = 0; k < 300; k++) r ^= f({ a: k }, 1000);
+          console.log(r);
+          JS
+          off=$(ZIPP_A64_STATS=1 "$zipp" run speed-bin/loop.js 2>&1); echo "off: $off"
+          on=$(ZIPP_A64_JIT=1 ZIPP_A64_STATS=1 "$zipp" run speed-bin/loop.js 2>&1); echo "on: $on"
+          grep -q "bodies 0 " <<<"$off"
+          grep -qE "bodies [1-9]" <<<"$on"
+          [ "$(head -1 <<<"$off")" = "$(head -1 <<<"$on")" ]
+      - name: Measure
+        shell: bash
+        run: |
+          set -uo pipefail
+          exe=; py=python3
+          [ "$RUNNER_OS" != Windows ] || { exe=.exe; py=python; }
+          engines=(--zipp "jit-off=speed-bin/this/zipp$exe" --zipp-env jit-on:ZIPP_A64_JIT=1)
+          [ ! -d speed-bin/baseline ] || engines+=(--zipp "baseline=speed-bin/baseline/zipp$exe")
+          status=0
+          for round in 1 2; do
+            for app in linkedom defuddle webforai; do
+              echo "== round $round $app"
+              "$py" bench/apps/bench.py "${engines[@]}" --kinds "$app" --reps 4 --iters 15 --mask 0 --verify-output \
+                --json "speed-bin/$app-$round.json" || status=1
+            done
+          done
+          exit $status
+      # After the measurement: the counters cost two clock reads per compiled body.
+      - name: Translation counters
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          exe=; [ "$RUNNER_OS" != Windows ] || exe=.exe
+          zipp="$PWD/speed-bin/this/zipp$exe"; cd bench/apps
+          export ZIPP_CACHE_DIR= ZIPP_A64_JIT=1 ZIPP_A64_STATS=1
+          for app in linkedom defuddle webforai; do for runs in --output 15; do for k in 1 2 3; do
+            line=$("$zipp" run run.mjs "$app" "$runs" 2>&1 >/dev/null | grep -F "[a64]")
+            echo "$app $([ "$runs" = 15 ] && echo "first + 15 warm" || echo "first only"): $line"
+          done; done; done
+      - name: Keep the observations
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: speed-${{ matrix.os }}
+          path: speed-bin/*.json
+          if-no-files-found: ignore
+      # Says whether the numbers above can be trusted; never stops them.
+      - name: Unit tests with the JIT on
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        env:
+          ZIPP_A64_JIT: "1"
+        run: |
+          cargo test --locked -p zipp-vm --features jit-a64 --lib a64_ -- --nocapture --test-threads=1
+          cargo test --locked -p zipp-vm --features jit-a64 --lib

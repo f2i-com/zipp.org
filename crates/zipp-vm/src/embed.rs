@@ -512,7 +512,7 @@ impl ScriptState {
     /// both whole-function and loop-region VM JITs without allocating a trace.
     #[cfg(feature = "instrument")]
     pub fn disable_vm_jit(&mut self) {
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         self.with_vm(|vm| vm.set_jit_enabled(false));
     }
 
@@ -525,7 +525,7 @@ impl ScriptState {
     /// The JIT's Python tier is x86-64 only: a no-op elsewhere.
     #[cfg(feature = "instrument")]
     pub fn enable_vm_jit(&mut self) {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             if crate::env_var_os("ZIPP_NOJIT").is_some() {
                 return;
@@ -1629,7 +1629,7 @@ mod tests {
     /// Persistent native code receives the live VM on every entry. Epoch
     /// guards must derive their address from that argument rather than baking
     /// a pointer into the movable `ScriptState` allocation.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[test]
     fn moving_hot_state_keeps_route_and_class_epoch_guards_live() {
         let mut first = Vec::with_capacity(1);

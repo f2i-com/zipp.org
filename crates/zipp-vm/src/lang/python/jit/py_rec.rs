@@ -14,7 +14,7 @@
 use super::*;
 use crate::bytecode::{FuncProto, Instr, PyArithOp, PyCmpOp};
 use crate::value::Value;
-use dynasmrt::{dynasm, DynasmApi, DynasmLabelApi};
+use dynasmrt::{DynasmApi, DynasmLabelApi};
 
 const REC_MAX_REGS: usize = 48;
 const REC_MAX_PARAMS: usize = 4;
@@ -44,7 +44,7 @@ pub(crate) struct PyRecCtx {
     pub depth_left: i64,
 }
 
-pub(crate) type PyRecFn = extern "win64" fn(i64, i64, i64, i64, *mut PyRecCtx) -> i64;
+pub(crate) type PyRecFn = extern "efiapi" fn(i64, i64, i64, i64, *mut PyRecCtx) -> i64;
 
 /// Cached compilation state per `FuncProto` (stored in `PyRt::rec_jits`).
 #[derive(Default)]
@@ -80,6 +80,10 @@ fn slot_off(r: u16) -> i32 {
 /// Check if `proto` is a pure small-int self-recursive function and, if so,
 /// compile its main body (`0..main_end`) to x86-64 machine code.
 pub(crate) fn compile_py_rec(proto: &FuncProto) -> Option<PyRecCode> {
+    // Its callers hold `entry` as a plain function pointer, which A64 bodies are not.
+    if cfg!(target_arch = "aarch64") {
+        return None;
+    }
     if !py_rec_enabled()
         || proto.is_generator
         || proto.is_async

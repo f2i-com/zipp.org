@@ -2,7 +2,7 @@
 //! JIT snapshot: its cached length is the dense `Vec` length and is also used
 //! for element bounds.
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const CHILD_ENV: &str = "ZIPP_TEST_SPARSE_ARRAY_JIT_LENGTH_CHILD";
 

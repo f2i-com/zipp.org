@@ -26,14 +26,14 @@ pub(super) mod py_leaf;
 pub(super) const KEY_ROOTED: u32 = u32::MAX;
 
 /// Most attribute stores a store body ([`py_store_body_scan`]) is made of.
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(jit_native), allow(dead_code))]
 pub(super) const STORE_BODY_MAX: u8 = 8;
 
 env_off_switch! {
     /// Whether a store body's call may be made without its frame
     /// (`Vm::py_store_call`). On unless `ZIPP_NO_PY_STORE_CALLS` is set (the
     /// same-binary A/B). Read once per process.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     fn py_store_calls_enabled() = "ZIPP_NO_PY_STORE_CALLS"
 }
 
@@ -45,7 +45,7 @@ env_off_switch! {
 /// guard) runs only from those, so a call whose every store takes its
 /// fast path runs nothing else (see `Vm::py_store_call`). Plain functions
 /// only: no generator, coroutine, rest parameter or `arguments`.
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(jit_native), allow(dead_code))]
 pub(super) fn py_store_body_scan(p: &crate::bytecode::FuncProto) -> Option<u8> {
     use crate::bytecode::Instr;
     if !py_store_calls_enabled() || p.is_generator || p.is_async || p.rest_reg.is_some() || p.arguments_reg.is_some() || p.param_count == 0 {
@@ -289,7 +289,7 @@ impl<'p> Vm<'p> {
     /// `self.<attr> = val` setter whose own inner attribute site at ip 1 holds
     /// a layout-mode entry (`ATTR_GET_L` / `ATTR_SET_L`) for the same class
     /// and stamp, return `(layout, slot)` so the JIT can inline it directly.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(super) fn py_prop_inline_plan(&self, cls: Value, set: bool, e: &PyIc) -> Option<(u32, u32)> {
         use crate::bytecode::Instr;
         if super::prof_py::on() {
@@ -375,7 +375,7 @@ impl<'p> Vm<'p> {
     /// that is not layout-mode storage), whereupon the frame is pushed as
     /// before, and under `ZIPP_PY_PROF`, which counts the frame's call.
     /// `args` are the callee's parameters, the instance first.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     #[inline(always)]
     pub(super) fn py_store_call(&mut self, fid: u32, stores: usize, args: &[Value]) -> bool {
         use crate::bytecode::Instr;
@@ -525,7 +525,7 @@ impl<'p> Vm<'p> {
     /// callee the record still holds (as `Vm::py_lean_hit` reads it) whose
     /// code object is a store body taking exactly those. For compiled
     /// code's `jit_py_call`: the interpreter's call step is left as it was.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     #[inline(never)]
     pub(super) fn py_store_call_site(&mut self, e: &PyIc, f: Value, base: usize, arg_base: u16, argc: u16) -> bool {
         if e.kind != ic::CALL_STORE || e.c == 0 || e.a != f.bits() || !f.is_heap() {
@@ -556,7 +556,7 @@ impl<'p> Vm<'p> {
 
     /// The store count of the code object `fid` when it is a store body
     /// ([`py_store_body_scan`]), found once per code object.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     #[inline]
     pub(super) fn py_store_body(&mut self, fid: u32) -> Option<usize> {
         let f = fid as usize;
@@ -622,7 +622,7 @@ impl<'p> Vm<'p> {
     /// frame: its entry is an [`ic::ATTR_PROP`] one (only such an entry
     /// makes it push one). For the native tiers, which bound the depth of
     /// calls made from compiled code before running such an instruction.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     #[inline]
     pub(crate) fn py_attr_site_calls(&self, func_id: u32, ip: usize) -> bool {
         self.py_ic(func_id, ip).kind == ic::ATTR_PROP
@@ -1478,7 +1478,7 @@ impl<'p> Vm<'p> {
     /// or clears them with a `ver` bump, see core.js `forgetName`), so the
     /// method found now is the one the step finds for as long as the stamp
     /// holds.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(super) fn py_method_plan(&self, e: &PyIc) -> Option<(u32, Value, u32)> {
         let p = self.py_rt.as_deref()?;
         let _ty = p.ty?;
@@ -1914,7 +1914,7 @@ impl<'p> Vm<'p> {
     /// instance record `{cls, dict}` in one shot — eliminating the second FFI
     /// call, the second `refresh_mirror`, and redundant stamp checks.
     /// Returns `None` with zero side effects if any guard declines.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(super) fn py_new_store_fused(
         &mut self,

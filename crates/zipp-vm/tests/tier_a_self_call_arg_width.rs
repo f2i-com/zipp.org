@@ -2,7 +2,7 @@
 //! eight bits. The first call initializes the recursive register high-water;
 //! the second changes the last formal so stale slots cannot mask truncation.
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const CHILD_ENV: &str = "ZIPP_TIER_A_ARG_WIDTH_CHILD";
 const MARKER: &str = "[tier-a-arg-width] ";

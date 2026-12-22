@@ -5,14 +5,14 @@
 #![allow(unused_imports)]
 use super::*;
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     fn const_atom_props_enabled() = "ZIPP_NO_CONST_ATOM_PROPS"
 }
 
 /// The CROSS3 finish helper decodes the callee id from the low 24 bits of its
 /// packed argument. Wider ids must keep the generic cross-call fallback.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn cross3_finish_fid_fits(fid: u32) -> bool {
     fid <= 0x00FF_FFFF
@@ -24,7 +24,7 @@ fn cross3_finish_fid_fits(fid: u32) -> bool {
 /// exactly three words and each answer is in exactly one of them: Rust does
 /// not fix the field order, so compiled code that reads a vector in place
 /// asks this binary instead of assuming it.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn vec_raw_offsets<T>() -> Option<(i32, i32)> {
     const W: usize = std::mem::size_of::<usize>();
     if std::mem::size_of::<Vec<T>>() != 3 * W || std::mem::size_of::<T>() == 0 {
@@ -50,7 +50,7 @@ fn vec_raw_offsets<T>() -> Option<(i32, i32)> {
 /// `Vm::private_fields`' field offsets, its vectors' probed layouts
 /// (`vec_raw_offsets`) and the entry tuple's. Worked out once; `None` when a
 /// probe fails, and then no private-field lane is planned.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn priv_layout() -> Option<&'static crate::codegen::PrivLayout> {
     type Entry = (u64, u32, Value);
     type List = Vec<Entry>;
@@ -83,7 +83,7 @@ pub(crate) fn priv_layout() -> Option<&'static crate::codegen::PrivLayout> {
         .as_ref()
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod priv_layout_tests {
     /// The probe finds this binary's vector layout, and reading a live list
     /// through it gives back what `Vec`'s own accessors say.
@@ -112,7 +112,7 @@ mod priv_layout_tests {
     }
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod cross3_finish_abi_tests {
     use super::cross3_finish_fid_fits;
 
@@ -130,7 +130,7 @@ env_off_switch! {
     /// the live callee Value/fid/entry on every invocation. Metered VMs deliberately
     /// keep the pre-change plan until this broader route has its own explicit
     /// charging gate. `ZIPP_NO_POLY_FID_CROSSCALL=1` is the same-binary off switch.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn poly_fid_crosscall_enabled() = "ZIPP_NO_POLY_FID_CROSSCALL"
 }
 
@@ -141,7 +141,7 @@ env_off_switch! {
 /// which does not know `UpvalGet`) hides the definitions before it. One
 /// forward pass: a backward scan per call made a plan for a bundle's
 /// module function, thousands of calls long, quadratic in its length.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn call_callee_writers(code: &[Instr]) -> rustc_hash::FxHashMap<usize, usize> {
     const HIDDEN: usize = usize::MAX;
     let mut last: rustc_hash::FxHashMap<u16, usize> = rustc_hash::FxHashMap::default();
@@ -170,7 +170,7 @@ fn call_callee_writers(code: &[Instr]) -> rustc_hash::FxHashMap<usize, usize> {
     out
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn computed_drop_obj_is_observable(
     code: &[Instr],
     obj: u16,
@@ -184,7 +184,7 @@ fn computed_drop_obj_is_observable(
     crate::codegen::reg_value_is_observable_after_def(code, obj, def_ip, allowed_use_ips)
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod computed_drop_liveness_tests {
     use super::*;
 
@@ -223,7 +223,7 @@ mod computed_drop_liveness_tests {
 /// `ZIPP_JITDECLINE` names the constraint a nested-leaf splice failed on —
 /// B75's survey showed a bare "Call" (and then a bare "wrapper's inner call not
 /// inlinable") cannot choose between the possible generalisations.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn nested_reject(why: &str) {
     if crate::jitdecline_enabled() {
         eprintln!("[nested-reject] {why}");
@@ -234,7 +234,7 @@ env_off_switch! {
     /// `ZIPP_NO_NESTED_CAPTURED_IMUL=1` makes `splice_nested_leaf` decline an inner
     /// body that holds a reference-captured `Math.imul` again, as it did before
     /// the capture was flattened to the bare form there. For a one-binary A/B.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn nested_captured_imul_enabled() = "ZIPP_NO_NESTED_CAPTURED_IMUL"
 }
 
@@ -246,7 +246,7 @@ env_off_switch! {
     /// reverted for. Cached, because this is read once per candidate receiver per
     /// region compile. (`ZIPP_NO_METHOD_INLINE=1` remains the whole-mechanism switch;
     /// it is no use for attribution, since it also kills the class and own-slot arms.)
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn proto_method_inline_enabled() = "ZIPP_NO_PROTO_METHOD_INLINE"
 }
 
@@ -259,14 +259,14 @@ env_off_switch! {
     /// which removes the fat-LTO code-layout confound a two-binary A/B carries.
     /// Memoized and read at PLAN time only (once per candidate receiver per region
     /// compile), never on a hot path.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn own_accessor_inline_enabled() = "ZIPP_NO_OWN_ACCESSOR_INLINE"
 }
 
 /// Recognise one exact, effect-free scanner leaf. The match is intentionally
 /// instruction-for-instruction: widening any operand relation without also
 /// widening the helper's replay proof must fail closed to the generic leaf.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn span_code_unit_pred_plan(
     callee: &crate::bytecode::FuncProto,
     body: &[Instr],
@@ -403,7 +403,7 @@ fn span_code_unit_pred_plan(
 /// receiver and callable must survive the gap, and no branch may enter it.
 /// Once that proof succeeds, a plan-local legacy-shaped body lets the existing
 /// leaf admission checks and specialized emitter remain the sole authorities.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn captured_span_code_unit_pred_plan(
     callee: &crate::bytecode::FuncProto,
     argc: u16,
@@ -491,7 +491,7 @@ fn captured_span_code_unit_pred_plan(
 /// regions keep the ordinary helper path rather than guessing at exceptional
 /// predecessors.  Likewise, an instruction outside the closed def table makes
 /// the proof fail closed.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn call_result_reaches_lookup_on_all_paths(
     code: &[Instr],
     s: usize,
@@ -580,7 +580,7 @@ impl<'p> Vm<'p> {
     /// the leaf and method inliners' plans, built from a scan of the whole
     /// body per call site, measured costlier than they return on the large
     /// generated bodies. A JavaScript program builds every plan as before.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn py_plans_skipped(&self, func_id: u32) -> bool {
         self.jit.python_program()
             && (func_id as usize) < self.main_func_count.saturating_add(self.eval_funcs.len())
@@ -599,7 +599,7 @@ impl<'p> Vm<'p> {
     /// the snapshot at runtime, and the snapshot helper re-validates kind /
     /// detach / bounds — a wrong or stale hint degrades to the helper path,
     /// never to a wrong answer.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_ta_pin_plan(
         &self,
         func_id: u32,
@@ -1260,7 +1260,7 @@ impl<'p> Vm<'p> {
     /// pure numeric leaf, and its typed lane must prove the caller arguments and
     /// result can stay in integer homes. Richer keys/callees retain the existing
     /// helper/interpreter path.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_dense_computed_leaf_plan(
         &self,
         func_id: u32,
@@ -1700,12 +1700,12 @@ impl<'p> Vm<'p> {
     /// `GetProp`, and each `SetProp` a write proved writable, the receiver
     /// shape and own data slot the interpreter last found its key at
     /// (`Vm::ic_cell_own_pair`). Empty under `ZIPP_NO_PROP_SHAPE_LANE=1`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_prop_shape_plan(&self, func_id: u32) -> crate::codegen::PropShapePlan {
         self.build_prop_shape_plan_for(func_id, &self.func(func_id as usize).code)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_prop_shape_plan_for(
         &self,
         func_id: u32,
@@ -1734,7 +1734,7 @@ impl<'p> Vm<'p> {
     /// sites whose cache's first way is an accessor (`Vm::ic_acc_lane`),
     /// leaked: the emitted code hands each lane's address to its helper.
     /// `None` for none, and under `ZIPP_NO_ACC_LANE=1`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_acc_lane_plan(&self, func_id: u32) -> Option<&'static crate::codegen::AccLanePlan> {
         if !crate::codegen::acc_lane_enabled() || self.py_plans_skipped(func_id) {
             return None;
@@ -1762,7 +1762,7 @@ impl<'p> Vm<'p> {
     /// leaked like the accessor lanes. `None` for none, without a probed
     /// layout (`priv_layout`), under a metering recorder, and under
     /// `ZIPP_NO_PRIV_LANE=1`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_priv_lane_plan(&mut self, func_id: u32) -> Option<&'static crate::codegen::PrivLanePlan> {
         if !crate::codegen::priv_lane_enabled() || self.py_plans_skipped(func_id) {
             return None;
@@ -1826,7 +1826,7 @@ impl<'p> Vm<'p> {
     /// `GetProp` or `CallMethod` whose interpreter cache's first way read a
     /// class instance's method (`Vm::ic_class_method_read`), that read and
     /// its guards. Empty under `ZIPP_NO_CLASS_READ_LANE=1`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_class_read_plan(&self, func_id: u32) -> crate::codegen::ClassReadPlan {
         let mut plan = crate::codegen::ClassReadPlan::default();
         if !crate::codegen::class_read_lane_enabled() || self.py_plans_skipped(func_id) {
@@ -1869,7 +1869,7 @@ impl<'p> Vm<'p> {
     /// values. Watches each baked enum object via `mark_class_proto` +
     /// `pin_mirror_dict` + `const_watched_objs` so any future mutation steps
     /// `Heap::versions[oidx]` and invalidates the switch guard immediately.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_enum_switch_plan(
         &mut self,
         func_id: u32,
@@ -2149,7 +2149,7 @@ impl<'p> Vm<'p> {
     /// `const_watched_objs` (including enum tables `CharCodes` / `CODE_POINTS` /
     /// `State` auto-watched on first Tier O plan and pinned to dictionary mode).
     /// Maps `GetProp` ip -> `(enum_obj_idx, enum_obj_ver, primitive_val_bits)`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_const_prop_plan(
         &mut self,
         func_id: u32,
@@ -2159,7 +2159,7 @@ impl<'p> Vm<'p> {
 
     /// Accept the complete body or its straight-line entry prefix. The latter
     /// is only for partial inlines that reject backedges into the prefix.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_const_prop_plan_for(
         &mut self,
         func_id: u32,
@@ -2757,7 +2757,7 @@ impl<'p> Vm<'p> {
 
     /// Check whether an already-recorded `pure_factory_info[fid]` still matches
     /// live globals, `global_route_epoch`, `Array.prototype`, and `Object.prototype`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn pure_factory_info_matches(&self, fid: u32) -> bool {
         let Some(Some(info)) = self.pure_factory_info.get(&fid) else {
@@ -2775,7 +2775,7 @@ impl<'p> Vm<'p> {
 
     /// Check (and lazily re-verify after major GC) whether `fid` is a live pure
     /// 1-arg closure factory whose global/prototype dependencies still hold.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn pure_factory_proof_live(&mut self, fid: u32) -> bool {
         if self.pure_factory_info.contains_key(&fid) {
@@ -2797,7 +2797,7 @@ impl<'p> Vm<'p> {
     /// - Every returned/captured closure is strict, uses `Upvals::Vals` (no cells
     ///   or `UpvalSet`), has no `LoadCallee` / `arguments`, never mutates or leaks
     ///   a captured local array, and only invokes captured function values.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn verify_pure_closure_factory(&mut self, root_fid: u32) -> bool {
         if let Some(entry) = self.pure_factory_info.get(&root_fid) {
             return entry.is_some() && self.pure_factory_info_matches(root_fid);
@@ -2808,7 +2808,7 @@ impl<'p> Vm<'p> {
         res
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn compute_pure_closure_factory(&self, root_fid: u32) -> Option<crate::vm::PureFactoryInfo> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum ArgKind {
@@ -3578,7 +3578,7 @@ impl<'p> Vm<'p> {
         })
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_callable_make_plan(
         &mut self,
         func_id: u32,
@@ -3696,7 +3696,7 @@ impl<'p> Vm<'p> {
     /// three `g ^= g SHIFT c` steps then `(g >>> 0) / 4294967296`), and bake
     /// the fully-inline fused plan. Everything baked is revalidated by the
     /// emitted guards; a decline here just keeps the ordinary ops.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_random_fuse_plan(
         &mut self,
         func_id: u32,
@@ -4068,7 +4068,7 @@ impl<'p> Vm<'p> {
     /// Build one emitted plain-call arm using the complete incumbent CROSS3
     /// admission proof. Different-fid sites call this once per distinct IC
     /// witness so no representative can accidentally license a weaker arm.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn build_cross3_call_arm(
         &self,
         caller_fid: u32,
@@ -4280,7 +4280,7 @@ impl<'p> Vm<'p> {
     /// correctness.
     ///
     /// `writer` is the definition `call_callee_writers` found for the site.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn cross_callee_from_definition(
         &self,
         func_id: u32,
@@ -4337,7 +4337,7 @@ impl<'p> Vm<'p> {
         ))
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     /// `whole_body`: the plan is for a whole-function (Tier C) compile, the
     /// one that installs the function's own cross entry. Only such a compile
     /// may bake a CROSS3 arm against itself (B270): a loop region's compile
@@ -4354,12 +4354,12 @@ impl<'p> Vm<'p> {
         self.build_cross_call_plan_inner(func_id, exemplar_base, whole_body, false)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_nested_cross_call_plan(&self, func_id: u32) -> crate::codegen::CrossCallPlan {
         self.build_cross_call_plan_inner(func_id, None, false, true).0
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn build_cross_call_plan_inner(
         &self,
         func_id: u32,
@@ -4886,7 +4886,7 @@ impl<'p> Vm<'p> {
     /// exact shared branch.  A fast helper is effect-free; on any runtime shape
     /// miss the first call is replayed normally, so the skipped second load and
     /// call are never elided after an observable action.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn span_code_unit_pair_plan(
         &self,
         func_id: u32,
@@ -5054,7 +5054,7 @@ impl<'p> Vm<'p> {
     /// compile-time representative: the emitted same-proto guard validates the
     /// live register on every call, so a different control path/cell value can
     /// only miss to the normal helper, never run the selected body unchecked.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn leaf_upval_callee_representative(
         &self,
         func_id: u32,
@@ -5120,7 +5120,7 @@ impl<'p> Vm<'p> {
         ))
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_leaf_inline_plan(
         &mut self,
         func_id: u32,
@@ -6081,7 +6081,7 @@ impl<'p> Vm<'p> {
     ///   bumps), and a rooted, non-moving F keeps its index; a same-bits
     ///   reuse would require F to die first — impossible while rooted — so
     ///   the version re-check's ABA job transfers to rooting.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn slot_guard_key(
         &self,
         func_id: u32,
@@ -6152,7 +6152,7 @@ impl<'p> Vm<'p> {
     /// stale/partial/wrong-shape plan is always safe (just slower). v1 is
     /// monomorphic per site (one exemplar receiver baked); other receivers /
     /// shapes miss to the helper. See [`crate::codegen::MethodInlinePlan`].
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_method_inline_plan(
         &self,
         func_id: u32,
@@ -6426,7 +6426,7 @@ impl<'p> Vm<'p> {
     /// planner, then retain only exact own-data arms whose body contains a
     /// direct global access and scheduled successfully. Every retained lane is
     /// register-only and therefore needs no scratch window.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_tierc_method_global_plan(
         &self,
         func_id: u32,
@@ -6474,7 +6474,7 @@ impl<'p> Vm<'p> {
     /// upvalues (the plan's `upvals` map is keyed by index, so two functions'
     /// upvalues would collide); and the inner body is branch-free (its ops are
     /// renumbered by the splice and v1 does not remap branch targets).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn splice_nested_leaf(
         &self,
         outer_fid: u32,
@@ -6729,7 +6729,7 @@ impl<'p> Vm<'p> {
     /// The last `GetIndex{dst:obj_reg, obj:arr}` in `code[start..ip]` (the array a
     /// `arr[idx]` receiver came from), so the planner can bake an arm per array
     /// element. `None` if `obj_reg` was last produced by something else.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn mi_last_getindex_array(
         code: &[Instr],
         start: usize,
@@ -6751,7 +6751,7 @@ impl<'p> Vm<'p> {
     /// plain class instance with no own-shadow of `key`, resolve its class method
     /// (+ any `super.m()`), and bake the per-receiver guards/slots. Returns the
     /// arm and its scratch-window top, or `None` to skip this receiver. Read-only.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_method_shape(
         &self,
         func_id: u32,
@@ -7046,7 +7046,7 @@ impl<'p> Vm<'p> {
     /// W19 (MI-LANE): schedule this arm's body register-resident, or return
     /// `None` (with a JITLOG reason under `ZIPP_JITLOG`) to keep the boxed
     /// `emit_mi_body` emission byte-identical. Fail-closed at every step.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::too_many_arguments)]
     fn mi_plan_lane(
         &self,
@@ -7127,7 +7127,7 @@ impl<'p> Vm<'p> {
     /// ignored — verified JIT==NOJIT, model limit), so the receiver identity +
     /// version guard alone matches the interpreter (like methods; no class-version
     /// guard, and class redefinition keeps the old instance's old accessor).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_accessor_shape(
         &self,
         func_id: u32,
@@ -7369,7 +7369,7 @@ impl<'p> Vm<'p> {
     /// live receiver's own DATA slot (a store also requires it be WRITABLE).
     /// `None` if any field is missing / an accessor / (store) non-writable / the
     /// receiver isn't a plain Object (decline the inline).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn mi_bake_fields(
         &self,
         ridx: u32,
@@ -7417,7 +7417,7 @@ impl<'p> Vm<'p> {
     /// `None` if any admitted field holds a NON-number: the lane has no
     /// representation for it, and emitting a numeric guard that can never pass
     /// would turn every call at this arm into a guaranteed fallback.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn mi_field_kinds(
         &self,
         ridx: u32,
@@ -7439,7 +7439,7 @@ impl<'p> Vm<'p> {
     }
 
     /// Pre-resolve the numeric-constant bits a body's `LoadConst` ops read.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn mi_bake_consts(
         consts: &[Value],
         body: &[Instr],
@@ -7466,7 +7466,7 @@ impl<'p> Vm<'p> {
     /// purpose, and anything it does not recognise counts as a read. So growing
     /// that whitelist without revisiting this makes the body DECLINE, never
     /// silently read a register the emitter left stale.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn mi_super_base_dst_dead(body: &[Instr], at: usize, dst: u16) -> bool {
         use crate::bytecode::Instr as I;
         for instr in &body[(at + 1).min(body.len())..] {
@@ -7506,7 +7506,7 @@ impl<'p> Vm<'p> {
     /// plan-local only: the original bytecode and every fallback keep the exact
     /// captured callable. `sites[normalized_ip]` records the original SuperGet
     /// ip whose IC owns the live holder/Value proof.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn mi_normalize_captured_super_calls(
         body: &[Instr],
     ) -> (Vec<Instr>, rustc_hash::FxHashMap<usize, usize>) {
@@ -7557,7 +7557,7 @@ impl<'p> Vm<'p> {
     /// length (ops up to and incl. the first `Return`/`ReturnUndefined`), or
     /// `None` to decline. `allow_super` admits `SuperMethod` (the outer body); a
     /// super TARGET is scanned with `allow_super=false` (v1 has no nested super).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn method_inline_body_ok(
         p: &crate::bytecode::FuncProto,
         allow_super: bool,
@@ -7662,7 +7662,7 @@ impl<'p> Vm<'p> {
     /// Would growing `self.regs` to `needed` slots exceed the pinned capacity?
     /// (Interpreter-only builds: never — there is no pinned native pointer to
     /// protect, so the Vec may grow/reallocate freely.)
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn regs_would_overflow(&mut self, needed: usize) -> bool {
         if self.reg_capacity != 0 && needed > self.reg_capacity {
@@ -7684,12 +7684,12 @@ impl<'p> Vm<'p> {
     /// The pinned register-file capacity (slots) for the Q4 leaf-inline headroom
     /// check in `jit_regs_fits`. The reserved capacity never changes after
     /// `reserve_jit_regs`, so a scratch window inside it can't trigger a realloc.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn reg_capacity_pub(&self) -> usize {
         self.reg_capacity
     }
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     #[inline]
     pub(crate) fn regs_would_overflow(&mut self, needed: usize) -> bool {
         #[cfg(feature = "instrument")]
@@ -7715,7 +7715,7 @@ impl<'p> Vm<'p> {
     /// zero-filling `resize`), so on an interpreter-only build — no JIT feature,
     /// or any target that is not x86-64 — this is a no-op and the field does not
     /// exist at all.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn bump_regs_hw(&mut self, needed: usize) {
         debug_assert!(needed <= self.regs.initialized_len());
@@ -7724,7 +7724,7 @@ impl<'p> Vm<'p> {
         }
     }
 
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     #[inline]
     pub(crate) fn bump_regs_hw(&mut self, _needed: usize) {}
 }
@@ -7741,7 +7741,7 @@ impl<'p> Vm<'p> {
 /// so the two pools have to be given disjoint key ranges. Getting this wrong is
 /// silent — the emitter falls back to zero bits, the op bails, and the call just
 /// re-runs in the interpreter. `arg_base` IS a register (a window base).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn shift_leaf_regs(i: &Instr, off: u16, const_off: u32) -> Option<Instr> {
     let s = |r: u16| r + off;
     let c = |i: u32| i + const_off;
@@ -7914,7 +7914,7 @@ fn shift_leaf_regs(i: &Instr, off: u16, const_off: u32) -> Option<Instr> {
 /// reaching-def scan declines, fail-closed). USES need no modelling here —
 /// only defs can break the "callee register still holds slot g's value"
 /// chain; helper calls the ops make cannot write caller registers.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn slot_guard_def(i: &Instr) -> Option<Option<u16>> {
     Some(match *i {
         Instr::LoadConst { dst, .. }
@@ -7988,26 +7988,26 @@ fn slot_guard_def(i: &Instr) -> Option<Option<u16>> {
 }
 
 env_off_switch! {
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn call_result_str_pin_enabled() = "ZIPP_NO_CALL_RESULT_STR_PIN"
 }
 env_off_switch! {
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn crosscall_enabled() = "ZIPP_NO_CROSSCALL"
 }
 env_off_switch! {
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn poly_leaf_inline_enabled() = "ZIPP_NO_POLY_LEAF_INLINE"
 }
 env_off_switch! {
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn method_inline_enabled() = "ZIPP_NO_METHOD_INLINE"
 }
 
 /// Prefix-sum of control-flow jump targets in `code` (`prefix[ip + 1] - prefix[ip]`
 /// is nonzero iff some instruction in `code` targets `ip`), turning repeated
 /// `(lo..=hi)` dominance gap checks from `O(code.len())` into `O(1)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn jump_target_prefix(code: &[Instr]) -> Vec<u32> {
     let n = code.len();
     let mut prefix = vec![0u32; n + 1];
@@ -8027,7 +8027,7 @@ fn jump_target_prefix(code: &[Instr]) -> Vec<u32> {
     prefix
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn has_jump_target_in(prefix: &[u32], lo: usize, hi: usize) -> bool {
     let hi_clamped = hi.min(prefix.len().saturating_sub(2));
@@ -8042,7 +8042,7 @@ fn has_jump_target_in(prefix: &[u32], lo: usize, hi: usize) -> bool {
 /// jumps, the handler pushes, and a fused Python instruction's `slow` edge
 /// and branch target); a target inside the def→call gap breaks the
 /// straight-line dominance proof.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn slot_guard_jump_targets(i: &Instr) -> impl Iterator<Item = u32> {
     crate::codegen::control_targets(i).into_iter().flatten()
 }
@@ -8050,7 +8050,7 @@ fn slot_guard_jump_targets(i: &Instr) -> impl Iterator<Item = u32> {
 /// B205: the exact seeded-xorshift body — three `g ^= g SHIFT c` steps over
 /// ONE global slot followed by `return (g >>> 0) / 4294967296`. Returns the
 /// slot and the three (kind, amount) steps (kind 0 = Shl, 2 = Ushr).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn recognize_seeded_xorshift(callee: &crate::bytecode::FuncProto) -> Option<(u32, [(u8, u8); 3])> {
     use crate::bytecode::{BitwiseOp as B, Instr};
     let len_ok = callee.code.len() == 24

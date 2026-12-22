@@ -18,7 +18,7 @@
 //! The loop runs far past every JIT threshold so the access executes through
 //! the compiled probe + miss helper, not just the interpreter IC.
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 fn run_ok(src: &str) -> Vec<String> {
     let out = zipp_vm::run(src).expect("source compiles");

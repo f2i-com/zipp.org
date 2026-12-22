@@ -1,5 +1,5 @@
 //! Tier O calls with every guard check failing (`ZIPP_OPT_DEOPT_EVERY=1`): an inlined body's guards resume at its call, a call-out's frame state is the interpreter's.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"1107931210.5 14 102.5 7.5 22 25521110 42x1NaN1 big 1950 1107952252.5 1107965264.5 1307674368000 1.5511210043330986e+25 51000"####;
 

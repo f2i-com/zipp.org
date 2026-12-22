@@ -14,7 +14,7 @@ impl<'p> Vm<'p> {
     /// live map (a miss helper's repair, between instructions, so the map is
     /// settled; the records `ic_obj_ok` excludes keep theirs); then
     /// [`Vm::jit_py_op`].
-    pub(crate) extern "win64" fn jit_py_attr_miss(vm: *mut core::ffi::c_void, regs: *const u64, packed: u64) -> u64 {
+    pub(crate) extern "efiapi" fn jit_py_attr_miss(vm: *mut core::ffi::c_void, regs: *const u64, packed: u64) -> u64 {
         let settle = packed & crate::codegen::PY_ATTR_SETTLE != 0;
         let packed = packed & !crate::codegen::PY_ATTR_SETTLE;
         if settle && !vm.is_null() {

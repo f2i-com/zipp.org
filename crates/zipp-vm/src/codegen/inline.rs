@@ -59,7 +59,7 @@ env_off_switch! {
 /// that execution passed every mirror/upvalue/environment comparison instead
 /// of merely compiling the guard and falling back forever.
 #[inline(never)]
-extern "win64" fn note_inline_same_proto_guard_hit() {
+extern "efiapi" fn note_inline_same_proto_guard_hit() {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -253,6 +253,7 @@ pub(crate) fn emit_coll_lookup_proved(
     if let Some(stub) = coll_lookup_stub.filter(|&s| s != 0 && crate::vm::coll_lookup_memo_enabled()) {
         dynasm!(ops
             ; mov rax, QWORD stub as i64
+            ;; crate::codegen::mark_body(ops)
             ; call rax
         );
     } else {

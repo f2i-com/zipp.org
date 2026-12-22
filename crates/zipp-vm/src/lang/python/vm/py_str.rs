@@ -350,7 +350,7 @@ impl<'p> Vm<'p> {
         if bytes.len() == 1 {
             return Value::heap(bytes[0] as u32);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
         {
             if bytes.len() <= 8 {
                 let i = match self.heap.packed_ascii_probe(bytes) {
@@ -365,7 +365,7 @@ impl<'p> Vm<'p> {
             }
             Value::heap(self.heap.alloc_short_ascii_result(bytes))
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))))]
+        #[cfg(not(all(jit_native, not(feature = "safe-sandbox"))))]
         Value::heap(self.heap.alloc_str_settled(JsStr::from_ascii_slice(bytes)))
     }
 
@@ -388,7 +388,7 @@ impl<'p> Vm<'p> {
             if len == 1 {
                 return Value::heap(self.py_strm_bytes(s_idx)[a] as u32);
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
             {
                 if len <= 8 {
                     let idx = match self.heap.packed_ascii_probe(&self.py_strm_bytes(s_idx)[a..b]) {
@@ -438,7 +438,7 @@ impl<'p> Vm<'p> {
     /// Ultra-thin 2-arg fast path for `startswith` (18), `endswith` (19), and
     /// `find` (6) called directly from `jit_py_strm_noalloc` without copying
     /// arguments or entering the 900-line `py_strm_fast_op` match.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn py_strm_affix_find_2(&mut self, op: i32, a0: Value, a1: Value) -> Option<Value> {
         let (s_idx, ascii) = self.py_strm_flat(a0)?;
@@ -487,7 +487,7 @@ impl<'p> Vm<'p> {
 
     // Splitting the same text still produces a fresh, mutable list. Cache
     // only exact strings and check every weak handle before allocating.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn py_split_delimited(&mut self, this: Value, args: &[Value], at: usize) -> Option<Value> {
         let p = self.py_rt.as_deref()?;
         let entry = &p.split;
@@ -562,7 +562,7 @@ impl<'p> Vm<'p> {
 
     /// `__zipp_py_strm` fast path only (never runs guest code): returns `None`
     /// when `py_str_method_fallback` must handle the call.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn py_strm_try_fast_op(&mut self, this: Value, args: &[Value], at: usize, op: i32) -> Option<Value> {
         // At a hot call site a delimiter, mask or case conversion often
@@ -632,7 +632,7 @@ impl<'p> Vm<'p> {
     }
 
     /// `__zipp_py_strm` fallback when [`Vm::py_strm_try_fast_op`] declined.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     #[inline(never)]
     pub(crate) fn py_str_method_fallback_entry(&mut self, this: Value, args: &[Value]) -> Result<Value, Thrown> {
@@ -1132,7 +1132,7 @@ impl<'p> Vm<'p> {
                     for &b in self.py_strm_bytes(chars_idx) {
                         bits[(b >> 6) as usize] |= 1u64 << (b & 63);
                     }
-                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    #[cfg(jit_native)]
                     if let Some(p) = self.py_rt.as_deref_mut() {
                         self.heap.freeze_shared_str(chars_idx);
                         p.strip_mask = Some(((chars_idx, self.heap.version_of(chars_idx)), bits));
@@ -1990,7 +1990,7 @@ impl<'p> Vm<'p> {
             items.push(v);
         }
         let arr_idx = self.heap.alloc_array_settled(items);
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.heap.repair_arr_mirror(arr_idx);
         let arr = Value::heap(arr_idx);
         let list = match (like, copy) {
@@ -2524,7 +2524,7 @@ impl<'p> Vm<'p> {
             if v.bits() == stop.bits() {
                 return Ok(out_val);
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             let was_live = self.heap.arr_mirror_live(out_idx);
             if v.is_heap() {
                 self.heap.write_barrier_val(out_idx, v);
@@ -2532,7 +2532,7 @@ impl<'p> Vm<'p> {
             if let HeapObj::Array(items) = self.heap.get_mut(out_idx) {
                 items.push(v);
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if was_live {
                 self.heap.repair_arr_mirror(out_idx);
             }
@@ -2565,7 +2565,7 @@ impl<'p> Vm<'p> {
         let ttype = self.py_strm_prop(rec, hint::ITTYPE, "ttype")?;
         if self.py_rt.as_deref().is_some_and(|p| p.seq_tmpl.bits() == tmpl.bits()) {
             let arr_idx = self.heap.alloc_array_settled(items);
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             self.heap.repair_arr_mirror(arr_idx);
             return self.py_alloc_seq_fast(ttype, Value::heap(arr_idx));
         }
@@ -3380,7 +3380,7 @@ impl<'p> Vm<'p> {
                 let target_cls = if is_tuple { t_tuple } else { t_list };
                 if args.is_empty() {
                     let arr_idx = self.heap.alloc_array_settled(Vec::new());
-                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    #[cfg(jit_native)]
                     self.heap.repair_arr_mirror(arr_idx);
                     return Ok(self.py_alloc_seq_fast(target_cls, Value::heap(arr_idx)));
                 }
@@ -3416,7 +3416,7 @@ impl<'p> Vm<'p> {
                             self.charge_steps(4 + len as i64);
                         }
                         let arr_idx = self.heap.alloc_array_settled(cloned);
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         self.heap.repair_arr_mirror(arr_idx);
                         return Ok(self.py_alloc_seq_fast(target_cls, Value::heap(arr_idx)));
                     }
@@ -3447,7 +3447,7 @@ impl<'p> Vm<'p> {
                     return Ok(None);
                 }
                 let arr_idx = self.heap.alloc_array_settled(Vec::new());
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 self.heap.repair_arr_mirror(arr_idx);
                 let arr_val = Value::heap(arr_idx);
                 let roots_base = self.host_result_roots.len();
@@ -4689,7 +4689,7 @@ impl<'p> Vm<'p> {
                 if !needs_expand && !needs_replace {
                     if tb.is_empty() {
                         let arr = self.heap.alloc_array_settled(Vec::new());
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         self.heap.repair_arr_mirror(arr);
                         self.charge_steps(cost as i64);
                         return Ok(Value::heap(arr));
@@ -4707,7 +4707,7 @@ impl<'p> Vm<'p> {
                         };
                         if end == 0 {
                             let arr = self.heap.alloc_array_settled(Vec::new());
-                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            #[cfg(jit_native)]
                             self.heap.repair_arr_mirror(arr);
                             self.charge_steps(cost as i64);
                             return Ok(Value::heap(arr));
@@ -4716,7 +4716,7 @@ impl<'p> Vm<'p> {
                             let mut items = self.heap.take_arr_buf(1);
                             items.push(text_val);
                             let arr = self.heap.alloc_array_settled(items);
-                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            #[cfg(jit_native)]
                             self.heap.repair_arr_mirror(arr);
                             self.charge_steps(cost as i64);
                             return Ok(Value::heap(arr));
@@ -4729,7 +4729,7 @@ impl<'p> Vm<'p> {
                         let mut items = self.heap.take_arr_buf(1);
                         items.push(Value::heap(s_idx));
                         let arr = self.heap.alloc_array_settled(items);
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         self.heap.repair_arr_mirror(arr);
                         self.charge_steps(cost as i64);
                         return Ok(Value::heap(arr));
@@ -4771,7 +4771,7 @@ impl<'p> Vm<'p> {
 
             if s.is_empty() {
                 let arr = self.heap.alloc_array_settled(Vec::new());
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 self.heap.repair_arr_mirror(arr);
                 self.charge_steps(cost as i64);
                 return Ok(Value::heap(arr));
@@ -4789,7 +4789,7 @@ impl<'p> Vm<'p> {
                 };
                 if end == 0 {
                     let arr = self.heap.alloc_array_settled(Vec::new());
-                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    #[cfg(jit_native)]
                     self.heap.repair_arr_mirror(arr);
                     self.charge_steps(cost as i64);
                     return Ok(Value::heap(arr));
@@ -4802,7 +4802,7 @@ impl<'p> Vm<'p> {
                 let mut items = self.heap.take_arr_buf(1);
                 items.push(Value::heap(s_idx));
                 let arr = self.heap.alloc_array_settled(items);
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 self.heap.repair_arr_mirror(arr);
                 self.charge_steps(cost as i64);
                 return Ok(Value::heap(arr));
@@ -4938,7 +4938,7 @@ impl<'p> Vm<'p> {
                 }
             }
             let arr = self.heap.alloc_array_settled(lines);
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             self.heap.repair_arr_mirror(arr);
             self.charge_steps(cost as i64);
             return Ok(Value::heap(arr));
@@ -5009,7 +5009,7 @@ impl<'p> Vm<'p> {
         }
         if chars.is_empty() {
             let arr = self.heap.alloc_array_settled(Vec::new());
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             self.heap.repair_arr_mirror(arr);
             self.charge_steps(cost as i64);
             return Ok(Value::heap(arr));
@@ -5027,7 +5027,7 @@ impl<'p> Vm<'p> {
             };
             if end == 0 {
                 let arr = self.heap.alloc_array_settled(Vec::new());
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 self.heap.repair_arr_mirror(arr);
                 self.charge_steps(cost as i64);
                 return Ok(Value::heap(arr));
@@ -5043,7 +5043,7 @@ impl<'p> Vm<'p> {
             let mut items = self.heap.take_arr_buf(1);
             items.push(Value::heap(s_idx));
             let arr = self.heap.alloc_array_settled(items);
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             self.heap.repair_arr_mirror(arr);
             self.charge_steps(cost as i64);
             return Ok(Value::heap(arr));
@@ -5190,7 +5190,7 @@ impl<'p> Vm<'p> {
             }
         }
         let arr = self.heap.alloc_array_settled(lines);
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.heap.repair_arr_mirror(arr);
         self.charge_steps(cost as i64);
         Ok(Value::heap(arr))

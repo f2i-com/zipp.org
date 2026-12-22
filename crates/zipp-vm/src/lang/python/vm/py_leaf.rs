@@ -1605,7 +1605,7 @@ impl<'p> Vm<'p> {
     /// A single layout-backed read/modify/write followed by a read of the
     /// same key. Validate both caches before the store. No speculative
     /// writes, callbacks, property accessors or extra register file.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn py_leaf_update(&mut self, fid: u32, args: &[u64]) -> Option<Value> {
         let code = &self.func(fid as usize).code;
@@ -1643,7 +1643,7 @@ impl<'p> Vm<'p> {
     /// Execute a forwarded call without building either register file. Only
     /// a currently guarded, pure arithmetic callee qualifies. Commit the
     /// pending mself flag after all overflow checks.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn py_leaf_forward(&mut self, fid: u32, fv: Value, args: &[u64]) -> Option<Value> {
         let call = 12;
@@ -1676,7 +1676,7 @@ impl<'p> Vm<'p> {
     /// Direct entry for JIT inline-guarded leaf calls (`jit_py_leaf_noalloc`):
     /// skips `py_leaf_info` lookup and copies raw `u64` argument bits ONCE
     /// directly into the leaf register file (no intermediate `[Value; 12]`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn py_leaf_exec_bits(&mut self, fid: u32, fv: Value, info: LeafInfo, args: &[u64]) -> Option<Value> {
         let n = args.len();
@@ -1732,7 +1732,7 @@ impl<'p> Vm<'p> {
     }
 
     /// Fast check whether `fid` is already cached as non-rec (`PyRecSlot::No`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn py_rec_is_no(&self, fid: u32) -> bool {
         matches!(
@@ -3169,7 +3169,7 @@ impl<'p> Vm<'p> {
     /// Execute a `PyCall` site whose cache entry `e` names a plain Python
     /// callee (`e.c != 0`) directly via [`Vm::py_leaf_exec`], without pushing
     /// a frame. Used by compiled code (`jit_py_call`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(in crate::vm) fn py_leaf_call_site(&mut self, e: &PyIc, f: Value, base: usize, arg_base: u16, argc: u16) -> Option<Value> {
         if e.kind != ic::CALL_LEAF || e.c == 0 || e.a != f.bits() || !f.is_heap() {
@@ -3201,7 +3201,7 @@ impl<'p> Vm<'p> {
     /// compiled x86-64 micro-JIT body (`jit::py_rec`), returning `Some(val)`
     /// on completion or `None` (zero side effects) to fall back to the
     /// interpreter.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline(never)]
     pub(crate) fn py_rec_exec(&mut self, fid: u32, fv: Value, args: &[Value]) -> Option<Value> {
         use crate::codegen::{compile_py_rec, py_rec_enabled, PyRecCtx, PyRecSlot, REC_MAX_DEPTH};
@@ -3290,7 +3290,7 @@ impl<'p> Vm<'p> {
 
     /// Compile and cache `rec_jits[fid]` if not yet attempted; returns whether
     /// `fid` has a compiled recursive micro-JIT body.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn py_rec_prepare(&mut self, fid: u32) -> bool {
         use crate::codegen::{compile_py_rec, py_rec_enabled, PyRecSlot};
         if !py_rec_enabled() {
@@ -3320,7 +3320,7 @@ impl<'p> Vm<'p> {
 
     /// Execute a `PyCall` site via [`Vm::py_rec_exec`] when its cache entry
     /// names a plain Python callee (`e.c != 0`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(in crate::vm) fn py_rec_call_site(&mut self, e: &PyIc, f: Value, base: usize, arg_base: u16, argc: u16) -> Option<Value> {
         if e.kind != ic::CALL_REC || e.c == 0 || e.a != f.bits() || !f.is_heap() || argc == 0 || argc > 4 {

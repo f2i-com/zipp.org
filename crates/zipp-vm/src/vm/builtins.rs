@@ -141,7 +141,7 @@ const ARR_MEMO_POP: usize = 1;
 /// (`Vm::coll_boot_bits`): %Map.prototype% `get`, `has`, %Set.prototype%
 /// `has`, %Map.prototype% `set`, %Set.prototype% `add`. The NUL prefix
 /// keeps them apart from every name the Array fast paths ask the table for.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const COLL_BOOT_KEYS: [&str; 14] = [
     "\0map.get",
     "\0map.has",
@@ -521,7 +521,7 @@ impl<'p> Vm<'p> {
         // avoiding both `own_pos` hash lookup and the second `Heap::objs` load.
         match self.heap.get(self.fn_proto) {
             HeapObj::Object(m) => {
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 if self.ci_pristine.ver == self.heap.version_of(self.fn_proto) {
                     let (slot, want_bits) = match want {
                         FN_CALL => (self.ci_pristine.call_slot, self.ci_pristine.call_bits),
@@ -550,7 +550,7 @@ impl<'p> Vm<'p> {
     /// Populate `ci_pristine` for the current `%Function.prototype%` version so
     /// `fn_call_apply_pristine` and `try_fn_call_apply_inline` resolve `"call"`,
     /// `"apply"`, and `"bind"` in O(1) without per-call hash or `Heap::objs` lookups.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn refresh_ci_pristine(&mut self) {
         use crate::vm::native::{FN_APPLY, FN_BIND, FN_CALL};
@@ -654,7 +654,7 @@ impl<'p> Vm<'p> {
         arg_base: u16,
         argc: u16,
     ) -> Option<Value> {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.refresh_ci_pristine();
         if !bind_fast_enabled()
             || !recv.is_heap()
@@ -925,7 +925,7 @@ impl<'p> Vm<'p> {
     /// the chain walk, and the identity a captured callee is compared against.
     /// A function of another realm inherits that realm's copies, so it
     /// declines; `None` is a pure read-only prefix.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn fn_call_apply_bits(&self, recv: Value, name: &str) -> Option<u64> {
         if !self.fn_call_apply_pristine(recv, name)
             || (!self.realm_global_objs.is_empty() && self.get_function_realm(recv) != 0)
@@ -1030,7 +1030,7 @@ impl<'p> Vm<'p> {
         // directly once the captured callee's bits are these: `get`, `has`
         // and `set` of %Map.prototype%, `has` and `add` of %Set.prototype%
         // (0 when absent).
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             let slot_bits = |vm: &Self, proto: u32, name: &str| -> u64 {
                 match vm.heap.get(proto) {
@@ -1073,7 +1073,7 @@ impl<'p> Vm<'p> {
 
     /// The collection methods' boot bits [`Vm::capture_proto_baselines`]
     /// recorded, in `COLL_BOOT_KEYS` order (0 = absent).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn coll_boot_bits(&self) -> [u64; 14] {
         let mut out = [0; 14];
         for (o, key) in out.iter_mut().zip(COLL_BOOT_KEYS) {
@@ -1145,21 +1145,21 @@ impl<'p> Vm<'p> {
 
     /// [`Vm::char_code_at_is_intrinsic`] for `indexOf` (compiled code's).
     #[inline(always)]
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) fn index_of_is_intrinsic(&mut self) -> bool {
         self.string_memo_is_intrinsic(STR_MEMO_INDEX_OF, "indexOf")
     }
 
     /// [`Vm::char_code_at_is_intrinsic`] for `charAt` (compiled code's).
     #[inline(always)]
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) fn char_at_is_intrinsic(&mut self) -> bool {
         self.string_memo_is_intrinsic(STR_MEMO_CHAR_AT, "charAt")
     }
 
     /// [`Vm::char_code_at_is_intrinsic`] for String `at` (compiled code's).
     #[inline(always)]
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) fn str_at_is_intrinsic(&mut self) -> bool {
         self.string_memo_is_intrinsic(STR_MEMO_AT, "at")
     }
@@ -1326,7 +1326,7 @@ impl<'p> Vm<'p> {
             | HeapObj::CombinatorResolver { .. } => self.fn_data_read(o, key),
             HeapObj::Iterator { proto, .. } => {
                 let proto = *proto;
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 if key == "next" && proto == self.array_iter_proto && proto != 0 {
                     if let Some(v) = self.arr_iter_next_fast(o.heap_index(), proto) {
                         return Some(v);
@@ -1403,7 +1403,7 @@ impl<'p> Vm<'p> {
     /// the member walk's iterator arm, which has no own storage beyond
     /// `arr_props` and starts at a `proto_of` override, else the iterator's
     /// own prototype.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn arr_iter_next_fast(&mut self, idx: u32, proto: u32) -> Option<Value> {
         if self.realm_global_objs.nonempty_raw != 0
@@ -1621,7 +1621,7 @@ impl<'p> Vm<'p> {
     /// guarded by `version_of(idx)`, eligible for both `IcEntry::own` and
     /// `dict_prop_memo` (`writable = false`). When `n_hops > 0`, it is inherited
     /// along `hops[..n_hops]` and eligible for `IcEntry::chain` only.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn callable_or_class_ic_read(
         &self,
         idx: u32,
@@ -1809,7 +1809,7 @@ impl<'p> Vm<'p> {
     /// slot holding that native. The weak twin of
     /// [`Vm::collection_method_is_intrinsic`], for the compiled tiers' fused
     /// `m.get(k)` lanes, which cannot know which collection they will meet.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn weak_collection_method_is_intrinsic(
         &mut self,
         idx: u32,
@@ -2456,7 +2456,7 @@ impl<'p> Vm<'p> {
     /// other name or state (the caller takes its ordinary lookup). A
     /// primitive string's own properties are its indices and `length`, so a
     /// method name always resolves on `String.prototype`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn str_proto_method_memo_bits(&mut self, name: &str) -> Option<u64> {
         str_memo_id(name)?;
@@ -2555,7 +2555,7 @@ impl<'p> Vm<'p> {
                         self.arr_intrinsic_memo[nid] = entry;
                     } else {
                         self.str_intrinsic_memo[nid] = entry;
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         if nid == STR_MEMO_CHAR_CODE_AT && self.realm_global_objs.is_empty() {
                             if let HeapObj::Object(map) = self.heap.get(proto) {
                                 // SAFETY: slot was just verified within `map` and is

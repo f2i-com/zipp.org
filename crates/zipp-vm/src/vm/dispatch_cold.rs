@@ -962,7 +962,7 @@ impl<'p> Vm<'p> {
                 // the first one stand down here, before this evaluation's
                 // static blocks, computed keys or initializers can run the
                 // shared compiled methods (`codegen::PrivLane::flag`).
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 if again {
                     if let Some(flag) = self.jit_private_class_flags.get_mut(&class_id) {
                         **flag = 0;
@@ -4450,7 +4450,7 @@ impl<'p> Vm<'p> {
     /// prologue: it runs when a function's entry count crosses the threshold,
     /// about once per function, while the prologue runs on every frame
     /// transition. Inline it was most of the prologue's 14 KB.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     #[inline(never)]
     pub(crate) fn jit_compile_on_entry(&mut self, func_id: u32, base: usize) {
@@ -4647,7 +4647,7 @@ impl<'p> Vm<'p> {
     /// runs on every instruction. Inline, its ~25 heavy planning locals inflated
     /// `dispatch_body::<false, false>`'s stack frame and register spills across
     /// every opcode. Returns `Some(resume_ip)` if the newly compiled region ran.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[cold]
     #[inline(never)]
     pub(crate) fn jit_compile_osr_on_backedge(
@@ -6213,7 +6213,7 @@ impl<'p> Vm<'p> {
     /// Build Tier-O inlining, polymorphic IC, getter, and class-constant plans
     /// for `func_id` (shared between `try_run_jit` and `native_cb_entry` so
     /// array-builtin callbacks receive the same Tier-O optimizations).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn build_opt_callees_for_compile(
         &mut self,
         func_id: u32,
@@ -6979,7 +6979,7 @@ impl<'p> Vm<'p> {
     /// `FinalizeObjectKeyed` of `func_id` has made, and the key each
     /// constant the function can name already is (a module constant folded
     /// to its value, a string constant).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn plan_const_key_literals(
         &mut self,
         func_id: u32,

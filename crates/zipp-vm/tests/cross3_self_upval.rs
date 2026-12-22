@@ -18,7 +18,7 @@
 //! the lanes were planned, not merely that the answer is right, and so every
 //! process-latched switch is read fresh. Expected values are node-oracled
 //! (v24.12.0).
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const STRICT_UPVAL: &str = r#"
 "use strict";

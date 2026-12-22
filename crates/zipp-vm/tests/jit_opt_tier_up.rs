@@ -1,7 +1,7 @@
 //! Tier O after tier-up: branches first run long after the first compile, a
 //! callback tiering up inside a builtin, a recursion tiering up within its
 //! own depth, and a throw through finally after it, against Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"late 911494
 sort 0s0 1008s7

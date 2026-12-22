@@ -585,7 +585,7 @@ env_off_switch! {
 env_off_switch! {
     /// `ZIPP_NO_JIT_LEAF_GETTER=1`: compiled code frame-calls every getter its
     /// fast paths decline (the same-binary A/B for `leaf_getter`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_leaf_getter_enabled() = "ZIPP_NO_JIT_LEAF_GETTER"
 }
 
@@ -619,7 +619,7 @@ impl<'p> Vm<'p> {
     /// per-frame statistics.
     #[inline(always)]
     pub(crate) fn lite_entry_ok(&self) -> bool {
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         if self.jit_enabled {
             return false;
         }
@@ -754,7 +754,7 @@ impl<'p> Vm<'p> {
     /// compiled code where the interpreter's own accessor reads ran it
     /// frameless, and accessor-heavy rows ran slower with the JIT than
     /// without it.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn leaf_getter(&mut self, fid: u32, closure: u32, recv: Value) -> Option<Value> {
         if !jit_leaf_getter_enabled() || self.lite.leaf.get(fid as usize) == Some(&LEAF_NO) {
             return None;
@@ -867,7 +867,7 @@ impl<'p> Vm<'p> {
         if !o.is_heap() {
             return None;
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
         if k.is_int() {
             let ki = k.as_int();
             if ki >= 0 {
@@ -2736,7 +2736,7 @@ mod tests {
         let (lp, out, fb) = (fid("loopSum"), fid("callsOut"), fid("fib"));
         assert!(has_back_edge(&program.functions[lp as usize].code), "loopSum has a loop");
         let mut vm = Vm::new(&program);
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         vm.set_jit_enabled(false);
         vm.run().expect("run");
         assert_eq!(vm.output, ["600"]);

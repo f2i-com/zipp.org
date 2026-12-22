@@ -1,7 +1,7 @@
 //! Recursion in compiled code: as deep as the stack the host declared, the same
 //! answers as interpreted frames past that, and functions calling each other in
 //! a cycle settle after a handful of compiles. Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"1500 true false
 2997000

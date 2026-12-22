@@ -3,7 +3,7 @@
 //! formals, an `arguments` object, or sloppy-call `this` must stay on a tier
 //! with full OrdinaryCall setup.
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const CHILD_ENV: &str = "ZIPP_TIER_A_CALL_SETUP_CHILD";
 const MARKER: &str = "[tier-a-call-setup] ";

@@ -3,7 +3,7 @@
 //! declines for user methods of the same names, string compares at a site
 //! that deopted, class values fixed and evaluated again, and >>> by
 //! constants, against Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"900THETA 229000 72800 alpha,beta,delta,epsilon,eta,gamma,theta,zeta1,3,5,7,9 a,b,1,3 NaN,1,2 2200 4 201 true true 284493055 0"####;
 

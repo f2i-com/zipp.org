@@ -133,6 +133,9 @@ fn main() -> ExitCode {
     if let Some((n, mx, tot)) = shape {
         eprintln!("[shape] nodes={n} max_fanout={mx} edges={tot}");
     }
+    if let Some(line) = zipp_vm::a64_jit_stats() {
+        eprintln!("{line}");
+    }
     if std::env::var_os("ZIPP_PROF").is_some() {
         let (rows, total) = zipp_vm::prof_stats();
         eprintln!("[prof] {total} samples @200us");
@@ -538,7 +541,7 @@ fn print_version(json: bool) {
     let pgo_sha = option_env!("ZIPP_BUILD_PGO_PROFILE_SHA256").unwrap_or("");
     let jit = if cfg!(target_arch = "x86_64") {
         "x86-64 native"
-    } else if cfg!(target_arch = "aarch64") {
+    } else if cfg!(target_arch = "aarch64") && zipp_vm::jit_enabled() {
         "aarch64 native"
     } else {
         "interpreter"

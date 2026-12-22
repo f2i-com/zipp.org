@@ -2,7 +2,7 @@
 //! functions over every kind of source (a string, an array, a proxy, a
 //! getter that throws, an inherited key) and builtins replaced mid-run,
 //! against Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"mix 731544573
 caught 37"####;

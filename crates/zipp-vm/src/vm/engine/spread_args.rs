@@ -29,13 +29,13 @@ impl<'p> Vm<'p> {
         {
             return false;
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let built_in = if self.proto_of.raw_bits(idx) == 0 {
             self.builtin_array_iter_pristine()
         } else {
             self.builtin_iter_fast(v, false)
         };
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         let built_in = self.builtin_iter_fast(v, false);
         built_in && !Value::any_hole(items)
     }
@@ -117,7 +117,7 @@ impl<'p> Vm<'p> {
     /// realm there is and `list` can be read without running code
     /// (`interp_apply_list_into`; an `arguments` object as it was made, above
     /// all). `None`, with nothing done, for anything else.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_apply_staged(
         &mut self,
         target: Value,
@@ -149,7 +149,7 @@ impl<'p> Vm<'p> {
     /// `target(...list)` with `this`, from compiled code: the call itself when
     /// `target` is a plain function of the one realm there is. `None`, with
     /// nothing done, for any other callee and for a list too long to stage.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_spread_call(
         &mut self,
         target: Value,
@@ -164,7 +164,7 @@ impl<'p> Vm<'p> {
     }
 
     /// A callee [`Self::jit_call_staged`] can enter.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn staged_callee(&self, target: Value) -> Option<(u32, u32)> {
         if self.realm_global_objs.is_empty() {
             self.plain_fn_entry(target)
@@ -174,7 +174,7 @@ impl<'p> Vm<'p> {
     }
 
     /// Call `target` over the arguments staged at `arg_base`, and drop them.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::too_many_arguments)]
     fn jit_call_staged(
         &mut self,

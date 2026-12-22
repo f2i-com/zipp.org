@@ -1,5 +1,5 @@
 //! jit_opt_ic's program with every third Tier O guard check failing.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"k0:12|k96:0
 k0:12|k96:0

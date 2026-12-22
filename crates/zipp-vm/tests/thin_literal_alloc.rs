@@ -16,7 +16,7 @@
 //! the thin paths actually served (a mechanism that never engages is not a
 //! passing test).
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 /// Literals of every slab class (1, 4, 8, 16 keys), a 17-key literal past
 /// the baked helper's cap, an array literal, a method-carrying literal

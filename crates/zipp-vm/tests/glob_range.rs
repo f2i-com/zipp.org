@@ -29,7 +29,7 @@
 //!
 //! Every mechanism pin reads the x86-64 JIT's log, so like the other
 //! tier-pinning suites this file compiles only where that tier exists.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 fn run_ok(src: &str) -> Vec<String> {
     let out = zipp_vm::run(src).expect("source compiles");

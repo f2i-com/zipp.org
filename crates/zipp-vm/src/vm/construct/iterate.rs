@@ -1382,7 +1382,7 @@ impl<'p> Vm<'p> {
     /// For-of's [`Vm::builtin_iter_pristine`] proof for an Array receiver
     /// (the Tier-C GetIterator helper): %ArrayIteratorPrototype%'s `next` is
     /// pristine and no `return` is reachable from it.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn array_iter_proto_pristine(&self) -> bool {
         self.iter_proto_pristine(0, true)
     }
@@ -1482,7 +1482,7 @@ impl<'p> Vm<'p> {
     /// Snapshot the current [`ArrayIterWitness`] for inline JIT `GetIterator`
     /// fast paths when the boot `%Array.prototype%` / `%ArrayIteratorPrototype%`
     /// iterator protocol is pristine.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(crate) fn array_iter_witness_snap(&self) -> Option<crate::codegen::ArrayIterWitnessSnap> {
         if !self.realm_global_objs.is_empty() || self.arr_proto == 0 || self.array_iter_proto == 0 {
             return None;
@@ -1520,7 +1520,7 @@ impl<'p> Vm<'p> {
         }
         let idx = v.heap_index();
         let arr_fast = crate::vm::builtin_iter_arr_fast_enabled();
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         let (slot, holder, default, live_arr_mirror) =
             if arr_fast && self.heap.arr_mirror_live(idx) {
                 (0, self.arr_proto, self.default_array_iter, true)
@@ -1536,7 +1536,7 @@ impl<'p> Vm<'p> {
                     _ => return false,
                 }
             };
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         let (slot, holder, default, live_arr_mirror) = match self.heap.get(idx) {
             HeapObj::Array(_) => (0, self.arr_proto, self.default_array_iter, false),
             HeapObj::Set(_) => (1, self.set_proto, self.default_set_iter, false),
@@ -1664,7 +1664,7 @@ impl<'p> Vm<'p> {
     /// Prototype-level check that a fresh plain `Array` (default prototype,
     /// no own `arr_props`) has unmodified `Array.prototype[Symbol.iterator]`
     /// and `%ArrayIteratorPrototype%.next` (`builtin_iter_fast(..., true)`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn builtin_array_iter_pristine(&self) -> bool {
         if !self.realm_global_objs.is_empty() {

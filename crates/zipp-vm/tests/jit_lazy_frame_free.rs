@@ -3,7 +3,7 @@
 //! bracket's body finds the handlers its exit stub deferred on the frame it
 //! materializes, and a reused window keeps a catch from reading a stale
 //! register. Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"167951485 1241 a5:82;in;a2:96;a5:165;in;a2:193;a5:248;in;a2:290;a5:331;in;a undefined:undefined;undefinedundefined;undefined:undefined;undefined:undefined;u 27495 30000
 10000 NaN 7 NaN

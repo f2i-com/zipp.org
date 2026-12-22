@@ -331,12 +331,12 @@ pub(crate) const ISINST_CACHE_LEN: usize = 64;
 
 /// The first five slots cache one result per operation. The remaining
 /// power-of-two number of slots cache strip() across token streams.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(super) const STRIP_CACHE_LEN: usize = 128;
 
 /// Weak entries for pure operations on primitive strings. Each slot must
 /// still have the same occupant, including the result. No GC roots are added.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct StringOpEntry {
     pub argc: usize,
@@ -346,7 +346,7 @@ pub(super) struct StringOpEntry {
 
 /// One recently split string. Only immutable field handles are remembered;
 /// the list and its backing array are private to each call.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Default)]
 pub(super) struct SplitEntry {
     pub inputs: [(u32, u32); 2],
@@ -404,7 +404,7 @@ pub(crate) struct StorePlan {
 }
 
 /// Pre-resolved plan for fused `PyNew` + `StorePlan` `__init__` (`Vm::jit_py_new_fused_fast`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[derive(Clone, Copy)]
 pub(crate) struct NewFusedPlan {
     pub cls_bits: u64,
@@ -472,7 +472,7 @@ pub(crate) struct PyRt {
     /// `R.SMFNATIVE` (cached for O(1) `super()` lookup inside `py_leaf`).
     pub(super) smfnative: Value,
     /// Constants published alongside the list type for the append intrinsic.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(super) list_append: (Value, Value),
     /// Heap versions of `seq_tmpl` / `inst_tmpl` / `exc_tmpl` when validated
     /// plain for `py_alloc_like_ready` (`u32::MAX` when unvalidated).
@@ -536,13 +536,13 @@ pub(crate) struct PyRt {
     /// Cached validated store-body plans per code object (`Vm::py_store_call`).
     pub(super) store_plans: Vec<Option<StorePlan>>,
     /// Pre-resolved fused `PyNew` + `StorePlan` entries for JIT (`jit_py_new_fused_fast`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(super) new_fused_plans: std::cell::RefCell<Vec<NewFusedPlan>>,
     /// Cached acyclic leaf-body scans per code object (`vm::py_leaf`).
     pub(super) leaf_bodies: Vec<super::py_attr::py_leaf::LeafSlot>,
     /// Compiled native x86-64 micro-JIT bodies for pure-int self-recursive
     /// Python functions (`jit::py_rec`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(super) rec_jits: Vec<crate::codegen::PyRecSlot>,
     /// The static key plans of the templates `Vm::py_alloc_like` has
     /// copied (a few), matched to a template's own plan by pointer: a
@@ -556,12 +556,12 @@ pub(crate) struct PyRt {
     pub(super) skip_leaf_once: Cell<bool>,
     /// Direct-mapped cache of Python `hash(s)` keyed by `(heap_idx, version)`.
     pub(crate) str_hashes: Box<[Cell<StrHashEntry>]>,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(super) string_ops: Box<[Cell<StringOpEntry>]>,
     /// Weak (slot, version) and the ASCII character set of the last strip mask.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(super) strip_mask: Option<((u32, u32), [u64; 2])>,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(super) split: SplitEntry,
     /// Direct-mapped cache of `super().method()` lookups (`Vm::py_smfind`).
     pub(super) smfind_cache: Box<[Cell<SmfindEntry>]>,
@@ -601,7 +601,7 @@ enum FrameSlot {
 /// Where a Python code object's frame guard block starts (its main body
 /// ends just before it, its out-of-line blocks follow it), from its frame
 /// table; `None` for code without one.
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(jit_native), allow(dead_code))]
 pub(crate) fn py_frame_guard_start(proto: &crate::bytecode::FuncProto) -> Option<u32> {
     let body = proto.string_constants.last()?.strip_prefix(FRAME_TABLE_TAG)?;
     let head = body.split(';').next()?;
@@ -917,7 +917,7 @@ impl PyRt {
             ty: None,
             mself_slot: None,
             smfnative: Value::UNDEFINED,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             list_append: (Value::UNDEFINED, Value::UNDEFINED),
             seq_tmpl_hver: u32::MAX,
             inst_tmpl_hver: u32::MAX,
@@ -952,19 +952,19 @@ impl PyRt {
             layouts: Default::default(),
             store_bodies: Vec::new(),
             store_plans: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
             new_fused_plans: std::cell::RefCell::new(Vec::new()),
             leaf_bodies: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             rec_jits: Vec::new(),
             #[cfg(not(feature = "safe-sandbox"))]
             plans: Vec::new(),
             skip_leaf_once: Cell::new(false),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             string_ops: (0..5 + STRIP_CACHE_LEN).map(|_| Cell::default()).collect(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             strip_mask: None,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             split: SplitEntry::default(),
             str_hashes: (0..STR_HASH_CACHE_LEN).map(|_| Cell::new(StrHashEntry::default())).collect(),
             smfind_cache: (0..SMFIND_CACHE_LEN).map(|_| Cell::new(SmfindEntry::default())).collect(),
@@ -1442,7 +1442,7 @@ impl<'p> Vm<'p> {
             rt.t_list, rt.t_tuple, rt.t_dict, rt.t_set, rt.t_frozenset, rt.t_str, rt.t_slice, rt.t_module, rt.t_method, rt.t_list_iter, rt.t_type, rt.stop, rt.ebase, rt.builtins, rt.excstack,
             rt.ctors, rt.seq_tmpl, rt.exc_tmpl, rt.inst_tmpl, rt.files, rt.frame_tmpl, rt.exc_entries, rt.gen_entries, rt.make_gen, rt.gen_tmpl, rt.smfnative,
         ];
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             rt.list_append = (own(self, "LAPPEND"), own(self, "MAX_ITEMS"));
             keep.extend([rt.list_append.0, rt.list_append.1]);
@@ -1799,7 +1799,7 @@ impl<'p> Vm<'p> {
     /// The cache entries of the sites at `ip`, `ip + 1`, ... (one per
     /// element of `out`), each as [`Vm::py_ic`] answers it; `false` when the
     /// function has no table yet or one of those ips is not a site.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     #[inline]
     pub(super) fn py_ic_run(&self, func_id: u32, ip: usize, out: &mut [PyIc]) -> bool {
         let Some(Some(f)) = self.py_rt.as_deref().and_then(|p| p.ics.get(func_id as usize)) else {

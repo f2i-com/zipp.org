@@ -1,5 +1,5 @@
 //! jit_opt_int's program with every third Tier O guard check failing.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"499500 2149482000 -2149482000 1998120260 -2147480196 1926 4950 3.5 a1 2147483648 -2147483649 2449965000"####;
 

@@ -452,7 +452,7 @@ impl<'p> Vm<'p> {
             // `RUNTIME_WAIT_IP` avoids eagerly compiling giant cold CJS bodies
             // (e.g. >1000-op helpers) while `module_func_ranges` below still
             // gives CJS modules first-class IC, const-cache, and Tier O inlining.
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if !module {
                 self.jit.note_runtime_code(self.funcs.len() as u32, &r.code);
             }

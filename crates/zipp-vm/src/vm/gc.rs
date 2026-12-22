@@ -881,7 +881,7 @@ impl Vm<'_> {
         if self.regexp_vehicle != 0 {
             root_idx!(self.regexp_vehicle);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
         for e in &self.regexp_lit_cache {
             if e.vehicle != 0 && e.vehicle != u32::MAX {
                 root_idx!(e.vehicle);
@@ -941,7 +941,7 @@ impl Vm<'_> {
         // Strings interned at region-compile time whose bits are embedded in
         // native code (LoadConst immediates) — see `jit_const_strings`.
         // Append-only, so a minor roots only the newly appended suffix.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             let start = if minor {
                 self.jit_const_strings_old.min(self.jit_const_strings.len())
@@ -973,7 +973,7 @@ impl Vm<'_> {
         // closure/callee identities for the current activation AND every
         // suspended native caller: a nested body may detach its caller from all
         // JS-visible objects before allocating/collecting.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             if self.jit_tierc_activation.active {
                 root_idx!(self.jit_tierc_activation.closure);
@@ -1393,11 +1393,11 @@ impl Vm<'_> {
         // A scalarized direct exec result is still logically held by its
         // skipped global store.  Its capture ranges therefore root the one
         // immutable subject until the region overwrites or materializes it.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if let Some(pending) = &self.regexp_scalar_exec_pending {
             root_val!(pending.subject);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.exec_spans.valid != 0 {
             root_val!(self.exec_spans.subject);
             root_idx!(self.exec_spans.re_idx);
@@ -1491,12 +1491,12 @@ impl Vm<'_> {
     ) {
         self.gc_runs += 1;
         self.bump_ab_detach_epoch();
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.jit.hot.d3_tainted_any != 0 {
             self.jit.d3_tainted.0.fill(0);
             self.jit.hot.d3_tainted_any = 0;
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if !self.coll_lookup_memo.is_empty() {
             self.coll_lookup_memo.fill(crate::vm::CollLookupMemo::EMPTY);
         }
@@ -1610,11 +1610,11 @@ impl Vm<'_> {
         self.pending_ctor_proto.retain_marked(&marks);
         self.prototypes.retain_marked(&marks);
         self.class_proto_owner.retain_marked(&marks);
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if !self.const_watched_objs.is_empty() {
             self.const_watched_objs.retain(|&idx| marks.get(idx as usize).copied().unwrap_or(false));
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if !self.const_watched_invalidated.is_empty() {
             self.const_watched_invalidated.retain(|&idx| marks.get(idx as usize).copied().unwrap_or(false));
         }
@@ -1764,7 +1764,7 @@ impl Vm<'_> {
     fn gc_minor(&mut self, n: usize) {
         self.gc_runs += 1;
         self.bump_ab_detach_epoch();
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.jit.hot.d3_tainted_any != 0 {
             self.jit.d3_tainted.0.fill(0);
             self.jit.hot.d3_tainted_any = 0;
@@ -2060,9 +2060,9 @@ impl Vm<'_> {
         prune_both!(self.super_this);
         prune_both!(self.pending_ctor_proto);
         prune_both!(self.class_proto_owner);
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         prune_both!(self.const_watched_objs);
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         prune_both!(self.const_watched_invalidated);
         #[cfg(not(feature = "wasm-lite"))]
         {

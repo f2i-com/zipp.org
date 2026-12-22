@@ -1,6 +1,6 @@
 //! A suspension inside a `try` body in hot generators and async functions: the
 //! handler is gone once the body ends. Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"after
 4

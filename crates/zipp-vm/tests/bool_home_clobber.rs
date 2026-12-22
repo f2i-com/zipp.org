@@ -89,7 +89,7 @@
 // The whole suite drives the x86-64 JIT tiers through a spawned CLI; in a
 // no-JIT config (safe-sandbox) the kernels cannot reach the emitters under
 // test — and the sandbox's own nesting limits reject the generated sources.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use std::process::Command;
 

@@ -1,4 +1,6 @@
 #![cfg_attr(feature = "safe-sandbox", forbid(unsafe_code))]
+// The A64 back end runs the x86-64 emitters, minus the wide-vector kernels.
+#![cfg_attr(target_arch = "aarch64", allow(dead_code, unused_unsafe))]
 // Outside the hardened profile every resource ceiling is the type's maximum
 // (`MAX_NATIVE_ITERATION_WORK` is `u64::MAX`, the string and regex caps are
 // `usize::MAX`), so the guards compare against a bound that can never be
@@ -147,6 +149,8 @@ const fn is_prod_runtime_env(name: &str) -> bool {
         || eq(name, "ZIPP_ICSTATS")
         || eq(name, "ZIPP_RXSTATS")
         || eq(name, "ZIPP_ASYNCSTATS")
+        || eq(name, "ZIPP_A64_JIT")
+        || eq(name, "ZIPP_A64_STATS")
 }
 
 /// `std::env::var_os(name)`, the one way this crate reads its environment.
@@ -209,6 +213,13 @@ pub(crate) fn env_var(name: &str) -> Result<String, std::env::VarError> {
     {
         std::env::var(name)
     }
+}
+
+/// `dynasmrt::dynasm!` for the x86-64 emitters. Its default architecture is that of
+/// the machine the build runs on, so on an ARM64 one every block has to say x64.
+#[cfg(jit_native)]
+macro_rules! dynasm {
+    ($ops:expr ; $($t:tt)*) => { ::dynasmrt::dynasm!($ops ; .arch x64 ; $($t)*) };
 }
 
 /// A same-binary A/B switch: on unless the variable is set, read once. Every
@@ -287,17 +298,14 @@ mod capture;
 #[cfg_attr(feature = "wasm-no-fs-loader", allow(dead_code))]
 mod code_cache;
 mod cold_sort;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-mod codegen;
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
-#[path = "codegen_aarch64.rs"]
+#[cfg(jit_native)]
 mod codegen;
 // These five switches gate semantics-preserving interpreter fast paths as well
 // as their native-JIT twins. Their same-binary A/B latches live in `codegen`
 // on native x86-64 builds; ARM64's baseline backend keeps the interpreter paths
 // enabled too. Interpreter-only hosts (including wasm) have no JIT comparator,
 // so keep the production paths enabled without pulling in dynasm.
-#[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(jit_native))]
 mod codegen {
     #[inline]
     pub(crate) const fn hole_absent_fast_enabled() -> bool {
@@ -865,15 +873,31 @@ pub fn rx_jit_stats() -> (u64, u64, u64, u64, u64, u64) {
     regress::rx_jit_stats()
 }
 
+/// For the unit tests of the native tier: whether this process has one
+/// (ARM64: under `ZIPP_A64_JIT=1`).
+#[cfg(all(test, jit_native))]
+pub(crate) fn native_tier_on() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return codegen::a64::jit_on();
+    #[cfg(not(target_arch = "aarch64"))]
+    true
+}
+
+/// `ZIPP_A64_STATS=1` on ARM64: bodies, declines and translation time so far, on one line.
+pub fn a64_jit_stats() -> Option<String> {
+    #[cfg(all(jit_native, target_arch = "aarch64"))]
+    if codegen::a64::stats_on() {
+        return Some(codegen::a64::stats());
+    }
+    None
+}
+
 /// Whether this build actually has a native codegen tier, i.e. the `jit`
 /// feature and a supported CPU target. Exported for `zipp --version`: the
 /// feature lives on THIS crate, so a feature `cfg!` in the CLI would always read
 /// false and quietly report every build as interpreter-only.
 pub fn jit_enabled() -> bool {
-    cfg!(all(
-        feature = "jit",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))
+    cfg!(jit_native)
 }
 pub mod value;
 mod vm;
@@ -1765,7 +1789,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[test]
     fn megamorphic_plain_closure_calls_preserve_the_region() {
         // Sixteen mutable closures exceed the eight-way identity IC at one hot
@@ -1777,7 +1801,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[test]
     fn megamorphic_plain_call_fallback_observes_exotic_replacements() {
         // Saturate the plain-function identity cache first, then replace four
@@ -1865,7 +1889,7 @@ mod tests {
         let ast = front::parse_auto(src).expect("parse");
         let program = compile::compile_program(&ast, src).expect("compile");
         let mut vm = vm::Vm::new(&program);
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         vm.set_jit_enabled(false);
         vm.run().expect("run");
         vm.output
@@ -1881,9 +1905,12 @@ mod tests {
         assert_eq!(on, exp, "wrong result for: {src}");
     }
 
-    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    #[cfg(all(jit_native, target_arch = "aarch64"))]
     #[test]
     fn arm64_jit_engages_and_resumes_mixed_inputs() {
+        if !crate::codegen::a64::jit_on() {
+            return; // needs ZIPP_A64_JIT=1
+        }
         let src = "function sum(n) { let s=0; for(let i=0;i<n;i=i+1) s=s+i; return s; } \
                    var out=0; for(var k=0;k<20;k=k+1) out=sum(100); \
                    console.log(out + ',' + sum('3'));";

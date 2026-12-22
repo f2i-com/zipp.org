@@ -16,6 +16,14 @@ mod sha256;
 mod abi;
 
 fn main() {
+    // `jit_native`: the x86-64 code generator is compiled in. On ARM64 its
+    // output is translated (`src/codegen/a64.rs`), under a feature of its own.
+    println!("cargo:rustc-check-cfg=cfg(jit_native)");
+    let on = |v: &str| std::env::var_os(v).is_some();
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if on("CARGO_FEATURE_JIT") && (arch == "x86_64" || arch == "aarch64" && on("CARGO_FEATURE_JIT_A64")) {
+        println!("cargo:rustc-cfg=jit_native");
+    }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build/minify.rs");
     println!("cargo:rerun-if-changed=build/pyimports.rs");

@@ -1,5 +1,5 @@
 //! jit_opt_finally's program with every third Tier O guard check failing.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"145159 seven 21|3|0f1ff3ff 74 2000 200 [[0],[2],[3,1],[1,2,3],[5,5]] true 2400"####;
 

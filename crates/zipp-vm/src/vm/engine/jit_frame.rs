@@ -11,7 +11,7 @@ impl<'p> Vm<'p> {
     /// or primitive-boxing `this` adjustment, execute it frame-free via
     /// `call_compiled_windowed` (avoiding `setup_call` + `Frame` push/pop);
     /// otherwise fall back to `jit_frame_call`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn jit_accessor_call(
@@ -63,7 +63,7 @@ impl<'p> Vm<'p> {
     /// the region exits and the interpreter unwinds). `dst` = 0 is never
     /// written: `run_loop` returns the stop frame's value BEFORE delivering to
     /// `ret_dst`; the native caller stores/discards it itself.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn jit_frame_call(
         &mut self,
@@ -140,7 +140,7 @@ impl<'p> Vm<'p> {
     /// read's cost. `ZIPP_NO_JS_FRAME_NATIVE=1` restores that path for
     /// JavaScript. Nesting stays bounded by `jit_call_depth`, which
     /// `jit_frame_call` raises around this.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_frame_run_native(&mut self, fid: u32, stop: usize) -> Option<Result<Value, Thrown>> {
         if (!self.jit.python_program() && !js_frame_native_enabled())
             || !self.jit_enabled
@@ -189,7 +189,7 @@ impl<'p> Vm<'p> {
     /// `SELF_CALL_DEOPT` (no IC resolution — the interpreter re-executes the
     /// op), or `CALL_THREW`. Reentrancy contract: as `jit_region_call_impl`
     /// (the calling region re-derives r13/r14 after this helper).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_prop_slow_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -455,7 +455,7 @@ impl<'p> Vm<'p> {
     /// A private name's brand check and a namespace still materialising read
     /// the interpreter's frame; a metered run charges as it goes. Everything
     /// else a compiled op can finish itself.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_complete_declines(&self) -> bool {
         #[cfg(feature = "instrument")]
         if self.jit.metered() {
@@ -470,7 +470,7 @@ impl<'p> Vm<'p> {
     /// match's `.groups` and a regexp's `.lastIndex` bailed here on every
     /// iteration, and 64 bails evicted the region around them: the whole loop
     /// stayed interpreted for those reads.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_get_prop_complete(&mut self, func_id: u32, o: Value, key: &str) -> u64 {
         if crate::vm::is_private_key(key) || self.jit_complete_declines() {
             return crate::codegen::SELF_CALL_DEOPT;
@@ -512,7 +512,7 @@ impl<'p> Vm<'p> {
     /// The end of the interpreter's `SetProp` for what no cache answered:
     /// `arr.length = n`, `re.lastIndex = 0`, a setter on the chain, a proxy, a
     /// non-writable slot. As [`Self::jit_get_prop_complete`].
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_set_prop_complete(&mut self, func_id: u32, ip: usize, o: Value, key: &str, v: Value) -> u64 {
         let f = self.func(func_id as usize);
         let Some(crate::bytecode::Instr::SetProp { strict: site_strict, .. }) = f.code.get(ip) else {
@@ -553,7 +553,7 @@ impl<'p> Vm<'p> {
     /// Anything else — unbaked way, stale baked fn, exotic state — falls back
     /// to `jit_prop_slow_impl`, the EXACT route `PROP_VIA_IC` takes today, so
     /// behaviour is identical minus the miss-helper hop.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_prop_acc_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -585,7 +585,7 @@ impl<'p> Vm<'p> {
     /// The baked arm of [`Vm::jit_prop_acc_impl`]: `Some(bits)` when the live
     /// accessor fn matched the baked one and was dispatched; `None` falls back
     /// to the full interpreter-IC continuation.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_prop_acc_baked(
         &mut self,
         e: &crate::codegen::IcEntry,
@@ -642,7 +642,7 @@ impl<'p> Vm<'p> {
     /// obj << 16 | val`) on the receiver in its register: the value bits, 0
     /// for a completed store, `SELF_CALL_DEOPT` or `CALL_THREW`. The ladder
     /// of `jit_prop_slow_impl`'s accessor arms.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::too_many_arguments)]
     fn jit_acc_dispatch(
         &mut self,
@@ -696,7 +696,7 @@ impl<'p> Vm<'p> {
         }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn maybe_refresh_getter_route_epoch(&mut self, fid: u32) {
         if self.global_route_epoch != 0
@@ -714,7 +714,7 @@ impl<'p> Vm<'p> {
     /// re-read from its holder (an accessor merge replaces it without a
     /// bump; an own one is per object) and run as an accessor-way hit runs
     /// it; anything unexpected takes the interpreter-cache slow path.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn jit_acc_lane_impl(
         &mut self,
         caller_base_ptr: *const u64,
@@ -766,7 +766,7 @@ impl<'p> Vm<'p> {
     /// Reserve enough register-file capacity that a full JIT self-recursion
     /// never reallocates `self.regs` (which would dangle native window
     /// pointers). Called before entering the top-level run.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn reserve_jit_regs(&mut self) {
         // The interpreter never holds raw pointers into the register Vec, so a
         // runtime-disabled JIT (`ZIPP_NOJIT=1` or an embedder policy) needs no

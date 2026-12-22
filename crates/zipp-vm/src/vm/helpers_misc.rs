@@ -30,13 +30,13 @@ pub(crate) fn function_global_slot(f: &crate::bytecode::FuncProto) -> Option<u32
 /// realistic recursion (fib, etc.) native; deeper legal recursion transparently
 /// continues on the interpreter (correct, just not JIT-accelerated past 256),
 /// and runaway recursion deopts → interpreter → RangeError, never a segfault.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_SELF_RECURSE_MAX: u32 = 256;
 
 /// Public mirror of `JIT_SELF_RECURSE_MAX` for codegen's inline depth guard (the
 /// native fast path compares `vm.jit_recurse_depth` against this before a direct
 /// recursive call), kept identical so the inline guard and the slow path agree.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_SELF_RECURSE_MAX_PUB: u32 = JIT_SELF_RECURSE_MAX;
 
 /// Byte offset of `jit_recurse_depth` within `Vm`, for the JIT's inline
@@ -44,7 +44,7 @@ pub(crate) const JIT_SELF_RECURSE_MAX_PUB: u32 = JIT_SELF_RECURSE_MAX;
 /// through the `vm` pointer (rdi) rather than crossing into Rust per recursive
 /// call. Computed at compile time (verified to match the live field address
 /// during bring-up).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_RECURSE_DEPTH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, jit_recurse_depth);
 
@@ -53,7 +53,7 @@ pub(crate) const JIT_RECURSE_DEPTH_OFFSET: usize =
 /// an implementation may allocate, mutate VM/JS state, or run user code. A
 /// legitimate pre-effect decline is an ordinary `Ok(SELF_CALL_DEOPT)` return
 /// from the closure and therefore remains unchanged.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 pub(crate) fn catch_effectful_jit_u64<F>(effectful: F) -> u64
 where
@@ -78,7 +78,7 @@ where
     bits
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod effectful_panic_boundary_tests {
     use super::catch_effectful_jit_u64;
 
@@ -163,8 +163,8 @@ mod effectful_panic_boundary_tests {
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `caller_base_ptr` is the caller's window base
 /// within `vm.regs`; `args` points to `argc` valid `Value` bits.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_self_call_at(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_self_call_at(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     args: *const u64,
@@ -186,22 +186,22 @@ pub(crate) extern "win64" fn jit_self_call_at(
 /// call as a flat frame (correct, just not region-accelerated at that depth).
 /// The most any host can ask for, which sizes the activation root stack; what
 /// a run gets is [`native_call_cap`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const JIT_REGION_CALL_MAX: u32 = 2048;
 
 /// The cap with no word from the host: each level is a few KB, so a thread's
 /// default stack holds it. Plain recursion in the interpreter is flat frames
 /// and needs no stack of its own, so a smaller host must not crash for it.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const JIT_CALL_CAP_DEFAULT: u32 = 64;
 
 /// What one level of native calls may take of a stack the host has declared.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const JIT_STACK_PER_CALL: usize = 64 * 1024;
 
 // A stack is a thread's: an agent's worker declares its own, whatever the
 // thread that started it declared.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 thread_local! {
     static JIT_CALL_CAP: std::cell::Cell<u32> = const { std::cell::Cell::new(JIT_CALL_CAP_DEFAULT) };
 }
@@ -219,7 +219,7 @@ thread_local! {
 /// Arm build's run loop, nested 4096 deep by `staging/sm/extensions/
 /// recursion.js`) overflowed the stack and aborted.
 pub fn set_native_stack_bytes(bytes: usize) {
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     {
         let cap = (bytes / JIT_STACK_PER_CALL).clamp(JIT_CALL_CAP_DEFAULT as usize, JIT_REGION_CALL_MAX as usize);
         JIT_CALL_CAP.with(|c| c.set(cap as u32));
@@ -253,7 +253,7 @@ pub(crate) fn stack_addr() -> usize {
 }
 
 /// How deep native calls go in a VM made on this thread now.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn native_call_cap() -> u32 {
     JIT_CALL_CAP.with(|c| c.get())
 }
@@ -272,8 +272,8 @@ pub(crate) fn native_call_cap() -> u32 {
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `caller_base_ptr` is the running frame's window
 /// base within `vm.regs` (whose buffer is pinned — `reserve_jit_regs`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_call_method_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_call_method_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -301,8 +301,8 @@ pub(crate) extern "win64" fn jit_call_method_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_call_method_computed_dense(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_call_method_computed_dense(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -333,8 +333,8 @@ pub(crate) extern "win64" fn jit_call_method_computed_dense(
 /// the exact live plain Func/Closure bits. The emitted entry guard compares the
 /// returned callee version too, covering GC slot reuse (ABA). It neither runs
 /// user code nor allocates, so a miss can replay the region from its header.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_dense_computed_leaf_guard(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_dense_computed_leaf_guard(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     packed: u64,
@@ -392,8 +392,8 @@ pub(crate) extern "win64" fn jit_dense_computed_leaf_guard(
 ///
 /// # Safety
 /// `vm` is the live `Vm`; operands are raw Value bits from the running frame.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_call_direct(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_call_direct(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     input_bits: u64,
@@ -444,8 +444,8 @@ pub(crate) extern "win64" fn jit_regexp_call_direct(
 /// # Safety
 /// `vm` is the live `Vm`; `args` points into the running, pinned register
 /// window and contains at least one Value for matchAll or two for replace.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_string_regexp_call_direct(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_string_regexp_call_direct(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     args: *const u64,
@@ -496,8 +496,8 @@ pub(crate) extern "win64" fn jit_string_regexp_call_direct(
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `caller_base_ptr` is the running frame's window
 /// base within `vm.regs` (pinned buffer); `args` points to `argc` valid Values.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_cross_call(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_cross_call(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     args: *const u64,
@@ -514,8 +514,8 @@ pub(crate) extern "win64" fn jit_cross_call(
 /// emitted site packs `(expected_fid << 32) | (caller_regs << 16) |
 /// callee_regs`; the const-specialized core still resolves the live closure and
 /// live Tier-C entry before any effect.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_cross_call_same_proto2(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_cross_call_same_proto2(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     args: *const u64,
@@ -544,8 +544,8 @@ pub(crate) extern "win64" fn jit_cross_call_same_proto2(
 /// # Safety
 /// `vm` is the live `Vm`; the remaining operands are raw Value bits from the
 /// running frame's register file.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_has_own_call(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_has_own_call(
     vm: *mut core::ffi::c_void,
     callable_bits: u64,
     this_bits: u64,
@@ -605,7 +605,7 @@ pub(crate) extern "win64" fn jit_has_own_call(
 /// `SELF_CALL_DEOPT` before any observable action, and the generic call runs
 /// the native. The string half is the common spelling in library code
 /// (`hasOwnProperty.call(attribs, name)`), which used to decline every time.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn has_own_call_proven(vm: &mut Vm, this_bits: u64, key_bits: u64) -> u64 {
     let (this, key) = (Value::from_bits(this_bits), Value::from_bits(key_bits));
@@ -625,8 +625,8 @@ fn has_own_call_proven(vm: &mut Vm, this_bits: u64, key_bits: u64) -> u64 {
 /// Win64 entry to [`has_own_call_proven`] once `%Function.prototype%.call` and
 /// `Object.prototype.hasOwnProperty` identity have already been proved inline
 /// (by `emit_fn_call_dyn_stub` or D3 `MethodIntr::FnCall(2)`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_has_own_call_proven(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_has_own_call_proven(
     vm: *mut core::ffi::c_void,
     this_bits: u64,
     key_bits: u64,
@@ -647,8 +647,8 @@ pub(crate) extern "win64" fn jit_has_own_call_proven(
 ///
 /// # Safety
 /// `vm` is the live `Vm`; the operands are raw Value bits from the reg file.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_index_of(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_index_of(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     needle_bits: u64,
@@ -686,8 +686,8 @@ pub(crate) extern "win64" fn jit_str_index_of(
 ///
 /// # Safety
 /// `vm` is the live `Vm`; the operands are raw Value bits from the reg file.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_substring(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_substring(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     packed_args: u64,
@@ -712,8 +712,8 @@ pub(crate) extern "win64" fn jit_str_substring(
 ///
 /// # Safety
 /// As [`jit_str_substring`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_substring_direct(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_substring_direct(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     packed_args: u64,
@@ -725,7 +725,7 @@ pub(crate) extern "win64" fn jit_str_substring_direct(
 }
 
 /// The body of [`jit_str_substring`] past its proof.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn str_substring_proven(vm: &mut Vm, recv_bits: u64, packed_args: u64, mode: u64) -> u64 {
     let r = Value::from_bits(recv_bits);
@@ -755,7 +755,7 @@ fn str_substring_proven(vm: &mut Vm, recv_bits: u64, packed_args: u64, mode: u64
 /// Accept exact integral doubles as well as tagged integers. A multiplication
 /// in the compiled memory path can produce either. Undefined end clamps to
 /// the length, even for a negative start.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn str_slice_indices(a: Value, b: Value) -> Option<(i64, i64)> {
     let index = |v: Value, default: i64| {
@@ -775,7 +775,7 @@ fn str_slice_indices(a: Value, b: Value) -> Option<(i64, i64)> {
 
 /// All three lanes have already checked the callee and handled their GC policy.
 /// Whole slices need no flattening or byte conversion.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn str_slice_result(
     vm: &mut Vm,
@@ -829,7 +829,7 @@ fn str_slice_result(
 /// Zero-GC D3 helper body for `str.slice(a[, b])` and `str.substring(a[, b])`.
 /// Declines on GC demand, multi-realm execution, overridden methods and
 /// partial slices of ropes or non-ASCII strings. Never runs a collection.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn d3_str_sub_impl(
     vm: &mut Vm,
@@ -856,8 +856,8 @@ fn d3_str_sub_impl(
 }
 
 /// D3 zero-GC Win64 helper for `str.slice(a[, b])` (`arg1_bits = UNDEFINED` for 1-arg).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_d3_str_slice(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_d3_str_slice(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     arg0_bits: u64,
@@ -868,8 +868,8 @@ pub(crate) extern "win64" fn jit_d3_str_slice(
 }
 
 /// D3 zero-GC Win64 helper for `str.substring(a[, b])` (`arg1_bits = UNDEFINED` for 1-arg).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_d3_str_substring(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_d3_str_substring(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     arg0_bits: u64,
@@ -896,8 +896,8 @@ pub(crate) extern "win64" fn jit_d3_str_substring(
 ///
 /// # Safety
 /// `vm` is the live `Vm`; operands are raw Value bits from the reg file.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_coll_lookup(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_coll_lookup(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     key_bits: u64,
@@ -981,8 +981,8 @@ pub(crate) extern "win64" fn jit_coll_lookup(
 ///
 /// # Safety
 /// `vm` is the live `Vm`; operands are raw Value bits from the reg file.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_coll_lookup_direct(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_coll_lookup_direct(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     key_bits: u64,
@@ -1082,14 +1082,14 @@ pub(crate) extern "win64" fn jit_coll_lookup_direct(
 
 env_off_switch! {
     /// Route guarded WeakMap.set through the general weak collection helper.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn guarded_weakmap_set_enabled() = "ZIPP_NO_GUARDED_WEAKMAP_SET"
 }
 
 /// Both captured and live method calls arrive here after proving the WeakMap
 /// receiver and its intrinsic. Ordinary object keys have a non-null vals mirror,
 /// so avoid a cold heap object read. Symbols still need the registry check.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn weakmap_set_checked(vm: &mut Vm, recv: Value, key_bits: u64, val_bits: u64) -> u64 {
     let key = Value::from_bits(key_bits);
@@ -1120,8 +1120,8 @@ fn weakmap_set_checked(vm: &mut Vm, recv: Value, key_bits: u64, val_bits: u64) -
 ///
 /// # Safety
 /// `vm` is the live `Vm`; operands are raw Value bits from the reg file.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_coll_mutate_direct(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_coll_mutate_direct(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     key_bits: u64,
@@ -1172,7 +1172,7 @@ pub(crate) extern "win64" fn jit_coll_mutate_direct(
 /// names (a Map for 0 and 1, a Set for 2): `jit_coll_lookup` after its own
 /// proof, and [`jit_captured_method`], whose captured callee IS the intrinsic,
 /// which is all the call it stands for invokes. Runs no user code.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn coll_lookup_proven(vm: &mut Vm, idx: u32, key_bits: u64, op: u64) -> u64 {
     vm.coll_lookup_proven_fast(idx, Value::from_bits(key_bits), op)
@@ -1190,8 +1190,8 @@ fn coll_lookup_proven(vm: &mut Vm, idx: u32, key_bits: u64, op: u64) -> u64 {
 /// # Safety
 /// `vm` is the live VM and the remaining arguments are raw Value bits supplied
 /// by generated code.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_coll_mutate(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_coll_mutate(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     key_bits: u64,
@@ -1252,11 +1252,11 @@ pub(crate) extern "win64" fn jit_coll_mutate(
 
 /// `Set.prototype.clear()` in [`coll_mutate_proven`]: no site passes it,
 /// [`jit_coll_mutate`] makes it of a site's op 1 on a Set receiver.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const COLL_MUTATE_SET_CLEAR: u64 = 5;
 
 /// [`jit_coll_mutate`]'s method name and receiver kind for `op`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn coll_mutate_name(op: u64) -> (&'static str, u8) {
     match op {
@@ -1271,14 +1271,14 @@ fn coll_mutate_name(op: u64) -> (&'static str, u8) {
 
 env_off_switch! {
     /// Use the general method dispatcher for proven Map.set and Set.add.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn direct_coll_insert_enabled() = "ZIPP_NO_DIRECT_COLL_INSERT"
 }
 
 /// [`jit_coll_mutate`]'s mutation itself, for a caller that has already
 /// proved the method is the intrinsic and the receiver `idx` the collection
 /// `op` names (see [`coll_lookup_proven`]). Runs no user code.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn coll_mutate_proven(vm: &mut Vm, idx: u32, key_bits: u64, val_bits: u64, op: u64) -> u64 {
     let key = Value::from_bits(key_bits);
     let val = Value::from_bits(val_bits);
@@ -1323,7 +1323,7 @@ fn coll_mutate_proven(vm: &mut Vm, idx: u32, key_bits: u64, val_bits: u64, op: u
 /// callee was captured under, for the names whose fused `CallMethod` lowering
 /// has a dedicated intrinsic helper. The receiver kind is read at run time, so
 /// one selector covers `Map.prototype.has` and `Set.prototype.has`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) mod captured_op {
     pub(crate) const GET: u32 = 0;
     pub(crate) const HAS: u32 = 1;
@@ -1400,8 +1400,8 @@ pub(crate) mod captured_op {
 /// # Safety
 /// `vm` is the live `Vm`; `args` addresses `argc` initialized Values in the
 /// running frame's pinned register window.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_captured_method(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_captured_method(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     args: *const u64,
@@ -1648,7 +1648,7 @@ pub(crate) extern "win64" fn jit_captured_method(
 /// proved. Only `set` / `add` can throw (a key that cannot be held weakly), so
 /// that is checked before anything is written and declines to the generic
 /// call, which raises the TypeError; the methods run no user code.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn jit_weak_coll(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
@@ -1723,7 +1723,7 @@ fn jit_weak_coll(
 ///
 /// # Safety
 /// `vm` is the live VM; `recv_bits` came from its native register window.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn jit_str_ascii_case_impl(vm: *mut core::ffi::c_void, recv_bits: u64, upper: bool) -> u64 {
     if vm.is_null() {
@@ -1807,8 +1807,8 @@ fn jit_str_ascii_case_impl(vm: *mut core::ffi::c_void, recv_bits: u64, upper: bo
     })
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_upper_case(vm: *mut core::ffi::c_void, recv_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_upper_case(vm: *mut core::ffi::c_void, recv_bits: u64) -> u64 {
     jit_str_ascii_case_impl(vm, recv_bits, true)
 }
 
@@ -1816,8 +1816,8 @@ pub(crate) extern "win64" fn jit_str_upper_case(vm: *mut core::ffi::c_void, recv
 /// [`jit_str_upper_case`]): zero-allocation ASCII fast path for already-
 /// lowercase DOM tag names (`"div"`, `"p"`, `"span"`, …), single-byte ASCII,
 /// and cached short strings without entering `maybe_gc` or `string_method`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_lower_case(vm: *mut core::ffi::c_void, recv_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_lower_case(vm: *mut core::ffi::c_void, recv_bits: u64) -> u64 {
     jit_str_ascii_case_impl(vm, recv_bits, false)
 }
 
@@ -1827,8 +1827,8 @@ pub(crate) extern "win64" fn jit_str_lower_case(vm: *mut core::ffi::c_void, recv
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_call_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_call_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -1854,8 +1854,8 @@ pub(crate) extern "win64" fn jit_call_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_call_ic_cross(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_call_ic_cross(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -1901,8 +1901,8 @@ pub(crate) extern "win64" fn jit_call_ic_cross(
 /// when `Function.prototype` / `Array.prototype` / `Object.prototype` and every
 /// referenced global slot match the proof snapshot. Cache entries are rooted
 /// across minor GC and dropped on every major GC (zero permanent retention).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_call_pure_factory_memo(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_call_pure_factory_memo(
     vm_ptr: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -2028,8 +2028,8 @@ pub(crate) extern "win64" fn jit_call_pure_factory_memo(
 ///
 /// # Safety
 /// `vm` is the running VM.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_arith_first_double(vm: *mut core::ffi::c_void, func_id: u32, ip: u32) {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_arith_first_double(vm: *mut core::ffi::c_void, func_id: u32, ip: u32) {
     // SAFETY: exclusive view; the body calling it holds no borrow of the VM.
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.jit.note_first_double(func_id, ip);
@@ -2041,8 +2041,8 @@ pub(crate) extern "win64" fn jit_arith_first_double(vm: *mut core::ffi::c_void, 
 ///
 /// # Safety
 /// `vm` is the running VM.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_float_bail(vm: *mut core::ffi::c_void, func_id: u32, ip: u32) {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_float_bail(vm: *mut core::ffi::c_void, func_id: u32, ip: u32) {
     // SAFETY: exclusive view; the bailing body holds no borrow of the VM.
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.jit.note_float_bail(func_id, ip);
@@ -2054,8 +2054,8 @@ pub(crate) extern "win64" fn jit_float_bail(vm: *mut core::ffi::c_void, func_id:
 ///
 /// # Safety
 /// `vm` is the running VM.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_opt_deopt(vm: *mut core::ffi::c_void, func_id: u32, ip: u32, body_gen: u32) {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_opt_deopt(vm: *mut core::ffi::c_void, func_id: u32, ip: u32, body_gen: u32) {
     // SAFETY: exclusive view; the deopting body holds no borrow of the VM.
     let vm = unsafe { &mut *(vm as *mut Vm) };
     if crate::jitlog_enabled() && vm.jit.opt_first_deopt(func_id, ip) {
@@ -2086,8 +2086,8 @@ pub(crate) extern "win64" fn jit_opt_deopt(vm: *mut core::ffi::c_void, func_id: 
 ///
 /// # Safety
 /// `vm` is the running VM.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_opt_tier_up(vm: *mut core::ffi::c_void, func_id: u32) {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_opt_tier_up(vm: *mut core::ffi::c_void, func_id: u32) {
     // SAFETY: exclusive view; the entering body holds no borrow of the VM.
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.jit.opt_tier_up(func_id);
@@ -2100,8 +2100,8 @@ pub(crate) extern "win64" fn jit_opt_tier_up(vm: *mut core::ffi::c_void, func_id
 ///
 /// # Safety
 /// `vm` is the running VM.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_opt_route_exit(vm: *mut core::ffi::c_void, func_id: u32, body_gen: u32, leaves: u32) {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_opt_route_exit(vm: *mut core::ffi::c_void, func_id: u32, body_gen: u32, leaves: u32) {
     // SAFETY: exclusive view; the leaving body holds no borrow of the VM.
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.jit.note_opt_route_exit(func_id, body_gen, leaves != 0);
@@ -2110,8 +2110,8 @@ pub(crate) extern "win64" fn jit_opt_route_exit(vm: *mut core::ffi::c_void, func
 /// Win64 helper for Tier O's `a % b` on two Numbers (raw f64 bits) its
 /// integer lane does not answer: the IEEE remainder of the dividend's sign,
 /// as the interpreter's `%`. Pure.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_opt_fmod(a: u64, b: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_opt_fmod(a: u64, b: u64) -> u64 {
     crate::vm::helpers_num2::js_rem(f64::from_bits(a), f64::from_bits(b)).to_bits()
 }
 
@@ -2122,8 +2122,8 @@ pub(crate) extern "win64" fn jit_opt_fmod(a: u64, b: u64) -> u64 {
 ///
 /// # Safety
 /// As [`jit_get_prop_slow`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_opt_get_prop_slow(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_opt_get_prop_slow(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -2152,8 +2152,8 @@ pub(crate) extern "win64" fn jit_opt_get_prop_slow(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_opt_index_full(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_opt_index_full(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -2198,8 +2198,8 @@ pub(crate) extern "win64" fn jit_opt_index_full(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_new_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_new_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -2216,15 +2216,15 @@ pub(crate) extern "win64" fn jit_new_ic(
 /// `gc_requested == 0`, and `obj_realm` is empty: thin settled allocation with
 /// `GEN_LEAF` and `HotMirror::MAP`, skipping `catch_effectful_jit_u64`,
 /// `write_state`, and `at_call_cap`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_alloc_empty_map_nogc(vm: *mut core::ffi::c_void) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_alloc_empty_map_nogc(vm: *mut core::ffi::c_void) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     Value::heap(vm.heap.alloc_map_settled()).bits()
 }
 
 /// Non-GC Win64 helper for Tier O `new Set()` (twin of `jit_alloc_empty_map_nogc`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_alloc_empty_set_nogc(vm: *mut core::ffi::c_void) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_alloc_empty_set_nogc(vm: *mut core::ffi::c_void) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     Value::heap(vm.heap.alloc_set_settled()).bits()
 }
@@ -2236,8 +2236,8 @@ pub(crate) extern "win64" fn jit_alloc_empty_set_nogc(vm: *mut core::ffi::c_void
 ///
 /// # Safety
 /// `vm` is the running VM.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_throw(vm: *mut core::ffi::c_void, v: u64) {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_throw(vm: *mut core::ffi::c_void, v: u64) {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.pending_throw = Some(Value::from_bits(v));
     vm.osr_deopt_exempt = true;
@@ -2250,8 +2250,8 @@ pub(crate) extern "win64" fn jit_throw(vm: *mut core::ffi::c_void, v: u64) {
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_cold_op_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_cold_op_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -2270,8 +2270,8 @@ pub(crate) extern "win64" fn jit_cold_op_ic(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm` and the calling code holds no borrow of it.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_super_ctor_fetch(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_super_ctor_fetch(
     vm: *mut core::ffi::c_void,
     home_class_id: u32,
 ) -> u64 {
@@ -2286,8 +2286,8 @@ pub(crate) extern "win64" fn jit_super_ctor_fetch(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_super_ctor_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_super_ctor_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -2309,8 +2309,8 @@ pub(crate) extern "win64" fn jit_super_ctor_ic(
 /// points to a valid `SuperCtorPlan`. For derived parents, `<stub:super_ctor>`
 /// has already decremented `vm.derived_ctor_stack.depth`, leaving the child's
 /// `DerivedCtorState` intact at `slots[depth]`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_super_ctor_post_ret(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_super_ctor_post_ret(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     ret_bits: u64,
@@ -2366,8 +2366,8 @@ pub(crate) extern "win64" fn jit_super_ctor_post_ret(
 /// Same as [`jit_super_ctor_post_ret`]; `<stub:super_ctor>` has already restored
 /// the caller's `TiercActivationState`, `root_depth`, `jit_call_depth`, and (for
 /// derived parents) decremented `derived_ctor_stack.depth`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_super_ctor_post_bail(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_super_ctor_post_bail(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     new_base_ptr: *const u64,
@@ -2460,8 +2460,8 @@ pub(crate) extern "win64" fn jit_super_ctor_post_bail(
 /// `vm` is a valid `*mut Vm`. For derived constructors, `<stub:new_class>` has
 /// already decremented `vm.derived_ctor_stack.depth`, leaving the child's
 /// `DerivedCtorState` intact at `slots[depth]`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_new_class_post_ret(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_new_class_post_ret(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     ret_bits: u64,
@@ -2511,8 +2511,8 @@ pub(crate) extern "win64" fn jit_new_class_post_ret(
 /// callee window (with `obj` rooted at slot 0), and `<stub:new_class>` has
 /// already restored the caller's `TiercActivationState`, `root_depth`,
 /// `jit_call_depth`, and (for derived ctors) decremented `derived_ctor_stack.depth`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_new_class_post_bail(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_new_class_post_bail(
     vm: *mut core::ffi::c_void,
     new_base_ptr: *const u64,
     bail_and_kind: u64,
@@ -2609,8 +2609,8 @@ pub(crate) extern "win64" fn jit_new_class_post_bail(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm` and the calling code holds no borrow of it.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_this_check_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_this_check_ic(
     vm: *mut core::ffi::c_void,
     val_bits: u64,
 ) -> u64 {
@@ -2640,8 +2640,8 @@ pub(crate) extern "win64" fn jit_this_check_ic(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm` and the calling code holds no borrow of it.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_init_data_prop_dyn(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_init_data_prop_dyn(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     key_bits: u64,
@@ -2664,7 +2664,7 @@ pub(crate) extern "win64" fn jit_init_data_prop_dyn(
 /// The most keys an object may hold for `jit_set_index` to add one more from
 /// its next shape's shared plan. A larger object is on its way to being a
 /// dictionary, whose shapes would each want a plan of all their keys.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 const PLAIN_ADD_PLAN_KEYS: usize = 8;
 
 /// Entries of `KeyedLiterals::made` (a power of two).
@@ -3053,7 +3053,7 @@ impl<'p> Vm<'p> {
 
     /// [`Vm::literal_key_text`] of a constant, for Tier O
     /// (`OptCallees::const_key_texts`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn const_key_text(&self, bits: u64) -> Option<Box<str>> {
         self.literal_key_text(Value::from_bits(bits)).map(Into::into)
     }
@@ -3066,7 +3066,7 @@ impl<'p> Vm<'p> {
     /// an entry of `shape_key_plans` moves when the table grows. The copy
     /// shares the plan's key list, so what borrows from either borrows the
     /// same allocation.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn keyed_literal_plans(&mut self, func_id: u32, ip: u32, count: u16) -> Vec<(u32, u64)> {
         let site = (((func_id as u64) << 32) | ip as u64).wrapping_add(1);
         let mut out: Vec<(u32, u64)> = Vec::new();
@@ -3391,8 +3391,8 @@ impl<'p> Vm<'p> {
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_iter_to_array_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_to_array_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -3417,8 +3417,8 @@ pub(crate) extern "win64" fn jit_iter_to_array_ic(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm` and the calling code holds no borrow of it.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_loop_gc_poll(vm: *mut core::ffi::c_void) {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_loop_gc_poll(vm: *mut core::ffi::c_void) {
     // SAFETY: as documented; the poll runs no user code.
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.maybe_gc();
@@ -3430,8 +3430,8 @@ pub(crate) extern "win64" fn jit_loop_gc_poll(vm: *mut core::ffi::c_void) {
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_iter_probe(vm: *mut core::ffi::c_void) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_probe(vm: *mut core::ffi::c_void) -> u64 {
     // SAFETY: read-only view; the running code holds no conflicting borrow.
     let vm = unsafe { &*(vm as *const Vm) };
     Value::bool(vm.array_iter_pristine()).bits()
@@ -3446,8 +3446,8 @@ pub(crate) extern "win64" fn jit_iter_probe(vm: *mut core::ffi::c_void) -> u64 {
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_lit_probe(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_lit_probe(
     vm: *mut core::ffi::c_void,
     func_id: u32,
     pat: u32,
@@ -3474,8 +3474,8 @@ pub(crate) extern "win64" fn jit_regexp_lit_probe(
 ///
 /// # Safety
 /// `vm` is the live `Vm`; operands are raw Value bits from the running frame.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_lit_test(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_lit_test(
     vm: *mut core::ffi::c_void,
     func_id: u32,
     consts: u64,
@@ -3503,8 +3503,8 @@ pub(crate) extern "win64" fn jit_regexp_lit_test(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_lit_test_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_lit_test_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -3525,8 +3525,8 @@ pub(crate) extern "win64" fn jit_regexp_lit_test_ic(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_iter_to_array_plain(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_to_array_plain(
     vm: *mut core::ffi::c_void,
     src_bits: u64,
 ) -> u64 {
@@ -3554,8 +3554,8 @@ pub(crate) extern "win64" fn jit_iter_to_array_plain(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_spread_list_plain(vm: *mut core::ffi::c_void, src_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_spread_list_plain(vm: *mut core::ffi::c_void, src_bits: u64) -> u64 {
     // SAFETY: read-only view; the running code holds no conflicting borrow.
     let vm = unsafe { &*(vm as *const Vm) };
     if vm.is_spread_list(Value::from_bits(src_bits)) {
@@ -3566,7 +3566,7 @@ pub(crate) extern "win64" fn jit_spread_list_plain(vm: *mut core::ffi::c_void, s
 
 /// The address of the plain-Array helper an `IterToArray` of `count` tries
 /// before `jit_iter_to_array_ic`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn iter_to_array_plain_helper(count: u32) -> i64 {
     if count == crate::bytecode::ITER_LIST {
         jit_spread_list_plain as *const () as i64
@@ -3582,8 +3582,8 @@ pub(crate) fn iter_to_array_plain_helper(count: u32) -> i64 {
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_append_plain(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_append_plain(
     vm: *mut core::ffi::c_void,
     arr_bits: u64,
     val_bits: u64,
@@ -3612,8 +3612,8 @@ pub(crate) extern "win64" fn jit_array_append_plain(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_append_spread_plain(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_append_spread_plain(
     vm: *mut core::ffi::c_void,
     arr_bits: u64,
     val_bits: u64,
@@ -3664,8 +3664,8 @@ pub(crate) extern "win64" fn jit_array_append_spread_plain(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_append_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_append_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -3682,8 +3682,8 @@ pub(crate) extern "win64" fn jit_array_append_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_call_spread_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_call_spread_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -3706,8 +3706,8 @@ pub(crate) extern "win64" fn jit_call_spread_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_obj_enum_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_obj_enum_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     _packed_fip: u64,
@@ -3729,8 +3729,8 @@ pub(crate) extern "win64" fn jit_obj_enum_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_global_fn_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_global_fn_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -3751,8 +3751,8 @@ pub(crate) extern "win64" fn jit_global_fn_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_private_prop_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_private_prop_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -3773,7 +3773,7 @@ pub(crate) extern "win64" fn jit_private_prop_ic(
     jit_private_prop_general(vm, caller_base_ptr, packed_fip, packed_args)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(never)]
 fn jit_private_prop_general(
     vm: *mut core::ffi::c_void,
@@ -3795,8 +3795,8 @@ fn jit_private_prop_general(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_new_regexp_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_new_regexp_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -3822,8 +3822,8 @@ pub(crate) extern "win64" fn jit_new_regexp_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_obj_init_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_obj_init_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -3838,7 +3838,7 @@ pub(crate) extern "win64" fn jit_obj_init_ic(
 
 /// Set in `jit_load_class_value_ic`'s `packed_args` by a Tier C body, whose
 /// activation, not the top frame, says which code is running.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const LOAD_CLASS_FROM_TIER_C: u64 = 1 << 63;
 
 /// Win64 helper for `LoadClassValue` (a method naming its own class, as in
@@ -3850,8 +3850,8 @@ pub(crate) const LOAD_CLASS_FROM_TIER_C: u64 = 1 << 63;
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_load_class_value_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_load_class_value_ic(
     vm: *mut core::ffi::c_void,
     _caller_base_ptr: *const u64,
     _packed_fip: u64,
@@ -3898,8 +3898,8 @@ pub(crate) extern "win64" fn jit_load_class_value_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_super_get_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_super_get_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -3917,8 +3917,8 @@ pub(crate) extern "win64" fn jit_super_get_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_private_in_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_private_in_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -3941,8 +3941,8 @@ pub(crate) extern "win64" fn jit_private_in_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_iter_op_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_op_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     _packed_fip: u64,
@@ -3965,8 +3965,8 @@ pub(crate) extern "win64" fn jit_iter_op_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_static_fn_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_static_fn_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -3986,8 +3986,8 @@ pub(crate) extern "win64" fn jit_static_fn_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_ctor_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_ctor_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     _packed_fip: u64,
@@ -4007,8 +4007,8 @@ pub(crate) extern "win64" fn jit_array_ctor_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_to_str_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_to_str_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     _packed_fip: u64,
@@ -4029,8 +4029,8 @@ pub(crate) extern "win64" fn jit_to_str_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_instanceof_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_instanceof_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -4052,8 +4052,8 @@ pub(crate) extern "win64" fn jit_instanceof_ic(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_call_with_this_ic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_call_with_this_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -4070,7 +4070,7 @@ env_off_switch! {
     /// `ZIPP_NO_NATIVE_CALL_OWN_FAST=1`: disables direct dispatch for
     /// `Array.prototype.*.call(arr, ...)` and `String.prototype.*.call(str, ...)`
     /// in `jit_call_with_this_cross`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn native_call_own_fast_enabled() = "ZIPP_NO_NATIVE_CALL_OWN_FAST"
 }
@@ -4078,8 +4078,8 @@ env_off_switch! {
 /// A captured map followed by a proven short-array exit (Tier O).
 /// The member name is only a hint. Check the captured function itself, and
 /// leave custom receivers, realms and pending GC to the ordinary call.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_map_length_exit(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_map_length_exit(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -4137,8 +4137,8 @@ pub(crate) extern "win64" fn jit_map_length_exit(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_call_with_this_cross(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_call_with_this_cross(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -4342,8 +4342,8 @@ pub(crate) extern "win64" fn jit_call_with_this_cross(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_strict_eq(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_strict_eq(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -4369,8 +4369,8 @@ pub(crate) extern "win64" fn jit_strict_eq(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_relational(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_relational(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -4419,8 +4419,8 @@ pub(crate) extern "win64" fn jit_str_relational(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_truthy(vm: *mut core::ffi::c_void, bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_truthy(vm: *mut core::ffi::c_void, bits: u64) -> u64 {
     let vm = unsafe { &*(vm as *const Vm) };
     vm.truthy(Value::from_bits(bits)) as u64
 }
@@ -4430,7 +4430,7 @@ pub(crate) extern "win64" fn jit_truthy(vm: *mut core::ffi::c_void, bits: u64) -
 /// `Value::UNDEFINED` when proven absent on `globalThis` and its plain
 /// prototype chain, or `SELF_CALL_DEOPT` if an own/inherited property or Proxy
 /// requires interpreter resolution (allocates nothing, runs no user code).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn global_proto_chain_clean_for(vm: &Vm, name: &str) -> bool {
     let mut cur = vm.global_this;
@@ -4454,8 +4454,8 @@ fn global_proto_chain_clean_for(vm: &Vm, name: &str) -> bool {
     false
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_load_global_or_undef(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_load_global_or_undef(
     vm: *mut core::ffi::c_void,
     idx: u32,
 ) -> u64 {
@@ -4510,8 +4510,8 @@ pub(crate) extern "win64" fn jit_load_global_or_undef(
 /// Returns the resolved value without bailing when pure/read-only, else
 /// `SELF_CALL_DEOPT` so the interpreter runs getters, Proxy traps, or throws
 /// `ReferenceError`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_load_global_slow(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_load_global_slow(
     vm: *mut core::ffi::c_void,
     idx: u32,
 ) -> u64 {
@@ -4575,8 +4575,8 @@ pub(crate) extern "win64" fn jit_load_global_slow(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_get_prop_slow(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_get_prop_slow(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -4593,8 +4593,8 @@ pub(crate) extern "win64" fn jit_get_prop_slow(
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_set_prop_slow(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_set_prop_slow(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -4618,8 +4618,8 @@ pub(crate) extern "win64" fn jit_set_prop_slow(
 /// # Safety
 /// As [`jit_call_method_ic`]; `entry` points at a live `IcEntry` of
 /// `vm.jit.ic_table` (the probe's way cursor).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_get_prop_acc(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_get_prop_acc(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -4638,8 +4638,8 @@ pub(crate) extern "win64" fn jit_get_prop_acc(
 ///
 /// # Safety
 /// As [`jit_get_prop_acc`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_set_prop_acc(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_set_prop_acc(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -4661,8 +4661,8 @@ pub(crate) extern "win64" fn jit_set_prop_acc(
 ///
 /// # Safety
 /// As [`jit_get_prop_acc`]; `lane` points at a leaked `AccLane`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_acc_lane_get(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_acc_lane_get(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -4680,8 +4680,8 @@ pub(crate) extern "win64" fn jit_acc_lane_get(
 ///
 /// # Safety
 /// As [`jit_acc_lane_get`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_acc_lane_set(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_acc_lane_set(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     packed_fip: u64,
@@ -4716,7 +4716,7 @@ env_off_switch! {
     ///
     /// # Safety
     /// `vm` is a valid `*mut Vm`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn jit_sparse_get_enabled() = "ZIPP_NO_JIT_SPARSE_GET"
 }
@@ -4725,7 +4725,7 @@ env_off_switch! {
     /// B256 same-binary switch: `ZIPP_NO_ARRAY_STORE_NOBUMP=1` makes every JIT'd
     /// dense-Array element store advance the array snapshot epoch again (the
     /// pre-B256 route through `Heap::get_mut`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn array_store_nobump_enabled() = "ZIPP_NO_ARRAY_STORE_NOBUMP"
 }
@@ -4733,7 +4733,7 @@ env_off_switch! {
 /// Read one absent Array index through the exact default intrinsic chain.
 /// `None` means the shape can run user code or has a custom chain and the JIT
 /// must replay in the interpreter; `Some(undefined)` is a proven chain miss.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn jit_default_array_proto_index(vm: &Vm<'_>, i: usize) -> Option<Value> {
     if vm.arr_proto == 0
@@ -4767,16 +4767,16 @@ env_off_switch! {
     /// Same-binary switch: `ZIPP_NO_CLASS_SET_MEMO=1` makes a compiled store
     /// of a name the receiver's class declares run the miss helper's whole
     /// walk before the general path, as before the memo.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn class_set_memo_enabled() = "ZIPP_NO_CLASS_SET_MEMO"
 }
 
 /// Ways of `Vm::class_set_memo`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const CLASS_SET_MEMO_SLOTS: usize = 512;
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn class_set_memo_slot(shape: u32, class: u32, key_id: u32) -> usize {
     let h = shape.wrapping_mul(0x9E37_79B1) ^ class.wrapping_mul(0x85EB_CA77) ^ key_id.wrapping_mul(0xC2B2_AE35);
@@ -4797,7 +4797,7 @@ fn class_set_memo_slot(shape: u32, class: u32, key_id: u32) -> usize {
 /// the class's version and the epoch every change to a class prototype
 /// advances. It is a hint in the safe direction: a hit only returns
 /// `PROP_VIA_IC` sooner, which is always a correct answer for a store.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn class_set_memo_hit(vm: &Vm, idx: u32, key_id: u32) -> bool {
     if vm.class_set_memo.is_empty() || key_id == 0 {
@@ -4823,7 +4823,7 @@ fn class_set_memo_hit(vm: &Vm, idx: u32, key_id: u32) -> bool {
 
 /// Record for [`class_set_memo_hit`] that the class chain of `class`
 /// declares the key of id `key_id`, for instances of `shape`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[cold]
 #[inline(never)]
 fn class_set_memo_put(vm: &mut Vm, shape: u32, class: u32, key_id: u32) {
@@ -4842,7 +4842,7 @@ env_off_switch! {
     /// Same-binary switch: `ZIPP_NO_JIT_STRKEY_LANE=1` makes compiled `o[k]`
     /// with a string key leave the region again on an own miss, on a key that is
     /// new, and on a key that is still a rope.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn jit_strkey_lane_enabled() = "ZIPP_NO_JIT_STRKEY_LANE"
 }
@@ -4862,7 +4862,7 @@ env_off_switch! {
 /// declined before it: `__proto__`, a private-looking `#` name, the empty
 /// string, and anything that begins like an index (a digit or `-`), as that
 /// helper's store side declines them.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn jit_string_key_miss(vm: &Vm<'_>, idx: u32, map: &ObjMap, key: &str) -> Option<(Value, bool)> {
     if !jit_strkey_lane_enabled() {
         return None;
@@ -4870,8 +4870,8 @@ fn jit_string_key_miss(vm: &Vm<'_>, idx: u32, map: &ObjMap, key: &str) -> Option
     vm.plain_string_key_miss(idx, map, key)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_get_index(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_get_index(
     vm: *mut core::ffi::c_void,
     arr_bits: u64,
     key_bits: u64,
@@ -4950,7 +4950,7 @@ pub(crate) extern "win64" fn jit_get_index(
                 if plain_arr {
                     if let Some(&v) = items.get(i) {
                         if !v.is_hole() {
-                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            #[cfg(jit_native)]
                             if (vm.array_js_len.is_empty() || !vm.array_js_len.has(aidx))
                                 && (vm.array_length_nonwritable.is_empty()
                                     || !vm.array_length_nonwritable.contains(&aidx))
@@ -5012,7 +5012,7 @@ pub(crate) extern "win64" fn jit_get_index(
                     return match s.as_bytes().get(i as usize) {
                         Some(&b) => {
                             let bits = Value::heap(b as u32).bits();
-                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            #[cfg(jit_native)]
                             {
                                 // SAFETY: the shared `vm`/`s` view above is not used again.
                                 let vm_mut = unsafe { &mut *(raw as *mut Vm) };
@@ -5378,8 +5378,8 @@ pub(crate) extern "win64" fn jit_get_index(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_set_index(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_set_index(
     vm: *mut core::ffi::c_void,
     arr_bits: u64,
     key_bits: u64,
@@ -5942,7 +5942,7 @@ pub(crate) extern "win64" fn jit_set_index(
                 // Small bounded hole-grow (e.g. `byDepth[depth] = out` on `[]`
                 // with `depth = 1..4`): prototype/length/arr_props guards above
                 // already passed, and `try_reserve` guarantees no OOM unwind
-                // across the `extern "win64"` boundary.
+                // across the `extern "efiapi"` boundary.
                 items.resize(i, Value::HOLE);
                 items.push(val);
             } else {
@@ -5963,7 +5963,7 @@ pub(crate) extern "win64" fn jit_set_index(
 /// (`emit_arr_mirror_set`) and reads serve the next ones. Only reads settled
 /// it, and an array only ever written (a ring buffer of objects, a result
 /// filled by index) sent every store through this helper and its barrier.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn settle_arr_mirror_after_store(vm: &mut Vm<'_>, aidx: u32) {
     if (vm.arguments_objs.is_empty() || !vm.arguments_objs.contains_key(&aidx))
@@ -5985,7 +5985,7 @@ fn settle_arr_mirror_after_store(vm: &mut Vm<'_>, aidx: u32) {
 /// This helper's own copy re-read the view for its length, probed the
 /// length-tracking set unguarded and copied the element through `memcpy`;
 /// with its caller it was 45% of dataview-binary with the JIT on.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn ta_fast_get_bits(vm: &Vm, ta_idx: u32, i: usize) -> Option<u64> {
     let HeapObj::TypedArray {
         buffer,
@@ -6014,7 +6014,7 @@ fn ta_fast_get_bits(vm: &Vm, ta_idx: u32, i: usize) -> Option<u64> {
 /// coerce-then-recheck order collapses to this): bounds-check against the
 /// effective length, encode, store; OOB / detached is the spec'd silent no-op.
 /// Returns 0 (done) or `SELF_CALL_DEOPT` (BigInt kind / non-number value).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn ta_fast_set(vm: &mut Vm, ta_idx: u32, i: usize, val: Value) -> u64 {
     let (buffer, kind, byte_offset, length) = match vm.heap.get(ta_idx) {
         HeapObj::TypedArray {
@@ -6108,8 +6108,8 @@ fn ta_fast_set(vm: &mut Vm, ta_idx: u32, i: usize, val: Value) -> u64 {
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `slot` points to 40 writable bytes.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_ta_cache_fill_only(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_ta_cache_fill_only(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     slot: *mut u64,
@@ -6123,8 +6123,8 @@ pub(crate) extern "win64" fn jit_ta_cache_fill_only(
 
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `slot` points to 40 writable bytes.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_get_index_ta_fill(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_get_index_ta_fill(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     key_bits: u64,
@@ -6140,8 +6140,8 @@ pub(crate) extern "win64" fn jit_get_index_ta_fill(
 ///
 /// # Safety
 /// As [`jit_get_index_ta_fill`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_set_index_ta_fill(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_set_index_ta_fill(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     key_bits: u64,
@@ -6160,7 +6160,7 @@ pub(crate) extern "win64" fn jit_set_index_ta_fill(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `slot` points to 40 writable bytes.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 unsafe fn ta_cache_fill(vm: *mut core::ffi::c_void, obj_bits: u64, slot: *mut u64) {
     let vm = unsafe { &*(vm as *const Vm) };
@@ -6181,7 +6181,7 @@ unsafe fn ta_cache_fill(vm: *mut core::ffi::c_void, obj_bits: u64, slot: *mut u6
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl Vm<'_> {
     /// The record `jit_get_index_ta_fill` stores for `obj_bits`. Inlined, so
     /// its words are stored into the slot directly: returned through the
@@ -6237,7 +6237,7 @@ impl Vm<'_> {
 /// base pointer (buffer data + byteOffset) and element count. `repr(C)` with
 /// the fixed layout the region's stack slot uses (`obj_bits @0, base @8,
 /// len @16, flags @24`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 pub struct TaSnap {
     pub obj_bits: u64,
@@ -6252,24 +6252,24 @@ pub struct TaSnap {
     pub flags: u64,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const TA_SNAP_LOCAL: u64 = 1;
 
 /// The snapshot's Array receiver has no own overlay/virtual length, uses the
 /// intrinsic Array -> Object chain (whose two anchors have not been relinked),
 /// and the sticky indexed-prototype protector is still clear.
 /// A pinned `HasProp` may therefore answer a HOLE or positive OOB Int as absent.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const TA_SNAP_INDEX_ABSENT: u64 = 1 << 1;
 
 /// The snapshot's Array receiver has a writable `length` (B264). A hole-fill
 /// below `length` does not move `length`, but `jit_set_index` deopts every
 /// new-index store on a non-writable length, so the inline store lane fills a
 /// hole only when this bit AND `TA_SNAP_INDEX_ABSENT` are both set.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const TA_SNAP_LEN_WRITABLE: u64 = 1 << 2;
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn dense_array_snap_flags(vm: &Vm<'_>, idx: u32) -> u64 {
     let protected = crate::codegen::hasprop_pin_absent_enabled()
@@ -6292,7 +6292,7 @@ fn dense_array_snap_flags(vm: &Vm<'_>, idx: u32) -> u64 {
 /// helper side: an epoch hit emits no call, so comparing fresh-process counts
 /// with the kill switch on/off directly measures the collapsed work. Off, the
 /// already-out-of-line helper pays one relaxed latch load.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 mod tasnapshotstats {
     use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -6335,7 +6335,7 @@ mod tasnapshotstats {
 /// `ZIPP_ICSTATS=1` diagnostic counter for absent `HasProp` answers emitted
 /// directly from a pinned Array snapshot. The ordinary path pays nothing: the
 /// MEM compiler only emits the locked increment when the stats latch is on.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) mod haspropabsentstats {
     use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -6371,7 +6371,7 @@ pub(crate) mod haspropabsentstats {
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub use haspropabsentstats::dump as hasprop_pin_absent_stats;
 
 /// Win64 helper: (re)derive a pinned TypedArray's `{obj_bits, base, len, flags}` into
@@ -6389,8 +6389,8 @@ pub use haspropabsentstats::dump as hasprop_pin_absent_stats;
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `out` points to a writable 32-byte slot.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_ta_snapshot(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_ta_snapshot(
     vm: *mut core::ffi::c_void,
     ta_bits: u64,
     packed_kind: u32,
@@ -6643,8 +6643,8 @@ pub(crate) extern "win64" fn jit_ta_snapshot(
 ///
 /// # Safety
 /// `addr` is in-bounds for the pinned buffer (caller-checked).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_ta_clamp_store(addr: *mut u8, val_bits: u64) {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_ta_clamp_store(addr: *mut u8, val_bits: u64) {
     let b = crate::vm::helpers_numeric::clamp_u8(f64::from_bits(val_bits));
     // SAFETY: caller-checked bounds.
     unsafe { *addr = b };
@@ -6663,8 +6663,8 @@ pub(crate) extern "win64" fn jit_ta_clamp_store(addr: *mut u8, val_bits: u64) {
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_dv_get(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_dv_get(
     vm: *mut core::ffi::c_void,
     dv_bits: u64,
     pos_bits: u64,
@@ -6755,8 +6755,8 @@ pub(crate) extern "win64" fn jit_dv_get(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_push(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_push(
     vm: *mut core::ffi::c_void,
     arr_bits: u64,
     val_bits: u64,
@@ -6897,8 +6897,8 @@ pub(crate) extern "win64" fn jit_array_push(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_pop(vm: *mut core::ffi::c_void, arr_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_pop(vm: *mut core::ffi::c_void, arr_bits: u64) -> u64 {
     let arr = Value::from_bits(arr_bits);
     if !arr.is_heap() {
         return crate::codegen::SELF_CALL_DEOPT;
@@ -6929,7 +6929,7 @@ pub(crate) extern "win64" fn jit_array_pop(vm: *mut core::ffi::c_void, arr_bits:
     value.bits()
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl Vm<'_> {
     /// Record `first_proto` as the VM's cached 1-hop clean `Array` subclass
     /// prototype (e.g. DOM `NodeList.prototype` / `NamedNodeMap.prototype`)
@@ -7017,11 +7017,11 @@ env_off_switch! {
 
 env_off_switch! {
     /// Compare Tier O callback dispatch against the ordinary method route.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn arr_callback_direct_enabled() = "ZIPP_NO_ARR_CALLBACK_DIRECT"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn arr_callback_name(memo: u8) -> Option<&'static str> {
     Some(match memo {
         8 => "map",
@@ -7036,7 +7036,7 @@ fn arr_callback_name(memo: u8) -> Option<&'static str> {
     })
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn arr_callback_memo(key: &str, argc: u16) -> Option<u8> {
     if !(1..=2).contains(&argc) || !arr_callback_direct_enabled() || !super::array_arm_plain_fast_enabled() {
         return None;
@@ -7048,8 +7048,8 @@ pub(crate) fn arr_callback_memo(key: &str, argc: u16) -> Option<u8> {
 /// A fused CallMethod with the full frame state in the window. A pending
 /// collection or a non-plain receiver keeps the normal call route. Once the
 /// driver starts, a throw must leave the compiled body without replay.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_callback(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_callback(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     args: *const u64,
@@ -7132,8 +7132,8 @@ pub(crate) fn arr_mutate_op(key: &str, argc: u16) -> Option<u8> {
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `args` addresses `argc` argument registers.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_mutate(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_mutate(
     vm: *mut core::ffi::c_void,
     arr_bits: u64,
     args: *const u64,
@@ -7190,8 +7190,8 @@ mod arr_mutate_memo_tests {
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_push_gate(vm: *mut core::ffi::c_void, arr_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_push_gate(vm: *mut core::ffi::c_void, arr_bits: u64) -> u64 {
     let arr = Value::from_bits(arr_bits);
     if !arr.is_heap() {
         return 0;
@@ -7245,8 +7245,8 @@ pub(crate) extern "win64" fn jit_array_push_gate(vm: *mut core::ffi::c_void, arr
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `out` points to this region's 32-byte pin slot.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_push_pinned(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_push_pinned(
     vm: *mut core::ffi::c_void,
     arr_bits: u64,
     val: i64,
@@ -7323,8 +7323,8 @@ pub(crate) extern "win64" fn jit_array_push_pinned(
 /// # Safety
 /// `vm` is valid; `snaps` points to this region's pin array and `vals` to three
 /// readable i64s in its frame. The packed indices originate in `TaPinPlan`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_array_push3_pinned(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_push3_pinned(
     vm: *mut core::ffi::c_void,
     snaps: *mut TaSnap,
     packed_pins: u32,
@@ -7415,8 +7415,8 @@ pub(crate) extern "win64" fn jit_array_push3_pinned(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_quick_len(vm: *mut core::ffi::c_void, obj_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_quick_len(vm: *mut core::ffi::c_void, obj_bits: u64) -> u64 {
     let v = Value::from_bits(obj_bits);
     if !v.is_heap() {
         return crate::codegen::SELF_CALL_DEOPT;
@@ -7467,8 +7467,8 @@ pub(crate) extern "win64" fn jit_quick_len(vm: *mut core::ffi::c_void, obj_bits:
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_char_code_at(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_char_code_at(
     vm: *mut core::ffi::c_void,
     str_bits: u64,
     i_bits: u64,
@@ -7513,8 +7513,8 @@ pub(crate) extern "win64" fn jit_char_code_at(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_pin_charcode_str(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_pin_charcode_str(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
 ) -> u64 {
@@ -7535,21 +7535,21 @@ pub(crate) extern "win64" fn jit_pin_charcode_str(
 /// boot intrinsic) returns `SELF_CALL_DEOPT`, and the call takes the general
 /// route, which paid ~35 ns of builtin dispatch for each (`p.at(-1) +
 /// p.at(3)` in a short-string loop ran 8x node).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_at(vm: *mut core::ffi::c_void, str_bits: u64, i_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_at(vm: *mut core::ffi::c_void, str_bits: u64, i_bits: u64) -> u64 {
     str_unit_string(vm, str_bits, i_bits, true)
 }
 
 env_off_switch! {
     /// `ZIPP_NO_STR_AT_LANE=1`: compiled `s.at(i)` / `s.charAt(i)` take the
     /// general method route again (`jit_str_at`), for an A/B.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn str_at_lane_enabled() = "ZIPP_NO_STR_AT_LANE"
 }
 
 /// The `jit_str_at` / `jit_str_char_at` helper for method `key`, when it is
 /// one of the two and the lane is on.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn str_unit_helper(key: &str) -> Option<usize> {
     if !str_at_lane_enabled() {
         return None;
@@ -7567,7 +7567,7 @@ pub(crate) fn str_unit_helper(key: &str) -> Option<usize> {
 /// `Symbol.replace`/`split`/`match`/`search`/`matchAll` method even when it is
 /// a primitive string (user code a deopt could repeat), and the ones that
 /// have their own helpers (charCodeAt, charAt, one-argument indexOf, at).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn str_lane_memo(key: &str, argc: u16) -> Option<u8> {
     if !str_method_lane_enabled() || argc > 4 {
         return None;
@@ -7645,7 +7645,7 @@ env_off_switch! {
 /// `key` with `argc` arguments: the String slot (bits 0-7), the argument
 /// count (8-15) and the Array slot (16-23), 0xff for a kind it does not
 /// serve. `None` when it serves neither.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) fn builtin_lane_packed(key: &str, argc: u16) -> Option<u32> {
     let s = str_lane_memo(key, argc);
     let a = arr_lane_memo(key, argc);
@@ -7656,7 +7656,7 @@ pub(crate) fn builtin_lane_packed(key: &str, argc: u16) -> Option<u32> {
 }
 
 /// [`str_lane_memo`]'s names by slot.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn str_lane_name(memo: u8) -> Option<&'static str> {
     Some(match memo {
         2 => "indexOf",
@@ -7685,7 +7685,7 @@ fn str_lane_name(memo: u8) -> Option<&'static str> {
 env_off_switch! {
     /// `ZIPP_NO_STR_METHOD_LANE=1`: compiled String method calls take the
     /// general method route again (`jit_str_method`), for an A/B.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn str_method_lane_enabled() = "ZIPP_NO_STR_METHOD_LANE"
 }
 
@@ -7700,8 +7700,8 @@ env_off_switch! {
 /// route then runs the call (and throws) exactly once, nothing having been
 /// observable. `packed` = slot | argc << 8; `args` points at the argc
 /// argument registers.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_method(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_method(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     args: *const u64,
@@ -7740,8 +7740,8 @@ pub(crate) extern "win64" fn jit_str_method(
 /// non-sticky RegExp: bypasses `call_method_ic` -> `call_value` ->
 /// `dispatch_builtin_method` -> `string_method`. Any non-pristine receiver,
 /// argument, or override returns `SELF_CALL_DEOPT` before any observable effect.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_match_regex(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_match_regex(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     arg0_bits: u64,
@@ -7760,7 +7760,7 @@ pub(crate) extern "win64" fn jit_str_match_regex(
     jit_str_match_regex_proven(vm, recv_bits, arg0_bits)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn jit_str_match_regex_proven(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
@@ -7817,11 +7817,11 @@ fn jit_str_match_regex_proven(
 }
 
 /// [`arr_lane_memo`]'s slot for `at`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const ARR_LANE_AT: u8 = 27;
 
 /// [`jit_str_method`]'s String half, for a string receiver.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn str_lane_call(vm: &mut Vm<'_>, recv: Value, memo: u8, args: &[Value], proven: bool) -> u64 {
     let Some(name) = str_lane_name(memo) else {
         return crate::codegen::SELF_CALL_DEOPT;
@@ -7867,7 +7867,7 @@ fn str_lane_call(vm: &mut Vm<'_>, recv: Value, memo: u8, args: &[Value], proven:
 /// intrinsic and no argument can run user code: a search element of any kind
 /// (compared, never coerced), a number or `undefined` for every position,
 /// and for `concat` primitives or plain arrays.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn arr_lane_call(vm: &mut Vm<'_>, recv: Value, memo: u8, args: &[Value]) -> u64 {
     vm.array_read_fast(recv, memo, args)
         .map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits)
@@ -7875,8 +7875,8 @@ fn arr_lane_call(vm: &mut Vm<'_>, recv: Value, memo: u8, args: &[Value]) -> u64 
 
 /// A primitive ASCII needle cannot be a RegExp and never matches inside
 /// a multibyte WTF-8 sequence. No flattening, allocation or user code here.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_includes_byte(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_includes_byte(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     byte: u32,
@@ -7897,7 +7897,7 @@ pub(crate) extern "win64" fn jit_str_includes_byte(
 
 env_off_switch! {
     /// Retain the variable-length inner scan even for short receivers.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn short_arr_intersect_enabled() = "ZIPP_NO_SHORT_ARR_INTERSECT"
 }
 
@@ -7905,7 +7905,7 @@ env_off_switch! {
 /// its values in registers across needles. Compare all N elements without
 /// a branch for every non-match. An atom's heap index uniquely identifies
 /// its string, but only after both sides have passed the atom checks.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn short_arr_intersect<const N: usize>(heap: &Heap, items: &[Value], keys: &[Value]) -> u64 {
     let Ok(items) = <&[Value; N]>::try_from(items) else {
@@ -7931,8 +7931,8 @@ fn short_arr_intersect<const N: usize>(heap: &Heap, items: &[Value], keys: &[Val
 /// intrinsic slot. A live mirror excludes element overlays, mapped arguments
 /// and virtual lengths. Restrict both arrays to interned strings so exact
 /// bit comparisons implement SameValueZero, and holes always decline.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_arr_intersect(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_arr_intersect(
     vm: *mut core::ffi::c_void,
     arr: u64,
     needles: u64,
@@ -7986,8 +7986,8 @@ pub(crate) extern "win64" fn jit_arr_intersect(
 
 /// Tier O D3 one-argument searches over strings and arrays. A lone-surrogate
 /// needle or a non-ASCII string index needs the full code-unit search.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_d3_str_arr_search(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_d3_str_arr_search(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     arg0_bits: u64,
@@ -8308,7 +8308,7 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
 /// or `callee_bits == 0` for fused `CallMethod("test", 1)`). Declines to
 /// `SELF_CALL_DEOPT` on stateful regexes, non-int `lastIndex`, ropes,
 /// non-strings, or overridden `test`/`exec`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn d3_regexp_bool_core(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_bits: u64) -> u64 {
     // The capture-less plans answer in the caller's frame: on a short
@@ -8416,7 +8416,7 @@ fn d3_regexp_bool_core(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_b
 
 /// [`d3_regexp_bool_core`] past the capture-less plans: the compiled program,
 /// then the general executor.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(never)]
 fn d3_regexp_bool_rest(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_bits: u64) -> u64 {
     #[cfg(not(feature = "safe-sandbox"))]
@@ -8494,7 +8494,7 @@ fn d3_regexp_bool_rest(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_b
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn d3_regexp_test_inner(vm: &mut Vm, recv_bits: u64, input_bits: u64, callee_bits: Option<u64>) -> u64 {
     if !regexp_call_direct_enabled() {
@@ -8540,8 +8540,8 @@ fn d3_regexp_test_inner(vm: &mut Vm, recv_bits: u64, input_bits: u64, callee_bit
 }
 
 /// Fast zero-GC getter for `re.lastIndex` after inline `FID_MIRROR_REGEXP` check.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_get_last_index(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_get_last_index(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
 ) -> u64 {
@@ -8558,8 +8558,8 @@ pub(crate) extern "win64" fn jit_regexp_get_last_index(
 
 /// Fast zero-GC setter for `re.lastIndex = val` after inline `FID_MIRROR_REGEXP` check.
 /// Returns `0` on commit, `SELF_CALL_DEOPT` if `arr_props` has an entry or not RegExp.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_set_last_index(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_set_last_index(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     val_bits: u64,
@@ -8587,7 +8587,7 @@ pub(crate) extern "win64" fn jit_regexp_set_last_index(
 }
 
 /// [`jit_regexp_set_last_index`] of a heap value, with its barrier.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[cold]
 #[inline(never)]
 fn regexp_set_last_index_heap(vm: &mut Vm, idx: u32, val: Value) -> u64 {
@@ -8598,7 +8598,7 @@ fn regexp_set_last_index_heap(vm: &mut Vm, idx: u32, val: Value) -> u64 {
 
 /// Fast zero-GC ASCII decimal/integer parser for Tier O escape-free `+m[k]` /
 /// `+m.groups.x` capture reads directly from flat ASCII subject bytes.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn ascii_bytes_to_val_fast(bytes: &[u8]) -> Value {
     let len = bytes.len();
@@ -8648,7 +8648,7 @@ fn ascii_bytes_to_val_fast(bytes: &[u8]) -> Value {
 /// `req_masks`:
 /// - bits 0..16: `req_len_mask` (capture indices `k` read via `m[k].length`)
 /// - bits 16..32: `req_num_mask` (capture indices `k` read via `+m[k]`)
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[cold]
 #[inline(never)]
 fn exec_spans_non_ascii(
@@ -8766,7 +8766,7 @@ fn exec_spans_non_ascii(
 /// answer is that function's, in its order; what is skipped is the road to
 /// the match (`Regex::attempt_ascii_spans` says how much of a short call
 /// that was). `None` has changed nothing: the general entry decides.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline]
 fn exec_spans_single_attempt(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value, req_masks: u64) -> Option<u64> {
     use crate::vm::proxy_regexp::{ITFB_GLOBAL, ITFB_INDICES, ITFB_STICKY};
@@ -8898,7 +8898,7 @@ fn exec_spans_single_attempt(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value,
 /// - bits 32..48: `req_str_mask` (captures extracted as strings via `Op::RegExpSpanStr`)
 /// - bit 48: `allow_named` (1 if named-group `.groups` consumers exist; requires ASCII)
 /// - bit 49: `require_arr_iter` (1 if array destructuring `IterToArray` consumes the match)
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn exec_spans_core(
     vm: &mut Vm,
@@ -9161,8 +9161,8 @@ fn exec_spans_core(
 }
 
 /// - bit 48: `allow_named` (1 if named-group `.groups` consumers exist)
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_exec_spans(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_exec_spans(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     input_bits: u64,
@@ -9196,7 +9196,7 @@ pub(crate) extern "win64" fn jit_regexp_exec_spans(
 /// the single-attempt lane answers (a tokenizer's sticky rules, a plan's
 /// search) were paying for the locals and saved registers of the general
 /// search they never reach.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(never)]
 fn exec_spans_general(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value, req_masks: u64) -> u64 {
     exec_spans_core(vm, re_idx, s_idx, input, req_masks, false)
@@ -9204,8 +9204,8 @@ fn exec_spans_general(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value, req_ma
 
 /// Escape-free span-cached `str.match(re)` (non-global): skips match Array,
 /// `RegexpResultProps` / `SlotTable`, unused capture allocations, and window spills.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_match_spans(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_match_spans(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     re_bits: u64,
@@ -9251,7 +9251,7 @@ pub(crate) extern "win64" fn jit_str_match_spans(
 
 /// Convert `String.prototype.slice(start)`'s first argument (already limited to
 /// `undefined` or a primitive Number) to a clamped byte offset in `0..=subj_len`.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline(always)]
 fn slice_start_from_val(v: Value, subj_len: usize) -> Option<usize> {
     if v.is_int() {
@@ -9293,13 +9293,13 @@ fn slice_start_from_val(v: Value, subj_len: usize) -> Option<usize> {
 
 env_off_switch! {
     /// Recheck the two prototype methods separately in the fused helper.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn slice_match_guards_enabled() = "ZIPP_NO_SLICE_MATCH_GUARDS"
 }
 
 env_off_switch! {
     /// Route even anchored escaped runs through the general plan dispatcher.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn slice_match_run_enabled() = "ZIPP_NO_SLICE_MATCH_RUN"
 }
 
@@ -9307,7 +9307,7 @@ env_off_switch! {
 /// the same prototype, so one version and object read covers both memos.
 /// In-place writes need not bump the version. Check both live values and
 /// the identity of the slice method captured before argument evaluation.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline(always)]
 fn slice_match_string_slots_warm(vm: &Vm, slice_callee_bits: u64, expected_match: u32) -> bool {
     let Some((ver, slice, bits)) = vm.str_intrinsic_memo[super::builtins::STR_MEMO_SLICE] else {
@@ -9323,7 +9323,7 @@ fn slice_match_string_slots_warm(vm: &Vm, slice_callee_bits: u64, expected_match
         && !map.is_accessor_at(match_slot as usize)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline(never)]
 fn slice_match_string_slots_check(vm: &mut Vm, slice_callee_bits: u64, expected_match: u32) -> bool {
     if vm.proto_intrinsic_bits("slice", false) != Some(slice_callee_bits) {
@@ -9354,7 +9354,7 @@ fn slice_match_string_slots_check(vm: &mut Vm, slice_callee_bits: u64, expected_
 /// Matches directly against `&hay[byte_start..]` with zero allocation for the sliced tail
 /// string, recording absolute byte spans in `vm.exec_spans` (plus `slice_start` for cold
 /// materialization) and lazy Annex-B statics (including deferred `RegExp.input`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline]
 fn str_slice_match_ascii_impl(
     vm: &mut Vm,
@@ -9645,8 +9645,8 @@ fn str_slice_match_ascii_impl(
 }
 
 /// Fused zero-slice span matcher for single-use `str.slice(start).match(re)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_slice_match_spans(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_slice_match_spans(
     vm: *mut core::ffi::c_void,
     s_bits: u64,
     start_bits: u64,
@@ -9659,8 +9659,8 @@ pub(crate) extern "win64" fn jit_str_slice_match_spans(
 }
 
 /// Fused zero-slice boolean matcher for single-use `str.slice(start).match(re)` (`BoolOnly`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_slice_match_bool(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_slice_match_bool(
     vm: *mut core::ffi::c_void,
     s_bits: u64,
     start_bits: u64,
@@ -9674,8 +9674,8 @@ pub(crate) extern "win64" fn jit_str_slice_match_bool(
 /// Materialize capture `k` (`0..=8`) from `vm.exec_spans` directly as a JS
 /// string (or `undefined` if unmatched), avoiding match Array / `RegexpResultProps`
 /// and unused capture allocations. Never invokes GC or user JS.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_exec_span_str(vm: *mut core::ffi::c_void, k: u32) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_exec_span_str(vm: *mut core::ffi::c_void, k: u32) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let idx = (k as usize) * 2;
     let st = vm.exec_spans.spans[idx];
@@ -9695,8 +9695,8 @@ pub(crate) extern "win64" fn jit_exec_span_str(vm: *mut core::ffi::c_void, k: u3
 /// string and integer lastIndex need no user coercion. A custom lastIndex
 /// descriptor must take the ordinary strict Set path with a published frame.
 /// The builtin holds off collection while constructing a match result.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_regexp_exec_reg(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_regexp_exec_reg(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     input_bits: u64,
@@ -9776,8 +9776,8 @@ pub(crate) extern "win64" fn jit_regexp_exec_reg(
 
 /// Zero-`write_state`, zero-alloc `re.exec(str)` when only nullness/truthiness
 /// is observed (`RegExpExecMode::BoolOnly`). Returns `TRUE`/`NULL` or `SELF_CALL_DEOPT`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_exec_bool_reg(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_exec_bool_reg(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     input_bits: u64,
@@ -9991,8 +9991,8 @@ pub(crate) extern "win64" fn jit_regexp_exec_bool_reg(
 
 /// Zero-`write_state`, zero-alloc `str.match(re)` when only nullness/truthiness
 /// is observed (`RegExpExecMode::BoolOnly`). Returns `TRUE`/`NULL` or `SELF_CALL_DEOPT`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_match_bool_reg(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_match_bool_reg(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     re_bits: u64,
@@ -10081,8 +10081,8 @@ pub(crate) extern "win64" fn jit_str_match_bool_reg(
 
 /// Register-arg zero-`write_state` fast path for escaping `str.match(re)` (`argc == 1`):
 /// runs `regexp_match_pristine_direct` (never runs JS, never polls GC).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_match_direct_reg(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_match_direct_reg(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     re_bits: u64,
@@ -10136,8 +10136,8 @@ pub(crate) extern "win64" fn jit_str_match_direct_reg(
 /// Register-arg zero-allocation fast path for fused `[...str.matchAll(re)].length`:
 /// returns the raw non-negative count (`0..=i32::MAX`) on pristine ASCII global
 /// `RegExp` matchAll, or `SELF_CALL_DEOPT` with zero observable effects.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_matchall_count_reg(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_matchall_count_reg(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     re_bits: u64,
@@ -10173,8 +10173,8 @@ pub(crate) extern "win64" fn jit_str_matchall_count_reg(
 /// pristine ASCII global non-sticky `RegExp.prototype[@@match]`, leaving
 /// `re.lastIndex = 0` and updating legacy `RegExp` statics on match, or
 /// returns `SELF_CALL_DEOPT` with zero observable effects.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_match_count_reg<const REQUIRE_MATCH: bool>(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_match_count_reg<const REQUIRE_MATCH: bool>(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     re_bits: u64,
@@ -10208,7 +10208,7 @@ pub(crate) extern "win64" fn jit_str_match_count_reg<const REQUIRE_MATCH: bool>(
 
 /// Pack `(func_id, pat_const, flg_const)` into a single `u64` argument for
 /// Tier O's elided inline regex-literal direct helpers (`37A`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline]
 pub(crate) fn pack_rx_lit(func_id: u32, pat: u32, flg: u32) -> Option<u64> {
     if func_id < (1 << 22) && pat < (1 << 21) && flg < (1 << 21) {
@@ -10218,7 +10218,7 @@ pub(crate) fn pack_rx_lit(func_id: u32, pat: u32, flg: u32) -> Option<u64> {
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline]
 fn unpack_rx_lit(packed: u64) -> (u32, u32, u32) {
     let func_id = (packed & ((1 << 22) - 1)) as u32;
@@ -10227,7 +10227,7 @@ fn unpack_rx_lit(packed: u64) -> (u32, u32, u32) {
     (func_id, pat, flg)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline]
 fn str_split_is_intrinsic(vm: &Vm, callee_bits: u64) -> bool {
     if vm.str_split_intrinsic == 0 || !vm.realm_global_objs.is_empty() {
@@ -10248,9 +10248,9 @@ fn str_split_is_intrinsic(vm: &Vm, callee_bits: u64) -> bool {
 /// Cold slow-path helper for elided inline regex literals (`37A`): materializes
 /// a fresh `HeapObj::RegExp` for `(func_id, pat, flg)` right before falling back
 /// to generic `jit_call_with_this_*`. Returns `CALL_THREW` on error.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[cold]
-pub(crate) extern "win64" fn jit_materialize_regexp_lit(
+pub(crate) extern "efiapi" fn jit_materialize_regexp_lit(
     vm: *mut core::ffi::c_void,
     lit_packed: u64,
 ) -> u64 {
@@ -10266,7 +10266,7 @@ pub(crate) extern "win64" fn jit_materialize_regexp_lit(
 
 /// `Some((literal, span))` for a decisive scan, including a proven miss.
 /// A positive prefilter is inconclusive and must go through the matcher.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[inline(always)]
 fn replace_ascii_first(
     dispatch: &crate::heap::RegExpAsciiDispatch,
@@ -10295,7 +10295,7 @@ fn replace_ascii_first(
 /// Shared body for `jit_str_replace_direct_reg` and `jit_str_replace_lit_reg`.
 /// When `is_vehicle` is true, `re` is a hidden main-realm `HeapObj::RegExp`
 /// with no own properties, default prototype, and `last_index == 0`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn str_replace_direct_reg_inner(
     vm: &mut Vm,
@@ -10399,8 +10399,8 @@ fn str_replace_direct_reg_inner(
 /// actual match, non-ASCII string, non-zero `global` `lastIndex`, `sticky` flag,
 /// or non-string non-callable replacer via `SELF_CALL_DEOPT` (routed to
 /// `d3_deopt_transient` so matching inputs never permanently taint callers).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_d3_str_replace_nomatch(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_d3_str_replace_nomatch(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     re_bits: u64,
@@ -10465,8 +10465,8 @@ pub(crate) extern "win64" fn jit_d3_str_replace_nomatch(
 /// Register-arg zero-`write_state` fast path for `str.replace(re, repl)` (`argc == 2`):
 /// Handles primitive string replacements and ASCII subjects with a proven
 /// miss or a pure D3 callback. Other callables fall back to `SELF_CALL_DEOPT`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_replace_direct_reg(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_replace_direct_reg(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     arg0_bits: u64,
@@ -10505,8 +10505,8 @@ pub(crate) extern "win64" fn jit_str_replace_direct_reg(
 }
 
 /// Zero-`NewRegExp` twin of [`jit_str_replace_direct_reg`] (`37A`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_replace_lit_reg(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_replace_lit_reg(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     lit_packed: u64,
@@ -10546,8 +10546,8 @@ pub(crate) extern "win64" fn jit_str_replace_lit_reg(
 }
 
 /// Zero-`NewRegExp` twin of [`jit_str_match_direct_reg`] (`37A`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_match_lit_reg(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_match_lit_reg(
     vm_ptr: *mut core::ffi::c_void,
     recv_bits: u64,
     lit_packed: u64,
@@ -10591,8 +10591,8 @@ pub(crate) extern "win64" fn jit_str_match_lit_reg(
 }
 
 /// Zero-`NewRegExp` twin of [`jit_str_match_bool_reg`] (`37A`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_match_bool_lit_reg(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_match_bool_lit_reg(
     vm_ptr: *mut core::ffi::c_void,
     recv_bits: u64,
     lit_packed: u64,
@@ -10607,8 +10607,8 @@ pub(crate) extern "win64" fn jit_str_match_bool_lit_reg(
 }
 
 /// Zero-`NewRegExp` twin of [`jit_str_match_count_reg`] (`37A`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_match_count_lit_reg<const REQUIRE_MATCH: bool>(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_match_count_lit_reg<const REQUIRE_MATCH: bool>(
     vm_ptr: *mut core::ffi::c_void,
     recv_bits: u64,
     lit_packed: u64,
@@ -10623,8 +10623,8 @@ pub(crate) extern "win64" fn jit_str_match_count_lit_reg<const REQUIRE_MATCH: bo
 }
 
 /// Zero-`NewRegExp` twin of [`jit_str_matchall_count_reg`] (`37A`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_matchall_count_lit_reg(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_matchall_count_lit_reg(
     vm_ptr: *mut core::ffi::c_void,
     recv_bits: u64,
     lit_packed: u64,
@@ -10639,8 +10639,8 @@ pub(crate) extern "win64" fn jit_str_matchall_count_lit_reg(
 }
 
 /// Zero-`NewRegExp` twin of [`jit_str_match_spans`] (`37A`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_match_spans_lit_reg(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_match_spans_lit_reg(
     vm_ptr: *mut core::ffi::c_void,
     recv_bits: u64,
     lit_packed: u64,
@@ -10656,8 +10656,8 @@ pub(crate) extern "win64" fn jit_str_match_spans_lit_reg(
 }
 
 /// Zero-`NewRegExp` twin of [`jit_str_slice_match_spans`] (`37A`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_slice_match_spans_lit_reg(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_slice_match_spans_lit_reg(
     vm_ptr: *mut core::ffi::c_void,
     s_bits: u64,
     start_bits: u64,
@@ -10682,8 +10682,8 @@ pub(crate) extern "win64" fn jit_str_slice_match_spans_lit_reg(
 }
 
 /// Zero-`NewRegExp` twin of [`jit_str_slice_match_bool`] (`37A`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_slice_match_bool_lit_reg(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_slice_match_bool_lit_reg(
     vm_ptr: *mut core::ffi::c_void,
     s_bits: u64,
     start_bits: u64,
@@ -10710,8 +10710,8 @@ pub(crate) extern "win64" fn jit_str_slice_match_bool_lit_reg(
 /// handles pristine `RegExp` separators (via `regexp_split_scan`) and primitive
 /// string separators (when `limit` is `undefined` or a number). Never runs JS or
 /// polls GC; declines to `SELF_CALL_DEOPT` with zero observable effects.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_split_direct_reg(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_split_direct_reg(
     vm_ptr: *mut core::ffi::c_void,
     recv_bits: u64,
     sep_bits: u64,
@@ -10775,8 +10775,8 @@ pub(crate) extern "win64" fn jit_str_split_direct_reg(
 /// Probe a captured intrinsic split before its literal argument has escaped.
 /// A decline is always before any observable action, just as for the other
 /// elided-literal helpers. Never treat a numeric callee as an uncaptured call.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_split_summary(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_split_summary(
     vm_ptr: *mut core::ffi::c_void,
     recv_bits: u64,
     lit_packed: u64,
@@ -10811,9 +10811,9 @@ pub(crate) extern "win64" fn jit_str_split_summary(
 
 /// The subject is already saved in the caller's frame, and this allocation
 /// cannot run JS or poll GC. Reconstruct only the original split result.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[cold]
-pub(crate) extern "win64" fn jit_materialize_split_lines(
+pub(crate) extern "efiapi" fn jit_materialize_split_lines(
     vm_ptr: *mut core::ffi::c_void,
     subject: u64,
 ) -> u64 {
@@ -10822,8 +10822,8 @@ pub(crate) extern "win64" fn jit_materialize_split_lines(
 }
 
 /// Zero-`NewRegExp` twin of [`jit_str_split_direct_reg`] (`37A` + `37B`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_split_lit_reg(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_str_split_lit_reg(
     vm_ptr: *mut core::ffi::c_void,
     recv_bits: u64,
     lit_packed: u64,
@@ -10870,8 +10870,8 @@ pub(crate) extern "win64" fn jit_str_split_lit_reg(
 
 /// Pure zero-GC numeric conversion of cached capture `k` (`0..=8`) from
 /// `vm.exec_spans` directly into NaN-boxed `Value` bits (`Value::int` / `Value::num`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_exec_span_to_num(vm: *mut core::ffi::c_void, k: u32) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_exec_span_to_num(vm: *mut core::ffi::c_void, k: u32) -> u64 {
     let vm = unsafe { &*(vm as *const Vm) };
     let idx = (k as usize) * 2;
     let st = vm.exec_spans.spans[idx];
@@ -10889,7 +10889,7 @@ pub(crate) extern "win64" fn jit_exec_span_to_num(vm: *mut core::ffi::c_void, k:
 /// either by `(shape << 32) | slot` (`by_shape != 0`) or by `(func_id << 32) | name_idx`
 /// (`by_shape == 0`). Returns `Some(Some((st, en)))` if matched, `Some(None)` if
 /// the group/property is `undefined`, or `None` on shape/guard mismatch (must deopt).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn resolve_exec_span_group(
     vm: &Vm,
@@ -10931,8 +10931,8 @@ fn resolve_exec_span_group(
 
 /// Pure zero-GC `.length` lookup on a named capture group of `vm.exec_spans`.
 /// Returns `i32` length as `u64`, or `SELF_CALL_DEOPT` if unmatched/absent/shape mismatch.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_exec_span_group_len(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_exec_span_group_len(
     vm: *mut core::ffi::c_void,
     packed: u64,
     by_shape: u32,
@@ -10948,8 +10948,8 @@ pub(crate) extern "win64" fn jit_exec_span_group_len(
 /// Pure zero-GC unary `+` numeric parse on a named capture group of `vm.exec_spans`.
 /// Returns NaN-boxed `Value` bits (`Value::int` / `Value::num`), or `SELF_CALL_DEOPT`
 /// on shape/valid mismatch.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_exec_span_group_num(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_exec_span_group_num(
     vm: *mut core::ffi::c_void,
     packed: u64,
     by_shape: u32,
@@ -10969,15 +10969,15 @@ pub(crate) extern "win64" fn jit_exec_span_group_num(
 }
 
 /// Cold bail helper: materialize `vm.exec_spans` into its real JS Array.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_materialize_exec_spans(vm: *mut core::ffi::c_void) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_materialize_exec_spans(vm: *mut core::ffi::c_void) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.materialize_exec_spans().bits()
 }
 
 /// Cold bail helper: materialize `vm.exec_spans` and return its `.groups` object.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_materialize_exec_spans_groups(vm: *mut core::ffi::c_void) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_materialize_exec_spans_groups(vm: *mut core::ffi::c_void) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.materialize_exec_spans_groups().bits()
 }
@@ -10993,8 +10993,8 @@ pub(crate) extern "win64" fn jit_materialize_exec_spans_groups(vm: *mut core::ff
 ///
 /// # Safety
 /// As [`jit_iter_next`]; the iterator and `next` registers are written.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_matchall_step_spans(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_matchall_step_spans(
     vm: *mut core::ffi::c_void,
     regs: *mut u64,
     packed: u64,
@@ -11048,8 +11048,8 @@ pub(crate) extern "win64" fn jit_matchall_step_spans(
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_d3_regexp_test(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_d3_regexp_test(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     input_bits: u64,
@@ -11059,8 +11059,8 @@ pub(crate) extern "win64" fn jit_d3_regexp_test(
     d3_regexp_test_inner(vm, recv_bits, input_bits, Some(callee_bits))
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_d3_regexp_test_method(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_d3_regexp_test_method(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     input_bits: u64,
@@ -11072,8 +11072,8 @@ pub(crate) extern "win64" fn jit_d3_regexp_test_method(
 /// A captured lastIndexOf can prove the answer at its first probe. The
 /// exact start must be present, and a bit match proves strict equality
 /// only for integers and heap values. Decline before any coercion or getter.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_d3_captured_last_index(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_d3_captured_last_index(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     needle_bits: u64,
@@ -11110,8 +11110,8 @@ pub(crate) extern "win64" fn jit_d3_captured_last_index(
 /// methods (`GetProp` + `CallWithThis`): `Map`/`WeakMap.get`,
 /// `Map`/`Set`/`WeakMap`/`WeakSet.has`, flat `String` `includes`/`startsWith`/
 /// `endsWith`/`indexOf`/`lastIndexOf`, and dense `Array` `includes`/`indexOf`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_d3_captured_pure(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_d3_captured_pure(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     arg0_bits: u64,
@@ -11203,8 +11203,8 @@ pub(crate) extern "win64" fn jit_d3_captured_pure(
 /// (`GetProp` + `CallWithThis` with 1 or 2 args). Never runs GC or user JS;
 /// declines via `SELF_CALL_DEOPT` when GC is pending, a partial slice needs
 /// UTF-16 indexing, arguments are non-integral, or the callee is overridden.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_d3_captured_str_slice(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_d3_captured_str_slice(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     arg0_bits: u64,
@@ -11217,8 +11217,8 @@ pub(crate) extern "win64" fn jit_d3_captured_str_slice(
 
 /// [`jit_d3_captured_str_slice`] for a callee the emitted code has compared
 /// with the boot method's bits (the fifth argument is passed and not read).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_d3_str_slice_direct(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_d3_str_slice_direct(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     arg0_bits: u64,
@@ -11231,7 +11231,7 @@ pub(crate) extern "win64" fn jit_d3_str_slice_direct(
 
 /// The two above: `callee` is the captured callee still to be proved the
 /// intrinsic, or `None` when the caller has.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn d3_str_slice(
     vm: *mut core::ffi::c_void,
@@ -11268,12 +11268,12 @@ fn d3_str_slice(
 }
 
 /// [`jit_str_at`] for `charAt`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_char_at(vm: *mut core::ffi::c_void, str_bits: u64, i_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_char_at(vm: *mut core::ffi::c_void, str_bits: u64, i_bits: u64) -> u64 {
     str_unit_string(vm, str_bits, i_bits, false)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn str_unit_string(vm: *mut core::ffi::c_void, str_bits: u64, i_bits: u64, at: bool) -> u64 {
     let (sv, iv) = (Value::from_bits(str_bits), Value::from_bits(i_bits));
@@ -11325,8 +11325,8 @@ fn str_unit_string(vm: *mut core::ffi::c_void, str_bits: u64, i_bits: u64, at: b
 /// receiver/key/value shape that could consult a prototype, accessor, proxy,
 /// coercion, or rope returns `SELF_CALL_DEOPT`; the leaf call then runs through
 /// its unchanged helper and observes the full program exactly once.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_span_code_unit_pred(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_span_code_unit_pred(
     vm: *mut core::ffi::c_void,
     packed_globals: u64,
     i_bits: u64,
@@ -11414,8 +11414,8 @@ pub(crate) extern "win64" fn jit_span_code_unit_pred(
 /// traversal of the pristine span arrays is sufficient.  As with the singleton
 /// helper, every shape that could expose JavaScript behaviour deopts before an
 /// observable action and replays the first ordinary call.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_span_code_unit_pair(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_span_code_unit_pair(
     vm: *mut core::ffi::c_void,
     packed_globals: u64,
     i_bits: u64,
@@ -11499,8 +11499,8 @@ pub(crate) extern "win64" fn jit_span_code_unit_pair(
 /// pointer across this call. Allocation can request a later collection,
 /// but we must never collect here, invoke a coercion or update the field.
 /// Return SELF_CALL_DEOPT so the original addition can handle any miss.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_field_str_concat(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_field_str_concat(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -11525,8 +11525,8 @@ pub(crate) extern "win64" fn jit_field_str_concat(
 /// AddStrPure has checked the GC flags, both tags, the left index and
 /// the pinned ASCII suffix. No safepoint separates those checks from
 /// this call. A failed flat-string mirror check alone cannot prove a rope.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_d3_rope_append(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_d3_rope_append(
     vm: *mut core::ffi::c_void,
     left: u32,
     right: u32,
@@ -11548,8 +11548,8 @@ pub(crate) extern "win64" fn jit_d3_rope_append(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_d3_str_concat(
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_d3_str_concat(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -11582,8 +11582,8 @@ pub(crate) extern "win64" fn jit_d3_str_concat(
     SELF_CALL_DEOPT
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_concat(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_concat(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -11639,8 +11639,8 @@ pub(crate) extern "win64" fn jit_concat(
 /// a throw is committed as `CALL_THREW` and must never become a redo deopt.
 ///
 /// Win64 ABI: rcx=vm, rdx=a bits, r8=b bits, r9=c bits.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_add_right_pair(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_add_right_pair(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -11664,8 +11664,8 @@ pub(crate) extern "win64" fn jit_add_right_pair(
 /// licence.  It shares the interpreter entry and therefore retains the exact
 /// fresh-result fallback; a fast hit mutates only the licensed accumulator.
 /// The fifth argument is the op's `append_site`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_append_right_pair(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_append_right_pair(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -11692,8 +11692,8 @@ pub(crate) extern "win64" fn jit_append_right_pair(
 /// user coercion code, so a throw is committed as CALL_THREW, never redo-deopt.
 ///
 /// Win64 ABI: rcx=vm, rdx=src bits, r8=zero flag.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_pad2_concat(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_pad2_concat(
     vm: *mut core::ffi::c_void,
     src_bits: u64,
     zero: u64,
@@ -11711,8 +11711,8 @@ pub(crate) extern "win64" fn jit_pad2_concat(
 /// so errors are committed as CALL_THREW and never interpreter-redone.
 ///
 /// Win64 ABI: rcx=vm, rdx=src bits.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_pad2_conditional(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_pad2_conditional(
     vm: *mut core::ffi::c_void,
     src_bits: u64,
 ) -> u64 {
@@ -11738,8 +11738,8 @@ pub(crate) extern "win64" fn jit_pad2_conditional(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_concat_chain(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_concat_chain(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -11759,7 +11759,7 @@ pub(crate) extern "win64" fn jit_concat_chain(
 /// A no-op at the last link, without a hint, or on a builder already past the
 /// estimate. Content-preserving — only the capacity changes — and it allocates
 /// on the Rust heap only, never on the VM heap.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn chain_reseat(js: &mut crate::heap::JsStr, cap: usize, last: bool) {
     if last || cap == 0 || js.as_bytes().len() >= cap {
@@ -11778,7 +11778,7 @@ fn chain_reseat(js: &mut crate::heap::JsStr, cap: usize, last: bool) {
 /// a builder that outgrew its estimate (`len * 2 > cap`) untouched. The move
 /// mirrors the reseat: a fresh exactly-sized buffer, the same bytes, Rust
 /// heap only. One small copy per completed chain, once.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn chain_trim(js: &mut crate::heap::JsStr, cap: usize) {
     let len = js.as_bytes().len();
@@ -11831,8 +11831,8 @@ fn chain_trim(js: &mut crate::heap::JsStr, cap: usize) {
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_concat_chain_fast(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_concat_chain_fast(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -12017,8 +12017,8 @@ pub(crate) extern "win64" fn jit_concat_chain_fast(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_concat_chain_suffix_fast(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_concat_chain_suffix_fast(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -12084,8 +12084,8 @@ pub(crate) extern "win64" fn jit_concat_chain_suffix_fast(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_append(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_append(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -12102,13 +12102,13 @@ pub(crate) extern "win64" fn jit_str_append(
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 /// `ZIPP_ICSTATS=1` — what a native SHAPE-keyed inline-cache way would be worth,
 /// measured before one is emitted.
 ///
 /// Every count here is taken inside the miss helper for a site that still HAS
 /// its identity probe, so it is one native property access that already paid
-/// eight failed 64-byte-strided compares and an `extern "win64"` call. Adaptive
+/// eight failed 64-byte-strided compares and an `extern "efiapi"` call. Adaptive
 /// direct-miss calls are excluded: they paid the helper call but no IC miss.
 /// `shape_known` is the subset where `jit_shape_slot`
 /// already knew the slot from the receiver's LAYOUT — exactly the accesses an
@@ -12225,7 +12225,7 @@ mod icstats {
 ///
 /// ABI: rcx=vm, rdx=caller window, r8=&args[0..argc],
 /// r9=(func_id<<32)|ip.
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 #[inline]
 fn catch_own_method_preflight<F>(preflight: F) -> Option<(u64, u64, u64)>
 where
@@ -12239,8 +12239,8 @@ where
         .flatten()
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_cross_own_method_call(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_cross_own_method_call(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     args: *const u64,
@@ -12265,7 +12265,7 @@ pub(crate) extern "win64" fn jit_cross_own_method_call(
     })
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod own_method_panic_boundary_tests {
     use super::catch_own_method_preflight;
 
@@ -12298,7 +12298,7 @@ mod own_method_panic_boundary_tests {
 /// `packed_fip` last resolved (`callee`), with the guards of the cache way
 /// that served it (`Vm::ic_class_method_guards`). An empty way's
 /// `packed_fip` is `u64::MAX`, which no site packs to.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) struct MethodMemo {
     pub(crate) packed_fip: u64,
@@ -12309,7 +12309,7 @@ pub(crate) struct MethodMemo {
     pub(crate) callee: u64,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl Default for MethodMemo {
     fn default() -> Self {
         MethodMemo {
@@ -12324,11 +12324,11 @@ impl Default for MethodMemo {
 }
 
 /// Ways of `Vm::jit_method_memo` (32 bytes each, allocated at the first fill).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const METHOD_MEMO_WAYS: usize = 512;
 
 /// The way of `Vm::jit_method_memo` that holds the site `packed_fip`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 pub(crate) fn method_memo_way(packed_fip: u64) -> usize {
     (packed_fip.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize & (METHOD_MEMO_WAYS - 1)
@@ -12337,7 +12337,7 @@ pub(crate) fn method_memo_way(packed_fip: u64) -> usize {
 env_off_switch! {
     /// `ZIPP_NO_METHOD_MEMO=1` resolves every class-method lane lookup through
     /// the interpreter's method cache again (`Vm::jit_method_callee_impl`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn method_memo_enabled() = "ZIPP_NO_METHOD_MEMO"
 }
@@ -12346,8 +12346,8 @@ env_off_switch! {
 /// reaches for its receiver, resolved and not called
 /// (`Vm::jit_method_callee_impl`). ABI: rcx=vm, rdx=receiver bits,
 /// r8=(func_id<<32)|ip. Callee bits, or `SELF_CALL_DEOPT` before any effect.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_method_callee(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_method_callee(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     packed_fip: u64,
@@ -12362,8 +12362,8 @@ pub(crate) extern "win64" fn jit_method_callee(
 /// reads for its receiver, resolved and not called
 /// (`Vm::jit_getter_callee_impl`). ABI: rcx=vm, rdx=receiver bits,
 /// r8=(func_id<<32)|ip. Getter bits, or `SELF_CALL_DEOPT` before any effect.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_getter_callee(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_getter_callee(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     packed_fip: u64,
@@ -12374,8 +12374,8 @@ pub(crate) extern "win64" fn jit_getter_callee(
     vm.jit_getter_callee_impl(recv_bits, packed_fip)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_cross_method_call(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_cross_method_call(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     args: *const u64,
@@ -12387,10 +12387,10 @@ pub(crate) extern "win64" fn jit_cross_method_call(
     })
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub use icstats::dump as ic_stats;
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn icstats_enabled() -> bool {
     icstats::enabled()
@@ -12410,7 +12410,7 @@ pub(crate) fn icstats_enabled() -> bool {
 /// `ZIPP_NO_CROSSCALL2=1`, or wide-only
 /// `ZIPP_NO_CROSSCALL_WIDE_MASK=1`). Off, one relaxed atomic load on a path
 /// that already made an FFI helper call.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) mod crossstats {
     use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -12501,16 +12501,16 @@ pub(crate) mod crossstats {
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub use crossstats::dump as cross_fill_stats;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub use crossstats::dump_declines as cross_decline_stats;
 
 /// `ZIPP_ICSTATS=1` — universal Tier-C activation-root mechanism counter.
 /// It proves that a nested Tier-C activation suspended a frame-free caller that
 /// has no interpreter Frame of its own. Ordinary top-level cross calls never
 /// touch its latch.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) mod activationrootstats {
     use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -12560,7 +12560,7 @@ pub(crate) mod activationrootstats {
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub use activationrootstats::dump as tierc_activation_root_stats;
 
 /// `ZIPP_ICSTATS=1` — chain-link fast-helper counters: `fast_int`/`fast_str`
@@ -12570,7 +12570,7 @@ pub use activationrootstats::dump as tierc_activation_root_stats;
 /// fell to the full pairwise `+`; `reseat`/`trim` count the capacity-hint buffer
 /// moves at a chain's first and last link. Off, one relaxed atomic load on a
 /// path that already made an FFI helper call.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) mod chainstats {
     use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -12802,38 +12802,38 @@ pub use computedcallstats::dump as computed_call_stats;
 /// every counter is zero. Present in every configuration so that the public
 /// `zipp_vm::ic_stats` and the CLI's `ZIPP_ICSTATS` reporting do not have to
 /// know which tiers this build was compiled with.
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(jit_native))]
 pub fn ic_stats() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
     (0, 0, 0, 0, 0, 0, 0, 0, 0)
 }
 
 /// Without the JIT there are no cross-call windows to fill (same contract as
 /// the `ic_stats` stub above).
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(jit_native))]
 pub fn cross_fill_stats() -> (u64, u64) {
     (0, 0)
 }
 
 /// Without the JIT there are no cross-call declines either.
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(jit_native))]
 pub fn cross_decline_stats() -> [u64; 8] {
     [0; 8]
 }
 
 /// Without x86-64 Tier C there are no suspended frame-free activation roots.
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(jit_native))]
 pub fn tierc_activation_root_stats() -> u64 {
     0
 }
 
 /// Without the x86-64 JIT there is no emitted pinned-Array absent lane.
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(jit_native))]
 pub fn hasprop_pin_absent_stats() -> u64 {
     0
 }
 
 /// Without the JIT there is no fused computed-write helper to classify.
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(jit_native))]
 pub fn concat_set_stats() -> (u64, u64, u64) {
     (0, 0, 0)
 }
@@ -12843,7 +12843,7 @@ env_off_switch! {
     /// directly from its live global slot. The escape hatch is intentionally
     /// default-on: setting `ZIPP_NO_JIT_MODULE_NS_GET` restores the interpreter
     /// replay used before this optimization.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn jit_module_ns_get_enabled() = "ZIPP_NO_JIT_MODULE_NS_GET"
 }
@@ -12851,7 +12851,7 @@ env_off_switch! {
 /// Ask the adaptive direct-miss gate after a LIVE shape-memo hit. Building the
 /// sibling-site set is a one-shot cold cost: active, metered, below-threshold
 /// and capped sites return before allocating it.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn jit_direct_miss_gate(vm: &mut Vm, site_idx: u32) -> crate::codegen::DirectMissGate {
     if vm.jit.direct_miss_active(site_idx) {
@@ -12870,7 +12870,7 @@ fn jit_direct_miss_gate(vm: &mut Vm, site_idx: u32) -> crate::codegen::DirectMis
 /// Remember that `site_idx`'s miss on a receiver of layout `shape` resolved
 /// to an accessor, once the site's ways thrash (a site that does not keeps
 /// its identity accessor ways, which its probe serves without this helper).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn jit_acc_route_note(vm: &mut Vm, site_idx: u32, shape: u32) {
     if shape != crate::shape::DICT
@@ -12885,25 +12885,25 @@ fn jit_acc_route_note(vm: &mut Vm, site_idx: u32, shape: u32) {
 env_off_switch! {
     /// `ZIPP_NO_ACC_ROUTE=1`: a thrashing accessor site's misses walk the
     /// receiver every time (no `jit_acc_route` memo).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_acc_route_enabled() = "ZIPP_NO_ACC_ROUTE"
 }
 
 env_off_switch! {
     /// Skip the routing hint for a built-in subclass getter.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn jit_subclass_acc_route_enabled() = "ZIPP_NO_SUBCLASS_ACC_ROUTE"
 }
 
 /// Read-only `'static` slot holding `Value::UNDEFINED.bits()`, used as the
 /// `vals_ptr` target of identity/chain `IcEntry` ways that cache proved-absent
 /// `GetProp` reads (`o.missing === undefined`) without entering `jit_get_prop_miss`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 static UNDEFINED_BITS_SLOT: u64 = Value::UNDEFINED.bits();
 
 /// Whether `key` is a plain non-exotic property name eligible for writable
 /// inline overwrite via `mega_set_prop_stub`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 pub(crate) fn is_plain_set_key(key: &str) -> bool {
     key != "__proto__"
@@ -12916,7 +12916,7 @@ pub(crate) fn is_plain_set_key(key: &str) -> bool {
 }
 
 /// 2-way bucket base index into `Vm::coll_lookup_memo` (2048 buckets × 2 ways = 4096 slots).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn coll_lookup_memo_bucket(coll_op: u32, key_a: u64) -> usize {
     let k = (key_a as u32) ^ ((key_a >> 32) as u32);
@@ -12926,7 +12926,7 @@ fn coll_lookup_memo_bucket(coll_op: u32, key_a: u64) -> usize {
 
 /// Record a proved `Map.get`/`Map.has`/`Set.has` lookup into the 2-way MRU
 /// `Vm::coll_lookup_memo`, guarded by `Heap::version_of(coll_idx)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn coll_lookup_memo_put(
     vm: &mut Vm,
@@ -12959,7 +12959,7 @@ fn coll_lookup_memo_put(
 }
 
 /// Direct-mapped slot index into `Vm::es5_proto_memo` (4096 slots).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn es5_proto_memo_slot(first_proto: u32, key_id: u32) -> usize {
     let h = first_proto.wrapping_mul(0x9E37_79B1) ^ key_id.wrapping_mul(0xC2B2_AE35);
@@ -12968,7 +12968,7 @@ fn es5_proto_memo_slot(first_proto: u32, key_id: u32) -> usize {
 
 /// Probe `Vm::es5_proto_memo` for a proved-absent or inherited DATA property
 /// along an ES5 prototype chain starting at `first_proto`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn es5_proto_memo_get(vm: &Vm, first_proto: u32, key_id: u32) -> Option<u64> {
     if vm.es5_proto_memo.is_empty() {
@@ -12997,7 +12997,7 @@ fn es5_proto_memo_get(vm: &Vm, first_proto: u32, key_id: u32) -> Option<u64> {
 /// Guard every prototype hop in `chain_hops` and store the resolved ES5
 /// prototype-chain lookup (`slot == u32::MAX` for proved absence, else live
 /// holder `vals_ptr` + `slot`) into `Vm::es5_proto_memo`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn es5_proto_memo_put(
     vm: &mut Vm,
@@ -13021,7 +13021,7 @@ pub(crate) fn es5_proto_memo_put(
 /// getter up again in the interpreter's cache and called it from there. The
 /// megamorphic stub now finds the getter by the receiver's shape and its
 /// first prototype, and the site calls it natively, as it calls a class's.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn es5_proto_memo_put_getter(
     vm: &mut Vm,
@@ -13034,7 +13034,7 @@ pub(crate) fn es5_proto_memo_put_getter(
     es5_proto_memo_put_kind(vm, first_proto, key_id, chain_hops, vals_ptr, slot, true);
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn es5_proto_memo_put_kind(
     vm: &mut Vm,
@@ -13070,7 +13070,7 @@ fn es5_proto_memo_put_kind(
 }
 
 /// Direct-mapped slot index into `Vm::dict_prop_memo` (1024 compact / 4096 legacy).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn dict_prop_memo_slot(idx: u32, key_id: u32) -> usize {
     let h = idx.wrapping_mul(0x9E37_79B1) ^ key_id.wrapping_mul(0xC2B2_AE35);
@@ -13083,7 +13083,7 @@ fn dict_prop_memo_slot(idx: u32, key_id: u32) -> usize {
 
 /// Probe `Vm::dict_prop_memo` for an own DATA property on dictionary-mode
 /// object `idx`, guarded by `Heap::version_of(idx)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn dict_prop_memo_get(vm: &Vm, idx: u32, key_id: u32) -> Option<u64> {
     if vm.dict_prop_memo.is_empty() {
@@ -13106,7 +13106,7 @@ fn dict_prop_memo_get(vm: &Vm, idx: u32, key_id: u32) -> Option<u64> {
 
 /// Store an own DATA slot of a verified dictionary-mode object (`ic_obj_ok`,
 /// `!class_proto`, non-accessor) into `Vm::dict_prop_memo`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn dict_prop_memo_put(
     vm: &mut Vm,
@@ -13138,7 +13138,7 @@ pub(crate) fn dict_prop_memo_put(
 }
 
 /// 2-way bucket base index into `Vm::shape_prop_memo` (2048 compact / 8192 legacy buckets).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn shape_prop_memo_bucket(shape: u32, key_id: u32) -> usize {
     // Match the native read and write probes. Mix the key while the
@@ -13156,7 +13156,7 @@ fn shape_prop_memo_bucket(shape: u32, key_id: u32) -> usize {
 /// into its 2-way MRU bucket for inline x86-64 `mega_get_prop_stub` /
 /// `mega_set_prop_stub` hits (own data slot, `SHAPE_PROP_ABSENT`,
 /// `SHAPE_PROP_ES5_PROTO`, or `SHAPE_PROP_CLASS_MISS`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn shape_prop_memo_put(vm: &mut Vm, shape: u32, key_id: u32, slot: u32, writable: bool) {
     if shape == crate::shape::DICT {
@@ -13190,7 +13190,7 @@ fn shape_prop_memo_put(vm: &mut Vm, shape: u32, key_id: u32, slot: u32, writable
 
 /// Probe `Vm::shape_prop_memo` (2-way) to check whether `(shape, key_id)` is
 /// known to be `SHAPE_PROP_CLASS_MISS` (receiver's own shape does not own key).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 pub(crate) fn shape_prop_memo_is_class_miss(vm: &Vm, shape: u32, key_id: u32) -> bool {
     if shape == crate::shape::DICT || vm.shape_prop_memo.is_empty() {
@@ -13207,11 +13207,11 @@ pub(crate) fn shape_prop_memo_is_class_miss(vm: &Vm, shape: u32, key_id: u32) ->
 
 /// Sentinel stored in `ClassPropMemo::check_chain` for cached `Walked::ClassGetter`
 /// entries (`0` = method, `1` = absent with chain_epoch check, `2` = getter fn).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const CLASS_PROP_GETTER: u32 = 2;
 
 /// 2-way bucket base index into `Vm::class_prop_memo` (1024 compact / 4096 legacy buckets).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn class_prop_memo_bucket(class_id: u32, key_id: u32) -> usize {
     let h = class_id.wrapping_mul(0x9E37_79B1) ^ key_id.wrapping_mul(0xC2B2_AE35);
@@ -13224,7 +13224,7 @@ fn class_prop_memo_bucket(class_id: u32, key_id: u32) -> usize {
 
 /// Probe `Vm::class_prop_memo` (2-way) for a class method or proved-absent property
 /// keyed by `(class_id, key_id)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn class_prop_memo_get(vm: &Vm, class_id: u32, key_id: u32) -> Option<u64> {
     if vm.class_prop_memo.is_empty() {
@@ -13248,7 +13248,7 @@ fn class_prop_memo_get(vm: &Vm, class_id: u32, key_id: u32) -> Option<u64> {
 
 /// Probe `Vm::class_prop_memo` (2-way) for a cached `Walked::ClassGetter` keyed by
 /// `(class_id, key_id)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 pub(crate) fn class_prop_memo_get_getter(vm: &Vm, class_id: u32, key_id: u32) -> Option<u64> {
     if vm.class_prop_memo.is_empty() {
@@ -13271,7 +13271,7 @@ pub(crate) fn class_prop_memo_get_getter(vm: &Vm, class_id: u32, key_id: u32) ->
 }
 
 /// Insert `entry` into the 2-way MRU bucket for `(class_id, key_id)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn class_prop_memo_insert(vm: &mut Vm, entry: crate::vm::ClassPropMemo) {
     if vm.class_prop_memo.is_empty() {
@@ -13298,7 +13298,7 @@ fn class_prop_memo_insert(vm: &mut Vm, entry: crate::vm::ClassPropMemo) {
 /// `(recv_shape, key_id)` as `SHAPE_PROP_CLASS_MISS` in `shape_prop_memo`.
 /// When `hops` is non-empty (getter resolved on a `proto_dirty` live prototype
 /// chain), every hop is marked with `guard_version` and `chain_epoch` is stored.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn class_prop_memo_put_getter_hops(
     vm: &mut Vm,
@@ -13333,7 +13333,7 @@ pub(crate) fn class_prop_memo_put_getter_hops(
     );
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn class_prop_memo_put_getter(
     vm: &mut Vm,
@@ -13347,7 +13347,7 @@ pub(crate) fn class_prop_memo_put_getter(
 
 /// Record a canonical `(class_id, key_id) -> value_bits` entry into
 /// `Vm::class_prop_memo` (guarding every prototype hop in `hops` for `ClassMiss`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn class_prop_memo_put(
     vm: &mut Vm,
@@ -13384,7 +13384,7 @@ fn class_prop_memo_put(
 /// store what was stored the call before. A method the emitted lanes do not
 /// take (`acc.add(v)`, whose name gives the site a built-in's lane) paid it
 /// each time: half of a 40 ns call.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn mega_method_memo_is_warm(vm: &mut Vm, recv: Value, func_id: u32, name: u32) -> bool {
     if !recv.is_heap() {
@@ -13434,7 +13434,7 @@ pub(crate) fn mega_method_memo_is_warm(vm: &mut Vm, recv: Value, func_id: u32, n
 /// receiver/key so subsequent polymorphic/megamorphic method calls resolve
 /// inline via `mega_prop_full(r8d = -1)` + `cross3_dyn_stub` without Rust FFI.
 /// Returns `Some(callee)` when resolved to a plain user `Func`/`Closure`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn warm_mega_method_memo(
     vm: &mut Vm,
@@ -13642,7 +13642,7 @@ pub(crate) fn warm_mega_method_memo(
 /// zero FFI. Returns `SELF_CALL_DEOPT` on getters, Proxies, private keys,
 /// deferred namespaces, or non-heap receivers so the caller deopts cleanly to
 /// `call_fs` without executing any user code or mutating JS state.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 /// Harvest an observed `(shape, slot)` pair on a Tier O `GetPropShape` /
 /// `GetPropPoly` / `InlineMegaGetProp` cold `<stub:mega_prop>` hit so both
 /// top-level and inlined polymorphic reads self-upgrade to `Op::GetPropPoly`
@@ -13650,11 +13650,11 @@ pub(crate) fn warm_mega_method_memo(
 /// never allocates JS objects, triggers GC, or runs user JS.
 /// Bit 31 of `target_ip` in `jit_opt_poly_harvest` marks a `SetProp` site
 /// (only writable own-data slots are harvested; absent slots are never recorded).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const POLY_HARVEST_SET_BIT: u32 = 1 << 31;
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_opt_poly_harvest(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_opt_poly_harvest(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     packed_fids: u64,
@@ -13744,8 +13744,8 @@ pub(crate) extern "win64" fn jit_opt_poly_harvest(
 /// sharing `Vm::opt_harvest_budget` / `opt_poly_replan` so 1-way or unseeded
 /// `KeyedGetPlan` sites (`this[NEXT]`, `node[END]`) self-upgrade to inline
 /// multi-way shape dispatch without trapping in `<stub:keyed_get_pure>`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_opt_keyed_get_harvest(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_opt_keyed_get_harvest(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     key_bits: u64,
@@ -13783,8 +13783,8 @@ pub(crate) extern "win64" fn jit_opt_keyed_get_harvest(
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_inline_mega_get_prop(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_inline_mega_get_prop(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     packed: u64,
@@ -13799,7 +13799,7 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
     res
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn inline_mega_get_prop_inner(vm: &mut Vm, obj_bits: u64, packed: u64) -> (u64, bool) {
     let obj = Value::from_bits(obj_bits);
@@ -14352,8 +14352,8 @@ fn inline_mega_get_prop_inner(vm: &mut Vm, obj_bits: u64, packed: u64) -> (u64, 
 /// flat ASCII string into `upvals_mirror`/`this_mirror` so future calls hit the
 /// inline SWAR / flat-ASCII path, and returns `obj_bits` unchanged whenever the
 /// ASCII string needs no case conversion. Returns `SELF_CALL_DEOPT` otherwise.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_str_case_pure_pin(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_case_pure_pin(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     upper: u32,
@@ -14442,7 +14442,7 @@ pub(crate) extern "win64" fn jit_str_case_pure_pin(
 /// sites (`node.leadingComments`, `node.extra`, `node.decorators`, ...) to
 /// shape-way mode. Returns `Value::UNDEFINED.bits()`, or `SELF_CALL_DEOPT` when
 /// the direct-miss gate just triggered a one-shot recompile.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn jit_fill_absent_ic(
@@ -14517,7 +14517,7 @@ fn jit_fill_absent_ic(
 }
 
 /// Record a `(site, shape) -> slot` memo entry and its site.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn jit_shape_slot_put(vm: &mut Vm, site_idx: u32, shape: u32, slot: u32) {
     if vm.jit_shape_slot.len() < JIT_SHAPE_SLOT_MAX {
@@ -14541,7 +14541,7 @@ fn jit_shape_slot_put(vm: &mut Vm, site_idx: u32, shape: u32, slot: u32) {
 /// live-slot (`ic_obj_ok`) link, an explicit `null` [[Prototype]] (the
 /// interpreter's `_ => break` still consults `%Object.prototype%` there — left
 /// to it), a too-deep chain, and a foreign-realm String prototype.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn jit_proto_named_get(vm: &Vm, idx: u32, key: &str) -> Option<Value> {
     use super::helpers_numeric::canonical_index_str;
     let start = match vm.heap.get(idx) {
@@ -14659,7 +14659,7 @@ env_off_switch! {
     /// `ZIPP_NO_COLL_METHOD_WAY=1` stops the property miss helper filling an
     /// inline-cache way for a Map / Set method read, so every such read takes the
     /// helper again — the same-binary A/B for that fill.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn coll_method_way_enabled() = "ZIPP_NO_COLL_METHOD_WAY"
 }
@@ -14682,7 +14682,7 @@ env_off_switch! {
 /// observed. Called only with `collection_intrinsic_bits` proven: no own
 /// shadow, the receiver's [[Prototype]] is this realm's intrinsic prototype,
 /// and the slot is a data property.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn jit_fill_collection_method_way(
     vm: &mut Vm,
     idx: u32,
@@ -14731,7 +14731,7 @@ fn jit_fill_collection_method_way(
 /// prototype's version (a key add, delete or redefinition, `setPrototypeOf`),
 /// and the slot's value re-read on every hit. `dataview-binary`'s encoder read
 /// ten setters per record through the miss helper.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn jit_fill_view_method_way(vm: &mut Vm, idx: u32, obj_bits: u64, key: &str, site_idx: u32) {
     if !coll_method_way_enabled() || vm.jit.direct_miss_active(site_idx) {
         return;
@@ -14772,8 +14772,8 @@ fn jit_fill_view_method_way(vm: &mut Vm, idx: u32, obj_bits: u64, key: &str, sit
 /// shift) answer `SELF_CALL_DEOPT`: the op bails to the interpreter, which
 /// redoes it, as it did for every one of these before. The op code is
 /// `BitwiseOp`'s order (And, Or, Xor, Shl, Shr, Ushr).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_bitwise_slow(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_bitwise_slow(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -14809,8 +14809,8 @@ pub(crate) extern "win64" fn jit_bitwise_slow(
 /// self-recursion, a dead or absent region, a refused entry), and the body
 /// takes its plain yield bail. The emitter admits only call-free loops
 /// (`yield_entry_exits`), so the region needs no interpreter frame.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_tierc_run_region(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_tierc_run_region(
     vm: *mut core::ffi::c_void,
     regs_ptr: *const u64,
     head: u32,
@@ -14847,8 +14847,8 @@ pub(crate) extern "win64" fn jit_tierc_run_region(
 /// throw). Updates `note_region_resume` (which flips `direct_ok` to 0 while
 /// `deopts > 0`, routing subsequent entries through `jit_tierc_run_region` so
 /// clean exits decay `deopts`, or evicts the region past `OSR_DEOPT_LIMIT`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_tierc_region_bail(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_tierc_region_bail(
     vm: *mut core::ffi::c_void,
     head: u32,
     func_id: u32,
@@ -14877,8 +14877,8 @@ pub(crate) extern "win64" fn jit_tierc_region_bail(
 /// did nothing: not a pristine main-realm DataView, an argument needing a
 /// coercion, or an error to throw (raised before any write), so the general
 /// method route redoes the call and reports it.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_dv_method_call(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_dv_method_call(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     args: *const u64,
@@ -14921,8 +14921,8 @@ pub(crate) extern "win64" fn jit_dv_method_call(
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_get_prop_miss(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_get_prop_miss(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     site_and_key: u64,
@@ -16171,7 +16171,7 @@ pub(crate) extern "win64" fn jit_get_prop_miss(
 
 /// Ceiling on the `(site, shape) -> slot` memo. Pure memo, so overflowing it
 /// only costs the key scan it was avoiding.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const JIT_SHAPE_SLOT_MAX: usize = 1 << 16;
 
 /// One way of `Vm::jit_leaf_reads`: an inlined leaf body's `GetProp` with
@@ -16179,7 +16179,7 @@ const JIT_SHAPE_SLOT_MAX: usize = 1 << 16;
 /// data property in `slot` of a receiver of hidden shape `shape`. An empty
 /// way's `packed` is `u64::MAX`, which no key packs to (a function id and a
 /// string index both below `u32::MAX`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) struct LeafRead {
     packed: u64,
@@ -16187,7 +16187,7 @@ pub(crate) struct LeafRead {
     slot: u32,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl Default for LeafRead {
     fn default() -> Self {
         LeafRead {
@@ -16199,11 +16199,11 @@ impl Default for LeafRead {
 }
 
 /// Ways of `Vm::jit_leaf_reads` (16 bytes each, allocated at the first fill).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const LEAF_READ_WAYS: usize = 1024;
 
 /// The way of `Vm::jit_leaf_reads` that holds the key `packed`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn leaf_read_way(packed: u64) -> usize {
     (packed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize & (LEAF_READ_WAYS - 1)
@@ -16212,7 +16212,7 @@ fn leaf_read_way(packed: u64) -> usize {
 env_off_switch! {
     /// `ZIPP_NO_LEAF_READ_MEMO=1` resolves every inlined leaf body's property
     /// read by its key again (`jit_get_prop_leaf`), as before the memo.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn leaf_read_memo_enabled() = "ZIPP_NO_LEAF_READ_MEMO"
 }
@@ -16244,8 +16244,8 @@ env_off_switch! {
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_get_prop_leaf(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_get_prop_leaf(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     packed: u64,
@@ -16575,8 +16575,8 @@ pub(crate) extern "win64" fn jit_get_prop_leaf(
 /// majority). Runs the ordinary value-grain barrier; infallible by design —
 /// the store is already committed, so nothing here may deopt. The gcoracle
 /// accounting is skipped exactly as identity-way IC-HIT stores skip it.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_shape_set_barrier(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_shape_set_barrier(
     vm: *mut core::ffi::c_void,
     holder_idx: u32,
     val_bits: u64,
@@ -16595,11 +16595,11 @@ pub(crate) extern "win64" fn jit_shape_set_barrier(
 const ADD_WAY_HOPS: usize = 16;
 
 /// Direct-mapped polymorphic property-append memo size (`Vm::jit_add_memo`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const JIT_ADD_MEMO_SLOTS: usize = 4096;
 
 /// Sites an add way is kept for; past it a site takes the miss path as before.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const ADD_WAY_SITES_MAX: usize = 1 << 20;
 
 /// One JIT `GetProp` site's last class-method read (`Vm::jit_class_reads`):
@@ -16609,7 +16609,7 @@ const ADD_WAY_SITES_MAX: usize = 1 << 20;
 /// The guards are the interpreter's `ClassMethod` hit's: the shape proves
 /// the receiver still owns no such key, the version and epoch that the
 /// member tables still describe the chain.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ClassRead {
     func: u32,
@@ -16631,7 +16631,7 @@ pub(crate) struct ClassRead {
 /// Fast hot-mirror / identity-version check for a class instance's cached
 /// method or proved-absent read (`Walked::ClassMethod` / `Walked::ClassMiss`),
 /// avoiding `Box<ObjMap>` dereferences and 12-level class inheritance walks.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn jit_class_read_hit_mirror(
     vm: &Vm,
@@ -16670,7 +16670,7 @@ fn jit_class_read_hit_mirror(
 
 /// The method/absent-read a site's memo names for the class instance `idx`, if
 /// every guard still holds (fallback when mirror was stale/invalidated).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn jit_class_read_hit(vm: &Vm, idx: u32, site_idx: u32, func: u32, name: u32) -> Option<u64> {
     let m = vm.jit_class_reads.get(site_idx as usize)?;
@@ -16705,7 +16705,7 @@ fn jit_class_read_hit(vm: &Vm, idx: u32, site_idx: u32, func: u32, name: u32) ->
 /// chain (`Walked::ClassMethod`) or a proved-absent key (`Walked::ClassMiss`)
 /// is answered directly and memoised for both shaped and DICT class instances;
 /// getters and exotic chains still route to the interpreter-IC slow helper.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn jit_class_read_fill(vm: &mut Vm, obj: Value, key: &str, site_idx: u32, func: u32, name: u32) -> u64 {
     let idx = obj.heap_index();
     let (class, recv_shape) = match vm.heap.get(idx) {
@@ -16933,7 +16933,7 @@ fn jit_class_read_fill(vm: &mut Vm, obj: Value, key: &str, site_idx: u32, func: 
 env_off_switch! {
     /// `ZIPP_NO_CLASS_READ_MEMO=1` sends every class-method read in compiled
     /// code through the interpreter-IC slow helper, as before the memo.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn class_read_memo_enabled() = "ZIPP_NO_CLASS_READ_MEMO"
 }
@@ -16952,7 +16952,7 @@ env_off_switch! {
 /// a key is added to it or redefined, when its own [[Prototype]] is replaced,
 /// and when its slot is freed, which is what the interpreter's chain caches
 /// and the JIT's hop ways already rely on.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AddWay {
     pub(crate) func: u32,
@@ -16982,7 +16982,7 @@ pub(crate) struct AddWay {
 /// (`Node`, `Element`, `HTMLElement`) both inline in `emit_mega_set_prop_stub`
 /// (when `plan_bits != 0`) and in `jit_add_way_hit` without thrashing 1-way
 /// `jit_add_ways`. 64 bytes (one cache line, `shl rax, 6`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AddMemoEntry {
@@ -16999,7 +16999,7 @@ pub(crate) struct AddMemoEntry {
     pub(crate) _pad: [u8; 23],
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn add_memo_slot(before: u32, owner: u32, key_id: u32) -> usize {
     let h = before.wrapping_mul(0x9E37_79B1)
@@ -17008,7 +17008,7 @@ fn add_memo_slot(before: u32, owner: u32, key_id: u32) -> usize {
     (h.wrapping_mul(0x27D4_EB2F) >> 20) as usize & (JIT_ADD_MEMO_SLOTS - 1)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn inline_add_plan_info(vm: &Vm, before: u32, after: u32, planned: bool) -> (u32, u64) {
     if !planned || !crate::bytecode::plan_borrow_enabled() {
@@ -17027,7 +17027,7 @@ fn inline_add_plan_info(vm: &Vm, before: u32, after: u32, planned: bool) -> (u32
     ((n - 1) as u32, crate::bytecode::PlanHandle::borrowed_bits(plan))
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn jit_add_memo_put(vm: &mut Vm, key_id: u32, w: &AddWay) {
     if key_id == 0 || w.before == crate::shape::DICT || w.after == crate::shape::DICT {
@@ -17058,22 +17058,22 @@ fn jit_add_memo_put(vm: &mut Vm, key_id: u32, w: &AddWay) {
 
 /// Sets of `Vm::add_run_memo`, two entries each (the emitted probe shifts by
 /// these: `Emit::emit_add_run`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const ADD_RUN_SETS: usize = 2048;
 /// Proof calls a site may make with nothing proved before it is given up,
 /// and the calls it may make in all: what bounds a run that is never an
 /// append (an overwrite among its stores), a class whose every instance has
 /// a [[Prototype]] of its own, and a set whose entries evict each other.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const ADD_RUN_BARREN_CALLS: u32 = 32;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const ADD_RUN_MAX_CALLS: u32 = 8192;
 
 /// One proof of a fused run of appends (`Op::AddRun`), or the note that it
 /// was not proved (`plan_bits` 0), for a site and a receiver's hot-mirror
 /// word (its shape before the run and its class). 64 bytes: the emitted
 /// probe reads these offsets.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AddRunEntry {
@@ -17096,7 +17096,7 @@ pub(crate) struct AddRunEntry {
     pub(crate) _pad: [u8; 19],
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = {
     assert!(core::mem::size_of::<AddRunEntry>() == 64);
     assert!(core::mem::offset_of!(AddRunEntry, site) == 0);
@@ -17112,14 +17112,14 @@ const _: () = {
 };
 
 /// A site's share of its set's hash.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 pub(crate) fn add_run_salt(site: u64) -> u32 {
     ((site >> 4) as u32).wrapping_mul(0xC2B2_AE35)
 }
 
 /// The set of a site and a mirror word, as the emitted probe computes it.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn add_run_set(site: u64, mirror: u64) -> usize {
     let h = (mirror as u32).wrapping_mul(0x9E37_79B1)
@@ -17143,7 +17143,7 @@ fn add_run_set(site: u64, mirror: u64) -> usize {
 /// the chain epoch's watch as the paths put them), and the shape after it
 /// has a key list an object may borrow, with the value's slot where the
 /// run puts it (`inline_add_plan_info`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn add_run_proof(
     vm: &mut Vm,
     idx: u32,
@@ -17219,8 +17219,8 @@ fn add_run_proof(
 /// # Safety
 /// `vm` is a valid `*mut Vm` with no conflicting borrow, and `site` the
 /// address of an `AddRunSite` (leaked by the body that passes it).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_add_run_prove(vm: *mut core::ffi::c_void, obj_bits: u64, site: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_add_run_prove(vm: *mut core::ffi::c_void, obj_bits: u64, site: u64) -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
     // SAFETY: as documented.
     let vm = unsafe { &mut *(vm as *mut Vm) };
@@ -17416,14 +17416,14 @@ fn sym_add_memo_put(
     }
     if vm.sym_add_memo.is_empty() {
         vm.sym_add_memo = vec![SymAddMemoEntry::default(); SYM_ADD_MEMO_SLOTS];
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             vm.sym_add_memo_raw = vm.sym_add_memo.as_ptr() as usize;
         }
     }
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     let (slot, plan_bits) = inline_add_plan_info(vm, before, after, planned);
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(jit_native))]
     let (slot, plan_bits) = (0u32, 0u64);
     let idx = sym_add_memo_slot(before, class, kidx);
     vm.sym_add_memo[idx] = SymAddMemoEntry {
@@ -17751,7 +17751,7 @@ pub(crate) fn shape_key_plan(vm: &mut Vm, shape: u32) -> Option<crate::bytecode:
 /// path), no member table on it declares `key`, and the ordinary chain from
 /// where the tables end holds no setter and no read-only `key`. Fills `w`'s
 /// class fields and hops.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn class_add_proof(vm: &Vm, idx: u32, class: u32, key: &str, w: &mut AddWay) -> bool {
     let mut hops = [(0u32, 0u32); ADD_WAY_HOPS];
     let Some(n) = vm.class_add_chain(idx, class, key, &mut hops) else {
@@ -17770,7 +17770,7 @@ fn class_add_proof(vm: &Vm, idx: u32, class: u32, key: &str, w: &mut AddWay) -> 
 
 /// The receiver's [[Prototype]] the way the store miss walk reads it:
 /// `proto_of`, else `%Object.prototype%`, as a heap index or `u32::MAX`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn add_way_proto(vm: &Vm, idx: u32) -> u32 {
     match vm.proto_of.get(&idx) {
@@ -17784,7 +17784,7 @@ fn add_way_proto(vm: &Vm, idx: u32) -> u32 {
 /// Serve a `SetProp` miss from the site's 1-way `jit_add_ways` or the shared
 /// 4096-entry polymorphic `jit_add_memo`: append the value at the transition
 /// proved earlier, or return false having changed nothing.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn jit_add_way_hit(
     vm: &mut Vm,
@@ -17915,8 +17915,8 @@ fn jit_add_way_hit(
     true
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_set_prop_miss(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_set_prop_miss(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     val_bits: u64,
@@ -18128,7 +18128,7 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
     )
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -18517,8 +18517,8 @@ fn jit_set_prop_miss_cold(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_heap_versions_base(vm: *mut core::ffi::c_void) -> *const u32 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_heap_versions_base(vm: *mut core::ffi::c_void) -> *const u32 {
     let vm = unsafe { &*(vm as *const Vm) };
     vm.heap.versions_ptr()
 }
@@ -18529,8 +18529,8 @@ pub(crate) extern "win64" fn jit_heap_versions_base(vm: *mut core::ffi::c_void) 
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_ic_base(vm: *mut core::ffi::c_void) -> *const core::ffi::c_void {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_ic_base(vm: *mut core::ffi::c_void) -> *const core::ffi::c_void {
     let vm = unsafe { &*(vm as *const Vm) };
     vm.jit.ic_base_ptr() as *const core::ffi::c_void
 }
@@ -18543,8 +18543,8 @@ pub(crate) extern "win64" fn jit_ic_base(vm: *mut core::ffi::c_void) -> *const c
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm` that outlives the region run.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_globals_base(vm: *mut core::ffi::c_void) -> *mut u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_globals_base(vm: *mut core::ffi::c_void) -> *mut u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.globals.as_mut_ptr() as *mut u64
 }
@@ -18562,8 +18562,8 @@ pub(crate) extern "win64" fn jit_globals_base(vm: *mut core::ffi::c_void) -> *mu
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `base_ptr` lies within `vm.regs`' pinned buffer.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regs_fits(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regs_fits(
     vm: *mut core::ffi::c_void,
     base_ptr: *const u64,
     needed: u64,
@@ -18583,8 +18583,8 @@ pub(crate) extern "win64" fn jit_regs_fits(
 /// runs). Returns the result's f64 bits. Delegates to the SHARED `math_unary`,
 /// so JS quirks (Round half-up, Sign ±0, Clz32/Fround) match the interpreter
 /// byte-for-byte.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_math_unary(code: u32, x_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_math_unary(code: u32, x_bits: u64) -> u64 {
     let op: crate::bytecode::MathFn = unsafe { core::mem::transmute(code as u8) };
     crate::vm::helpers_num2::math_unary(op, f64::from_bits(x_bits)).to_bits()
 }
@@ -18595,8 +18595,8 @@ pub(crate) extern "win64" fn jit_math_unary(code: u32, x_bits: u64) -> u64 {
 /// NaN|Inf-exponent → NaN deviation; Atan2; Imul's ToUint32×ToUint32 → i32;
 /// Min/Max NaN-sticky + −0<+0 ordering; Hypot's ±Inf-forces-+Inf). Returns the
 /// result's f64 bits.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_math_two(code: u32, a_bits: u64, b_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_math_two(code: u32, a_bits: u64, b_bits: u64) -> u64 {
     use crate::bytecode::MathFn as M;
     let op: M = unsafe { core::mem::transmute(code as u8) };
     let a = f64::from_bits(a_bits);
@@ -18657,8 +18657,8 @@ pub(crate) extern "win64" fn jit_math_two(code: u32, a_bits: u64, b_bits: u64) -
 /// Win64 helper: `Math.min`, `max` or `hypot` of the `argc` registers at
 /// `args`, at most [`crate::codegen::MATH_MANY_MAX`], which the emitted code
 /// has already checked hold numbers. PURE. Returns the result's f64 bits.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_math_many(code: u32, args: *const u64, argc: u32) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_math_many(code: u32, args: *const u64, argc: u32) -> u64 {
     let op: crate::bytecode::MathFn = unsafe { core::mem::transmute(code as u8) };
     let mut nums = [0f64; crate::codegen::MATH_MANY_MAX as usize];
     let nums = &mut nums[..argc as usize];
@@ -18682,8 +18682,8 @@ pub(crate) extern "win64" fn jit_math_many(code: u32, args: *const u64, argc: u3
 ///
 /// # Safety
 /// `vm` is a valid `*const Vm`; `cell_bits` is a Heap-tagged cell Value.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_cell_get(vm: *mut core::ffi::c_void, cell_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_cell_get(vm: *mut core::ffi::c_void, cell_bits: u64) -> u64 {
     let vm = unsafe { &*(vm as *const Vm) };
     let idx = Value::from_bits(cell_bits).heap_index();
     let v = vm.heap.cell_get(idx);
@@ -18705,8 +18705,8 @@ pub(crate) extern "win64" fn jit_cell_get(vm: *mut core::ffi::c_void, cell_bits:
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_get_index_concat(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_get_index_concat(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     packed: u64,
@@ -18771,8 +18771,8 @@ pub(crate) extern "win64" fn jit_get_index_concat(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `v_bits` is a valid Value rooted in the caller.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_to_concat_key(vm: *mut core::ffi::c_void, v_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_to_concat_key(vm: *mut core::ffi::c_void, v_bits: u64) -> u64 {
     let vm = unsafe { &*(vm as *const Vm) };
     let v = Value::from_bits(v_bits);
     if !v.is_heap() || vm.heap.is_str_like(v.heap_index()) {
@@ -18786,7 +18786,7 @@ env_off_switch! {
     /// `ZIPP_NO_CONCAT_APPEND=1` restores the pre-B86 behaviour: a NEW key at a
     /// JIT'd `obj["name" + i] = v` deopts instead of appending. Exists so the change
     /// is A/B-able with `--ab-env` on ONE binary and bisectable without a rebuild.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn concat_append_enabled() = "ZIPP_NO_CONCAT_APPEND"
 }
@@ -18796,7 +18796,7 @@ env_off_switch! {
 /// `slow` declined before an observable change and used the historical
 /// delegated/deopt path. Off-switch code uses the old helper entry, for which a
 /// new key deliberately counts as `slow` and `add` stays zero.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 mod concatsetstats {
     use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -18848,7 +18848,7 @@ mod concatsetstats {
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub use concatsetstats::dump as concat_set_stats;
 
 /// Historical Win64 entry for a region `SetIndexConcat`. It serves an own data
@@ -18861,8 +18861,8 @@ pub use concatsetstats::dump as concat_set_stats;
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; all bits are valid rooted Values.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_set_index_concat(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_set_index_concat(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     packed: u64,
@@ -18876,8 +18876,8 @@ pub(crate) extern "win64" fn jit_set_index_concat(
 /// or proven-clean new append returns `CONCAT_SET_PURE`; generated code may skip
 /// all pin/snapshot refetches only for that sentinel. A slow case is still the
 /// exact historical delegation and returns zero / `CALL_THREW` / deopt.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_set_index_concat_pure(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_set_index_concat_pure(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     packed: u64,
@@ -18887,7 +18887,7 @@ pub(crate) extern "win64" fn jit_set_index_concat_pure(
     jit_set_index_concat_impl(vm, obj_bits, packed, key_bits, val_bits, true)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline(always)]
 fn jit_set_index_concat_impl(
     vm: *mut core::ffi::c_void,
@@ -19002,8 +19002,8 @@ fn jit_set_index_concat_impl(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; both Values are rooted in the caller's frame.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_delete_index(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_delete_index(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     key_bits: u64,
@@ -19101,8 +19101,8 @@ pub(crate) extern "win64" fn jit_delete_index(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; all bits are valid rooted Values.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_delete_index_concat(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_delete_index_concat(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     packed: u64,
@@ -19132,8 +19132,8 @@ pub(crate) extern "win64" fn jit_delete_index_concat(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_cell_set(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_cell_set(
     vm: *mut core::ffi::c_void,
     cell_bits: u64,
     val_bits: u64,
@@ -19159,8 +19159,8 @@ pub(crate) extern "win64" fn jit_cell_set(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_upval_set(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_upval_set(
     vm: *mut core::ffi::c_void,
     idx: u32,
     val_bits: u64,
@@ -19210,8 +19210,8 @@ pub(crate) extern "win64" fn jit_upval_set(
 ///
 /// # Safety
 /// `vm` is a valid `*const Vm`; the region runs inside a frame with a closure.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_upval_get(vm: *mut core::ffi::c_void, idx: u32) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_upval_get(vm: *mut core::ffi::c_void, idx: u32) -> u64 {
     let vm = unsafe { &*(vm as *const Vm) };
     let cur_closure = match vm.frames.last() {
         Some(f) => f.closure,
@@ -19258,7 +19258,7 @@ pub(crate) extern "win64" fn jit_upval_get(vm: *mut core::ffi::c_void, idx: u32)
 /// dynamic extent. Keeping this resolver distinct from
 /// `jit_upval_get` prevents an interpreter re-entry nested inside Tier C from
 /// accidentally reading the suspended native caller's closure.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl<'p> Vm<'p> {
     /// Install every Tier-C activation's exact root identities. The returned
     /// token restores the complete previous state. A full stack returns `None`
@@ -19379,7 +19379,7 @@ impl<'p> Vm<'p> {
     }
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod tierc_activation_root_tests {
     use super::*;
 
@@ -19497,7 +19497,7 @@ mod tierc_activation_root_tests {
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn jit_tierc_cell(vm: &Vm<'_>, idx: u32) -> Option<u32> {
     // B189 / Sprint 14B: the entry installed the activation's encoded
@@ -19569,8 +19569,8 @@ fn jit_tierc_cell(vm: &Vm<'_>, idx: u32) -> Option<u32> {
 /// # Safety
 /// `vm` is the live VM; `new_base_ptr` points into its pinned register file;
 /// `callee_idx` is the live heap slot the lane's guards validated.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_cross3_enter(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_cross3_enter(
     vm: *mut core::ffi::c_void,
     new_base_ptr: *mut u64,
     reg_count: u32,
@@ -19624,8 +19624,8 @@ pub(crate) extern "win64" fn jit_cross3_enter(
 ///
 /// # Safety
 /// Called exactly once per enter that reported bit 1.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_cross3_unroot(vm: *mut core::ffi::c_void) {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_cross3_unroot(vm: *mut core::ffi::c_void) {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let popped = vm.jit_tierc_activation_stack.pop();
     debug_assert_eq!(
@@ -19643,8 +19643,8 @@ pub(crate) extern "win64" fn jit_cross3_unroot(vm: *mut core::ffi::c_void) {
 ///
 /// # Safety
 /// As [`jit_window_open`]; `new_base_ptr` is the pointer it validated.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_window_close(vm: *mut core::ffi::c_void, new_base_ptr: *mut u64) {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_window_close(vm: *mut core::ffi::c_void, new_base_ptr: *mut u64) {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let nb = (new_base_ptr as usize - vm.regs.as_ptr() as usize) / 8;
     vm.regs.truncate(nb);
@@ -19656,8 +19656,8 @@ pub(crate) extern "win64" fn jit_window_close(vm: *mut core::ffi::c_void, new_ba
 ///
 /// # Safety
 /// `vm` is valid and `ptr[0..len]` holds `len` live tagged `Value` bits.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_alloc_rest_from_ptr(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_alloc_rest_from_ptr(
     vm: *mut core::ffi::c_void,
     ptr: *const u64,
     len: u32,
@@ -19683,8 +19683,8 @@ pub(crate) extern "win64" fn jit_alloc_rest_from_ptr(
 ///
 /// # Safety
 /// `vm` is valid and `win_ptr` points to the current frame's base inside `vm.regs`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_materialize_rest_reg(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_materialize_rest_reg(
     vm: *mut core::ffi::c_void,
     win_ptr: *mut u64,
     rreg: u32,
@@ -19700,7 +19700,7 @@ impl Vm<'_> {
     /// Materialize a packed `(rest_slot << 8) | rest_argc` `TAG_INT` token in
     /// `self.regs[rslot]` into a settled `HeapObj::Array` and store it back.
     /// Idempotent: if `self.regs[rslot]` is already a materialized value, returns it.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn materialize_rest_slot(&mut self, rslot: usize) -> Value {
         let cur = self.regs[rslot];
         if !cur.is_int() {
@@ -19731,8 +19731,8 @@ impl Vm<'_> {
 /// # Safety
 /// Arguments are the emitted lane's own live values (window base it opened,
 /// callee bits its guards validated, caller-staged args pointer).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_cross3_finish(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_cross3_finish(
     vm: *mut core::ffi::c_void,
     new_base_ptr: *mut u64,
     packed: u64,
@@ -19861,8 +19861,8 @@ pub(crate) extern "win64" fn jit_cross3_finish(
 ///
 /// # Safety
 /// `vm` is the live VM whose Tier-C entry installed its exact activation state.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_tierc_upval_get(vm: *mut core::ffi::c_void, idx: u32) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_tierc_upval_get(vm: *mut core::ffi::c_void, idx: u32) -> u64 {
     let vm = unsafe { &*(vm as *const Vm) };
     let cl = vm.jit_tierc_activation.closure;
     if cl != NO_CLOSURE && (cl as usize) < vm.heap.len() {
@@ -19896,8 +19896,8 @@ pub(crate) extern "win64" fn jit_tierc_upval_get(vm: *mut core::ffi::c_void, idx
 ///
 /// # Safety
 /// As [`jit_tierc_upval_get`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_tierc_upval_set(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_tierc_upval_set(
     vm: *mut core::ffi::c_void,
     idx: u32,
     val_bits: u64,
@@ -19930,8 +19930,8 @@ pub(crate) extern "win64" fn jit_tierc_upval_set(
 ///
 /// # Safety
 /// As [`jit_tierc_upval_get`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_tierc_upval_inc_i32(vm: *mut core::ffi::c_void, idx: u32) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_tierc_upval_inc_i32(vm: *mut core::ffi::c_void, idx: u32) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let Some(cell) = jit_tierc_cell(vm, idx) else {
         return crate::codegen::SELF_CALL_DEOPT;
@@ -19962,8 +19962,8 @@ pub(crate) extern "win64" fn jit_tierc_upval_inc_i32(vm: *mut core::ffi::c_void,
 ///
 /// # Safety
 /// As [`jit_tierc_upval_get`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_tierc_upval_xorshift_i32(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_tierc_upval_xorshift_i32(
     vm: *mut core::ffi::c_void,
     idx: u32,
     packed: u64,
@@ -20007,8 +20007,8 @@ pub(crate) extern "win64" fn jit_tierc_upval_xorshift_i32(
 /// those prerequisites defensively as well as the live heap object's `fid`.
 /// Bound/native/proxy/wrapped/non-callable values all miss and take the normal
 /// call helper. No allocation, GC, throw, or user-code re-entry is possible.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_leaf_same_func_proto(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_leaf_same_func_proto(
     vm: *mut core::ffi::c_void,
     callee_bits: u64,
     fid: u32,
@@ -20068,8 +20068,8 @@ pub(crate) extern "win64" fn jit_leaf_same_func_proto(
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `obj_bits`/`key_bits` are valid Value bits whose
 /// heap objects (if any) are rooted in the caller's frame registers.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_forin_live(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_forin_live(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     key_bits: u64,
@@ -20143,8 +20143,8 @@ pub use iterstats::dump as iter_region_stats;
 /// Pure identity guard for the scalar matchAll plan's source `GetIterator`.
 /// A sentinel miss means no getter/call/state mutation has occurred, so the
 /// region may resume the original bytecode exactly once.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_scalar_get_iterator(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_scalar_get_iterator(
     vm: *mut core::ffi::c_void,
     it_bits: u64,
 ) -> u64 {
@@ -20160,8 +20160,8 @@ pub(crate) extern "win64" fn jit_regexp_scalar_get_iterator(
 
 /// Pure live `%RegExpStringIteratorPrototype%.next` guard for the exact
 /// scalar plan's `IterPrime`. A miss resumes at the original observable Get.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_scalar_iter_prime(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_scalar_iter_prime(
     vm: *mut core::ffi::c_void,
     it_bits: u64,
 ) -> u64 {
@@ -20180,8 +20180,8 @@ pub(crate) extern "win64" fn jit_regexp_scalar_iter_prime(
 /// before copying frame-rooted Values into Rust locals. Ordinary iterator
 /// exhaustion materializes its current pending result; the guarded outer-array
 /// reducer instead retains one final result for the region epilogue to flush.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_scalar_step(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_scalar_step(
     vm: *mut core::ffi::c_void,
     regs: *mut u64,
     iter_next_callee: u64,
@@ -20266,8 +20266,8 @@ pub(crate) extern "win64" fn jit_regexp_scalar_step(
 
 /// Direct unary-`+` capture consumer for the scalar plan's fixed GetIndex →
 /// ToNum pair. It returns number Value bits and never allocates or re-enters.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_scalar_capture_num(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_scalar_capture_num(
     vm: *mut core::ffi::c_void,
     it_bits: u64,
     capture: u32,
@@ -20289,8 +20289,8 @@ pub(crate) extern "win64" fn jit_regexp_scalar_capture_num(
 
 /// Materialize-and-clear any pending scalar result before a native exit or a
 /// helper that can run user code. No-op when no result is pending.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_scalar_flush(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_scalar_flush(
     vm: *mut core::ffi::c_void,
     it_bits: u64,
     result_global: u32,
@@ -20313,8 +20313,8 @@ pub(crate) extern "win64" fn jit_regexp_scalar_flush(
 /// clobber a future capture.
 /// `TRUE` denotes a successful match, `NULL` a semantic miss, and
 /// `SELF_CALL_DEOPT` a pure guard decline.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_scalar_exec(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_scalar_exec(
     vm: *mut core::ffi::c_void,
     regs: *mut u64,
     packed_inputs: u64,
@@ -20355,8 +20355,8 @@ pub(crate) extern "win64" fn jit_regexp_scalar_exec(
 /// Materialize-and-clear the exact direct-exec pending result.  `reason` is 0
 /// for an ordinary native exit, 1 for a slow Add that can re-enter, and 2 for
 /// an input dense-pin miss that is about to replay an observable GetIndex.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_scalar_exec_flush(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_regexp_scalar_exec_flush(
     vm: *mut core::ffi::c_void,
     result_global: u32,
     reason: u32,
@@ -20372,7 +20372,7 @@ pub(crate) extern "win64" fn jit_regexp_scalar_exec_flush(
 env_off_switch! {
     /// `ZIPP_NO_ITER_CROSS=1`: a compiled for-of step over a user iterator
     /// calls its `next` through `iter_next_step` (`call_value`), as before.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn iter_cross_enabled() = "ZIPP_NO_ITER_CROSS"
 }
 
@@ -20416,8 +20416,8 @@ env_off_switch! {
 /// `vm` is a valid `*mut Vm`; `regs` points at the current frame's register
 /// window inside `vm.regs` (the region ABI's rcx), and the four packed
 /// register numbers index inside that window.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_iter_next(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_next(
     vm: *mut core::ffi::c_void,
     regs: *mut u64,
     packed: u64,
@@ -20717,8 +20717,8 @@ pub(crate) extern "win64" fn jit_iter_next(
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `bits` is a valid Value rooted in the caller's
 /// frame registers.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_to_num(vm: *mut core::ffi::c_void, bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_to_num(vm: *mut core::ffi::c_void, bits: u64) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let v = Value::from_bits(bits);
     if !v.is_heap() {
@@ -20748,8 +20748,8 @@ pub(crate) extern "win64" fn jit_to_num(vm: *mut core::ffi::c_void, bits: u64) -
 /// # Safety
 /// `vm` is a valid `*mut Vm` with at least one live frame (a region only runs
 /// inside one).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_push_finally(vm: *mut core::ffi::c_void, packed: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_push_finally(vm: *mut core::ffi::c_void, packed: u64) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let target = (packed >> 32) as u32;
     let kind_reg = ((packed >> 16) & 0xFFFF) as u16;
@@ -20775,8 +20775,8 @@ pub(crate) extern "win64" fn jit_push_finally(vm: *mut core::ffi::c_void, packed
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm` with at least one live frame.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_push_catch(vm: *mut core::ffi::c_void, packed: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_push_catch(vm: *mut core::ffi::c_void, packed: u64) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let top = vm.frames.len() - 1;
     let hs = &mut vm.frames[top].handlers;
@@ -20792,7 +20792,7 @@ pub(crate) extern "win64" fn jit_push_catch(vm: *mut core::ffi::c_void, packed: 
 }
 
 /// Bit 63 of `jit_lazy_push`'s `packed`: the bracket is a `finally`'s.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const LAZY_PUSH_FINALLY: u64 = 1 << 63;
 
 /// Win64 helper for a Tier C lazy bracket's exit stub: one handler push the
@@ -20807,8 +20807,8 @@ pub(crate) const LAZY_PUSH_FINALLY: u64 = 1 << 63;
 ///
 /// # Safety
 /// `vm` is the running VM; `window` points into its register file.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_lazy_push(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_lazy_push(
     vm: *mut core::ffi::c_void,
     packed: u64,
     window: *const u64,
@@ -20843,7 +20843,7 @@ pub(crate) extern "win64" fn jit_lazy_push(
     0
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl Vm<'_> {
     /// Whether a frame-free activation over `base` deferred handler pushes.
     #[inline]
@@ -20914,8 +20914,8 @@ impl Vm<'_> {
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm` with at least one live frame.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_pop_finally(vm: *mut core::ffi::c_void) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_pop_finally(vm: *mut core::ffi::c_void) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let top = vm.frames.len() - 1;
     vm.frames[top].handlers.pop();
@@ -20967,8 +20967,8 @@ fn static_fn_intrinsic(op: crate::bytecode::StaticFn) -> (&'static str, u16) {
 /// Pure identity guard for a JIT-emitted `MathOp`. A false result deopts to the
 /// interpreter at the same opcode, which ordinary-calls the already-captured
 /// callee and receiver.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_math_is_intrinsic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_math_is_intrinsic(
     vm: *mut core::ffi::c_void,
     code: u32,
     callee_bits: u64,
@@ -20989,8 +20989,8 @@ pub(crate) extern "win64" fn jit_math_is_intrinsic(
 /// Identity guard for a JIT-emitted BARE `MathOp` whose op was not baked into
 /// the direct guard (`op_callee_bits == 0`): the interpreter's own check on
 /// the live global slot `gidx` and the live own data slot.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_math_bare_is_intrinsic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_math_bare_is_intrinsic(
     vm: *mut core::ffi::c_void,
     code: u32,
     gidx: u32,
@@ -21012,8 +21012,8 @@ pub(crate) extern "win64" fn jit_math_bare_is_intrinsic(
 /// that no effectful/property-mutating opcode is admitted in the region.  One
 /// entry check therefore protects every iteration without adding a helper call
 /// to the hot loop.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_math_imul_prefix_is_intrinsic(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_math_imul_prefix_is_intrinsic(
     vm: *mut core::ffi::c_void,
     global: u32,
     receiver_bits: u64,
@@ -21172,8 +21172,8 @@ impl<'p> Vm<'p> {
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `a0_bits` is a valid Value rooted in the caller.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_static_fn(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_static_fn(
     vm: *mut core::ffi::c_void,
     code: u32,
     callee_bits: u64,
@@ -21234,8 +21234,8 @@ pub(crate) extern "win64" fn jit_static_fn(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `v_bits` is a valid Value rooted in the caller.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_typeof_is(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_typeof_is(
     vm: *mut core::ffi::c_void,
     v_bits: u64,
     code_neg: u32,
@@ -21248,8 +21248,8 @@ pub(crate) extern "win64" fn jit_typeof_is(
 /// Fused `(typeof a) === (typeof b)` classifier. `neg` flips the result for
 /// `!=`/`!==`. Both JavaScript operands were evaluated before this pure helper
 /// is entered, so classifying in either internal order is unobservable.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_typeof_same(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_typeof_same(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
@@ -21260,8 +21260,8 @@ pub(crate) extern "win64" fn jit_typeof_same(
     Value::bool(same != (neg != 0)).bits()
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_typeof(vm: *mut core::ffi::c_void, v_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_typeof(vm: *mut core::ffi::c_void, v_bits: u64) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.typeof_value(Value::from_bits(v_bits)).bits()
 }
@@ -21273,8 +21273,8 @@ pub(crate) extern "win64" fn jit_typeof(vm: *mut core::ffi::c_void, v_bits: u64)
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `v_bits` is a valid Value rooted in the caller.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_is_array(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_is_array(
     vm: *mut core::ffi::c_void,
     v_bits: u64,
     callee_bits: u64,
@@ -21301,8 +21301,8 @@ pub(crate) extern "win64" fn jit_is_array(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `obj_bits` is a valid Value rooted in the caller.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_len_of(vm: *mut core::ffi::c_void, obj_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_len_of(vm: *mut core::ffi::c_void, obj_bits: u64) -> u64 {
     let vm = unsafe { &*(vm as *mut Vm) };
     let o = Value::from_bits(obj_bits);
     let v = if o.is_heap() {
@@ -21334,8 +21334,8 @@ pub(crate) extern "win64" fn jit_len_of(vm: *mut core::ffi::c_void, obj_bits: u6
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `obj_bits` is a valid Value rooted in the caller.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_forin_keys(vm: *mut core::ffi::c_void, obj_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_forin_keys(vm: *mut core::ffi::c_void, obj_bits: u64) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let o = Value::from_bits(obj_bits);
     let r = if o.is_nullish() {
@@ -21365,8 +21365,8 @@ pub(crate) extern "win64" fn jit_forin_keys(vm: *mut core::ffi::c_void, obj_bits
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `key_bits`/`obj_bits` are valid Value bits whose
 /// heap objects (if any) are rooted in the caller's frame registers.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_has_property(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_has_property(
     vm: *mut core::ffi::c_void,
     key_bits: u64,
     obj_bits: u64,
@@ -21509,7 +21509,7 @@ pub(crate) fn parse_bigint_str(s: &str) -> Option<crate::vm::bigint::BigVal> {
     Some(if neg { v.neg() } else { v })
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod array_snapshot_epoch_tests {
     use super::*;
 
@@ -21600,6 +21600,9 @@ mod array_snapshot_epoch_tests {
 
     #[test]
     fn array_snapshot_epoch_collapses_stable_cross_call_refreshes() {
+        if !crate::native_tier_on() {
+            return;
+        }
         let enabled = child_count(false);
         let disabled = child_count(true);
         println!("ARRSNAP_COMPARE enabled={enabled} disabled={disabled}");
@@ -21618,6 +21621,9 @@ mod array_snapshot_epoch_tests {
     /// per collection, which frees dead Arrays) with it.
     #[test]
     fn array_snapshot_epoch_collapses_helper_call_refreshes() {
+        if !crate::native_tier_on() {
+            return;
+        }
         let enabled = child_count_of("array_snapshot_epoch_helper_counter_child", false);
         let disabled = child_count_of("array_snapshot_epoch_helper_counter_child", true);
         println!("ARRSNAP_COMPARE enabled={enabled} disabled={disabled}");
@@ -21632,7 +21638,7 @@ mod array_snapshot_epoch_tests {
     }
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod chain_fast_tests {
     use super::*;
 
@@ -22003,6 +22009,9 @@ mod chain_fast_tests {
     /// (~3 int + ~8 str links/line x 30k lines, minus interpreter warmup).
     #[test]
     fn chain_fast_engages_on_gen_shape() {
+        if !crate::native_tier_on() {
+            return;
+        }
         let exe = std::env::current_exe().expect("test exe path");
         let out = std::process::Command::new(&exe)
             .arg("chain_fast_gen_child")
@@ -22113,6 +22122,9 @@ mod chain_fast_tests {
 
     #[test]
     fn chain_suffix_memo_emits_and_switch_removes_it() {
+        if !crate::native_tier_on() {
+            return;
+        }
         let (enabled_attempts, enabled_hits, _, _) = suffix_child_counts(false);
         let (disabled_attempts, disabled_hits, disabled_fast_int, disabled_fallback) =
             suffix_child_counts(true);

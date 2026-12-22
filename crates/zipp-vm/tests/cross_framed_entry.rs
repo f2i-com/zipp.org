@@ -18,7 +18,7 @@
 //! throw caught by a `try` INSIDE the callee. Expected value is node-oracled
 //! (v24.12.0). Each program runs in a child process so the latch and the
 //! execution modes are read fresh.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const PROGRAM: &str = r#"
 "use strict";

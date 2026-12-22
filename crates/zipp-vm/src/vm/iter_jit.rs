@@ -22,7 +22,7 @@ use super::*;
 
 env_off_switch! {
     /// Same-binary ablation for the whole iterator/finally Tier-C lane.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     fn tierc_iter_enabled() = "ZIPP_NO_TIERC_ITER"
 }
@@ -35,8 +35,8 @@ env_off_switch! {
 /// `break` to call. Anything else — including the observable
 /// replaced-iterator call and every non-array iterable — declines so the
 /// interpreter performs the real protocol exactly once.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_get_iterator(vm: *mut core::ffi::c_void, v_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_get_iterator(vm: *mut core::ffi::c_void, v_bits: u64) -> u64 {
     if vm.is_null() {
         return crate::codegen::SELF_CALL_DEOPT;
     }
@@ -84,8 +84,8 @@ pub(crate) extern "win64" fn jit_get_iterator(vm: *mut core::ffi::c_void, v_bits
 /// `IterPrime { dst, iter }` — built-in fast iterables perform no observable
 /// `next` get and prime `undefined`; user-object/proxy/iterator-object kinds
 /// decline (their get is observable).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_iter_prime(vm: *mut core::ffi::c_void, it_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_prime(vm: *mut core::ffi::c_void, it_bits: u64) -> u64 {
     if vm.is_null() {
         return crate::codegen::SELF_CALL_DEOPT;
     }
@@ -129,8 +129,8 @@ pub(crate) extern "win64" fn jit_iter_prime(vm: *mut core::ffi::c_void, it_bits:
 /// `IterPure` deopt on a custom `[Symbol.iterator]` iterable, Step 53C).
 /// Matches the interpreter's `Instr::GetIterator` arm verbatim, routing any
 /// JS exception through `jit_thrown_to_sentinel`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_get_iterator_full(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_get_iterator_full(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     _packed_fip: u64,
@@ -160,8 +160,8 @@ pub(crate) extern "win64" fn jit_get_iterator_full(
 /// Non-deopting Tier-O `IterPrime` fallback (`f.generic(ip)` after an
 /// `IterPure` deopt on a custom iterator object, Step 53C).
 /// Matches the interpreter's `Instr::IterPrime` arm verbatim.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_iter_prime_full(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_prime_full(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
     _packed_fip: u64,
@@ -204,8 +204,8 @@ pub(crate) extern "win64" fn jit_iter_prime_full(
 /// `EndFinally { kind_reg, val_reg }` — only the NORMAL completion resumes
 /// inline (a no-op fall-through); return/throw/jump completions decline so the
 /// interpreter routes them through its full finally/unwind machinery.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_end_finally(vm: *mut core::ffi::c_void, kind_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_end_finally(vm: *mut core::ffi::c_void, kind_bits: u64) -> u64 {
     if vm.is_null() {
         return crate::codegen::SELF_CALL_DEOPT;
     }
@@ -219,24 +219,24 @@ pub(crate) extern "win64" fn jit_end_finally(vm: *mut core::ffi::c_void, kind_bi
 
 /// What [`jit_end_finally_route`] returns for a normal completion: go on to
 /// the next op.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const END_FINALLY_NEXT: u64 = u64::MAX;
 
 /// What the return routing below answers when no `finally` is left to run:
 /// the function returns. Not an ip, and not [`END_FINALLY_NEXT`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const FINALLY_RETURN: u64 = u64::MAX - 1;
 
 /// What [`jit_jump_finally_opt`] returns when every popped `finally` above
 /// `floor` was a no-op `for-of` `IterCloseFinally`: jump straight to `target`
 /// inside the Tier O body without leaving to the interpreter.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const FINALLY_JUMP_DIRECT: u64 = u64::MAX - 2;
 
 /// If `code[target..]` is the standard `for-of` close stub
 /// (`IterCloseFinally { iter, kind_reg }; EndFinally { kind_reg, val_reg }`),
 /// return its `iter` register.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 pub(crate) fn for_of_close_iter_reg(
     code: &[crate::bytecode::Instr],
@@ -257,7 +257,7 @@ pub(crate) fn for_of_close_iter_reg(
 /// Pure check matching `Vm::iterator_close_inner`: returns `true` when closing
 /// `iter` is an observable no-op (primitive, string, or built-in collection
 /// left as itself by `GetIterator` with no own `"return"` property).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[inline]
 fn iter_close_is_noop(vm: &Vm, iter: Value) -> bool {
     if !iter.is_heap() {
@@ -279,8 +279,8 @@ fn iter_close_is_noop(vm: &Vm, iter: Value) -> bool {
 /// Win64 helper for Tier O lazy `for-of` early `return`: returns `1` iff
 /// closing `iter_bits` is an observable no-op (no user `return()` method),
 /// without touching `vm.frames` so frame-free lazy bodies stay native.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_iter_close_is_noop(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_close_is_noop(
     vm: *mut core::ffi::c_void,
     iter_bits: u64,
 ) -> u64 {
@@ -297,8 +297,8 @@ pub(crate) extern "win64" fn jit_iter_close_is_noop(
 /// (handler-op bodies take only frame-backed entries). Returns the `finally` to
 /// run, entered with the return completion, or [`FINALLY_RETURN`]. Such a return
 /// used to bail on every call, and the rest of the function ran interpreted.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_return_finally(vm: *mut core::ffi::c_void, val_bits: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_return_finally(vm: *mut core::ffi::c_void, val_bits: u64) -> u64 {
     // SAFETY: the running VM; the calling body holds no borrow of it.
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.route_through_finally(1, Value::from_bits(val_bits))
@@ -310,8 +310,8 @@ pub(crate) extern "win64" fn jit_return_finally(vm: *mut core::ffi::c_void, val_
 /// `return()` call directly, returning [`FINALLY_RETURN`] when no real
 /// `finally` remains so early `return` from `for (x of arr)` stays in Tier O
 /// without bailing or evicting the body.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_return_finally_opt(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_return_finally_opt(
     vm: *mut core::ffi::c_void,
     val_bits: u64,
 ) -> u64 {
@@ -351,8 +351,8 @@ pub(crate) extern "win64" fn jit_return_finally_opt(
 /// because `break` emits an explicit `IterClose` beforehand). Returns
 /// [`FINALLY_JUMP_DIRECT`] when the stack reaches `floor` with no real user
 /// `finally`, else the first user `finally` ip to route to.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_jump_finally_opt(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_jump_finally_opt(
     vm: *mut core::ffi::c_void,
     target: u64,
     floor: u64,
@@ -386,8 +386,8 @@ pub(crate) extern "win64" fn jit_jump_finally_opt(
 
 /// [`jit_end_finally_route`] in a body whose returns route natively: a return
 /// completion goes on through [`jit_return_finally`].
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_end_finally_returns(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_end_finally_returns(
     vm: *mut core::ffi::c_void,
     kind_bits: u64,
     val_bits: u64,
@@ -406,8 +406,8 @@ pub(crate) extern "win64" fn jit_end_finally_returns(
 /// entries), which pops the handlers above `floor` and enters the first
 /// `finally` with a jump completion, or reaches `target`. Returns the ip to
 /// go on at. Allocates nothing and runs no user code.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_jump_finally(vm: *mut core::ffi::c_void, target: u64, floor: u64) -> u64 {
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_jump_finally(vm: *mut core::ffi::c_void, target: u64, floor: u64) -> u64 {
     // SAFETY: the running VM; the calling body holds no borrow of it.
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let target = target as u32;
@@ -420,8 +420,8 @@ pub(crate) extern "win64" fn jit_jump_finally(vm: *mut core::ffi::c_void, target
 /// goes on routing toward its target (`jit_jump_finally`'s) and returns the
 /// ip to go on at, and a return or throw declines (`SELF_CALL_DEOPT`) for the
 /// interpreter's unwinding, before any effect.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_end_finally_route(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_end_finally_route(
     vm: *mut core::ffi::c_void,
     kind_bits: u64,
     val_bits: u64,
@@ -457,8 +457,8 @@ pub(crate) extern "win64" fn jit_end_finally_route(
 /// `Map`, `Set` with no own `"return"` property) as a pure no-op — mirroring
 /// `Vm::iterator_close_inner` verbatim so early `return` from `for (x of arr)`
 /// never bails out of Tier C.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_iter_close_finally_fast(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_close_finally_fast(
     vm: *mut core::ffi::c_void,
     kind_bits: u64,
     iter_bits: u64,
@@ -486,8 +486,8 @@ pub(crate) extern "win64" fn jit_iter_close_finally_fast(
 /// `ObjectKeys { dst, obj }` — the own enumerable string-key snapshot for
 /// ordinary objects and arrays (no traps, no user code). Proxies, primitives,
 /// and nullish receivers decline purely.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_object_keys(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_object_keys(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     callee_bits: u64,

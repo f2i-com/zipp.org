@@ -1,7 +1,7 @@
 //! Tier O's breadth (property writes, Math, %, new, class values, captured
 //! variables, globals, string constants, generic reads, deopt feedback)
 //! against Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"1051618.054803 NaN -3.25 -0.3076923076923077 NaN 8.058950 57t1 3f 9t1 2 4 t0 13500 a 20834250 1400 68851.65154134115 7200 99.944834 105 ReferenceError no len"####;
 

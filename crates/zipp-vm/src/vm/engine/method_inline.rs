@@ -44,7 +44,7 @@ impl<'p> Vm<'p> {
     ///   Both paths recurse only for a trivial, effect-free target. Otherwise
     ///   the whole method declines before entering it, so fallback cannot replay
     ///   a committed effect.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn try_method_inline(
         &mut self,
         fid: u32,
@@ -81,7 +81,7 @@ impl<'p> Vm<'p> {
     /// `regs[0]` is bound to `this_v` EXACTLY as given; the caller is
     /// responsible for having already applied (or declined on)
     /// OrdinaryCallBindThis. Same result contract as `try_method_inline`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn try_call_inline_argv(
         &mut self,
         fid: u32,
@@ -117,7 +117,7 @@ impl<'p> Vm<'p> {
     ///
     /// MEMOIZED in `self.mi_cache` (a FuncProto's code is immutable for life), so
     /// the hot per-call path pays the body scan ONCE per fid.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn method_body_inlinable(&mut self, fid: u32) -> Option<usize> {
         let i = fid as usize;
         if i < self.mi_cache.len() {
@@ -138,7 +138,7 @@ impl<'p> Vm<'p> {
     }
 
     /// The uncached body-shape scan behind `method_body_inlinable`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn method_body_inlinable_scan(&self, fid: u32) -> Option<usize> {
         use crate::bytecode::Instr as I;
         let p = self.func(fid as usize);
@@ -246,7 +246,7 @@ impl<'p> Vm<'p> {
     /// expected number / own-data slot; the caller frame-calls the WHOLE method,
     /// and since no super op had committed yet this is effect-free), or
     /// `Some(CALL_THREW)` (a nested super target threw).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_method_inline(
         &mut self,
@@ -277,7 +277,7 @@ impl<'p> Vm<'p> {
     /// `try_call_inline_argv`: execute the validated trivial body of `fid` over
     /// an ALREADY-BOUND register window (`regs[0]` = the effective `this`,
     /// formals in `1..`). Same three-state result as `run_method_inline`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn run_mi_ops(
         &mut self,
         fid: u32,
@@ -514,7 +514,7 @@ impl<'p> Vm<'p> {
     /// non-number operand declines (None) — full `add_values` would run
     /// observable `ToPrimitive`/`valueOf` / build a string, which belongs on the
     /// frame call (so a later op declining can never double-apply it).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn mi_add(&mut self, va: Value, vb: Value) -> Option<Value> {
         if va.is_int() && vb.is_int() {
             return Some(match va.as_int().checked_add(vb.as_int()) {
@@ -532,7 +532,7 @@ impl<'p> Vm<'p> {
     /// number fast paths EXACTLY. A non-number operand declines (None) — its
     /// `numeric_binop` slow path can run observable coercion, so it belongs on
     /// the frame call.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn mi_num_binop(
         &mut self,
         op: crate::vm::helpers_misc::BigOp,
@@ -594,7 +594,7 @@ impl<'p> Vm<'p> {
     /// flag + `string_constants` drive resolution). Returns result bits,
     /// `SELF_CALL_DEOPT` (resolution miss / depth cap — NOTHING committed, the
     /// caller may decline the whole method), or `CALL_THREW`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mi_super_call(
         &mut self,
@@ -669,7 +669,7 @@ impl<'p> Vm<'p> {
     /// effect-free body. In particular, it never converts the captured Value
     /// back into a property name, so replacing a method after `SuperGet` cannot
     /// redirect this call.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn mi_captured_call(
         &mut self,
         callee: Value,
@@ -727,7 +727,7 @@ impl<'p> Vm<'p> {
     /// version → the cached entry is rejected → re-resolved). The receiver-side G3b
     /// own-shadow guard on the OUTER accessor name was already enforced by
     /// `ic_get_prop`/`ic_call_method` before this evaluator ran.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn mi_super_get(
         &mut self,
         home_fid: u32,
@@ -775,7 +775,7 @@ impl<'p> Vm<'p> {
     /// the world untouched (the caller frame-calls the whole accessor once). `Done`
     /// from `ic_super_set` never happens for a write (only `Setter`/`None`): a super
     /// data write targets the RECEIVER, which `ic_super_set` reports as `None`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn mi_super_set(
         &mut self,
         home_fid: u32,
@@ -811,7 +811,7 @@ impl<'p> Vm<'p> {
     /// the compiler's trailing dead `ReturnUndefined`. Anything else → `None`
     /// (the caller frame-calls). Excludes generators/async/non-strict-irrelevant
     /// — a class getter is always a concise method (strict, no rest/arguments).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn simple_getter_field(&self, fid: u32) -> Option<&'p str> {
         let p = self.func(fid as usize);
         if p.is_generator || p.is_async || p.param_count != 0 {
@@ -846,7 +846,7 @@ impl<'p> Vm<'p> {
     ///      SetProp{obj:0, name:N, val:S}, ReturnUndefined?]`         (`arg | 0`)
     /// where register 1 is the single formal parameter (`arg`). Anything else →
     /// `None`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn simple_setter_field(&self, fid: u32) -> Option<(&'p str, bool)> {
         use crate::bytecode::BitwiseOp;
         let p = self.func(fid as usize);
@@ -909,7 +909,7 @@ impl<'p> Vm<'p> {
     }
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod replay_safety_tests {
     use super::*;
 

@@ -55,8 +55,9 @@ weaken the compile-time boundary.
 
 Native code generation is feature-gated. Building the VM with
 `cargo build --locked -p zipp-vm --no-default-features` selects the native
-interpreter. wasm32 uses the interpreter; x86-64 and
-ARM64 enable their respective native backends where supported.
+interpreter. wasm32 and ARM64 use the interpreter. x86-64 has a native
+backend. ARM64 has an [experimental one](#arm64) behind the Cargo feature
+`jit-a64`.
 
 ## Command-line goals
 
@@ -235,15 +236,27 @@ microbenchmark.
 
 ### ARM64
 
-The guarded ARM64 baseline is intentionally smaller: bounded call-free integer
-functions and numeric loops, with exact-ip fallback on type mismatch, overflow,
-or unsupported bytecode. It has no helper calls or native metering in this
-tier. Attaching instrumentation disables native execution. Executable bytes,
-allocation count, repeated bailouts, and cache lifetime are bounded.
+ARM64 builds interpret JavaScript in the lite loop and the loop runner. They
+compile WebAssembly modules with Wasmtime.
 
-Linux, Windows, and macOS ARM64 workflows execute native mechanism tests. A
-cross-compile alone proves only that code builds, not that emitted instructions
-run correctly.
+An experimental JIT translates the finished x86-64 code of each body to ARM64
+instructions (`codegen/a64.rs`), so every tier reaches ARM64 without a second
+code generator. A body with an instruction the translator does not know stays
+interpreted. It is not in the downloads. To try it, build with the Cargo
+feature and set the switch:
+
+```sh
+cargo build --release -p zipp-cli --features jit-a64
+ZIPP_A64_JIT=1 target/release/zipp js program.js
+```
+
+`ZIPP_A64_STATS=1` prints what was translated, and `ZIPP_A64_CHECK=1` checks
+every call between compiled code and the runtime. The first run of a large
+program can be slower than in the interpreter. On Windows ARM64 the engine's
+unit tests crash when they run in parallel with the JIT on.
+
+The ARM64 workflow runs the unit tests on Linux, Windows and macOS runners with
+the JIT on and off. A cross-compile proves only that the code builds.
 
 ## Garbage collection
 
@@ -345,8 +358,7 @@ crates/zipp-vm/src/
   value.rs          NaN-boxed Value
   heap.rs           object storage, shapes, generations, GC substrate
   vm/               interpreter and runtime services
-  codegen/          x86-64 plans and emission
-  codegen_aarch64.rs
+  codegen/          x86-64 plans and emission; a64.rs translates it to ARM64
   embed.rs          persistent host API
 
 crates/zipp-cli/    ordinary command-line executable

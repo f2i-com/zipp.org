@@ -3,7 +3,7 @@
 //! call instead of exposing stale/baked values. Fresh children exercise both
 //! independently cached ablation switches.
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const CHILD_ENV: &str = "ZIPP_WIDE_LEAF_TEST_CHILD";
 const ROUTE_CHILD_ENV: &str = "ZIPP_WIDE_ROUTE_TEST_CHILD";

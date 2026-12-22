@@ -57,13 +57,13 @@ pub(crate) enum Phase {
     JsonStringify = 4,
     StringOps = 5,
     PropSlow = 6,
-    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(jit_native)]
     JitCompile = 7,
     /// Executing NATIVE compiled code (a Tier A/C function body or an OSR
     /// region). Distinct from `Interp` because the two have opposite fixes:
     /// time in `Interp` means not enough code is COMPILED, time in `Jit` means
     /// compiled code is SLOW (M4's register file and per-op boxing).
-    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(jit_native)]
     Jit = 8,
     /// Promise / microtask machinery: the event-loop drain and everything it
     /// runs that is not user JS. `async-promise-chain` reported **79.1% `interp`**
@@ -74,7 +74,7 @@ pub(crate) enum Phase {
     /// re-boxed at each step. Split out from `Jit` because B92 measured the two
     /// tiers ~4x apart on the SAME loop, so "99.7% jit-native" was compatible
     /// with a row being entirely in the slow tier and said nothing either way.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     JitMem = 10,
     /// Parsing JavaScript source to an AST: a program, an eval, a module, and
     /// the Python frontend's runtime seed. Before these startup tags a short

@@ -1,7 +1,7 @@
 //! Lazy brackets holding lazy brackets: a return resuming at an inner
 //! `finally`'s end goes on to the outer one, and a throw or a bail from any
 //! depth finds every handler the interpreter would hold. Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"9165 4 5 6004
 1111 in1010 fin11011 mid1011 fin21111 1111,1010,1011,1011,1111

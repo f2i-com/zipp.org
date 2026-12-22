@@ -1,7 +1,7 @@
 //! Tier O: a sort comparator changing body mid-sort, split Map / Set calls
 //! on captured collections, reads over several shapes and the inline cache
 //! lane, against Node's output.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"k0:12|k96:0
 k0:12|k96:0

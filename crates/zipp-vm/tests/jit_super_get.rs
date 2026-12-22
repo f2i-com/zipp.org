@@ -1,5 +1,5 @@
 //! `super.name` read from methods compiled whole (Tier C), against Node.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"m 6004
 data 8

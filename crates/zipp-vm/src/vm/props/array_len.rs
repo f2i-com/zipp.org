@@ -101,7 +101,7 @@ impl<'p> Vm<'p> {
             self.array_js_len.insert(arr_idx, (i + 1) as u32);
             // The JS length leaves the dense store's: an emitted `.length`
             // must not read it from the array mirror any longer.
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             self.heap.clear_arr_mirror(arr_idx);
         }
     }
@@ -679,7 +679,7 @@ impl<'p> Vm<'p> {
         // native cross-call may otherwise reuse an Array snapshot under B244's
         // coarse epoch after user code installs an indexed prototype property.
         // Dirties only the clear -> invalid transition; the protector is sticky.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if !self.array_proto_has_index {
             self.heap.dirty_array_snapshots();
         }
@@ -803,7 +803,7 @@ impl<'p> Vm<'p> {
     }
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod array_snapshot_epoch_tests {
     use super::*;
 

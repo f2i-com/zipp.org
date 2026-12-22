@@ -19,7 +19,7 @@
 //! then hits again). The interpreter child under JITLOG must also show the
 //! fuse engaging, so a silent decline cannot pass this test for free.
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const CHILD_ENV: &str = "ZIPP_RANDOM_FUSE_CHILD";
 const MARK: &str = "RF|";

@@ -4,7 +4,7 @@
 //! points at another module's slots. Run both sides of the process-cached
 //! ablation switch in fresh children and require the same exact output.
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const CHILD_ENV: &str = "ZIPP_MODULE_NAMESPACE_JIT_TEST_CHILD";
 const OUTPUT_MARKER: &str = "[module-namespace-jit-test] ";

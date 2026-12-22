@@ -1687,7 +1687,7 @@ impl<'p> Vm<'p> {
     /// table declares cannot disagree with a table: a table miss already falls
     /// through to the live chain.
     pub(crate) fn note_class_proto_mutation(&mut self, obj_idx: u32, key: Option<&str>) {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if !self.const_watched_objs.is_empty() && self.const_watched_objs.contains(&obj_idx) {
             self.heap.version_step(obj_idx);
             self.const_watched_invalidated.insert(obj_idx);
@@ -1702,7 +1702,7 @@ impl<'p> Vm<'p> {
         // prototype slot. Reassignment can leave both its shape and the
         // class tables unchanged. Invalidate the guarded chain even for
         // an already dirty class or a key absent from the tables.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.heap.version_of(obj_idx) & crate::heap::VERSION_GUARD != 0
             && !self.const_watched_objs.contains(&obj_idx)
         {
@@ -1809,14 +1809,14 @@ impl<'p> Vm<'p> {
     /// `false` for `Array` subclass constructors (`new NodeList()`, `@@species`).
     #[inline(always)]
     pub(crate) fn note_array_custom_proto(&mut self, idx: u32, reproto: bool) {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if matches!(self.heap.get(idx), HeapObj::Array(_)) {
             self.jit.hot.any_array_custom_proto = 1;
             if reproto {
                 self.jit.hot.array_reproto = 1;
             }
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(jit_native))]
         let _ = (idx, reproto);
     }
 
@@ -3255,7 +3255,7 @@ impl<'p> Vm<'p> {
                         return Err(Thrown::join3("TypeError: '", &*key, "' may not be accessed on strict-mode or bound functions"));
                     }
                     let i = obj.heap_index();
-                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    #[cfg(jit_native)]
                     self.jit.keep_live_frames();
                     return Ok(if key == "caller" {
                         self.legacy_fn_caller(i)

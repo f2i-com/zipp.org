@@ -1085,7 +1085,7 @@ impl<'p> Vm<'p> {
     /// returns `None` with zero visible effects, so the ordinary native body can
     /// execute from instruction 0. Aliases are intentionally revisited: that is
     /// what the recursive JavaScript function does.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn json_walk_reduce(
         &mut self,
         plan: crate::codegen::JsonWalkPlan,

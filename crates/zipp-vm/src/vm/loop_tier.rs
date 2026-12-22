@@ -542,7 +542,7 @@ arith!(h_sub, h_sub_fp, s_sub, h_out, checked_sub, -, |_, _, _| true);
 // A zero product with a negative operand is -0, a double: the arm's.
 arith!(h_mul, h_mul_fp, s_mul, h_out, checked_mul, *, |x, y, v| v != 0 || (x | y) >= 0);
 
-#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(jit_native)]
 h!(
     /// Numeric product immediately truncated with `| 0`. Keep the actual
     /// product (including -0) in its own register before applying ToInt32.
@@ -1141,7 +1141,7 @@ macro_rules! int_cmp_jump {
 int_cmp_jump!(h_int_lt_jump, s_int_lt_jump, <);
 int_cmp_jump!(h_int_le_jump, s_int_le_jump, <=);
 
-#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(jit_native)]
 h!(
     /// `d + (a & k)` and an optional `| 0`. On overflow the unfused
     /// addition must still put its exact double result in the sum register.
@@ -1173,7 +1173,7 @@ h!(
     }
 );
 
-#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(jit_native)]
 h!(
     /// A mask and the following strict literal comparison branch. The
     /// comparison keeps its normal position, including its relative target.
@@ -1195,7 +1195,7 @@ h!(
     }
 );
 
-#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(jit_native)]
 h!(
     /// `x ^ (x >>> n)` with an effective nonzero shift. In this case the
     /// intermediate is always a signed-representable nonnegative integer.
@@ -1515,7 +1515,7 @@ h!(
     }
 );
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 h!(
     /// Load a global array and index it with a local or a second global.
     /// The original GetIndex stays independently executable on a miss, so
@@ -1604,7 +1604,7 @@ h!(
     }
 );
 
-#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(jit_native)]
 h!(
     /// `x ^= x << n` or `x ^= x >>> n` on a plain global. Both loads
     /// observe the same value. The integer path cannot run user code.
@@ -1799,7 +1799,7 @@ heavy!(
                 }
                 HeapObj::Array(_) => {
                     let r = vm.interp_dense_int_get(o, k);
-                    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
                     if r.is_some()
                         && !vm.heap.arr_mirror_live(idx)
                         && (vm.arr_props.is_empty() || !vm.arr_props.contains_key(&idx))
@@ -1833,7 +1833,7 @@ h!(
     #[inline(never)]
     h_get_index,
     |cx| {
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
         {
             let (o, kb) = (Value::from_bits(cx.get(cx.a())), cx.get(cx.b()));
             if o.is_heap() && is_int(kb) {
@@ -2855,7 +2855,7 @@ heavy!(
                 }
                 match vm.length_fast(o) {
                     Some(v) => {
-                        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
                         {
                             let idx = o.heap_index();
                             if !vm.heap.arr_mirror_live(idx)
@@ -2890,7 +2890,7 @@ h!(
         if o.is_heap() {
             let vm = cx.vm();
             let idx = o.heap_index();
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
             if let Some(len) = vm.heap.arr_mirror_len_fast(idx) {
                 if len <= i32::MAX as usize {
                     cx.put(cx.c(), int(len as i32));
@@ -4247,7 +4247,7 @@ heavy!(
         let cv = Value::from_bits(cx.get(cx.a()));
         let (arg_base, argc) = (cx.b() as u16, cx.d() as u16);
         let base = cx.frame_base();
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if let Some(v) = vm.new_stored(cv, base, arg_base, argc) {
             cx.put(cx.c(), v.bits());
             return after_alloc(cx, cx.after(1));
@@ -5295,7 +5295,7 @@ fn decode(
         Instr::Add { dst, a, b } => op(h_add, a, b, dst, 0, 0),
         Instr::Sub { dst, a, b } => op(h_sub, a, b, dst, 0, 0),
         Instr::Mul { dst, a, b } => {
-            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(jit_native)]
             if let Some(&Instr::FuseLoadIntBitwise { ldst, val: 0, dst: out, a: x, b: y, op: BitwiseOp::Or }) = code.get(ip + 1) {
                 if x == dst && y == ldst && dst != ldst && !jump_targets[ip + 1] {
                     return op(h_mul_trunc, a, b, dst, ldst as u32, out as u64);
@@ -5316,7 +5316,7 @@ fn decode(
             op(bitwise_handler(bop, [h_and, h_or, h_xor, h_shl, h_shr, h_ushr]), a, b, dst, 0, 0)
         }
         Instr::FuseLoadIntBitwise { ldst, val, dst, a, b, op: bop } if b == ldst && a != ldst => {
-            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(jit_native)]
             if let Some(&next) = code.get(ip + 2).filter(|_| !jump_targets[ip + 2]) {
                 match (bop, next) {
                     (BitwiseOp::And, Instr::Add { dst: sum, a: lhs, b: rhs })
@@ -5400,7 +5400,7 @@ fn decode(
             op(h_add_int_jump, a, 0, dst, at(target), add_lit_operand(imm, upd))
         }
         Instr::LoadGlobal { dst, idx } | Instr::LoadGlobalOrUndefined { dst, idx } if global(idx) => {
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if let Some(&Instr::GetIndex { obj, key, dst: value }) = code.get(ip + 1) {
                 if obj == dst && key != dst && !jump_targets[ip + 1] {
                     return op(h_global_index::<0>, key, value, dst, idx, 0);
@@ -5427,7 +5427,7 @@ fn decode(
                     return op(h_globals_lt_jump, dst2, 0, dst, idx, k);
                 }
             }
-            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(jit_native)]
             if idx == idx2 && dst != dst2 && ip + 5 < code.len() {
                 if let (
                     Instr::FuseLoadIntBitwise { ldst, val, dst: mid, a, b, op: shift },
@@ -5445,7 +5445,7 @@ fn decode(
                     }
                 }
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             if let Some(&Instr::GetIndex { obj, key, dst: value }) = code.get(ip + 2) {
                 if obj == dst && key == dst2 && dst != dst2 && !jump_targets[ip + 2] {
                     return op(h_global_index::<1>, key, value, dst, idx, idx2 as u64);
@@ -7124,7 +7124,7 @@ impl<'p> Vm<'p> {
             return head;
         }
         self.lite.loops.fuse_ok = self.interp_fuse_ok();
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.refresh_ci_pristine();
         let ops = self.loop_fn(func_id, code);
         let floor = self.frames.len();
@@ -7261,7 +7261,7 @@ console.log(hits, result === "z".repeat(1024), nested === "x".repeat(1024), type
         let ast = crate::front::parse_auto(src).expect("parse");
         let program = crate::compile::compile_program(&ast, src).expect("compile");
         let mut vm = Vm::new(&program);
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         vm.set_jit_enabled(false);
         let epoch = vm.global_route_epoch;
         vm.run().expect("run");
@@ -7301,7 +7301,7 @@ console.log(hash, state, hits);
         let ast = crate::front::parse_auto(src).expect("parse");
         let program = crate::compile::compile_program(&ast, src).expect("compile");
         let mut vm = Vm::new(&program);
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         vm.set_jit_enabled(false);
         vm.run().expect("run");
         assert_eq!(vm.output, ["1497884273 941563386 14"]);
@@ -7329,7 +7329,7 @@ console.log(sum(9000));
         let ast = crate::front::parse_auto(src).expect("parse");
         let program = crate::compile::compile_program(&ast, src).expect("compile");
         let mut vm = Vm::new(&program);
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         vm.set_jit_enabled(false);
         vm.run().expect("run");
         assert_eq!(vm.output, ["258972,2121,988,2147483753"]);
@@ -7358,7 +7358,7 @@ console.log(sum, n);
         let ast = crate::front::parse_auto(src).expect("parse");
         let program = crate::compile::compile_program(&ast, src).expect("compile");
         let mut vm = Vm::new(&program);
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         vm.set_jit_enabled(false);
         vm.run().expect("run");
         assert_eq!(vm.output, ["1475388333 3"]);
@@ -7394,7 +7394,7 @@ console.log(raw, (-1 >>> 0), (-2147483648 >>> 0));
         let ast = crate::front::parse_auto(src).expect("parse");
         let program = crate::compile::compile_program(&ast, src).expect("compile");
         let mut vm = Vm::new(&program);
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         vm.set_jit_enabled(false);
         vm.run().expect("run");
         assert_eq!(vm.output, ["120000", "980000", "1944000", "4294967295 4294967295 2147483648"]);
@@ -7433,7 +7433,7 @@ console.log(total);
         let ast = crate::front::parse_auto(src).expect("parse");
         let program = crate::compile::compile_program(&ast, src).expect("compile");
         let mut vm = Vm::new(&program);
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         vm.set_jit_enabled(false);
         vm.run().expect("run");
         assert_eq!(vm.output, ["392184000", "33022 128", "RangeError 5000", "25769803770000"]);
@@ -7470,7 +7470,7 @@ console.log([arith(10000), g, typed(10000), arrays(10000), props(10000), strs(10
         let ast = crate::front::parse_auto(src).expect("parse");
         let program = crate::compile::compile_program(&ast, src).expect("compile");
         let mut vm = Vm::new(&program);
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         vm.set_jit_enabled(false);
         vm.run().expect("run");
         assert_eq!(

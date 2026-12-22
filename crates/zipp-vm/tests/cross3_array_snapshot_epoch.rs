@@ -5,7 +5,7 @@
 //! mutation, eligibility-changing indexed overlays, and named-only sidecars
 //! that may conservatively remain clean.
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 #[test]
 fn push_rechecks_the_subclass_prototype_after_warmup() {

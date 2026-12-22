@@ -1,5 +1,5 @@
 //! Tier O (the optimizing tier, `ZIPP_OPT=1`) against Node: Number code, branches, loops, own-property reads, strict equality, and deopts mid-run.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"6793104 24362.5 33 16.5 11 16 6 1 0 5 NaN NaN true true true true false true true false false false 0 true 2147483648 -1.5 -4 true false true true false false false true true true false false 0 255 12 0 40 41 7 0 4294967295 2147483648 0 0 2147483648 0.5 10 111 118 6801657.125 24362.5"####;
 

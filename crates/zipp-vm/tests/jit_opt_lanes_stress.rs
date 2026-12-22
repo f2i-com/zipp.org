@@ -1,5 +1,5 @@
 //! jit_opt_lanes's program with every third Tier O guard check failing.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = r####"6432509 NaN NaN 0abc 0 NaN 0.5 -16.5 2660shape 11shape 2350 -20shape 387400 6765 49"####;
 

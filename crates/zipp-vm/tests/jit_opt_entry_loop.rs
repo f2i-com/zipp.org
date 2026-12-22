@@ -8,7 +8,7 @@
 //!
 //! Each mode runs in a process of its own, which the parent stops after a
 //! minute: the failure this guards against is a loop that does not end.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 const EXPECTED: &str = "w:0 fo:0 dw:-375 wb:0 wr:0 carry:4625744 two:55388 nest:78750 f:0";
 

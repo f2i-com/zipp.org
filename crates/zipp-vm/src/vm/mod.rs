@@ -97,7 +97,7 @@ pub(crate) fn fn_prop_affects_instanceof(key: &str) -> bool {
 }
 
 /// Slots of `Vm::es5_proto_memo`, direct-mapped by `(first_proto, key_id)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const ES5_PROTO_MEMO_SLOTS: usize = 4096;
 
 /// Cached ES5 prototype-chain lookup result (`vals_ptr` + `slot`, or
@@ -106,7 +106,7 @@ pub(crate) const ES5_PROTO_MEMO_SLOTS: usize = 4096;
 /// `getter` nonzero: the slot is an accessor's, and holds its getter (a
 /// plain function when recorded), which the reader calls with the receiver.
 /// `#[repr(C)]`, 32 bytes (power of two) for direct x86-64 JIT probing.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Es5ProtoMemo {
@@ -118,7 +118,7 @@ pub(crate) struct Es5ProtoMemo {
     pub(crate) getter: u64,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl Es5ProtoMemo {
     pub(crate) const EMPTY: Es5ProtoMemo = Es5ProtoMemo {
         first_proto: u32::MAX,
@@ -131,31 +131,31 @@ impl Es5ProtoMemo {
 }
 
 /// Slots of `Vm::dict_prop_memo`, direct-mapped by `(idx, key_id)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const DICT_PROP_MEMO_SLOTS: usize = 4096;
 
 /// Compact slots of `Vm::dict_prop_memo` (1024 × 32B = 32 KB, L1D-friendly).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const DICT_PROP_MEMO_SLOTS_COMPACT: usize = 1024;
 
 /// Buckets of `Vm::coll_lookup_memo` (2-way set-associative, 2 × 32B = 64B cache
 /// line per bucket) keyed by `(coll_idx, op, key_a, key_b)` and guarded by
 /// `Heap::version_of(coll_idx)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const COLL_LOOKUP_MEMO_BUCKETS: usize = 2048;
 
 /// Total slots of `Vm::coll_lookup_memo` (`COLL_LOOKUP_MEMO_BUCKETS * 2`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const COLL_LOOKUP_MEMO_SLOTS: usize = COLL_LOOKUP_MEMO_BUCKETS * 2;
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_CLASS_MEMO_COMPACT=1`: restore the legacy 256 KB `class_prop_memo`
     /// (4096 buckets) instead of the L2-friendly 64 KB size (1024 buckets, Step 53D).
     fn class_memo_compact_enabled() = "ZIPP_NO_CLASS_MEMO_COMPACT"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_COLL_LOOKUP_MEMO=1`: bypass `<stub:coll_lookup>` and its
     /// version-guarded Map/Set lookup memo, calling `jit_coll_lookup_direct`
@@ -163,7 +163,7 @@ env_off_switch! {
     fn coll_lookup_memo_enabled() = "ZIPP_NO_COLL_LOOKUP_MEMO"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_FN_ABSENT_MEMO=1`: bypass the zero-FFI absent `Func`/`Closure`
     /// property probe in `<stub:mega_prop>` (same-binary A/B).
@@ -177,7 +177,7 @@ env_off_switch! {
     fn empty_shape_absent_enabled() = "ZIPP_NO_EMPTY_SHAPE_ABSENT"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_MEGA_PASS_KEY_ID=1`: do not pass `key_id` from `<stub:mega_prop>`
     /// / `<stub:mega_set>` into `jit_get_prop_miss` / `jit_set_prop_miss`
@@ -185,7 +185,7 @@ env_off_switch! {
     fn mega_pass_key_id_enabled() = "ZIPP_NO_MEGA_PASS_KEY_ID"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_MEGA_MEMO_COMPACT=1`: restore the legacy 256 KB `shape_prop_memo`
     /// (8192 buckets) and 128 KB `dict_prop_memo` (4096 slots) instead of the
@@ -218,35 +218,35 @@ env_off_switch! {
     /// `ZIPP_NO_CROSS_BUILTIN_FAST=1`: disable the zero-FFI `String`/`Number`/`Boolean`
     /// identity fast path in `<stub:cross3_dyn>` and the read-only `IC_MISS_LIMIT`
     /// guard in `ic_note_uncached_callee` (same-binary A/B).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn cross_builtin_fast_enabled() = "ZIPP_NO_CROSS_BUILTIN_FAST"
 }
 
 env_off_switch! {
     /// `ZIPP_NO_REGEX_REPLACE_FAST=1` disables direct JIT no-match probes
     /// and pure-D3 callable replacements. The VM still scans for matches.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn regex_replace_fast_enabled() = "ZIPP_NO_REGEX_REPLACE_FAST"
 }
 
 env_off_switch! {
     /// `ZIPP_NO_GEMV_WIDE_AVX=1`: fall back to the 8-row AVX GEMV kernel in
     /// `jit_ta_gemv_f32` instead of the 32/16-row pre-widened kernel (same-binary A/B).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn gemv_wide_avx_enabled() = "ZIPP_NO_GEMV_WIDE_AVX"
 }
 
 env_off_switch! {
     /// `ZIPP_NO_GEMV_AVX512=1`: fall back to the 256-bit AVX wide GEMV kernel in
     /// `jit_ta_gemv_f32` on AVX-512F CPUs (same-binary A/B, Step 46G).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn gemv_avx512_enabled() = "ZIPP_NO_GEMV_AVX512"
 }
 
 env_off_switch! {
     /// `ZIPP_NO_SAXPY_AVX=1`: fall back to the legacy SSE2 typed-array SAXPY loop
     /// prefix in `emit_ta_saxpy_loop_prefix` (same-binary A/B).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn saxpy_avx_enabled() = "ZIPP_NO_SAXPY_AVX"
 }
 
@@ -254,21 +254,21 @@ env_off_switch! {
     /// `ZIPP_NO_OPT_CONST_PROP_FUNC=1`: disallow watching homogeneous function-table
     /// / adapter objects (`Func`/`Closure`/`Native` slots, `fn_slots >= 3`) in
     /// `build_const_prop_plan` for `GuardConstObj` devirtualization (same-binary A/B).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn opt_const_prop_func_enabled() = "ZIPP_NO_OPT_CONST_PROP_FUNC"
 }
 
 env_off_switch! {
     /// `ZIPP_NO_OPT_PURE_FACTORY_MEMO=1`: disable Tier-O memoization of
     /// non-escaping call-only 1-arg pure closure-factory calls (same-binary A/B).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     fn opt_pure_factory_memo_enabled() = "ZIPP_NO_OPT_PURE_FACTORY_MEMO"
 }
 
 env_off_switch! {
     /// `ZIPP_NO_STR_SLICE_MATCH_FUSE=1`: disable Tier O single-use
     /// `str.slice(start).match(re)` span/bool fusion (same-binary A/B).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn str_slice_match_fuse_enabled() = "ZIPP_NO_STR_SLICE_MATCH_FUSE"
 }
 
@@ -276,7 +276,7 @@ env_off_switch! {
     /// `ZIPP_NO_REPLACE_DOUBLE_SCAN=1`: disable passing the initial fast match from
     /// `jit_str_replace_direct_reg` into `regex_replace_ascii` and skipping unused
     /// match/capture allocations in `try_regex_replace_ascii_d3_pure` (same-binary A/B).
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     fn replace_double_scan_enabled() = "ZIPP_NO_REPLACE_DOUBLE_SCAN"
 }
 
@@ -352,7 +352,7 @@ env_off_switch! {
     fn array_subclass_super_fast_enabled() = "ZIPP_NO_ARRAY_SUBCLASS_SUPER_FAST"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_D3_GETTER_WARM=1`: disable Tier O getter tier-up accounting in
     /// off-frame `jit_prop_slow_impl` getter fast paths and transient D3 deopt
@@ -361,7 +361,7 @@ env_off_switch! {
     fn d3_getter_warm_enabled() = "ZIPP_NO_D3_GETTER_WARM"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_JIT_NEW_REGEXP_CTOR=1`: route `new RegExp(...)` via
     /// `jit_region_new_impl` through generic `Vm::construct` instead of the
@@ -369,7 +369,7 @@ env_off_switch! {
     fn jit_new_regexp_ctor_enabled() = "ZIPP_NO_JIT_NEW_REGEXP_CTOR"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_WEAKMAP_GET_MEMO=1`: disable `op = 3` `WeakMap.prototype.get`
     /// routing through the 2-way inline `coll_lookup_memo` stub (same-binary A/B).
@@ -390,7 +390,7 @@ env_off_switch! {
     fn spread_array_fast_enabled() = "ZIPP_NO_SPREAD_ARRAY_FAST"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// `ZIPP_NO_SPLIT_SINGLE_READY=1`: allocate 1-element no-match `split`
     /// results via `take_arr_buf` + `alloc_array_settled` instead of
@@ -414,7 +414,7 @@ env_off_switch! {
     fn define_fn_name_fast_enabled() = "ZIPP_NO_DEFINE_FN_NAME_FAST"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// `ZIPP_NO_OPT_RX_LIT_ELIDE=1`: disable Tier O single-use inline regex
     /// literal elision for `str.replace`/`str.match`/`str.matchAll`/`str.split`
@@ -422,20 +422,20 @@ env_off_switch! {
     fn opt_rx_lit_elide_enabled() = "ZIPP_NO_OPT_RX_LIT_ELIDE"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// `ZIPP_NO_OPT_SPLIT_DIRECT=1`: disable Tier O zero-`write_state` direct
     /// register-arg fast lane for `str.split(sep[, limit])` (same-binary A/B).
     fn opt_split_direct_enabled() = "ZIPP_NO_OPT_SPLIT_DIRECT"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// Keep the full result array for split calls using only count and tail.
     fn split_summary_enabled() = "ZIPP_NO_SPLIT_SUMMARY"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_OPT_RANGE_FOLD=1`: disable Tier O unsigned integer range-check
     /// folding (`Op::InRangeI`) and multi-range bounding-box guards
@@ -443,7 +443,7 @@ env_off_switch! {
     fn opt_range_fold_enabled() = "ZIPP_NO_OPT_RANGE_FOLD"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// `ZIPP_NO_OPT_STRCASE_PACKED_SWAR=1`: disable inline 2..=8B flat ASCII
     /// SWAR case-flip + `packed_ascii_slots` lookup in `Op::StrCase`
@@ -459,7 +459,7 @@ env_off_switch! {
     fn concat_inline_hot_enabled() = "ZIPP_NO_CONCAT_INLINE_HOT"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_OPT_BITMASK_FOLD=1`: disable Tier O 64-bit integer equality
     /// bitmask folding (`Op::InBitmaskI`) across `CmpI` and `StrictEqBits`
@@ -467,7 +467,7 @@ env_off_switch! {
     fn opt_bitmask_fold_enabled() = "ZIPP_NO_OPT_BITMASK_FOLD"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// `ZIPP_NO_OPT_PARTIAL_INLINE_SETPROP=1`: disable partial inlining of
     /// callee hot return blocks ending in a terminal same-shape writable
@@ -475,7 +475,7 @@ env_off_switch! {
     fn opt_partial_inline_setprop_enabled() = "ZIPP_NO_OPT_PARTIAL_INLINE_SETPROP"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_COLL_MEMO_STR_LONG=1`: disable `Vm::coll_lookup_memo` caching
     /// of `>8B` / non-ASCII flat `HeapObj::Str` keys keyed by frozen slot
@@ -483,7 +483,7 @@ env_off_switch! {
     fn coll_memo_str_long_enabled() = "ZIPP_NO_COLL_MEMO_STR_LONG"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_OPT_D3_MUT_TAIL_JMP=1`: disable zero-frame tail jumps
     /// (`jmp r11`) at unmutated commit-tail call sites in `d3-mut` Tier O
@@ -491,7 +491,7 @@ env_off_switch! {
     fn opt_d3_mut_tail_jmp_enabled() = "ZIPP_NO_OPT_D3_MUT_TAIL_JMP"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// `ZIPP_NO_OPT_D3_REGEXP_REPLACE_NOMATCH=1`: disable Tier O D3 admission
     /// of pure zero-GC no-match `str.replace(re, repl)` via transient deopt
@@ -513,7 +513,7 @@ env_off_switch! {
     fn slot_table_fresh_store_enabled() = "ZIPP_NO_SLOT_TABLE_FRESH_STORE"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_CROSS3_DYN_FAST_FILL=1`: disable `<stub:cross3_dyn>` D3 direct
     /// `ecx` forwarding, Tier-O zero-mask shift bypass, and shared-stub
@@ -521,7 +521,7 @@ env_off_switch! {
     fn cross3_dyn_fast_fill_enabled() = "ZIPP_NO_CROSS3_DYN_FAST_FILL"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_OPT_FAST_MONO_DEOPT=1`: disable evicting round-0 single-site
     /// Tier O chronic deopters at 16 deopts instead of `DEOPT_LIMIT` (64)
@@ -536,14 +536,14 @@ env_off_switch! {
     fn flatten_wtf8_fast_enabled() = "ZIPP_NO_FLATTEN_WTF8_FAST"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// `ZIPP_NO_PLAIN_ADD_DATA_KEYS=1`: skip the `shape::data_keys()` budget
     /// scope on `jit_set_index` plain dynamic-key plan creation (same-binary A/B).
     fn plain_add_data_keys_enabled() = "ZIPP_NO_PLAIN_ADD_DATA_KEYS"
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 env_off_switch! {
     /// `ZIPP_NO_COLL_MEMO_SIZE_CAP=1`: populate `Vm::coll_lookup_memo` even for
     /// oversized `Map`/`Set` instances (> 8192 slots) (same-binary A/B).
@@ -559,7 +559,7 @@ env_off_switch! {
 
 /// Direct-mapped entry for hidden main-realm `HeapObj::RegExp` vehicles used
 /// by Tier O single-use inline regex literal elision (`Vm::regexp_lit_cache`).
-#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RegExpLitCacheSlot {
     pub(crate) func_id: u32,
@@ -590,7 +590,7 @@ env_off_switch! {
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys
 /// (`key_a = key_bits` with bit 63 = 0, `key_b = 0`), guarded by
 /// `Heap::version_of(coll_idx)`. `#[repr(C)]`, 32 bytes for x86-64 JIT probing.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct CollLookupMemo {
@@ -602,7 +602,7 @@ pub(crate) struct CollLookupMemo {
     pub(crate) ans: u64,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl CollLookupMemo {
     pub(crate) const EMPTY: CollLookupMemo = CollLookupMemo {
         coll_op: u32::MAX,
@@ -617,7 +617,7 @@ impl CollLookupMemo {
 /// (`NodePath`, `Scope`, `Parser`, `Printer`, `File`, `opts`), guarded by
 /// `Heap::version_of(idx)`. `writable == 1` iff own writable data slot.
 /// `#[repr(C)]`, 32 bytes for direct x86-64 probing.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct DictPropMemo {
@@ -629,7 +629,7 @@ pub(crate) struct DictPropMemo {
     pub(crate) writable: u64,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl DictPropMemo {
     pub(crate) const EMPTY: DictPropMemo = DictPropMemo {
         idx: u32::MAX,
@@ -643,58 +643,58 @@ impl DictPropMemo {
 
 /// Buckets of `Vm::shape_prop_memo` (2-way set associative by `(shape, key_id)`).
 /// Each bucket holds 2 consecutive 16B `ShapePropMemo` ways (32 bytes total).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const SHAPE_PROP_MEMO_BUCKETS: usize = 8192;
 
 /// Compact buckets of `Vm::shape_prop_memo` (2048 × 2 × 16B = 64 KB).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const SHAPE_PROP_MEMO_BUCKETS_COMPACT: usize = 2048;
 
 /// Total slots of `Vm::shape_prop_memo` (`SHAPE_PROP_MEMO_BUCKETS * 2`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const SHAPE_PROP_MEMO_SLOTS: usize = SHAPE_PROP_MEMO_BUCKETS * 2;
 
 /// Total compact slots of `Vm::shape_prop_memo` (`SHAPE_PROP_MEMO_BUCKETS_COMPACT * 2`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const SHAPE_PROP_MEMO_SLOTS_COMPACT: usize = SHAPE_PROP_MEMO_BUCKETS_COMPACT * 2;
 
 /// Sentinel `ShapePropMemo::slot` for a proved-absent key on a default/null
 /// prototype plain object (`FID_MIRROR_NONE`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const SHAPE_PROP_ABSENT: u32 = 0x8000_0000;
 
 /// Sentinel `ShapePropMemo::slot` when `shape` lacks the key and `es5_proto_memo`
 /// should be probed next on `proto_of[idx]`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const SHAPE_PROP_ES5_PROTO: u32 = 0x8000_0001;
 
 /// Sentinel `ShapePropMemo::slot` when `shape` lacks the key on a class instance
 /// and `class_prop_memo` should be probed next by `(class_id, key_id)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const SHAPE_PROP_CLASS_MISS: u32 = 0x8000_0002;
 
 /// Buckets of `Vm::class_prop_memo` (2-way set-associative, 2 × 32B = 64B cache line
 /// per bucket) keyed by `(class_id, key_id)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const CLASS_PROP_MEMO_BUCKETS: usize = 4096;
 
 /// Compact buckets of `Vm::class_prop_memo` (1024 × 2 × 32B = 64 KB, L2-resident).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const CLASS_PROP_MEMO_BUCKETS_COMPACT: usize = 1024;
 
 /// Total slots of `Vm::class_prop_memo` (`CLASS_PROP_MEMO_BUCKETS * 2`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const CLASS_PROP_MEMO_SLOTS: usize = CLASS_PROP_MEMO_BUCKETS * 2;
 
 /// Total compact slots of `Vm::class_prop_memo` (`CLASS_PROP_MEMO_BUCKETS_COMPACT * 2`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const CLASS_PROP_MEMO_SLOTS_COMPACT: usize = CLASS_PROP_MEMO_BUCKETS_COMPACT * 2;
 
 /// Cached class-chain method or proved-absent lookup result (`value_bits`)
 /// keyed by `(class_id, key_id)`, guarded by `version_of(class_id)`,
 /// `Vm::class_proto_epoch`, and (when `check_chain != 0`) `Heap::chain_epoch`.
 /// `#[repr(C)]`, 32 bytes for direct x86-64 JIT probing.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct ClassPropMemo {
@@ -707,7 +707,7 @@ pub(crate) struct ClassPropMemo {
     pub(crate) value_bits: u64,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl ClassPropMemo {
     pub(crate) const EMPTY: ClassPropMemo = ClassPropMemo {
         class_id: u32::MAX,
@@ -723,7 +723,7 @@ impl ClassPropMemo {
 /// Direct-mapped megamorphic `(shape, key_id) -> (slot, writable)` cache probed
 /// inline from x86-64 `mega_get_prop_stub` / `mega_set_prop_stub`. Shared across
 /// all functions in the VM via canonical property key IDs. `#[repr(C)]`, 16 bytes.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct ShapePropMemo {
@@ -733,7 +733,7 @@ pub(crate) struct ShapePropMemo {
     pub(crate) writable: u32,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl ShapePropMemo {
     pub(crate) const EMPTY: ShapePropMemo = ShapePropMemo {
         shape: 0,
@@ -749,7 +749,7 @@ impl ShapePropMemo {
 /// addresses a slot in one shift) and rooted by `mark_roots` so `SuperCtor`,
 /// `SuperCtorFetch`, `frame_new_target`, and `super_ctor_complete` run without
 /// pushing a `Frame`, and a mid-body bail can materialize the exact `Frame`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct DerivedCtorState {
@@ -767,7 +767,7 @@ pub(crate) struct DerivedCtorState {
     pub(crate) _pad: u64,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl DerivedCtorState {
     const EMPTY: Self = Self {
         frame_depth: 0,
@@ -787,13 +787,13 @@ impl DerivedCtorState {
 
 /// Capacity of [`DerivedCtorStack`]. Deeper `extends` hierarchies fall back to
 /// frame-backed `setup_call` cleanly.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const DERIVED_CTOR_STACK_MAX: usize = 64;
 
 /// Fixed heap-allocated stack of frame-free derived constructor activations so
 /// `<stub:super_ctor>` can inspect/push/pop `DerivedCtorState` directly from
 /// native x86-64 code via `Vm::derived_ctor_stack_raw` without inflating `Vm`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 pub(crate) struct DerivedCtorStack {
     pub(crate) depth: u32,
@@ -801,7 +801,7 @@ pub(crate) struct DerivedCtorStack {
     pub(crate) slots: [DerivedCtorState; DERIVED_CTOR_STACK_MAX],
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl DerivedCtorStack {
     pub(crate) const EMPTY: Self = Self {
         depth: 0,
@@ -946,7 +946,7 @@ impl<'a> IntoIterator for &'a mut FrameStack {
 
 /// Cached `%Function.prototype%` slot indices and pristine native `Value` bits
 /// for `.call`, `.apply`, and `.bind`, guarded by `version_of(fn_proto)`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy)]
 pub(crate) struct CiPristine {
     pub(crate) ver: u32,
@@ -958,7 +958,7 @@ pub(crate) struct CiPristine {
     pub(crate) bind_bits: u64,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl CiPristine {
     pub(crate) const EMPTY: CiPristine = CiPristine {
         ver: u32::MAX,
@@ -1377,7 +1377,7 @@ const EVAL_POOL: usize = 1 << 14;
 const EVAL_POOL_RESERVE: usize = EVAL_POOL;
 #[cfg(any(feature = "safe-sandbox", target_arch = "wasm32"))]
 const EVAL_POOL_RESERVE: usize = 1024;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 const _: () = assert!(
     EVAL_POOL_RESERVE == EVAL_POOL,
     "the JIT pins `globals`: reserve the whole eval pool"
@@ -1507,7 +1507,7 @@ pub(crate) fn pack_deleted_intrinsic(idx: u32, bit: u8) -> u64 {
 /// Exact roots for one active Tier-C native activation.
 /// `active` is explicit because a compiled script/plain activation can have no
 /// Closure identity while still suspending an outer frame-free activation.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // repr(C): the B189b emitted call lane saves/installs/restores this state as
 // three raw qwords through `JIT_ACTIVATION_OFFSET`; the layout below is the
@@ -1540,7 +1540,7 @@ struct TiercActivationState {
 /// Suspended frame-free Tier-C activations kept as explicit VM roots. A
 /// frame-backed outer activation consumes no slot, so retain two levels of
 /// headroom under the native-call cap for fail-before-native fallback.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) const TIER_C_ACTIVATION_ROOT_STACK_MAX: usize = JIT_REGION_CALL_MAX as usize - 2;
 
 /// B243: the root stack of suspended frame-free activations, as a FIXED
@@ -1552,7 +1552,7 @@ pub(crate) const TIER_C_ACTIVATION_ROOT_STACK_MAX: usize = JIT_REGION_CALL_MAX a
 /// with one aligned 8-byte store into `slots[depth]` then `inc depth`, and
 /// pops with one `dec`. Shrinking slots from 24B to 8B also trims 32 KiB
 /// from `Vm`. Layout is asserted in `host_api.rs`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 struct ActivationRootStack {
@@ -1561,7 +1561,7 @@ struct ActivationRootStack {
     slots: [[u32; 2]; TIER_C_ACTIVATION_ROOT_STACK_MAX],
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl ActivationRootStack {
     const EMPTY: Self = Self {
         depth: 0,
@@ -1623,14 +1623,14 @@ impl ActivationRootStack {
 /// copy that unaligned 8-byte loads read back across its byte and word
 /// stores, which store-to-load forwarding cannot serve (a stall on every
 /// cross call).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TiercActivationToken {
     prior: [u64; 3],
     rooted_prior: bool,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl TiercActivationState {
     const EMPTY: Self = Self::new(false, false, NO_CLOSURE, NO_CLOSURE, 0);
 
@@ -3561,7 +3561,7 @@ pub struct Vm<'p> {
     /// Direct-mapped shape transition cache for `jit_append_data_prop` keyed by
     /// `(before_shape, packed_name)` -> `after_shape`, avoiding thread-local
     /// `SHAPE_TABLE` lookups on repeated object-literal appends.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) static_append_shape_cache: Box<[(u32, u64, u32)]>,
     /// Q7 method/accessor-inline receiver recording: per `(func_id<<32)|ip`
     /// CallMethod/GetProp/SetProp site that resolved a Class method/getter/setter,
@@ -3571,8 +3571,8 @@ pub struct Vm<'p> {
     /// unreliable for `var o = arr[i]; o.x` (o is loaded indirectly). NOT a GC
     /// root: a stale/reused-slot entry is rebuilt-from-live at compile time and
     /// each arm is runtime identity+version-guarded, so a dead entry is harmless.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
+    #[cfg(jit_native)]
     mi_recv: rustc_hash::FxHashMap<u64, Vec<u64>>,
     /// Reusable scratch buffer for the `GetIndexConcat`/`SetIndexConcat` fused
     /// computed-key fast path: the `"prefix" + i` key is assembled here and
@@ -3679,7 +3679,7 @@ pub struct Vm<'p> {
     /// EVAL_POOL extent at boot and never exceeded, so neither growing its
     /// length nor moving `Vm` invalidates the allocation address. Kept explicit: emitted code must not depend on
     /// Rust's private `Vec` field layout.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     globals_raw: u64,
     /// One contiguous register file shared by all live frames; each frame owns
     /// the window `[base, base + reg_count)`.
@@ -3937,54 +3937,54 @@ pub struct Vm<'p> {
     /// revalidate live bounds, key and descriptor before reading/writing.
     /// Bounded because shapes and sites are bounded; pure memo entries may be
     /// dropped freely.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_shape_slot: rustc_hash::FxHashMap<(u32, u32), u32>,
     /// (site, receiver shape) pairs whose property miss resolved to an
     /// accessor while the site's ways thrashed: the next miss there takes
     /// `PROP_VIA_IC` straight away. A hint only (that route serves every
     /// property); bounded like `jit_shape_slot`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_acc_route: rustc_hash::FxHashSet<(u32, u32)>,
     /// The sites `jit_shape_slot` holds an entry for, kept with it (neither
     /// ever drops one): the direct-miss gate's proof set.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_shape_slot_sites: rustc_hash::FxHashSet<u32>,
     /// The last property append each JIT `SetProp` site proved, by IC site
     /// index (`helpers_misc::AddWay`): a constructor's `this.x = v` adds a
     /// key to a new object every time, which no identity or shape way can
     /// serve, and the miss path re-walked the prototype chain and refilled
     /// every cache for each one. Pure memo: every hit rechecks it live.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_add_ways: Vec<AddWay>,
     /// Direct-mapped polymorphic property-append memo keyed by
     /// `(before_shape, class_or_proto, key_id)`: serves polymorphic DOM/AST
     /// constructors (`Node`, `Element`, `HTMLElement`) whose `this.x = v`
     /// sites see dozens of subclasses without thrashing 1-way `jit_add_ways`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_add_memo: Vec<AddMemoEntry>,
     /// Raw pointer mirror of `jit_add_memo` for zero-FFI inline transitions in
     /// `emit_mega_set_prop_stub` (0 until `jit_add_memo` is lazily allocated).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) jit_add_memo_raw: usize,
     /// Polymorphic `(shape, slot)` observations harvested from Tier O cold
     /// `<stub:mega_prop>` hits, keyed by `(target_func_id, target_ip)` so both
     /// top-level and inlined `GetPropShape` / `InlineMegaGetProp` sites can
     /// self-upgrade to `Op::GetPropPoly` on replan.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     opt_poly_obs: rustc_hash::FxHashMap<(u32, u32), Vec<(u32, u32)>>,
     /// Number of poly-shape replans performed per Tier O caller `func_id` (capped at 2).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     opt_poly_replans: rustc_hash::FxHashMap<u32, u32>,
     /// Callers that observed at least one new `(shape, slot)` during their current
     /// poly-harvest budget window and should replan once their budget hits 0.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     opt_poly_harvest_gained: rustc_hash::FxHashSet<u32>,
     /// Per-`func_id` countdown budget checked inline on Tier O cold `<stub:mega_prop>`
     /// hits (`0` = skip harvest; `> 0` = call `jit_opt_poly_harvest`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     opt_harvest_budget: Vec<u32>,
     /// Raw pointer mirror of `opt_harvest_budget` (`0` until first Tier O compile).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) opt_harvest_budget_raw: usize,
     /// Direct-mapped Symbol-keyed class-instance property-append memo for
     /// `jit_set_index` and interpreter `set_index` (`this[NEXT] = ...` in LinkeDOM).
@@ -3994,7 +3994,7 @@ pub struct Vm<'p> {
     /// method to shadow): `helpers_misc::class_set_memo_hit`. Empty until
     /// the first such store. A hint: a hit only sends the store to the
     /// general path sooner.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     class_set_memo: Vec<[u32; 5]>,
     /// The shapes the keys of `FinalizeObjectKeyed` sites made
     /// (`helpers_misc::KeyedLiterals`); none until the first such literal.
@@ -4005,76 +4005,76 @@ pub struct Vm<'p> {
     /// `FinalizeObjectKeyed` site whose keys are constants
     /// (`Vm::keyed_literal_plans`), by shape: each boxed once and kept for
     /// the VM's life, since `shape_key_plans` may move its own.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     keyed_literal_pins: rustc_hash::FxHashMap<u32, Box<crate::bytecode::StaticKeyPlan>>,
     /// Raw pointer mirror of `sym_add_memo` for zero-FFI inline Symbol appends
     /// in `emit_keyed_memo_set_stub` (0 until `sym_add_memo` is allocated).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) sym_add_memo_raw: usize,
     /// The proofs of Tier O's fused constructor stores (`Op::AddRun`), in
     /// sets of two by site, shape and class (`helpers_misc::AddRunEntry`,
     /// `jit_add_run_prove`). Empty until the first proof is asked for.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     add_run_memo: Vec<helpers_misc::AddRunEntry>,
     /// The address of `add_run_memo`'s first entry (0 while it is empty).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) add_run_memo_raw: usize,
     /// 64-entry direct-mapped cache for `resolve_ctor_chain_cached`: resolves
     /// ctor-less derived class chains + `ctor_fn` + `(fid, closure)` in O(1),
     /// guarded by `versions[start_ci]` and `heap.chain_epoch`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     derived_ctor_chain_cache: [engine::DerivedCtorChainEntry; engine::DERIVED_CTOR_CHAIN_SLOTS],
     /// Direct-mapped cache for `native_cb_entry`: skips repeated `proto_has_handler_ops`
     /// scans and `Jit::compiled`/`cross_entry` map lookups on hot array HOF callbacks.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     native_cb_cache: [misc_methods::NativeCbCacheEntry; misc_methods::NATIVE_CB_CACHE_SLOTS],
     /// The class method each JIT `GetProp` site last read off a class
     /// instance, by IC site index (`helpers_misc::ClassRead`): no way of the
     /// emitted probe serves a key that lives on the class, so every read
     /// came to the miss helper. Pure memo: every hit rechecks it live.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_class_reads: Vec<ClassRead>,
     /// The own data slot an inlined leaf body's `GetProp` last read, by its
     /// `(callee fid, name)` key, direct-mapped (`helpers_misc::LeafRead`).
     /// Pure memo: every hit rechecks the receiver's shape live.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_leaf_reads: Box<[LeafRead]>,
     /// The class method each compiled class-method `CallMethod` site last
     /// resolved, direct-mapped by site (`helpers_misc::MethodMemo`). Pure
     /// memo: every hit rechecks the cache way's guards live.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_method_memo: Box<[MethodMemo]>,
     /// One byte per class declaration a compiled private-field lane baked a
     /// brand of (`codegen::PrivLane::flag`), at an address that never moves:
     /// 1 while that declaration has been evaluated once, cleared by the
     /// second evaluation (`MakeClass`) before any of its code runs, since
     /// from then on the same compiled method can run under another brand.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) jit_private_class_flags: rustc_hash::FxHashMap<u32, Box<u8>>,
     /// Per constructor body: whether it only stores its arguments and
     /// constants into `this`, and the proof of the last receiver a compiled
     /// `new` answered that way (`engine::ctor_store`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     ctor_stores: rustc_hash::FxHashMap<u32, engine::ctor_store::CtorStore>,
     /// The constructor `ctor_store_new` served last: its fid, stores and
     /// proof (a copy of its `ctor_stores` entry, rechecked at every use).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     ctor_store_last: engine::ctor_store::CtorStoreLast,
     /// Per function: 0 not yet scanned, 1 its body cannot observe its frame's
     /// `new.target` (so a compiled `new` may run it frame-free), 2 it can
     /// (`Vm::ctor_body_framefree`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     ctor_framefree: Vec<u8>,
     /// Per derived constructor function: 0 not yet scanned, 1 frame-free with
     /// `this_tdz` skipped (linear/unbypassable `SuperCtor` before any
     /// `ThisCheck`), 2 frame-free with `this_tdz` tracked, 3 must run framed.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     ctor_derived_ff: Vec<u8>,
     /// Stack of active frame-free derived constructor activations, rooted in
     /// `mark_roots` and accessed via `derived_ctor_stack_raw` by `<stub:super_ctor>`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) derived_ctor_stack: Box<DerivedCtorStack>,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) derived_ctor_stack_raw: u64,
     /// Each shape's key list as a shared plan, by shape id, for the objects
     /// the JIT's add ways and the interpreter's cached adds append to
@@ -4136,13 +4136,13 @@ pub struct Vm<'p> {
     /// Single pending result for the exact MEM-only non-global exec region.
     /// No native/user-code re-entry is permitted while populated; every
     /// region exit first materializes it into its skipped global binding.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     regexp_scalar_exec_pending: Option<proxy_regexp::RegexpScalarExecPending>,
     /// Allocation-free span cache for Tier O escape-free `re.exec(s)` results:
     /// holds raw byte spans `(start, end)` for groups `0..=8` plus the subject
     /// and regex handles so `.length`, `+m[k]`, `.index`, and `.groups` reads
     /// avoid heap allocations, while cold bails materialize the exact Array.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) exec_spans: ExecSpansCache,
     /// RegExp legacy statics backing `RegExp.input`/`$_`/`lastMatch`/`$&`/
     /// `lastParen`/`$+`/`leftContext`/`$``/`rightContext`/`$'`/`$1`–`$9`, laid
@@ -4250,7 +4250,7 @@ pub struct Vm<'p> {
     /// Direct-mapped 256-slot cache of hidden main-realm `HeapObj::RegExp`
     /// vehicles for elided single-use inline regex literals in Tier O
     /// (`Vm::regexp_lit_cached_vehicle`); empty until first used.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     pub(crate) regexp_lit_cache: Vec<RegExpLitCacheSlot>,
     /// The plain JSON walk's per-shape key decisions (`mathjson::JsonShapes`),
     /// kept across `JSON.stringify` calls: a shape id is never reissued.
@@ -4279,7 +4279,7 @@ pub struct Vm<'p> {
     /// base, for the frame its bail or throw materializes
     /// (`Vm::adopt_lazy_handlers`). Empty except between such an exit and its
     /// finish. Holds no `Value`s.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) lazy_handlers: Vec<(usize, Handler)>,
     /// Reusable pointer/size pairs for deduplicating shared compiled RegExp
     /// programs during the periodic resident-memory audit. Regex literals,
@@ -4359,20 +4359,20 @@ pub struct Vm<'p> {
     /// Marked with `ObjMap::class_proto` + `pin_mirror_dict` so every mutation
     /// goes through `note_class_proto_mutation`, which steps `Heap::versions[idx]`
     /// to invalidate the switch guard immediately.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     const_watched_objs: crate::slot_table::YoungTrackSet,
     /// Objects that were previously in `const_watched_objs` and later mutated;
     /// excluded from future `build_const_prop_plan` auto-watching.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     const_watched_invalidated: crate::slot_table::YoungTrackSet,
     /// Cached static purity proofs for 1-arg pure closure factories (`fid -> info`),
     /// cleared on every major GC so no global/prototype state or heap slot pins permanently.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) pure_factory_info: rustc_hash::FxHashMap<u32, Option<PureFactoryInfo>>,
     /// Bounded (16-entry) content-keyed memo cache for non-escaping call-only
     /// 1-arg pure closure-factory calls (`29A`), rooted across minor GC and
     /// cleared on every major GC.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) pure_factory_memo: Vec<PureFactoryEntry>,
     /// A built-in constructor object's `name` as created ([[InitialName]]),
     /// captured just before the first redefinition or deletion of its own
@@ -4508,8 +4508,7 @@ pub struct Vm<'p> {
     pub(crate) ta_read_cache: Box<[TaReadSlot; TA_READ_CACHE_LEN]>,
     /// Stable raw base pointer to [`Self::ta_read_cache`] for zero-FFI JIT probes.
     #[cfg(all(
-        feature = "jit",
-        target_arch = "x86_64",
+        jit_native,
         not(any(feature = "meter-only", feature = "safe-sandbox"))
     ))]
     pub(crate) ta_read_cache_raw: u64,
@@ -4701,11 +4700,11 @@ pub struct Vm<'p> {
     /// just `%Array%` itself.
     array_ctor: u32,
     /// The `Object` constructor (the `%Object%` intrinsic). 0 until setup.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     object_ctor: u32,
     /// Exact main-realm identities for the guarded `GlobalFn` bytecode, indexed
     /// by `GlobalFn::index()`. A fixed table keeps the hot guard hash-free.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) global_fn_intrinsics: [u32; crate::bytecode::GlobalFn::COUNT],
     /// Exact main-realm identities for captured `RegExpMethod` calls. Unlike a
     /// live prototype-slot proof these remain valid when an argument mutates
@@ -4714,7 +4713,7 @@ pub struct Vm<'p> {
     /// Exact main-realm identity of `%String.prototype%.split` for Tier O's
     /// direct register-arg `jit_str_split_direct_reg` lane (rooted in GC).
     #[cfg_attr(
-        not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))),
+        not(all(jit_native, not(feature = "safe-sandbox"))),
         allow(dead_code)
     )]
     pub(crate) str_split_intrinsic: u32,
@@ -4747,7 +4746,7 @@ pub struct Vm<'p> {
     /// Memo for `%ArrayIteratorPrototype%.next`: `(arr_iter_proto_ver, data_slot)`.
     /// Reading `map.val_at(data_slot)` while `version_of(arr_iter_proto) == ver`
     /// observes in-place data overwrites with zero string lookup.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     arr_iter_next_memo: (u32, u32),
     /// B191: boot-time snapshots of %String.prototype% / %Array.prototype%'s
     /// own method slots (`name` → the installed native's Value bits, captured
@@ -4902,10 +4901,10 @@ pub struct Vm<'p> {
     /// The last class a compiled `new` resolved (`jit_new_base_class`): its
     /// Value bits, its slot's version then, and its constructor's fid,
     /// closure and Value bits. All-zero (no class has bits 0) until set.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) new_class_memo: (u64, u32, u32, u32, u64),
     /// The callee of the last `new` the interpreter asked `new_stored` about.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) new_stored_memo: engine::ctor_store::NewStoredMemo,
     /// Set by the module loader just before executing a MODULE BODY: the
     /// next alloc_async (the body's own activation) marks its result promise
@@ -5463,7 +5462,7 @@ pub struct Vm<'p> {
     matchall_spares: proxy_regexp::MatchallSpares,
     /// The pristine for-of protocol of a %RegExpStringIterator%, as slots
     /// (`Vm::regexp_iter_protocol_memo`; a `Cell` for the `&self` proofs).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     regexp_iter_protocol: std::cell::Cell<Option<proxy_regexp::RegexpIterProtocolMemo>>,
     /// Cached `%RegExp.prototype%` intrinsic slot guards for `replace`/`exec`/
     /// `split`/`flags` fast paths (`Cell` so `&self` predicates can populate it).
@@ -5540,47 +5539,47 @@ pub struct Vm<'p> {
     /// Direct-mapped `(first_proto, func, name) -> (vals_ptr, slot)` memo for
     /// polymorphic ES5 prototype-chain reads and proved absences (`jit_get_prop_miss`
     /// and `jit_get_prop_leaf`), allocated lazily on first ES5 prototype miss.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) es5_proto_memo: Vec<Es5ProtoMemo>,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) es5_proto_memo_raw: u64,
     /// Indices of populated slots in `es5_proto_memo` so Tier-C/Tier-O
     /// planners scan only live entries instead of all 4,096 slots.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) es5_proto_memo_occupied: Vec<u16>,
     /// Direct-mapped `(idx, packed) -> (ver, vals_ptr, slot)` memo for
     /// dictionary-mode (`shape::DICT`) own DATA reads (`jit_get_prop_miss` and
     /// `mega_get_prop_stub`), allocated lazily on first DICT miss.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) dict_prop_memo: Vec<DictPropMemo>,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) dict_prop_memo_raw: u64,
     /// 2-way `(shape, key_id) -> slot` memo for megamorphic shaped
     /// `GetProp` misses (>32 AST shapes), probed inline from `mega_get_prop_stub`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) shape_prop_memo: Vec<ShapePropMemo>,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) shape_prop_memo_raw: u64,
     /// 2-way `(coll_idx, op, key) -> ans` memo for proved `Map.get`/`Map.has`/`Set.has`
     /// lookups on packed 1..=8B ASCII strings and `i32` keys, guarded by
     /// `Heap::version_of(coll_idx)` and probed zero-FFI from `<stub:coll_lookup>`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) coll_lookup_memo: Vec<CollLookupMemo>,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) coll_lookup_memo_raw: u64,
     /// 1-slot cache for `jit_array_push` 1-hop Array subclass prototypes (e.g.
     /// DOM `NodeList extends Array`): `(first_proto_idx, proto_ver, chain_epoch)`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) arr_push_sub_cache: (u32, u32, u32),
     /// 1-slot cache for zero-FFI `<stub:arr_search>` / `<stub:arr_push>` /
     /// `<stub:arr_pop>` / `<stub:arr_at>` on plain 1-hop Array subclasses (e.g.
     /// `NodeList extends Array`) proven to reach `arr_proto` with no indexed keys
     /// and no override of `push`/`pop`/`indexOf`/`includes`/`at`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) arr_sub_proto_bits: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) arr_sub_proto_ver: u32,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) arr_sub_proto_epoch: u32,
     /// Direct-mapped 1024-entry `(before_shape, after_shape)` transition cache for
     /// `init_data_prop_dyn_object`, `init_data_prop_static_object`, `define_field_append`,
@@ -5594,73 +5593,73 @@ pub struct Vm<'p> {
     /// Direct-mapped `(class_id, key_id) -> value_bits` memo for class methods
     /// and proved-absent properties across all receiver shapes of a class,
     /// probed inline from `mega_get_prop_stub`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) class_prop_memo: Vec<ClassPropMemo>,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) class_prop_memo_raw: u64,
     /// Canonical VM-wide property-name -> `u32` ID (`1..`) so megamorphic
     /// `(shape, key_id)` / `(first_proto, key_id)` / `(idx, key_id)` memos are
     /// shared across every function in the program without per-function thrashing.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) prop_key_map: rustc_hash::FxHashMap<Box<str>, u32>,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) prop_key_cache: Vec<Vec<u32>>,
     /// Cached raw base of `Vm::keyed_slot_memo` (0 while empty; fixed 4096-slot
     /// buffer once allocated) for direct x86-64 `keyed_memo_get_stub` probing.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) keyed_slot_memo_raw: u64,
     /// Per-`(func_id, ip)` constant-key shaped `GetIndex` feedback (e.g.
     /// `ownerDocument[MIME]`, `this[NEXT]`) consumed by Tier O to emit inline
     /// shape-guarded slot loads ahead of `<stub:keyed_get>`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) keyed_get_ic: rustc_hash::FxHashMap<(u32, u32), indexing_date::KeyedGetSite>,
     /// Per-`(func_id, ip)` constant-key shaped `SetIndex` feedback (e.g.
     /// `node[NEXT] = next`, `node[PREV] = prev`) consumed by Tier O to emit
     /// inline shape-guarded slot stores ahead of `<stub:keyed_set>`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) keyed_set_ic: rustc_hash::FxHashMap<(u32, u32), indexing_date::KeyedGetSite>,
     /// Write-through non-empty flag for `deferred_ns_state` so x86-64 stubs
     /// guard it in 1 byte load.
-    #[cfg(any(not(feature = "wasm-no-fs-loader"), all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(any(not(feature = "wasm-no-fs-loader"), jit_native))]
     pub(crate) deferred_ns_nonempty: u8,
     /// Snapshot of pristine `%Function.prototype%` (`shape`, `"call"` slot,
     /// `FN_CALL` native bits) and `Array`/`Array.isArray` bits recorded at the
     /// end of `setup_globals` for native `fn.call` and `Array.isArray` stubs.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn_proto_shape: u32,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn_proto_call_slot: u32,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn_call_native_bits: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn_proto_apply_slot: u32,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) fn_apply_native_bits: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) array_ctor_bits: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) array_is_array_bits: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) proto_has_own_bits: u64,
     /// Snapshot of `heap.version_of(obj_proto)` at the end of `setup_globals`,
     /// guarding `SHAPE_PAIR_ABSENT_SLOT` inline shape-way hits in `emit_ic_probe`
     /// and the native `structuredClone` fast path.
-    #[cfg(any(feature = "node", all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(any(feature = "node", jit_native))]
     pub(crate) obj_proto_setup_ver: u32,
     /// Snapshot of `Symbol.iterator` Value bits and pristine
     /// `%Array.prototype%[Symbol.iterator]` slot pointer & version for inline
     /// `arr[Symbol.iterator]` resolution in `emit_keyed_memo_get_stub`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) sym_iterator_bits: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) arr_proto_iter_slot_ptr: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) arr_proto_iter_ver: u32,
     /// Snapshot of pristine `%String.prototype%.charCodeAt` slot pointer and
     /// value bits for inline ASCII `charCodeAt` (guarded by `STR_PROTO_CCA_CLEAN`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) str_proto_cca_slot_ptr: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) str_proto_cca_fn_bits: u64,
     /// Ordinary functions whose `prototype` was made non-writable
     /// (`Object.defineProperty(f, "prototype", {writable: false})`,
@@ -5693,7 +5692,7 @@ pub struct Vm<'p> {
     /// `u32::MAX` when the scalar HTMLDDA lane is disabled. Any heap object
     /// with `idx > typeof_special_max`, non-DICT JS shape, and plain/class fid
     /// mirror word is guaranteed `typeof === "object"` without an FFI call.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     typeof_special_max: u32,
     /// The `Proxy` constructor object (no `.prototype`). 0 until setup.
     proxy_ctor: u32,
@@ -5807,7 +5806,7 @@ pub struct Vm<'p> {
     regexp_proto_slots: [std::cell::Cell<u32>; 2],
     /// Memoized `(version_of(str_proto), match_slot)` for fast intrinsic
     /// `String.prototype.match` verification in fused `str.slice(start).match(re)`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
     str_match_slot_memo: std::cell::Cell<(u32, u32)>,
     /// The single canonical %ThrowTypeError% intrinsic — shared by
     /// Function.prototype.{caller,arguments} and a strict (unmapped) arguments
@@ -5840,7 +5839,7 @@ pub struct Vm<'p> {
     /// Pre-boxed `Value::heap(global_this).bits()` (or `Value::UNDEFINED.bits()`
     /// while `global_this == 0`), read directly by `cross3_dyn_stub` for sloppy
     /// plain calls.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) global_this_bits: u64,
     /// `Math.random()` PRNG state (xorshift64*). Deterministically seeded, so a
     /// program's random sequence is reproducible run-to-run (and JIT-on == off).
@@ -5848,12 +5847,12 @@ pub struct Vm<'p> {
     /// Native JIT tier (`feature = "jit"`): the mature x86-64 multi-tier backend
     /// and the guarded ARM64 integer baseline. Both share this VM's register
     /// window and bail to the interpreter at an exact bytecode ip.
-    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(jit_native)]
     jit: crate::codegen::Jit,
     /// JIT on/off (set from `ZIPP_NOJIT` env var at construction) — lets a
     /// single binary A/B the JIT against the pure interpreter for honest
     /// measurement.
-    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(jit_native)]
     jit_enabled: bool,
     /// The JIT refused rather than only not wanted: `ZIPP_NOJIT`, the
     /// embedder turning it off (`set_jit_enabled(false)`, as the sandbox's
@@ -5861,26 +5860,26 @@ pub struct Vm<'p> {
     /// wasmi (`Vm::wasm_runtime`). A program that starts interpreted for its
     /// size (`jit_wanted`) or because it compiles lazily still compiles its
     /// WebAssembly: that choice is about its own JavaScript.
-    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(jit_native)]
     jit_refused: bool,
     /// Current native self-recursion depth (guards `jit_self_call`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_recurse_depth: u32,
     /// How deep `jit.hot.call_depth` may go in this VM (`native_call_cap`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_call_cap: u32,
     /// Exact root identities for the current Tier-C native activation. Every
     /// nested activation saves the complete prior state below: frame-free
     /// callable identity must survive GC while native callers are suspended.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_tierc_activation: TiercActivationState,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_tierc_activation_stack: ActivationRootStack,
     /// One-shot flag a region call helper sets when its bail is NOT a
     /// region-quality signal (depth-cap deopt, or a throw the call legitimately
     /// produced): `try_run_osr` consumes it and skips the deopt-eviction count
     /// for that exit, so legal recursion / caught throws don't evict hot regions.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     osr_deopt_exempt: bool,
     /// Heap strings interned AT REGION-COMPILE TIME for the region's multi-char
     /// string `LoadConst`s (their bits are embedded in the native code as
@@ -5888,14 +5887,14 @@ pub struct Vm<'p> {
     /// embedded strings could be swept and their slots reused while the region
     /// still materializes them. Grows only at compile time; bounded by the
     /// number of string constants across compiled regions.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_const_strings: Vec<Value>,
     /// Prefix of `jit_const_strings` already promoted to OLD by prior GCs.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     jit_const_strings_old: usize,
     /// Deduplication set for non-extensible watched-table function values rooted
     /// in `jit_const_strings` (e.g. ESM namespace exports like `boolbase.falseFunc`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) const_props_rooted_fns: rustc_hash::FxHashSet<u64>,
     /// Method-inlining (MI) eligibility memo, indexed by unified `func_id`:
     /// `i32::MIN` = not yet computed; `-1` = ineligible (the off-frame evaluator
@@ -5903,7 +5902,7 @@ pub struct Vm<'p> {
     /// straight-line body length to evaluate. Filled once per fid by
     /// `method_body_inlinable`, so the hot per-call path skips the body re-scan.
     /// Sound because a FuncProto's code is immutable for the program's life.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     mi_cache: Vec<i32>,
     /// B82 `%Function.prototype%` SLOT memo for the `f.call`/`f.apply`/`f.bind`
     /// fast paths: `(fn_proto version when computed, own "call" slot, own
@@ -5913,7 +5912,7 @@ pub struct Vm<'p> {
     /// slot's VALUE is re-read on every call (an in-place overwrite bumps
     /// nothing — the fn-bits re-read precedent), so `Function.prototype.call = g`
     /// falls back immediately.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     ci_pristine: CiPristine,
     /// The PROTOTYPE half of the pristine `ta.length` proof
     /// (`ta_length_is_intrinsic`), memoized in two parts. The shared part,
@@ -5952,14 +5951,14 @@ pub struct Vm<'p> {
     /// so the Vec never reallocates while native JIT code holds a raw pointer
     /// into it. 0 until `reserve_jit_regs` runs (interpreter-only builds ignore
     /// it). Exceeding it throws RangeError — a tighter bound than MAX_FRAMES.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     reg_capacity: usize,
     /// One-past-the-end byte address of the pinned register buffer
     /// (`regs.as_ptr().add(reg_capacity) as usize`), 0 until `reserve_jit_regs`
     /// runs. Lets Tier-C / region prologues perform the leaf-inline headroom
     /// check (`regs_end - base >= needed * 8`) inline instead of calling
     /// `jit_regs_fits`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     regs_end_raw: usize,
     /// High-water mark: the largest `regs.len()` ever reached (and thus
     /// initialized). A native self-call window at or below this can be exposed
@@ -5968,7 +5967,7 @@ pub struct Vm<'p> {
     /// avoids re-zeroing the callee window on every recursive call once the
     /// recursion has reached its deepest native level. Backing buffer is pinned
     /// (`reserve_jit_regs`) so initialized slots stay valid for the VM's life.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     regs_hw: usize,
     /// Mark-sweep GC. `gc_floor` is the first collectable slot: everything below
     /// it (the interned strings + all built-ins allocated during setup) is pinned
@@ -6012,7 +6011,7 @@ pub struct Vm<'p> {
     /// Object.values/entries, CreateListFromArrayLike; 15 September audit).
     host_result_roots: Vec<Value>,
     /// What the interpreter last ran `new` of, by site (`Vm::note_new_site`).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(crate) new_sites: Vec<engine::ctor_store::NewSite>,
     /// Node's globals (`lang/js/node`): installed for this run, the partial
     /// lines `process.stdout`/`stderr.write` left, and the function the
@@ -6345,15 +6344,15 @@ pub(crate) use engine::{file_url, strip_verbatim, ModuleText};
 #[cfg(not(feature = "wasm-no-fs-loader"))]
 pub(crate) use base64::decode_base64;
 pub(crate) use engine::large_programs_run_jit;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use engine::CTOR_CHAIN_NEW_CLASS_OK;
 pub(crate) mod host_api;
 #[cfg(feature = "plugin-host")]
 pub mod plugin_host;
 mod indexing_date;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use construct::instanceof_memo_on as instanceof_memo_enabled;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use indexing_date::{
     KSM_ABSENT_MASK, KSM_ABSENT_NULL_PROTO, KSM_CLASS_MASK, KSM_CLASS_PRESENT, KSM_ES5_PROTO,
     KSM_IMMUTABLE_KEY, KSM_PURE_SHAPE, KSM_WRITABLE_DATA,
@@ -6384,7 +6383,7 @@ mod cldr_dtf_en;
 mod cldr_en;
 mod cldr_ja;
 mod cldr_zh;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 mod closure_make_jit;
 mod coerce;
 mod coll_compact;
@@ -6402,14 +6401,14 @@ mod lite;
 #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
 mod loop_tier;
 pub(crate) mod text_codec;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 mod field_stream;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 mod function_literal_jit;
 pub(crate) mod gc;
 mod helpers_datetime;
 mod helpers_json;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 #[repr(C)]
 pub(crate) struct ExecSpansCache {
     /// `[start_0, end_0, ..., start_8, end_8]` (`u32::MAX` = unmatched).
@@ -6430,7 +6429,7 @@ pub(crate) struct ExecSpansCache {
     pub(crate) slice_start: u32,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl ExecSpansCache {
     pub(crate) const EMPTY: Self = Self {
         spans: [u32::MAX; 18],
@@ -6451,13 +6450,13 @@ pub(crate) mod helpers_num2;
 pub(crate) mod helpers_numeric;
 mod index_walk;
 mod intl;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 mod iter_jit;
 mod iterhelpers;
 mod locale_tag;
 mod misc_methods;
 pub(crate) mod native;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 mod object_literal_jit;
 #[cfg(all(feature = "meter-only", not(feature = "jit")))]
 mod object_loop;
@@ -6475,12 +6474,12 @@ pub(crate) use async_runtime::async_job_window_stats;
 pub(crate) use async_runtime::async_stats;
 pub(crate) use coerce::concat_pair_stats;
 pub(crate) use coerce::pad2_concat_stats;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use coerce::pad2_concat_stats_enabled;
 pub(crate) use coerce::pad2_conditional_stats;
 pub(crate) use coerce::append_site;
 pub(crate) use coerce::SMALL_CONCAT_FLAT_UNITS;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use coerce::{
     jit_str_append_cursor_begin, jit_str_append_cursor_commit, STR_APPEND_CURSOR_ACC_BITS_OFF,
     STR_APPEND_CURSOR_ACTIVE_OFF, STR_APPEND_CURSOR_FRAME_BYTES,
@@ -6501,17 +6500,17 @@ pub(crate) use helpers_misc::cross_fill_stats;
 pub(crate) use helpers_misc::hasprop_pin_absent_stats;
 pub(crate) use helpers_misc::ic_stats;
 pub(crate) use helpers_misc::iter_region_stats;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use helpers_misc::jit_init_data_prop_dyn;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use helpers_misc::jit_super_ctor_fetch;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use helpers_misc::jit_super_ctor_ic;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use helpers_misc::jit_math_bare_is_intrinsic;
 /// Verified global/prototype snapshot guarding a statically pure 1-arg
 /// closure factory (`Step 29A`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) struct PureFactoryInfo {
     pub(crate) deps: Box<[(u32, u64)]>,
     pub(crate) route_epoch: u32,
@@ -6521,7 +6520,7 @@ pub(crate) struct PureFactoryInfo {
 
 /// One memoized `(fid, dense prim/str array elements) -> closure` result for
 /// a non-escaping call-only factory site (`Step 29A`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) struct PureFactoryEntry {
     pub(crate) fid: u32,
     pub(crate) arg_idx: u32,
@@ -6529,15 +6528,15 @@ pub(crate) struct PureFactoryEntry {
     pub(crate) result: Value,
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use helpers_misc::jit_shape_set_barrier;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use helpers_misc::{add_run_salt, jit_add_run_prove};
 pub(crate) use proxy_regexp::{ITFB_GLOBAL, ITFB_INDICES, ITFB_STICKY, ITFB_UNICODE};
 pub(crate) use proxy_regexp::regexp_call_direct_enabled;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use proxy_regexp::rx_scalar_exec_enabled;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use proxy_regexp::rx_scalar_matchall_enabled;
 pub(crate) use proxy_regexp::rxstats::dump as regexp_result_stats;
 pub(crate) use proxy_regexp::rxstats::dump_call_direct as regexp_call_direct_stats;
@@ -6585,10 +6584,10 @@ mod py_ops;
 #[cfg(feature = "python")]
 #[path = "../lang/python/vm/py_rt.rs"]
 mod py_rt;
-#[cfg(all(feature = "python", feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cfg(all(feature = "python", jit_native, not(feature = "safe-sandbox")))]
 pub(crate) use py_rt::py_inst_static_plan;
 #[cfg(feature = "python")]
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(unused_imports))]
+#[cfg_attr(not(jit_native), allow(unused_imports))]
 pub(crate) use py_rt::py_frame_guard_start;
 #[cfg(feature = "python")]
 #[path = "../lang/python/vm/py_gen.rs"]
@@ -6620,11 +6619,11 @@ pub(crate) mod decorators;
 mod ic;
 
 pub(crate) use bigint::*;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use closure_make_jit::*;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use field_stream::*;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use function_literal_jit::*;
 pub(crate) use helpers_datetime::*;
 pub(crate) use helpers_json::*;
@@ -6632,9 +6631,9 @@ pub(crate) use helpers_misc::*;
 pub(crate) use helpers_num2::*;
 pub(crate) use helpers_numeric::*;
 pub(crate) use ic::{GetAct, SetAct, RET_DISCARD};
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use iter_jit::*;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 pub(crate) use object_literal_jit::*;
 
 impl<'p> Vm<'p> {
@@ -6679,7 +6678,7 @@ impl<'p> Vm<'p> {
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 impl<'p> Vm<'p> {
     /// Canonical VM-wide property key ID (`1..`) for `(func_id, name_idx)` so
     /// megamorphic `(shape, key_id)` / `(first_proto, key_id)` / `(idx, key_id)`

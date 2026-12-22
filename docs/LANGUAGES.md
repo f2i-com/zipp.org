@@ -47,7 +47,7 @@ crates/
     bytecode.rs             VM-side wrappers over `zipp-bytecode`
     value.rs heap.rs shape.rs the value representation, objects, hidden classes
     vm/                     the interpreter, the GC, the inline caches, builtins
-    codegen/                the native tiers (x86-64; codegen_aarch64.rs)
+    codegen/                the native tiers (x86-64; a64.rs translates them for ARM64)
     lang/
       mod.rs                the `Language` trait and built-in language dispatch
       js/                   JavaScript: parse/ (jsx.rs: JSX), compile/, node/,

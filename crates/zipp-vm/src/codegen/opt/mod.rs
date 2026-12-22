@@ -8,7 +8,7 @@
 //! `i32`, a boolean or a NaN-boxed value), then allocates machine registers
 //! by linear scan (`alloc`) and emits x86-64 (`emit`).
 //!
-//! A body has Tier C's ABI (`extern "win64" fn(regs, *mut u32 bail, vm)`):
+//! A body has Tier C's ABI (`extern "efiapi" fn(regs, *mut u32 bail, vm)`):
 //! it installs as the function's compiled body and cross entry, and the
 //! interpreter enters it wherever it enters Tier C's. Every speculation is a
 //! guard that carries a frame state: the bytecode position and, for each VM
@@ -1831,8 +1831,7 @@ impl super::Jit {
         if !self.opt_body_current(func_id, body_gen) {
             return;
         }
-        // SAFETY: `_rdtsc` has no preconditions on x86-64.
-        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        let now = crate::codegen::cycle_stamp();
         let (n, since) = self.opt_route_exits.entry(func_id).or_insert((0, now));
         *n += 1;
         if *n < ROUTE_EXITS_LIMIT {

@@ -48,7 +48,7 @@
 //! control back, which is what gives the abort flag a bounded response time even
 //! inside an unbounded loop — the flag is polled in Rust on every lend.
 
-use dynasmrt::{dynasm, DynasmApi, DynasmLabelApi};
+use dynasmrt::{DynasmApi, DynasmLabelApi};
 
 use crate::bytecode::Instr;
 

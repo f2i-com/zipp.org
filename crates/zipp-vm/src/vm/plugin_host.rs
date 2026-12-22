@@ -1004,7 +1004,7 @@ extern "C" fn host_vm_eval_zbc_funcs(
         }
         let base_id = (vm.main_func_count + vm.eval_funcs.len()) as u32;
         let count = protos.len() as u32;
-        #[cfg(all(feature = "python", feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(feature = "python", jit_native))]
         vm.jit.python_functions_installed(base_id as usize, &protos);
         for f in protos {
             let node = vm.eval_arena.funcs.push(vm.eval_func_tail, f);

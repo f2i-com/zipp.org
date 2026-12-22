@@ -582,7 +582,7 @@ impl<'p> Vm<'p> {
                 // all fast-path checks and goes directly to frame push.
                 let fast_val = match kind {
                     ic::CALL_PLAIN => None,
-                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    #[cfg(jit_native)]
                     ic::CALL_REC if argc >= 1 && argc <= 4 && argc == lean.params => {
                         let mut argv = [Value::UNDEFINED; 4];
                         let start = base + arg_base as usize;
@@ -594,11 +594,11 @@ impl<'p> Vm<'p> {
                         self.py_leaf_exec_window(lean.fid, fv, base, arg_base, argc)
                     }
                     ic::CALL_STORE if argc == lean.params => {
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        #[cfg(jit_native)]
                         let stored = self.py_store_body(lean.fid).is_some_and(|stores| {
                             self.with_argv(base, arg_base, argc, |vm, argv| vm.py_store_call(lean.fid, stores, argv))
                         });
-                        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+                        #[cfg(not(jit_native))]
                         let stored = false;
                         if stored {
                             Some(Value::NULL)
@@ -621,7 +621,7 @@ impl<'p> Vm<'p> {
                 }
             }
             PyCallee::Plain(fid, closure, entry) => {
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 let rec_val = if argc >= 1 && argc <= 4 && !self.py_rec_is_no(fid) {
                     let mut argv = [Value::UNDEFINED; 4];
                     let start = base + arg_base as usize;
@@ -631,7 +631,7 @@ impl<'p> Vm<'p> {
                 } else {
                     None
                 };
-                #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+                #[cfg(not(jit_native))]
                 let rec_val: Option<Value> = None;
                 if let Some(v) = rec_val {
                     self.set(base, dst, v);
@@ -899,7 +899,7 @@ impl<'p> Vm<'p> {
         }
         // Settle hot mirror for inline `math.sqrt` (`strop == 11`) so the JIT's
         // inline `emit_py_sqrt_inline` hits on the very first compiled iteration.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             let fi = f.heap_index();
             if self.ic_obj_ok(fi) {
@@ -918,7 +918,7 @@ impl<'p> Vm<'p> {
     /// native (`e.c == 0`: builtin / str method), or a plain Python callee
     /// handled frame-lessly (`StoreBody`, `LeafBody`, or compiled `PyRec`).
     /// For the native tiers' call-bound gate (`codegen::set_py_native_calls`).
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) fn py_call_site_native(&self, func_id: u32, ip: usize) -> bool {
         let e = self.py_ic(func_id, ip);
         let f = Value::from_bits(e.a);
@@ -1065,11 +1065,11 @@ impl<'p> Vm<'p> {
     /// Classify a plain Python callee once at IC population time so hot call
     /// sites dispatch on a single `PyIc::kind` byte with zero redundant probes.
     fn py_classify_callee(&mut self, fid: u32) -> u8 {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.py_store_body(fid).is_some() {
             return ic::CALL_STORE;
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         if self.py_rec_prepare(fid) {
             return ic::CALL_REC;
         }
@@ -1089,7 +1089,7 @@ impl<'p> Vm<'p> {
     /// compiled code's `jit_py_call` only: asked in the interpreter's step
     /// (`py_call_target`) it made every plain Python call 3 to 4% slower
     /// (call_simple, call_defaults), for 4% on str_methods there.
-    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     #[inline]
     pub(super) fn py_strm_hit(&self, e: &PyIc, f: Value) -> Option<(usize, i32)> {
         if e.kind != ic::CALL_ENTRY || e.c != 0 || e.d == 0 || e.a != f.bits() || !f.is_heap() {
@@ -2177,7 +2177,7 @@ impl<'p> Vm<'p> {
             HeapObj::Array(a) if a.len() <= (1 << 24) => {}
             _ => return None,
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.py_repair_seq_arr_mirror(items_idx);
         let p = self.py_rt_for(rt)?;
         let cls = if tuple { p.t_tuple } else { p.t_list };
@@ -3763,7 +3763,7 @@ impl<'p> Vm<'p> {
 
     /// Repair `arr_mirror[items]` for a plain dense Array backing a Python
     /// list or tuple so compiled inline paths hit on subsequent iterations.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(super) fn py_repair_seq_arr_mirror(&mut self, items: u32) {
         if !self.heap.arr_mirror_live(items)
@@ -3849,7 +3849,7 @@ impl<'p> Vm<'p> {
     /// Finish a guarded `d[k] = d.get(k, default) + imm` with one native
     /// probe. The old value and result must both fit the immediate integer
     /// representation. The unmodified instructions handle any other case.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     pub(super) fn py_dict_add(
         &mut self, dict: Value, d: Value, key: Value, default: Value, imm: i32,
     ) -> Option<(Value, Value)> {
@@ -3945,7 +3945,7 @@ impl<'p> Vm<'p> {
         // The commonest case first, in one pass: a list or tuple record of
         // the sequence template's shape and a fast-tier int within its items.
         if let Some((items, i)) = self.py_seq_get_fast(o, k, seq) {
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             self.py_repair_seq_arr_mirror(items);
             let HeapObj::Array(vals) = self.heap.get(items) else {
                 return Ok(None);
@@ -4028,7 +4028,7 @@ impl<'p> Vm<'p> {
     /// Fast non-allocating `d[k] = v` for exact `dict` records of `dict_shape`:
     /// never allocates on the VM heap and never invokes guest code, so compiled
     /// code (`jit_py_set_item_dict`) skips `maybe_gc()` and `refetch(ops)`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(super) fn py_set_item_dict_fast(&mut self, o: Value, k: Value, v: Value, dict: Value) -> bool {
         let Some((idx, map, size_slot)) = self.py_dict_rec_fast(o, dict) else {
@@ -4089,7 +4089,7 @@ impl<'p> Vm<'p> {
                         vals[i] = v;
                     }
                 }
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(jit_native)]
                 self.py_repair_seq_arr_mirror(items);
                 return Ok(true);
             }

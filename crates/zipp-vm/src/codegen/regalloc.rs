@@ -1354,7 +1354,7 @@ fn emit_ta_saxpy_loop_prefix(
             2 => true,
             1 => false,
             _ => {
-                let d = std::arch::is_x86_feature_detected!("avx");
+                let d = crate::codegen::x86_has!("avx");
                 HAS_AVX.store(if d { 2 } else { 1 }, Ordering::Relaxed);
                 d
             }
@@ -2927,6 +2927,7 @@ unsafe fn gemv_load_bias(bias_ptr: *const u8, bias_kind: u32, r: usize) -> f64 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 #[inline]
 unsafe fn gemv_tile4x4_add_xc(
@@ -2953,6 +2954,7 @@ unsafe fn gemv_tile4x4_add_xc(
     _mm256_add_pd(acc, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movehl_ps(t3, t2)), xc3))
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 #[inline]
 unsafe fn gemv_tile4x1_add_f64(
@@ -2966,6 +2968,7 @@ unsafe fn gemv_tile4x1_add_f64(
     _mm256_add_pd(acc, _mm256_mul_pd(_mm256_cvtps_pd(v), xc))
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 #[inline]
 unsafe fn gemv_load_bias4(bias_ptr: *const u8, bias_kind: u32, r: usize) -> core::arch::x86_64::__m256d {
@@ -2979,6 +2982,7 @@ unsafe fn gemv_load_bias4(bias_ptr: *const u8, bias_kind: u32, r: usize) -> core
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 #[inline]
 unsafe fn gemv_widen_x(x_ptr: *const f32, dst: *mut f64, len: usize) {
@@ -2999,6 +3003,7 @@ unsafe fn gemv_widen_x(x_ptr: *const f32, dst: *mut f64, len: usize) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[inline]
 unsafe fn gemv_tile8x4_add_xc(
@@ -3050,6 +3055,7 @@ unsafe fn gemv_tile8x4_add_xc(
     _mm512_add_pd(acc, _mm512_mul_pd(_mm512_cvtps_pd(c3), xc3))
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[inline]
 unsafe fn gemv_tile8x1_add_f64(
@@ -3074,6 +3080,7 @@ unsafe fn gemv_tile8x1_add_f64(
     _mm512_add_pd(acc, _mm512_mul_pd(_mm512_cvtps_pd(v), xc))
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[inline]
 unsafe fn gemv_load_bias8(
@@ -3101,6 +3108,7 @@ unsafe fn gemv_load_bias8(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[inline]
 unsafe fn gemv_widen_x_avx512(x_ptr: *const f32, dst: *mut f64, len: usize) {
@@ -3124,6 +3132,7 @@ unsafe fn gemv_widen_x_avx512(x_ptr: *const f32, dst: *mut f64, len: usize) {
 /// 48/32/16/8-row × 4-col transposed AVX-512F GEMV preserving strict
 /// `vmulpd` + `vaddpd` (never FMA) in exact left-to-right column order
 /// (100% bit-for-bit IEEE-754 identical to JS execution, Step 46G).
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn gemv_f32_avx512(
     w_ptr: *const f32,
@@ -3360,6 +3369,7 @@ unsafe fn gemv_f32_avx512(
 /// memset, zero YMM spills). Keeps 6 (or 4) independent `__m256d` `vaddpd`
 /// chains in flight while preserving strict `vmulpd` + `vaddpd` (never FMA)
 /// in exact left-to-right column order (100% bit-for-bit IEEE-754 identical).
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 unsafe fn gemv_f32_avx_wide(
     w_ptr: *const f32,
@@ -3524,6 +3534,7 @@ unsafe fn gemv_f32_avx_wide(
 /// 8-row × 4-col transposed AVX GEMV (`out[r] = bias[r] + sum_c (f64)W[r,c] * (f64)x[c]`).
 /// Uses strict `vmulpd` + `vaddpd` (never FMA) in exact left-to-right column order
 /// so every output element is 100% bit-for-bit IEEE-754 identical to the scalar JS loop.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 unsafe fn gemv_f32_avx(
     w_ptr: *const f32,
@@ -3663,6 +3674,7 @@ unsafe fn gemv_f32_avx(
 }
 
 /// 4-row SSE2 fallback GEMV for x86-64 CPUs without AVX (100% bit-exact IEEE-754).
+#[cfg(target_arch = "x86_64")]
 unsafe fn gemv_f32_sse2(
     w_ptr: *const f32,
     x_ptr: *const f32,
@@ -3719,7 +3731,10 @@ unsafe fn gemv_f32_sse2(
 /// Win64 helper for [`emit_ta_gemv_loop_prefix`]. Validates disjointness and
 /// numeric bias elements before writing any element to `out`, returning `1` on
 /// completion or `0` to fall back cleanly to the scalar JIT loop.
-extern "win64" fn jit_ta_gemv_f32(args: *const TaGemvArgs) -> u64 {
+#[cfg(target_arch = "aarch64")]
+extern "efiapi" fn jit_ta_gemv_f32(_args: *const TaGemvArgs) -> u64 { 0 }
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn jit_ta_gemv_f32(args: *const TaGemvArgs) -> u64 {
     let a = unsafe { &*args };
     let n_rows = a.n_rows;
     let cols = a.cols;
@@ -3762,9 +3777,9 @@ extern "win64" fn jit_ta_gemv_f32(args: *const TaGemvArgs) -> u64 {
     static HAS_SIMD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let simd = match HAS_SIMD.load(std::sync::atomic::Ordering::Relaxed) {
         0 => {
-            let lvl = if std::arch::is_x86_feature_detected!("avx512f") {
+            let lvl = if crate::codegen::x86_has!("avx512f") {
                 3
-            } else if std::arch::is_x86_feature_detected!("avx") {
+            } else if crate::codegen::x86_has!("avx") {
                 2
             } else {
                 1

@@ -28,7 +28,7 @@ fn regex_audit_parts(entry: RegexAuditEntry) -> (usize, usize) {
 /// The global slots that the program's bytecode stores can reach: the
 /// fail-closed set `slot_guard_key` keys on (eval and Function registration
 /// extend it at run time, in `eval_prog`).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(jit_native)]
 fn bytecode_stored_slots(program: &Program) -> rustc_hash::FxHashSet<u32> {
     let mut slots = rustc_hash::FxHashSet::default();
     for f in &program.functions {
@@ -52,7 +52,7 @@ fn bytecode_stored_slots(program: &Program) -> rustc_hash::FxHashSet<u32> {
 /// reader), so the walk over every instruction of the program is skipped and
 /// the set stays empty. For a Python engine that walk was the whole compiled
 /// runtime, about 85,000 instructions, at every start.
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(jit_native))]
 fn bytecode_stored_slots(_: &Program) -> rustc_hash::FxHashSet<u32> {
     rustc_hash::FxHashSet::default()
 }
@@ -71,7 +71,7 @@ fn bytecode_stored_slots(_: &Program) -> rustc_hash::FxHashSet<u32> {
 /// `ZIPP_NO_JIT_LARGE=1` runs it interpreted as before. On ARM64 every
 /// JavaScript program runs interpreted unless `ZIPP_JIT_LARGE=1` (see
 /// [`jit_wanted`]). `ZIPP_NOJIT` turns the JIT off for any program.
-#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(jit_native)]
 const JIT_LARGE_PROGRAM_FUNCS: usize = 256;
 
 /// Whether a VM over `program` starts with its JIT on (see
@@ -83,39 +83,42 @@ const JIT_LARGE_PROGRAM_FUNCS: usize = 256;
 /// JavaScript function faster than the plain dispatch loop. The entry
 /// program's size says nothing about the modules it imports, so there a
 /// JavaScript program of any size starts interpreted.
-#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(jit_native)]
 fn jit_wanted(program: &Program) -> bool {
-    if crate::env_var_os("ZIPP_NOJIT").is_some() {
+    if crate::env_var_os("ZIPP_NOJIT").is_some() || !a64_jit_allowed() {
         return false;
     }
     if program.python_natives
         || program.php_natives
         || program.rust_natives
-        || (cfg!(target_arch = "x86_64") && program.functions.len() < JIT_LARGE_PROGRAM_FUNCS)
+        || (program.functions.len() < JIT_LARGE_PROGRAM_FUNCS)
         || crate::env_var_os("ZIPP_JIT_LARGE").is_some()
     {
         return true;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::env_var_os("ZIPP_NO_JIT_LARGE").is_none()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    crate::env_var_os("ZIPP_NO_JIT_LARGE").is_none()
+}
+
+/// The ARM64 back end is a prototype: only `ZIPP_A64_JIT=1` turns it on. Without
+/// it an ARM64 VM runs as it did, interpreted, in the lite loop and loop runner.
+#[cfg(jit_native)]
+#[inline]
+fn a64_jit_allowed() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return crate::codegen::a64::jit_on();
+    #[cfg(not(target_arch = "aarch64"))]
+    true
 }
 
 /// Whether a VM over a JavaScript program of [`JIT_LARGE_PROGRAM_FUNCS`] or
 /// more functions starts with its JIT on (see [`jit_wanted`]).
 #[allow(dead_code)]
 pub(crate) fn large_programs_run_jit() -> bool {
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     return crate::env_var_os("ZIPP_NOJIT").is_none()
+        && a64_jit_allowed()
         && crate::env_var_os("ZIPP_NO_JIT_LARGE").is_none();
-    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
-    return crate::env_var_os("ZIPP_NOJIT").is_none() && crate::env_var_os("ZIPP_JIT_LARGE").is_some();
-    #[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(jit_native))]
     false
 }
 
@@ -279,7 +282,7 @@ impl<'p> Vm<'p> {
     /// (`ZIPP_NO_MODULE_JIT`, `ZIPP_NO_EVAL_JIT`). Until the eval switch
     /// existed, a script an embedder ran through `eval_in_context` never left
     /// the interpreter: a pure loop took 35 ms there and 2 ms as main code.
-    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn jit_func_eligible(&self, func_id: u32) -> bool {
         if (func_id as usize) < self.main_func_count {
@@ -290,7 +293,7 @@ impl<'p> Vm<'p> {
 
     /// The runtime-installed half of `jit_func_eligible`, out of line so the
     /// main-code check stays one compare at every call and backedge.
-    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(jit_native)]
     #[inline(never)]
     fn jit_installed_func_eligible(&self, func_id: u32) -> bool {
         if (func_id as usize).wrapping_sub(self.main_func_count) >= self.eval_funcs.len() {
@@ -458,9 +461,9 @@ impl<'p> Vm<'p> {
                 .map(|_| std::cell::Cell::new(0u64))
                 .collect(),
             ascii_case_cache: vec![(0, 0, 0, 0, 0); 256].into_boxed_slice(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             static_append_shape_cache: vec![(0, 0, 0); 2048].into_boxed_slice(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             mi_recv: rustc_hash::FxHashMap::default(),
             idx_key_scratch: String::new(),
             keyed_slot_memo: Vec::new(),
@@ -493,7 +496,7 @@ impl<'p> Vm<'p> {
             #[cfg(not(target_arch = "wasm32"))]
             builtin_stats_enabled: crate::vm::builtins::builtin_stats_enabled_for_vm(),
             heap,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             globals_raw: globals.as_mut_ptr().expose_provenance() as u64,
             globals,
             global_gens,
@@ -552,66 +555,66 @@ impl<'p> Vm<'p> {
             coll_proof_cache: [(u32::MAX, 0, 0, 0); crate::vm::COLL_PROOF_SLOTS],
             template_raws: Default::default(),
             template_cache: rustc_hash::FxHashMap::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_shape_slot: rustc_hash::FxHashMap::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_acc_route: rustc_hash::FxHashSet::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_shape_slot_sites: rustc_hash::FxHashSet::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_add_ways: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_add_memo: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_add_memo_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             opt_poly_obs: rustc_hash::FxHashMap::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             opt_poly_replans: rustc_hash::FxHashMap::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             opt_poly_harvest_gained: rustc_hash::FxHashSet::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             opt_harvest_budget: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             opt_harvest_budget_raw: 0,
             sym_add_memo: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             class_set_memo: Vec::new(),
             keyed_literals: None,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             keyed_literal_pins: Default::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             sym_add_memo_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             add_run_memo: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             add_run_memo_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             derived_ctor_chain_cache:
                 [super::DerivedCtorChainEntry::EMPTY; super::DERIVED_CTOR_CHAIN_SLOTS],
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             native_cb_cache:
                 [crate::vm::misc_methods::NativeCbCacheEntry::EMPTY;
                     crate::vm::misc_methods::NATIVE_CB_CACHE_SLOTS],
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_class_reads: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_leaf_reads: Box::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_method_memo: Box::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_private_class_flags: rustc_hash::FxHashMap::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             ctor_stores: rustc_hash::FxHashMap::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             ctor_store_last: Default::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             ctor_framefree: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             ctor_derived_ff: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             derived_ctor_stack: DerivedCtorStack::new_boxed(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             derived_ctor_stack_raw: 0,
             shape_key_plans: Default::default(),
             for_in_barren: rustc_hash::FxHashMap::default(),
@@ -625,9 +628,9 @@ impl<'p> Vm<'p> {
             sandbox_caps: crate::vm::host_api::SandboxCaps::DEFAULT,
             #[cfg(feature = "safe-sandbox")]
             regex_transient_bytes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             regexp_scalar_exec_pending: None,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             exec_spans: crate::vm::ExecSpansCache::EMPTY,
             // Keep the safe profile's fixed Annex-B record resident from VM
             // creation, eliminating the first successful RegExp's otherwise
@@ -654,7 +657,7 @@ impl<'p> Vm<'p> {
             regexp_literal_sites: rustc_hash::FxHashMap::default(),
             regexp_literal_cores: rustc_hash::FxHashMap::default(),
             regexp_vehicle: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
             regexp_lit_cache: Vec::new(),
             json_shapes: Default::default(),
             json_key_plans: Default::default(),
@@ -662,7 +665,7 @@ impl<'p> Vm<'p> {
             regex_twin_defer: rustc_hash::FxHashMap::default(),
             handler_pool: Vec::new(),
             activation_regs_pool: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             lazy_handlers: Vec::new(),
             regex_program_audit_scratch: std::cell::RefCell::new(Vec::new()),
             collection_index: crate::slot_table::SlotTable::default(),
@@ -678,13 +681,13 @@ impl<'p> Vm<'p> {
             private_epoch: 0,
             prototypes: crate::slot_table::SlotTable::default(),
             class_proto_owner: Default::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             const_watched_objs: Default::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             const_watched_invalidated: Default::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             pure_factory_info: Default::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             pure_factory_memo: Vec::new(),
             ctor_initial_name: Default::default(),
             proto_of: crate::slot_table::ProtoTable::default(),
@@ -707,8 +710,7 @@ impl<'p> Vm<'p> {
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             ta_read_cache: Box::new([TaReadSlot::EMPTY; TA_READ_CACHE_LEN]),
             #[cfg(all(
-                feature = "jit",
-                target_arch = "x86_64",
+                jit_native,
                 not(any(feature = "meter-only", feature = "safe-sandbox"))
             ))]
             ta_read_cache_raw: 0,
@@ -827,7 +829,7 @@ impl<'p> Vm<'p> {
             arr_proto: 0,
             arr_proto_len: 0,
             array_ctor: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             object_ctor: 0,
             global_fn_intrinsics: [0; crate::bytecode::GlobalFn::COUNT],
             regexp_method_intrinsics: [0; crate::bytecode::RegExpMethod::COUNT],
@@ -840,7 +842,7 @@ impl<'p> Vm<'p> {
             set_ctor: 0,
             coll_intrinsic_memo: [[None; crate::vm::COLL_MEMO_NAMES]; 2],
             weakmap_intrinsic_memo: [None; 5],
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             arr_iter_next_memo: (0, u32::MAX),
             str_proto_baseline: rustc_hash::FxHashMap::default(),
             arr_proto_baseline: rustc_hash::FxHashMap::default(),
@@ -892,9 +894,9 @@ impl<'p> Vm<'p> {
             error_stacks: Default::default(),
             script_name: None,
             jit_new_site: (super::super::error_stack::NO_JIT_SITE, 0),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             new_class_memo: (0, 0, 0, 0, 0),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             new_stored_memo: (0, 0, 0, 0, 0),
             fn_name_cells: crate::slot_table::SlotSet::default(),
             const_cells: crate::slot_table::SlotSet::default(),
@@ -978,7 +980,7 @@ impl<'p> Vm<'p> {
             matchall_fast_slots: None,
             gc_runs: 0,
             matchall_spares: Default::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             regexp_iter_protocol: std::cell::Cell::new(None),
             regexp_proto_fast_slots: std::cell::Cell::new(None),
             fn_proto_clean: std::cell::Cell::new(None),
@@ -1005,84 +1007,84 @@ impl<'p> Vm<'p> {
             fn_props_has_call: 0,
             fn_props_has_apply: 0,
             fn_props_has_bind: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             es5_proto_memo: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             es5_proto_memo_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             es5_proto_memo_occupied: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             dict_prop_memo: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             dict_prop_memo_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             shape_prop_memo: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             shape_prop_memo_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             coll_lookup_memo: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             coll_lookup_memo_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             arr_push_sub_cache: (0, 0, 0),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             arr_sub_proto_bits: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             arr_sub_proto_ver: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             arr_sub_proto_epoch: 0,
             init_prop_cache: [(0, 0); 1024],
             obj_proto_desc_clean_ver: std::cell::Cell::new(None),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             class_prop_memo: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             class_prop_memo_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             prop_key_map: rustc_hash::FxHashMap::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             prop_key_cache: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             keyed_slot_memo_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             keyed_get_ic: rustc_hash::FxHashMap::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             keyed_set_ic: rustc_hash::FxHashMap::default(),
-            #[cfg(any(not(feature = "wasm-no-fs-loader"), all(feature = "jit", target_arch = "x86_64")))]
+            #[cfg(any(not(feature = "wasm-no-fs-loader"), jit_native))]
             deferred_ns_nonempty: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             fn_proto_shape: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             fn_proto_call_slot: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             fn_call_native_bits: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             fn_proto_apply_slot: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             fn_apply_native_bits: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             array_ctor_bits: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             array_is_array_bits: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             proto_has_own_bits: 0,
-            #[cfg(any(feature = "node", all(feature = "jit", target_arch = "x86_64")))]
+            #[cfg(any(feature = "node", jit_native))]
             obj_proto_setup_ver: u32::MAX,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             sym_iterator_bits: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             arr_proto_iter_slot_ptr: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             arr_proto_iter_ver: u32::MAX,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             str_proto_cca_slot_ptr: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             str_proto_cca_fn_bits: 0,
             fn_proto_readonly: rustc_hash::FxHashSet::default(),
             objproto_method_memo: [(crate::shape::DICT, 0, 0); 3],
             is_htmldda: Default::default(),
             htmldda_idx: u32::MAX,
             htmldda_scalar_enabled: crate::env_var_os("ZIPP_NO_HTMLDDA_SCALAR").is_none(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             typeof_special_max: u32::MAX,
             proxy_ctor: 0,
             temporal_ns: 0,
@@ -1133,7 +1135,7 @@ impl<'p> Vm<'p> {
             array_iter_witness: Default::default(),
             array_subproto_iter_memo: Default::default(),
             regexp_proto_slots: Default::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
             str_match_slot_memo: std::cell::Cell::new((u32::MAX, 0)),
             throw_type_error: Value::UNDEFINED,
             iterator_ctor: 0,
@@ -1144,10 +1146,10 @@ impl<'p> Vm<'p> {
             set_iter_proto: 0,
             string_iter_proto: 0,
             global_this: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             global_this_bits: Value::UNDEFINED.bits(),
             rng_state: 0x9E37_79B9_7F4A_7C15, // fixed seed (golden-ratio constant)
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit: {
                 let mut jit = crate::codegen::Jit::new();
                 // A Python program compiles only its Python-emitted bodies;
@@ -1164,33 +1166,32 @@ impl<'p> Vm<'p> {
                 );
                 jit
             },
-            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
-            jit: crate::codegen::Jit::new(),
-            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            
+            #[cfg(jit_native)]
             jit_enabled: jit_wanted(program),
-            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(jit_native)]
             jit_refused: crate::env_var_os("ZIPP_NOJIT").is_some(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_recurse_depth: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_call_cap: super::super::native_call_cap(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_tierc_activation: TiercActivationState::EMPTY,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_tierc_activation_stack: ActivationRootStack::EMPTY,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             osr_deopt_exempt: false,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_const_strings: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             jit_const_strings_old: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             const_props_rooted_fns: rustc_hash::FxHashSet::default(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             mi_cache: Vec::new(),
             // The sentinel version never equals a live object's, so the first
             // use recomputes against the real `%Function.prototype%`.
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             ci_pristine: crate::vm::CiPristine::EMPTY,
             ta_len_base: (0, 0, 0),
             ta_len_kind_ver: [0; 12],
@@ -1199,11 +1200,11 @@ impl<'p> Vm<'p> {
             ta_meth_kinds: 0,
             ta_meth_slots: vec![(u32::MAX, 0); crate::vm::native::TA_PROTO_METHODS.len()].into_boxed_slice(),
             ta_species_memo: [(u32::MAX, u32::MAX, u32::MAX, 0, 0); 12],
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             reg_capacity: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             regs_end_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             regs_hw: 0,
             // 0 until set_gc_floor() runs after setup; until then nothing is
             // collectable, so an early GC (if any) is a no-op.
@@ -1220,7 +1221,7 @@ impl<'p> Vm<'p> {
             prototypes_fresh: Vec::new(),
             kept_alive: rustc_hash::FxHashSet::default(),
             host_result_roots: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(jit_native)]
             new_sites: Vec::new(),
             #[cfg(feature = "node")]
             node_installed: false,
@@ -1280,7 +1281,7 @@ impl<'p> Vm<'p> {
         if !vm.htmldda_scalar_enabled {
             vm.heap.set_jit_slow_flag(crate::heap::JIT_SLOW_TRUTHY_HEAP, true);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             vm.jit.hot.globals_raw = vm.globals_raw;
             vm.jit.hot.route_dirty = vm.jit_route_dirty;
@@ -1292,8 +1293,7 @@ impl<'p> Vm<'p> {
             vm.instanceof_pair_memo_raw = vm.instanceof_pair_memo.as_ptr() as u64;
         }
         #[cfg(all(
-            feature = "jit",
-            target_arch = "x86_64",
+            jit_native,
             not(any(feature = "meter-only", feature = "safe-sandbox"))
         ))]
         {
@@ -1312,7 +1312,7 @@ impl<'p> Vm<'p> {
     /// not reach either of them, so a metered VM declines them rather than
     /// leaving a native path a script can spend unbounded work in. Both are
     /// throughput optimisations; correctness never depended on them.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(jit_native)]
     #[inline]
     pub(crate) fn jit_fused_ok(&self) -> bool {
         #[cfg(feature = "instrument")]
@@ -1725,24 +1725,16 @@ impl<'p> Vm<'p> {
 
     /// Force the JIT on/off (overrides the `ZIPP_NOJIT` default). Used by the
     /// test suite to run a program both ways and assert the outputs match.
-    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(jit_native)]
     #[allow(dead_code)] // used by the differential test harness (run_nojit)
     pub(crate) fn set_jit_enabled(&mut self, on: bool) {
         self.jit_refused = !on || crate::env_var_os("ZIPP_NOJIT").is_some();
-        // The first ARM64 tier has no native step-meter yet. Once a recorder or
-        // budget is attached, it must remain interpreted even if a caller later
-        // tries to re-enable the JIT through the differential-test hook.
-        #[cfg(all(feature = "instrument", target_arch = "aarch64"))]
-        if self.instr_rec.is_some() {
-            self.jit_enabled = false;
-            return;
-        }
-        self.jit_enabled = on;
+        self.jit_enabled = on && a64_jit_allowed();
     }
 
-    #[cfg(all(test, feature = "jit", target_arch = "aarch64"))]
+    #[cfg(all(test, jit_native, target_arch = "aarch64"))]
     pub(crate) fn arm_jit_compiled_count(&self) -> usize {
-        self.jit.compiled_count()
+        crate::codegen::a64::bodies()
     }
 
     /// Attach a step budget / abort flag / trace recorder to this VM.
@@ -1774,7 +1766,7 @@ impl<'p> Vm<'p> {
         {
             self.step_hot = 0;
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         {
             // Safe to read now that `instr_rec` is set: the offset is relative to
             // the VM pointer, which every compiled body is handed afresh on each
@@ -1784,12 +1776,7 @@ impl<'p> Vm<'p> {
                     .set_meter(crate::codegen::meter::Meter { steps_off: off });
             }
         }
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
-        {
-            // ARM64 native metering is intentionally not claimed by the
-            // baseline backend. Fail closed until the emitted block meter lands.
-            self.jit_enabled = false;
-        }
+        
     }
 
     /// Switch the JIT off for this VM's lifetime, because a trace is being
@@ -1803,7 +1790,7 @@ impl<'p> Vm<'p> {
     /// natively (it is a counter); a trace cannot.
     #[cfg(all(feature = "instrument", not(feature = "meter-only")))]
     pub(crate) fn enter_trace_mode(&mut self) {
-        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(jit_native)]
         {
             self.jit_enabled = false;
             self.jit_refused = true;
@@ -1813,8 +1800,7 @@ impl<'p> Vm<'p> {
 
 #[cfg(all(
     test,
-    feature = "jit",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+    jit_native
 ))]
 mod module_jit_eligibility_tests {
     use super::module_func_range_contains;

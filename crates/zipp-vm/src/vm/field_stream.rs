@@ -1442,8 +1442,8 @@ impl<'p> Vm<'p> {
 /// Win64 entry used by the register-region prefix. `packed` is
 /// `(func_id << 32) | (start << 16) | end`. Returns 1 only after committing the
 /// complete loop result; 0 means the ordinary region must run unchanged.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_field_read_loop(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_field_read_loop(
     vm: *mut core::ffi::c_void,
     regs: *mut u64,
     packed: u64,
@@ -1457,8 +1457,8 @@ pub(crate) extern "win64" fn jit_field_read_loop(
     })
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_field_write_loop(
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_field_write_loop(
     vm: *mut core::ffi::c_void,
     regs: *mut u64,
     packed: u64,
@@ -1472,7 +1472,7 @@ pub(crate) extern "win64" fn jit_field_write_loop(
     })
 }
 
-#[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(test, jit_native))]
 mod panic_boundary_tests {
     const GLOBAL_FIELD_SUM: &str = r#"
         "use strict";
@@ -1509,6 +1509,9 @@ mod panic_boundary_tests {
 
     #[test]
     fn post_commit_panic_aborts_instead_of_replaying() {
+        if !crate::native_tier_on() {
+            return;
+        }
         let exe = std::env::current_exe().expect("unit-test binary path");
         let out = std::process::Command::new(exe)
             .args(["field_stream_post_commit_abort_child", "--nocapture"])
