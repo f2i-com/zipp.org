@@ -10,22 +10,24 @@ are in [the archive](docs/archive/HANDOFF-round88.md).
 
 ## Where things stand
 
-Windows x86-64, lower quartile in milliseconds over 64 (LinkeDOM), 24 (Defuddle)
-and 30 (WebforAI) processes per engine, profile-guided build of `4e7def32`
-against v0.0.51:
+Windows x86-64, lower quartile in milliseconds over 64 (LinkeDOM) or 32 processes
+per engine, profile-guided build of `8add0d6f` against v0.0.51:
 
 | App | Warm v0.0.51 / now / Node | First v0.0.51 / now / Node |
 | --- | --- | --- |
-| LinkeDOM | 0.99 / 1.08 / 1.21 | 9.9 / 9.8 / 7.7 |
-| Defuddle | 28.2 / 27.6 / 24.8 | 100.7 / 98.6 / 89.5 |
-| WebforAI | 24.2 / 23.5 / 26.8 | 111.6 / 91.4 / 89.9 |
+| LinkeDOM | 0.92 / 0.96 / 1.12 | 9.1 / 9.0 / 7.5 |
+| Defuddle | 26.4 / 26.5 / 24.5 | 94.8 / 95.9 / 88.5 |
+| WebforAI | 21.7 / 21.7 / 25.4 | 105.9 / 87.3 / 87.8 |
 
-Over 132 programs the time is level with v0.0.51, and 28% less than Node's. The
-machine was not idle, and single comparisons varied by 15%: repeat before you
-trust a difference below 10%.
+Over 132 programs the time is level with v0.0.51, and 28% less than Node's
+(measured on the build of `4e7def32`). Other work on the computer moved single
+comparisons by up to 15%: compare Node's own times between runs before you trust
+a difference.
 
-Linux ARM64, GitHub runner, plain build, warm JIT off / on / Node: LinkeDOM 9.6 /
-2.2 / 1.3, Defuddle 182 / 51 / 30, WebforAI 110 / 46 / 33.
+Linux ARM64, GitHub runner, plain build of `8add0d6f`, warm JIT off / on / Node:
+LinkeDOM 10.1 / 2.2 / 1.3, Defuddle 190 / 56 / 32, WebforAI 114 / 51 / 34. With
+the JIT off, warm LinkeDOM is 21% and Defuddle 5% slower there than at
+`f4607af9`. Nobody has looked into that yet.
 
 ## What Round 89 changed
 
@@ -54,7 +56,7 @@ Linux ARM64, GitHub runner, plain build, warm JIT off / on / Node: LinkeDOM 9.6 
 
 1. **Defuddle.** Its short-lived objects and closures, mainly css-what's
    `parseSelector`, and `toMarkdown` (Domino and Turndown).
-2. **First calls.** All three apps are behind Node on the first call. Compiling
+2. **First calls.** LinkeDOM and Defuddle are behind Node on the first call. Compiling
    Tier O off the main thread is untried.
 3. **ARM64 first calls.** Translating the code costs 13 ms in LinkeDOM's first
    run and 51 ms in Defuddle's (`ZIPP_A64_STATS=1`), so LinkeDOM's first call is
@@ -64,8 +66,8 @@ Linux ARM64, GitHub runner, plain build, warm JIT off / on / Node: LinkeDOM 9.6 
 4. **Languages.** PHP `BigInt` paths in the JIT, PHP start-up, inline leaf calls
    in Python, and `bench/rust` before and after the Rust changes.
 5. **Wasm.** Superinstructions in the metered interpreter.
-6. **Small slowdowns.** LinkeDOM's warm calls take about 9% longer than in v0.0.51
-   (95% range 3% to 14%), `hostile17/async-lived` about 12% and
+6. **Small slowdowns.** LinkeDOM's warm calls take about 4% longer than in v0.0.51
+   (95% range 1% to 6%), `hostile17/async-lived` about 12% and
    `expansion/class-features` 3 to 8%.
 
 ## Do not repeat
