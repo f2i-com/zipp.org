@@ -1405,9 +1405,12 @@ pub(crate) enum PoolSlotName {
 const NO_CLOSURE: u32 = u32::MAX;
 
 /// The longest eval source `Vm::direct_eval_cache` keeps, and how many
-/// sources it keeps.
+/// sources it keeps: of direct evals, and of indirect ones. Nothing leaves the
+/// cache, so a program that generates thousands of indirect evals must not
+/// take the room of the direct evals it repeats.
 pub(crate) const DIRECT_EVAL_CACHE_MAX_SOURCE: usize = 1024;
 pub(crate) const DIRECT_EVAL_CACHE_MAX_ENTRIES: usize = 4096;
+pub(crate) const INDIRECT_EVAL_CACHE_MAX_ENTRIES: usize = 1024;
 
 /// What decides what an eval compiles to, beyond the conditions its caller
 /// checks: see `Vm::direct_eval_cache`. An indirect eval has no function or
@@ -1422,6 +1425,10 @@ pub(crate) struct DirectEvalKey<'a> {
 }
 
 impl DirectEvalKey<'_> {
+    pub(crate) fn is_indirect(&self) -> bool {
+        self.func_id == u32::MAX
+    }
+
     pub(crate) fn hash(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
@@ -3787,6 +3794,8 @@ pub struct Vm<'p> {
     /// of `dispatch_cold`, and `do_eval` for an indirect one).
     direct_eval_cache: rustc_hash::FxHashMap<u64, u32>,
     direct_eval_entries: Vec<DirectEvalEntry>,
+    /// How many of them are indirect evals'.
+    indirect_eval_entries: usize,
     /// One-shot, from `cached_direct_eval` to the `do_eval` after its miss:
     /// the entry to fill in.
     direct_eval_want: Option<Box<DirectEvalEntry>>,

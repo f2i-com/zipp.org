@@ -526,6 +526,7 @@ impl<'p> Vm<'p> {
             fn_ctor_cache: rustc_hash::FxHashMap::default(),
             direct_eval_cache: rustc_hash::FxHashMap::default(),
             direct_eval_entries: Vec::new(),
+            indirect_eval_entries: 0,
             direct_eval_want: None,
             eval_cache_entry: None,
             external_code_disabled: false,

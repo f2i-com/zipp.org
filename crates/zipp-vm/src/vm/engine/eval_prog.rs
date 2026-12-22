@@ -495,6 +495,7 @@ impl<'p> Vm<'p> {
         let hash = entry.key().hash();
         let idx = self.direct_eval_entries.len() as u32;
         entry.next = self.direct_eval_cache.insert(hash, idx).unwrap_or(u32::MAX);
+        self.indirect_eval_entries += entry.key().is_indirect() as usize;
         self.direct_eval_entries.push(entry);
     }
 
@@ -512,9 +513,13 @@ impl<'p> Vm<'p> {
             }
             cur = e.next;
         }
-        self.direct_eval_want = (self.direct_eval_entries.len()
-            < crate::vm::DIRECT_EVAL_CACHE_MAX_ENTRIES)
-            .then(|| Box::new(crate::vm::DirectEvalEntry::new(key)));
+        let indirect = self.indirect_eval_entries;
+        let room = if key.is_indirect() {
+            indirect < crate::vm::INDIRECT_EVAL_CACHE_MAX_ENTRIES
+        } else {
+            self.direct_eval_entries.len() - indirect < crate::vm::DIRECT_EVAL_CACHE_MAX_ENTRIES
+        };
+        self.direct_eval_want = room.then(|| Box::new(crate::vm::DirectEvalEntry::new(key)));
         None
     }
 
@@ -1255,5 +1260,30 @@ mod static_key_plan_budget_tests {
             vm.eval_script_with(SRC, false).expect("script runs");
             assert_eq!(vm.output, [WANT], "with {sites_left} plan sites left");
         }
+    }
+}
+
+#[cfg(test)]
+mod eval_cache_tests {
+    use super::*;
+
+    /// Thousands of indirect evals, each a different source, leave a direct
+    /// eval's repeats their room: they are installed once, not at every run.
+    #[test]
+    fn indirect_evals_leave_room_for_direct_ones() {
+        const INDIRECT: usize = crate::vm::DIRECT_EVAL_CACHE_MAX_ENTRIES + 100;
+        let source = format!(
+            "for (let i = 0; i < {INDIRECT}; i++) (0, eval)('1 + ' + i); \
+             function f(a) {{ return eval('a + 1'); }} \
+             let s = 0; for (let i = 0; i < 500; i++) s += f(i); console.log(s);"
+        );
+        let ast = crate::front::parse_script(&source).expect("source parses");
+        let main = Box::leak(Box::new(crate::compile::compile_program(&ast, &source).expect("source compiles")));
+        let mut vm = Vm::new(main);
+        vm.run().expect("runs");
+        assert_eq!(vm.output, ["125250"]);
+        assert_eq!(vm.indirect_eval_entries, crate::vm::INDIRECT_EVAL_CACHE_MAX_ENTRIES);
+        assert_eq!(vm.direct_eval_entries.len(), crate::vm::INDIRECT_EVAL_CACHE_MAX_ENTRIES + 1);
+        assert_eq!(vm.eval_funcs.len(), INDIRECT + 1, "the direct eval was installed once");
     }
 }
