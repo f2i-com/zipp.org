@@ -10,14 +10,15 @@ are in [the archive](docs/archive/HANDOFF-round88.md).
 
 ## Where things stand
 
-Windows x86-64, lower quartile in milliseconds over 24 processes per engine (58
-for LinkeDOM), profile-guided build of 22 December against v0.0.51:
+Windows x86-64, lower quartile in milliseconds over 64 (LinkeDOM), 24 (Defuddle)
+and 30 (WebforAI) processes per engine, profile-guided build of `4e7def32`
+against v0.0.51:
 
 | App | Warm v0.0.51 / now / Node | First v0.0.51 / now / Node |
 | --- | --- | --- |
-| LinkeDOM | 0.98 / 1.06 / 1.21 | 9.9 / 9.8 / 7.6 |
+| LinkeDOM | 0.99 / 1.08 / 1.21 | 9.9 / 9.8 / 7.7 |
 | Defuddle | 28.2 / 27.6 / 24.8 | 100.7 / 98.6 / 89.5 |
-| WebforAI | 23.9 / 23.4 / 26.7 | 111.6 / 91.4 / 89.9 |
+| WebforAI | 24.2 / 23.5 / 26.8 | 111.6 / 91.4 / 89.9 |
 
 Over 132 programs the time is level with v0.0.51, and 28% less than Node's. The
 machine was not idle, and single comparisons varied by 15%: repeat before you
@@ -63,8 +64,9 @@ Linux ARM64, GitHub runner, plain build, warm JIT off / on / Node: LinkeDOM 9.6 
 4. **Languages.** PHP `BigInt` paths in the JIT, PHP start-up, inline leaf calls
    in Python, and `bench/rust` before and after the Rust changes.
 5. **Wasm.** Superinstructions in the metered interpreter.
-6. **Small slowdowns.** `hostile17/async-lived` takes about 12% longer than in
-   v0.0.51 and `expansion/class-features` 3 to 8%.
+6. **Small slowdowns.** LinkeDOM's warm calls take about 9% longer than in v0.0.51
+   (95% range 3% to 14%), `hostile17/async-lived` about 12% and
+   `expansion/class-features` 3 to 8%.
 
 ## Do not repeat
 
