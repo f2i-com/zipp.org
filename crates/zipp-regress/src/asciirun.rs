@@ -34,9 +34,6 @@ pub struct AsciiRun {
 }
 
 impl AsciiRun {
-    /// Nothing known: only a stretch that is the whole text will do.
-    pub(crate) const UNKNOWN: AsciiRun = AsciiRun { reach: u32::MAX, tail: false, back: true };
-
     /// Whether the stretch has to begin at the start of the text.
     #[inline]
     pub fn looks_back(&self) -> bool {

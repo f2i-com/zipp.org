@@ -1,5 +1,5 @@
 #![allow(unused_imports)]
-use super::props::ClassLookup;
+use super::props::{ChainHit, ClassLookup};
 use super::*;
 use crate::bytecode::{Instr, Program, UpvalSource};
 use crate::heap::{
@@ -1600,6 +1600,75 @@ impl<'p> Vm<'p> {
     /// first non-element insert (`ZIPP_NO_SIDE_TABLE_PLANNED_ARR=1` disables).
     #[inline]
     pub(crate) fn set_arr_prop_entry(&mut self, idx: u32, key: &str, val: Value) -> bool {
+        self.set_arr_prop_entry_id(idx, key, 0, val)
+    }
+
+    /// `x.key = val` on an Array, a Map or a Set where it only adds or
+    /// overwrites a plain own data property (`this.ownerElement = el` in the
+    /// constructor of a class that extends Array): [`Self::set_prop`]'s
+    /// answer without its walks. The prototype chain has nothing of the name,
+    /// as [`Self::chain_cached`] remembers. `key_id` is the key's id or 0.
+    ///
+    /// `false`, with nothing changed, when another rule may apply: an index,
+    /// a name the kind gives a meaning of its own, an inherited property of
+    /// the name, attributes, a receiver that takes no new properties, an
+    /// arguments object, a second realm. The caller has run the write
+    /// barrier.
+    pub(crate) fn set_side_prop_plain(&mut self, idx: u32, key: &str, key_id: u32, val: Value) -> bool {
+        let array = match self.heap.get(idx) {
+            HeapObj::Array(_) => true,
+            HeapObj::Map { .. } | HeapObj::Set(_) => false,
+            _ => return false,
+        };
+        let first = match self.proto_of.get_copied(idx) {
+            Some(p) if p.is_heap() => p.heap_index(),
+            None if array => self.arr_proto,
+            _ => return false,
+        };
+        if key.as_bytes().first().is_none_or(|b| b.is_ascii_digit() || matches!(b, b'-' | b'#'))
+            || matches!(
+                key,
+                "length" | "raw" | "__proto__" | "index" | "input" | "groups" | "indices"
+            )
+            || self.active_realm.is_some()
+            || !self.realm_global_objs.is_empty()
+            || !self.obj_realm.is_empty()
+            || !self.deferred_ns_state.is_empty()
+            || (array && !self.arguments_objs.is_empty() && self.arguments_objs.contains_key(&idx))
+        {
+            return false;
+        }
+        if !self.arr_props.is_empty() {
+            if let Some(m) = self.arr_props.get(&idx) {
+                match m.pos(key) {
+                    Some(i) => {
+                        let a = m.attr_at(i);
+                        if a.accessor || !a.writable {
+                            return false;
+                        }
+                        if let Some(m) = self.arr_props.get_mut(&idx) {
+                            m.set_val_at(i, val);
+                        }
+                        return true;
+                    }
+                    None if !m.extensible => return false,
+                    None => {}
+                }
+            }
+        }
+        if !matches!(self.chain_cached(first, key), Some(ChainHit::Absent)) {
+            return false;
+        }
+        if self.set_arr_prop_entry_id(idx, key, key_id, val) {
+            self.heap.bump_version(idx);
+        }
+        true
+    }
+
+    #[inline]
+    fn set_arr_prop_entry_id(&mut self, idx: u32, key: &str, key_id: u32, val: Value) -> bool {
+        #[cfg(feature = "safe-sandbox")]
+        let _ = key_id;
         #[cfg(jit_native)]
         if matches!(key, "@@iterator" | "return")
             && matches!(self.heap.get(idx), HeapObj::Array(_))
@@ -1613,7 +1682,7 @@ impl<'p> Vm<'p> {
         if crate::vm::side_table_planned_arr_enabled()
             && crate::heap::canonical_array_index_key(key).is_none()
         {
-            let m = self.alloc_single_side_table_map(key, val, 0);
+            let m = self.alloc_single_side_table_map(key, val, key_id);
             self.arr_props.insert_fresh(idx, m);
             return true;
         }
@@ -1782,7 +1851,10 @@ impl<'p> Vm<'p> {
                         }
                     }
                 }
-            } else if self.set_fn_prop_plain_fast(oi, key, val).is_some() {
+            } else if self.set_fn_prop_plain_fast(oi, key, val).is_some()
+                || (crate::vm::side_prop_plain_enabled()
+                    && self.set_side_prop_plain(oi, key, 0, val))
+            {
                 return Ok(true);
             }
         }

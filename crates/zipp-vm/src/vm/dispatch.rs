@@ -4736,6 +4736,11 @@ impl<'p> Vm<'p> {
             push_intrinsic_bits: self.arr_proto_baseline.get("push").copied().unwrap_or(0),
             pop_intrinsic_bits: self.arr_proto_baseline.get("pop").copied().unwrap_or(0),
             at_intrinsic_bits: self.arr_proto_baseline.get("at").copied().unwrap_or(0),
+            arr_callback_bits: std::array::from_fn(|i| {
+                crate::vm::arr_callback_name(8 + i as u8)
+                    .and_then(|name| self.arr_proto_baseline.get(name).copied())
+                    .unwrap_or(0)
+            }),
             arr_includes_intrinsic_bits: self.arr_proto_baseline.get("includes").copied().unwrap_or(0),
             arr_index_of_intrinsic_bits: self.arr_proto_baseline.get("indexOf").copied().unwrap_or(0),
             arr_iter_witness: {

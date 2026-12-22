@@ -7219,6 +7219,16 @@ impl<'p> Vm<'p> {
         .then_some(c)
     }
 
+    /// `test` of the main %RegExp.prototype% still holds the value the warm
+    /// slot memo pinned as the intrinsic. `false` is "not known".
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(crate) fn regexp_proto_test_slot_pinned(&self) -> bool {
+        let HeapObj::Object(m) = self.heap.get(self.regexp_proto) else { return false };
+        self.regexp_proto_fast_slots_warm(m)
+            .is_some_and(|c| m.vals_slice().get(c.test_slot as usize).is_some_and(|v| v.bits() == c.test_bits))
+    }
+
     /// Serve a captured `RegExpMethod` call for `test` (`is_test = true`) or
     /// `exec` (`is_test = false`). `Ok(None)` is a PURE guard decline: the
     /// caller ordinary-calls the exact `callee` and receiver already captured

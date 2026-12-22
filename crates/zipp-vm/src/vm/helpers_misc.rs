@@ -3494,12 +3494,47 @@ pub(crate) extern "efiapi" fn jit_regexp_lit_test(
         if vm.is_object_value(arg) {
             return crate::codegen::SELF_CALL_DEOPT;
         }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if arg.is_heap() && rx_lit_test_vehicle_enabled() {
+            if let Some(bits) = regexp_lit_test_direct(vm, func_id, consts as u32, (consts >> 32) as u32, arg) {
+                return bits;
+            }
+        }
         match vm.regexp_literal_test_fast(func_id, consts as u32, (consts >> 32) as u32, arg) {
             Ok(Some(v)) => v.bits(),
             Ok(None) => crate::codegen::SELF_CALL_DEOPT,
             Err(t) => vm.jit_thrown_to_sentinel(t),
         }
     })
+}
+
+/// The literal's `test` of a string by the route a RegExp held in a variable
+/// takes (`d3_regexp_bool_core`), on the literal's own cached stand-in
+/// (`Vm::regexp_lit_cached_vehicle`) where `Vm::regexp_literal_test_fast`
+/// looks the literal up by key, twice when two literals alternate. `None`,
+/// having changed nothing a program can see, when that route does not serve
+/// the pattern or the prototype.
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+#[inline(always)]
+fn regexp_lit_test_direct(vm: &mut Vm, func_id: u32, pat: u32, flg: u32, arg: Value) -> Option<u64> {
+    if !regexp_call_direct_enabled() {
+        return None;
+    }
+    // A failed build throws from the other route, as it always has.
+    let re_idx = vm.regexp_lit_cached_vehicle(func_id, pat, flg).ok()??;
+    let HeapObj::RegExp(re) = vm.heap.get(re_idx) else { return None };
+    let fbits = re.core.flag_bits;
+    if fbits & (crate::vm::proxy_regexp::ITFB_GLOBAL | crate::vm::proxy_regexp::ITFB_STICKY) != 0 {
+        return None;
+    }
+    if matches!(vm.heap.get(arg.heap_index()), HeapObj::Cons { .. }) {
+        vm.heap.flatten(arg.heap_index());
+    }
+    if !matches!(vm.heap.get(arg.heap_index()), HeapObj::Str(_)) || !vm.regexp_exec_fast_ok(re_idx) {
+        return None;
+    }
+    let bits = d3_regexp_bool_core(vm, re_idx, arg, fbits, Value::FALSE.bits());
+    (bits != crate::codegen::SELF_CALL_DEOPT).then_some(bits)
 }
 
 /// Win64 helper for `RegExpLitTest` past its direct lane, `packed_args` =
@@ -5441,6 +5476,18 @@ pub(crate) extern "efiapi" fn jit_set_index(
         // A rope key is flattened where it is (see `jit_get_index`).
         if jit_strkey_lane_enabled() && matches!(vm.heap.get(oidx), HeapObj::Object(_)) {
             vm.heap.flatten(key.heap_index());
+        } else if let HeapObj::Symbol { prop_key, .. } = vm.heap.get(key.heap_index()) {
+            // A symbol-keyed property of an Array, a Map or a Set.
+            if crate::vm::side_prop_plain_enabled() && prop_key.len() <= 64 {
+                let mut buf = [0u8; 64];
+                let n = prop_key.len();
+                buf[..n].copy_from_slice(prop_key.as_bytes());
+                // SAFETY: the bytes of a `String`, copied whole.
+                let k = unsafe { std::str::from_utf8_unchecked(&buf[..n]) };
+                if vm.set_side_prop_plain(oidx, k, 0, Value::from_bits(val_bits)) {
+                    return 0;
+                }
+            }
         }
         if !(oidx == vm.global_this && vm.global_this != 0)
             && !(!vm.module_namespaces.is_empty() && vm.module_namespaces.contains_key(&oidx))
@@ -7031,8 +7078,16 @@ env_off_switch! {
     fn arr_callback_direct_enabled() = "ZIPP_NO_ARR_CALLBACK_DIRECT"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_ARR_CALLBACK_CAPTURED=1`: a callback method read ahead of its
+    /// arguments (`array.map(getQuality)`, the argument a module binding) is
+    /// called through `jit_call_with_this_cross`, as before.
+    #[cfg(jit_native)]
+    fn arr_callback_captured_enabled() = "ZIPP_NO_ARR_CALLBACK_CAPTURED"
+}
+
 #[cfg(jit_native)]
-fn arr_callback_name(memo: u8) -> Option<&'static str> {
+pub(crate) fn arr_callback_name(memo: u8) -> Option<&'static str> {
     Some(match memo {
         8 => "map",
         9 => "forEach",
@@ -7055,6 +7110,40 @@ pub(crate) fn arr_callback_memo(key: &str, argc: u16) -> Option<u8> {
     (arr_callback_name(memo)? == key).then_some(memo)
 }
 
+/// [`arr_callback_name`]'s driver, without going by the name.
+#[cfg(jit_native)]
+#[inline(always)]
+fn arr_callback_lane(memo: u8) -> Option<super::array_ops::CbLane> {
+    use super::array_ops::{CbLane, ScanKind};
+    Some(match memo {
+        8 => CbLane::Each(EachMode::Map),
+        9 => CbLane::Each(EachMode::ForEach),
+        10 => CbLane::Each(EachMode::Filter),
+        11 => CbLane::Reduce,
+        12 => CbLane::Scan(ScanKind::Any),
+        13 => CbLane::Scan(ScanKind::All),
+        14 => CbLane::Scan(ScanKind::Find),
+        15 => CbLane::Scan(ScanKind::Index),
+        _ => return None,
+    })
+}
+
+/// [`jit_array_callback`]'s `packed` bit for a call whose callee was read
+/// before its arguments ran, and which the compiled code has compared with
+/// the method's own intrinsic: that is the function to call, whatever the
+/// prototype holds by now.
+#[cfg(jit_native)]
+pub(crate) const ARR_CALLBACK_CAPTURED: u32 = 1 << 16;
+
+/// The captured-callee twin of [`arr_callback_memo`], for a `CallWithThis`.
+#[cfg(jit_native)]
+pub(crate) fn arr_callback_captured_memo(key: &str, argc: u16) -> Option<u8> {
+    if !arr_callback_captured_enabled() {
+        return None;
+    }
+    arr_callback_memo(key, argc)
+}
+
 /// A fused CallMethod with the full frame state in the window. A pending
 /// collection or a non-plain receiver keeps the normal call route. Once the
 /// driver starts, a throw must leave the compiled body without replay.
@@ -7068,8 +7157,8 @@ pub(crate) extern "efiapi" fn jit_array_callback(
     use crate::codegen::SELF_CALL_DEOPT as DECLINE;
     let recv = Value::from_bits(recv_bits);
     let memo = packed as u8;
-    let argc = packed >> 8;
-    let Some(name) = arr_callback_name(memo) else { return DECLINE };
+    let argc = (packed >> 8) & 0xff;
+    let (Some(name), Some(lane)) = (arr_callback_name(memo), arr_callback_lane(memo)) else { return DECLINE };
     if !recv.is_heap() || !(1..=2).contains(&argc) {
         return DECLINE;
     }
@@ -7093,8 +7182,8 @@ pub(crate) extern "efiapi" fn jit_array_callback(
         }
         // The lane requires a real, non-virtual array with no side table,
         // excluding own shadows. Check the prototype's version AND slot bits.
-        let Some(lane) = vm.array_cb_lane(idx, name) else { return DECLINE };
-        if !vm.array_memo_is_intrinsic(memo as usize, name) {
+        let Some(lane) = vm.array_cb_lane_for(idx, lane) else { return DECLINE };
+        if packed & ARR_CALLBACK_CAPTURED == 0 && !vm.array_memo_is_intrinsic(memo as usize, name) {
             return DECLINE;
         }
         super::builtins::builtin_stats_count(vm, recv, name);
@@ -18204,6 +18293,15 @@ pub(crate) extern "efiapi" fn jit_set_prop_miss(
         && jit_add_way_hit(vm, site_idx, func_id, name_idx, idx, val_bits, &mut key_id_cache)
     {
         return 0;
+    }
+    // An Array's, Map's or Set's own named property. No object of these kinds
+    // has a shape.
+    if mir.shape == crate::shape::DICT && crate::vm::side_prop_plain_enabled() {
+        let key_id = if key_id_cache != 0 { key_id_cache } else { vm.prop_key_id(func_id, name_idx) };
+        key_id_cache = key_id;
+        if vm.set_side_prop_plain(idx, key, key_id, Value::from_bits(val_bits)) {
+            return 0;
+        }
     }
     // A store the receiver's class chain is known to answer (a setter, a
     // method the instance shadows): `set_prop`'s, with nothing more asked

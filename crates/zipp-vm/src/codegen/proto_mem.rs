@@ -8935,8 +8935,9 @@ pub(crate) fn compile_proto_mem(
                         emit_refetch_pinned(&mut ops, heap.versions_base, None);
                     }
                     lane = true;
-                } else if matches!(key, "get" | "has") {
-                    // Map.get / WeakMap.get (op 0) or unified Map/WeakMap/Set/WeakSet.has (op 3):
+                } else if argc >= 1 && matches!(key, "get" | "has") {
+                    // Map.get / WeakMap.get (op 0) or unified Map/WeakMap/Set/WeakSet.has (op 3).
+                    // (With no argument the key is `undefined`, not what the window holds.)
                     // inline HotMirror::CLEAR guard skips Win64 FFI on JS Objects/class instances.
                     let opsel: i32 = if key == "get" { 0 } else { 3 };
                     emit_guard_hot_mirror_clear(&mut ops, dreg(obj), general);

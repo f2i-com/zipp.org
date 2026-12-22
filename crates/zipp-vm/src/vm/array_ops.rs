@@ -73,6 +73,20 @@ pub(crate) enum CbLane {
     Reduce,
 }
 
+impl CbLane {
+    /// The driver a method name asks for.
+    #[inline]
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "map" => Self::Each(EachMode::Map),
+            "filter" => Self::Each(EachMode::Filter),
+            "forEach" => Self::Each(EachMode::ForEach),
+            "reduce" => Self::Reduce,
+            _ => Self::Scan(ScanKind::of(name)?),
+        })
+    }
+}
+
 /// Which predicate search `Vm::array_scan` runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanKind {
@@ -4276,13 +4290,12 @@ let kernel: extern "efiapi" fn(
     /// for a predicate it never called.
     #[inline]
     pub(crate) fn array_cb_lane(&self, idx: u32, name: &str) -> Option<CbLane> {
-        let lane = match name {
-            "map" => CbLane::Each(EachMode::Map),
-            "filter" => CbLane::Each(EachMode::Filter),
-            "forEach" => CbLane::Each(EachMode::ForEach),
-            "reduce" => CbLane::Reduce,
-            _ => CbLane::Scan(ScanKind::of(name)?),
-        };
+        self.array_cb_lane_for(idx, CbLane::of(name)?)
+    }
+
+    /// [`Self::array_cb_lane`] of a method already told by its name.
+    #[inline(always)]
+    pub(crate) fn array_cb_lane_for(&self, idx: u32, lane: CbLane) -> Option<CbLane> {
         if !array_cb_lane_enabled()
             || (!self.arr_props.is_empty() && self.arr_props.has_bloom(idx))
             || self.array_is_virtual(idx)

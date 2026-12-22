@@ -1931,6 +1931,8 @@ pub(crate) struct HeapHelpers {
     /// Boot `Array.prototype.push` / `Array.prototype.pop` / `String.prototype.charCodeAt`
     /// bits (0 = none) — see `HeapHelperAddrs::push_intrinsic_bits`.
     pub(crate) push_intrinsic_bits: u64,
+    /// See `HeapHelperAddrs::arr_callback_bits`.
+    pub(crate) arr_callback_bits: [u64; 8],
     pub(crate) pop_intrinsic_bits: u64,
     pub(crate) at_intrinsic_bits: u64,
     pub(crate) arr_includes_intrinsic_bits: u64,

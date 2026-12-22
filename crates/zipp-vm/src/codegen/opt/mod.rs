@@ -1612,6 +1612,19 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
             _ => None,
         })
         .collect();
+    func.captured_callbacks = proto
+        .code
+        .iter()
+        .enumerate()
+        .filter_map(|(ip, i)| match *i {
+            crate::bytecode::Instr::CallWithThis { argc, name, .. } if name != crate::bytecode::NO_NAME => {
+                let memo = crate::vm::arr_callback_captured_memo(proto.string_constants.get(name as usize)?, argc)?;
+                let bits = *env.heap.arr_callback_bits.get(usize::from(memo).checked_sub(8)?)?;
+                (bits != 0).then_some((ip as u32, (memo, bits)))
+            }
+            _ => None,
+        })
+        .collect();
     if let Some(base) = env.ic_base {
         let mut k = base;
         let direct_on = super::direct_ic_miss_enabled();

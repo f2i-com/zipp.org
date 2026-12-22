@@ -440,6 +440,21 @@ pub(crate) mod pc {
             (*out.add(d)).store(rip, Ordering::Relaxed);
             let rsp = std::ptr::read(p.add(CONTEXT_RSP_OFF) as *const u64);
             if rip < base || rip >= end || table.is_null() || rsp & 7 != 0 || rsp + 8 > hi {
+                // Emitted code has no unwind entry. For a sample in it, the
+                // words above its stack pointer that may be return addresses
+                // follow the leaf (a shared stub's caller is among them); the
+                // reader keeps the ones inside emitted bodies.
+                if d == 0 && (rip < base || rip >= end) && rsp & 7 == 0 {
+                    let mut k = 1;
+                    for w in (0..48u64).map(|w| rsp + w * 8).take_while(|w| w + 8 <= hi) {
+                        let v = std::ptr::read(w as *const u64);
+                        let outside = (v < base || v >= end) && (v < rsp || v > hi);
+                        if outside && (0x1_0000..1 << 47).contains(&v) && k < STACK_DEPTH {
+                            (*out.add(k)).store(v, Ordering::Relaxed);
+                            k += 1;
+                        }
+                    }
+                }
                 return;
             }
             let rva = (rip - base) as u32;

@@ -3896,6 +3896,14 @@ impl<'p> Vm<'p> {
         pat: u32,
         flg: u32,
     ) -> Option<bool> {
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+        if crate::vm::rx_lit_test_vehicle_enabled()
+            && self.realm_global_objs.is_empty()
+            && self.regexp_lit_has_vehicle(func_id, pat, flg)
+            && self.regexp_proto_test_slot_pinned()
+        {
+            return Some(true);
+        }
         if !self.regexp_literal_test_pristine() {
             return Some(false);
         }
@@ -4064,10 +4072,7 @@ impl<'p> Vm<'p> {
         if !self.realm_global_objs.is_empty() {
             return Ok(None);
         }
-        let slot = ((func_id.wrapping_mul(0x9e37_79b1)
-            ^ pat.wrapping_mul(0x85eb_ca77)
-            ^ flg.wrapping_mul(0xc2b2_ae35)) as usize)
-            & 255;
+        let slot = Self::regexp_lit_cache_slot(func_id, pat, flg);
         if let Some(&e) = self.regexp_lit_cache.get(slot) {
             if e.vehicle != 0 && e.func_id == func_id && e.pat == pat && e.flg == flg {
                 if e.vehicle == u32::MAX {
@@ -4083,6 +4088,23 @@ impl<'p> Vm<'p> {
             }
         }
         self.regexp_lit_cached_vehicle_miss(slot, func_id, pat, flg)
+    }
+
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    fn regexp_lit_cache_slot(func_id: u32, pat: u32, flg: u32) -> usize {
+        ((func_id.wrapping_mul(0x9e37_79b1) ^ pat.wrapping_mul(0x85eb_ca77) ^ flg.wrapping_mul(0xc2b2_ae35)) as usize)
+            & 255
+    }
+
+    /// Whether [`Self::regexp_lit_cached_vehicle`] holds a stand-in for this
+    /// literal now, which proves its core was built.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    fn regexp_lit_has_vehicle(&self, func_id: u32, pat: u32, flg: u32) -> bool {
+        self.regexp_lit_cache.get(Self::regexp_lit_cache_slot(func_id, pat, flg)).is_some_and(|e| {
+            e.vehicle != 0 && e.vehicle != u32::MAX && e.func_id == func_id && e.pat == pat && e.flg == flg
+        })
     }
 
     #[cfg(all(jit_native, not(feature = "safe-sandbox")))]

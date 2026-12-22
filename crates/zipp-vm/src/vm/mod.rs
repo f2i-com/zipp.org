@@ -585,6 +585,20 @@ env_off_switch! {
     fn slice_replace_inplace_enabled() = "ZIPP_NO_SLICE_REPLACE_INPLACE"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_RX_LIT_TEST_VEHICLE=1`: compiled `/re/.test(s)` looks its
+    /// literal up by key at the probe and again at the call, as before
+    /// `regexp_lit_test_direct`.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    fn rx_lit_test_vehicle_enabled() = "ZIPP_NO_RX_LIT_TEST_VEHICLE"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_SIDE_PROP_PLAIN=1`: a named property stored on an Array, a
+    /// Map or a Set takes `set_prop`'s whole walk (same-binary A/B).
+    fn side_prop_plain_enabled() = "ZIPP_NO_SIDE_PROP_PLAIN"
+}
+
 #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// `ZIPP_NO_RX_ASCII_STRETCH=1`: search a non-ASCII subject as UTF-16

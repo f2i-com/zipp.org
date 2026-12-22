@@ -2254,6 +2254,9 @@ pub(crate) struct Func {
     /// calls directly (`captured_builtin_lane`): Map / Set lookups and
     /// writes, `push`, `charCodeAt` and the string methods.
     pub(crate) captured: FxHashMap<u32, super::super::inline::CapturedLane>,
+    /// The other `CallWithThis` sites whose callee may be a callback method
+    /// of `Array.prototype`: its `arr_callback_name` id and its intrinsic.
+    pub(crate) captured_callbacks: FxHashMap<u32, (u8, u64)>,
     /// Each `GetProp`'s inline cache site, as Tier C numbers them (the k-th
     /// `GetProp` / `SetProp` of the body takes the k-th reserved site), and
     /// whether its ways are shape-keyed (`opt::ic_identity_keyed`).
@@ -6449,6 +6452,7 @@ fn build_with(
         heap: None,
         reg_count: p.reg_count.max(1),
         captured: FxHashMap::default(),
+        captured_callbacks: FxHashMap::default(),
         ic_sites: FxHashMap::default(),
         class_read: FxHashMap::default(),
         local_class_versions: Default::default(),

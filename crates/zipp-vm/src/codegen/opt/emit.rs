@@ -3001,6 +3001,47 @@ impl Em<'_> {
         self.restore_vol();
     }
 
+    /// `array.map(f)` whose `map` was read ahead of its argument: once the
+    /// callee is seen to be the intrinsic itself, its driver is called
+    /// directly, as `MethodIntr::ArrCallback` does for a fused call. The
+    /// frame state is in the window. Answers in the window's `dst` register
+    /// at the label it returns; falls through when the driver declines,
+    /// having done nothing.
+    fn captured_callback_lane(
+        &mut self,
+        lane: CallLane,
+        helper: u64,
+        argc: u16,
+        ip: u32,
+    ) -> Option<(DynamicLabel, u16)> {
+        let CallLane::Plain { callee, this: Some(this_v), arg_base, dst, .. } = lane else { return None };
+        // `jit_map_length_exit` is a route of its own.
+        if helper != crate::vm::jit_call_with_this_cross as *const () as u64 {
+            return None;
+        }
+        let &(memo, bits) = self.f.captured_callbacks.get(&ip)?;
+        let threw = self.add_raw_bail(ip);
+        let miss = self.ops.new_dynamic_label();
+        let done = self.ops.new_dynamic_label();
+        let packed = u32::from(memo) | u32::from(argc) << 8 | crate::vm::ARR_CALLBACK_CAPTURED;
+        dynasm!(self.ops
+            ; mov rax, QWORD bits as i64
+            ; cmp rax, [rbx + 8 * callee as i32]
+            ; jne => miss
+            ; mov rcx, rdi
+            ; mov rdx, [rbx + 8 * this_v as i32]
+            ; lea r8, [rbx + 8 * arg_base as i32]
+            ; mov r9d, packed as i32
+            ; mov rax, QWORD crate::vm::jit_array_callback as *const () as i64
+            ; call rax
+            ;; crate::codegen::emit_call_exits(&mut self.ops, miss, threw)
+            ; mov [rbx + 8 * dst as i32], rax
+            ; jmp => done
+            ; => miss
+        );
+        Some((done, dst))
+    }
+
     /// Unconditional frame state `s` into the window: skips any `(r, v)` already
     /// boxed into `[rbx + 8*r]` earlier in the current basic block, and records
     /// newly written entries into `window_known`.
@@ -6572,6 +6613,8 @@ impl Em<'_> {
                             }
                         };
                         made.push((l, dst));
+                    } else if let Some(answer) = self.captured_callback_lane(lane, helper, argc, ip) {
+                        made.push(answer);
                     }
                     made.extend(self.cross_lanes(lane, ip, packed, argc, cold_cross, join));
                 }
@@ -14798,6 +14841,7 @@ impl Em<'_> {
                 }
                 dynasm!(self.ops ; => lbl);
                 self.write_state_full(s);
+                let callback = self.captured_callback_lane(lane, helper, argc, ip);
                 if let Some((cross_done, dst)) = self.cross_lanes(lane, ip, packed, argc, true, join) {
                     dynasm!(self.ops ; => slow_written);
                     self.call_written(helper, ip, packed, argc);
@@ -14811,6 +14855,13 @@ impl Em<'_> {
                     dynasm!(self.ops ; => slow_written);
                     self.call_written(helper, ip, packed, argc);
                     dynasm!(self.ops ; jmp => join);
+                }
+                if let Some((answered, dst)) = callback {
+                    dynasm!(self.ops
+                        ; => answered
+                        ; mov rax, [rbx + 8 * dst as i32]
+                        ; jmp => join
+                    );
                 }
             }
             ColdTask::LengthSlow {

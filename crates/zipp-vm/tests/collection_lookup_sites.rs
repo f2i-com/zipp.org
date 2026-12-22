@@ -274,3 +274,18 @@ fn collection_lookup_sites_all_modes_answer_identically() {
         );
     }
 }
+
+/// A lookup with no argument asks for `undefined` whatever the argument's
+/// register holds, in each compiler's code: here a string left by the line
+/// before it.
+#[test]
+fn a_lookup_without_an_argument_asks_for_undefined() {
+    let source = r##"
+var s = new Set([undefined, 'a']), m = new Map([[undefined, 'u'], ['a', 1]]), ws = new WeakSet(), wm = new WeakMap();
+function asks(i) { var left = 'left' + i, more = left.length + i; return s.has() + ' ' + m.get() + ' ' + m.has() + ' ' + ws.has() + ' ' + wm.get() + ' ' + (more > 0); }
+var seen = [];
+for (var i = 0; i < 3000; i++) { var a = asks(i); if (seen.indexOf(a) < 0) seen.push(a); }
+console.log(seen.join(' | '));
+"##;
+    assert_eq!(run_ok(source), ["true u true false undefined true"]);
+}
