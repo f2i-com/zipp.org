@@ -6727,6 +6727,13 @@ impl Jit {
         self.state_epoch = self.state_epoch.wrapping_add(1);
     }
 
+    /// [`Jit::perf_map_label`] of `proto`, whose place in its script the
+    /// profiler notes beside it.
+    fn perf_map_label_at(func_id: u32, proto: &FuncProto, tier: &str) -> String {
+        crate::vm::prof::pc::note_source(func_id, &proto.source);
+        Self::perf_map_label(func_id, &proto.name, tier)
+    }
+
     /// A human-readable perf-map symbol. JIT function IDs identify the exact
     /// body, while the source function name makes CPU profiles actionable.
     /// Only called by the lazy perf-map label callback when profiling is on.
@@ -6823,7 +6830,7 @@ impl Jit {
                 {
                     let (a, n) = f.code_span();
                     crate::vm::prof::pc::register(a, n, || {
-                        Self::perf_map_label(func_id, &proto.name, "whole-fn")
+                        Self::perf_map_label_at(func_id, proto, "whole-fn")
                     });
                 }
                 let f_entry = if f.self_binding().is_none() && !proto.is_generator && !proto.is_async {
@@ -7125,7 +7132,7 @@ impl Jit {
         {
             let (a, n) = f.code_span();
             crate::vm::prof::pc::register(a, n, || {
-                Self::perf_map_label(func_id, &proto.name, "whole-fn")
+                Self::perf_map_label_at(func_id, proto, "whole-fn")
             });
         }
         let f_entry = if !proto.is_generator && !proto.is_async {
@@ -7144,7 +7151,7 @@ impl Jit {
         if let Some(a) = int_body {
             let (at, n) = a.code_span();
             crate::vm::prof::pc::register(at, n, || {
-                Self::perf_map_label(func_id, &proto.name, "int-body")
+                Self::perf_map_label_at(func_id, proto, "int-body")
             });
             self.int_bodies.insert(func_id, a);
         }
@@ -7280,7 +7287,7 @@ impl Jit {
             }
             let (a, n) = f.code_span();
             crate::vm::prof::pc::register(a, n, || {
-                Self::perf_map_label(func_id, &proto.name, "whole-fn")
+                Self::perf_map_label_at(func_id, proto, "whole-fn")
             });
             let f_entry = if f.self_binding().is_none() && !proto.is_generator && !proto.is_async {
                 f.entry() as usize
@@ -7314,7 +7321,7 @@ impl Jit {
             // their samples land in the profiler's unattributed bucket.
             let (a, n) = f.code_span();
             crate::vm::prof::pc::register(a, n, || {
-                Self::perf_map_label(func_id, &proto.name, "map-kernel")
+                Self::perf_map_label_at(func_id, proto, "map-kernel")
             });
         }
         self.map_kernels.insert(func_id, compiled);
@@ -7334,7 +7341,7 @@ impl Jit {
             // their samples land in the profiler's unattributed bucket.
             let (a, n) = f.code_span();
             crate::vm::prof::pc::register(a, n, || {
-                Self::perf_map_label(func_id, &proto.name, "reduce-kernel")
+                Self::perf_map_label_at(func_id, proto, "reduce-kernel")
             });
         }
         self.reduce_kernels.insert(func_id, compiled);
@@ -7354,7 +7361,7 @@ impl Jit {
             // their samples land in the profiler's unattributed bucket.
             let (a, n) = f.code_span();
             crate::vm::prof::pc::register(a, n, || {
-                Self::perf_map_label(func_id, &proto.name, "filter-kernel")
+                Self::perf_map_label_at(func_id, proto, "filter-kernel")
             });
         }
         self.filter_kernels.insert(func_id, compiled);
@@ -7373,7 +7380,7 @@ impl Jit {
         if let Some(f) = compiled.as_ref() {
             let (a, n) = f.code_span();
             crate::vm::prof::pc::register(a, n, || {
-                Self::perf_map_label(func_id, &proto.name, "scan-kernel")
+                Self::perf_map_label_at(func_id, proto, "scan-kernel")
             });
         }
         self.scan_kernels.insert((func_id, stop_on), compiled);
@@ -8015,7 +8022,7 @@ impl Jit {
                         // becomes known.
                         let (a, n) = code.code_span();
                         crate::vm::prof::pc::register(a, n, || {
-                            Self::perf_map_label(func_id, &proto.name, &format!("region_{start}_{end}"))
+                            Self::perf_map_label_at(func_id, proto, &format!("region_{start}_{end}"))
                         });
                     }
                     self.mark_has_region(func_id);
@@ -8096,7 +8103,7 @@ impl Jit {
                             // becomes known.
                             let (a, n) = code.code_span();
                             crate::vm::prof::pc::register(a, n, || {
-                                Self::perf_map_label(func_id, &proto.name, &format!("region_{start}_{end}"))
+                                Self::perf_map_label_at(func_id, proto, &format!("region_{start}_{end}"))
                             });
                         }
                         self.mark_has_region(func_id);
@@ -8174,7 +8181,7 @@ impl Jit {
                     // becomes known.
                     let (a, n) = code.code_span();
                     crate::vm::prof::pc::register(a, n, || {
-                        Self::perf_map_label(func_id, &proto.name, &format!("region_{start}_{end}"))
+                        Self::perf_map_label_at(func_id, proto, &format!("region_{start}_{end}"))
                     });
                 }
                 self.mark_has_region(func_id);
@@ -8265,7 +8272,7 @@ impl Jit {
                     // becomes known.
                     let (a, n) = code.code_span();
                     crate::vm::prof::pc::register(a, n, || {
-                        Self::perf_map_label(func_id, &proto.name, &format!("region_{start}_{end}"))
+                        Self::perf_map_label_at(func_id, proto, &format!("region_{start}_{end}"))
                     });
                 }
                 self.mark_has_region(func_id);

@@ -21894,6 +21894,9 @@ pub(crate) extern "efiapi" fn jit_has_property(
     // and for-of steps did that.
     let (key, obj) = (Value::from_bits(key_bits), Value::from_bits(obj_bits));
     if key.is_heap() && obj.is_heap() {
+        if vm.array_holds_str_key(obj.heap_index(), key.heap_index()) {
+            return Value::bool(true).bits();
+        }
         if let Some(present) = vm.jit_plain_has_memo(obj.heap_index(), key) {
             return Value::bool(present).bits();
         }

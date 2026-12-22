@@ -670,6 +670,28 @@ pub(crate) mod pc {
         }
     }
 
+    /// With `ZIPP_PROF_PC_CODE=<dir>`, a line of `sources.txt` there: the
+    /// function's id, the line of its script it starts on, and the text it
+    /// starts with, so that a profile of the same program in another engine,
+    /// which names functions by file and line, can be laid beside this one.
+    #[allow(dead_code)]
+    pub(crate) fn note_source(func_id: u32, source: &crate::bytecode::SourceText) {
+        let Some(dir) = crate::env_var_os("ZIPP_PROF_PC_CODE") else {
+            return;
+        };
+        let (script, start, end) = source.parts();
+        let (Some(before), Some(text)) = (script.get(..start), script.get(start..end)) else {
+            return;
+        };
+        let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+        let first: String = text.lines().next().unwrap_or("").chars().take(80).collect();
+        let path = std::path::PathBuf::from(dir).join("sources.txt");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write as _;
+            let _ = writeln!(f, "{func_id}\t{line}\t{first}");
+        }
+    }
+
     /// `SYMBOL_INFO` (x86-64): `SizeOfStruct` 88 at 0x00, `MaxNameLen` at 0x50,
     /// and the NUL-terminated `Name` starting at 0x54.
     const SYMBOL_INFO_SIZE: usize = 88;
@@ -944,6 +966,8 @@ pub(crate) mod pc {
         #[cfg(not(target_os = "linux"))]
         let _ = (start, len, label);
     }
+    #[allow(dead_code)]
+    pub(crate) fn note_source(_: u32, _: &crate::bytecode::SourceText) {}
     pub(crate) fn report() -> (Vec<(String, u64, f64)>, u64) {
         (Vec::new(), 0)
     }

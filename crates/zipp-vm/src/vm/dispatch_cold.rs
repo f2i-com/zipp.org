@@ -323,7 +323,12 @@ impl<'p> Vm<'p> {
         let len = match self.heap.get(it.heap_index()) {
             // The JS length: past the dense store for a
             // virtual array (the fast path above declined it).
-            HeapObj::Array(_) => self.js_array_len(it.heap_index()),
+            HeapObj::Array(_) if !self.args_length_by_get(it.heap_index()) => self.js_array_len(it.heap_index()),
+            // An arguments object whose `length` changed under the loop.
+            HeapObj::Array(_) => {
+                let lv = self.get_prop(it, "length")?;
+                self.to_integer_or_zero(lv)?.clamp(0, i32::MAX as _) as usize
+            }
             HeapObj::Str(s) => s.units(),
             HeapObj::Cons { len, .. } => *len,
             // The LIVE length each step: a tracking view follows its

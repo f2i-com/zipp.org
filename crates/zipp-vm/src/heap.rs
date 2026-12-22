@@ -6260,6 +6260,16 @@ impl ObjMap {
         }
     }
 
+    /// [`ObjMap::remove`] from an arguments object's side table. The table
+    /// goes on declining the element paths with `length` deleted, which made
+    /// it do so (`arguments_side_table`): what the object's elements are
+    /// bounded by is then inherited, or nothing.
+    pub(crate) fn remove_from_arguments(&mut self, key: &str) -> bool {
+        let removed = self.remove(key);
+        self.has_element_key = true;
+        removed
+    }
+
     /// Remove every Array-index key `drop(index, attrs)` selects, in ONE pass:
     /// the survivors are re-appended in order, with their attributes, to a
     /// fresh side table that keeps this map's flags. `remove` shifts every

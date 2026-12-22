@@ -4374,7 +4374,11 @@ let kernel: extern "efiapi" fn(
         // Only when nothing can observe the difference: no overlay element to
         // collide with, no side table constraint on the writes, no prototype
         // that could intercept a Set on a hole.
-        let virtual_len = self.array_is_virtual(idx);
+        //
+        // So does an arguments object whose `length` is no longer the count
+        // its store has (`args_length_by_get`).
+        let by_get = self.args_length_by_get(idx);
+        let virtual_len = by_get || self.array_is_virtual(idx);
         if virtual_len && name == "fill" {
             if let Some(r) = self.fill_virtual_array_dense(idx, args)? {
                 return Ok(Some(r));
@@ -5311,7 +5315,9 @@ let kernel: extern "efiapi" fn(
                         // The JS length: a virtual array's store is only a prefix.
                         let arr_n = if e.is_heap() {
                             match self.heap.get(e.heap_index()) {
-                                HeapObj::Array(_) => Some(self.js_array_len(e.heap_index())),
+                                HeapObj::Array(_) if !self.args_length_by_get(e.heap_index()) => {
+                                    Some(self.js_array_len(e.heap_index()))
+                                }
                                 _ => None,
                             }
                         } else {
@@ -5652,7 +5658,7 @@ let kernel: extern "efiapi" fn(
                 // observed. `len` is read ONCE up front (LengthOfArrayLike) — the JS
                 // length, which for a virtual array is past its dense store.
                 let len = match self.heap.get(idx) {
-                    HeapObj::Array(_) => self.js_array_len(idx),
+                    HeapObj::Array(_) if !by_get => self.js_array_len(idx),
                     _ => {
                         let lv = self.get_prop(receiver, "length")?;
                         let n = self.to_number_strict(lv)?;

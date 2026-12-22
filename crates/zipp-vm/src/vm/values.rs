@@ -420,7 +420,9 @@ impl<'p> Vm<'p> {
                             &kbuf
                         }
                     };
-                    if k == "length" {
+                    // (An arguments object's `length` is in the side table, until
+                    // it is deleted.)
+                    if k == "length" && !self.arguments_objs.contains_key(&idx) {
                         return true;
                     }
                     if self
@@ -2634,7 +2636,7 @@ impl<'p> Vm<'p> {
                         &kbuf
                     }
                 };
-                k == "length"
+                (k == "length" && !self.arguments_objs.contains_key(&idx))
                     || self
                         .arr_props
                         .get(&idx)
@@ -2703,6 +2705,33 @@ impl<'p> Vm<'p> {
             return Some(Value::heap(self.fn_proto));
         }
         (self.obj_proto != 0 && idx != self.obj_proto).then(|| Value::heap(self.obj_proto))
+    }
+
+    /// Whether `key`, a flat string, names an element array `idx` holds or its
+    /// `length`: the array has it, so nothing above it on the chain is asked.
+    /// `false` settles nothing. A proxy's `get` trap that asks `key in target`
+    /// before each read, over an array of a subclass, asked the general walk
+    /// for every step of an iteration. An `arguments` object, whose `length`
+    /// can be deleted, is left to that walk.
+    #[cfg(jit_native)]
+    pub(crate) fn array_holds_str_key(&self, idx: u32, key: u32) -> bool {
+        let (HeapObj::Array(items), HeapObj::Str(k)) = (self.heap.get(idx), self.heap.get(key)) else {
+            return false;
+        };
+        if !crate::vm::arr_str_has_enabled()
+            || (!self.arguments_objs.is_empty() && self.arguments_objs.contains_key(&idx))
+        {
+            return false;
+        }
+        match k.as_bytes() {
+            b"length" => true,
+            [d @ b'0'..=b'9'] => items.get(usize::from(d - b'0')).is_some_and(|v| !v.is_hole()),
+            [b'1'..=b'9', rest @ ..] if rest.len() < 9 && rest.iter().all(u8::is_ascii_digit) => {
+                let i = k.as_bytes().iter().fold(0usize, |n, d| n * 10 + usize::from(d - b'0'));
+                items.get(i).is_some_and(|v| !v.is_hole())
+            }
+            _ => false,
+        }
     }
 
     /// READ-ONLY, infallible `in` for the JIT region helper (`jit_has_property`).

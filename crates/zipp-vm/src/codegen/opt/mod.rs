@@ -2244,7 +2244,7 @@ impl super::Jit {
         {
             let (a, n) = f.code_span();
             crate::vm::prof::pc::register(a, n, || {
-                Self::perf_map_label(func_id, &proto.name, "tier-o")
+                Self::perf_map_label_at(func_id, proto, "tier-o")
             });
         }
         self.compiled.insert(func_id, f);
@@ -2263,7 +2263,7 @@ impl super::Jit {
         if let Some(a) = int_body {
             let (at, n) = a.code_span();
             crate::vm::prof::pc::register(at, n, || {
-                Self::perf_map_label(func_id, &proto.name, "int-body")
+                Self::perf_map_label_at(func_id, proto, "int-body")
             });
             self.int_bodies.insert(func_id, a);
         }

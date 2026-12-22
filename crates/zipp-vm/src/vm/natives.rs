@@ -1866,7 +1866,7 @@ impl<'p> Vm<'p> {
                 // Sparse/very large Arrays keep their live JS length outside
                 // the dense prefix. Re-read that authoritative length every
                 // step just like the ordinary object `length` path below.
-                HeapObj::Array(_) => self.js_array_len(coll),
+                HeapObj::Array(_) if !self.args_length_by_get(coll) => self.js_array_len(coll),
                 _ => {
                     let lv = self.get_prop(Value::heap(coll), "length")?;
                     let lf = self.to_number_strict(lv)?;

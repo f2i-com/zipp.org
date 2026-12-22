@@ -583,15 +583,7 @@ impl<'p> Vm<'p> {
                 if !new_attr.accessor {
                     if let Some(v) = value {
                         if v.is_number() {
-                            let n = v.as_f64();
-                            if n >= 0.0
-                                && n.fract() == 0.0
-                                && (n as usize) <= crate::vm::MAX_DENSE_ARRAY_LEN
-                            {
-                                if let HeapObj::Array(items) = self.heap.get_mut(idx) {
-                                    items.resize(n as usize, Value::HOLE);
-                                }
-                            }
+                            self.args_store_follows_length(idx, v.as_f64());
                         }
                     }
                 }

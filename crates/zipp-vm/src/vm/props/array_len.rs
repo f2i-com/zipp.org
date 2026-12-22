@@ -92,6 +92,63 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Whether the `length` of the arguments object `idx` has to be read by Get:
+    /// it was deleted (one may be inherited), is an accessor, or holds a value
+    /// its element store does not have the length of. `length` is an ordinary
+    /// property there, and the routes that size their work from the store
+    /// (iteration, the array methods, `concat`) are for one that agrees with
+    /// it. `false` for every other object.
+    #[inline]
+    pub(crate) fn args_length_by_get(&self, idx: u32) -> bool {
+        !self.arguments_objs.is_empty() && self.arguments_objs.has(idx) && self.args_length_strayed(idx)
+    }
+
+    #[inline(never)]
+    fn args_length_strayed(&self, idx: u32) -> bool {
+        let Some(at) = self.arr_props.get(&idx).and_then(|m| m.pos("length").map(|i| (m.attr_at(i), m.val_at(i)))) else {
+            return true;
+        };
+        let (attr, len) = at;
+        attr.accessor || !len.is_number() || len.as_f64() != self.js_array_len(idx) as f64
+    }
+
+    /// Make the element store of the arguments object `idx` the length its
+    /// `length` property was just given. The elements past a SMALLER one stay
+    /// own properties (`length` here is ordinary, it truncates nothing): they
+    /// move to the side table, where `array_index_override` answers them,
+    /// unless an index there already overrides its dense slot.
+    /// `arguments.length = 1` then `arguments[1]` read undefined and
+    /// Object.keys lost it. A length no store could have leaves it alone.
+    pub(crate) fn args_store_follows_length(&mut self, idx: u32, len: f64) {
+        let len = if len.is_nan() || len <= 0.0 { 0.0 } else { len.floor() };
+        if len > crate::vm::MAX_DENSE_ARRAY_LEN as f64 {
+            return;
+        }
+        let n = len as usize;
+        let dropped: Vec<(usize, Value)> = match self.heap.get(idx) {
+            HeapObj::Array(items) if n < items.len() => items[n..]
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| !v.is_hole())
+                .map(|(k, v)| (n + k, *v))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !dropped.is_empty() {
+            let m = self.arr_props.entry(idx).or_insert_with(ObjMap::new_side_table);
+            for (i, v) in dropped {
+                let mut buf = [0u8; 20];
+                let key = crate::heap::index_key(&mut buf, i);
+                if m.pos(key).is_none() {
+                    m.define(key, v, PropAttr::data());
+                }
+            }
+        }
+        if let HeapObj::Array(items) = self.heap.get_mut(idx) {
+            items.resize(n, Value::HOLE);
+        }
+    }
+
     /// Record that array index `i` now exists as an own property (a sparse write
     /// past the dense prefix): grow the virtual JS length to `i + 1` when that
     /// exceeds the current length. `i` is a valid array index (< 2^32-1), so the

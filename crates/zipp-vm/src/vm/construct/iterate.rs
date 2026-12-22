@@ -1158,6 +1158,7 @@ impl<'p> Vm<'p> {
             return false;
         }
         let (default, slot) = match self.heap.get(v.heap_index()) {
+            HeapObj::Array(_) if self.args_length_by_get(v.heap_index()) => return false,
             HeapObj::Array(_) => (self.default_array_iter, 0),
             HeapObj::TypedArray { .. } => (self.default_ta_iter, 0),
             HeapObj::Set(_) => (self.default_set_iter, 1),
@@ -2014,6 +2015,16 @@ impl<'p> Vm<'p> {
                         return Err(Thrown::from_static(
                             "TypeError: TypedArray is detached or out of bounds",
                         ));
+                    }
+                    // An arguments object made shorter than its elements keeps
+                    // those as properties, which the walk would read:
+                    // `arguments.length = 0; const [a] = arguments`.
+                    let idx = v.heap_index();
+                    if self.arguments_objs.contains_key(&idx)
+                        && !self.arr_props.get(&idx).is_some_and(|m| m.is_pristine_arguments_table())
+                    {
+                        let elems = self.spread_array_elements(idx)?;
+                        return Ok(self.alloc_array_current_realm(elems));
                     }
                     if matches!(
                         self.heap.get(v.heap_index()),

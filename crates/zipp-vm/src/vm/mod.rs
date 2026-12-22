@@ -165,6 +165,13 @@ env_off_switch! {
 
 #[cfg(jit_native)]
 env_off_switch! {
+    /// `ZIPP_NO_ARR_STR_HAS=1`: `"length" in a` and `"0" in a` on an array
+    /// take the general walk in compiled code.
+    fn arr_str_has_enabled() = "ZIPP_NO_ARR_STR_HAS"
+}
+
+#[cfg(jit_native)]
+env_off_switch! {
     /// `ZIPP_NO_NATIVE_QUICK=1`: compiled code calls a builtin with a given
     /// receiver or list through the general helper (`engine/native_quick.rs`).
     fn native_quick_enabled() = "ZIPP_NO_NATIVE_QUICK"
