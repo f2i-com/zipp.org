@@ -93,6 +93,9 @@ pub(super) struct Scope {
     /// it has a `super_self`. The enclosing code's
     /// locals it uses are [`SymKind::Outer`], not cells.
     pub inline: bool,
+    /// A comprehension that runs in its parent's code in CPython, whether
+    /// or not it does here ([`Scope::inline`]).
+    pub runs_in_parent: bool,
     /// Source range (start, end) of the defining node, the emitter's key
     /// into the table.
     pub offset: ScopeKey,
@@ -1184,6 +1187,7 @@ fn resolve(raws: Vec<Raw>) -> R<SymTable> {
                 raw.offset
             ));
         }
+        let runs_in_parent = raw.is_comprehension && raw.name != "<genexpr>";
         scopes.push(Scope {
             kind: raw.kind,
             name: raw.name,
@@ -1200,6 +1204,7 @@ fn resolve(raws: Vec<Raw>) -> R<SymTable> {
             has_loop: raw.has_loop,
             imports: raw.imports,
             inline: inline[id],
+            runs_in_parent,
             offset: raw.offset,
             parent: raw.parent,
             children: raw.children,

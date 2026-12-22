@@ -185,3 +185,31 @@ def loop_rebinds():
 
 
 print(loop_rebinds())
+
+
+def unbound_in_comprehension():
+    out = []
+    for read in (lambda: 0, None):
+        try:
+            if read:
+                [(lambda: v, later) for v in (1,)]
+            else:
+                [[later for w in (v,)] for v in (1,)]
+        except NameError as e:
+            out.append(f"{type(e).__name__}: {e}")
+    later = 1
+
+    def inner():
+        return [gone for v in (1,)]
+
+    gone = 1
+    del gone
+    try:
+        inner()
+    except NameError as e:
+        out.append(f"{type(e).__name__}: {e}")
+    return out
+
+
+for line in unbound_in_comprehension():
+    print(line)

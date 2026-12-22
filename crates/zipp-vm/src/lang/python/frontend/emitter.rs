@@ -1805,6 +1805,25 @@ impl<'a> Emitter<'a> {
             },
         }
     }
+    /// Whether an unbound `name` is a free variable to Python here. A list,
+    /// set or dict comprehension runs in its parent's code there (PEP 709),
+    /// where a local of the parent is a local; here it can have code of its
+    /// own, which reads that local through a cell.
+    fn free_to_python(&self, name: &str) -> bool {
+        if self.sym_kind(name) != SymKind::Free {
+            return false;
+        }
+        let mut scope = self.scope();
+        while let (true, Some(p)) = (scope.runs_in_parent, scope.parent) {
+            scope = &self.table.scopes[p];
+            match scope.symbols.get(name) {
+                Some(SymKind::Free) => {}
+                Some(SymKind::Local | SymKind::Cell | SymKind::Outer) => return false,
+                _ => return true,
+            }
+        }
+        true
+    }
     fn check_bound(&mut self, value: Reg, name: &str) -> R<()> {
         let unbound = self.unbound()?;
         let cond = self.alloc()?;
@@ -1815,7 +1834,7 @@ impl<'a> Emitter<'a> {
         })?;
         let skip = self.jump_if_false(cond)?;
         let key = self.string(name)?;
-        let free = self.sym_kind(name) == SymKind::Free;
+        let free = self.free_to_python(name);
         self.helper(if free { "unboundfree" } else { "unboundlocal" }, &[key])?;
         let end = self.here();
         self.patch(skip, end)?;

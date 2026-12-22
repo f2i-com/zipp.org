@@ -20,3 +20,6 @@ kept
 UnboundLocalError
 ([0, 2, 4], 2)
 ([[], [1], [2, 3]], 2)
+UnboundLocalError: cannot access local variable 'later' where it is not associated with a value
+UnboundLocalError: cannot access local variable 'later' where it is not associated with a value
+NameError: cannot access free variable 'gone' where it is not associated with a value in enclosing scope
