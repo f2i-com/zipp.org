@@ -2486,6 +2486,7 @@ name = "zipp-lang-lua"
 version = "0.0.51"
 dependencies = [
  "zipp-plugin-api",
+ "zipp-vm",
 ]
 
 [[package]]

@@ -115,6 +115,7 @@ jobs:
           cargo +1.92.0 test --locked -p zipp-bytecode
           cargo +1.92.0 test --locked -p zipp-cli
           cargo +1.92.0 test --locked -p zipp-gpu
+          cargo +1.92.0 test --locked -p zipp-lang-lua
           cargo +1.92.0 check --locked -p zipp-lang-lua -p zipp-lang-ts -p zipp-plugin-node
       # The CLI finds plugins at run time, so its tests of `zipp py`, `zipp php`
       # and `zipp rs` are behind a feature, and need the libraries built first.

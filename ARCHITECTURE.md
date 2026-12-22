@@ -32,7 +32,7 @@ For machine-readable benchmark & binary artifact metrics, see [bench/results/lat
       |              |              |                |              |              |
       v              v              v                v              v              v
 zipp_lang_lua  zipp_plugin_node  zipp_lang_ts  zipp_lang_rust  zipp_lang_php  zipp_lang_python
-  (149.5 KB)      (368.5 KB)      (628.0 KB)    (1,058.5 KB)    (1,135.0 KB)   (2,063.5 KB)
+   (648 KB)       (368.5 KB)      (628.0 KB)    (1,058.5 KB)    (1,135.0 KB)   (2,063.5 KB)
   Zero VM dup     Zero VM dup     Zero VM dup    Zero VM dup     Zero VM dup    Zero VM dup
 ```
 
@@ -74,7 +74,7 @@ Key ABI v2 guarantees (full normative contract in [docs/PLUGIN_ABI_STABILITY.md]
 
 ## 3. Writing a New Language Plugin
 
-Any third-party language can plug into ZIPP in ~100 lines of Rust (see `plugins/zipp-lang-lua` for a minimal example or `plugins/zipp-lang-php` / `plugins/zipp-lang-rust` / `plugins/zipp-lang-python` for direct `ZBC` bytecode compilation via `zipp-bytecode`):
+Any third-party language can plug into ZIPP with a small Rust crate (see `plugins/zipp-lang-lua` for one that compiles to JavaScript or `plugins/zipp-lang-php` / `plugins/zipp-lang-rust` / `plugins/zipp-lang-python` for direct `ZBC` bytecode compilation via `zipp-bytecode`):
 
 1. Create a `cdylib` crate depending on `zipp-plugin-api` (and optionally `zipp-bytecode` if emitting `ZBC` directly).
 2. Export `zipp_plugin_entry(abi_version: u32) -> *const ZippPluginV1` with `abi_version: ZIPP_PLUGIN_ABI_VERSION`, `struct_size: size_of::<ZippPluginV1>() as u32`, `kind: ZippPluginKind::Language`, `id`, `names_csv`, and `extensions_csv`.
@@ -97,7 +97,7 @@ Any third-party language can plug into ZIPP in ~100 lines of Rust (see `plugins/
 | `crates/zipp-numparse` | Spec-exact fast float/integer string parsing |
 | `crates/zipp-sandbox` | Hardened `#![forbid(unsafe_code)]` OS-isolated sandbox runner binary (`zipp sandbox`, plugins hard-disabled) |
 | `crates/zipp-wasm` | Separately optimized & benchmarked WebAssembly build target (`lite`, `javascript`, `typescript`) |
-| `plugins/zipp-lang-lua` | Zero-VM-duplication Lua 5.4 frontend plugin (`149.5 KB`) |
+| `plugins/zipp-lang-lua` | Zero-VM-duplication Lua 5.4 frontend plugin (`648 KB`) |
 | `plugins/zipp-plugin-node` | Zero-VM-duplication Node.js runtime plugin (`368.5 KB`, `ZLZ1`-compressed polyfills) |
 | `plugins/zipp-lang-ts` | Zero-VM-duplication TypeScript / TSX / JSX frontend plugin (`628.0 KB`) |
 | `plugins/zipp-lang-rust` | Zero-VM-duplication Rust script / Cargo / `#[test]` plugin (`1,058.5 KB`, direct `ZBC`) |

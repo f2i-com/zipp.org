@@ -61,7 +61,7 @@ crates/
       rust/                 Rust: parser/ (`zipp-rsparse`), frontend/,
                             runtime/, vm/, mod.rs
 plugins/
-  zipp-lang-lua/            Lua 5.4 frontend dynamic plugin (150 KB; compiles to ZBC)
+  zipp-lang-lua/            Lua 5.4 frontend dynamic plugin (compiles to JavaScript)
   zipp-lang-ts/             TypeScript / TSX / JSX dynamic plugin
   zipp-lang-python/         Python 3.13 dynamic plugin
   zipp-lang-php/            PHP 8.x dynamic plugin
@@ -78,9 +78,9 @@ verification via `--strict-plugins` / `plugins.sha256`). In WebAssembly builds
 The module tree inside `crates/zipp-vm/src/` is older than the folders: each
 in-tree language keeps the module names the core uses (`crate::compile` is
 JavaScript's compiler, `crate::vm::py_ops` is Python's instruction semantics),
-declared with a `#[path]` into `lang/`. New standalone languages such as **Lua 5.4**
-(`plugins/zipp-lang-lua`) compile directly to `zipp-bytecode` (`ZBC`) without
-modifying `zipp-vm` at all.
+declared with a `#[path]` into `lang/`. A new standalone language needs no
+change to `zipp-vm` at all: **Lua 5.4** (`plugins/zipp-lang-lua`) is a compiler
+to JavaScript, which the core compiles to bytecode, and a runtime.
 
 ## The base and what a language overrides
 
@@ -148,6 +148,51 @@ need nothing from a language.
   method, a getter) goes to the executor or the runtime, and through the
   VM's ordinary call protocol, which owns re-entrancy, the recursion limit
   and the GC's safe points.
+
+## Lua
+
+`zipp lua script.lua args...` runs a script; `-e code` runs code from the
+command line, `-` reads the script from standard input, `-v` prints the
+version and `--js` shows the JavaScript that a chunk becomes. The
+[reference manual](https://www.lua.org/manual/5.4/) describes the language.
+The programs in `plugins/zipp-lang-lua/tests/cases` go through it by section.
+
+Integers have 64 bits and wrap around, and are distinct from floats; tables
+keep the elements from 1 on in an array; strings are bytes; functions return
+any number of values; metatables, `goto`, `<const>`, `<close>`, coroutines,
+`load` and the standard library are there, with the messages and positions
+of the reference implementation.
+
+What is **not supported** raises an error that says so:
+
+| | |
+| --- | --- |
+| `string.dump`, and `load` of a precompiled chunk | Functions have no binary form. `load` returns `nil` and the message. |
+| C modules: `package.loadlib`, `package.cpath` | `require` finds only Lua files, through `package.path` and `package.preload`. |
+| `io.popen`, `os.execute` with a command | `os.execute()` answers `false`: there is no shell. |
+| `debug` functions other than `traceback`, `getinfo`, `getmetatable`, `setmetatable`, `gethook` and `setcstacklimit` | `getinfo` knows the fields `short_src`, `source`, `what`, `currentline` and `func`; `setmetatable` takes only a table or `nil` as the metatable, of a table. |
+| `coroutine.yield` from a metamethod, or from a function that the library calls (`table.sort`, `string.gsub`, `load`) | "attempt to yield across a C-call boundary". `pcall`, `xpcall`, iterators and `__close` can yield. |
+| Two `goto`s that cross, neither inside the other, around a `<close>` variable | A compile error. |
+
+What **differs** without an error:
+
+- `__gc` metamethods are not called and `__mode` does not make a table weak.
+  `collectgarbage` accepts its options and does nothing; `"count"` is a fixed
+  number.
+- The handler of `xpcall` runs after the stack is unwound, and
+  `debug.traceback` gives its message without the list of calls.
+- `error` with a level above 2 adds no position, nor does a stack overflow.
+- A malformed string pattern is an error even where the match would not get as
+  far as its malformed part.
+- `table.sort` does not report an order function that contradicts itself.
+- `next` with a number that is not a key of the table may give `nil`, not an
+  error.
+- NaN is always printed as `nan`, and an error in a library function names
+  that function, not the variable that it was called through.
+- The limits of 200 local variables and 255 upvalues in a function do not
+  apply.
+- A chain of tail calls ends in a stack overflow after a million of them; in a
+  coroutine each takes stack.
 
 ## TypeScript
 

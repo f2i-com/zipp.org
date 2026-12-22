@@ -61,8 +61,9 @@ Node.js, Deno and Bun.
   HTTP/1.1 Axum/SQLx backend servers directly on the ZIPP VM and native JIT
   with zero external `rustc`/`cargo` invocation, plus a browser WebAssembly
   module ([Rust on ZIPP](docs/RUST.md)).
-- **Lua 5.4** runs via a standalone 150 KB dynamic plugin (`zipp_lang_lua`)
-  compiling directly onto ZIPP's shared bytecode, VM and JIT.
+- **Lua 5.4** runs via a standalone dynamic plugin (`zipp_lang_lua`), with
+  64-bit integers, metatables, coroutines and the standard library
+  ([what is not supported](docs/LANGUAGES.md#lua)).
 
 The virtual machine is built to take more languages: each native frontend ships
 as a zero-VM-duplication C-ABI v2 dynamic plugin (`plugins/`) that compiles to
