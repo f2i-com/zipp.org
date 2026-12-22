@@ -958,7 +958,7 @@ struct FnCompiler<'a> {
     upvals_frozen: bool,
     /// Private non-escaping top-level `Stmt::FnDecl` helpers approved for
     /// compile-time inlining (`inline_local.rs`).
-    inline_locals: rustc_hash::FxHashMap<String, Rc<inline_local::InlineLocalFn>>,
+    inline_locals: inline_local::Helpers,
     /// Active inline-helper return targets (innermost last).
     inline_returns: Vec<inline_local::InlineReturnCtx>,
 }

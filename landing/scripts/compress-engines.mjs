@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // node scripts/compress-engines.mjs [--check]
 //
-// Writes the Brotli copy (.wasm.br: quality 11, 24-bit window, the same bytes
-// on every run) beside every engine .wasm the site serves, in public/wasm,
-// public/playground-runtime and public/sandbox. public/.htaccess sends a
+// Writes the Brotli copy (.wasm.br, encoded as a release's are: `brotli` in
+// embed-kit/package.mjs) beside every engine .wasm the site serves, in
+// public/wasm, public/playground-runtime and public/sandbox. public/.htaccess sends a
 // browser that accepts Brotli the .br in place of the .wasm, with
 // `Content-Encoding: br`. With --check, it only verifies that every .wasm has
 // a .br that decompresses to exactly it (and that no stale .br is left), and
@@ -12,20 +12,11 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
+import { brotli } from "../../crates/zipp-wasm/embed-kit/package.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "public");
 const dirs = ["wasm", "playground-runtime", "playground-runtime/rust", "sandbox", "container-demo/runtime/engines"];
 const check = process.argv.includes("--check");
-
-function brotli(bytes) {
-  return zlib.brotliCompressSync(bytes, {
-    params: {
-      [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
-      [zlib.constants.BROTLI_PARAM_LGWIN]: 24,
-      [zlib.constants.BROTLI_PARAM_SIZE_HINT]: bytes.length,
-    },
-  });
-}
 
 let problems = 0;
 for (const dir of dirs) {
@@ -44,7 +35,7 @@ for (const dir of dirs) {
       }
       continue;
     }
-    const packed = brotli(bytes);
+    const packed = await brotli(bytes);
     fs.writeFileSync(brFile, packed);
     console.log(`${dir}/${name}.br: ${bytes.length.toLocaleString("en-US")} -> ${packed.length.toLocaleString("en-US")} bytes`);
   }

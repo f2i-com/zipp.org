@@ -251,14 +251,15 @@ Each also comes as a Brotli `zipp-<version>-<engine>.wasm.br`, about a quarter o
 the size, to serve with `Content-Encoding: br`.
 
 Each engine module carries the wasm-bindgen bindings generated for it in a
-`zipp.glue` custom section, and a `zipp.meta` record (format, variant,
+`zipp.glue` custom section, without their comments and indentation
+(`embed-kit/strip-glue.mjs`), and a `zipp.meta` record (format, variant,
 version, commit, languages); the torch package carries the record alone.
 The kit's `zipp.mjs` reads both, so it loads every module without a separate
 glue file, and a module and its bindings cannot come from different builds.
 Custom sections do not change what a module runs: the release workflow strips
 them again and byte-compares the result with the module its Node boundary
 suite tested (`embed-kit/package-variant.sh`). A host that wants the usual
-wasm-bindgen pair recovers it exactly:
+wasm-bindgen pair recovers it, the module byte for byte:
 
 ```sh
 node embed-kit/package.mjs extract zipp-<version>-javascript.wasm out/

@@ -3,8 +3,9 @@
 // in CI (.github/workflows/release-build.yml). No dependencies beyond Node.
 //
 //   node package.mjs embed <variant> <glue.js> <in.wasm> <out-dir>
-//       Add the bindings (`zipp.glue`) and a `zipp.meta` record to an engine
-//       module, written as <out-dir>/<its release name>, which is printed.
+//       Add the bindings (`zipp.glue`, without their comments: strip-glue.mjs)
+//       and a `zipp.meta` record to an engine module, written as
+//       <out-dir>/<its release name>, which is printed.
 //       The record's version, commit and languages are read from the engine
 //       itself, instantiated with that glue; its profile is also written
 //       beside the glue as PROFILE.json.
@@ -14,11 +15,13 @@
 //       Remove the zipp.* sections: the result is the module as built.
 //   node package.mjs extract <in.wasm> <out-dir>
 //       Write `zipp_wasm.js` and `zipp_wasm_bg.wasm` (stripped) and
-//       `meta.json`: the glue/module pair wasm-bindgen produced, for hosts
-//       that load them separately (the site's playground does).
+//       `meta.json`: the glue/module pair wasm-bindgen produced, less the
+//       glue's comments, for hosts that load them separately (the site's
+//       playground does).
 //   node package.mjs compress <file.wasm> ...
 //       Write <file.wasm>.br beside each: Brotli quality 11 with a 24-bit
-//       window, the same bytes on every run. A release publishes both.
+//       window, the smallest of a few encodings and the same bytes on every
+//       run. A release publishes both.
 //   node package.mjs kit <version> <assets-dir> <out-dir>
 //       Assemble zipp-<version>-wasm-embed-kit/ and its .zip in <out-dir> from
 //       the release modules in <assets-dir> (their names: assetName below)
@@ -26,10 +29,13 @@
 //       Reads ENGINE_DTS (the javascript-python glue's zipp_wasm.d.ts).
 
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+import selectSmaller from "../tests/node/select-smaller-wasm.cjs";
+import { stripGlue, surfaceOf } from "./strip-glue.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const crate = path.resolve(here, "..");
@@ -52,20 +58,49 @@ export const kitName = version => `zipp-${version}-wasm-embed-kit`;
 
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
-export function brotli(bytes) {
-  return zlib.brotliCompressSync(bytes, {
-    params: {
-      [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
-      [zlib.constants.BROTLI_PARAM_LGWIN]: 24,
-      [zlib.constants.BROTLI_PARAM_SIZE_HINT]: bytes.length,
-    },
-  });
+// The smallest of a few encodings: the encoder's own choice, one with direct
+// codes for short distances, and `codeSplits`' trials, which give a module's
+// code and its data Brotli blocks of their own. The last are 0.1 to 0.2%
+// smaller on most modules. The first of equals wins, so the bytes depend on
+// the input alone.
+export async function brotli(bytes) {
+  const c = zlib.constants;
+  const encode = async (parts, block, direct, postfix) => {
+    const encoder = zlib.createBrotliCompress({
+      params: {
+        [c.BROTLI_PARAM_QUALITY]: 11,
+        [c.BROTLI_PARAM_LGWIN]: 24,
+        [c.BROTLI_PARAM_SIZE_HINT]: bytes.length,
+        [c.BROTLI_PARAM_LGBLOCK]: block,
+        [c.BROTLI_PARAM_NDIRECT]: direct,
+        [c.BROTLI_PARAM_NPOSTFIX]: postfix,
+      },
+    });
+    const chunks = [];
+    encoder.on("data", chunk => chunks.push(chunk));
+    const finished = once(encoder, "end");
+    // A flush ends the blocks and keeps the window.
+    for (const part of parts.slice(0, -1)) {
+      encoder.write(part);
+      encoder.flush(c.BROTLI_OPERATION_FLUSH);
+    }
+    encoder.end(parts.at(-1));
+    await finished;
+    return Buffer.concat(chunks);
+  };
+  const trials = await Promise.all([
+    encode([bytes], 0, 0, 0),
+    encode([bytes], 16, 12, 0),
+    ...selectSmaller.codeSplits(bytes).map(([start, end, direct, postfix]) =>
+      encode([bytes.subarray(0, start), bytes.subarray(start, end), bytes.subarray(end)], 17, direct, postfix)),
+  ]);
+  return trials.reduce((best, trial) => (trial.length < best.length ? trial : best));
 }
 
-function compress(...files) {
+async function compress(...files) {
   for (const file of files) {
     const bytes = fs.readFileSync(file);
-    const packed = brotli(bytes);
+    const packed = await brotli(bytes);
     if (!zlib.brotliDecompressSync(packed).equals(bytes)) throw new Error(`${file}: Brotli round trip differs`);
     fs.writeFileSync(`${file}.br`, packed);
     console.error(`${path.basename(file)}.br: ${bytes.length} -> ${packed.length} bytes`);
@@ -143,16 +178,20 @@ function addSections(bytes, entries) {
   return Buffer.concat([bytes, ...entries.map(([name, payload]) => customSection(name, Buffer.from(payload)))]);
 }
 
+const importGlue = glue => import(`data:text/javascript;base64,${Buffer.from(glue).toString("base64")}`);
+
 async function profileOf(glue, wasm) {
-  const url = `data:text/javascript;base64,${Buffer.from(glue).toString("base64")}`;
-  const bindings = await import(url);
+  const bindings = await importGlue(glue);
   await bindings.default({ module_or_path: new WebAssembly.Module(wasm) });
   return JSON.parse(bindings.zippProfile());
 }
 
 async function embed(variant, gluePath, input, outDir) {
   if (!(variant in VARIANTS) || variant === "torch-package") throw new Error(`unknown engine variant ${variant}`);
-  const glue = fs.readFileSync(gluePath, "utf8");
+  const generated = fs.readFileSync(gluePath, "utf8");
+  const glue = stripGlue(generated);
+  const [offers, promised] = [surfaceOf(await importGlue(glue)), surfaceOf(await importGlue(generated))];
+  if (JSON.stringify(offers) !== JSON.stringify(promised)) throw new Error(`${gluePath}: the stripped glue does not export what the generated one does`);
   const wasm = fs.readFileSync(input);
   const profile = await profileOf(glue, wasm);
   const wantLite = variant === "lite";

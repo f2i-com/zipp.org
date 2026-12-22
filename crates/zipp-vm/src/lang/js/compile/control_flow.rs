@@ -1986,6 +1986,9 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
+    // One copy of the match for its 125 call sites in the sandbox modules,
+    // where the download size counts.
+    #[cfg_attr(feature = "safe-sandbox", inline(never))]
     pub(crate) fn patch_jump(&mut self, at: u32, target: u32) {
         match &mut self.code[at as usize] {
             Instr::Jump { target: t }

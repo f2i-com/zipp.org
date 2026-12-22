@@ -610,13 +610,13 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
 
     #[inline]
     pub(crate) fn get(&self, k: &u32) -> Option<&V> {
-        self.pos(*k).map(|p| &self.vals[p])
+        self.pos(*k).map(|p| at!(self.vals, p))
     }
 
     #[inline]
     pub(crate) fn get_mut(&mut self, k: &u32) -> Option<&mut V> {
         match self.pos(*k) {
-            Some(p) => Some(&mut self.vals[p]),
+            Some(p) => Some(at_mut!(self.vals, p)),
             None => None,
         }
     }
@@ -1772,6 +1772,35 @@ mod tests {
         assert_eq!(t.remove(&5), Some(51));
         assert_eq!(t.remove(&5), None);
         assert!(t.is_empty());
+    }
+
+    /// An index entry past the dense values is a broken table: both kinds of
+    /// build stop there rather than answer "absent", and the native message
+    /// keeps the index and the length.
+    #[test]
+    fn a_dense_position_past_the_end_traps() {
+        for mutable in [false, true] {
+            let mut t: SlotTable<u32> = SlotTable::default();
+            t.insert(5, 50);
+            t.vals.clear();
+            let trap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if mutable {
+                    t.get_mut(&5).is_some()
+                } else {
+                    t.get(&5).is_some()
+                }
+            }))
+            .unwrap_err();
+            let message = trap
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| trap.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap();
+            #[cfg(feature = "safe-sandbox")]
+            assert_eq!(message, "engine index out of range");
+            #[cfg(not(feature = "safe-sandbox"))]
+            assert!(message.contains("len is 0 but the index is 0"), "{message}");
+        }
     }
 
     #[test]

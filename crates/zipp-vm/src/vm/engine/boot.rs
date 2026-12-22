@@ -146,7 +146,7 @@ impl<'p> Vm<'p> {
     /// string constant (e.g. an interned method-name key) is needed.
     #[inline]
     pub(crate) fn func(&self, id: usize) -> &'p crate::bytecode::FuncProto {
-        self.funcs[id]
+        at!(self.funcs, id)
     }
 
     /// [`Self::func`] for a main-program function id, `None` for any other.

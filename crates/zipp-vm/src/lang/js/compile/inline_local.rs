@@ -75,11 +75,39 @@ pub(crate) struct InlineReturnCtx {
     pub(crate) exit_jumps: Vec<u32>,
 }
 
+/// Helper name → approved inline helper definition.
+#[cfg(feature = "dev-switches")]
+pub(crate) type Helpers = FxHashMap<String, Rc<InlineLocalFn>>;
+
+/// `plan` approves nothing without `dev-switches`. A type that is always empty
+/// says so to the compiler, which then drops the code behind every lookup.
+#[cfg(not(feature = "dev-switches"))]
+#[derive(Default)]
+pub(crate) struct Helpers;
+
+#[cfg(not(feature = "dev-switches"))]
+impl Helpers {
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    pub(crate) fn contains_key(&self, _name: &str) -> bool {
+        false
+    }
+    #[inline(always)]
+    pub(crate) fn get(&self, _name: &str) -> Option<&Rc<InlineLocalFn>> {
+        None
+    }
+    #[inline(always)]
+    fn insert(&mut self, _name: String, _helper: Rc<InlineLocalFn>) {}
+}
+
 /// Output of `plan` for one outer function body.
 #[derive(Default)]
 pub(crate) struct InlineLocalPlan {
-    /// Helper name → approved inline helper definition.
-    pub(crate) helpers: FxHashMap<String, Rc<InlineLocalFn>>,
+    /// The approved helpers.
+    pub(crate) helpers: Helpers,
     /// Indices into the outer `body` of inlined top-level `Stmt::FnDecl`s.
     pub(crate) fn_indices: FxHashSet<usize>,
     /// Names declared or assigned/updated inside inlined helpers, excluded
@@ -1434,6 +1462,12 @@ fn reject_class_refs(
 }
 
 impl<'a> FnCompiler<'a> {
+    /// Whether the statement being compiled belongs to an inlined helper.
+    #[inline(always)]
+    pub(crate) fn in_inline_helper(&self) -> bool {
+        !self.inline_locals.is_empty() && !self.inline_returns.is_empty()
+    }
+
     /// If `c` is a direct non-optional, spread-free call to an approved local
     /// helper in `self.inline_locals`, expand its body inline into `dst` and
     /// return `Ok(Some(dst))`.

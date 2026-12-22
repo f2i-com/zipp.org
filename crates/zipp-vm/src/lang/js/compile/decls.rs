@@ -127,7 +127,7 @@ impl<'a> FnCompiler<'a> {
         self.typeof_alias_stmt_exit();
         if r.is_ok()
             && self.loop_ctx.is_empty()
-            && self.inline_returns.is_empty()
+            && !self.in_inline_helper()
             && self.scope_shape() == shape
         {
             if save.0 >= STMT_RECLAIM_FLOOR && self.next_reg > save.0 {
@@ -451,7 +451,7 @@ impl<'a> FnCompiler<'a> {
             }
             S::Switch { disc, cases } => self.switch_stmt(disc, cases)?,
             S::Return(argument) => {
-                if !self.inline_returns.is_empty() {
+                if self.in_inline_helper() {
                     self.emit_inline_return(argument.as_ref())?;
                     return Ok(());
                 }

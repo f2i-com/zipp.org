@@ -3834,10 +3834,15 @@ impl PropAttrs {
     fn at(&self, i: usize) -> PropAttr {
         match self {
             PropAttrs::AllData { len, flags } => {
+                #[cfg(feature = "safe-sandbox")]
+                if i >= *len as usize {
+                    crate::out_of_range()
+                }
+                #[cfg(not(feature = "safe-sandbox"))]
                 assert!(i < *len as usize, "attr index {i} out of range {len}");
                 Self::from_flags(*flags)
             }
-            PropAttrs::Mixed(v) => v[i],
+            PropAttrs::Mixed(v) => *at!(v, i),
         }
     }
 
@@ -23550,9 +23555,10 @@ impl Heap {
         if idx == self.str_proto_idx {
             self.hot.str_proto_flags = 0;
         }
-        let v = self.versions[idx as usize].get();
+        let version = at!(self.versions, idx as usize);
+        let v = version.get();
         let next = (v.wrapping_add(1) & !VERSION_FLAGS_MASK) | (v & VERSION_FLAGS_MASK);
-        self.versions[idx as usize].set(next);
+        version.set(next);
         if CHAIN_STAMPS && v & VERSION_GUARD != 0 {
             self.chain_epoch_step();
         }
@@ -23674,7 +23680,7 @@ impl Heap {
     /// Current version of object `idx` (for filling an inline-cache entry).
     #[inline]
     pub fn version_of(&self, idx: u32) -> u32 {
-        self.versions[idx as usize].get()
+        at!(self.versions, idx as usize).get()
     }
 
     /// The string of the one code point `cp` (at or above 128; a lone
@@ -23711,7 +23717,7 @@ impl Heap {
 
     #[inline]
     pub fn get(&self, idx: u32) -> &HeapObj {
-        &self.objs[idx as usize]
+        at!(self.objs, idx as usize)
     }
 
     /// [`Heap::get`] for the inline cache's receiver lookup, which is on
@@ -23719,7 +23725,7 @@ impl Heap {
     /// at its 1,458 sites, and this one is worth its dozen bytes.
     #[inline(always)]
     pub(crate) fn get_for_ic(&self, idx: u32) -> &HeapObj {
-        &self.objs[idx as usize]
+        at!(self.objs, idx as usize)
     }
 
     /// `lastIndex` of the RegExp at `idx` (anything else there is left
@@ -23745,7 +23751,7 @@ impl Heap {
             self.dirty_array_snapshots();
             self.arr_mirror[idx as usize] = [0, 0];
         }
-        &mut self.objs[idx as usize]
+        at_mut!(self.objs, idx as usize)
     }
 
     /// Safe disjoint borrow of two non-detached `ArrayBuffer` byte slices

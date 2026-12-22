@@ -39,6 +39,49 @@ compile_error!("ZIPP Lite omits PHP; build the php variant separately");
 #[cfg(all(feature = "wasm-lite", feature = "rust"))]
 compile_error!("ZIPP Lite omits Rust; build the rust variant separately");
 
+/// The trap of `at!`: no arguments, so a check that fails here costs its site
+/// one call and keeps nothing alive.
+#[cfg(feature = "safe-sandbox")]
+#[cold]
+#[inline(never)]
+pub(crate) fn out_of_range() -> ! {
+    panic!("engine index out of range")
+}
+
+/// `&v[i]`, for the accessors inlined all over the engine. A
+/// `forbid(unsafe_code)` build keeps the bounds check at every such site, and
+/// the panic of an index expression takes the index, the length and the
+/// location, so each site had a tail of its own and held all three for it.
+/// These accessors were half of the JavaScript module's 5,800 checks. Those
+/// builds share one trap; the others still report the index and the length.
+/// Not for `Vm::get` and `Vm::set`: the interpreter loop ran slower with it.
+macro_rules! at {
+    ($v:expr, $i:expr) => {{
+        #[cfg(feature = "safe-sandbox")]
+        let x = match $v.get($i) {
+            Some(x) => x,
+            None => crate::out_of_range(),
+        };
+        #[cfg(not(feature = "safe-sandbox"))]
+        let x = &$v[$i];
+        x
+    }};
+}
+
+/// `&mut v[i]`, like `at!`.
+macro_rules! at_mut {
+    ($v:expr, $i:expr) => {{
+        #[cfg(feature = "safe-sandbox")]
+        let x = match $v.get_mut($i) {
+            Some(x) => x,
+            None => crate::out_of_range(),
+        };
+        #[cfg(not(feature = "safe-sandbox"))]
+        let x = &mut $v[$i];
+        x
+    }};
+}
+
 /// Whether internal historical A/B switches (`ZIPP_NO_*`) fold to their
 /// production defaults at compile time. Always true on `wasm32`, and true on
 /// native release builds unless `test`, `debug_assertions`, or the opt-in

@@ -328,7 +328,7 @@ impl<'a> FnCompiler<'a> {
             && !self.in_async
             && !self.in_param_init
             && self.loop_ctx.iter().all(|c| c.iter_close.is_none())
-            && self.inline_returns.is_empty()
+            && !self.in_inline_helper()
     }
 
     /// Whether the call expression itself is tail-callable: a plain

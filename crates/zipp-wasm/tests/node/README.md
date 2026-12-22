@@ -155,6 +155,10 @@ top of each file if you put it elsewhere).
   and the helper's restoration code.
   **hoist-constants.test.cjs** checks numeric edge cases, the one-byte
   index boundary, wider indices, argument recovery and indirect and exported calls.
+- **strip-glue.test.mjs** — checks that `embed-kit/strip-glue.mjs`, which
+  takes the comments and indentation out of the bindings a release module
+  carries, keeps every separator a program needs, refuses what it cannot read
+  for certain, and leaves the glue in `pkg/` working.
 - **select-smaller-wasm-policy.cjs** — verifies that full builds retain the
   strict download-size rule and Lite's explicit raw-size preference stays
   within its minimum saving and maximum download-growth limits. Run with Node;
