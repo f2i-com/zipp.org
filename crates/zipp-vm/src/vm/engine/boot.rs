@@ -68,15 +68,21 @@ fn bytecode_stored_slots(_: &Program) -> rustc_hash::FxHashSet<u32> {
 ///
 /// On x86-64 a large program now starts with the JIT on, its compile
 /// thresholds raised for its size (`Jit::set_large_program_thresholds`), and
-/// `ZIPP_NO_JIT_LARGE=1` runs it interpreted as before. On ARM64 it still
-/// runs interpreted unless `ZIPP_JIT_LARGE=1`. `ZIPP_NOJIT` turns the JIT
-/// off for any program (see [`jit_wanted`]).
+/// `ZIPP_NO_JIT_LARGE=1` runs it interpreted as before. On ARM64 every
+/// JavaScript program runs interpreted unless `ZIPP_JIT_LARGE=1` (see
+/// [`jit_wanted`]). `ZIPP_NOJIT` turns the JIT off for any program.
 #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 const JIT_LARGE_PROGRAM_FUNCS: usize = 256;
 
 /// Whether a VM over `program` starts with its JIT on (see
 /// [`JIT_LARGE_PROGRAM_FUNCS`]). A Python program keeps it: its runtime
 /// stays interpreted already and its own bodies are what compiles.
+///
+/// ARM64's JIT compiles only call-free int32 functions, and a VM with its JIT
+/// on never enters the lite loop or the loop runner, which run every other
+/// JavaScript function faster than the plain dispatch loop. The entry
+/// program's size says nothing about the modules it imports, so there a
+/// JavaScript program of any size starts interpreted.
 #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn jit_wanted(program: &Program) -> bool {
     if crate::env_var_os("ZIPP_NOJIT").is_some() {
@@ -85,7 +91,7 @@ fn jit_wanted(program: &Program) -> bool {
     if program.python_natives
         || program.php_natives
         || program.rust_natives
-        || program.functions.len() < JIT_LARGE_PROGRAM_FUNCS
+        || (cfg!(target_arch = "x86_64") && program.functions.len() < JIT_LARGE_PROGRAM_FUNCS)
         || crate::env_var_os("ZIPP_JIT_LARGE").is_some()
     {
         return true;

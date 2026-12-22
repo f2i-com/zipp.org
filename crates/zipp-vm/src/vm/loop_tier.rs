@@ -542,7 +542,7 @@ arith!(h_sub, h_sub_fp, s_sub, h_out, checked_sub, -, |_, _, _| true);
 // A zero product with a negative operand is -0, a double: the arm's.
 arith!(h_mul, h_mul_fp, s_mul, h_out, checked_mul, *, |x, y, v| v != 0 || (x | y) >= 0);
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 h!(
     /// Numeric product immediately truncated with `| 0`. Keep the actual
     /// product (including -0) in its own register before applying ToInt32.
@@ -1126,7 +1126,7 @@ macro_rules! int_cmp_jump {
 int_cmp_jump!(h_int_lt_jump, s_int_lt_jump, <);
 int_cmp_jump!(h_int_le_jump, s_int_le_jump, <=);
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 h!(
     /// `d + (a & k)` and an optional `| 0`. On overflow the unfused
     /// addition must still put its exact double result in the sum register.
@@ -1158,7 +1158,7 @@ h!(
     }
 );
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 h!(
     /// A mask and the following strict literal comparison branch. The
     /// comparison keeps its normal position, including its relative target.
@@ -1180,7 +1180,7 @@ h!(
     }
 );
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 h!(
     /// `x ^ (x >>> n)` with an effective nonzero shift. In this case the
     /// intermediate is always a signed-representable nonnegative integer.
@@ -1589,7 +1589,7 @@ h!(
     }
 );
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 h!(
     /// `x ^= x << n` or `x ^= x >>> n` on a plain global. Both loads
     /// observe the same value. The integer path cannot run user code.
@@ -5281,7 +5281,7 @@ fn decode(
         Instr::Add { dst, a, b } => op(h_add, a, b, dst, 0, 0),
         Instr::Sub { dst, a, b } => op(h_sub, a, b, dst, 0, 0),
         Instr::Mul { dst, a, b } => {
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
             if let Some(&Instr::FuseLoadIntBitwise { ldst, val: 0, dst: out, a: x, b: y, op: BitwiseOp::Or }) = code.get(ip + 1) {
                 if x == dst && y == ldst && dst != ldst && !jump_targets[ip + 1] {
                     return op(h_mul_trunc, a, b, dst, ldst as u32, out as u64);
@@ -5302,7 +5302,7 @@ fn decode(
             op(bitwise_handler(bop, [h_and, h_or, h_xor, h_shl, h_shr, h_ushr]), a, b, dst, 0, 0)
         }
         Instr::FuseLoadIntBitwise { ldst, val, dst, a, b, op: bop } if b == ldst && a != ldst => {
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
             if let Some(&next) = code.get(ip + 2).filter(|_| !jump_targets[ip + 2]) {
                 match (bop, next) {
                     (BitwiseOp::And, Instr::Add { dst: sum, a: lhs, b: rhs })
@@ -5413,7 +5413,7 @@ fn decode(
                     return op(h_globals_lt_jump, dst2, 0, dst, idx, k);
                 }
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
             if idx == idx2 && dst != dst2 && ip + 5 < code.len() {
                 if let (
                     Instr::FuseLoadIntBitwise { ldst, val, dst: mid, a, b, op: shift },
@@ -5550,7 +5550,7 @@ fn decode(
             // Give each numeric getter its own read width and dispatch site.
             // The name is a hint only: the handler checks the captured native.
             let dynamic: Handler = h_call_this_dv::<{ usize::MAX }>;
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let handler = {
                 const GETTERS: [Handler; 8] = [
                     h_call_this_dv::<0>, h_call_this_dv::<1>, h_call_this_dv::<2>, h_call_this_dv::<3>,
@@ -5562,7 +5562,7 @@ fn decode(
                     .and_then(|slot| GETTERS.get(slot).copied())
                     .unwrap_or(dynamic)
             };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let handler = {
                 let _ = name;
                 dynamic
@@ -6205,12 +6205,11 @@ impl<'p> Vm<'p> {
             t.state.resize(i + 1, ST_COLD);
             t.warm.resize(i + 1, 0);
         }
-        // On x86-64 every handler's hand-off is checked to be a jump (the
-        // unit test below, and the handlers' machine code). Elsewhere a
-        // hand-off that is a call would nest the native stack through a
-        // recursion that takes no back-edge, so the runner stays off there
-        // until the same is checked.
-        if !loop_runner_enabled() || !cfg!(target_arch = "x86_64") {
+        // On x86-64 and ARM64 every handler's hand-off is checked to be a
+        // jump (the unit test below). Elsewhere a hand-off that is a call
+        // would nest the native stack through a recursion that takes no
+        // back-edge, so the runner stays off there until the same is checked.
+        if !loop_runner_enabled() || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             t.state[i] = ST_DEAD;
             return head;
         }
@@ -7485,7 +7484,7 @@ console.log([arith(10000), g, typed(10000), arrays(10000), props(10000), strs(10
             vm.output,
             ["134775612,35000,-1537291438,16741666,55000,1014588,271319705,77912,49995000,24265399,5238420"]
         );
-        if loop_runner_enabled() && vm.lite_entry_ok() && cfg!(target_arch = "x86_64") {
+        if loop_runner_enabled() && vm.lite_entry_ok() && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             assert!(vm.lite.loops.entries >= 10, "the runner took the loops: {}", vm.lite.loops.entries);
             if loop_frames_enabled() {
                 assert!(vm.lite.loops.pushes >= 10000, "the runner pushed the calls' frames: {}", vm.lite.loops.pushes);

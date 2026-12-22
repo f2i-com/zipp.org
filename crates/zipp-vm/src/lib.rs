@@ -1837,6 +1837,7 @@ mod tests {
         let ast = front::parse_auto(src).expect("parse");
         let program = compile::compile_program(&ast, src).expect("compile");
         let mut vm = vm::Vm::new(&program);
+        vm.set_jit_enabled(true);
         vm.run().expect("run");
         assert_eq!(vm.output, vec!["4950,3"]);
         assert!(
