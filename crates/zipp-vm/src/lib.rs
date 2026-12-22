@@ -874,7 +874,7 @@ pub fn rx_jit_stats() -> (u64, u64, u64, u64, u64, u64) {
 }
 
 /// For the unit tests of the native tier: whether this process has one
-/// (ARM64: under `ZIPP_A64_JIT=1`).
+/// (ARM64: unless `ZIPP_A64_JIT=0`; on Windows only with `=1`).
 #[cfg(all(test, jit_native))]
 pub(crate) fn native_tier_on() -> bool {
     #[cfg(target_arch = "aarch64")]
@@ -1909,7 +1909,7 @@ mod tests {
     #[test]
     fn arm64_jit_engages_and_resumes_mixed_inputs() {
         if !crate::codegen::a64::jit_on() {
-            return; // needs ZIPP_A64_JIT=1
+            return; // the JIT is off
         }
         let src = "function sum(n) { let s=0; for(let i=0;i<n;i=i+1) s=s+i; return s; } \
                    var out=0; for(var k=0;k<20;k=k+1) out=sum(100); \

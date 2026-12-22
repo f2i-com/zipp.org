@@ -4,6 +4,8 @@ name: ARM64 native JIT
 #   gh workflow run arm64-native.yml
 # The speed of the ARM64 JIT, instead of the tests:
 #   gh workflow run arm64-native.yml --ref BRANCH -f speed=true
+# Every native test and Test262 on ARM64 Linux with the JIT on:
+#   gh workflow run arm64-native.yml --ref BRANCH -f full=true
 on:
   workflow_dispatch:
     inputs:
@@ -15,11 +17,15 @@ on:
         description: "Speed only: also build and measure this commit, the engine without the JIT (empty: none)"
         type: string
         default: f4607af9
+      full:
+        description: Run the whole native suite and Test262 with the JIT on, instead of the unit tests
+        type: boolean
+        default: false
 
 jobs:
   native-arm64:
     name: ${{ matrix.os }}
-    if: ${{ !inputs.speed }}
+    if: ${{ !inputs.speed && !inputs.full }}
     strategy:
       fail-fast: false
       matrix:
@@ -55,7 +61,9 @@ jobs:
           }
           cargo +stable test --locked -p zipp-vm --features jit-a64 --lib $test -- --exact --nocapture --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: ARM64 VM unit and mechanism tests
+      - name: ARM64 VM unit and mechanism tests with the JIT off
+        env:
+          ZIPP_A64_JIT: "0"
         run: cargo +stable test --locked -p zipp-vm --features jit-a64 --lib
       - name: The same tests with the JIT on
         env:
@@ -67,6 +75,17 @@ jobs:
         env:
           ZIPP_A64_JIT: "1"
         run: cargo +stable test --locked -p zipp-vm --features jit-a64 --lib -- --test-threads=1
+      # The log installs a handler that prints where a fault was.
+      - name: Say where it crashed
+        if: ${{ failure() && runner.os != 'macOS' }}
+        shell: bash
+        env:
+          ZIPP_A64_JIT: "1"
+          ZIPP_A64_LOG: "1"
+        run: |
+          for k in 1 2 3 4; do
+            cargo +stable test --locked -p zipp-vm --features jit-a64 --lib > trap.log 2>&1 && echo "run $k passed" || { echo "run $k"; grep -aF -A 90 '[trap]' trap.log | head -200; tail -5 trap.log; }
+          done
       - name: The same tests of the build without a JIT
         if: runner.os == 'Linux'
         run: cargo +stable test --locked -p zipp-vm --lib
@@ -80,12 +99,80 @@ jobs:
           for name in "${tests[@]}"; do
             grep -qx "$name: test" <<<"$listed" || { echo "$name is not compiled on this target" >&2; exit 1; }
           done
-          for on in "" 1; do
+          for on in 0 1; do
             ZIPP_A64_JIT=$on cargo +stable test --locked -p zipp-vm --features jit-a64 --test jit_tier_fuzz -- --exact --nocapture "${tests[@]}"
           done
       - name: Sandboxed CLI integration tests
         if: runner.os == 'Linux'
         run: cargo +stable test --locked -p zipp-cli --test sandbox
+
+  # The suite of Security's native workspace job, on the platform the ARM64
+  # download is for, with the JIT compiled in and on.
+  full:
+    name: Native workspace tests, JIT on (shard ${{ matrix.shard }} of 4)
+    if: inputs.full
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      RUSTUP_TOOLCHAIN: "1.92.0"
+      ZIPP_A64_JIT: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the release toolchain
+        run: rustup toolchain install 1.92.0 --profile minimal --no-self-update
+      - name: Select the Node.js reference runtime
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Test this shard
+        run: |
+          set -euo pipefail
+          rustc --print cfg | grep -qx 'target_arch="aarch64"'
+          python3 tools/ci_test_shard.py --check 4
+          targets="$(python3 tools/ci_test_shard.py ${{ matrix.shard }} 4)"
+          skips="$(python3 tools/ci_quarantine.py --emit-skips)"
+          # shellcheck disable=SC2086
+          cargo test --locked --workspace --features zipp-vm/jit-a64,zipp-cli/jit-a64 --no-fail-fast $targets -- $skips
+
+  test262:
+    name: Pinned Test262 conformance, JIT on
+    if: inputs.full
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the pinned Test262 corpus
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tc39/test262
+          ref: 2e58f87d8350ad51224617a041c6e041d52f8444
+          path: target/test262
+          persist-credentials: false
+      - name: Build the CLI
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal --no-self-update
+          cargo +1.92.0 build --locked --release -p zipp-cli --bin zipp --features jit-a64
+      - name: Require the pinned Test262 corpus to pass
+        env:
+          ZIPP_A64_JIT: "1"
+        run: |
+          python3 tools/run_test262.py --t262 target/test262 --zipp target/release/zipp --jobs 4 --timeout 120 \
+            --expected-failures tools/test262-expected-failures.txt
 
   # One build, measured with the JIT off and on, next to Node.
   speed:
@@ -164,7 +251,7 @@ jobs:
           let r = 0; for (let k = 0; k < 300; k++) r ^= f({ a: k }, 1000);
           console.log(r);
           JS
-          off=$(ZIPP_A64_STATS=1 "$zipp" run speed-bin/loop.js 2>&1); echo "off: $off"
+          off=$(ZIPP_A64_JIT=0 ZIPP_A64_STATS=1 "$zipp" run speed-bin/loop.js 2>&1); echo "off: $off"
           on=$(ZIPP_A64_JIT=1 ZIPP_A64_STATS=1 "$zipp" run speed-bin/loop.js 2>&1); echo "on: $on"
           grep -q "bodies 0 " <<<"$off"
           grep -qE "bodies [1-9]" <<<"$on"
@@ -175,6 +262,7 @@ jobs:
           set -uo pipefail
           exe=; py=python3
           [ "$RUNNER_OS" != Windows ] || { exe=.exe; py=python; }
+          export ZIPP_A64_JIT=0
           engines=(--zipp "jit-off=speed-bin/this/zipp$exe" --zipp-env jit-on:ZIPP_A64_JIT=1)
           [ ! -d speed-bin/baseline ] || engines+=(--zipp "baseline=speed-bin/baseline/zipp$exe")
           status=0

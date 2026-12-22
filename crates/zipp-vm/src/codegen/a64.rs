@@ -1311,8 +1311,15 @@ fn native_call(t: &mut T, r: u32, args: bool, hi_x: bool, off: i32) {
 
 // ── switches and counters ──
 fn env_on(cell: &std::sync::OnceLock<bool>, name: &str) -> bool { *cell.get_or_init(|| std::env::var_os(name).is_some_and(|v| v != "0")) }
-/// `ZIPP_A64_JIT=1`: compile and run native code on ARM64. Off by default.
-pub fn jit_on() -> bool { static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&L, "ZIPP_A64_JIT") }
+/// Compile and run native code on ARM64: `ZIPP_A64_JIT=1` or `0`. Without it, on
+/// everywhere but on Windows, where only the unit tests have run with it.
+pub fn jit_on() -> bool {
+    static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *L.get_or_init(|| match std::env::var_os("ZIPP_A64_JIT") {
+        Some(v) if !v.is_empty() => v != "0",
+        _ => cfg!(not(windows)),
+    })
+}
 /// `ZIPP_A64_STATS=1`: time every translation; the CLI prints [`stats`] at the end.
 pub fn stats_on() -> bool { static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&L, "ZIPP_A64_STATS") }
 /// `ZIPP_A64_LOG=1`: one line per body, and on Linux a register dump on a fault.
@@ -1382,7 +1389,7 @@ pub fn lower_body<R>(x86: &[u8], publish: impl FnOnce(&mut Vec<u32>, Vec<(u32, u
 /// `ZIPP_A64_DUMP=file` appends every body's x86 bytes (length first) for the offline tools.
 #[cold]
 fn debug_dump(x86: &[u8]) {
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", windows)))]
     install_trap();
     if let Some(p) = std::env::var_os("ZIPP_A64_DUMP") {
         use std::io::Write;
@@ -1533,6 +1540,40 @@ fn install_trap() {
         let a = Sa { h: h as *const () as usize, mask: [0; 16], flags: 4 | 0x0800_0000, rest: 0 };
         for s in [11, 7, 4, 5] { sigaction(s, &a, std::ptr::null_mut()); }
     });
+}
+
+/// The same on Windows. It writes to the standard error handle itself: a test's
+/// `eprintln!` is captured, and lost with the process.
+#[cfg(all(target_arch = "aarch64", windows))]
+fn install_trap() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    extern "system" {
+        fn AddVectoredExceptionHandler(first: u32, h: extern "system" fn(*const [*const u64; 2]) -> i32) -> *mut core::ffi::c_void;
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+        fn ReadProcessMemory(process: isize, from: usize, to: *mut u64, len: usize, done: *mut usize) -> i32;
+        fn GetCurrentProcess() -> isize;
+    }
+    extern "system" fn h(p: *const [*const u64; 2]) -> i32 {
+        use std::{fmt::Write as _, io::Write as _};
+        // SAFETY: the system passes the record and the context of the fault. EXCEPTION_RECORD:
+        // code, flags; record; address; count; info. CONTEXT: flags, cpsr; x0..x30; sp; pc.
+        let (code, info, x) = unsafe { let [r, c] = *p; (*r as u32, [*r.add(4), *r.add(5)], core::slice::from_raw_parts(c.add(1), 33)) };
+        if !matches!(code, 0xC000_0005 | 0xC000_001D | 0xC000_00FD) { return 0; }
+        let word = |at: usize| { let mut w = 0u64; (unsafe { ReadProcessMemory(GetCurrentProcess(), at, &mut w, 8, core::ptr::null_mut()) } != 0).then_some(w) };
+        let (mut lo, mut hi) = (0, 0);
+        unsafe { GetCurrentThreadStackLimits(&mut lo, &mut hi) };
+        let mut s = String::new();
+        let _ = writeln!(s, "[trap] {code:#x} access {} at {:#x} pc {:#x} sp {:#x} lr {:#x} stack {lo:#x}..{hi:#x} thread {:?}", info[0], info[1], x[32], x[31], x[30], std::thread::current().name());
+        for (r, v) in x[..31].iter().enumerate() { let _ = write!(s, "x{r}={v:#x} "); }
+        let b = BODIES.try_read();
+        let wh = |w: usize| b.as_ref().ok().and_then(|b| b.iter().rposition(|&(s, e)| w >= s && w < e).map(|n| format!("body {n} +{:#x}", w - b[n].0))).unwrap_or_default();
+        let _ = writeln!(s, "\n[trap] pc in {:?} lr in {:?} helper at {:#x}", wh(x[32] as usize), wh(x[30] as usize), enter_stub as *const () as usize);
+        for q in -8i64..8 { let at = (x[32] as i64 + 8 * q) as usize; let _ = writeln!(s, "[trap] pc{:+}: {:x?}", 8 * q, word(at)); }
+        for q in -20i64..40 { let w = word((x[28] as i64 + 8 * q) as usize); let _ = writeln!(s, "[trap] x28{:+}: {w:x?} {}", 8 * q, wh(w.unwrap_or(0) as usize)); }
+        let _ = std::io::stderr().write_all(s.as_bytes());
+        0
+    }
+    ONCE.call_once(|| { unsafe { AddVectoredExceptionHandler(1, h) }; });
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]

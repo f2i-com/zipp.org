@@ -39,9 +39,9 @@ flowchart LR
 
 x86-64 has the mature function, OSR, helper, inline-cache, integer, double, and
 guarded reducer tiers (plus `ZIPP_PERF_MAP=1` Linux perf-map output with
-sanitized JS function labels as of v0.0.40). ARM64 and Armv7 run the
-interpreter. An [experimental ARM64 JIT](REFERENCE.md#arm64) is in the source
-but not in the downloads. The Wasm
+sanitized JS function labels as of v0.0.40). The Linux ARM64 download has the
+same tiers, [translated to ARM64](REFERENCE.md#arm64). Armv7 runs the
+interpreter. The Wasm
 engines and the separately built native sandbox use the `safe-sandbox`
 profile. See [execution profiles](PROFILES.md) for the differences.
 

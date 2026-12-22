@@ -99,8 +99,9 @@ jobs:
             pgo: true
             gpu_plugin: true
             features: wasm-jit
-          # Natively on an Arm runner, with the whole pinned Test262 corpus:
-          # the aarch64 JIT ships for the first time here.
+          # Natively on an Arm runner, with the whole pinned Test262 corpus.
+          # `jit-a64` is the JavaScript JIT for ARM64, which other builds
+          # leave out.
           - name: linux-arm64
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
@@ -108,7 +109,7 @@ jobs:
             test262: full
             pgo: true
             gpu_plugin: true
-            features: wasm-jit
+            features: wasm-jit,jit-a64
           # 32-bit Arm, no JIT: cross-built, run under QEMU user emulation.
           # It stays a plain release build: training under emulation would
           # profile the emulator's timing, not the target's.

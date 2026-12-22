@@ -44,7 +44,10 @@ fn job_window_child() {
     assert!(out.error.is_none(), "{:?}", out.error);
     assert_eq!(out.output.join("\n"), expected);
     let hits = zipp_vm::async_job_window_stats();
-    let compiled = cfg!(all(feature = "jit", target_arch = "x86_64"));
+    // (On ARM64 the JIT of a build that has one can be off: `ZIPP_A64_JIT`.)
+    let compiled = zipp_vm::jit_enabled()
+        && (!cfg!(target_arch = "aarch64")
+            || std::env::var("ZIPP_A64_JIT").map_or(!cfg!(windows), |v| v != "0"));
     match mode.to_str() {
         Some("off") | Some("nojit") => assert_eq!(hits, 0, "no job may take the window"),
         // The long run alone is 20,000 jobs of one compiled callback.

@@ -99,8 +99,8 @@ fn jit_wanted(program: &Program) -> bool {
     crate::env_var_os("ZIPP_NO_JIT_LARGE").is_none()
 }
 
-/// The ARM64 back end is a prototype: only `ZIPP_A64_JIT=1` turns it on. Without
-/// it an ARM64 VM runs as it did, interpreted, in the lite loop and loop runner.
+/// Whether the ARM64 back end is on (`ZIPP_A64_JIT`). Without it an ARM64 VM
+/// interprets, in the lite loop and loop runner.
 #[cfg(jit_native)]
 #[inline]
 fn a64_jit_allowed() -> bool {

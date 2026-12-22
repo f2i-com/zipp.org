@@ -55,9 +55,8 @@ weaken the compile-time boundary.
 
 Native code generation is feature-gated. Building the VM with
 `cargo build --locked -p zipp-vm --no-default-features` selects the native
-interpreter. wasm32 and ARM64 use the interpreter. x86-64 has a native
-backend. ARM64 has an [experimental one](#arm64) behind the Cargo feature
-`jit-a64`.
+interpreter. wasm32 uses the interpreter. x86-64 has a native backend. So has
+[ARM64](#arm64), behind the Cargo feature `jit-a64`.
 
 ## Command-line goals
 
@@ -236,27 +235,29 @@ microbenchmark.
 
 ### ARM64
 
-ARM64 builds interpret JavaScript in the lite loop and the loop runner. They
-compile WebAssembly modules with Wasmtime.
+The Linux ARM64 download has a JavaScript JIT. It translates the finished
+x86-64 code of each body to ARM64 instructions (`codegen/a64.rs`), so every
+tier reaches ARM64 without a second code generator. A body with an instruction
+the translator does not know stays interpreted. Regular expressions and Python
+have no native code on ARM64. WebAssembly modules are compiled with Wasmtime.
 
-An experimental JIT translates the finished x86-64 code of each body to ARM64
-instructions (`codegen/a64.rs`), so every tier reaches ARM64 without a second
-code generator. A body with an instruction the translator does not know stays
-interpreted. It is not in the downloads. To try it, build with the Cargo
-feature and set the switch:
+`ZIPP_A64_JIT=0` turns the JavaScript JIT off, and the program runs in the lite
+loop and the loop runner. A build from source has the JIT with the Cargo
+feature:
 
 ```sh
 cargo build --release -p zipp-cli --features jit-a64
-ZIPP_A64_JIT=1 target/release/zipp js program.js
 ```
 
 `ZIPP_A64_STATS=1` prints what was translated, and `ZIPP_A64_CHECK=1` checks
-every call between compiled code and the runtime. The first run of a large
-program can be slower than in the interpreter. On Windows ARM64 the engine's
-unit tests crash when they run in parallel with the JIT on.
+every call between compiled code and the runtime. A short program can be slower
+than in the interpreter, since translating its code takes time that few runs win
+back. On Windows ARM64 the JIT is off unless `ZIPP_A64_JIT=1`: only the unit
+tests have run with it there.
 
 The ARM64 workflow runs the unit tests on Linux, Windows and macOS runners with
-the JIT on and off. A cross-compile proves only that the code builds.
+the JIT on and off, and with `full=true` the whole native suite and Test262 on
+Linux with the JIT on. A cross-compile proves only that the code builds.
 
 ## Garbage collection
 

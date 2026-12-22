@@ -17322,12 +17322,13 @@ pub(crate) extern "efiapi" fn jit_add_run_prove(vm: *mut core::ffi::c_void, obj_
 }
 
 /// Direct-mapped Symbol-keyed class-instance property-append memo size (`Vm::sym_add_memo`).
-/// On x86-64, `emit_keyed_memo_set_stub` indexes 4096 × 64B slots inline; on
-/// non-x86-64 / WASM targets, 512 slots (32 KB) keeps footprint small while
-/// covering class hierarchies like LinkeDOM.
-#[cfg(target_arch = "x86_64")]
+/// `emit_keyed_memo_set_stub` indexes 4096 × 64B slots inline, so every build
+/// with a JIT has that many, whatever its processor; elsewhere (WASM) 512
+/// slots (32 KB) keep the footprint small while covering class hierarchies
+/// like LinkeDOM.
+#[cfg(any(target_arch = "x86_64", jit_native))]
 const SYM_ADD_MEMO_SLOTS: usize = 4096;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", jit_native)))]
 const SYM_ADD_MEMO_SLOTS: usize = 512;
 
 /// Direct-mapped Symbol-keyed class-instance property-append memo entry
@@ -17362,6 +17363,11 @@ pub(crate) struct SymAddMemoEntry {
 const SYM_ADD_HOPS: usize = 2;
 
 const _: () = assert!(core::mem::size_of::<SymAddMemoEntry>() == 64);
+
+// The emitted probes take the top 12 bits of a 32-bit hash as the slot and
+// check no bound: a smaller table would have them read past its end.
+#[cfg(jit_native)]
+const _: () = assert!(SYM_ADD_MEMO_SLOTS == 1 << 12 && JIT_ADD_MEMO_SLOTS == 1 << 12);
 
 /// Whether the chain past the classes is as `e` recorded it: one compare of
 /// the chain epoch where the build stamps chain objects, each object's

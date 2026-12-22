@@ -3684,20 +3684,18 @@ env_off_switch!(
     fn sroa_gc_stress_off() = "ZIPP_GC_STRESS"
 );
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "aarch64")))]
 env_off_switch!(
     /// Default-on kill switch for the 2 MB strict-W^X dual-mapped JIT code
     /// slab pool (`ZIPP_NO_CODE_SLAB=1` restores one OS mapping per compile).
     fn code_slab_enabled() = "ZIPP_NO_CODE_SLAB"
 );
 
+/// Two views of the same fresh memory, one to write and one to run.
 #[cfg(windows)]
-mod win_wx {
+mod two_views {
     use core::ffi::c_void;
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
-    const SLAB_SIZE: usize = 2 * 1024 * 1024;
     const INVALID_HANDLE_VALUE: isize = -1;
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
     const FILE_MAP_WRITE: u32 = 0x0002;
@@ -3731,59 +3729,172 @@ mod win_wx {
         fn GetCurrentProcess() -> isize;
     }
 
-    /// Dual-mapped 2 MB strict-W^X code slab: `rw` is mapped `PAGE_READWRITE`
-    /// (never executable) and `rx` is mapped `PAGE_EXECUTE_READ` (never
-    /// writable) over the same anonymous pagefile section. No page is ever
-    /// simultaneously writable and executable, while packing ~500-1000 compiled
-    /// functions into one OS mapping with zero per-function `VirtualProtect`
-    /// calls and tight L1 iTLB locality.
+    /// An anonymous pagefile section, mapped `PAGE_READWRITE` and
+    /// `PAGE_EXECUTE_READ`.
+    pub(super) fn map(size: usize) -> Option<(*mut u8, *const u8)> {
+        unsafe {
+            let h = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                core::ptr::null(),
+                PAGE_EXECUTE_READWRITE,
+                ((size as u64) >> 32) as u32,
+                size as u32,
+                core::ptr::null(),
+            );
+            if h == 0 {
+                return None;
+            }
+            let rw = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, size);
+            let rx = MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, size);
+            CloseHandle(h);
+            if rw.is_null() || rx.is_null() {
+                if !rw.is_null() {
+                    UnmapViewOfFile(rw.cast());
+                }
+                if !rx.is_null() {
+                    UnmapViewOfFile(rx.cast());
+                }
+                return None;
+            }
+            Some((rw, rx))
+        }
+    }
+
+    pub(super) fn unmap(rw: *mut u8, rx: *const u8, _size: usize) {
+        unsafe {
+            UnmapViewOfFile(rx.cast());
+            UnmapViewOfFile(rw.cast());
+        }
+    }
+
+    /// Make every core fetch `len` bytes at the executable address `rx` anew.
+    pub(super) fn flush(rx: *const u8, len: usize) -> bool {
+        unsafe { FlushInstructionCache(GetCurrentProcess(), rx.cast(), len) != 0 }
+    }
+
+    /// Code already run may be written over, once nothing can run it again.
+    pub(super) const REUSE: bool = true;
+
+    /// The process whose memory the views are.
+    pub(super) fn process() -> u32 {
+        0
+    }
+}
+
+/// Two views of the same fresh memory, one to write and one to run: a file
+/// that exists in memory only (`memfd_create`), mapped twice.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod two_views {
+    use core::ffi::{c_int, c_long, c_uint, c_void};
+
+    const SYS_MEMFD_CREATE: c_long = 279;
+    const MFD_CLOEXEC: c_uint = 1;
+    const PROT_READ: c_int = 1;
+    const PROT_WRITE: c_int = 2;
+    const PROT_EXEC: c_int = 4;
+    const MAP_SHARED: c_int = 1;
+
+    extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+        fn ftruncate(fd: c_int, len: i64) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        fn mmap(at: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+        fn munmap(at: *mut c_void, len: usize) -> c_int;
+    }
+
+    /// `None` where the system refuses any of it (a kernel before 3.17, a
+    /// policy against running shared memory): the caller maps each body alone.
+    pub(super) fn map(size: usize) -> Option<(*mut u8, *const u8)> {
+        let failed = usize::MAX as *mut c_void;
+        unsafe {
+            let fd = syscall(SYS_MEMFD_CREATE, c"zipp-jit".as_ptr(), MFD_CLOEXEC) as c_int;
+            if fd < 0 {
+                return None;
+            }
+            let view = |prot| {
+                let p = mmap(core::ptr::null_mut(), size, prot, MAP_SHARED, fd, 0);
+                (p != failed).then_some(p)
+            };
+            let views = if ftruncate(fd, size as i64) == 0 {
+                (view(PROT_READ | PROT_WRITE), view(PROT_READ | PROT_EXEC))
+            } else {
+                (None, None)
+            };
+            close(fd);
+            match views {
+                (Some(rw), Some(rx)) => Some((rw.cast(), rx.cast_const().cast())),
+                (rw, rx) => {
+                    for p in [rw, rx].into_iter().flatten() {
+                        munmap(p, size);
+                    }
+                    None
+                }
+            }
+        }
+    }
+
+    pub(super) fn unmap(rw: *mut u8, rx: *const u8, size: usize) {
+        unsafe {
+            munmap(rx.cast_mut().cast(), size);
+            munmap(rw.cast(), size);
+        }
+    }
+
+    /// Make every core fetch `len` bytes at the executable address `rx` anew.
+    pub(super) fn flush(rx: *const u8, len: usize) -> bool {
+        // SAFETY: the caller has just written `len` bytes there.
+        let code = unsafe { core::slice::from_raw_parts(rx, len) };
+        dynasmrt::cache_control::synchronize_icache(code);
+        dynasmrt::cache_control::prepare_for_execution(code);
+        true
+    }
+
+    /// A process that forks shares the memory with its child, which may still
+    /// run what this one is done with: code is never written over.
+    pub(super) const REUSE: bool = false;
+
+    /// The process whose memory the views are: a child that forked off starts
+    /// a slab of its own.
+    pub(super) fn process() -> u32 {
+        std::process::id()
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", target_arch = "aarch64")))]
+mod wx_slab {
+    use super::two_views;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const SLAB_SIZE: usize = 2 * 1024 * 1024;
+
+    /// Dual-mapped 2 MB strict-W^X code slab: `rw` is mapped readable and
+    /// writable (never executable) and `rx` readable and executable (never
+    /// writable) over the same memory. No page is ever simultaneously writable
+    /// and executable, while packing ~500-1000 compiled functions into one OS
+    /// mapping with zero system calls per function and tight L1 iTLB locality.
     pub(crate) struct WxSlab {
         rw: *mut u8,
         rx: *const u8,
         cap: usize,
+        process: u32,
     }
 
     impl WxSlab {
         fn new(size: usize) -> Option<Self> {
-            unsafe {
-                let h = CreateFileMappingW(
-                    INVALID_HANDLE_VALUE,
-                    core::ptr::null(),
-                    PAGE_EXECUTE_READWRITE,
-                    ((size as u64) >> 32) as u32,
-                    size as u32,
-                    core::ptr::null(),
-                );
-                if h == 0 {
-                    return None;
-                }
-                let rw = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, size);
-                let rx = MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, size);
-                CloseHandle(h);
-                if rw.is_null() || rx.is_null() {
-                    if !rw.is_null() {
-                        UnmapViewOfFile(rw.cast());
-                    }
-                    if !rx.is_null() {
-                        UnmapViewOfFile(rx.cast());
-                    }
-                    return None;
-                }
-                Some(Self {
-                    rw,
-                    rx: rx as *const u8,
-                    cap: size,
-                })
-            }
+            let (rw, rx) = two_views::map(size)?;
+            Some(Self {
+                rw,
+                rx,
+                cap: size,
+                process: two_views::process(),
+            })
         }
     }
 
     impl Drop for WxSlab {
         fn drop(&mut self) {
-            unsafe {
-                UnmapViewOfFile(self.rx.cast());
-                UnmapViewOfFile(self.rw.cast());
-            }
+            two_views::unmap(self.rw, self.rx, self.cap);
         }
     }
 
@@ -3795,12 +3906,6 @@ mod win_wx {
         static CODE_POOL: RefCell<WxSlabPool> = const { RefCell::new(WxSlabPool { current: None }) };
     }
 
-    /// Make every core fetch `len` bytes at the executable address `rx` anew.
-    #[cfg(target_arch = "aarch64")]
-    pub(super) fn flush(rx: *const u8, len: usize) -> bool {
-        unsafe { FlushInstructionCache(GetCurrentProcess(), rx.cast(), len) != 0 }
-    }
-
     pub(super) fn alloc_from_slab(
         bytes: &mut [u8],
         link: &dyn Fn(&mut [u8], usize) -> usize,
@@ -3810,15 +3915,18 @@ mod win_wx {
         }
         CODE_POOL.with(|pool| {
             let mut pool = pool.borrow_mut();
-            if let Some((ref slab, ref mut used)) = pool.current {
+            if let Some((slab, used)) = &mut pool.current {
                 // Recycle the slab from byte 0 once every previous VM that held
                 // functions inside it has dropped (strong_count == 1).
-                if Rc::strong_count(slab) == 1 && *used > 0 {
-                    unsafe {
-                        FlushInstructionCache(GetCurrentProcess(), slab.rx.cast(), *used);
-                    }
+                let done = Rc::strong_count(slab) == 1 && *used > 0;
+                if slab.process != two_views::process() || done && !two_views::REUSE {
+                    pool.current = None;
+                } else if done {
+                    two_views::flush(slab.rx, *used);
                     *used = 0;
                 }
+            }
+            if let Some((ref slab, ref mut used)) = pool.current {
                 let start = (*used + 15) & !15;
                 if let Some(end) = start.checked_add(bytes.len()) {
                     if end <= slab.cap {
@@ -3833,7 +3941,7 @@ mod win_wx {
                             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                             let rx_ptr = slab.rx.add(start);
                             #[cfg(target_arch = "aarch64")]
-                            if !flush(rx_ptr, len) {
+                            if !two_views::flush(rx_ptr, len) {
                                 return None;
                             }
                             *used = start + len;
@@ -3851,7 +3959,7 @@ mod win_wx {
             }
             let rx_ptr = slab.rx;
             #[cfg(target_arch = "aarch64")]
-            if !flush(rx_ptr, len) {
+            if !two_views::flush(rx_ptr, len) {
                 return None;
             }
             pool.current = Some((Rc::clone(&slab), len));
@@ -3862,9 +3970,9 @@ mod win_wx {
 
 /// Backing executable storage for one compiled native function or region.
 pub(crate) enum CodeBuf {
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "aarch64")))]
     Slab {
-        _slab: std::rc::Rc<win_wx::WxSlab>,
+        _slab: std::rc::Rc<wx_slab::WxSlab>,
         ptr: *const u8,
         len: usize,
     },
@@ -3906,8 +4014,8 @@ impl CodeBuf {
     #[cfg(target_arch = "aarch64")]
     fn publish_a64(code: &mut [u8]) -> Option<Self> {
         // The slab flushes what it publishes. EL0 cache maintenance traps on Windows.
-        #[cfg(windows)]
-        if let Some((slab, ptr, len)) = win_wx::alloc_from_slab(code, &|b, _| b.len()) {
+        #[cfg(any(windows, all(target_os = "linux", target_arch = "aarch64")))]
+        if let Some((slab, ptr, len)) = wx_slab::alloc_from_slab(code, &|b, _| b.len()) {
             return Some(CodeBuf::Slab {
                 _slab: slab,
                 ptr,
@@ -3919,7 +4027,7 @@ impl CodeBuf {
         mb[..code.len()].copy_from_slice(code);
         let exec = mb.make_exec().ok()?;
         #[cfg(windows)]
-        if !win_wx::flush(exec.as_ptr(), exec.len()) {
+        if !two_views::flush(exec.as_ptr(), exec.len()) {
             return None;
         }
         #[cfg(not(windows))]
@@ -3933,8 +4041,8 @@ impl CodeBuf {
         if bytes.is_empty() {
             return None;
         }
-        #[cfg(windows)]
-        if let Some((slab, ptr, len)) = win_wx::alloc_from_slab(bytes, _link) {
+        #[cfg(any(windows, all(target_os = "linux", target_arch = "aarch64")))]
+        if let Some((slab, ptr, len)) = wx_slab::alloc_from_slab(bytes, _link) {
             return Some(CodeBuf::Slab {
                 _slab: slab,
                 ptr,
@@ -3951,7 +4059,7 @@ impl CodeBuf {
     #[inline]
     pub(crate) fn as_ptr(&self) -> *const u8 {
         match self {
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "linux", target_arch = "aarch64")))]
             CodeBuf::Slab { ptr, .. } => *ptr,
             CodeBuf::Owned(buf) => buf.as_ptr(),
             #[cfg(target_arch = "aarch64")]
@@ -3962,7 +4070,7 @@ impl CodeBuf {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         match self {
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "linux", target_arch = "aarch64")))]
             CodeBuf::Slab { len, .. } => *len,
             CodeBuf::Owned(buf) => buf.len(),
             #[cfg(target_arch = "aarch64")]

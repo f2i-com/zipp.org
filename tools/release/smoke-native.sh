@@ -5,13 +5,13 @@
 # <file>`: a command rather than a path, so an emulated binary runs as
 # `qemu-arm -L <sysroot> zipp` (CI's armv7 job, and the local Docker runs).
 # JavaScript through a JIT tier and the recursion limit, then Python. The
-# expected line is what `node` prints for the script. On x86_64 the JIT log
-# must also show a compiled function: a bare `console.log` never leaves the
+# expected line is what `node` prints for the script. On x86_64, and on aarch64
+# with `jit-a64` (ZIPP_CLI_FEATURES), the JIT log must also show a compiled
+# function: a bare `console.log` never leaves the
 # interpreter, so without it the Win64 ABI, the unwind/stack-probe
 # interaction with the 256 MiB main thread and code publication would go
-# untested in the gate that ships them. The aarch64 JIT compiles only
-# call-free integer functions (the script's sum) and armv7 has none, so
-# there the output alone is checked.
+# untested in the gate that ships them. armv7 has no JIT, so there the output
+# alone is checked.
 set -euo pipefail
 arch=$1
 shift
@@ -39,7 +39,7 @@ if [[ "$actual" != "$expected" ]]; then
   echo "smoke output: $actual (expected: $expected)" >&2
   exit 1
 fi
-if [[ "$arch" == x86_64 ]]; then
+if [[ "$arch" == x86_64 || ( "$arch" == aarch64 && ${ZIPP_CLI_FEATURES:-} == *jit-a64* ) ]]; then
   # Captured, not piped: `| grep -q` closes the pipe at its first match, and
   # the engine's next log write then hits EPIPE, where the print macros
   # panic.
