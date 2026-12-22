@@ -1144,7 +1144,7 @@ pub const BIGINT_TO_LOCALE_STRING: u16 = 936;
 /// (DisplayNames/prototype/resolvedOptions/this-object-lacks-internal-throws.js).
 /// Ten slots cover kinds 0..9; `INTL_LOCALE` (7) has no resolvedOptions and its
 /// slot is simply never wired up.
-pub const INTL_RESOLVED_OPTIONS_BASE: u16 = 937;
+pub const INTL_RESOLVED_OPTIONS_BASE: u16 = 952;
 /// Intl service kinds (index into VM.intl_ctors / intl_protos).
 pub const INTL_NUMBERFORMAT: u8 = 0;
 pub const INTL_DATETIMEFORMAT: u8 = 1;
@@ -2331,4 +2331,63 @@ pub fn static_name_length(id: u16) -> Option<(&'static str, u8)> {
     let pos = STATIC_NAMES.binary_search_by_key(&id, |e| e.0).ok()?;
     let (_, name, len) = STATIC_NAMES[pos];
     Some((name, len))
+}
+
+#[cfg(test)]
+mod native_id_tests {
+    use super::*;
+
+    /// Two natives with one id are one function, whichever arm of
+    /// `call_native` comes first. The ids are read from this file's own text,
+    /// so a new constant is checked without being listed here; a new `_BASE`
+    /// needs its length added.
+    #[test]
+    fn native_ids_and_id_ranges_are_distinct() {
+        let ranges: [(&str, usize); 19] = [
+            ("PROTO_METHOD_BASE", PROTO_METHODS.len()),
+            ("MATH_METHOD_BASE", MATH_METHODS.len()),
+            ("TA_METHOD_BASE", TA_PROTO_METHODS.len()),
+            ("DV_METHOD_BASE", DV_PROTO_METHODS.len()),
+            ("TEMPORAL_M_BASE", TEMPORAL_DURATION_METHODS.len()),
+            ("PD_M_BASE", PLAINDATE_METHODS.len()),
+            ("PT_M_BASE", PLAINTIME_METHODS.len()),
+            ("PDT_M_BASE", PLAINDATETIME_METHODS.len()),
+            ("INST_M_BASE", INSTANT_METHODS.len()),
+            ("PYM_M_BASE", PLAINYEARMONTH_METHODS.len()),
+            ("PMD_M_BASE", PLAINMONTHDAY_METHODS.len()),
+            ("ZDT_M_BASE", ZONEDDATETIME_METHODS.len()),
+            ("TEMPORAL_GETTER_BASE", TEMPORAL_GETTER_FIELDS.len()),
+            ("BUFFER_GETTER_BASE", BUFFER_GETTERS.len()),
+            ("SAB_GETTER_BASE", SAB_GETTERS.len()),
+            ("ATOMICS_BASE", ATOMICS_METHODS.len()),
+            ("INTL_LOCALE_GET_BASE", LOCALE_ACCESSORS.len()),
+            ("INTL_LOCALE_INFO_BASE", LOCALE_INFO_METHODS.len()),
+            ("INTL_RESOLVED_OPTIONS_BASE", 10),
+        ];
+        let mut owner = std::collections::BTreeMap::new();
+        let mut bases = 0;
+        for line in include_str!("native.rs").lines() {
+            let Some((name, value)) = line
+                .strip_prefix("pub const ")
+                .and_then(|rest| rest.split_once(": u16 = "))
+            else {
+                continue;
+            };
+            let (value, _comment) = value.split_once(';').expect(name);
+            let first: u16 = value.parse().expect(name);
+            let len = if name.ends_with("_BASE") {
+                bases += 1;
+                ranges.iter().find(|(base, _)| *base == name).expect(name).1
+            } else {
+                1
+            };
+            for id in first..first + len as u16 {
+                if let Some(other) = owner.insert(id, name) {
+                    panic!("native id {id} belongs to both {other} and {name}");
+                }
+            }
+        }
+        assert_eq!(bases, ranges.len());
+        assert!(owner.len() > 500, "only {} ids found", owner.len());
+    }
 }

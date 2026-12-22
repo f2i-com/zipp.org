@@ -634,6 +634,14 @@ impl<'a> FnCompiler<'a> {
                                 key: kr,
                                 class_id,
                             });
+                        } else {
+                            // The key phase converts the key; the initializer
+                            // runs later.
+                            self.emit(Instr::ToPropKey {
+                                dst: kr,
+                                obj: cls,
+                                src: kr,
+                            });
                         }
                         parked[i] = Some(kr);
                     } else {

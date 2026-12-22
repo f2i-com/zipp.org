@@ -127,13 +127,11 @@ impl<'p> Vm<'p> {
                 Some(crate::vm::async_runtime::GenStep::Raw(r)) => r,
                 None => Value::UNDEFINED,
             };
-            let done = self.get_prop(res, "done")?;
-            if self.truthy(done) {
-                return Ok(None);
+            let val = self.iter_step_value(res)?;
+            if val.is_some() {
+                self.note_iterator_drain_step()?;
             }
-            let val = self.get_prop(res, "value")?;
-            self.note_iterator_drain_step()?;
-            return Ok(Some(val));
+            return Ok(val);
         }
         let next = self.get_prop(iter, "next")?;
         self.iterator_step_with(iter, next)
@@ -164,13 +162,45 @@ impl<'p> Vm<'p> {
                 "TypeError: iterator.next() returned a non-object",
             ));
         }
-        let done = self.get_prop(res, "done")?;
+        let val = self.iter_step_value(res)?;
+        if val.is_some() {
+            self.note_iterator_drain_step()?;
+        }
+        Ok(val)
+    }
+
+    /// `v[key]` for an object the caller reads again and nothing else may
+    /// hold: a getter or a trap behind the key can run a collection.
+    pub(crate) fn get_prop_held(&mut self, v: Value, key: &str) -> Result<Value, Thrown> {
+        self.with_host_roots(&[v], |vm| vm.get_prop(v, key))
+    }
+
+    /// IteratorComplete, then IteratorValue, of a step's result object: the
+    /// value, or `None` once done. The plain `{value, done}` most iterators
+    /// make is read where it lies, since neither Get can run code there.
+    pub(crate) fn iter_step_value(&mut self, res: Value) -> Result<Option<Value>, Thrown> {
+        if let Some((val, done)) = self.iter_result_unwrap(res) {
+            return Ok(if self.truthy(done) { None } else { Some(val) });
+        }
+        let done = self.get_prop_held(res, "done")?;
         if self.truthy(done) {
             return Ok(None);
         }
-        let val = self.get_prop(res, "value")?;
-        self.note_iterator_drain_step()?;
-        Ok(Some(val))
+        self.get_prop(res, "value").map(Some)
+    }
+
+    /// The step of a `yield*` whose inner generator, itself in a `yield*`, gave
+    /// the result object `res` on as it is: IteratorComplete, then the value it
+    /// completes with once done, or `None`, to give `res` on again.
+    pub(crate) fn raw_step_complete(&mut self, res: Value) -> Result<Option<Value>, Thrown> {
+        if let Some((val, done)) = self.iter_result_unwrap(res) {
+            return Ok(if self.truthy(done) { Some(val) } else { None });
+        }
+        let done = self.get_prop_held(res, "done")?;
+        if !self.truthy(done) {
+            return Ok(None);
+        }
+        self.get_prop(res, "value").map(Some)
     }
 
     /// One step of SYNC `yield*` delegation (spec 14.4.14 step 5). Drives `iter`
@@ -193,7 +223,7 @@ impl<'p> Vm<'p> {
             if !vm.is_object_value(result) {
                 return Err(Thrown::from_static("TypeError: iterator result is not an object"));
             }
-            let d = vm.get_prop(result, "done")?;
+            let d = vm.get_prop_held(result, "done")?;
             Ok(vm.truthy(d))
         };
         match mode {
@@ -279,7 +309,7 @@ impl<'p> Vm<'p> {
         }
         // GetMethod(@@iterator): undefined/null ⇒ the object IS the iterator record;
         // present-but-non-callable ⇒ TypeError; a returned iterator must be an Object.
-        let m = self.get_prop(v, "@@iterator")?;
+        let m = self.get_prop_held(v, "@@iterator")?;
         if m.is_nullish() {
             return Ok(v);
         }
@@ -307,7 +337,7 @@ impl<'p> Vm<'p> {
         reject_primitives: bool,
     ) -> Result<Value, Thrown> {
         let it = self.get_iterator_flattenable(v, reject_primitives)?;
-        let next = self.get_prop(it, "next")?;
+        let next = self.get_prop_held(it, "next")?;
         Ok(Value::heap(self.heap.alloc(HeapObj::Array(vec![it, next]))))
     }
 
@@ -1748,7 +1778,7 @@ impl<'p> Vm<'p> {
         // OrdinaryHasInstance brand check below. A Proxy source must therefore log
         // `get: next` BEFORE `getPrototypeOf`, and an iterator that IS returned
         // unwrapped still has its `next` getter fired exactly once.
-        let next = self.get_prop(it, "next")?;
+        let next = self.get_prop_held(it, "next")?;
         // If the iterator ALREADY inherits %Iterator.prototype% (OrdinaryHasInstance
         // (%Iterator%, it) — e.g. a generator or a built-in iterator), return it
         // unwrapped; only a foreign iterator gets the WrapForValidIterator wrapper.
@@ -1760,15 +1790,22 @@ impl<'p> Vm<'p> {
         let iter_root = self.native_home(self.iterator_proto_root);
         if it.is_heap() && iter_root != 0 {
             let mut cur = it;
-            for _ in 0..64 {
-                let p = self.object_get_prototype_of(cur);
-                if !p.is_heap() {
-                    break;
+            // A proxy on the chain runs its trap: hold both across the walk.
+            let inherits = self.with_host_roots(&[it, next], |vm| {
+                for _ in 0..64 {
+                    let p = vm.object_get_prototype_of(cur);
+                    if !p.is_heap() {
+                        return false;
+                    }
+                    if p.heap_index() == iter_root {
+                        return true;
+                    }
+                    cur = p;
                 }
-                if p.heap_index() == iter_root {
-                    return Ok(it);
-                }
-                cur = p;
+                false
+            });
+            if inherits {
+                return Ok(it);
             }
         }
         // The wrapper's [[Iterated]] record keeps the `next` read above — the spec

@@ -433,6 +433,7 @@ impl<'p> Vm<'p> {
                 || proto.is_async
                 || proto.is_generator
                 || crate::codegen::proto_has_handler_ops(proto)
+                || self.jit.needs_live_frame(proto)
             {
                 self.native_cb_cache[cache_slot] = NativeCbCacheEntry {
                     fid,

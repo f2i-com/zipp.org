@@ -4539,18 +4539,6 @@ impl<'p> Vm<'p> {
                     }
                     return Ok(Some(self.alloc_array_current_realm(out)));
                 }
-                // with/toSorted build a result of the source length via
-                // ArrayCreate(len), which throws RangeError for len > 2^32-1 — BEFORE
-                // reading any element (a throwing index getter must not run first).
-                if matches!(name, "with" | "toSorted") {
-                    let lv = self.get_prop(Value::heap(idx), "length")?;
-                    let n = self.to_number_strict(lv)?;
-                    // ArrayCreate(len) requires len <= 2^32-1; a larger finite length OR
-                    // a non-finite one (Infinity, via ToLength → 2^53-1) is a RangeError.
-                    if n > 4_294_967_295.0 {
-                        return Err(Thrown::from_static("RangeError: Invalid array length"));
-                    }
-                }
                 // slice runs the spec directly: length is read ONCE, start/end
                 // coerce ONCE, ArraySpeciesCreate(O, count) uses the ORIGINAL
                 // receiver (count <= 2^32-1 validated BEFORE any element read),
@@ -4624,9 +4612,47 @@ impl<'p> Vm<'p> {
                         }
                     };
                 }
-                let elems = self.array_like_read(idx)?;
-                let tmp = self.heap.alloc(HeapObj::Array(elems));
-                return self.array_method(tmp, name, args);
+                // with/toSorted copy every element: one length read, (with) the
+                // index converted and checked, ArrayCreate's RangeError, and
+                // only then the element Gets, in ascending order. The index
+                // `with` replaces is never read.
+                let lv = self.get_prop(Value::heap(idx), "length")?;
+                let lenf = self.to_number_strict(lv)?;
+                let len = if lenf.is_nan() || lenf <= 0.0 {
+                    0.0
+                } else {
+                    lenf.trunc().min(9_007_199_254_740_991.0)
+                };
+                let replaced = if name == "with" {
+                    let n = self.to_number_strict(arg0)?;
+                    let rel = if n.is_nan() { 0.0 } else { n.trunc() };
+                    let at = if rel >= 0.0 { rel } else { len + rel };
+                    if at < 0.0 || at >= len {
+                        return Err(Thrown::from_static("RangeError: Invalid index"));
+                    }
+                    Some(at as u64)
+                } else {
+                    None
+                };
+                // ArrayCreate's bound, checked before narrowing.
+                if len > 4_294_967_295.0 {
+                    return Err(Thrown::from_static("RangeError: Invalid array length"));
+                }
+                let len = len as u64;
+                self.preflight_materialized_array(len as usize)?;
+                let mut out = Vec::with_capacity((len as usize).min(4096));
+                for k in 0..len {
+                    out.push(if replaced == Some(k) {
+                        args.get(1).copied().unwrap_or(Value::UNDEFINED)
+                    } else {
+                        self.get_index(Value::heap(idx), Value::num(k as f64))?
+                    });
+                }
+                if replaced.is_some() {
+                    return Ok(Some(self.alloc_array_current_realm(out)));
+                }
+                let copy = self.heap.alloc(HeapObj::Array(out));
+                return self.array_method(copy, name, args);
             }
         }
         // Forward callbacks already resolve holes live. Pre-scanning the
@@ -5125,8 +5151,9 @@ impl<'p> Vm<'p> {
                     if self.is_concat_spreadable(e)? {
                         // A CLEAN real array spreads via its dense storage (fast).
                         // One with a side table (accessors), an arguments object,
-                        // or holes runs the spec HasProperty+Get per index —
-                        // accessors fire and ABSENT indices stay absent (HOLE).
+                        // or holes a prototype could fill runs the spec
+                        // HasProperty+Get per index — accessors fire and ABSENT
+                        // indices stay absent (HOLE).
                         // The JS length: a virtual array's store is only a prefix.
                         let arr_n = if e.is_heap() {
                             match self.heap.get(e.heap_index()) {
@@ -5142,15 +5169,31 @@ impl<'p> Vm<'p> {
                                 && !self.array_is_virtual(eidx)
                                 && !self.arr_props.contains_key(&eidx)
                                 && !self.arguments_objs.contains_key(&eidx)
-                                && !self.array_has_holes(eidx)
+                                && (!(self.array_proto_has_index || self.proto_of.contains_key(&eidx))
+                                    || !self.array_has_holes(eidx))
                             {
                                 // Admit the result's growth before copying into
                                 // it: N references to one large array are N
                                 // times its size in one native step. The copy
-                                // comes straight from the (hole-free) store.
+                                // comes straight from the store, holes and all.
                                 self.reserve_array_result(&mut out, elen, false)?;
                                 if let HeapObj::Array(items) = self.heap.get(eidx) {
                                     out.extend_from_slice(items);
+                                }
+                                n = out.len();
+                            } else if let Some(present) = (species_target.is_none()
+                                && self.array_is_virtual(eidx))
+                            .then(|| self.virtual_array_present(eidx, 0, elen))
+                            .flatten()
+                            {
+                                // The few indices a virtual array holds, over
+                                // holes: a length says nothing of their number.
+                                self.reserve_array_result(&mut out, elen, true)?;
+                                out.resize(n + elen, Value::HOLE);
+                                for k in present {
+                                    if let Some(v) = self.array_iter_get(e, k as usize)? {
+                                        out[n + k as usize] = v;
+                                    }
                                 }
                                 n = out.len();
                             } else {

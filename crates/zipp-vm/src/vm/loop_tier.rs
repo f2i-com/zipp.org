@@ -625,8 +625,9 @@ heavy!(
     |cx, go, out| {
         let vm = cx.vm();
         let (x, y) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
-        // `str_append_inplace` answers only when `y` needs no conversion.
-        if let Some(r) = vm.str_append_inplace(x, y) {
+        // `str_append_at` answers only when `y` needs no conversion.
+        let site = append_site(vm.lite.loops.func, cx.c() as u16, cx.a() as u16);
+        if let Some(r) = vm.str_append_at(x, y, site) {
             return added(cx, Ok(r));
         }
         if add_runs_no_code(vm, x, y) {
@@ -718,8 +719,22 @@ fn add_lit(x: u64, k: u64) -> Option<u64> {
         });
     }
     let vx = Value::from_bits(x);
-    vx.is_double().then(|| Value::num(vx.as_f64() + k as i32 as f64).bits())
+    let k = if k == TO_NUMERIC { -0.0 } else { k as i32 as f64 };
+    vx.is_double().then(|| Value::num(vx.as_f64() + k).bits())
 }
+
+/// An `AddInt`'s immediate as [`add_lit`] and [`add_lit_int`] take it: its
+/// low 32 bits. Bit 32 marks the ToNumeric form, which keeps a `-0`
+/// (`add_int_f64`); no boxed Int has it set.
+fn add_lit_operand(imm: i32, upd: bool) -> u64 {
+    if imm == 0 && upd {
+        TO_NUMERIC
+    } else {
+        imm as u32 as u64
+    }
+}
+
+const TO_NUMERIC: u64 = 1 << 32;
 
 /// `x + k` on an Int32 whose sum is one: the handlers' own case of
 /// [`add_lit`].
@@ -5293,9 +5308,9 @@ fn decode(
         Instr::Mod { dst, a, b } => op(h_mod, a, b, dst, 0, 0),
         Instr::Neg { dst, a } => op(h_neg, a, 0, dst, 0, 0),
         Instr::Not { dst, a } => op(h_not, a, 0, dst, 0, 0),
-        Instr::AddInt { dst, a, imm, .. } => op(h_add_int, a, 0, dst, 0, imm as u32 as u64),
-        Instr::FuseAddIntMove { dst, a, imm, mdst, msrc, .. } => {
-            op(h_add_int_move, a, msrc, dst, mdst as u32, imm as u32 as u64)
+        Instr::AddInt { dst, a, imm, upd } => op(h_add_int, a, 0, dst, 0, add_lit_operand(imm, upd)),
+        Instr::FuseAddIntMove { dst, a, imm, upd, mdst, msrc } => {
+            op(h_add_int_move, a, msrc, dst, mdst as u32, add_lit_operand(imm, upd))
         }
         Instr::FuseAddLoadInt { ldst, val, dst, a } if a != ldst => op(h_add_load_int, a, ldst, dst, 0, lit(val)),
         Instr::Bitwise { dst, a, b, op: bop } => {
@@ -5382,8 +5397,8 @@ fn decode(
         Instr::Jump { target } if fits(target) => {
             op(if target as usize > ip { h_jump } else { h_jump_back }, 0, 0, 0, at(target), 0)
         }
-        Instr::FuseAddIntJump { dst, a, imm, target, .. } if fits(target) => {
-            op(h_add_int_jump, a, 0, dst, at(target), imm as u32 as u64)
+        Instr::FuseAddIntJump { dst, a, imm, upd, target } if fits(target) => {
+            op(h_add_int_jump, a, 0, dst, at(target), add_lit_operand(imm, upd))
         }
         Instr::LoadGlobal { dst, idx } | Instr::LoadGlobalOrUndefined { dst, idx } if global(idx) => {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -5444,8 +5459,8 @@ fn decode(
         {
             op(if le { h_global_le_jump } else { h_global_lt_jump }, a, 0, gdst, at(target), idx as u64)
         }
-        Instr::FuseLoadGlobalAddInt { gdst, idx, dst, a, imm, .. } if global(idx) => {
-            op(h_load_global_add_int, a, gdst, dst, idx, imm as i32 as u32 as u64)
+        Instr::FuseLoadGlobalAddInt { gdst, idx, dst, a, imm, upd } if global(idx) => {
+            op(h_load_global_add_int, a, gdst, dst, idx, add_lit_operand(imm.into(), upd))
         }
         Instr::FuseGlobalIntCmpJump { gdst, idx, ldst, val, target }
             if global(idx as u32) && gdst != ldst && fits(target) && target as usize > ip =>

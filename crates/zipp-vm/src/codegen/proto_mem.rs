@@ -7385,7 +7385,7 @@ pub(crate) fn compile_proto_mem(
                 );
                 emit_region_bail(&mut ops, ip, bail, epilogue);
             }
-            Instr::AddInt { dst, a, imm, .. } => {
+            Instr::AddInt { dst, a, imm, upd } => {
                 // Int fast path (the interpreter's `checked_add`), f64 fallback
                 // on a non-Int operand or overflow. (Copied from the mem path.)
                 // A truncation-only result wraps (see the `Add` arm).
@@ -7417,11 +7417,7 @@ pub(crate) fn compile_proto_mem(
                 }
                 dynasm!(ops ; => f64_path);
                 load_num_xmm(&mut ops, a, 0, bail);
-                dynasm!(ops
-                    ; mov eax, imm
-                    ; cvtsi2sd xmm1, eax
-                    ; addsd xmm0, xmm1
-                );
+                emit_add_int_f64(&mut ops, imm, upd);
                 store_xmm(&mut ops, dst);
                 dynasm!(ops ; => done_ai);
                 emit_region_bail(&mut ops, ip, bail, epilogue);
@@ -10696,6 +10692,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rcx, rdi                        // vm
                     ; mov rdx, [rbx + dreg(a)]            // accumulator bits
                     ; mov r8, [rbx + dreg(b)]             // appended bits
+                    ; mov r9, QWORD crate::vm::append_site(heap.func_id, dst, a) as i64
                     ; mov rax, QWORD heap.str_append as i64
                     ; call rax
                     ; .bytes crate::codegen::CMP_DEOPT
@@ -10835,6 +10832,15 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, [rbx + dreg(a)]            // outer left bits
                     ; mov r8, [rbx + dreg(b)]             // inner left bits
                     ; mov r9, [rbx + dreg(c)]             // inner right bits
+                );
+                if in_place {
+                    let site = crate::vm::append_site(heap.func_id, dst, a) as i64;
+                    dynasm!(ops
+                        ; mov rax, QWORD site
+                        ; mov [rsp + 32], rax             // 5th arg: whose buffer
+                    );
+                }
+                dynasm!(ops
                     ; mov rax, QWORD pair_helper as i64
                     ; call rax
                     ; .bytes crate::codegen::CMP_DEOPT
@@ -14771,7 +14777,7 @@ pub(crate) fn emit_cross3_dyn_stub(
             dynasm!(ops ; mov ecx, DWORD [rsp + 24]);
         }
         dynasm!(ops
-            ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
+            ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], crate::vm::host_api::D3_TAIL_HOPS as i16
             ; call r11
             ; .bytes crate::codegen::CMP_DEOPT
             ; je => d3_missed
@@ -15911,7 +15917,7 @@ impl SharedStubs {
             ; mov r8, [rsp + 48]
             ; mov r9, [rsp + 56]
             ; mov r10, [rsp + 64]
-            ; mov WORD [rdi + crate::vm::host_api::JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
+            ; mov WORD [rdi + crate::vm::host_api::JIT_D3_TAIL_BUDGET_OFFSET as i32], crate::vm::host_api::D3_TAIL_HOPS as i16
             ; call rax
             ; pop rdi
             ; ret

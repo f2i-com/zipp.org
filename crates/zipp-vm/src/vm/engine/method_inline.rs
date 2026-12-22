@@ -363,7 +363,7 @@ impl<'p> Vm<'p> {
                         return None;
                     };
                 }
-                I::AddInt { dst, a, imm, .. } => {
+                I::AddInt { dst, a, imm, upd } => {
                     let va = regs[a as usize];
                     regs[dst as usize] = if va.is_int() {
                         match va.as_int().checked_add(imm) {
@@ -371,7 +371,7 @@ impl<'p> Vm<'p> {
                             None => Value::num(va.as_int() as f64 + imm as f64),
                         }
                     } else if va.is_double() {
-                        Value::num(va.as_f64() + imm as f64)
+                        Value::num(va.as_f64() + crate::bytecode::add_int_f64(imm, upd))
                     } else {
                         return None;
                     };

@@ -4510,8 +4510,9 @@ fn plan_region_cold_inner(
             if cold.contains(&(s + off)) {
                 continue;
             }
-            if let Instr::AddInt { imm, .. } = *instr {
-                if !imms.contains(&imm) {
+            if let Instr::AddInt { imm, upd, .. } = *instr {
+                // The ToNumeric form is a copy.
+                if !(imm == 0 && upd) && !imms.contains(&imm) {
                     imms.push(imm);
                 }
             }

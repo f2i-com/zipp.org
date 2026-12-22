@@ -1168,7 +1168,7 @@ impl<'p> Vm<'p> {
                 Instr::Le { dst, a, b } => r[dst as usize & LEAF_REG_MASK] = num2!(a, b, |x, y| Value::bool(x <= y), |x, y| Value::bool(x <= y)),
                 Instr::Gt { dst, a, b } => r[dst as usize & LEAF_REG_MASK] = num2!(a, b, |x, y| Value::bool(x > y), |x, y| Value::bool(x > y)),
                 Instr::Ge { dst, a, b } => r[dst as usize & LEAF_REG_MASK] = num2!(a, b, |x, y| Value::bool(x >= y), |x, y| Value::bool(x >= y)),
-                Instr::AddInt { dst, a, imm, .. } => {
+                Instr::AddInt { dst, a, imm, upd } => {
                     let x = r[a as usize & LEAF_REG_MASK];
                     r[dst as usize & LEAF_REG_MASK] = if x.is_int() {
                         match x.as_int().checked_add(imm) {
@@ -1176,7 +1176,7 @@ impl<'p> Vm<'p> {
                             None => Value::num(x.as_int() as f64 + imm as f64),
                         }
                     } else if x.is_number() {
-                        Value::num(x.as_f64() + imm as f64)
+                        Value::num(x.as_f64() + crate::bytecode::add_int_f64(imm, upd))
                     } else {
                         decline!();
                     };

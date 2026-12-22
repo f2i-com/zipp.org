@@ -1364,6 +1364,12 @@ const MAX_REPLANS: u8 = 2;
 /// takes Tier C (`Jit::note_opt_route_exit`).
 const ROUTE_EXITS_LIMIT: u32 = 64;
 
+/// The cycles between two `return`s through a `finally`, on average, from
+/// which they cost too little (a few hundred cycles each) to give the body up:
+/// it does its real work between them. An exit for a jump leaves the rest of
+/// the call to the interpreter, whatever came before it.
+const ROUTE_RETURN_CYCLES: u64 = 20_000;
+
 /// Tier O's body for `proto`, or `None` when it admits none, the ips of
 /// the reads it built knowing nothing of their receivers, and the exact
 /// callee function IDs actually inlined into the body.
@@ -1819,14 +1825,21 @@ impl super::Jit {
 
     /// A Tier O body of `func_id` left for the interpreter to route a
     /// `break` or a return through a `finally`, which Tier C does natively:
-    /// after `ROUTE_EXITS_LIMIT` such exits the function takes Tier C.
-    pub(crate) fn note_opt_route_exit(&mut self, func_id: u32, body_gen: u32) {
+    /// after `ROUTE_EXITS_LIMIT` such exits the function takes Tier C, unless
+    /// they are returns (`leaves`) at least `ROUTE_RETURN_CYCLES` apart.
+    pub(crate) fn note_opt_route_exit(&mut self, func_id: u32, body_gen: u32, leaves: bool) {
         if !self.opt_body_current(func_id, body_gen) {
             return;
         }
-        let n = self.opt_route_exits.entry(func_id).or_insert(0);
+        // SAFETY: `_rdtsc` has no preconditions on x86-64.
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        let (n, since) = self.opt_route_exits.entry(func_id).or_insert((0, now));
         *n += 1;
         if *n < ROUTE_EXITS_LIMIT {
+            return;
+        }
+        if leaves && now.saturating_sub(*since) >= ROUTE_EXITS_LIMIT as u64 * ROUTE_RETURN_CYCLES {
+            (*n, *since) = (0, now);
             return;
         }
         self.opt_blacklist.insert(func_id);
@@ -1883,7 +1896,7 @@ impl super::Jit {
 
     /// Park `func_id`'s Tier O body (never freed under itself) and re-arm
     /// its counter so its next call compiles it again.
-    fn evict_opt(&mut self, func_id: u32) {
+    pub(super) fn evict_opt(&mut self, func_id: u32) {
         // A parked body still running may ask after another tier's took over.
         if !self.opt_bodies.contains(&func_id) {
             return;

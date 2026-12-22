@@ -140,6 +140,37 @@ impl<'p> Vm<'p> {
         Ok(out)
     }
 
+    /// `Math.sumPrecise`'s numbers. Iterate STEP-BY-STEP (the iterable may be
+    /// infinite) and validate each element is a Number with NO coercion; on a
+    /// non-number, close the iterator and throw a TypeError. The iterator and
+    /// its `next` are pushed as roots for the caller to release.
+    fn number_list(&mut self, iterable: Value) -> Result<Vec<f64>, Thrown> {
+        let iter = self.get_iterator_direct(iterable)?;
+        self.push_host_root(iter);
+        let next = self.get_prop(iter, "next")?;
+        self.push_host_root(next);
+        let mut nums: Vec<f64> = Vec::new();
+        while let Some(v) = self.iterator_step_with(iter, next)? {
+            let next_count = nums.len().saturating_add(1);
+            if let Err(error) = self.preflight_native_iteration_work(next_count as u64) {
+                self.iterator_close_quiet(iter);
+                return Err(error);
+            }
+            if !(v.is_int() || v.is_double()) {
+                let _ = self.iterator_close(iter);
+                return Err(Thrown::from_static(
+                    "TypeError: Math.sumPrecise: each element must be a Number",
+                ));
+            }
+            if nums.try_reserve(1).is_err() {
+                self.iterator_close_quiet(iter);
+                return Err(Thrown::from_static("RangeError: precise sum allocation failed"));
+            }
+            nums.push(v.as_f64());
+        }
+        Ok(nums)
+    }
+
     /// %TypedArray%.from's source step: GetMethod(source, @@iterator) once (a
     /// defined non-callable is a TypeError); an iterable source drains to a
     /// list via the pre-fetched method, while an ARRAY-LIKE source only reads
@@ -3870,42 +3901,10 @@ impl<'p> Vm<'p> {
             // closed). Spec 2024 proposal.
             MATH_SUM_PRECISE => {
                 let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
-                // Iterate STEP-BY-STEP (the iterable may be infinite) and validate
-                // each element is a Number with NO coercion; on a non-number, close
-                // the iterator and throw a TypeError.
-                let iter = self.get_iterator_direct(a0)?;
-                let next = self.get_prop(iter, "next")?;
-                let mut nums: Vec<f64> = Vec::new();
-                loop {
-                    let res = self.call_value(next, iter, &[])?;
-                    if !self.is_object_value(res) {
-                        return Err(Thrown::from_static(
-                            "TypeError: Math.sumPrecise: iterator result is not an object",
-                        ));
-                    }
-                    let done = self.get_prop(res, "done")?;
-                    if self.truthy(done) {
-                        break;
-                    }
-                    let next_count = nums.len().saturating_add(1);
-                    if let Err(error) = self.preflight_native_iteration_work(next_count as u64) {
-                        self.iterator_close_quiet(iter);
-                        return Err(error);
-                    }
-                    let v = self.get_prop(res, "value")?;
-                    if !(v.is_int() || v.is_double()) {
-                        let _ = self.iterator_close(iter);
-                        return Err(Thrown::from_static(
-                            "TypeError: Math.sumPrecise: each element must be a Number",
-                        ));
-                    }
-                    if nums.try_reserve(1).is_err() {
-                        self.iterator_close_quiet(iter);
-                        return Err(Thrown::from_static("RangeError: precise sum allocation failed"));
-                    }
-                    nums.push(v.as_f64());
-                }
-                Value::num(super::helpers_num2::sum_precise(&nums))
+                let base = self.host_result_roots.len();
+                let nums = self.number_list(a0);
+                self.host_result_roots.truncate(base);
+                Value::num(super::helpers_num2::sum_precise(&nums?))
             }
             // `Math.f16round(x)`: round ToNumber(x) to the nearest binary16 value.
             MATH_F16ROUND => {
@@ -4710,33 +4709,7 @@ impl<'p> Vm<'p> {
                 let raw0 = self.get_prop(a0, "raw")?;
                 self.require_object_coercible(raw0)?; // ToObject(template.raw)
                 let raw = self.to_object(raw0)?;
-                let len_v = self.get_prop(raw, "length")?;
-                let n = self.to_number_strict(len_v)?;
-                let raw_len = if n.is_finite() && n > 0.0 {
-                    n as usize
-                } else {
-                    0
-                };
-                self.preflight_native_iteration_work(raw_len as u64)?;
-                let subs = args.get(1..).unwrap_or(&[]);
-                // Every segment and substitution is appended EXACTLY: the lossy
-                // `String` form turned a lone surrogate in a raw segment or a
-                // substitution into U+FFFD, so `String.raw` could not round-trip
-                // text the template literal itself holds. The parts join as `+`
-                // joins them: a high half ending one part pairs with a low half
-                // starting the next.
-                let mut out: Vec<u8> = Vec::new();
-                for i in 0..raw_len {
-                    let seg = self.get_index(raw, Value::num(i as f64))?;
-                    self.append_guest_tostring(&mut out, seg)?;
-                    if i + 1 == raw_len {
-                        break;
-                    }
-                    if let Some(sub) = subs.get(i) {
-                        self.append_guest_tostring(&mut out, *sub)?;
-                    }
-                }
-                self.alloc_wtf8(out)
+                return self.with_host_roots(&[raw], |vm| vm.string_raw_join(raw, args));
             }
             // Object.prototype.toLocaleString() → this.toString().
             PROTO_TO_LOCALE_STRING => {
@@ -7121,7 +7094,14 @@ impl<'p> Vm<'p> {
                 ));
             } else {
                 let s = self.to_js_string(this)?;
-                self.alloc_str(s).heap_index()
+                let s = self.alloc_str(s);
+                // Nothing else holds the receiver's string, and an argument's
+                // coercion may run a collection.
+                return self.with_host_roots(&[s], |vm| {
+                    Ok(vm
+                        .string_method(s.heap_index(), m, args)?
+                        .unwrap_or(Value::UNDEFINED))
+                });
             };
             Ok(self
                 .string_method(s_idx, m, args)?

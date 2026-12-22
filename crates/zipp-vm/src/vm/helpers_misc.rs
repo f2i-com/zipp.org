@@ -2089,16 +2089,17 @@ pub(crate) extern "win64" fn jit_opt_tier_up(vm: *mut core::ffi::c_void, func_id
 }
 
 /// Win64 helper of a Tier O body leaving for the interpreter to route a
-/// `break` or a return through a `finally` (`Jit::note_opt_route_exit`).
-/// No allocation and no user code.
+/// `break` or a return through a `finally` (`Jit::note_opt_route_exit`);
+/// `leaves` is 1 for a return this body cannot route at all. No allocation
+/// and no user code.
 ///
 /// # Safety
 /// `vm` is the running VM.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_opt_route_exit(vm: *mut core::ffi::c_void, func_id: u32, body_gen: u32) {
+pub(crate) extern "win64" fn jit_opt_route_exit(vm: *mut core::ffi::c_void, func_id: u32, body_gen: u32, leaves: u32) {
     // SAFETY: exclusive view; the leaving body holds no borrow of the VM.
     let vm = unsafe { &mut *(vm as *mut Vm) };
-    vm.jit.note_opt_route_exit(func_id, body_gen);
+    vm.jit.note_opt_route_exit(func_id, body_gen, leaves != 0);
 }
 
 /// Win64 helper for Tier O's `a % b` on two Numbers (raw f64 bits) its
@@ -11618,20 +11619,23 @@ pub(crate) extern "win64" fn jit_add_right_pair(
 /// Proven-linear `AddRightPair` sibling selected by the opcode's `in_place`
 /// licence.  It shares the interpreter entry and therefore retains the exact
 /// fresh-result fallback; a fast hit mutates only the licensed accumulator.
+/// The fifth argument is the op's `append_site`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) extern "win64" fn jit_append_right_pair(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
     c_bits: u64,
+    site: u64,
 ) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     // The loop's safe point; see `jit_concat`.
     vm.maybe_gc();
-    match vm.add_values_right_pair_inplace(
+    match vm.append_right_pair_at(
         Value::from_bits(a_bits),
         Value::from_bits(b_bits),
         Value::from_bits(c_bits),
+        site,
     ) {
         Ok(v) => v.bits(),
         Err(t) => vm.jit_thrown_to_sentinel(t),
@@ -12026,8 +12030,9 @@ pub(crate) extern "win64" fn jit_concat_chain_suffix_fast(
     }
 }
 
-/// `dst = a + b` for the OSR region's `StrAppendInPlace` op: appends into `a`'s
-/// buffer in place when uniquely owned (see `str_append_inplace`). Deopts
+/// `dst = a + b` for a compiled `StrAppendInPlace` op, `site` its
+/// `append_site`: appends into `a`'s buffer in place when uniquely owned (see
+/// `str_append_at`). Deopts
 /// (SELF_CALL_DEOPT) when the appended value needs real ToPrimitive — a user
 /// `toString`/`valueOf`/`@@toPrimitive`, or a Symbol's TypeError — so the
 /// interpreter re-executes the op with full semantics. The purity gate runs
@@ -12040,13 +12045,14 @@ pub(crate) extern "win64" fn jit_str_append(
     vm: *mut core::ffi::c_void,
     a_bits: u64,
     b_bits: u64,
+    site: u64,
 ) -> u64 {
     let a = Value::from_bits(a_bits);
     let b = Value::from_bits(b_bits);
     // SAFETY: exclusive view to mutate/allocate the string; the running region
     // holds no conflicting borrow (reg file / globals base only).
     let vm = unsafe { &mut *(vm as *mut Vm) };
-    match vm.str_append_inplace(a, b) {
+    match vm.str_append_at(a, b, site) {
         Some(r) => r.bits(),
         None => crate::codegen::SELF_CALL_DEOPT,
     }

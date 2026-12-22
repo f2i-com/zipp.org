@@ -651,8 +651,9 @@ pub(crate) enum Op {
     /// helpers bail before any coercion, collection, or observable store.
     AddStrPure(V, V, StrAddMode),
     /// In-place string append (`StrAppendInPlace`), calling `heap.str_append`
-    /// and falling back to `jit_concat` on `SELF_CALL_DEOPT`.
-    StrAppend(V, V),
+    /// with the op's `append_site` and falling back to `jit_concat` on
+    /// `SELF_CALL_DEOPT`.
+    StrAppend(V, V, u64),
     /// `===` (true) or `!==` of two boxed values, two heap values compared
     /// by `jit_strict_eq`.
     StrictEqH(bool, V, V),
@@ -1692,7 +1693,7 @@ impl Op {
             | Op::ModF(a, b)
             | Op::AddT(a, b)
             | Op::AddStrPure(a, b, _)
-            | Op::StrAppend(a, b)
+            | Op::StrAppend(a, b, _)
             | Op::StrictEqH(_, a, b)
             | Op::LooseEq { a, b, .. }
             | Op::InstanceOf { val: a, ctor: b, .. }
@@ -1980,7 +1981,7 @@ impl Op {
             | Op::ModF(a, b)
             | Op::AddT(a, b)
             | Op::AddStrPure(a, b, _)
-            | Op::StrAppend(a, b)
+            | Op::StrAppend(a, b, _)
             | Op::StrictEqH(_, a, b)
             | Op::LooseEq { a, b, .. }
             | Op::InstanceOf { val: a, ctor: b, .. }
@@ -7223,6 +7224,10 @@ fn translate(
             };
             defs[dst as usize] = b.emit(op, Rep::F64);
         }
+        // ToNumeric of a number is the number, `-0` included.
+        Instr::AddInt { dst, a, imm: 0, upd: true } => {
+            defs[dst as usize] = b.f64(defs[a as usize], fs, defs);
+        }
         Instr::AddInt { dst, a, imm, .. } => {
             let x = b.f64(defs[a as usize], fs, defs);
             let y = b.konst(Op::ConstF64(imm as f64), Rep::F64);
@@ -8933,7 +8938,8 @@ fn translate(
             let x = b.tagged(defs[a as usize]);
             let y = b.tagged(defs[rhs as usize]);
             let s = fs.id(b, defs);
-            defs[dst as usize] = b.push_out(Op::StrAppend(x, y), Rep::Tagged, Some(s));
+            let site = crate::vm::append_site(f.heap.func_id, dst, a);
+            defs[dst as usize] = b.push_out(Op::StrAppend(x, y, site), Rep::Tagged, Some(s));
         }
         Instr::ToStr { dst, a } => {
             let s = fs.id(b, defs);

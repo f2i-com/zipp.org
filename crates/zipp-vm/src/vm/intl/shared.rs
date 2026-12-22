@@ -899,7 +899,16 @@ impl<'p> Vm<'p> {
         if iterable == Value::UNDEFINED {
             return Ok(vec![]);
         }
+        let base = self.host_result_roots.len();
+        let r = self.string_list_steps(iterable);
+        self.host_result_roots.truncate(base);
+        r
+    }
+
+    /// The steps of [`Self::string_list_from_iterable`], in its root scope.
+    fn string_list_steps(&mut self, iterable: Value) -> Result<Vec<String>, Thrown> {
         let iter = self.get_iterator(iterable)?;
+        self.push_host_root(iter);
         let next = if iter.is_heap()
             && matches!(
                 self.heap.get(iter.heap_index()),
@@ -927,6 +936,7 @@ impl<'p> Vm<'p> {
             }
             return Ok(out);
         };
+        self.push_host_root(next);
         let mut out: Vec<String> = vec![];
         let mut total_bytes = 0usize;
         let mut iterations = 0u64;
@@ -939,11 +949,9 @@ impl<'p> Vm<'p> {
                     "TypeError: iterator.next() returned a non-object",
                 ));
             }
-            let done = self.get_prop(res, "done")?;
-            if self.truthy(done) {
+            let Some(v) = self.iter_step_value(res)? else {
                 break;
-            }
-            let v = self.get_prop(res, "value")?;
+            };
             if !(v.is_heap() && self.heap.is_str_like(v.heap_index())) {
                 self.iterator_close_quiet(iter);
                 return Err(Thrown::from_static("TypeError: list elements must be strings"));

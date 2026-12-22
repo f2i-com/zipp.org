@@ -2409,11 +2409,13 @@ impl<'p> Vm<'p> {
             }
         }
         let adder_name = if pair { "set" } else { "add" };
+        // Held from here: a getter can answer for the adder, and a caller's
+        // new collection has no other root yet.
+        let _gc = self.gc_lock_guard();
         let adder = self.get_member(coll, adder_name, coll)?;
         if !self.is_callable(adder) {
             return Err(Thrown::join3("TypeError: ", &*adder_name, " is not a function"));
         }
-        let _gc = self.gc_lock_guard();
         let iter = self.get_iterator_object(iterable)?;
         macro_rules! close_and_throw {
             ($e:expr) => {{
@@ -2502,7 +2504,7 @@ impl<'p> Vm<'p> {
             }
             _ => {}
         }
-        let ret = self.get_prop(iter, "return")?;
+        let ret = self.get_prop_held(iter, "return")?;
         if ret.is_nullish() {
             return Ok(());
         }

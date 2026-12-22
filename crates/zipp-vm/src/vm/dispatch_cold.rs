@@ -165,7 +165,7 @@ impl<'p> Vm<'p> {
         let (val, done) = match self.iter_result_unwrap(res) {
             Some((val, done)) => (if self.truthy(done) { Value::UNDEFINED } else { val }, done),
             None => {
-                let done = self.get_prop(res, "done")?;
+                let done = self.get_prop_held(res, "done")?;
                 let val = if self.truthy(done) {
                     Value::UNDEFINED
                 } else {
@@ -209,23 +209,9 @@ impl<'p> Vm<'p> {
                 Some(super::async_runtime::GenStep::Raw(r)) => r,
                 None => Value::UNDEFINED,
             };
-            // `iter_result` builds `{value, done}` in that order
-            // and nothing else, so when the result is exactly
-            // that shape its slots can be read directly instead
-            // of through two full `get_prop`s. Verified against
-            // the map rather than assumed, because `yield*`
-            // returns the INNER result verbatim and that may be
-            // any user object.
-            if let Some((val, done)) = self.iter_result_unwrap(res) {
-                self.set(base, value_dst, val);
-                self.set(base, done_dst, done);
-                return Ok(());
-            }
-            let done = self.get_prop(res, "done")?;
-            let val = self.get_prop(res, "value")?;
-            self.set(base, value_dst, val);
-            self.set(base, done_dst, done);
-            return Ok(());
+            // `yield*` hands over the INNER result verbatim, which
+            // may be any user object.
+            return self.iter_step_result(base, res, value_dst, done_dst);
         }
         // A user iterator object (`@@iterator` already resolved by
         // GetIterator): pull the next result via `.next()`. Lazy:
@@ -2634,7 +2620,12 @@ impl<'p> Vm<'p> {
                     if let Some(step) = self.generator_delegate_step(iter_v, sent_v)? {
                         let (val, done_b, raw) = match step {
                             crate::vm::async_runtime::GenStep::Yield(y) => (y, false, false),
-                            crate::vm::async_runtime::GenStep::Raw(r) => (r, false, true),
+                            crate::vm::async_runtime::GenStep::Raw(r) => {
+                                match self.raw_step_complete(r)? {
+                                    Some(v) => (v, true, false),
+                                    None => (r, false, true),
+                                }
+                            }
                             crate::vm::async_runtime::GenStep::Done(v) => (v, true, false),
                         };
                         self.pending_yield_raw = raw;
@@ -4903,48 +4894,8 @@ impl<'p> Vm<'p> {
     /// Shared `Instr::NewMap` execution for interpreter dispatch and Tier C.
     pub(crate) fn exec_new_map(&mut self, src_val: Option<Value>) -> Result<Value, Thrown> {
         let m = Value::heap(self.heap.alloc_map_settled());
-        if let Some(sv) = src_val {
-            if !sv.is_nullish() {
-                let adder = self.get_member(m, "set", m)?;
-                if !self.is_callable(adder) {
-                    return Err(Thrown::from_static("TypeError: Map.prototype.set is not callable"));
-                }
-                let iter = self.get_iterator_object(sv)?;
-                let mut native_work = 0u64;
-                loop {
-                    let e = match self.iterator_step(iter)? {
-                        Some(v) => v,
-                        None => break,
-                    };
-                    native_work = native_work.saturating_add(1);
-                    if let Err(err) = self.preflight_native_iteration_work(native_work) {
-                        self.iterator_close_quiet(iter);
-                        return Err(err);
-                    }
-                    if !self.is_object_value(e) {
-                        self.iterator_close_quiet(iter);
-                        return Err(Thrown::from_static("TypeError: Map iterable entry is not an object"));
-                    }
-                    let k = match self.get_index(e, Value::int(0)) {
-                        Ok(k) => k,
-                        Err(err) => {
-                            self.iterator_close_quiet(iter);
-                            return Err(err);
-                        }
-                    };
-                    let v = match self.get_index(e, Value::int(1)) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            self.iterator_close_quiet(iter);
-                            return Err(err);
-                        }
-                    };
-                    if let Err(err) = self.call_value(adder, m, &[k, v]) {
-                        self.iterator_close_quiet(iter);
-                        return Err(err);
-                    }
-                }
-            }
+        if let Some(sv) = src_val.filter(|v| !v.is_nullish()) {
+            self.add_entries_via_adder(m, sv, true)?;
         }
         Ok(m)
     }
@@ -4952,30 +4903,8 @@ impl<'p> Vm<'p> {
     /// Shared `Instr::NewSet` execution for interpreter dispatch and Tier C.
     pub(crate) fn exec_new_set(&mut self, src_val: Option<Value>) -> Result<Value, Thrown> {
         let set_v = Value::heap(self.heap.alloc_set_settled());
-        if let Some(sv) = src_val {
-            if !sv.is_nullish() {
-                let adder = self.get_member(set_v, "add", set_v)?;
-                if !self.is_callable(adder) {
-                    return Err(Thrown::from_static("TypeError: Set.prototype.add is not callable"));
-                }
-                let iter = self.get_iterator_object(sv)?;
-                let mut native_work = 0u64;
-                loop {
-                    let e = match self.iterator_step(iter)? {
-                        Some(v) => v,
-                        None => break,
-                    };
-                    native_work = native_work.saturating_add(1);
-                    if let Err(err) = self.preflight_native_iteration_work(native_work) {
-                        self.iterator_close_quiet(iter);
-                        return Err(err);
-                    }
-                    if let Err(err) = self.call_value(adder, set_v, &[e]) {
-                        self.iterator_close_quiet(iter);
-                        return Err(err);
-                    }
-                }
-            }
+        if let Some(sv) = src_val.filter(|v| !v.is_nullish()) {
+            self.add_entries_via_adder(set_v, sv, false)?;
         }
         Ok(set_v)
     }
@@ -5160,6 +5089,8 @@ impl<'p> Vm<'p> {
         v: Value,
         mode: u8,
     ) -> Result<(), Thrown> {
+        // A setter, or a proxy among the global object's prototypes, can run.
+        self.forget_global_buffers();
         let strict = mode != 0;
         if mode == 2 && !self.strict_unresolvable_globals.is_empty() {
             if let Some(p) = self
@@ -6657,6 +6588,7 @@ impl<'p> Vm<'p> {
                     && !callee.is_async
                     && callee.rest_reg.is_none()
                     && callee.arguments_reg.is_none()
+                    && !self.jit.needs_live_frame(callee)
                     && callee.eval_sites.is_empty()
                     && callee.code.iter().all(|ci| match *ci {
                         Instr::LoadGlobal { idx, .. }

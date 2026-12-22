@@ -50,7 +50,7 @@ pub(crate) enum StoreOp {
     Sub { dst: u16, a: u16, b: u16 },
     Mul { dst: u16, a: u16, b: u16 },
     Div { dst: u16, a: u16, b: u16 },
-    AddInt { dst: u16, a: u16, imm: i32 },
+    AddInt { dst: u16, a: u16, imm: f64 },
     Bit { dst: u16, a: u16, b: u16, op: crate::bytecode::BitwiseOp },
 }
 
@@ -101,7 +101,9 @@ fn scan_eval_body(p: &crate::bytecode::FuncProto) -> Option<(StoreBody, Vec<(Str
             Instr::Sub { dst, a, b } => StoreOp::Sub { dst, a: read(a)?, b: read(b)? },
             Instr::Mul { dst, a, b } => StoreOp::Mul { dst, a: read(a)?, b: read(b)? },
             Instr::Div { dst, a, b } => StoreOp::Div { dst, a: read(a)?, b: read(b)? },
-            Instr::AddInt { dst, a, imm, .. } => StoreOp::AddInt { dst, a: read(a)?, imm },
+            Instr::AddInt { dst, a, imm, upd } => {
+                StoreOp::AddInt { dst, a: read(a)?, imm: crate::bytecode::add_int_f64(imm, upd) }
+            }
             Instr::Bitwise { dst, a, b, op } => StoreOp::Bit { dst, a: read(a)?, b: read(b)?, op },
             Instr::SetProp { obj: 0, name, val, .. } | Instr::DefineField { obj: 0, name, val } => {
                 let key = p.string_constants.get(name as usize)?;
@@ -186,7 +188,7 @@ fn eval_store_body(ops: &[StoreOp], regs: &mut [Value; EVAL_REGS]) -> bool {
                 if !x.is_number() {
                     return false;
                 }
-                regs[dst as usize] = Value::num(x.as_f64() + imm as f64);
+                regs[dst as usize] = Value::num(x.as_f64() + imm);
             }
             StoreOp::Bit { dst, a, b, op } => {
                 let (x, y) = (regs[a as usize], regs[b as usize]);
@@ -474,10 +476,19 @@ fn scan_compute_body(
 /// as one for an instance not yet made does.
 const NO_INSTANCE: u32 = u32::MAX;
 
-/// Sites [`Vm::note_new_site`] remembers. Direct-mapped: the sites a program
-/// compiles with are the ones running now.
+/// Sites [`Vm::note_new_site`] remembers, at first and at most. Direct-mapped,
+/// and doubled when two sites meet: a compile that finds another site in its
+/// place plans no lane.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 const NEW_SITES: usize = 64;
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+const NEW_SITES_MAX: usize = 4096;
+
+/// Where `key` lives in a table of `len` (a power of two) sites.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+fn new_site_at(key: u64, len: usize) -> usize {
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & (len - 1)
+}
 
 /// One remembered `new` site: `(func << 32) | ip`, the callee's bits and its
 /// slot's version.
@@ -500,7 +511,16 @@ impl<'p> Vm<'p> {
         if self.new_sites.is_empty() {
             self.new_sites = vec![(u64::MAX, 0, 0); NEW_SITES];
         }
-        let at = (key ^ (key >> 32)) as usize % NEW_SITES;
+        let mut at = new_site_at(key, self.new_sites.len());
+        while ![u64::MAX, key].contains(&self.new_sites[at].0) && self.new_sites.len() < NEW_SITES_MAX {
+            let len = 2 * self.new_sites.len();
+            let mut grown = vec![(u64::MAX, 0, 0); len];
+            for site in self.new_sites.iter().filter(|s| s.0 != u64::MAX) {
+                grown[new_site_at(site.0, len)] = *site;
+            }
+            self.new_sites = grown;
+            at = new_site_at(key, len);
+        }
         self.new_sites[at] = (key, cv.bits(), self.heap.version_of(cv.heap_index()));
     }
 
@@ -531,7 +551,7 @@ impl<'p> Vm<'p> {
             .collect();
         for (ip, argc) in sites {
             let key = ((func_id as u64) << 32) | ip as u64;
-            let (site, bits, ver) = self.new_sites[(key ^ (key >> 32)) as usize % NEW_SITES];
+            let (site, bits, ver) = self.new_sites[new_site_at(key, self.new_sites.len())];
             if site != key || self.heap.version_of(Value::from_bits(bits).heap_index()) != ver {
                 continue;
             }
@@ -599,7 +619,7 @@ impl<'p> Vm<'p> {
                     // The body is the callee's code prefix: a body index is
                     // the callee's ip, which keys the site table.
                     let key = ((fid as u64) << 32) | bi as u64;
-                    let (site, bits, ver) = self.new_sites[(key ^ (key >> 32)) as usize % NEW_SITES];
+                    let (site, bits, ver) = self.new_sites[new_site_at(key, self.new_sites.len())];
                     if site != key || self.heap.version_of(Value::from_bits(bits).heap_index()) != ver {
                         return None;
                     }

@@ -3514,6 +3514,11 @@ pub struct Vm<'p> {
     /// earlier value was rooted by that walk and is old now (an entry is
     /// only ever added). At most the map's own size.
     const_string_fresh: Vec<u32>,
+    /// The buffer each in-place append to a GLOBAL (`Vm::append_site`) built
+    /// and may go on growing. Emptied before any code runs that could read or
+    /// replace a global (`Vm::forget_global_buffers`), so it holds an entry or
+    /// two at most.
+    global_buffers: Vec<(u64, u32)>,
     /// The same entries by function and slot (every source-bounded function,
     /// `const_cache::CONST_DENSE_FUNCS` runtime ones), `UNDEFINED` where none:
     /// a loaded literal is two indexed reads instead of a hash probe, which
@@ -3554,12 +3559,6 @@ pub struct Vm<'p> {
     /// away, and the modules do not carry a hash table instantiated for this
     /// one map (1.5 KB of each).
     pub(crate) enum_key_cache: Vec<Option<Box<[Value]>>>,
-    /// Per-function result of the conservative in-place-string-op scan. A
-    /// function that can mutate a compiler-proved-unique string buffer must keep
-    /// receiving a fresh literal representation, so none of its literals enter
-    /// the shared cache.
-    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
-    const_string_cache_funcs: rustc_hash::FxHashMap<u32, u32>,
     /// Latched at VM construction so `ZIPP_NO_CONST_STRING_CACHE=1` is a
     /// same-binary ablation with no environment lookup in the dispatch loop.
     const_string_cache_enabled: bool,
@@ -6255,6 +6254,7 @@ pub(crate) use coerce::pad2_concat_stats;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) use coerce::pad2_concat_stats_enabled;
 pub(crate) use coerce::pad2_conditional_stats;
+pub(crate) use coerce::append_site;
 pub(crate) use coerce::SMALL_CONCAT_FLAT_UNITS;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) use coerce::{

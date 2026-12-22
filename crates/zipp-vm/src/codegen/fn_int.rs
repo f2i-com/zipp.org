@@ -87,10 +87,10 @@ pub(crate) fn reg_value_is_observable_after_def(
 ///
 /// `self_slot` is this function's own `name_global` (if it is a hoisted
 /// top-level function). When present, the SELF-CALL pattern is allowed:
-/// `LoadGlobal(self_slot) -> r` immediately followed by `Call{callee=r}`. That
+/// `LoadGlobal(self_slot) -> r`, the arguments, then `Call{callee=r}`. That
 /// lets a self-recursive integer function (fib) be compiled — the `LoadGlobal`
-/// of the own slot is a no-op marker (its value is only the call target, which
-/// the helper resolves), and the `Call` becomes a depth-guarded native recurse.
+/// of the own slot needs no code (`elided_self_callees`: its value is only the
+/// call target), and the `Call` becomes a depth-guarded native recurse.
 pub(crate) fn can_compile(proto: &FuncProto, self_slot: Option<u32>) -> bool {
     if proto.code.is_empty() || proto.reg_count == 0 || proto.param_count >= proto.reg_count {
         return false;
@@ -146,10 +146,10 @@ pub(crate) fn can_compile(proto: &FuncProto, self_slot: Option<u32>) -> bool {
             | Instr::JumpIfNotLe { .. }
             | Instr::Return { .. }
             | Instr::ReturnUndefined => {}
-            // `LoadGlobal(self_slot)` is allowed only as the immediately-
-            // preceding callee load of a self `Call` (checked at the Call).
+            // The function's own value: a self-call's callee (checked at the
+            // Call), or any other use of its name.
             Instr::LoadGlobal { idx, .. } if Some(*idx) == self_slot => {}
-            // A self-call: callee must be loaded from self_slot by the prior op.
+            // A self-call: callee must be loaded from self_slot.
             Instr::Call { callee, argc, .. } => {
                 // The native window copies only actual arguments. Missing
                 // formal slots in a reused high-water window would otherwise
@@ -648,6 +648,7 @@ pub(crate) fn compile_proto(
     {
         return None;
     }
+    let elided = elided_self_callees(&proto.code, self_slot)?;
     // If the callee (== self for our self-calls) returns its argument unchanged
     // for small inputs (`fib`: `n<2 ? n`), inline that base case at each call
     // site so leaf invocations skip the call + prologue/epilogue entirely.
@@ -671,9 +672,9 @@ pub(crate) fn compile_proto(
     // restriction — so without this a JIT'd function is an unbounded native
     // path. Charges land out of line, next to the epilogue.
     let blocks = crate::codegen::meter::block_map(meter, &proto.code, 0, n - 1);
-    let mut meter_stubs: Vec<(dynasmrt::DynamicLabel, usize)> = Vec::new();
-    // Whether any `emit_self_call` ran — i.e. whether this body baked in "the global
-    // `self_slot` still holds me". Recorded on the `JitFn` so `try_run_jit` re-checks.
+    let mut meter_stubs: Vec<(dynasmrt::DynamicLabel, Resume)> = Vec::new();
+    // Whether any `emit_self_call` ran, or the self-Value was stored — i.e. whether
+    // this body baked in "the global `self_slot` still holds me". Recorded on the `JitFn` so `try_run_jit` re-checks.
     let mut emitted_self_call = false;
 
     // ── prologue ── save callee-saved regs, stash the 3 inputs, reserve shadow.
@@ -699,11 +700,12 @@ pub(crate) fn compile_proto(
         // — guarantees a guard jumps to THIS op's bail, never a neighbour's
         // (which would resume the interpreter at the wrong ip: a silent bug).
         let bail = ops.new_dynamic_label();
+        let at = Resume { ip, elided: &elided, self_val_bits };
         if let Some((m, bl)) = blocks.as_ref() {
             if let Some(&len) = bl.get(&ip) {
                 let stub = ops.new_dynamic_label();
                 crate::codegen::meter::emit_charge(&mut ops, m, len, stub);
-                meter_stubs.push((stub, ip));
+                meter_stubs.push((stub, at));
             }
         }
         match *instr {
@@ -728,18 +730,18 @@ pub(crate) fn compile_proto(
                     ; jo => bail
                 );
                 box_eax(&mut ops, dst);
-                emit_bail(&mut ops, ip, bail);
+                emit_bail(&mut ops, at, bail);
             }
-            Instr::Add { dst, a, b } => int_binop(&mut ops, ip, bail, dst, a, b, BinOp::Add),
-            Instr::Sub { dst, a, b } => int_binop(&mut ops, ip, bail, dst, a, b, BinOp::Sub),
-            Instr::Mul { dst, a, b } => int_binop(&mut ops, ip, bail, dst, a, b, BinOp::Mul),
-            Instr::Mod { dst, a, b } => int_binop(&mut ops, ip, bail, dst, a, b, BinOp::Mod),
-            Instr::Lt { dst, a, b } => int_cmp(&mut ops, ip, bail, dst, a, b, Cmp::Lt),
-            Instr::Le { dst, a, b } => int_cmp(&mut ops, ip, bail, dst, a, b, Cmp::Le),
-            Instr::Gt { dst, a, b } => int_cmp(&mut ops, ip, bail, dst, a, b, Cmp::Gt),
-            Instr::Ge { dst, a, b } => int_cmp(&mut ops, ip, bail, dst, a, b, Cmp::Ge),
-            Instr::Eq { dst, a, b } => int_cmp(&mut ops, ip, bail, dst, a, b, Cmp::Eq),
-            Instr::Ne { dst, a, b } => int_cmp(&mut ops, ip, bail, dst, a, b, Cmp::Ne),
+            Instr::Add { dst, a, b } => int_binop(&mut ops, at, bail, dst, a, b, BinOp::Add),
+            Instr::Sub { dst, a, b } => int_binop(&mut ops, at, bail, dst, a, b, BinOp::Sub),
+            Instr::Mul { dst, a, b } => int_binop(&mut ops, at, bail, dst, a, b, BinOp::Mul),
+            Instr::Mod { dst, a, b } => int_binop(&mut ops, at, bail, dst, a, b, BinOp::Mod),
+            Instr::Lt { dst, a, b } => int_cmp(&mut ops, at, bail, dst, a, b, Cmp::Lt),
+            Instr::Le { dst, a, b } => int_cmp(&mut ops, at, bail, dst, a, b, Cmp::Le),
+            Instr::Gt { dst, a, b } => int_cmp(&mut ops, at, bail, dst, a, b, Cmp::Gt),
+            Instr::Ge { dst, a, b } => int_cmp(&mut ops, at, bail, dst, a, b, Cmp::Ge),
+            Instr::Eq { dst, a, b } => int_cmp(&mut ops, at, bail, dst, a, b, Cmp::Eq),
+            Instr::Ne { dst, a, b } => int_cmp(&mut ops, at, bail, dst, a, b, Cmp::Ne),
             Instr::Jump { target } => {
                 dynasm!(ops ; jmp => labels[target as usize]);
             }
@@ -753,7 +755,7 @@ pub(crate) fn compile_proto(
                     ; test eax, eax
                     ; jz => labels[target as usize]
                 );
-                emit_bail(&mut ops, ip, bail);
+                emit_bail(&mut ops, at, bail);
             }
             Instr::JumpIfTrue { cond, target } => {
                 guard_int_or_bool(&mut ops, cond, bail);
@@ -762,22 +764,31 @@ pub(crate) fn compile_proto(
                     ; test eax, eax
                     ; jnz => labels[target as usize]
                 );
-                emit_bail(&mut ops, ip, bail);
+                emit_bail(&mut ops, at, bail);
             }
             Instr::JumpIfNotLt { a, b, target } => {
-                jump_if_not_cmp(&mut ops, ip, bail, a, b, Cmp::Lt, labels[target as usize]);
+                jump_if_not_cmp(&mut ops, at, bail, a, b, Cmp::Lt, labels[target as usize]);
             }
             Instr::JumpIfNotLe { a, b, target } => {
-                jump_if_not_cmp(&mut ops, ip, bail, a, b, Cmp::Le, labels[target as usize]);
+                jump_if_not_cmp(&mut ops, at, bail, a, b, Cmp::Le, labels[target as usize]);
             }
-            Instr::LoadGlobal { .. } => {
-                // `LoadGlobal(self_slot)` (can_compile gated) — only ever the
-                // callee load of a self-`Call`. The native fast path calls the
-                // entry DIRECTLY and never reads this register, so materialising
-                // the self-Value here is dead work on every call (2 instr × ~96M
-                // for fib(37)). SKIP it; `emit_self_call` lazily writes the callee
-                // register on its cold (interpreter-bound) paths, where the
-                // interpreter resume actually reads it. No-op here.
+            Instr::LoadGlobal { dst, .. } => {
+                // `LoadGlobal(self_slot)` (can_compile gated), nearly always
+                // the callee load of a self-`Call`. The native fast path calls
+                // the entry DIRECTLY and never reads that register, so
+                // materialising the self-Value here is dead work on every call
+                // (2 instr × ~96M for fib(37)). SKIP it; every exit to the
+                // interpreter before the call is done writes the register, cold
+                // (`emit_resume`, and `emit_self_call` for its own), where the
+                // interpreter reads it. Any other use of the function's own
+                // name (`return f`, `f === x`) gets the value.
+                if !elided.iter().any(|e| e.load_ip == ip) {
+                    emitted_self_call = true;
+                    dynasm!(ops
+                        ; mov rax, QWORD self_val_bits as i64
+                        ; mov [rbx + dreg(dst)], rax
+                    );
+                }
             }
             Instr::Call {
                 dst,
@@ -790,7 +801,8 @@ pub(crate) fn compile_proto(
                 // with an inline depth guard — no Rust trampoline. Cold paths
                 // (depth limit, or the callee bailed mid-body) route to the Rust
                 // helper / interpreter, which read `regs[callee]` — so they
-                // restore it from `self_val_bits` first (the skipped LoadGlobal).
+                // restore it from `self_val_bits` first (the skipped LoadGlobal),
+                // and `emit_resume` those of the calls this one is an argument of.
                 //
                 // BASE-CASE INLINING: when the callee returns its argument
                 // unchanged for small inputs (`base_case`), test the guard here
@@ -824,7 +836,7 @@ pub(crate) fn compile_proto(
                         emitted_self_call = true;
                         emit_self_call(
                             &mut ops,
-                            ip,
+                            at,
                             bail,
                             self_entry,
                             self_func_id,
@@ -834,7 +846,6 @@ pub(crate) fn compile_proto(
                             arg_base,
                             argc,
                             proto.reg_count,
-                            self_val_bits,
                         );
                         dynasm!(ops
                             ; jmp => after
@@ -848,7 +859,7 @@ pub(crate) fn compile_proto(
                         emitted_self_call = true;
                         emit_self_call(
                             &mut ops,
-                            ip,
+                            at,
                             bail,
                             self_entry,
                             self_func_id,
@@ -858,7 +869,6 @@ pub(crate) fn compile_proto(
                             arg_base,
                             argc,
                             proto.reg_count,
-                            self_val_bits,
                         );
                     }
                 }
@@ -892,13 +902,10 @@ pub(crate) fn compile_proto(
     // ── metering exits ── out of line so the hot path is just `sub` + a
     // not-taken `jle`. Resuming at this ip is exactly an ordinary guard bail:
     // the interpreter re-runs the block, charging it as it goes.
-    for (stub, ip) in meter_stubs {
-        dynasm!(ops
-            ; => stub
-            ; mov DWORD [rsi], ip as i32
-            ; xor rax, rax
-            ; jmp => epilogue
-        );
+    for (stub, at) in meter_stubs {
+        dynasm!(ops ; => stub);
+        emit_resume(&mut ops, at);
+        dynasm!(ops ; jmp => epilogue);
     }
 
     // ── epilogue ── undo the prologue and return (rax already holds the result
@@ -955,21 +962,88 @@ pub(crate) fn dreg(r: u16) -> i32 {
     (r as i32) * 8
 }
 
+/// A callee load (`LoadGlobal(self_slot)`) Tier A emits no code for: between
+/// `load_ip` and the self-call at `call_ip`, register `reg` still holds what it
+/// held before.
+struct ElidedCallee {
+    load_ip: usize,
+    call_ip: usize,
+    reg: u16,
+}
+
+/// An instruction the interpreter resumes at: it reads the callee registers of
+/// the self-calls whose arguments that instruction is part of.
+#[derive(Clone, Copy)]
+pub(crate) struct Resume<'a> {
+    ip: usize,
+    elided: &'a [ElidedCallee],
+    pub(crate) self_val_bits: u64,
+}
+
+/// The callee loads that need no code: read by their self-call and by nothing
+/// else. `None` when a self-call can be reached without passing its load, so
+/// its callee register need not hold this function at all.
+fn elided_self_callees(code: &[Instr], self_slot: Option<u32>) -> Option<Vec<ElidedCallee>> {
+    let mut elided = Vec::new();
+    for (call_ip, instr) in code.iter().enumerate() {
+        let Instr::Call { callee: reg, arg_base, argc, .. } = *instr else {
+            continue;
+        };
+        let load_ip = (0..call_ip).rev().find(|&j| writes_reg(&code[j]) == Some(reg))?;
+        if !matches!(code[load_ip], Instr::LoadGlobal { idx, .. } if Some(idx) == self_slot) {
+            return None;
+        }
+        // The arguments' code is entered at its top and left at the call.
+        let inside = |ip: usize| ip > load_ip && ip <= call_ip;
+        for (ip, instr) in code.iter().enumerate() {
+            if let Some(target) = bytecode_control_target(instr) {
+                if inside(target as usize) != (inside(ip) && ip != call_ip) {
+                    return None;
+                }
+            }
+        }
+        let is_arg = reg >= arg_base && (reg as u32) < arg_base as u32 + argc as u32;
+        if !is_arg && !reg_value_is_observable_after_def(code, reg, load_ip, &[call_ip]) {
+            elided.push(ElidedCallee { load_ip, call_ip, reg });
+        }
+    }
+    Some(elided)
+}
+
+/// Leave the frame as the interpreter needs it to resume at `at`, and say so
+/// (`[rsi]` = bail_ip, rax = 0).
+fn emit_resume(ops: &mut crate::codegen::X64Asm, at: Resume) {
+    // `f(f(n) + 1)`: the outer callee's load is behind, its call ahead.
+    let mut loaded = false;
+    for e in at.elided.iter().filter(|e| e.load_ip < at.ip && at.ip < e.call_ip) {
+        if !loaded {
+            dynasm!(ops ; mov rax, QWORD at.self_val_bits as i64);
+            loaded = true;
+        }
+        dynasm!(ops ; mov [rbx + dreg(e.reg)], rax);
+    }
+    dynasm!(ops
+        ; mov DWORD [rsi], at.ip as i32
+        ; xor rax, rax
+    );
+}
+
 /// Emit this op's bail block at `bail`: the success path skips it; the block
-/// records `ip` into `[rsi]` (bail_ip), then performs the FULL epilogue
+/// records the resume point (`emit_resume`), then performs the FULL epilogue
 /// (restore stack + callee-saved regs) and returns — a bare `ret` would leave
 /// the prologue's pushes/`sub rsp` on the stack and corrupt the caller.
 pub(crate) fn emit_bail(
     ops: &mut crate::codegen::X64Asm,
-    ip: usize,
+    at: Resume,
     bail: dynasmrt::DynamicLabel,
 ) {
     let done = ops.new_dynamic_label();
     dynasm!(ops
         ; jmp => done            // success path skips the bail block
         ; => bail
-        ; mov DWORD [rsi], ip as i32
-        ; xor rax, rax
+    );
+    emit_resume(ops, at);
+    dynasm!(ops
         ; add rsp, 48
         ; pop rdi
         ; pop rsi
@@ -1021,7 +1095,7 @@ pub(crate) fn box_eax(ops: &mut crate::codegen::X64Asm, dst: u16) {
 
 pub(crate) fn int_binop(
     ops: &mut crate::codegen::X64Asm,
-    ip: usize,
+    at: Resume,
     bail: dynasmrt::DynamicLabel,
     dst: u16,
     a: u16,
@@ -1076,13 +1150,13 @@ pub(crate) fn int_binop(
         ),
     }
     box_eax(ops, dst);
-    emit_bail(ops, ip, bail);
+    emit_bail(ops, at, bail);
 }
 
 /// `regs[dst] = (regs[a] <cmp> regs[b]) as Bool`. Guards both Int; bails else.
 pub(crate) fn int_cmp(
     ops: &mut crate::codegen::X64Asm,
-    ip: usize,
+    at: Resume,
     bail: dynasmrt::DynamicLabel,
     dst: u16,
     a: u16,
@@ -1111,13 +1185,13 @@ pub(crate) fn int_cmp(
         ; or rax, r8
         ; mov [rbx + dreg(dst)], rax
     );
-    emit_bail(ops, ip, bail);
+    emit_bail(ops, at, bail);
 }
 
 /// Fused `if !(regs[a] <cmp> regs[b]) goto target`. Guards both Int; bails else.
 pub(crate) fn jump_if_not_cmp(
     ops: &mut crate::codegen::X64Asm,
-    ip: usize,
+    at: Resume,
     bail: dynasmrt::DynamicLabel,
     a: u16,
     b: u16,
@@ -1137,7 +1211,7 @@ pub(crate) fn jump_if_not_cmp(
         Cmp::Le => dynasm!(ops ; jg => target),  // !(a<=b) ⇔ a>b
         _ => {}
     }
-    emit_bail(ops, ip, bail);
+    emit_bail(ops, at, bail);
 }
 
 #[cfg(test)]

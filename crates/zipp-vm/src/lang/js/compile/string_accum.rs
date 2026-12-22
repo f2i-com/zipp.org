@@ -809,8 +809,8 @@ fn rewrite_local_accumulators(f: &mut FuncProto, back_edges: &[(usize, usize)]) 
 /// accumulator is never aliased. Numeric accumulators (`sum += x`) keep `Add` and
 /// stay on the faster integer region. `is_top_level` is true for the script body.
 fn rewrite_global_accumulators(f: &mut FuncProto, is_top_level: bool, back_edges: &[(usize, usize)]) {
-    // (ip, in_place)
-    let mut rewrites: Vec<(usize, bool)> = Vec::new();
+    // (ip, the global store's ip when the append may grow the buffer in place)
+    let mut rewrites: Vec<(usize, Option<usize>)> = Vec::new();
     for &(start, j) in back_edges {
         for k in start..=j {
             let (dst, a) = match f.code[k] {
@@ -859,27 +859,44 @@ fn rewrite_global_accumulators(f: &mut FuncProto, is_top_level: bool, back_edges
                 a,
                 dst,
             );
-            rewrites.push((k, in_place));
+            rewrites.push((k, in_place.then_some(store_ip)));
         }
     }
     for (k, in_place) in rewrites {
+        // The proof covers this function's code; what other functions do with
+        // the global (a call before the loop, a `valueOf` inside it) is
+        // settled at run time, where an append grows only the buffer the same
+        // append built (`Vm::str_append_global`). A result register of its
+        // own names the append, and `dst != a` marks it as a global's.
+        // (Two back edges can propose one append; its first rewrite stands.)
+        let fresh = matches!(f.code[k], Instr::Add { .. } | Instr::AddRightPair { in_place: false, .. });
+        let own = in_place.filter(|_| fresh).and_then(|store_ip| {
+            let dst = f.reg_count;
+            f.reg_count = dst.checked_add(1).filter(|&n| n < crate::bytecode::NO_REG)?;
+            match &mut f.code[store_ip] {
+                Instr::StoreGlobal { src, .. }
+                | Instr::StoreGlobalStrict { src, .. }
+                | Instr::StoreGlobalResolved { src, .. } => *src = dst,
+                _ => unreachable!("the accumulator's store"),
+            }
+            Some(dst)
+        });
         match f.code[k] {
             Instr::Add { dst, a, b } => {
-                f.code[k] = if in_place {
-                    Instr::StrAppendInPlace { dst, a, b }
-                } else {
-                    Instr::StrConcat { dst, a, b }
+                f.code[k] = match own {
+                    Some(dst) => Instr::StrAppendInPlace { dst, a, b },
+                    None => Instr::StrConcat { dst, a, b },
                 };
             }
             Instr::AddRightPair {
-                dst,
                 a,
                 b,
                 c,
                 in_place: false,
-            } if in_place => {
+                ..
+            } if own.is_some() => {
                 f.code[k] = Instr::AddRightPair {
-                    dst,
+                    dst: own.unwrap_or(a),
                     a,
                     b,
                     c,

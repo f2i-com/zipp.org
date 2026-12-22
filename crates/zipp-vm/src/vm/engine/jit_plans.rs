@@ -4103,7 +4103,7 @@ impl<'p> Vm<'p> {
             || callee.is_async
             || callee.rest_reg.is_some()
             || callee.arguments_reg.is_some()
-            || crate::codegen::proto_reads_legacy_fn_props(callee)
+            || self.jit.needs_live_frame(callee)
             || (crate::codegen::handler_callee_skip_enabled()
                 && crate::codegen::proto_has_handler_ops(callee)
                 && !(self.jit.cross_lazy_ff(fid)
@@ -4454,7 +4454,7 @@ impl<'p> Vm<'p> {
                 || (callee.rest_reg.is_some()
                     && !crate::codegen::tierc_rest_enabled())
                 || callee.arguments_reg.is_some()
-            || crate::codegen::proto_reads_legacy_fn_props(callee)
+            || self.jit.needs_live_frame(callee)
                 // B213: handler-op bodies never received a cross entry, so a
                 // specialized attempt would decline on every call and the
                 // pend below would never resolve — take the framed path.
@@ -4749,7 +4749,7 @@ impl<'p> Vm<'p> {
                         || callee.is_async
                         || callee.rest_reg.is_some()
                         || callee.arguments_reg.is_some()
-            || crate::codegen::proto_reads_legacy_fn_props(callee)
+            || self.jit.needs_live_frame(callee)
                         || usize::from(callee.param_count) != usize::from(argc)
                         // B213: see the call arm — no entry can ever exist.
                         || (crate::codegen::handler_callee_skip_enabled()

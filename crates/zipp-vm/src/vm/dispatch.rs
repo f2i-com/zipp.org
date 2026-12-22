@@ -1332,7 +1332,7 @@ impl<'p> Vm<'p> {
                         let bv = self.get(base, b);
                         let cv = self.get(base, c);
                         let r = if in_place {
-                            self.add_values_right_pair_inplace(av, bv, cv)?
+                            self.append_right_pair_at(av, bv, cv, append_site(func_id, dst, a))?
                         } else {
                             self.add_values_right_pair(av, bv, cv)?
                         };
@@ -1369,7 +1369,7 @@ impl<'p> Vm<'p> {
                         // `None`: the appended value needs real ToPrimitive
                         // (user hooks / a Symbol's TypeError) — run the full
                         // generic `+`, exactly as the unfused op would.
-                        let r = match self.str_append_inplace(av, bv) {
+                        let r = match self.str_append_at(av, bv, append_site(func_id, dst, a)) {
                             Some(r) => r,
                             None => self.add_values(av, bv)?,
                         };
@@ -1831,7 +1831,7 @@ impl<'p> Vm<'p> {
                                 None => Value::num(va.as_int() as f64 + imm as f64),
                             }
                         } else if va.is_double() {
-                            Value::num(va.as_f64() + imm as f64)
+                            Value::num(va.as_f64() + crate::bytecode::add_int_f64(imm, upd))
                         } else {
                             // A small (immediate) BigInt under `upd` whose sum
                             // is one too: the counter of a Python `for` over
@@ -1863,7 +1863,7 @@ impl<'p> Vm<'p> {
                                     return Err(Thrown::from_static(crate::vm::bigint::BIGINT_MIX_ERR));
                                 }
                             } else {
-                                Value::num(self.to_number(p)? + imm as f64)
+                                Value::num(self.to_number(p)? + crate::bytecode::add_int_f64(imm, upd))
                             }
                         };
                         self.set(base, dst, r);
@@ -5148,7 +5148,9 @@ impl<'p> Vm<'p> {
     /// compiled producer and a compiled reader is equal bits rather than a
     /// byte compare in `jit_strict_eq`. A fresh string otherwise, as before.
     /// Rooted for the VM's life in `jit_const_strings` either way (compiled
-    /// code isn't traced by the GC).
+    /// code isn't traced by the GC), and frozen either way: every run of that
+    /// code loads this one string, so `let out = "seed"; … out += x` must
+    /// start a buffer of its own rather than grow it.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) fn jit_const_str_bits(&mut self, func_id: u32, idx: u32) -> u64 {
         let v = if jit_shared_const_strs_enabled() {
@@ -5157,6 +5159,9 @@ impl<'p> Vm<'p> {
             let c = self.func(func_id as usize).constants[idx as usize];
             self.resolve_const(func_id, c)
         };
+        if v.is_heap() {
+            self.heap.freeze_shared_str(v.heap_index());
+        }
         self.jit_const_strings.push(v); // GC root
         v.bits()
     }
@@ -5890,7 +5895,7 @@ impl<'p> Vm<'p> {
             });
         }
         if va.is_double() {
-            return Ok(Value::num(va.as_f64() + imm as f64));
+            return Ok(Value::num(va.as_f64() + crate::bytecode::add_int_f64(imm, upd)));
         }
         #[cfg(feature = "python")]
         if upd {
@@ -5919,7 +5924,7 @@ impl<'p> Vm<'p> {
                 Err(Thrown::from_static(crate::vm::bigint::BIGINT_MIX_ERR))
             }
         } else {
-            Ok(Value::num(self.to_number(p)? + imm as f64))
+            Ok(Value::num(self.to_number(p)? + crate::bytecode::add_int_f64(imm, upd)))
         }
     }
 
@@ -7891,6 +7896,8 @@ impl<'p> Vm<'p> {
     }
 
     pub(crate) fn load_global_slow(&mut self, idx: u32, func_id: u32) -> Result<Value, Thrown> {
+        // A getter, or a proxy among the global object's prototypes, can run.
+        self.forget_global_buffers();
         let v = self.globals[idx as usize];
         if v.is_uninitialized() {
             // Referenced but never declared â†’ ReferenceError. The

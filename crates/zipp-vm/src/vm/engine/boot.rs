@@ -477,6 +477,7 @@ impl<'p> Vm<'p> {
             dynamic_ic_bytes: 0,
             const_string_cache: rustc_hash::FxHashMap::default(),
             const_string_fresh: Vec::new(),
+            global_buffers: Vec::new(),
             const_string_dense: Vec::new(),
             const_string_texts: rustc_hash::FxHashMap::default(),
             key_str_cache: rustc_hash::FxHashMap::default(),
@@ -488,7 +489,6 @@ impl<'p> Vm<'p> {
                 .map(|_| std::cell::Cell::new(crate::vm::props::TrapFront::EMPTY))
                 .collect(),
             enum_key_cache: Vec::new(),
-            const_string_cache_funcs: rustc_hash::FxHashMap::default(),
             const_string_cache_enabled: crate::env_var_os("ZIPP_NO_CONST_STRING_CACHE").is_none(),
             #[cfg(not(target_arch = "wasm32"))]
             builtin_stats_enabled: crate::vm::builtins::builtin_stats_enabled_for_vm(),

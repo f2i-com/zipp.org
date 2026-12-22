@@ -115,6 +115,17 @@ pub(crate) const JIT_CALL_DEPTH_OFFSET: usize = core::mem::offset_of!(Vm<'static
 pub(crate) const JIT_D3_TAIL_BUDGET_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, d3_tail_budget);
+/// The hops one chain of pure-D3 tail calls gets. A chain that runs out starts
+/// over a frame at a time (`Em::d3_ran_out`), so it is all the field holds: far
+/// past the depth other engines throw at, and a few milliseconds of a runaway
+/// chain at most.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const D3_TAIL_HOPS: u16 = u16::MAX;
+/// A chain of tail calls this long that a transient deopt ends has run out as
+/// well: one that allocates at each hop takes a whole batch of the ready pool
+/// (`READY_BATCH_MAX`) and never gets further on the next.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const D3_TAIL_HOPS_LONG: u16 = 120;
 /// `1` when the last D3 deopt was permanent/tainting, `0` when transient
 /// (`JitHotTables::d3_last_deopt_tainted`).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -625,6 +636,10 @@ pub(crate) const JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET: usize = core::mem::offset_of
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_D3_PARTIAL_STREAK_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, d3_partial_streak);
+/// Direct-mapped 256-slot counts of D3 descents that ran out (`Jit::d3_ran_out`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_D3_RAN_OUT_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, d3_ran_out);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_GLOBAL_THIS_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, global_this_bits);

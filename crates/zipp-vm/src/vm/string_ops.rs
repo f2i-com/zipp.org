@@ -234,6 +234,39 @@ impl<'p> Vm<'p> {
         ))
     }
 
+    /// `String.raw`'s join: ToString(raw[i]) interleaved with ToString of the
+    /// substitutions, `args[1..]`. The caller roots `raw`, which a `raw`
+    /// getter may have made for this call.
+    pub(crate) fn string_raw_join(&mut self, raw: Value, args: &[Value]) -> Result<Value, Thrown> {
+        let len_v = self.get_prop(raw, "length")?;
+        let n = self.to_number_strict(len_v)?;
+        let raw_len = if n.is_finite() && n > 0.0 {
+            n as usize
+        } else {
+            0
+        };
+        self.preflight_native_iteration_work(raw_len as u64)?;
+        let subs = args.get(1..).unwrap_or(&[]);
+        // Every segment and substitution is appended EXACTLY: the lossy
+        // `String` form turned a lone surrogate in a raw segment or a
+        // substitution into U+FFFD, so `String.raw` could not round-trip
+        // text the template literal itself holds. The parts join as `+`
+        // joins them: a high half ending one part pairs with a low half
+        // starting the next.
+        let mut out: Vec<u8> = Vec::new();
+        for i in 0..raw_len {
+            let seg = self.get_index(raw, Value::num(i as f64))?;
+            self.append_guest_tostring(&mut out, seg)?;
+            if i + 1 == raw_len {
+                break;
+            }
+            if let Some(sub) = subs.get(i) {
+                self.append_guest_tostring(&mut out, *sub)?;
+            }
+        }
+        Ok(self.alloc_wtf8(out))
+    }
+
     /// The value-form (`.call`/`.apply`) entry for the String.prototype methods that
     /// consult an argument's well-known Symbol method: replace/replaceAll/split/
     /// match/search/matchAll. Per spec these do RequireObjectCoercible(this) and
@@ -319,9 +352,13 @@ impl<'p> Vm<'p> {
             self.alloc_str(s).heap_index()
         };
         if !self.is_object_value(arg0) {
-            return Ok(self
-                .string_method(s_idx, name, args)?
-                .unwrap_or(Value::UNDEFINED));
+            // `split`'s limit and a replacement can be objects, or a function
+            // to call, and nothing else holds a receiver's fresh string.
+            return self.with_host_roots(&[Value::heap(s_idx)], |vm| {
+                Ok(vm
+                    .string_method(s_idx, name, args)?
+                    .unwrap_or(Value::UNDEFINED))
+            });
         }
         // An OBJECT argument has had its one Get of the @@-method (and, for
         // replaceAll/matchAll, its IsRegExp). The default algorithm's next use

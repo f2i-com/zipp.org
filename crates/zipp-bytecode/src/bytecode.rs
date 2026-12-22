@@ -90,6 +90,19 @@ pub const ITER_PROBE: u32 = 0x8000;
 /// admission cap (`OBJECT_FINALIZE_MAX_FIELDS` is defined from this) share one
 /// number, so no valid program can exceed the staging buffer.
 pub const FINALIZE_STAGE_SLOTS: usize = 16;
+
+/// The double [`Instr::AddInt`] adds to a double operand: its immediate, or
+/// `-0.0` for the ToNumeric form (`x + -0.0` is `x` for every `x`, `-0`
+/// included).
+#[inline(always)]
+pub fn add_int_f64(imm: i32, upd: bool) -> f64 {
+    if imm == 0 && upd {
+        -0.0
+    } else {
+        imm as f64
+    }
+}
+
 #[cfg_attr(feature = "wasm-lite", repr(u16))]
 /// One bytecode instruction. Kept as a fieldful enum (not packed bytes) for v1:
 /// the dispatch cost of a wide enum is negligible next to correctness clarity,
@@ -307,8 +320,10 @@ pub enum Instr {
     /// an UpdateExpression (`++`/`--`, upd=true) is ToNumeric and keeps a
     /// BigInt operand a BigInt (`n++` adds 1n), while the binary `x ± lit`
     /// fast path (upd=false) must throw the spec's mixing TypeError for a
-    /// BigInt operand (`1n - 1` throws). Identical for Number operands (the
-    /// JIT, which only handles numbers, ignores the flag).
+    /// BigInt operand (`1n - 1` throws). Number operands give the same sum
+    /// either way, but for one case: `imm: 0, upd: true` is ToNumeric, the
+    /// value of a postfix `x++`, and keeps a `-0` that `x + 0` turns into
+    /// `+0`. [`add_int_f64`] is the double to add.
     AddInt {
         dst: Reg,
         a: Reg,
@@ -369,9 +384,12 @@ pub enum Instr {
     /// `dst = a + b`, computed by appending `b`'s string form into `a`'s buffer
     /// IN PLACE when `a` is a uniquely-owned mutable string (else a fresh string).
     /// Emitted by the compile pass ONLY for a string accumulator it has PROVEN
-    /// linear — `a` (a global) is built solely by this loop, never aliased during
-    /// the build (no other read/store, no calls/heap ops in the loop, loop not
-    /// nested, top-level so it runs once). Under that proof the in-place mutation
+    /// linear: a local (`dst == a`) that only this loop's appends touch, or a
+    /// global of the top-level code (`dst != a`) that this function's code
+    /// reads and stores nowhere else during the build (no calls/heap ops in the
+    /// loop, loop not nested). Other functions can still read or store the
+    /// global, so there the VM also requires the buffer to be the one this same
+    /// append built (`Vm::str_append_at`). Under that proof the in-place mutation
     /// is unobservable, turning a 1M-element `s += …` build from ~1M rope-node
     /// allocations into amortized buffer growth. Unlike `StrConcat`/`Add`, this is
     /// NOT semantics-preserving in general (it mutates) — correct ONLY under the

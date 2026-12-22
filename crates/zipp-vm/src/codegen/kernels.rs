@@ -328,9 +328,9 @@ pub(crate) fn emit_kernel_arith(
             dynasm!(ops ; mov rax, [rbx + dreg(src)] ; mov [rbx + dreg(dst)], rax);
             Some(KBody::Plain)
         }
-        Instr::AddInt { dst, a, imm, .. } => {
+        Instr::AddInt { dst, a, imm, upd } => {
             load_num_xmm(ops, a, 0, bail);
-            dynasm!(ops ; mov eax, imm ; cvtsi2sd xmm1, eax ; addsd xmm0, xmm1);
+            emit_add_int_f64(ops, imm, upd);
             store_xmm(ops, dst);
             Some(KBody::Plain)
         }

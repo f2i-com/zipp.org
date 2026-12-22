@@ -894,7 +894,12 @@ impl<'p> Vm<'p> {
                 Value::UNDEFINED
             }
         });
-        self.call_value(script, this, &[])
+        // A cached program runs the same appends again, on whatever the
+        // globals hold by now.
+        self.forget_global_buffers();
+        let r = self.call_value(script, this, &[]);
+        self.forget_global_buffers();
+        r
     }
 
     /// Install a compiled eval/module program and run its top-level body, returning

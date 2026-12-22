@@ -88,6 +88,25 @@ impl<'p> Vm<'p> {
                 options
             }
         };
+        // A primitive options argument's wrapper is held by nothing else, and
+        // its options can be getters on the wrapper's prototype.
+        self.with_host_roots(&[options], |vm| {
+            vm.make_intl_service(kind, requested, options, dtf_mode)
+        })
+    }
+
+    /// The rest of Initialize<Service>: read the options, then build the
+    /// service object. No string goes into the resolved map before the last
+    /// option is read: an option's getter or conversion may run a collection,
+    /// and nothing roots the map.
+    fn make_intl_service(
+        &mut self,
+        kind: u8,
+        requested: Vec<String>,
+        options: Value,
+        dtf_mode: DtfDefaults,
+    ) -> Result<Value, Thrown> {
+        use native::*;
         // Step 3. `localeMatcher` is read (and range-checked) first by every
         // service, and is deliberately NOT reflected in resolvedOptions.
         // InitializeCollator is the one exception: it reads `usage` first,
@@ -108,9 +127,8 @@ impl<'p> Vm<'p> {
         } else {
             lookup_matcher(&requested)
         };
-        let loc = self.alloc_str(locale.clone());
         let mut r = ObjMap::new();
-        r.set("locale", loc);
+        r.set("locale", Value::UNDEFINED);
         // The `-u-` keywords ResolveLocale kept, filled in by each service for
         // its own [[RelevantExtensionKeys]] and written back over "locale" below.
         let mut ext_used: Vec<(&str, String)> = vec![];
@@ -675,9 +693,9 @@ impl<'p> Vm<'p> {
                     "conjunction",
                     &["conjunction", "disjunction", "unit"],
                 )?;
+                let st = self.opt_string(options, "style", "long", &["long", "short", "narrow"])?;
                 let tv = self.alloc_str(t);
                 r.set("type", tv);
-                let st = self.opt_string(options, "style", "long", &["long", "short", "narrow"])?;
                 let sv = self.alloc_str(st);
                 r.set("style", sv);
             }
@@ -693,9 +711,9 @@ impl<'p> Vm<'p> {
                     }
                 }
                 let st = self.opt_string(options, "style", "long", &["long", "short", "narrow"])?;
+                let nm = self.opt_string(options, "numeric", "always", &["always", "auto"])?;
                 let sv = self.alloc_str(st);
                 r.set("style", sv);
-                let nm = self.opt_string(options, "numeric", "always", &["always", "auto"])?;
                 let nmv = self.alloc_str(nm);
                 r.set("numeric", nmv);
                 let (nsr, keep) = resolve_ext_key(

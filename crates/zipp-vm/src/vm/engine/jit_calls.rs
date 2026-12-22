@@ -404,6 +404,13 @@ impl<'p> Vm<'p> {
         if self.func(func_id as usize).lexical_this {
             return crate::codegen::SELF_CALL_DEOPT;
         }
+        // The callee left because its own recursion threw: this activation
+        // threw with it (such a body has no handler). Running it again here
+        // made each native level of a runaway recursion fill the frame stack
+        // once more.
+        if self.pending_throw.is_some() {
+            return crate::codegen::SELF_CALL_DEOPT;
+        }
         let proto = self.func(func_id as usize);
         let reg_count = (proto.reg_count as usize).max(1);
         let params = proto.param_count as usize;

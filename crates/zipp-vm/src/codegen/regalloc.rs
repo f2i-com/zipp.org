@@ -5294,11 +5294,16 @@ pub(crate) fn compile_region_regalloc(
                     ; => m_done
                 );
             }
-            Instr::AddInt { dst, a, imm, .. } => {
+            Instr::AddInt { dst, a, imm, upd } => {
                 let d = xh(&plan, dst);
                 let ax = xh(&plan, a);
                 let skip_copy = d == ax || copy_is_noop(lc, d, ax);
-                if let Some(&ch) = plan.addint_imm_home.get(&imm) {
+                if imm == 0 && upd {
+                    // ToNumeric of a number: the number, `-0` included.
+                    if !skip_copy {
+                        dynasm!(ops ; movaps Rx(d), Rx(ax));
+                    }
+                } else if let Some(&ch) = plan.addint_imm_home.get(&imm) {
                     // The immediate sits (as f64) in a prologue-filled const home.
                     if !skip_copy {
                         dynasm!(ops ; movaps Rx(d), Rx(ax));

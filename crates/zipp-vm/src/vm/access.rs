@@ -88,6 +88,20 @@ enum ProtoSet {
     NonWritable,
 }
 
+impl ProtoSet {
+    /// What an own property with the attributes `a` makes of the write: an
+    /// accessor takes it, a WRITABLE data property is written or shadowed on
+    /// the receiver, a NON-WRITABLE one rejects it (OrdinarySet).
+    fn governed_by(a: PropAttr) -> ProtoSet {
+        match (a.accessor, a.writable) {
+            (true, _) if a.setter != Value::UNDEFINED => ProtoSet::Setter(a.setter),
+            (true, _) => ProtoSet::GetterOnly,
+            (false, true) => ProtoSet::DataWrite,
+            (false, false) => ProtoSet::NonWritable,
+        }
+    }
+}
+
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) enum FnPropFastRead {
     Own {
@@ -981,80 +995,33 @@ impl<'p> Vm<'p> {
             },
             _ => true,
         };
-        // Walk the TARGET's prototype chain for the governing descriptor
-        // (mirrors Reflect.set): ordinary Object links carry inline
-        // descriptors; a TypedArray in the chain ABSORBS canonical numeric
-        // keys (an invalid index returns true with NO receiver define).
-        let mut governing: Option<(bool, bool, Value)> = None;
-        let mut cur = target;
-        loop {
-            let cidx = cur.heap_index();
-            match self.heap.get(cidx) {
-                HeapObj::Object(m) => {
-                    if let Some(i) = m.pos(key) {
-                        governing = Some((
-                            m.attr_at(i).accessor,
-                            m.attr_at(i).writable,
-                            m.attr_at(i).setter,
-                        ));
-                        break;
-                    }
-                    if m.class.is_some() {
-                        break;
-                    }
-                }
-                HeapObj::Array(_)
-                    if key == "length" && !self.arguments_objs.contains_key(&cidx) =>
-                {
-                    governing = Some((
-                        false,
-                        !self.array_length_nonwritable.contains(&cidx),
-                        Value::UNDEFINED,
-                    ));
-                    break;
-                }
-                HeapObj::TypedArray { .. } if self.is_canonical_numeric_index(key) => {
-                    // TA [[Set]] step 1 with Receiver != O: an INVALID integer
-                    // index returns true — no coercion, no receiver define.
-                    if self.ta_valid_index(cidx, key).is_none() {
-                        return Ok(true);
-                    }
-                    break;
-                }
-                _ => {
-                    governing = self.arr_props.get(&cidx).and_then(|m| {
-                        m.pos(key).map(|i| {
-                            (
-                                m.attr_at(i).accessor,
-                                m.attr_at(i).writable,
-                                m.attr_at(i).setter,
-                            )
-                        })
-                    });
-                    break;
-                }
-            }
-            let p = self.object_get_prototype_of(cur);
-            if !p.is_heap() {
-                break;
-            }
-            cur = p;
-        }
+        // The descriptor that governs the write is the first own one on the
+        // TARGET's prototype chain, whatever object holds it: a class's
+        // accessor, an array's `length`, another proxy's trap. A plain
+        // target's own property is found here, without the walk.
+        let own = match self.heap.get(target.heap_index()) {
+            HeapObj::Object(m) => m.pos(key).map(|i| m.attr_at(i)),
+            _ => None,
+        };
+        let governing = match own {
+            Some(a) => ProtoSet::governed_by(a),
+            None => self.proto_chain_set_from(target, key, val, receiver)?,
+        };
         match governing {
             // A target accessor: its setter runs with the RECEIVER as `this`
             // (so a trap-less `Proxy(target, {set: null}).attr = v` setter
             // sees the proxy, not the target).
-            Some((true, _, setter)) => {
-                if setter == Value::UNDEFINED {
-                    return self.reject_write(key, strict);
-                }
+            ProtoSet::Setter(setter) => {
                 self.call_value(setter, receiver, &[val])?;
                 Ok(true)
             }
-            Some((false, false, _)) => self.reject_write(key, strict),
+            ProtoSet::GetterOnly | ProtoSet::NonWritable | ProtoSet::Proxy(false) => {
+                self.reject_write(key, strict)
+            }
+            ProtoSet::Absorbed | ProtoSet::Proxy(true) => Ok(true),
             // Writable data, or no own target descriptor: write through the
             // receiver — same shape as Reflect.set's proxy-receiver path.
-            _ => {
+            ProtoSet::DataWrite => {
                 if !observable {
                     return self.set_prop(target, key, val, strict);
                 }
@@ -2875,8 +2842,7 @@ impl<'p> Vm<'p> {
         val: Value,
         receiver: Value,
     ) -> Result<ProtoSet, Thrown> {
-        // Parsed ONCE: the walk below consults it at every chain node, and
-        // `canonical_index_str` allocates on a key that does parse.
+        // Parsed ONCE: the walk below consults it at every chain node.
         let key_index = canonical_index_str(key);
         for _ in 0..1000 {
             if !cur.is_heap() {
@@ -2933,6 +2899,15 @@ impl<'p> Vm<'p> {
                         ProtoSet::DataWrite
                     });
                 }
+                // Absent here, and no plain array inherits an index.
+                if !present
+                    && !self.array_proto_has_index
+                    && matches!(self.heap.get(cidx), HeapObj::Array(_))
+                    && !self.proto_of.contains_key(&cidx)
+                    && !self.arr_props.contains_key(&cidx)
+                {
+                    return Ok(ProtoSet::DataWrite);
+                }
             }
             let own = match self.heap.get(cidx) {
                 HeapObj::Object(m) => m.pos(key).map(|i| m.attr_at(i)),
@@ -2943,20 +2918,7 @@ impl<'p> Vm<'p> {
                 _ => self.exotic_own_attr(cidx, key),
             };
             if let Some(a) = own {
-                if a.accessor {
-                    return Ok(if a.setter != Value::UNDEFINED {
-                        ProtoSet::Setter(a.setter)
-                    } else {
-                        ProtoSet::GetterOnly
-                    });
-                }
-                // An inherited WRITABLE data property is shadowed by an own
-                // write; a NON-WRITABLE one rejects the write (OrdinarySet).
-                return Ok(if a.writable {
-                    ProtoSet::DataWrite
-                } else {
-                    ProtoSet::NonWritable
-                });
+                return Ok(ProtoSet::governed_by(a));
             }
             cur = self.object_get_prototype_of(cur);
         }

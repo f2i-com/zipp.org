@@ -1568,6 +1568,15 @@ pub(crate) fn load_num_xmm(
     );
 }
 
+/// `AddInt`'s double path: `xmm0 += imm`, through `xmm1`. The ToNumeric form
+/// (`add_int_f64`) leaves `xmm0` as it is.
+pub(crate) fn emit_add_int_f64(ops: &mut crate::codegen::X64Asm, imm: i32, upd: bool) {
+    if imm == 0 && upd {
+        return;
+    }
+    dynasm!(ops ; mov eax, imm ; cvtsi2sd xmm1, eax ; addsd xmm0, xmm1);
+}
+
 /// A positive literal divisor, with the same nonnegative-Int domain as
 /// `emit_int_mod_fast`. Subtracting the tag excludes negative payloads and
 /// every non-Int in a single unsigned range check.

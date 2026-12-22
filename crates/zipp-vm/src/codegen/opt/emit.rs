@@ -480,6 +480,15 @@ struct Em<'a> {
     /// Shared D3 tail-call teardown + `jmp r11` (only for `D3Kind::Pure`).
     d3_tail_epilogue: Option<DynamicLabel>,
     d3_tail_used: bool,
+    /// Where a D3 body goes when native depth or `d3_tail_budget` runs out: a
+    /// deopt that taints. The recursion is run again a frame at a time, and
+    /// each of those frames would otherwise first come back here, a full
+    /// depth or budget later.
+    d3_ran_out: Option<DynamicLabel>,
+    /// Frame slot for this body's own `d3_tail_budget` while a nested call
+    /// runs on one of its own (`d3_budget_enter`): only in a body with both a
+    /// tail call and a nested one.
+    d3_budget_off: Option<i32>,
     /// Shared zero-frame D3 self-tail-call loop entry (only for `D3Kind::Pure`).
     d3_self_tail_loop: Option<DynamicLabel>,
     d3_self_tail_used: bool,
@@ -2448,6 +2457,7 @@ impl Em<'_> {
             ; mov rcx, rdi
             ; mov edx, self.f.func_id as i32
             ; mov r8d, self.f.body_gen as i32
+            ; xor r9d, r9d
             ; mov rax, QWORD crate::vm::jit_opt_route_exit as *const () as i64
             ; call rax
             ; mov rax, [rsp + 40]
@@ -2455,6 +2465,25 @@ impl Em<'_> {
             ; mov DWORD [rcx], eax
             ; xor eax, eax
             ; jmp => epilogue
+        );
+    }
+
+    /// Out through `exit` for the interpreter to run the jump at `ip`, or the
+    /// `return` there (`leaves`), which goes through a `finally` this body
+    /// cannot route: counted as `route_exit`. The frame state is in the window.
+    fn route_exit_at(&mut self, ip: u32, leaves: bool, exit: DynamicLabel) {
+        dynasm!(self.ops
+            ; mov rcx, rdi
+            ; mov edx, self.f.func_id as i32
+            ; mov r8d, self.f.body_gen as i32
+            ; mov r9d, leaves as i32
+            ; mov rax, QWORD crate::vm::jit_opt_route_exit as *const () as i64
+            ; call rax
+        );
+        self.store_bail_imm(ip as i32);
+        dynasm!(self.ops
+            ; xor eax, eax
+            ; jmp => exit
         );
     }
 
@@ -7402,11 +7431,7 @@ impl Em<'_> {
                     JumpFinallyMode::LazyBail { ip } => {
                         self.write_state(s);
                         let exit = self.exit_for_ip(ip);
-                        self.store_bail_imm(ip as i32);
-                        dynasm!(self.ops
-                            ; xor eax, eax
-                            ; jmp => exit
-                        );
+                        self.route_exit_at(ip, false, exit);
                     }
                     JumpFinallyMode::LazyBackPoll => {
                         use crate::vm::host_api::{
@@ -7508,11 +7533,7 @@ impl Em<'_> {
                 if must_bail {
                     self.write_state(s);
                     let exit = self.exit_for_ip(ip);
-                    self.store_bail_imm(ip as i32);
-                    dynasm!(self.ops
-                        ; xor eax, eax
-                        ; jmp => exit
-                    );
+                    self.route_exit_at(ip, true, exit);
                 } else {
                     if !lazy_iters.is_empty() {
                         let bail_lbl = self.ops.new_dynamic_label();
@@ -9346,7 +9367,7 @@ impl Em<'_> {
                 }
                 self.done_gpr(d, st);
             }
-            Op::StrAppend(a, b) => {
+            Op::StrAppend(a, b, site) => {
                 let s = i.fs.expect("a `StrAppend` has a frame state");
                 let ip = f.states[s as usize].ip;
                 let heap = f.heap.expect("Tier O bodies have their helpers");
@@ -9369,6 +9390,7 @@ impl Em<'_> {
                     ; mov r8, Rq(rb)
                     ; mov rdx, rax
                     ; mov rcx, rdi
+                    ; mov r9, QWORD site as i64
                     ; mov rax, QWORD heap.str_append as i64
                     ; call rax
                 );
@@ -17466,8 +17488,12 @@ impl Em<'_> {
                 } else {
                     self.emit_d3_marshal_args(this_v, args_v, argc);
                 }
+                // A body without tail calls of its own spends no budget.
+                if self.d3_budget_off.is_some() {
+                    self.d3_budget_enter();
+                }
                 if !self.d3_prologue_depth {
-                    let depth_miss = self.d3_deopt_transient.unwrap_or(miss);
+                    let depth_miss = self.d3_ran_out.unwrap_or(miss);
                     let depth_off = crate::vm::host_api::JIT_CALL_DEPTH_OFFSET as i32;
                     let cap = crate::vm::native_call_cap().saturating_sub(1) as i32;
                     dynasm!(self.ops
@@ -17559,7 +17585,7 @@ impl Em<'_> {
         check_taint: bool,
         after_call: Option<DynamicLabel>,
     ) {
-        use crate::vm::host_api::{JIT_D3_TAIL_BUDGET_OFFSET, JIT_SLOW_FLAGS_OFFSET};
+        use crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET;
         if self.d3_deopt.is_some() {
             if self.d3_is_mut && self.d3_cur_commit_tail && super::opt_d3_mut_tail_enabled() {
                 // Commit-tail D3 caller at a commit-tail call site (zero deopts
@@ -17601,16 +17627,14 @@ impl Em<'_> {
             );
         }
         self.emit_d3_marshal_args(this_v, args_v, argc);
-        if self.d3_deopt.is_none() {
-            dynasm!(self.ops ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048);
-        }
+        self.d3_budget_enter();
         let deopt_tgt = if self.d3_deopt == Some(miss) {
             self.d3_child_deopt.unwrap_or(miss)
         } else {
             call_deopt_miss.unwrap_or(miss)
         };
         if self.d3_deopt.is_some() && !self.d3_prologue_depth {
-            let depth_miss = self.d3_deopt_transient.unwrap_or(miss);
+            let depth_miss = self.d3_ran_out.unwrap_or(miss);
             let depth_off = crate::vm::host_api::JIT_CALL_DEPTH_OFFSET as i32;
             let cap = crate::vm::native_call_cap().saturating_sub(1) as i32;
             dynasm!(self.ops
@@ -17628,10 +17652,39 @@ impl Em<'_> {
         if let Some(ac) = after_call {
             dynasm!(self.ops ; => ac);
         }
+        self.d3_budget_leave();
         dynasm!(self.ops
             ; .bytes crate::codegen::CMP_DEOPT
             ; je => deopt_tgt
         );
+    }
+
+    /// Before a register call that is not a tail call: the callee's tail calls
+    /// get a full budget. The budget bounds one chain of tail calls, and the
+    /// callee's chain ends when it returns; shared, a tree of calls ran out of
+    /// it however short its chains were. Clobbers `rax`.
+    fn d3_budget_enter(&mut self) {
+        use crate::vm::host_api::JIT_D3_TAIL_BUDGET_OFFSET;
+        if let Some(off) = self.d3_budget_off {
+            dynasm!(self.ops
+                ; movzx eax, WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32]
+                ; mov DWORD [rsp + off], eax
+            );
+        }
+        dynasm!(self.ops
+            ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], crate::vm::host_api::D3_TAIL_HOPS as i16
+        );
+    }
+
+    /// After that call: this body's own budget again, for its own chain.
+    /// Clobbers `r10`.
+    fn d3_budget_leave(&mut self) {
+        if let Some(off) = self.d3_budget_off {
+            dynasm!(self.ops
+                ; mov r10d, DWORD [rsp + off]
+                ; mov WORD [rdi + crate::vm::host_api::JIT_D3_TAIL_BUDGET_OFFSET as i32], r10w
+            );
+        }
     }
 
     /// Invoke a 0-arg class/ES5 getter whose closure Value bits are in `r11`
@@ -17640,7 +17693,7 @@ impl Em<'_> {
     /// getter or D3 deopt; on fallthrough `rax` holds the getter's return bits.
     fn emit_d3_invoke_getter_r11(&mut self, miss: DynamicLabel) {
         use crate::vm::host_api::{
-            JIT_D3_TABLE_LEN_OFFSET, JIT_D3_TABLE_RAW_OFFSET, JIT_D3_TAIL_BUDGET_OFFSET,
+            JIT_D3_TABLE_LEN_OFFSET, JIT_D3_TABLE_RAW_OFFSET,
             JIT_HOT_MIRROR_RAW_OFFSET, JIT_SLOW_FLAGS_OFFSET,
         };
         let deopt_tgt = if self.d3_deopt == Some(miss) {
@@ -17670,11 +17723,11 @@ impl Em<'_> {
             dynasm!(self.ops
                 ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CALL_MASK as i8
                 ; jnz => miss
-                ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
             );
         }
+        self.d3_budget_enter();
         if self.d3_deopt.is_some() && !self.d3_prologue_depth {
-            let depth_miss = self.d3_deopt_transient.unwrap_or(miss);
+            let depth_miss = self.d3_ran_out.unwrap_or(miss);
             let depth_off = crate::vm::host_api::JIT_CALL_DEPTH_OFFSET as i32;
             let cap = crate::vm::native_call_cap().saturating_sub(1) as i32;
             dynasm!(self.ops
@@ -17697,6 +17750,7 @@ impl Em<'_> {
                 ; call r11
             );
         }
+        self.d3_budget_leave();
         dynasm!(self.ops
             ; .bytes crate::codegen::CMP_DEOPT
             ; je => deopt_tgt
@@ -17735,7 +17789,7 @@ impl Em<'_> {
             ; mov r8, QWORD Value::UNDEFINED.bits() as i64
             ; mov r9, r8
             ; mov r10, r8
-            ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
+            ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], crate::vm::host_api::D3_TAIL_HOPS as i16
             ; call r11
             ; .bytes crate::codegen::CMP_DEOPT
             ; je => miss
@@ -17887,7 +17941,7 @@ impl Em<'_> {
     /// teardown + `jmp r11`) for a `CallOut` (`Plain` non-captured or `Method`
     /// with `intr: None`, `argc <= 3`) whose result is immediately returned.
     /// Decrements `d3_tail_budget` before tearing down the frame so infinite
-    /// tail recursion falls back via `d3_deopt_transient` to windowed `RangeError`.
+    /// tail recursion falls back via `d3_ran_out` to windowed `RangeError`.
     /// Emit `Op::InBitmaskI(x, base, mask)` setup: jumps to `lf` on out-of-range
     /// or non-matching tag/double; falls through with `CF` holding bit `(x - base)`
     /// of `mask` (Step 39A). Uses `rax`, `rcx`, `rdx` (only if `x` is spilled),
@@ -18005,6 +18059,7 @@ impl Em<'_> {
             d3_deopt_raw
         };
         let tail_epilogue = self.d3_tail_epilogue.expect("emit_d3_tail_call requires tail epilogue");
+        let ran_out = self.d3_ran_out.expect("a D3 body has one");
         let Op::CallOut {
             ip,
             packed,
@@ -18160,7 +18215,7 @@ impl Em<'_> {
                     ; cmp r10d, self.f.func_id as i32
                     ; jne => non_self
                     ; sub WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 1
-                    ; jbe => d3_transient
+                    ; jbe => ran_out
                 );
                 let is_preserved_loc = |loc: Loc| match loc {
                     Loc::Slot(_) => true,
@@ -18242,14 +18297,14 @@ impl Em<'_> {
             dynasm!(self.ops
                 ; and r11, -2
                 ; sub WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 1
-                ; jbe => d3_transient
+                ; jbe => ran_out
             );
         } else {
             dynasm!(self.ops
                 ; test r11b, 1
                 ; jnz => d3_deopt
                 ; sub WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 1
-                ; jbe => d3_transient
+                ; jbe => ran_out
             );
         }
         self.emit_d3_marshal_args(this_v, args_v, argc);
@@ -20745,6 +20800,26 @@ fn emit_window_ascent(
     dynasm!(ops ; jmp => join ; => outer);
 }
 
+/// Count a D3 descent through `fid` that ran out of native depth, tail budget
+/// or, far into a chain, ready objects, and disarm the function at the 32nd.
+/// Taint keeps the frames that take over from descending again, but only by
+/// closure: recursion that makes a closure for each level never meets a
+/// tainted one. Clobbers r10.
+fn emit_d3_ran_out(ops: &mut Asm, fid: u32) {
+    use crate::vm::host_api::{
+        JIT_D3_EVICT_GEN_OFFSET, JIT_D3_RAN_OUT_OFFSET, JIT_D3_TABLE_RAW_OFFSET,
+    };
+    let count = JIT_D3_RAN_OUT_OFFSET as i32 + (fid & 255) as i32;
+    dynasm!(ops
+        ; add BYTE [rdi + count], 8
+        ; jnc > armed
+        ; mov r10, [rdi + JIT_D3_TABLE_RAW_OFFSET as i32]
+        ; mov QWORD [r10 + (fid as i32) * 8], 0
+        ; inc DWORD [rdi + JIT_D3_EVICT_GEN_OFFSET as i32]
+        ; armed:
+    );
+}
+
 /// One D3 frame for a chain of the same pure combiner. Each pending right
 /// callback costs two stack words: the tagged operand and the
 /// enclosing closure index for taint propagation. No pointer into the heap
@@ -20762,6 +20837,7 @@ fn emit_predicate_chain(ops: &mut Asm, chain: PredicateChain, fid: u32, truthy: 
     let budget = JIT_D3_TAIL_BUDGET_OFFSET as i32;
     let proceed = if chain.and { Value::TRUE } else { Value::FALSE };
     let guard_failed = ops.new_dynamic_label();
+    let ran_out = ops.new_dynamic_label();
     let transient = ops.new_dynamic_label();
     // Resolve the actual entry only at invocation. A pure parent can replay
     // on deopt, so it must reject commit-tail mutating children (bit 0).
@@ -20796,7 +20872,7 @@ fn emit_predicate_chain(ops: &mut Asm, chain: PredicateChain, fid: u32, truthy: 
         ; je => guard_failed
         ; pc_untainted:
         ; cmp r9d, crate::vm::native_call_cap() as i32
-        ; jae => transient
+        ; jae => ran_out
         ; inc r9d
         ; push rcx
         ; mov eax, ecx
@@ -20823,7 +20899,16 @@ fn emit_predicate_chain(ops: &mut Asm, chain: PredicateChain, fid: u32, truthy: 
         ; mov r10, rdx
         ; cmp rsp, rbx
         ; je > tail
+        // The operand's own tail calls get a full budget; two pushes keep
+        // the call alignment.
+        ; movzx eax, WORD [rdi + budget]
+        ; push rax
+        ; push rax
+        ; mov WORD [rdi + budget], crate::vm::host_api::D3_TAIL_HOPS as i16
         ; call r11
+        ; pop rcx
+        ; pop rcx
+        ; mov WORD [rdi + budget], cx
         ; mov rcx, QWORD proceed.bits() as i64
         ; cmp rax, rcx
         ; jne > check_result
@@ -20840,7 +20925,7 @@ fn emit_predicate_chain(ops: &mut Asm, chain: PredicateChain, fid: u32, truthy: 
         ; je > self_tail
         ;; resolve(ops)
         ; sub WORD [rdi + budget], 1
-        ; jbe => transient
+        ; jbe => ran_out
         ; add rsp, BYTE 16
         ; dec DWORD [rdi + depth]
         ; jmp < invoke
@@ -20851,7 +20936,7 @@ fn emit_predicate_chain(ops: &mut Asm, chain: PredicateChain, fid: u32, truthy: 
         ; jmp r11
         ; self_tail:
         ; sub WORD [rdi + budget], 1
-        ; jbe => transient
+        ; jbe => ran_out
         ; add rsp, BYTE 16
         ; mov r9d, DWORD [rdi + depth]
         ; dec r9d
@@ -20890,6 +20975,9 @@ fn emit_predicate_chain(ops: &mut Asm, chain: PredicateChain, fid: u32, truthy: 
         ; child_failed:
         ; cmp BYTE [rdi + last], 0
         ; je => transient
+        ; jmp => guard_failed
+        ; => ran_out
+        ;; emit_d3_ran_out(ops, fid)
         ; => guard_failed
         ; mov BYTE [rdi + last], 1
         // Taint ancestors in the same inside-out order as recursive returns,
@@ -22874,6 +22962,8 @@ pub(crate) fn emit(
         d3_child_deopt: None,
         d3_tail_epilogue: None,
         d3_tail_used: false,
+        d3_ran_out: None,
+        d3_budget_off: None,
         d3_self_tail_loop: None,
         d3_self_tail_used: false,
         d3_self_entry: None,
@@ -23075,6 +23165,7 @@ pub(crate) fn emit(
         let d3_block_labels: Vec<DynamicLabel> = f.blocks.iter().map(|_| ops.new_dynamic_label()).collect();
         let d3_deopt = ops.new_dynamic_label();
         let d3_deopt_transient = ops.new_dynamic_label();
+        let d3_ran_out = ops.new_dynamic_label();
         let d3_child_deopt = ops.new_dynamic_label();
         let d3_mut_tail_jmp = d3_kind == D3Kind::CommitTailMut
             && d3_undo_stores.is_empty()
@@ -23288,6 +23379,7 @@ pub(crate) fn emit(
         } else {
             d3_deopt_transient
         };
+        let d3_too_deep = ops.new_dynamic_label();
         let d3_epilogue_no_dec = if d3_prologue_depth {
             ops.new_dynamic_label()
         } else {
@@ -23501,7 +23593,31 @@ pub(crate) fn emit(
         let d3_callee_from_rbx =
             d3_use_taint && d3_val_uv_direct && d3_upval_mode == D3UpvalMode::Offset;
         let d3_callee_off = d3_vol_save + d3_vol_area;
-        let d3_slot_base = d3_callee_off + if d3_use_taint && !d3_callee_from_rbx { 8 } else { 0 };
+        // A slot for the tail budget of a body that makes both tail calls and
+        // nested ones (`d3_budget_enter`). Any block that ends in a call
+        // counts as a tail call here: one missed would lose the bound.
+        let d3_may_tail = d3_tail_epilogue.is_some()
+            && f.blocks.iter().enumerate().filter(|&(bi, _)| d3_can_ret[bi]).any(|(_, b)| {
+                b.insts.last().is_some_and(|&v| {
+                    matches!(
+                        f.insts[v as usize].op,
+                        Op::CallOut { lane: CallLane::Plain { .. } | CallLane::Method { .. }, .. }
+                    )
+                })
+            });
+        let d3_may_nest = d3_non_tail_js_count > 0
+            || d3_live_any(&|op| {
+                matches!(
+                    op,
+                    Op::CallOut { lane: CallLane::Prop { .. }, .. }
+                        | Op::GetPropShape { .. }
+                        | Op::LoadSlotOrSlow { .. }
+                        | Op::GetPropPoly { .. }
+                )
+            });
+        let d3_budget_slot = d3_callee_off + if d3_use_taint && !d3_callee_from_rbx { 8 } else { 0 };
+        let d3_budget_off = (d3_may_tail && d3_may_nest).then_some(d3_budget_slot);
+        let d3_slot_base = d3_budget_slot + if d3_budget_off.is_some() { 8 } else { 0 };
         let d3_ta_bytes = if d3_has_ta {
             TA_RECORD * i32::from(f.ta_records)
         } else {
@@ -23674,7 +23790,7 @@ pub(crate) fn emit(
             dynasm!(ops
                 ; mov eax, DWORD [rdi + JIT_CALL_DEPTH_OFFSET as i32]
                 ; cmp eax, crate::vm::native_call_cap() as i32
-                ; jae => d3_deopt_pre_depth
+                ; jae => d3_too_deep
                 ; inc eax
                 ; mov DWORD [rdi + JIT_CALL_DEPTH_OFFSET as i32], eax
             );
@@ -23732,6 +23848,8 @@ pub(crate) fn emit(
             d3_child_deopt: Some(d3_child_deopt),
             d3_tail_epilogue,
             d3_tail_used: false,
+            d3_ran_out: Some(d3_ran_out),
+            d3_budget_off,
             d3_self_tail_loop,
             d3_self_tail_used: false,
             d3_self_entry: d3_self_entry_lbl,
@@ -23836,6 +23954,17 @@ pub(crate) fn emit(
                 ; jmp => d3_epilogue_no_dec
             );
         }
+        if d3_prologue_depth {
+            // Taints the callers, which are the recursion (`Em::d3_ran_out`),
+            // not this body, which may be any helper they call.
+            dynasm!(d3_em.ops
+                ; => d3_too_deep
+                ;; emit_d3_ran_out(&mut d3_em.ops, f.func_id)
+                ; mov BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], 1
+                ; mov rax, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                ; jmp => d3_epilogue_no_dec
+            );
+        }
         if let (Some(pdeopt), Some(slot)) = (d3_partial_deopt, d3_partial_slot) {
             let streak_off =
                 crate::vm::host_api::JIT_D3_PARTIAL_STREAK_OFFSET as i32 + slot as i32;
@@ -23871,27 +24000,55 @@ pub(crate) fn emit(
             ; => d3_deopt
             ; mov BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], taint_flag
         );
-        if d3_use_taint && !stress {
+        let taint_self = |ops: &mut Asm| {
             if d3_callee_from_rbx {
-                dynasm!(d3_em.ops
+                dynasm!(ops
                     ; mov rcx, rbx
                     ; shr rcx, 6
                 );
             } else {
-                dynasm!(d3_em.ops
+                dynasm!(ops
                     ; mov ecx, DWORD [rsp + d3_callee_off]
                 );
             }
-            dynasm!(d3_em.ops
+            dynasm!(ops
                 ; mov eax, ecx
                 ; and eax, 255
                 ; mov DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], ecx
                 ; mov BYTE [rdi + crate::vm::host_api::JIT_D3_TAINTED_ANY_OFFSET as i32], 1
             );
+        };
+        if d3_use_taint && !stress {
+            taint_self(&mut d3_em.ops);
+        }
+        dynasm!(d3_em.ops
+            ; jmp => d3_deopt_done
+            ; => d3_ran_out
+            ;; emit_d3_ran_out(&mut d3_em.ops, f.func_id)
+        );
+        if stress {
+            // Stress deopts leave no taint; running out always does.
+            dynasm!(d3_em.ops
+                ; mov BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], 1
+            );
+            if d3_use_taint {
+                taint_self(&mut d3_em.ops);
+            }
+        } else {
+            dynasm!(d3_em.ops ; jmp => d3_deopt);
         }
         dynasm!(d3_em.ops
             ; jmp => d3_deopt_done
             ; => d3_deopt_transient
+        );
+        if d3_may_tail && !stress {
+            use crate::vm::host_api::{D3_TAIL_HOPS, D3_TAIL_HOPS_LONG};
+            dynasm!(d3_em.ops
+                ; cmp WORD [rdi + crate::vm::host_api::JIT_D3_TAIL_BUDGET_OFFSET as i32], (D3_TAIL_HOPS - D3_TAIL_HOPS_LONG) as i16
+                ; jb => d3_ran_out
+            );
+        }
+        dynasm!(d3_em.ops
             ; mov BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], 0
             ; => d3_deopt_done
         );

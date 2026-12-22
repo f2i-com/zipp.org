@@ -981,39 +981,6 @@ pub(crate) fn pad2_concat_stats_enabled() -> bool {
 impl<'p> Vm<'p> {
     /// Clone an array's current elements out of the heap. Used before invoking
     /// callbacks so a heap reallocation during the call can't dangle a borrow.
-    /// Read an array-like receiver's elements (`this.length` coerced via ToLength,
-    /// then `this[0 .. length]`) into a Vec — backs the generic Array.prototype
-    /// methods invoked via `.call(arrayLike, …)` on a non-array (object or string).
-    pub(crate) fn array_like_read(&mut self, idx: u32) -> Result<Vec<Value>, Thrown> {
-        let this = Value::heap(idx);
-        // A dense array's store IS its elements; a VIRTUAL one's store is only
-        // the prefix, so it reads by length like any array-like.
-        if !self.array_is_virtual(idx) {
-            if let HeapObj::Array(items) = self.heap.get(idx) {
-                return Ok(items.clone());
-            }
-        }
-        // len = ToLength(Get(this, "length")): a throwing `length` getter, or a
-        // Symbol / throwing-valueOf length, propagates (ReturnIfAbrupt) instead of
-        // being read as 0, so a generic Array.prototype method surfaces the
-        // TypeError before any element/predicate work. The full ToPrimitive path
-        // also honours an array-like whose `length` is an object with valueOf.
-        let lv = self.get_prop(this, "length")?;
-        let len = self.to_number_strict(lv)?;
-        // ToLength; NaN and ≤0 (incl. -Infinity) → 0. `as usize` saturates for
-        // +Infinity. A length past the materialization cap is a RangeError:
-        // reading only a prefix made `toSorted`/`with` silently drop the tail.
-        let len = if len > 0.0 { len as usize } else { 0 };
-        self.preflight_materialized_array(len)?;
-        let mut out = Vec::with_capacity(len.min(4096));
-        for i in 0..len {
-            // An index getter that throws must propagate (ReturnIfAbrupt) — absent
-            // properties already come back Ok(undefined) from get_index.
-            out.push(self.get_index(this, Value::num(i as f64))?);
-        }
-        Ok(out)
-    }
-
     pub(crate) fn array_snapshot(&self, idx: u32) -> Vec<Value> {
         match self.heap.get(idx) {
             // A hole reads as `undefined` for every snapshot consumer (join, slice,
@@ -2056,6 +2023,20 @@ impl<'p> Vm<'p> {
             pairstats::in_place();
             return Ok(a);
         }
+        // A shared seed (a literal, a frozen string): start the buffer here,
+        // so the appends after this one have a flat string to grow. The
+        // general sum makes a rope of a long seed, which they never could.
+        // No code runs, and an over-long result leaves nothing behind.
+        let str_like = |vm: &Self, v: Value| v.is_heap() && vm.heap.is_str_like(v.heap_index());
+        if a.is_heap()
+            && matches!(self.heap.get(a.heap_index()), HeapObj::Str(s) if s.frozen())
+            && str_like(self, b)
+            && (c.is_int() || str_like(self, c))
+        {
+            if let Some(r) = self.str_append_inplace(a, b).and_then(|out| self.str_append_inplace(out, c)) {
+                return Ok(r);
+            }
+        }
         self.add_values_right_pair(a, b, c)
     }
 
@@ -2114,9 +2095,9 @@ impl<'p> Vm<'p> {
         if val.is_heap() && !self.heap.is_str_like(val.heap_index()) {
             return None;
         }
-        // B212: a frozen (memo-served) string is aliased by the memo and by
-        // every consumer it was served to — never grow it in place; the
-        // fresh-buffer fallback below is exactly right for it.
+        // B212: a frozen string is aliased — by the memo and every consumer it
+        // was served to, or as a literal by every load of it — so never grow it
+        // in place; the fresh-buffer fallback below is exactly right for it.
         let mutable = acc.is_heap()
             && acc.heap_index() > crate::heap::INTERN_PINNED_END
             && matches!(self.heap.get(acc.heap_index()), HeapObj::Str(s) if !s.frozen());
@@ -2231,6 +2212,73 @@ impl<'p> Vm<'p> {
         ))
     }
 
+    /// `StrAppendInPlace`: [`Self::str_append_inplace`] for a local's
+    /// accumulator. A global's can be read or replaced by other functions — by
+    /// a call before the loop, by a `valueOf` inside it — so its buffer grows
+    /// only while it is the one this same append built and no such code has
+    /// run since ([`Self::forget_global_buffers`]); otherwise the append
+    /// starts a buffer of its own.
+    #[inline]
+    pub(crate) fn str_append_at(&mut self, acc: Value, val: Value, site: u64) -> Option<Value> {
+        if site == 0 || self.owns_global_buffer(site, acc) {
+            return self.str_append_inplace(acc, val);
+        }
+        self.disown_str(acc);
+        let r = self.str_append_inplace(acc, val)?;
+        self.note_global_buffer(site, r);
+        Some(r)
+    }
+
+    /// `AddRightPair { in_place: true }`, by the same rule as
+    /// [`Self::str_append_at`].
+    #[inline]
+    pub(crate) fn append_right_pair_at(
+        &mut self,
+        a: Value,
+        b: Value,
+        c: Value,
+        site: u64,
+    ) -> Result<Value, Thrown> {
+        if site == 0 || self.owns_global_buffer(site, a) {
+            return self.add_values_right_pair_inplace(a, b, c);
+        }
+        self.disown_str(a);
+        let r = self.add_values_right_pair_inplace(a, b, c)?;
+        self.note_global_buffer(site, r);
+        Ok(r)
+    }
+
+    #[inline]
+    fn owns_global_buffer(&self, site: u64, acc: Value) -> bool {
+        acc.is_heap() && self.global_buffers.contains(&(site, acc.heap_index()))
+    }
+
+    /// Code that can read or write any global is about to run: no buffer an
+    /// append to a global built is certain to be that global's alone after it.
+    #[inline]
+    pub(crate) fn forget_global_buffers(&mut self) {
+        self.global_buffers.clear();
+    }
+
+    /// Freeze `v`, if it is a flat string, as one something else may hold.
+    fn disown_str(&mut self, v: Value) {
+        if v.is_heap() && v.heap_index() > crate::heap::INTERN_PINNED_END {
+            self.heap.freeze_shared_str(v.heap_index());
+        }
+    }
+
+    #[cold]
+    fn note_global_buffer(&mut self, site: u64, buf: Value) {
+        if !buf.is_heap() {
+            return;
+        }
+        let entry = (site, buf.heap_index());
+        match self.global_buffers.iter_mut().find(|e| e.0 == site) {
+            Some(e) => *e = entry,
+            None => self.global_buffers.push(entry),
+        }
+    }
+
     /// Pure prefix for the fused `acc += obj[key]` opcode. A hit cannot invoke
     /// JavaScript: `obj` is a flat ASCII string, `key` is an in-range tagged
     /// integer, and `acc` is either the mutable flat builder licensed by the
@@ -2259,54 +2307,50 @@ impl<'p> Vm<'p> {
             HeapObj::Str(s) if s.is_ascii() => *s.as_bytes().get(i as usize)?,
             _ => return None,
         };
-        if acc.heap_index() <= crate::heap::INTERN_PINNED_END {
-            if !str_append_index_first_enabled()
-                || !matches!(self.heap.get(acc.heap_index()), HeapObj::Str(_))
-            {
-                return None;
-            }
-            if self.str_append_index_reserve_allowed() {
-                // The pinned prefix consists only of flat ASCII strings. The
-                // indexed byte was copied above, before this second borrow, so
-                // `obj == acc` observes the pre-append source exactly. Build the
-                // ordinary non-interned flat result in one payload allocation,
-                // but with bounded spare capacity for later licensed appends.
-                let seed = match self.heap.get(acc.heap_index()) {
-                    HeapObj::Str(s) => s.as_bytes(),
-                    _ => return None,
-                };
-                let len = seed.len().checked_add(1)?;
-                if len > MAX_STRING_UNITS || len > MAX_STRING_BYTES {
-                    return None;
-                }
-                let mut bytes = Vec::with_capacity(len.max(STR_APPEND_INDEX_FIRST_RESERVE));
-                bytes.extend_from_slice(seed);
-                bytes.push(byte);
-                return Some(Value::heap(
-                    self.heap
-                        .alloc(HeapObj::Str(crate::heap::JsStr::from_ascii(bytes))),
-                ));
-            }
-            // The single-byte string is permanently interned at its byte value.
-            // `str_append_inplace` copies the seed + byte into a non-interned
-            // flat Str, exactly like the interpreter fallback, without coercion.
-            return self.str_append_inplace(acc, Value::heap(byte as u32));
-        }
         // The compiler creates StrAppendIndex only by fusing an already
         // licensed StrAppendInPlace accumulator: its sole pre-loop write is a
         // string literal and its buffer cannot escape before the loop ends
         // (`rewrite_{local,string}_accumulators` + `rewrite_append_indexes`).
-        // Therefore a concat-memo result cannot reach this direct push. Keep
-        // NanoID's 4.3M-call preflight byte-for-byte equivalent to B252; the
-        // `push_ascii` debug assertion pins the compiler premise in debug
-        // builds instead of adding a release load/branch to an impossible case.
-        match self.heap.get_mut(acc.heap_index()) {
-            HeapObj::Str(out) if out.units() < MAX_STRING_UNITS && out.as_bytes().len() < MAX_STRING_BYTES => {
-                out.push_ascii(byte);
-                Some(acc)
+        // The literal itself is frozen, so only the first append misses here.
+        if acc.heap_index() > crate::heap::INTERN_PINNED_END {
+            match self.heap.get_mut(acc.heap_index()) {
+                HeapObj::Str(out) if out.frozen() => {}
+                HeapObj::Str(out) if out.units() < MAX_STRING_UNITS && out.as_bytes().len() < MAX_STRING_BYTES => {
+                    out.push_ascii(byte);
+                    return Some(acc);
+                }
+                _ => return None,
             }
-            _ => None,
         }
+        // The first append, onto an interned or frozen seed.
+        let HeapObj::Str(seed) = self.heap.get(acc.heap_index()) else {
+            return None;
+        };
+        if !str_append_index_first_enabled() {
+            return None;
+        }
+        if seed.is_ascii() && self.str_append_index_reserve_allowed() {
+            // The indexed byte was copied above, before this second borrow, so
+            // `obj == acc` observes the pre-append source exactly. Build the
+            // ordinary non-interned flat result in one payload allocation,
+            // but with bounded spare capacity for later licensed appends.
+            let seed = seed.as_bytes();
+            let len = seed.len().checked_add(1)?;
+            if len > MAX_STRING_UNITS || len > MAX_STRING_BYTES {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(len.max(STR_APPEND_INDEX_FIRST_RESERVE));
+            bytes.extend_from_slice(seed);
+            bytes.push(byte);
+            return Some(Value::heap(
+                self.heap
+                    .alloc(HeapObj::Str(crate::heap::JsStr::from_ascii(bytes))),
+            ));
+        }
+        // The single-byte string is permanently interned at its byte value.
+        // `str_append_inplace` copies the seed + byte into a non-interned
+        // flat Str, exactly like the interpreter fallback, without coercion.
+        self.str_append_inplace(acc, Value::heap(byte as u32))
     }
 
     /// Execute the first append of a compiler-proved Tier-C ASCII cursor and
@@ -2475,6 +2519,26 @@ impl<'p> Vm<'p> {
         self.to_primitive_number(v)
     }
 
+    /// Both operands of a relational operator as primitives, the source left
+    /// one coerced first. The first one's primitive may be a string or BigInt
+    /// nothing else holds, and the second's coercion may run a collection.
+    #[inline]
+    fn to_primitive_rel_pair(
+        &mut self,
+        va: Value,
+        vb: Value,
+        left_first: bool,
+    ) -> Result<(Value, Value), Thrown> {
+        let (first, second) = if left_first { (va, vb) } else { (vb, va) };
+        let coerced = self.to_primitive_rel(first)?;
+        let second = if coerced == first || !coerced.is_heap() {
+            self.to_primitive_rel(second)?
+        } else {
+            self.with_host_roots(&[coerced], |vm| vm.to_primitive_rel(second))?
+        };
+        Ok(if left_first { (coerced, second) } else { (second, coerced) })
+    }
+
     /// `a < b` on two registers. Two Numbers compare here, in the caller,
     /// for the reason `add` gives: every loop bound is one of these, and the
     /// call into `cmp_lt_values` was 5% of an integer loop on WebAssembly.
@@ -2519,15 +2583,7 @@ impl<'p> Vm<'p> {
         // left operand must be coerced first: `<` passes (a,b) with left_first=true;
         // `>` passes the registers SWAPPED (b,a) with left_first=false, so the
         // original left operand `b` is ToPrimitive'd before `a` (spec LeftFirst).
-        let (va, vb) = if left_first {
-            let pa = self.to_primitive_rel(va)?;
-            let pb = self.to_primitive_rel(vb)?;
-            (pa, pb)
-        } else {
-            let pb = self.to_primitive_rel(vb)?;
-            let pa = self.to_primitive_rel(va)?;
-            (pa, pb)
-        };
+        let (va, vb) = self.to_primitive_rel_pair(va, vb, left_first)?;
         if let Some(o) = self.str_relational(va, vb) {
             return Ok(o.is_lt());
         }
@@ -2568,15 +2624,7 @@ impl<'p> Vm<'p> {
         }
         // ToPrimitive the SOURCE left operand first (see cmp_lt). `>=` swaps the
         // registers (b,a) with left_first=false so `b` coerces before `a`.
-        let (va, vb) = if left_first {
-            let pa = self.to_primitive_rel(va)?;
-            let pb = self.to_primitive_rel(vb)?;
-            (pa, pb)
-        } else {
-            let pb = self.to_primitive_rel(vb)?;
-            let pa = self.to_primitive_rel(va)?;
-            (pa, pb)
-        };
+        let (va, vb) = self.to_primitive_rel_pair(va, vb, left_first)?;
         if let Some(o) = self.str_relational(va, vb) {
             return Ok(o.is_le());
         }
@@ -3078,6 +3126,9 @@ impl<'p> Vm<'p> {
         {
             return Ok(None);
         }
+        // Every conversion of an object to a primitive starts here, and from
+        // the next line on it can run any code.
+        self.forget_global_buffers();
         // GetMethod(v, @@toPrimitive): undefined/null → no hook (None); a
         // present-but-not-callable @@toPrimitive is a TypeError, not a fallthrough.
         let f = self.get_prop(v, "@@toPrimitive")?;
@@ -4041,9 +4092,7 @@ impl<'p> Vm<'p> {
             }
             // An empty or one-character ASCII literal is one of the heap's
             // pinned strings, which is what `alloc_str` would answer with
-            // after dropping the `String` built for it. A function that
-            // appends in place gets no cached literals, so `s += "k" + i + ";"`
-            // made and freed two of those on every pass.
+            // after dropping the `String` built for it.
             let text = &f.string_constants[si];
             match *text.as_bytes() {
                 [] => return Value::heap(crate::heap::INTERN_EMPTY),
@@ -4054,6 +4103,19 @@ impl<'p> Vm<'p> {
             return self.alloc_str(s);
         }
         v
+    }
+}
+
+/// Names one in-place append for `Vm::str_append_at` and
+/// `Vm::append_right_pair_at`: 0 for a local's accumulator (`dst == a`), whose
+/// register no other code can read, and for a global's (`dst != a`, a result
+/// register of its own) its function and that register.
+#[inline]
+pub(crate) fn append_site(func_id: u32, dst: u16, a: u16) -> u64 {
+    if dst == a {
+        0
+    } else {
+        (u64::from(func_id) + 1) << 16 | u64::from(dst)
     }
 }
 

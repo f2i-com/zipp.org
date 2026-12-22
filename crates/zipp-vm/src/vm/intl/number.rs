@@ -23,6 +23,20 @@ impl<'p> Vm<'p> {
         mxfd_default: i64,
         notation: &str,
     ) -> Result<DigitOptions, Thrown> {
+        self.with_host_roots(&[], |vm| {
+            vm.read_digit_options(options, mnfd_default, mxfd_default, notation)
+        })
+    }
+
+    /// `read_number_format_digit_options` inside a root scope: the raw options
+    /// are converted only after the later options' getters have run.
+    fn read_digit_options(
+        &mut self,
+        options: Value,
+        mnfd_default: i64,
+        mxfd_default: i64,
+        notation: &str,
+    ) -> Result<DigitOptions, Thrown> {
         let mnid = self.opt_int(options, "minimumIntegerDigits", 1, 1, 21)?;
         // Steps 2-5 read the four digit options RAW: the range checks happen later
         // (and only for the pair that is actually needed), so a bogus
@@ -30,10 +44,11 @@ impl<'p> Vm<'p> {
         // significant digits out of play.
         let get = |vm: &mut Self, k: &str| -> Result<Value, Thrown> {
             if options == Value::UNDEFINED {
-                Ok(Value::UNDEFINED)
-            } else {
-                vm.get_prop(options, k)
+                return Ok(Value::UNDEFINED);
             }
+            let raw = vm.get_prop(options, k)?;
+            vm.push_host_root(raw);
+            Ok(raw)
         };
         let mnfd_raw = get(self, "minimumFractionDigits")?;
         let mxfd_raw = get(self, "maximumFractionDigits")?;

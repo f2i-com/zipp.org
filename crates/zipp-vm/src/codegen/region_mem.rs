@@ -1223,7 +1223,7 @@ pub(crate) fn compile_region_mem(
                 );
                 emit_region_bail(&mut ops, ip, bail, epilogue);
             }
-            Instr::AddInt { dst, a, imm, .. } => {
+            Instr::AddInt { dst, a, imm, upd } => {
                 // Int fast path (the interpreter's `checked_add` — keeps loop
                 // counters Int so element-access keys stay on their cheap
                 // path), f64 fallback otherwise / on overflow. A truncation-
@@ -1244,11 +1244,7 @@ pub(crate) fn compile_region_mem(
                 box_eax(&mut ops, dst);
                 dynasm!(ops ; jmp => done_ai ; => f64_path);
                 load_num_xmm(&mut ops, a, 0, bail);
-                dynasm!(ops
-                    ; mov eax, imm
-                    ; cvtsi2sd xmm1, eax
-                    ; addsd xmm0, xmm1
-                );
+                emit_add_int_f64(&mut ops, imm, upd);
                 store_xmm(&mut ops, dst);
                 dynasm!(ops ; => done_ai);
                 emit_region_bail(&mut ops, ip, bail, epilogue);
@@ -5211,6 +5207,15 @@ pub(crate) fn compile_region_mem(
                     ; mov rdx, [rbx + dreg(a)]            // outer left bits
                     ; mov r8, [rbx + dreg(b)]             // inner left bits
                     ; mov r9, [rbx + dreg(c)]             // inner right bits
+                );
+                if in_place {
+                    let site = crate::vm::append_site(heap.func_id, dst, a) as i64;
+                    dynasm!(ops
+                        ; mov rax, QWORD site
+                        ; mov [rsp + 32], rax             // 5th arg: whose buffer
+                    );
+                }
+                dynasm!(ops
                     ; mov rax, QWORD pair_helper as i64
                     ; call rax
                     ; .bytes crate::codegen::CMP_DEOPT
@@ -5536,6 +5541,7 @@ pub(crate) fn compile_region_mem(
                     ; mov rcx, rdi                        // vm
                     ; mov rdx, [rbx + dreg(a)]            // a (accumulator) bits
                     ; mov r8, [rbx + dreg(b)]             // b (appended) bits
+                    ; mov r9, QWORD crate::vm::append_site(heap.func_id, dst, a) as i64
                     ; mov rax, QWORD heap.str_append as i64
                     ; call rax
                     ; .bytes crate::codegen::CMP_DEOPT
@@ -5553,8 +5559,9 @@ pub(crate) fn compile_region_mem(
             Instr::StrAppendIndex {
                 dst, a, obj, key, ..
             } => {
-                // Allocation-free fused ASCII prefix. A miss has not mutated
-                // the accumulator, so bailing at this ip lets the interpreter
+                // The fused ASCII prefix, allocating only at the first append,
+                // which starts the buffer. A miss has not mutated the
+                // accumulator, so bailing at this ip lets the interpreter
                 // execute the exact GetIndex + append fallback once.
                 dynasm!(ops
                     ; mov rcx, rdi                        // vm
@@ -5567,6 +5574,12 @@ pub(crate) fn compile_region_mem(
                     ; je => bail                          // pristine miss
                     ; mov [rbx + dreg(dst)], rax
                 );
+                if refetch_pinned {
+                    emit_refetch_pinned(&mut ops, heap.versions_base, Some(heap.ic_base));
+                }
+                if let Some((snap, plan, cache)) = ta_refetch {
+                    emit_cross_refetch_ta(&mut ops, snap, plan, cache);
+                }
                 emit_region_bail(&mut ops, ip, bail, epilogue);
             }
             Instr::GetIterator { dst, src }
@@ -7087,7 +7100,7 @@ fn emit_cross3_invoke(
             dynasm!(ops ; mov r10, QWORD Value::UNDEFINED.bits() as i64);
         }
         dynasm!(ops
-            ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
+            ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], crate::vm::host_api::D3_TAIL_HOPS as i16
             ; call r11
             ; .bytes crate::codegen::CMP_DEOPT
             ; je => d3_missed

@@ -15,10 +15,10 @@
 //!   only a bounded number of slots/functions (past the first few thousand
 //!   slots, only name-sized ones); the main program's and loader modules'
 //!   literals are bounded by their source;
-//! * any function containing a bytecode op licensed to mutate a unique string
-//!   buffer is rejected wholesale. Such an op relies on a literal load being a
-//!   fresh representation; the cache is a hidden alias, so sharing there would
-//!   be unsound. All uncertain/new shapes keep the historical allocation path;
+//! * a cached literal is frozen (`Heap::freeze_shared_str`): the cache and
+//!   every load it serves hold the one string, so each op licensed to grow a
+//!   unique string buffer in place (`let out = "seed"; … out += x`) declines
+//!   it and starts a buffer of its own;
 //! * cached Values are rooted by `Vm::mark_roots` and allocated through the
 //!   ordinary heap, so GC stress and the embedder's heap high-water accounting
 //!   see the real slot. The Rust-side tables/text duplication are capped below.
@@ -44,10 +44,6 @@ pub(super) const CONST_STRING_CACHE_NAME_BYTES: usize = 32;
 /// (`Vm::const_string_dense`) whatever code they are; a runtime-installed
 /// `eval` / `new Function` function past it keeps the map alone.
 pub(super) const CONST_DENSE_FUNCS: usize = 4096;
-/// Dynamic code installs monotonically increasing function ids. Bound the
-/// accompanying eligibility memo too; beyond it we fail closed to fresh loads.
-#[cfg(feature = "jit")]
-const CONST_STRING_CACHE_MAX_FUNCTIONS: usize = 4096;
 
 /// `ZIPP_NO_ATOMS=1`: no literal is marked an atom (`Heap::atoms`), so a
 /// compare of two different literals reads their bytes again.
@@ -73,32 +69,6 @@ fn slot_key(func_id: u32, const_idx: u32) -> u64 {
     ((func_id as u64) << 32) | const_idx as u64
 }
 
-/// A cached literal is a hidden second reference to its heap string. Reject a
-/// whole function if any compiler-licensed op may mutate an accumulator in
-/// place. `StrConcatChain` is intentionally absent: its bytecode contract makes
-/// the first link a plain `Add` and mutates only that fresh result, never a
-/// `LoadConst` operand.
-///
-/// That is the rule where compiled code appends through a native cursor,
-/// which a frozen accumulator sends back to the interpreter. A build without
-/// the JIT freezes each literal it caches instead (`resolve_const_slot`):
-/// every in-place grower declines a frozen accumulator and builds a fresh
-/// string, so `let out = "seed"` copies once at the loop's first append,
-/// where it was copied at the load, and `s += "ab" + i` stops making and
-/// freeing an "ab" on every pass (a fifth of that loop).
-#[cfg(feature = "jit")]
-#[inline]
-fn function_literals_shareable(f: &crate::bytecode::FuncProto) -> bool {
-    !f.code.iter().any(|instr| {
-        matches!(
-            instr,
-            Instr::StrAppendInPlace { .. }
-                | Instr::StrAppendIndex { .. }
-                | Instr::AddRightPair { in_place: true, .. }
-        )
-    })
-}
-
 impl<'p> Vm<'p> {
     /// Whether `func_id` is the main program's or a loader module's: code
     /// whose functions and constants are bounded by its source, unlike an
@@ -106,34 +76,6 @@ impl<'p> Vm<'p> {
     /// not bound it.
     fn const_func_source_bounded(&self, func_id: u32) -> bool {
         self.is_main_func(func_id) || self.loader_module_func(func_id)
-    }
-
-    #[cfg(not(feature = "jit"))]
-    #[inline(always)]
-    fn const_string_func_shareable(&mut self, _func_id: u32) -> bool {
-        true
-    }
-
-    #[cfg(feature = "jit")]
-    #[inline]
-    fn const_string_func_shareable(&mut self, func_id: u32) -> bool {
-        if let Some(&safe) = self.const_string_cache_funcs.get(&func_id) {
-            return safe != 0;
-        }
-        // Keep the VM-internal side table resource-bounded even under an eval
-        // stream producing infinitely many distinct functions. Failure to memo
-        // is also failure to cache, so an attacker cannot induce a repeated
-        // whole-body scan at the bound. Code bounded by its source is not
-        // capped: a bundle's literals past its 4096th function were loaded as
-        // a fresh string every time.
-        if self.const_string_cache_funcs.len() >= CONST_STRING_CACHE_MAX_FUNCTIONS
-            && !self.const_func_source_bounded(func_id)
-        {
-            return false;
-        }
-        let safe = function_literals_shareable(self.func(func_id as usize));
-        self.const_string_cache_funcs.insert(func_id, u32::from(safe));
-        safe
     }
 
     /// The cached representation of a string constant slot, if it has one:
@@ -213,7 +155,7 @@ impl<'p> Vm<'p> {
         let len = self.const_string_cache.len();
         let capped = len >= CONST_STRING_CACHE_MAX_ENTRIES
             || (len >= CONST_STRING_CACHE_WIDE_ENTRIES && source_bytes > CONST_STRING_CACHE_NAME_BYTES);
-        if (capped && !self.const_func_source_bounded(func_id)) || !self.const_string_func_shareable(func_id) {
+        if capped && !self.const_func_source_bounded(func_id) {
             return self.resolve_const(func_id, raw);
         }
 
@@ -234,8 +176,7 @@ impl<'p> Vm<'p> {
                 #[cfg(feature = "python")]
                 let resolved = self.py_intern(text, resolved);
                 // Held by this cache and by every load it serves: no
-                // accumulator's own (see `function_literals_shareable`).
-                #[cfg(not(feature = "jit"))]
+                // accumulator's own.
                 self.heap.freeze_shared_str(resolved.heap_index());
                 self.const_string_texts.insert(text, resolved);
                 // The text's one representation is an atom (`Heap::atoms`).
@@ -384,34 +325,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "jit")]
-    #[test]
-    fn unique_buffer_functions_keep_fresh_literals_across_calls() {
-        let vm = vm(r#"
-            function build(n) {
-                let out = "seed";
-                for (let i = 0; i < n; i++) out += i;
-                return out;
-            }
-            console.log(build(2));
-            console.log(build(1));
-            "#);
-        assert_eq!(vm.output, ["seed01", "seed0"]);
-
-        let (func_id, const_idx) = literal_slot(&vm, "seed");
-        assert!(vm.func(func_id as usize).code.iter().any(|instr| matches!(
-            instr,
-            Instr::StrAppendInPlace { .. }
-                | Instr::StrAppendIndex { .. }
-                | Instr::AddRightPair { in_place: true, .. }
-        )));
-        assert_eq!(vm.const_string_cache_funcs.get(&func_id), Some(&0));
-        assert!(!vm
-            .const_string_cache
-            .contains_key(&slot_key(func_id, const_idx)));
-    }
-
-    #[cfg(not(feature = "jit"))]
     #[test]
     fn an_appending_function_shares_frozen_literals_and_grows_none_of_them() {
         let mut vm = vm(r#"

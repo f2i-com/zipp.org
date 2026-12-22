@@ -264,7 +264,6 @@ impl<'p> Vm<'p> {
         if let Some(d) = self.const_string_dense.get_mut(f) {
             d.clear();
         }
-        self.const_string_cache_funcs.remove(&fid);
         if let Some(m) = self.sloppy_eval_memo.get_mut(f) {
             *m = 0;
         }

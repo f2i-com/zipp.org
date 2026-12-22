@@ -655,6 +655,20 @@ impl<'p> Vm<'p> {
         Value::NULL
     }
 
+    /// The script value of a live activation's register: a variable a closure
+    /// captured is in a cell, and one not yet initialised reads as undefined.
+    fn legacy_frame_value(&self, reg: usize) -> Value {
+        let mut v = self.regs[reg];
+        if v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Cell) {
+            v = self.heap.cell_get(v.heap_index());
+        }
+        if v == Value::UNINITIALIZED {
+            Value::UNDEFINED
+        } else {
+            v
+        }
+    }
+
     /// Legacy `f.arguments`: the arguments of `f`'s topmost live activation, or
     /// `null` when it has none. Materialized ON DEMAND — a function that never
     /// mentions `arguments` gets no object at call time, so the frame's recorded
@@ -668,9 +682,14 @@ impl<'p> Vm<'p> {
             (fr.arg_win as usize, fr.argc as usize, fr.base, fr.func)
         };
         // The body already built one (it references `arguments`): hand back that
-        // object, so the two views of the same activation agree.
+        // object, so the two views of the same activation agree. A body that
+        // only reads `arguments.length` keeps the count there instead, and one
+        // whose `arguments` a closure captured keeps its cell.
         if let Some(areg) = self.func(func as usize).arguments_reg {
-            return self.regs[base + areg as usize];
+            let built = self.legacy_frame_value(base + areg as usize);
+            if built.is_heap() && self.arguments_objs.contains_key(&built.heap_index()) {
+                return built;
+            }
         }
         let pcount = self.func(func as usize).param_count as usize;
         let args: Vec<Value> = if arg_win != u32::MAX as usize {
@@ -679,11 +698,7 @@ impl<'p> Vm<'p> {
             // reassigned since entry is what `f.arguments[i]` reports.
             (0..argc)
                 .map(|k| {
-                    if k < pcount {
-                        self.regs[base + 1 + k]
-                    } else {
-                        self.regs[arg_win + k]
-                    }
+                    self.legacy_frame_value(if k < pcount { base + 1 + k } else { arg_win + k })
                 })
                 .collect()
         } else {
@@ -691,7 +706,7 @@ impl<'p> Vm<'p> {
             // never staged in a register window — the bound formals are all that
             // survives.
             let pc = self.func(func as usize).param_count as usize;
-            (0..pc).map(|k| self.regs[base + 1 + k]).collect()
+            (0..pc).map(|k| self.legacy_frame_value(base + 1 + k)).collect()
         };
         self.build_arguments_object(args, Value::heap(fidx), false, None)
     }
@@ -3273,6 +3288,8 @@ impl<'p> Vm<'p> {
                         return Err(Thrown::join3("TypeError: '", &*key, "' may not be accessed on strict-mode or bound functions"));
                     }
                     let i = obj.heap_index();
+                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    self.jit.keep_live_frames();
                     return Ok(if key == "caller" {
                         self.legacy_fn_caller(i)
                     } else {

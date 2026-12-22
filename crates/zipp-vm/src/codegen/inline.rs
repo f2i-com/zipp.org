@@ -1384,7 +1384,7 @@ pub(crate) fn emit_inline_leaf_call(
                 );
                 emit_region_bail(ops, call_ip, bail, epilogue);
             }
-            Instr::AddInt { dst: d, a, imm, .. } => {
+            Instr::AddInt { dst: d, a, imm, upd } => {
                 let bail = ops.new_dynamic_label();
                 let f64_path = ops.new_dynamic_label();
                 let done_ai = ops.new_dynamic_label();
@@ -1400,11 +1400,7 @@ pub(crate) fn emit_inline_leaf_call(
                 box_eax(ops, rg(d));
                 dynasm!(ops ; jmp => done_ai ; => f64_path);
                 load_num_xmm(ops, rg(a), 0, bail);
-                dynasm!(ops
-                    ; mov eax, imm
-                    ; cvtsi2sd xmm1, eax
-                    ; addsd xmm0, xmm1
-                );
+                emit_add_int_f64(ops, imm, upd);
                 store_xmm(ops, rg(d));
                 dynasm!(ops ; => done_ai);
                 emit_region_bail(ops, call_ip, bail, epilogue);
@@ -2097,7 +2093,7 @@ pub(crate) fn emit_mi_body(
                 );
                 emit_region_bail(ops, call_ip, bail, epilogue);
             }
-            Instr::AddInt { dst: d, a, imm, .. } => {
+            Instr::AddInt { dst: d, a, imm, upd } => {
                 let bail = ops.new_dynamic_label();
                 let f64_path = ops.new_dynamic_label();
                 let done_ai = ops.new_dynamic_label();
@@ -2113,11 +2109,7 @@ pub(crate) fn emit_mi_body(
                 box_eax(ops, rg(d));
                 dynasm!(ops ; jmp => done_ai ; => f64_path);
                 load_num_xmm(ops, rg(a), 0, bail);
-                dynasm!(ops
-                    ; mov eax, imm
-                    ; cvtsi2sd xmm1, eax
-                    ; addsd xmm0, xmm1
-                );
+                emit_add_int_f64(ops, imm, upd);
                 store_xmm(ops, rg(d));
                 dynasm!(ops ; => done_ai);
                 emit_region_bail(ops, call_ip, bail, epilogue);
@@ -4391,9 +4383,12 @@ fn build_lane_inner(
                 let sb = b.resolve(i, rb)?;
                 b.arith(i, dst, sa, sb, true)?;
             }
-            Instr::AddInt { dst, a, imm, .. } => {
+            Instr::AddInt { dst, a, imm, upd } => {
                 let sa = b.resolve(i, a)?;
-                let sb = b.push_slot(Av::ImmI(imm as i64));
+                let sb = b.push_slot(match b.slots[sa] {
+                    Av::F64 { .. } | Av::ImmF(_) => Av::ImmF(crate::bytecode::add_int_f64(imm, upd).to_bits()),
+                    _ => Av::ImmI(imm as i64),
+                });
                 b.arith(i, dst, sa, sb, false)?;
             }
             // JS `*` and `/` ARE the f64 ops — emitting mulsd/divsd over the

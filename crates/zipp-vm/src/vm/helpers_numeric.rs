@@ -441,8 +441,12 @@ pub(crate) fn slot_of_int_key(packed: u64) -> usize {
 /// fraction / whitespace). Mirrors the array-index canonicality used by
 /// `spec_key_order`. Used to index strings/arrays by a string key (`s["0"]`).
 pub(crate) fn canonical_index_str(k: &str) -> Option<usize> {
-    let i: usize = k.parse().ok()?;
-    (i.to_string() == k).then_some(i)
+    match k.as_bytes() {
+        [b'0'] => Some(0),
+        // `parse` turns down whatever else is not a digit.
+        [b'1'..=b'9', ..] => k.parse().ok(),
+        _ => None,
+    }
 }
 
 pub(crate) fn array_index(key: Value) -> Option<usize> {

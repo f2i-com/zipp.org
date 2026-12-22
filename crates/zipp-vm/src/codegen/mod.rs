@@ -4611,6 +4611,17 @@ impl Default for D3PartialStreak {
     }
 }
 
+/// Direct-mapped 256-slot counts of the D3 descents each function has cut
+/// short for want of depth, tail budget or ready objects (`emit_d3_ran_out`).
+#[repr(transparent)]
+pub(crate) struct D3RanOut(pub(crate) [u8; 256]);
+
+impl Default for D3RanOut {
+    fn default() -> Self {
+        Self([0; 256])
+    }
+}
+
 /// Cache-line-aligned hot JIT dispatch tables & call depth so D3/CROSS3 table
 /// probes, bounds checks, and recursive `call_depth` updates hit a single L1 line.
 #[repr(C, align(64))]
@@ -4625,11 +4636,11 @@ pub(crate) struct JitHotTables {
     /// overwritten (host eviction/replan, bulk reset, or PartialPure JIT disarm),
     /// validating loop-hoisted `Op::TryD3Target` entries in one L1 load.
     pub(crate) d3_evict_gen: u32,
-    /// Remaining pure D3 tail-call hops before a transient deopt (bounds
-    /// infinite recursion without preventing deep finite combinator chains).
+    /// Remaining pure D3 tail-call hops before a deopt (bounds infinite
+    /// recursion without preventing deep finite combinator chains).
     pub(crate) d3_tail_budget: u16,
     /// `1` when the most recent D3 deopt was a permanent/tainting deopt, `0`
-    /// for transient deopts (empty ready pool, partial disarm, tail budget).
+    /// for transient deopts (empty ready pool, partial disarm).
     pub(crate) d3_last_deopt_tainted: u8,
     /// `1` when at least one slot in `Jit::d3_tainted` is non-zero; `0` lets
     /// D3 call sites, prologues, and GC skip the 1 KB `d3_tainted` table entirely.
@@ -4738,9 +4749,14 @@ pub struct Jit {
     pub(crate) d3_tainted: D3Tainted,
     /// Direct-mapped 256-slot consecutive cold-branch miss counters for partial D3.
     pub(crate) d3_partial_streak: D3PartialStreak,
+    /// Direct-mapped 256-slot counts of D3 descents that ran out.
+    pub(crate) d3_ran_out: D3RanOut,
     /// Functions already compiled to Tier O whose body is proven non-D3 (`d3_entry == 0`),
     /// so callers skip futile D3 probes at monomorphic/known non-D3 sites.
     pub(crate) opt_non_d3: FxHashSet<u32>,
+    /// A script has read `f.arguments` or `f.caller` of a function
+    /// (`keep_live_frames`).
+    live_frames: bool,
     /// Memoized `(cross_uninit_mask, wide_uninit_2words)` per `func_id`,
     /// avoiding repeated dataflow fixpoint scans when multiple callers plan
     /// speculative/static CROSS3 arms against the same callee.
@@ -4884,8 +4900,9 @@ pub struct Jit {
     /// (`Jit::opt_slow_read_due`, `opt_replan`).
     opt_slow_reads: FxHashMap<(u32, u32), u32>,
     opt_replans: FxHashMap<u32, u8>,
-    /// `finally` routings per function (`Jit::note_opt_route_exit`).
-    opt_route_exits: FxHashMap<u32, u32>,
+    /// `finally` routings per function, and the cycle counter when the count
+    /// began (`Jit::note_opt_route_exit`).
+    opt_route_exits: FxHashMap<u32, (u32, u64)>,
     /// The deopt sites the log named (`ZIPP_JITLOG`).
     opt_deopt_logged: rustc_hash::FxHashSet<(u32, u32)>,
     /// Each function's installed Tier O body's number, and the last number
@@ -5460,6 +5477,7 @@ impl Jit {
         self.d3_tainted.0.fill(0);
         self.hot.d3_tainted_any = 0;
         self.d3_partial_streak.0.fill(0);
+        self.d3_ran_out.0.fill(0);
         self.opt_non_d3.clear();
         self.opt_osr_runs.clear();
         self.cross_code_epoch = self.cross_code_epoch.wrapping_add(1);
@@ -5516,6 +5534,39 @@ impl Jit {
     #[inline(always)]
     pub(crate) fn state_epoch(&self) -> u32 {
         self.state_epoch
+    }
+
+    /// Whether every call of `proto` needs a frame in `Vm::frames`: legacy
+    /// `f.arguments` and `f.caller` walk them. A body that names either
+    /// property may ask about itself. Another function may ask too, and
+    /// `node.arguments` is an ordinary property in every parser and compiler,
+    /// so other sloppy functions keep theirs from the first read that did
+    /// find a function there.
+    #[inline]
+    pub(crate) fn needs_live_frame(&self, proto: &crate::bytecode::FuncProto) -> bool {
+        proto_reads_legacy_fn_props(proto)
+            || (self.live_frames && !proto.is_strict && !proto.lexical_this)
+    }
+
+    /// Make every sloppy function keep a live frame from here on. The bodies
+    /// compiled before are parked (one may be running) and compile again:
+    /// they can be entered without a frame, or have such a callee inlined.
+    pub(crate) fn keep_live_frames(&mut self) {
+        if std::mem::replace(&mut self.live_frames, true) {
+            return;
+        }
+        let compiled: Vec<u32> = self.compiled.keys().copied().collect();
+        for func_id in compiled {
+            if self.opt_bodies.contains(&func_id) {
+                self.evict_opt(func_id);
+            } else if let Some(f) = self.take_tier_c_body(func_id) {
+                self.retired_fns.push(f);
+                self.clear_count(func_id);
+                self.set_fn_state(func_id, FN_COLD);
+                self.clear_cross_entry(func_id);
+            }
+        }
+        self.self_cache = None;
     }
 
     /// Bodies evicted so far (parked, never freed): a count that only grows.
@@ -6555,7 +6606,7 @@ impl Jit {
                     // As in Tier C, legacy f.arguments and f.caller walk the
                     // live frame stack. Tiering up must not make the body
                     // reachable through a frame-free dynamic call or apply.
-                    if proto_reads_legacy_fn_props(proto) {
+                    if self.needs_live_frame(proto) {
                         self.clear_cross_entry(func_id);
                         self.opt_non_d3.insert(func_id);
                         return;
@@ -6814,7 +6865,7 @@ impl Jit {
                 // real frame setup and `try_run_jit`.
                 if proto.arguments_reg.is_some()
                     || proto.is_generator
-                    || proto_reads_legacy_fn_props(proto)
+                    || self.needs_live_frame(proto)
                     || proto_has_super_ctor(proto)
                     || proto_has_new_target(proto)
                 {

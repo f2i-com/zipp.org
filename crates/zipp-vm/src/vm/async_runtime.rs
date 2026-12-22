@@ -1370,14 +1370,18 @@ impl<'p> Vm<'p> {
     /// The `yield*` suspension at `yield_ip` of a frame `gen_enter_inline`
     /// pushed: park it, and complete the consumer's step with `v`, not done.
     /// `raw`: `v` is the inner iterator's own result object, which a `yield*`
-    /// consumer forwards as it is, and a `for-of` reads `done` and `value`
-    /// from, as `IterNext` reads such a step.
+    /// consumer forwards as it is unless it reads as done now, and a `for-of`
+    /// reads `done` and `value` from, as `IterNext` reads such a step.
     #[cold]
     #[inline(never)]
     pub(crate) fn gen_yield_delegate_inline(&mut self, v: Value, yield_ip: usize, raw: bool) -> Result<(), Thrown> {
         let (value_dst, done_dst, delegate) = self.gen_park_inline(yield_ip);
+        let top = self.frames.len() - 1;
+        // The consumer's position is in its frame alone here, and a call a
+        // compiled accessor makes records its own return position in the top
+        // frame: keep it across the Gets.
+        let ip = self.frames[top].ip;
         if raw && !delegate {
-            let top = self.frames.len() - 1;
             // A `next()` call answers with the inner result object itself.
             if done_dst == GEN_STEP_OBJECT {
                 let base = self.frames[top].base;
@@ -1385,18 +1389,20 @@ impl<'p> Vm<'p> {
                 self.frames[top].ip += 1;
                 return Ok(());
             }
-            let (val, done) = match self.iter_result_unwrap(v) {
-                Some(p) => p,
-                None => {
-                    let done = self.get_prop(v, "done")?;
-                    (self.get_prop(v, "value")?, done)
-                }
-            };
             let base = self.frames[top].base;
-            self.regs[base + value_dst as usize] = val;
-            self.regs[base + done_dst as usize] = done;
+            let step = self.iter_step_result(base, v, value_dst, done_dst);
+            self.frames[top].ip = ip;
+            step?;
             self.frames[top].ip += 1;
             return Ok(());
+        }
+        if raw {
+            let step = self.raw_step_complete(v);
+            self.frames[top].ip = ip;
+            if let Some(val) = step? {
+                self.gen_inline_deliver(value_dst, done_dst, delegate, val, true);
+                return Ok(());
+            }
         }
         self.gen_inline_deliver(value_dst, done_dst, delegate, v, false);
         if delegate {

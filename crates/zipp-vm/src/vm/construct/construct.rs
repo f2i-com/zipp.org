@@ -1152,17 +1152,21 @@ impl<'p> Vm<'p> {
                 // `[0]`/`[1]` getter or adder left the iterator open
                 // (staging/sm/Map/constructor-iterator-close.js).
                 let map_v = Value::heap(self.heap.alloc_map_settled());
+                // The adder is read off the new object: newTarget's prototype
+                // comes first.
+                let map_v = self.set_ctor_proto(map_v, over);
                 if !a0.is_nullish() {
                     self.add_entries_via_adder(map_v, a0, true)?;
                 }
-                return Ok(self.set_ctor_proto(map_v, over));
+                return Ok(map_v);
             }
             if p == self.set_proto && self.set_proto != 0 {
                 let set_v = Value::heap(self.heap.alloc_set_settled());
+                let set_v = self.set_ctor_proto(set_v, over);
                 if !a0.is_nullish() {
                     self.add_entries_via_adder(set_v, a0, false)?;
                 }
-                return Ok(self.set_ctor_proto(set_v, over));
+                return Ok(set_v);
             }
             if p == self.date_proto && self.date_proto != 0 {
                 let ms = self.date_new_ms(args)?;

@@ -64,7 +64,7 @@ pub const PROP_CLASS_GETTER: u64 = 0x7FFE_DEAD_BEEF_0004;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_self_call(
     ops: &mut crate::codegen::X64Asm,
-    ip: usize,
+    at: Resume,
     bail: dynasmrt::DynamicLabel,
     self_entry: dynasmrt::DynamicLabel,
     func_id: u32,
@@ -74,7 +74,6 @@ pub(crate) fn emit_self_call(
     arg_base: u16,
     argc: u16,
     reg_count: u16,
-    self_val_bits: u64,
 ) {
     let depth_off = crate::vm::JIT_RECURSE_DEPTH_OFFSET as i32;
     let regs_ptr_off = crate::vm::host_api::JIT_REGS_PTR_OFFSET as i32;
@@ -145,7 +144,7 @@ pub(crate) fn emit_self_call(
         // interpreter (`=> bail`) re-executes this Call op, which reads
         // `regs[callee]`. Writing it only on the cold path keeps the hot path
         // free of the per-call self-Value store.
-        ; mov rax, QWORD self_val_bits as i64
+        ; mov rax, QWORD at.self_val_bits as i64
         ; mov [rbx + dreg(callee)], rax
         ; mov rcx, rdi                       // vm
         ; mov rdx, rbx                        // caller window base
@@ -158,7 +157,7 @@ pub(crate) fn emit_self_call(
         ; => store
         ; mov [rbx + dreg(dst)], rax
     );
-    emit_bail(ops, ip, bail);
+    emit_bail(ops, at, bail);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
