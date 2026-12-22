@@ -373,10 +373,14 @@ jobs:
           # ZIPP Lite: the JavaScript core without Intl, Temporal, Python or
           # torch, in the size-first `lite` Cargo profile. optimize-wasm.sh
           # takes the smaller raw module for it, as build-variants.sh does.
+          # `pgo`: the one profile-guided module. pgo-build.sh trains an
+          # instrumented build of this commit on bench/pgo-training first,
+          # and fails the job rather than leave a module without the profile.
           - variant: lite
             suffix: web-lite
             features: "--features lite"
             profile: lite
+            pgo: true
             optimize_flags: "--prefer-raw-size"
             stack_bytes: 1048576
             languages: '["javascript"]'
@@ -440,6 +444,12 @@ jobs:
         run: |
           rustup toolchain install 1.92.0 --profile minimal --no-self-update
           rustup target add wasm32-unknown-unknown --toolchain 1.92.0
+
+      # llvm-profdata, which indexes the training profile, comes with the
+      # toolchain's llvm-tools component.
+      - name: Install the toolchain's LLVM tools
+        if: matrix.pgo
+        run: rustup component add llvm-tools --toolchain 1.92.0
 
       - name: Select the Node.js smoke-test runtime
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -506,8 +516,12 @@ jobs:
         run: |
           set -euo pipefail
           # shellcheck disable=SC2086
-          CARGO_ENCODED_RUSTFLAGS="$(bash ./remap-paths.sh $RUSTFLAGS)" \
-            cargo build --locked --profile ${{ matrix.profile }} --target wasm32-unknown-unknown ${{ matrix.features }}
+          if [[ "${{ matrix.pgo }}" == true ]]; then
+            bash ./pgo-build.sh target $RUSTFLAGS
+          else
+            CARGO_ENCODED_RUSTFLAGS="$(bash ./remap-paths.sh $RUSTFLAGS)" \
+              cargo build --locked --profile ${{ matrix.profile }} --target wasm32-unknown-unknown ${{ matrix.features }}
+          fi
 
       # The one shared list (tests/node/run-boundary-suite.cjs): the same
       # checks CI runs, including the parse-shape limits calibrated against

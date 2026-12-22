@@ -5671,3 +5671,7 @@ mod tests {
         assert_eq!(compiled_min.state_mut().take_output(), vec!["42"]);
     }
 }
+
+// Last, so that no line number above depends on it.
+#[cfg(zipp_pgo_capture)]
+mod pgo_capture;

@@ -9,9 +9,10 @@
 # Leaves in <out-dir> the files a release publishes (six .wasm and the kit's
 # .zip) plus the unpacked kit and each variant's glue and Node package.
 #
-# Requires what the CI jobs install: Rust 1.92.0 with wasm32-unknown-unknown,
-# the pinned wasm-bindgen CLI and Binaryen 125. ZIPP_SOURCE_SHA defaults to
-# HEAD; the engines report it as their source.
+# Requires what the CI jobs install: Rust 1.92.0 with wasm32-unknown-unknown
+# and llvm-tools (Lite is profile-guided: ../pgo-build.sh), the pinned
+# wasm-bindgen CLI and Binaryen 125. ZIPP_SOURCE_SHA defaults to HEAD; the
+# engines report it as their source.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 crate="$(dirname "$here")"
@@ -34,8 +35,12 @@ for v in javascript lite javascript-typescript javascript-python javascript-pyth
   dir="target/release-variants/$v"
   flags="-Dwarnings -C link-arg=--max-memory=1073741824 -C link-arg=-zstack-size=${STACK[$v]}"
   # shellcheck disable=SC2086
-  CARGO_ENCODED_RUSTFLAGS="$(bash ./remap-paths.sh +1.92.0 $flags)" \
-    cargo +1.92.0 build --locked --profile "$profile" --target "$target" --target-dir "$dir" ${FEATURES[$v]}
+  if [ "$v" = lite ]; then
+    bash ./pgo-build.sh "$dir" $flags
+  else
+    CARGO_ENCODED_RUSTFLAGS="$(bash ./remap-paths.sh +1.92.0 $flags)" \
+      cargo +1.92.0 build --locked --profile "$profile" --target "$target" --target-dir "$dir" ${FEATURES[$v]}
+  fi
   built="$dir/$target/$profile/zipp_wasm.wasm"
   pkg="$out/node-$v"
   rm -rf "$pkg"

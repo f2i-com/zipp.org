@@ -35,6 +35,11 @@ Ordered shift/value tuples, cooked strings of at least eight characters
 characters must also be disjoint from scored inputs. This keeps number and
 literal normalization from hiding a copied data or reducer kernel.
 
+The ZIPP Lite WebAssembly module trains on the same corpus, interpreted, in an
+instrumented build of its own (`crates/zipp-wasm/pgo-build.sh`), against the
+same expected output. The WebAssembly benchmarks outside `bench/`, in
+`crates/zipp-wasm/tests/node/bench*.cjs`, are scored programs too.
+
 Do not add, translate, rename, resize, or mechanically derive a workload from a
 scored benchmark. New training programs need independent code, data, topology,
 and checksums. The current mechanism-level inputs include a fan-out/fan-in async

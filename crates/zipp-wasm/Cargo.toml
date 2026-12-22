@@ -76,6 +76,11 @@ opt-level = "z"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# `zipp_pgo_capture` is set by pgo-build.sh, for the module it trains ZIPP Lite
+# in and discards (src/pgo_capture.rs). Never by a build that is published.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(zipp_pgo_capture)"] }
+
 [dependencies]
 # The engine, interpreter-only: the JIT tiers emit x86-64/ARM64 native code and
 # have no meaning on wasm (see zipp-vm's `jit` feature).

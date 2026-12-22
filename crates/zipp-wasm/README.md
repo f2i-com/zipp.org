@@ -47,7 +47,8 @@ built into `all`, or added to `python` at run time from a second module,
 
 | variant | features | entry points |
 | --- | --- | --- |
-| `lite` | `--profile lite --features lite` | JavaScript core; no Intl, Temporal, Python or Torch |
+| `lite` | `--profile lite --features lite`, [profile-guided](#the-profile-guided-lite-build) | JavaScript core; no Intl, Temporal, Python or Torch |
+| `lite-plain` | `--profile lite --features lite` | the same, built once and without a profile: smaller and slower |
 | `javascript` (default) | none | `initScript`, `initSource(src, "javascript")` |
 | `typescript` | `--features typescript` | the above plus `initSource(src, "typescript")` |
 | `php` | `--features php` | JavaScript and PHP, including `initPhpProject` |
@@ -62,7 +63,8 @@ cd crates/zipp-wasm
 ./build-variants.sh                   # javascript and all, into dist/<variant>/
 ./build-variants.sh python torch      # Python and a separate torch package
 ./build-variants.sh php rust          # separate PHP and Rust engines
-./build-variants.sh lite              # separate ZIPP Lite package in dist/lite/
+./build-variants.sh lite              # ZIPP Lite as released, in dist/lite/
+./build-variants.sh lite-plain        # ZIPP Lite without the profile
 ```
 
 The script builds each engine in its own target directory, applies the
@@ -100,13 +102,68 @@ These are deterministic core-language defaults, not locale-aware formatting.
 `JSON.parse(zippProfile()).variant` reports `"lite"` or `"full"`, and
 `omittedFeatures` lists Lite's exclusions. The `lite` Cargo profile uses
 `opt-level = "z"` with the release profile's LTO and hardening. This explicitly trades
-execution speed for size. Use `--release --features lite` for the same feature
-set with throughput-oriented optimization. Standard builds keep `--release`.
+execution speed for size, and the profile below buys part of the speed back.
+Use `--release --features lite` for the same feature set with
+throughput-oriented optimization. Standard builds keep `--release`.
 
 See [the latest size audit](../../docs/archive/validation/2026-10-09-engine-size-round11.md)
 for measured sizes, speed tradeoffs and the remaining gap to QuickJS. To test
 the built Lite package, generate a Node package with wasm-bindgen and run
 `tests/node/lite.cjs` using `pkg-redirect.cjs` / `ZIPP_PKG` (see the Node test README).
+
+#### The profile-guided Lite build
+
+At `opt-level = "z"` the interpreter's small helpers stay calls. A profile
+tells LLVM which of them are hot, and it inlines those alone. Releases after
+0.0.51 ship Lite built this way; every other module keeps the plain build.
+
+`pgo-build.sh` does it, for `build-variants.sh`, `embed-kit/build-release.sh`
+and the release workflow alike. It compiles the source twice: first an
+instrumented module, which runs the [PGO training
+corpus](../../bench/pgo-training/README.md) under Node and is then discarded,
+then the module that is kept. The profile always comes from the source being
+built; none is checked in. A missing tool, a training program with the wrong
+output, an empty profile or a function that does not match its profile stops
+the build. The instrumented module's extra code (`src/pgo_capture.rs`) is
+compiled only under a `cfg` that `pgo-build.sh` sets for it, and the build
+checks that the kept module has none of it.
+
+It needs one component beyond the setup above:
+
+```sh
+rustup component add llvm-tools --toolchain 1.92.0
+```
+
+`./build-variants.sh lite-plain` needs neither that nor the second build.
+
+Measured on 22 December 2026 on commit 9b666a59 (after 0.0.51) with the
+release's flags and post-processing, on Linux x86-64:
+
+| variant | raw | Brotli-11 |
+| --- | ---: | ---: |
+| `lite-plain` | 2,540,649 | 778,812 |
+| `lite` | 2,697,637 | 819,470 (+5.2%) |
+
+Time of `lite` as a multiple of `lite-plain`'s on a warmed-up module, over
+benchmark programs outside the training corpus (geometric mean, Windows
+x86-64; the machine was busy, so single programs varied):
+
+| host | time |
+| --- | ---: |
+| Node 24 | 0.74 |
+| Chromium 153 | 0.75 |
+| Firefox 155 | 0.86 |
+| WebKit 26.6 | 0.84 to 0.92 |
+
+Outputs, metered steps and guest memory are the same. The gain is for work
+that lasts: a host that starts a process, runs one script for less than about
+a second and exits sees little of it, and one such script was slower, because
+the host is still compiling the larger functions. Starting the very first
+script of a process takes a few milliseconds more. Node's own memory was 20 to
+42 MB higher after a benchmark, for the same reason.
+Two builds of one commit in one directory are byte-identical; another
+directory gives the crates other names, and a module of slightly different
+size, so compare builds made at the same path.
 
 There is deliberately no Python-only variant. The engine is the JavaScript VM
 and the Python runtime's helpers are themselves JavaScript that the VM

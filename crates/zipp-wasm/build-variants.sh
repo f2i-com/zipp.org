@@ -2,7 +2,10 @@
 # Build the zipp-wasm artifacts with the README's exact post-processing, and
 # print their raw and Brotli sizes side by side:
 #
-#   lite        JavaScript core without Intl, Temporal, Python or Torch
+#   lite        JavaScript core without Intl, Temporal, Python or Torch, built
+#               with a profile (pgo-build.sh), as releases ship it
+#   lite-plain  the same without the profile: smaller and slower, one build
+#               instead of two, and no llvm-tools component needed
 #   javascript  JavaScript only (the shipped default)
 #   typescript  JavaScript + TypeScript (types read and dropped)
 #   python      JavaScript + Python, without the torch package
@@ -31,11 +34,14 @@ RUSTFLAGS="${RUSTFLAGS:--C link-arg=--max-memory=1073741824 -C link-arg=-zstack-
 # variable in preference to RUSTFLAGS.
 # shellcheck disable=SC2086
 ENGINE_RUSTFLAGS="$(bash ./remap-paths.sh +1.92.0 $RUSTFLAGS)"
+# pgo-build.sh takes the flags themselves: it adds its own to them.
+LITE_RUSTFLAGS="$RUSTFLAGS"
 TORCH_RUSTFLAGS="$(bash ./remap-paths.sh +1.92.0 -C link-arg=--strip-all)"
 unset RUSTFLAGS
 
 declare -A FEATURES=(
   [lite]="--features lite"
+  [lite-plain]="--features lite"
   [javascript]=""
   [typescript]="--features typescript"
   [python]="--features python-base"
@@ -49,7 +55,7 @@ variants=("$@")
 [ ${#variants[@]} -eq 0 ] && variants=(javascript all)
 
 for v in "${variants[@]}"; do
-  [ -n "${FEATURES[$v]+x}" ] || { echo "unknown variant '$v' (lite | javascript | typescript | python | torch | all | interop)" >&2; exit 2; }
+  [ -n "${FEATURES[$v]+x}" ] || { echo "unknown variant '$v' (lite | lite-plain | javascript | typescript | python | torch | all | interop)" >&2; exit 2; }
 done
 
 compress() {
@@ -79,19 +85,24 @@ for v in "${variants[@]}"; do
     continue
   fi
   profile=release
-  [ "$v" = lite ] && profile=lite
-  echo "=== $v: cargo build --profile $profile --target $TARGET ${FEATURES[$v]}"
-  # shellcheck disable=SC2086
-  CARGO_ENCODED_RUSTFLAGS="$ENGINE_RUSTFLAGS" \
-    cargo +1.92.0 build --locked --profile "$profile" --target "$TARGET" --target-dir "target/variants/$v" ${FEATURES[$v]}
+  opt_flags=()
+  case "$v" in lite | lite-plain) profile=lite opt_flags=(--prefer-raw-size) ;; esac
+  if [ "$v" = lite ]; then
+    echo "=== $v: pgo-build.sh"
+    # shellcheck disable=SC2086
+    bash ./pgo-build.sh "target/variants/$v" $LITE_RUSTFLAGS
+  else
+    echo "=== $v: cargo build --profile $profile --target $TARGET ${FEATURES[$v]}"
+    # shellcheck disable=SC2086
+    CARGO_ENCODED_RUSTFLAGS="$ENGINE_RUSTFLAGS" \
+      cargo +1.92.0 build --locked --profile "$profile" --target "$TARGET" --target-dir "target/variants/$v" ${FEATURES[$v]}
+  fi
   rm -rf "$out"
   wasm-bindgen --target web --out-dir "$out" \
     --remove-name-section --remove-producers-section \
     "target/variants/$v/$TARGET/$profile/zipp_wasm.wasm"
   node tests/node/strip-target-features.cjs "$out/zipp_wasm_bg.wasm" "$out/zipp_wasm_bg.stripped.wasm"
   mv "$out/zipp_wasm_bg.stripped.wasm" "$out/zipp_wasm_bg.wasm"
-  opt_flags=()
-  [ "$v" = lite ] && opt_flags+=(--prefer-raw-size)
   ZIPP_WASM_PRECOMPRESS=1 bash optimize-wasm.sh "$out/zipp_wasm_bg.wasm" "${opt_flags[@]}"
   node tests/node/check-wasm-memory.cjs "$out/zipp_wasm_bg.wasm"
   sizes+=("$v $(wc -c < "$out/zipp_wasm_bg.wasm") $(wc -c < "$out/zipp_wasm_bg.wasm.br")")
