@@ -1456,6 +1456,10 @@ mod lazy_tests {
     #[test]
     fn skip_body_preparser_matches_eager() {
         let sources = [
+            // Skipped functions inside one that is not skipped (its regex): the outer scopes' names
+            // that only they use are captured through it.
+            "var top = 1; (function () { var a = 1; function used() { return 2; } function mk(n) { var re = /x/; return { f: function () { return used() + a + n; } }; } console.log(mk(1).f()); })();",
+            "var top = 1; var o = (() => { var a = 1, mid = (n) => { var re = /x/, b = 5; return () => { return [a, b, n, re.test('x')].join(); }; }; return { mid }; })(); console.log(o.mid(7)());",
             // Nested closures, upvalue forwarding, and nested skipped functions.
             "(() => { var g = 1; function outer(a) { var b = a + g; function mid() { return function inner(c) { return a + b + c + g; }; } return mid; } console.log(outer(1)()(2), outer(5)()(6)); })();",
             // Template literals with nested substitutions & object literals inside ${...}.

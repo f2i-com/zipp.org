@@ -159,6 +159,22 @@ mod memo {
         /// with zero per-function `FxHashSet` allocation or `memo::arena` writes.
         #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
         static LAZY_FILTER: std::cell::Cell<*const ()> = const { std::cell::Cell::new(std::ptr::null()) };
+        /// How many scans a filter has cut short.
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        static CUT_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Read before names are collected and given to [`put`] with them: a scan that a filter
+    /// cuts short meanwhile leaves them incomplete.
+    pub fn cut_scans() -> u64 {
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        {
+            CUT_SCANS.with(|c| c.get())
+        }
+        #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
+        {
+            0
+        }
     }
 
     /// Run `f` with `bound` installed as the active lazy-body identifier filter.
@@ -194,6 +210,7 @@ mod memo {
         }
         // SAFETY: `ptr` points to a live `Names<'_>` owned by `with_lazy_filter` on this stack.
         let filter: &super::Names<'_> = unsafe { &*(ptr as *const super::Names<'_>) };
+        CUT_SCANS.with(|c| c.set(c.get() + 1));
         if filter.is_empty() {
             return true;
         }
@@ -376,7 +393,11 @@ mod memo {
         })
     }
 
-    pub fn put(key: Key, names: &super::Names<'_>) {
+    /// Record all the names of `key`, collected since [`cut_scans`] gave `cuts`.
+    pub fn put(key: Key, names: &super::Names<'_>, cuts: u64) {
+        if cut_scans() != cuts {
+            return;
+        }
         STACK.with(|s| {
             if let Some(frame) = s.borrow_mut().last_mut() {
                 if let (Ok(start), Ok(len)) = (u32::try_from(frame.arena.len()), u32::try_from(names.len())) {
@@ -4140,6 +4161,7 @@ fn fn_node_free<'a>(f: &'a Function, out: &mut Names<'a>) {
         return;
     }
     let key = (f as *const Function as usize, f.span.start, f.span.end, 0);
+    let cuts = memo::cut_scans();
     let mut param_names = param_names(&f.params);
     // An ordinary function BINDS its own `arguments` (and `this`), so a reference
     // to `arguments` inside it is NOT free — it must not leak out as a capture of
@@ -4162,7 +4184,7 @@ fn fn_node_free<'a>(f: &'a Function, out: &mut Names<'a>) {
             })
         };
         debug_assert!(scanned, "lazy_span requires an active capture::Session with source");
-        memo::put(key, &own);
+        memo::put(key, &own, cuts);
         if out.is_empty() {
             *out = own;
         } else {
@@ -4172,7 +4194,7 @@ fn fn_node_free<'a>(f: &'a Function, out: &mut Names<'a>) {
     }
     let mut own = free_vars_in(&param_names, &f.body.stmts);
     params_free(&f.params, &param_names, &mut own);
-    memo::put(key, &own);
+    memo::put(key, &own, cuts);
     if out.is_empty() {
         *out = own;
     } else {
@@ -4303,6 +4325,7 @@ fn arrow_free<'a>(a: &'a Arrow, out: &mut Names<'a>) {
         return;
     }
     let key = (a as *const Arrow as usize, a.span.start, a.span.end, 1);
+    let cuts = memo::cut_scans();
     let param_names = param_names(&a.params);
     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
     if let ArrowBody::Block(b) = &a.body {
@@ -4322,7 +4345,7 @@ fn arrow_free<'a>(a: &'a Arrow, out: &mut Names<'a>) {
                 })
             };
             debug_assert!(scanned, "lazy_span requires an active capture::Session with source");
-            memo::put(key, &own);
+            memo::put(key, &own, cuts);
             if out.is_empty() {
                 *out = own;
             } else {
@@ -4333,7 +4356,7 @@ fn arrow_free<'a>(a: &'a Arrow, out: &mut Names<'a>) {
     }
     let mut own = free_vars_arrow_in(&param_names, &a.body);
     params_free(&a.params, &param_names, &mut own);
-    memo::put(key, &own);
+    memo::put(key, &own, cuts);
     if out.is_empty() {
         *out = own;
     } else {
