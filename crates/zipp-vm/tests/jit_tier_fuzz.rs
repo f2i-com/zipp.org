@@ -343,8 +343,10 @@
 
 #![allow(clippy::too_many_arguments)]
 
-//! Pins x86-64 JIT mechanisms from the engine's logs and counters, which the interpreter-only profiles never emit; compiled only where that tier exists, like the other tier-pinning suites.
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+//! Compiled where the engine has a JIT to compare: x86-64 and ARM64. The
+//! interpreter-only profiles have one tier and emit none of the logs and
+//! counters the mechanism tests read.
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -717,10 +719,35 @@ const MODES: &[Mode] = &[
         name: "accalways",
         env: &[("ZIPP_ACC_ALWAYS_EMIT", "1")],
     },
+    // The interpreter's own tiers: the plain dispatch loop, the lite loop
+    // without the loop runner, and the loop runner entered at once. They run
+    // only while the JIT is off.
+    Mode {
+        name: "nolite",
+        env: &[("ZIPP_NOJIT", "1"), ("ZIPP_NO_LITE", "1")],
+    },
+    Mode {
+        name: "norunner",
+        env: &[("ZIPP_NOJIT", "1"), ("ZIPP_NO_LOOP_RUNNER", "1")],
+    },
+    Mode {
+        name: "runnereager",
+        env: &[("ZIPP_NOJIT", "1"), ("ZIPP_LOOP_RUNNER_EAGER", "1")],
+    },
+    // ARM64 starts JavaScript interpreted, so its JIT has to be asked for.
+    Mode {
+        name: "jitlarge",
+        env: &[("ZIPP_JIT_LARGE", "1")],
+    },
+    Mode {
+        name: "jitlargethr1",
+        env: &[("ZIPP_JIT_LARGE", "1"), ("ZIPP_JIT_THRESHOLD", "1")],
+    },
 ];
 
 /// The subset the normal suite runs: the interpreter, both threshold shifts, and
 /// the switches whose emitters own the most register-allocation state.
+#[cfg(target_arch = "x86_64")]
 const CI_MODES: &[&str] = &[
     "base",
     "nojit",
@@ -730,6 +757,18 @@ const CI_MODES: &[&str] = &[
     "noicgate",
     "nointsplice",
     "notypesplit",
+];
+
+/// ARM64 has none of those emitters: its subset is the interpreter's tiers and
+/// the int32 JIT.
+#[cfg(target_arch = "aarch64")]
+const CI_MODES: &[&str] = &[
+    "base",
+    "nolite",
+    "norunner",
+    "runnereager",
+    "jitlarge",
+    "jitlargethr1",
 ];
 
 fn mode(name: &str) -> &'static Mode {

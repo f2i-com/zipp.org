@@ -47,7 +47,15 @@ jobs:
         run: cargo +stable test --locked -p zipp-vm --lib
       - name: ARM64 tier differential slice
         if: runner.os == 'Linux'
-        run: cargo +stable test --locked -p zipp-vm --test jit_tier_fuzz tier_differential_ci_slice -- --exact --nocapture
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=(tier_differential_ci_slice node_oracle_slice)
+          listed=$(cargo +stable test --locked -p zipp-vm --test jit_tier_fuzz -- --list)
+          for name in "${tests[@]}"; do
+            grep -qx "$name: test" <<<"$listed" || { echo "$name is not compiled on this target" >&2; exit 1; }
+          done
+          cargo +stable test --locked -p zipp-vm --test jit_tier_fuzz -- --exact --nocapture "${tests[@]}"
       - name: Sandboxed CLI integration tests
         if: runner.os == 'Linux'
         run: cargo +stable test --locked -p zipp-cli --test sandbox
