@@ -2103,7 +2103,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         }
         if argc == 3
             && matches!(op, crate::bytecode::StaticFn::ObjectDefineProperty)
-            && !self.heap.gc_requested
+            && !self.heap.gc_requested()
             && !self.gc_stress
             && crate::vm::define_fn_name_fast_enabled()
             && self.static_fn_is_intrinsic(op, callee, this_v)

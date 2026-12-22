@@ -1832,9 +1832,12 @@ impl super::Jit {
             }
         }
         // Another Tier C body is being made to replace this one: asked for
-        // now, Tier O would be forgotten when it is installed.
+        // now, Tier O would be forgotten when it is installed. This look may
+        // be the only one: a loop that calls nothing but compiled code
+        // enters no other place that polls.
         if self.mem_pending.contains_key(&func_id) {
             self.opt_poll_after(func_id);
+            self.opt_poll();
             return;
         }
         if let Some(c) = self.opt_counters.get_mut(&func_id) {
@@ -2050,8 +2053,16 @@ impl super::Jit {
         }
     }
 
+    /// `func_id`, which runs on in its last body while Tier C makes the next
+    /// one, looks for it soon. Gives the count it had left, for the new body.
+    pub(super) fn mem_look_soon(&mut self, func_id: u32) -> Option<u32> {
+        let left = self.opt_counters.get(&func_id).map(|c| **c)?;
+        self.opt_poll_after(func_id);
+        Some(left)
+    }
+
     /// `func_id`'s Tier C body asks again after `POLL_ENTRIES` entries.
-    fn opt_poll_after(&mut self, func_id: u32) {
+    pub(super) fn opt_poll_after(&mut self, func_id: u32) {
         if let Some(c) = self.opt_counters.get_mut(&func_id) {
             **c = POLL_ENTRIES * TIER_UP_SCALE;
         }
@@ -2120,6 +2131,13 @@ impl super::Jit {
         self.opt_poll();
         (self.mem_pending.contains_key(&func_id) || self.opt_pending.contains_key(&func_id))
             && !self.compiled.contains_key(&func_id)
+    }
+
+    /// Whether any body is being made on the helper thread, or is finished
+    /// and not installed.
+    #[inline]
+    pub(crate) fn code_pending(&self) -> bool {
+        !self.mem_pending.is_empty() || !self.opt_pending.is_empty()
     }
 
     /// Whether a new body of `func_id` is being made, so that what its present

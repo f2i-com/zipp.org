@@ -14376,6 +14376,20 @@ pub const INTERN_PREFIX_EXTRA: u32 = INTERN_PAD2_COUNT;
 /// prefix, the pad2 table contains multi-character `Str`s.
 pub const INTERN_PINNED_END: u32 = INTERN_PAD2_END;
 
+/// What the back-edge of a compiled loop looks for, compared as one word
+/// (`JIT_LOOP_POLL_OFFSET`).
+#[repr(C, align(4))]
+#[derive(Default)]
+pub(crate) struct LoopPoll {
+    /// A collection is requested (`Heap::gc_requested`).
+    pub(crate) gc: bool,
+    /// Code is being made on a helper thread, and the loop is to look
+    /// whether it is finished (`Vm::jit_code_coming`).
+    #[cfg_attr(not(jit_native), allow(dead_code))]
+    pub(crate) code: bool,
+    _pad: [bool; 2],
+}
+
 /// Bit positions inside [`HeapHot::jit_slow_flags`], packing the 8 rare JIT
 /// slow-path guards into a single byte in the hot mirror cache line.
 pub(crate) const JIT_SLOW_GC_REQUESTED: u8 = 1 << 0;
@@ -14851,7 +14865,7 @@ pub struct Heap {
     live: usize,
     /// `alloc` sets this once the live count passes `gc_threshold`; the interpreter
     /// dispatch loop polls it at a safe point and runs a collection.
-    pub(crate) gc_requested: bool,
+    pub(crate) loop_poll: LoopPoll,
     /// The embedder's resident-byte ceiling, mirrored from the recorder's
     /// `heap_limit` by [`Heap::set_resident_ceiling`] so the slot table can
     /// refuse to DOUBLE past it. `usize::MAX` (the native default) leaves
@@ -15749,7 +15763,7 @@ impl Heap {
             array_snapshot_epoch: 0,
             free: Vec::new(),
             live,
-            gc_requested: false,
+            loop_poll: LoopPoll::default(),
             resident_ceiling: usize::MAX,
             string_limit: crate::vm::MAX_STRING_BYTES,
             non_heap_resident: Cell::new(0),
@@ -21970,7 +21984,7 @@ impl Heap {
     /// adaptive threshold). Cleared by `note_gc_done`.
     #[inline]
     pub fn gc_requested(&self) -> bool {
-        self.gc_requested
+        self.loop_poll.gc
     }
 
     #[inline]
@@ -21984,7 +21998,7 @@ impl Heap {
 
     #[inline]
     fn set_gc_requested(&mut self, on: bool) {
-        self.gc_requested = on;
+        self.loop_poll.gc = on;
         self.set_jit_slow_flag(JIT_SLOW_GC_REQUESTED, on);
     }
 
@@ -25934,7 +25948,7 @@ mod tests {
             heap.set_gc_requested(false);
             let suffix = u32::from(b'y');
             let mut head = heap.try_concat_field_strings(prefix, suffix).unwrap();
-            assert!(heap.gc_requested);
+            assert!(heap.gc_requested());
             assert_eq!(head, spare);
             assert_ne!(heap.version_of(head), version);
             assert_eq!(heap.hot_mirror[head as usize], HotMirror::CLEAR);
@@ -28697,7 +28711,7 @@ mod tests {
                 h.gc_threshold = live + 2;
                 h.set_gc_requested(false);
                 assert!(h.ready_cells_refill());
-                assert!(h.gc_requested);
+                assert!(h.gc_requested());
                 assert_eq!(h.live, live + READY_BATCH_MIN);
                 let reused = available.min(READY_BATCH_MIN);
                 assert_eq!(h.free.as_slice(), &slots[..available - reused]);

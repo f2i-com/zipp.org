@@ -10861,7 +10861,7 @@ impl<'p> Vm<'p> {
         let need_arg1 = (arg_mask & 2) != 0;
         let need_arg2 = (arg_mask & 4) != 0;
         while mi < n_matches {
-            if self.heap.gc_requested {
+            if self.heap.gc_requested() {
                 ok = false;
                 break;
             }
@@ -11719,7 +11719,7 @@ impl<'p> Vm<'p> {
                             let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
                             let this_bits = Value::UNDEFINED.bits();
                             while mi < n_matches {
-                                if self.heap.gc_requested {
+                                if self.heap.gc_requested() {
                                     break;
                                 }
                                 let base = mi * stride;

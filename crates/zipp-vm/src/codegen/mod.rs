@@ -111,6 +111,9 @@ struct MemInstall {
     has_method_plan: bool,
     /// For the log: leaf inlines, accessor arms, sites, direct misses.
     counts: [usize; 4],
+    /// What was left of the count to Tier O when its last body was put back
+    /// to run meanwhile (`mem_look_soon`).
+    count_left: Option<u32>,
 }
 
 /// Number of interpreter calls before a function is offered to the JIT.
@@ -7016,6 +7019,7 @@ impl Jit {
                     acc_emit.len(),
                     acc_emit.iter().filter(|s| s.direct_miss).count(),
                 ],
+                count_left: None,
             };
             let env = proto_mem::MemEnv {
                 proto,
@@ -7044,8 +7048,12 @@ impl Jit {
                 if let Some(addrs) = proto_mem::SharedStubs::ensure(stubs, &helpers) {
                     let job = opt::worker::MemJob::new(env, addrs, plans);
                     self.opt_worker.submit(func_id, body_gen, opt::worker::Work::Mem(job));
-                    self.mem_pending.insert(func_id, install);
                     self.opt_restore(func_id);
+                    let mut install = install;
+                    if self.compiled.contains_key(&func_id) {
+                        install.count_left = self.mem_look_soon(func_id);
+                    }
+                    self.mem_pending.insert(func_id, install);
                     return;
                 }
             }
@@ -7074,7 +7082,11 @@ impl Jit {
             json_walk,
             has_method_plan,
             counts,
+            count_left,
         } = install;
+        if let (Some(left), Some(c)) = (count_left, self.opt_counters.get_mut(&func_id)) {
+            **c = left;
+        }
         // SAFETY: a function's bytecode outlives the VM.
         let proto = unsafe { &*proto };
         let meter = self.meter;
@@ -7246,6 +7258,9 @@ impl Jit {
     fn mem_forget(&mut self, func_id: u32) {
         if let Some(p) = self.mem_pending.remove(&func_id) {
             self.opt_worker.cancel(p.body_gen);
+            if let (Some(left), Some(c)) = (p.count_left, self.opt_counters.get_mut(&func_id)) {
+                **c = left;
+            }
             if self.compiled.contains_key(&func_id) {
                 self.replace_body(func_id);
             } else {

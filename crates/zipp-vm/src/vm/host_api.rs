@@ -573,7 +573,12 @@ const _: () = {
 /// helper, whose safe point runs it.
 #[cfg(jit_native)]
 pub(crate) const JIT_GC_REQUESTED_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
-    + core::mem::offset_of!(crate::heap::Heap, gc_requested);
+    + core::mem::offset_of!(crate::heap::Heap, loop_poll)
+    + core::mem::offset_of!(crate::heap::LoopPoll, gc);
+/// `heap::LoopPoll`, 4 bytes: anything but 0 takes a loop to `jit_loop_gc_poll`.
+#[cfg(jit_native)]
+pub(crate) const JIT_LOOP_POLL_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, loop_poll);
 #[cfg(jit_native)]
 pub(crate) const JIT_GC_STRESS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, gc_stress);
 /// Packed bitmask of the 7 rare JIT guards (`JIT_SLOW_*` in `heap.rs`):

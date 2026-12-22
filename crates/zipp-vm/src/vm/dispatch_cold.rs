@@ -4459,6 +4459,20 @@ impl<'p> Vm<'p> {
     #[cold]
     #[inline(never)]
     pub(crate) fn jit_compile_on_entry(&mut self, func_id: u32, base: usize) {
+        self.jit_plan_on_entry(func_id, base);
+        self.jit_code_coming();
+    }
+
+    /// Have the loops that run look for finished code while a helper thread
+    /// is making some (`LoopPoll::code`).
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn jit_code_coming(&mut self) {
+        self.heap.loop_poll.code = self.jit.code_pending();
+    }
+
+    #[cfg(jit_native)]
+    fn jit_plan_on_entry(&mut self, func_id: u32, base: usize) {
         if self.jit.body_coming(func_id) || self.jit.get(func_id).is_some() {
             return;
         }

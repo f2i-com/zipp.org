@@ -8063,11 +8063,11 @@ pub(crate) fn compile_proto_mem(
                     && crate::codegen::loop_gc_poll_enabled()
                     && crate::codegen::loop_needs_gc_poll(&proto.code, target as usize, ip)
                 {
-                    use crate::vm::host_api::JIT_GC_REQUESTED_OFFSET;
+                    use crate::vm::host_api::JIT_LOOP_POLL_OFFSET;
                     let poll = ops.new_dynamic_label();
                     let t = labels[target as usize];
                     dynasm!(ops
-                        ; cmp BYTE [rdi + JIT_GC_REQUESTED_OFFSET as i32], 0
+                        ; cmp DWORD [rdi + JIT_LOOP_POLL_OFFSET as i32], 0
                         ; jne => poll
                         ; jmp => t
                         ; => poll

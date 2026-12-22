@@ -3414,7 +3414,9 @@ pub(crate) extern "efiapi" fn jit_iter_to_array_ic(
 }
 
 /// Win64 helper for a compiled loop's back-edge once a collection is
-/// requested: the interpreter's back-edge safe point (`maybe_gc`). A loop
+/// requested: the interpreter's back-edge safe point (`maybe_gc`). While a
+/// helper thread makes code it also looks whether some is finished: a loop
+/// calling only compiled functions passes no other place that does. A loop
 /// whose allocations all went through helpers that do not poll (a native
 /// method's result, its capture strings) and whose calls were inlined had no
 /// safe point at all: the heap grew by every object the loop made (4M slots
@@ -3429,6 +3431,10 @@ pub(crate) extern "efiapi" fn jit_iter_to_array_ic(
 pub(crate) extern "efiapi" fn jit_loop_gc_poll(vm: *mut core::ffi::c_void) {
     // SAFETY: as documented; the poll runs no user code.
     let vm = unsafe { &mut *(vm as *mut Vm) };
+    if vm.heap.loop_poll.code {
+        vm.jit.opt_poll();
+        vm.jit_code_coming();
+    }
     vm.maybe_gc();
 }
 
@@ -8216,7 +8222,7 @@ pub(crate) extern "efiapi" fn jit_d3_str_arr_search(
                 return crate::codegen::SELF_CALL_DEOPT;
             }
             if argc == 0 && matches!(str_memo, 6 | 16 | 17 | 19 | 20) {
-                if vm.heap.gc_requested || vm.gc_stress {
+                if vm.heap.gc_requested() || vm.gc_stress {
                     return crate::codegen::SELF_CALL_DEOPT;
                 }
                 if !matches!(vm.heap.get(idx), HeapObj::Str(hay) if hay.is_ascii()) {
@@ -8387,7 +8393,7 @@ pub(crate) extern "efiapi" fn jit_d3_str_arr_search(
                     }
                 }
                 2 => {
-                    if vm.heap.gc_requested || vm.gc_stress {
+                    if vm.heap.gc_requested() || vm.gc_stress {
                         return crate::codegen::SELF_CALL_DEOPT;
                     }
                     let sep_idx: Option<u32> = if argc == 0 || arg0.is_undefined() {

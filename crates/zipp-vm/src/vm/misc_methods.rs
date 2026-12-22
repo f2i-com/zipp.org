@@ -587,6 +587,7 @@ impl<'p> Vm<'p> {
                 self.global_route_epoch,
                 false,
             );
+            self.jit_code_coming();
         }
         let jit_epoch = self.jit.state_epoch();
         // The direct global routes the body was compiled with, as
@@ -856,7 +857,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             || self.jit_recurse_depth != 0
             || self.jit.metered()
             || self.gc_stress
-            || self.heap.gc_requested
+            || self.heap.gc_requested()
             || self.global_this == 0
             || !self.obj_realm.is_empty()
             || !self.closure_eval_scope.is_empty()

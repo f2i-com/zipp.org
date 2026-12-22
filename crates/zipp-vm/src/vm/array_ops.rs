@@ -1935,7 +1935,7 @@ let kernel: extern "efiapi" fn(
                 let recv_bits = receiver.bits();
                 let mut i = start;
                 while i < snapshot_len {
-                    if self.heap.gc_requested {
+                    if self.heap.gc_requested() {
                         break;
                     }
                     let Some(v) = self.array_live_element(idx, i) else {
@@ -3938,7 +3938,7 @@ let kernel: extern "efiapi" fn(
                 let recv_bits = receiver.bits();
                 let mut i = start;
                 while i < len {
-                    if self.heap.gc_requested {
+                    if self.heap.gc_requested() {
                         break;
                     }
                     let Some(v) = self.array_live_element(idx, i) else {
@@ -4177,7 +4177,7 @@ let kernel: extern "efiapi" fn(
                 let undef_bits = Value::UNDEFINED.bits();
                 let mut i = start;
                 while i < snapshot_len {
-                    if self.heap.gc_requested {
+                    if self.heap.gc_requested() {
                         break;
                     }
                     let Some(v) = self.array_live_element(idx, i) else {
@@ -6515,7 +6515,7 @@ let kernel: extern "efiapi" fn(
                         None => {
                             #[cfg(jit_native)]
                             let d3_res = if let Some((bridge, d3_entry, cb_idx)) = d3_cmp {
-                                if self.heap.gc_requested {
+                                if self.heap.gc_requested() {
                                     d3_cmp = None;
                                     None
                                 } else {
