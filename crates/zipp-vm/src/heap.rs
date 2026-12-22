@@ -14624,7 +14624,8 @@ pub struct Heap {
     /// demand signal `courier_flush`'s trim sizes each bucket by.
     #[cfg(not(feature = "safe-sandbox"))]
     obj_pool_pops: [usize; OBJ_POOL_BUCKETS],
-    /// Cumulative pool pops per bucket across a full major-GC cycle so major-GC
+    /// Cumulative pool pops per bucket across a full major-GC cycle, and the
+    /// requests the pool could not serve (`Heap::obj_pool_missed`), so major-GC
     /// trims keep the live working set instead of chopping active pools in half
     /// right before the next document burst.
     #[cfg(not(feature = "safe-sandbox"))]
@@ -15009,6 +15010,43 @@ const GEN_WEAK_KEY: u8 = 0b100_0000;
 /// already-prefetched `gen[i]` byte instead of touching `self.atoms` on every
 /// dying string.
 const GEN_ATOM: u8 = 0b1000_0000;
+
+/// Set `marks[i]` to whether slot `i` is not young, for every slot of `gen`.
+///
+/// Every minor collection does this over the whole heap. The compiler takes
+/// the collector for cold code and leaves a plain loop here at one slot per
+/// step, which made it the largest single loop of a minor outside the sweep,
+/// so the x86-64 form is written with the vector instructions themselves.
+#[inline(never)]
+fn fill_nonyoung(gen: &[u8], marks: &mut Vec<bool>) {
+    const { assert!(GEN_YOUNG == 0) };
+    marks.clear();
+    #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_and_si128, _mm_loadu_si128, _mm_min_epu8, _mm_set1_epi8, _mm_storeu_si128,
+        };
+        marks.reserve(gen.len());
+        let whole = gen.len() & !15;
+        // SAFETY: SSE2 is part of x86-64. Every load and store is of 16 bytes
+        // below `whole`, inside `gen` and inside the room just reserved, and
+        // the bytes stored are 0 or 1, the two values of a `bool`.
+        unsafe {
+            let from = gen.as_ptr();
+            let to = marks.as_mut_ptr().cast::<u8>();
+            let state = _mm_set1_epi8(GEN_STATE as i8);
+            let one = _mm_set1_epi8(1);
+            let mut i = 0;
+            while i < whole {
+                let g = _mm_and_si128(_mm_loadu_si128(from.add(i).cast::<__m128i>()), state);
+                _mm_storeu_si128(to.add(i).cast::<__m128i>(), _mm_min_epu8(g, one));
+                i += 16;
+            }
+            marks.set_len(whole);
+        }
+    }
+    marks.extend(gen[marks.len()..].iter().map(|&g| g & GEN_STATE != GEN_YOUNG));
+}
 
 #[inline(always)]
 fn is_obj_leaf(obj: &HeapObj) -> bool {
@@ -18124,6 +18162,7 @@ impl Heap {
     ) -> (Box<ObjMap>, usize) {
         debug_assert!(self.ready_on);
         let (shell, base) = if *exhausted {
+            self.obj_pool_missed(class);
             (None, self.val_slab[class].alloc_cell(cap))
         } else {
             let pair = self.take_shell_and_slab_cell(class as u8, owner_addr);
@@ -18461,6 +18500,17 @@ impl Heap {
         self.pop_obj_shell_steal(OBJ_POOL_OTHER)
     }
 
+    /// A shell of bucket `b` was wanted and no bucket had one. That is demand
+    /// as much as a shell handed out is. With only the latter counted, a pool
+    /// that ran dry was cut at the next major to about what it had held, and
+    /// a program whose objects live from one major to the next bought the
+    /// rest from the allocator and returned them to it in every cycle.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn obj_pool_missed(&mut self, b: usize) {
+        self.obj_pool_pops_major[b] = self.obj_pool_pops_major[b].saturating_add(1);
+    }
+
     #[cfg(not(feature = "safe-sandbox"))]
     #[cold]
     #[inline(never)]
@@ -18487,6 +18537,7 @@ impl Heap {
             }
             Some(shell)
         } else {
+            self.obj_pool_missed(skip);
             None
         }
     }
@@ -20687,10 +20738,16 @@ impl Heap {
 
     /// Record that `idx` has been inserted as a key into a `WeakMap` or
     /// `WeakSet`. Cleared automatically on slot reclamation/recycling.
+    ///
+    /// A weak key is not a leaf, even one with no references of its own (a
+    /// function that captures nothing): the tracer marks a leaf without
+    /// visiting it, and visiting a key is what activates the values waiting
+    /// on it. Such a value was swept while its key was still reachable.
     #[inline(always)]
     pub(crate) fn set_weak_key(&mut self, idx: u32) {
         if self.nursery {
-            self.gen[idx as usize] |= GEN_WEAK_KEY;
+            let g = &mut self.gen[idx as usize];
+            *g = (*g & !GEN_LEAF) | GEN_WEAK_KEY;
         }
     }
 
@@ -21459,10 +21516,9 @@ impl Heap {
     /// `free_slot`), so the shared root walk and the unchanged `trace_edges`
     /// push — and therefore trace — ONLY young objects.
     pub fn gen_nonyoung_marks(&self) -> Vec<bool> {
-        self.gen
-            .iter()
-            .map(|&g| g & GEN_STATE != GEN_YOUNG)
-            .collect()
+        let mut marks = Vec::new();
+        fill_nonyoung(&self.gen, &mut marks);
+        marks
     }
 
     /// Every completed minor leaves an all-true base. Only the new young
@@ -21474,11 +21530,10 @@ impl Heap {
         }
         let mut marks = std::mem::take(&mut self.nonyoung_cache);
         // With many recycled slots the young log scatters writes across
-        // most cache lines. A contiguous generation scan can vectorize
-        // and reuse the same allocation. Keep sparse minors O(young).
+        // most cache lines. A contiguous generation scan is a vector loop
+        // into the same allocation. Keep sparse minors O(young).
         if self.young.len() >= self.gen.len().div_ceil(8) {
-            marks.clear();
-            marks.extend(self.gen.iter().map(|&g| g & GEN_STATE != GEN_YOUNG));
+            fill_nonyoung(&self.gen, &mut marks);
             return marks;
         }
         marks.resize(self.gen.len(), true);
@@ -28170,6 +28225,20 @@ mod tests {
             marks[i as usize] = true;
         }
         assert!(marks.iter().all(|&marked| marked));
+    }
+
+    #[test]
+    fn nonyoung_marks_follow_the_state_bits_of_every_generation_byte() {
+        let mut marks = vec![true; 700];
+        // All lengths around the vector width, each byte value in each lane.
+        for len in (0..70).chain([255, 256, 600]) {
+            for shift in [0u32, 1, 7, 90, 251] {
+                let gen: Vec<u8> = (0..len as u32).map(|i| (i * 37 + shift) as u8).collect();
+                fill_nonyoung(&gen, &mut marks);
+                let want: Vec<bool> = gen.iter().map(|&g| g & GEN_STATE != GEN_YOUNG).collect();
+                assert_eq!(marks, want, "length {len}, shift {shift}");
+            }
+        }
     }
 
     #[test]

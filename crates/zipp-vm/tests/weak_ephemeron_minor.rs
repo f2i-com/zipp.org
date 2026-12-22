@@ -4,10 +4,10 @@
 //!
 //! A collection looks at each entry once. When the key is not marked yet the
 //! value waits (`PendingEphemerons` in `vm/gc.rs`), and is marked when the
-//! key is, if it ever is. The waiting values were a `HashMap<u32,
-//! Vec<Value>>` built in every collection, one vector per waiting key; they
-//! are now one table of keys and one vector of edges chained by index, kept
-//! by the minor collector between runs.
+//! key is, if it ever is. The waiting values are a plain queue, searched for
+//! keys marked since. One that needs more than two searches (a chain of
+//! entries) is filed in a table of keys, with the edges of a key chained by
+//! index. The minor collector keeps both between runs.
 //!
 //! Each part below is arranged so that values really do wait in a MINOR
 //! collection: the entries and their keys are made, then enough is allocated
@@ -22,7 +22,10 @@
 //!     queued when it is marked;
 //!   * `large`: 19,999 keys waiting at once, which is more than the kept
 //!     table holds on to, and a small collection after it;
-//!   * `dying`: keys that are dropped, whose values go with them.
+//!   * `dying`: keys that are dropped, whose values go with them;
+//!   * `leaf keys`: keys with no references of their own, which the tracer
+//!     marks without visiting. As a weak key such an object has to be
+//!     visited, or a filed value waiting on it is lost.
 //!
 //! A value that should have been marked and was not is freed, its slot is
 //! given to the next allocation, and the walk reads something else or stops
@@ -127,6 +130,26 @@ for (let round = 0; round < 4; round++) {
   for (const k of keep) s += wm.get(k).big[2];
   log("dying", keep.length, s);
 }
+// Keys that refer to nothing themselves (functions that capture nothing),
+// reached only through another weak value: held in its property, or being it.
+for (let round = 0; round < 3; round++) {
+  const via = new WeakMap(), payload = new WeakMap(), roots = [];
+  for (let r = 0; r < 90; r++) {
+    const root = { id: r };
+    const k = r % 3 === 0 ? function () { return 7; } : r % 3 === 1 ? () => 8 : new Date(r);
+    if (r % 2 === 0) { payload.set(k, { r, deep: ["p" + r + round] }); via.set(root, r % 4 === 0 ? k : { k }); }
+    else { via.set(root, r % 4 === 1 ? k : { k }); payload.set(k, { r, deep: ["p" + r + round] }); }
+    roots.push(root);
+  }
+  churn(40000);
+  let s = 0, lost = 0;
+  for (const root of roots) {
+    const v = via.get(root), p = payload.get(typeof v === "object" && !(v instanceof Date) ? v.k : v);
+    if (p === undefined || p.r !== root.id || p.deep[0] !== "p" + root.id + round) lost++;
+    else s += p.r + p.deep[0].length;
+  }
+  log("leaf keys", round, lost, s);
+}
 console.log(out.join("\n"));
 "#;
 
@@ -156,6 +179,9 @@ fn ephemeron_minor_answers_as_node() {
             "large 20000:199990000",
             "small after large 50:1225 20000:199990000",
             "dying 334 1002334",
+            "leaf keys 0 0 4355",
+            "leaf keys 1 0 4355",
+            "leaf keys 2 0 4355",
         ]
     );
 }

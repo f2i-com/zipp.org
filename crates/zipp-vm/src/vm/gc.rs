@@ -97,8 +97,16 @@ env_off_switch! {
 /// that keeps its nodes' data in weak maps is one per node that died young
 /// (2.6% of linkedom's time outside compiled code went to growing them).
 /// A minor keeps this one between runs ([`Vm::gc_ephemerons`]).
+///
+/// An edge is queued in `waiting` first and filed in the table only if the
+/// collection turns out to need it (`Vm::drain_ephemerons`). Those nodes
+/// died with everything their maps held, so nearly every collection finds
+/// that no key it waits on is ever marked, and filing the edges to learn
+/// that cost more than tracing the survivors did.
 #[derive(Default)]
 pub(crate) struct PendingEphemerons {
+    /// `(key slot, value)` of each queued edge not in the table.
+    waiting: Vec<(u32, Value)>,
     /// Key slot -> index + 1 in `edges` of the newest edge waiting on it.
     head: rustc_hash::FxHashMap<u32, u32>,
     /// `(value, index + 1 of the same key's previous edge, or 0)`.
@@ -112,6 +120,11 @@ impl PendingEphemerons {
     /// dropped after the collection that needed it.
     const KEEP: usize = 1 << 14;
 
+    /// How many times the queue is searched for marked keys before what is
+    /// left of it is filed by key.
+    const SEARCHES: u32 = 2;
+
+    /// Whether the table is empty: no marked key has an edge to activate.
     #[inline]
     fn is_empty(&self) -> bool {
         self.head.is_empty()
@@ -124,6 +137,11 @@ impl PendingEphemerons {
 
     #[inline]
     fn push(&mut self, key: u32, value: Value) {
+        self.waiting.push((key, value));
+    }
+
+    /// File an edge in the table, to be activated when `key` is marked.
+    fn file(&mut self, key: u32, value: Value) {
         let newest = self.head.entry(key).or_insert(0);
         self.edges.push((value, *newest));
         *newest = self.edges.len() as u32;
@@ -143,12 +161,14 @@ impl PendingEphemerons {
 
     /// Empty for the next collection, keeping the room unless it is large.
     fn reset(&mut self) {
-        if self.edges.capacity() > Self::KEEP
+        if self.waiting.capacity() > Self::KEEP
+            || self.edges.capacity() > Self::KEEP
             || self.head.capacity() > Self::KEEP
             || self.scanned_maps.capacity() > Self::KEEP
         {
             *self = Self::default();
         } else {
+            self.waiting.clear();
             self.head.clear();
             self.edges.clear();
             self.scanned_maps.clear();
@@ -162,6 +182,7 @@ impl PendingEphemerons {
             .capacity()
             .saturating_mul(2 * std::mem::size_of::<(u32, u32)>())
             .saturating_add(self.edges.capacity().saturating_mul(std::mem::size_of::<(Value, u32)>()))
+            .saturating_add(self.waiting.capacity().saturating_mul(std::mem::size_of::<(u32, Value)>()))
             .saturating_add(self.scanned_maps.capacity().saturating_mul(2 * std::mem::size_of::<u32>()))
     }
 }
@@ -2210,6 +2231,13 @@ impl Vm<'_> {
 
     /// Each newly marked key activates its waiting values. A map reached
     /// this way may itself have edges to queue.
+    ///
+    /// With nothing left to trace, an edge still waiting is live only if its
+    /// key has been marked since it was queued, so searching the queue for
+    /// such a key and finding none ends the phase. Each search that finds one
+    /// may lead to another, and a chain of edges needs one per link: after
+    /// `SEARCHES` of them the queue is filed by key, and marking a key then
+    /// activates its edges directly, which keeps the whole phase linear.
     #[inline(never)]
     fn drain_ephemerons(
         &self,
@@ -2218,13 +2246,41 @@ impl Vm<'_> {
         n: usize,
         pending: &mut PendingEphemerons,
     ) {
-        while let Some(idx) = stack.pop() {
-            self.mark_values_waiting_on(idx, marks, stack, n, pending);
-            self.trace_edges(idx, marks, stack, n);
-            if matches!(self.heap.get(idx), HeapObj::WeakMap { .. })
-                && pending.scanned_maps.insert(idx)
-            {
-                self.queue_weak_map_edges_fx(idx, marks, stack, n, pending);
+        let mut searches = 0;
+        loop {
+            while let Some(idx) = stack.pop() {
+                self.mark_values_waiting_on(idx, marks, stack, n, pending);
+                self.trace_edges(idx, marks, stack, n);
+                if matches!(self.heap.get(idx), HeapObj::WeakMap { .. })
+                    && pending.scanned_maps.insert(idx)
+                {
+                    self.queue_weak_map_edges_fx(idx, marks, stack, n, pending);
+                }
+            }
+            if pending.waiting.is_empty() {
+                return;
+            }
+            let file = searches >= PendingEphemerons::SEARCHES;
+            searches += 1;
+            let mut waiting = std::mem::take(&mut pending.waiting);
+            let queued = waiting.len();
+            waiting.retain(|&(key, value)| {
+                if marks[key as usize] {
+                    self.mark_weak_value(value, marks, stack, n, pending);
+                    return false;
+                }
+                if file {
+                    pending.file(key, value);
+                }
+                !file
+            });
+            // A value just marked may be a key an earlier edge waits on, and
+            // a leaf is marked without a push, so an empty stack is not
+            // enough to stop here.
+            let found = waiting.len() != queued;
+            pending.waiting = waiting;
+            if !found {
+                return;
             }
         }
     }
