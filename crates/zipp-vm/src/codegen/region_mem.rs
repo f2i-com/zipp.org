@@ -4628,12 +4628,13 @@ pub(crate) fn compile_region_mem(
             }
             Instr::IterToArray { dst, src, count } if !py => {
                 // A plain Array first: itself, with no call protocol.
+                let plain = crate::vm::iter_to_array_plain_helper(count);
                 let general = ops.new_dynamic_label();
                 let plain_done = ops.new_dynamic_label();
                 dynasm!(ops
                     ; mov rcx, rdi
                     ; mov rdx, [rbx + dreg(src)]
-                    ; mov rax, QWORD crate::vm::jit_iter_to_array_plain as *const () as i64
+                    ; mov rax, QWORD plain
                     ; call rax
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; je => general

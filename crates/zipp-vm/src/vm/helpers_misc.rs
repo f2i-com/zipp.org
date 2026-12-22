@@ -3395,13 +3395,13 @@ impl<'p> Vm<'p> {
 pub(crate) extern "win64" fn jit_iter_to_array_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
-    _packed_fip: u64,
+    packed_fip: u64,
     packed_args: u64,
     _argc: u32,
 ) -> u64 {
     catch_effectful_jit_u64(|| unsafe {
         let vm = &mut *(vm as *mut Vm);
-        vm.jit_region_spread_op_impl::<0>(caller_base_ptr, packed_args)
+        vm.jit_region_spread_op_impl::<0>(caller_base_ptr, packed_fip, packed_args)
     })
 }
 
@@ -3548,6 +3548,33 @@ pub(crate) extern "win64" fn jit_iter_to_array_plain(
     crate::codegen::SELF_CALL_DEOPT
 }
 
+/// [`jit_iter_to_array_plain`] for an argument list (`bytecode::ITER_LIST`):
+/// the Array itself when its elements are the list as they stand
+/// (`Vm::is_spread_list`), else `SELF_CALL_DEOPT`, having done nothing.
+///
+/// # Safety
+/// `vm` is a valid `*mut Vm`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_spread_list_plain(vm: *mut core::ffi::c_void, src_bits: u64) -> u64 {
+    // SAFETY: read-only view; the running code holds no conflicting borrow.
+    let vm = unsafe { &*(vm as *const Vm) };
+    if vm.is_spread_list(Value::from_bits(src_bits)) {
+        return src_bits;
+    }
+    crate::codegen::SELF_CALL_DEOPT
+}
+
+/// The address of the plain-Array helper an `IterToArray` of `count` tries
+/// before `jit_iter_to_array_ic`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) fn iter_to_array_plain_helper(count: u32) -> i64 {
+    if count == crate::bytecode::ITER_LIST {
+        jit_spread_list_plain as *const () as i64
+    } else {
+        jit_iter_to_array_plain as *const () as i64
+    }
+}
+
 /// Win64 helper for a non-spread `ArrayAppend` (`[a, ...b, x]`'s `x`): push
 /// onto the literal under construction, as the interpreter's arm does. No
 /// user code and no heap allocation, so no call protocol: returns the
@@ -3641,13 +3668,13 @@ pub(crate) extern "win64" fn jit_array_append_spread_plain(
 pub(crate) extern "win64" fn jit_array_append_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
-    _packed_fip: u64,
+    packed_fip: u64,
     packed_args: u64,
     _argc: u32,
 ) -> u64 {
     catch_effectful_jit_u64(|| unsafe {
         let vm = &mut *(vm as *mut Vm);
-        vm.jit_region_spread_op_impl::<1>(caller_base_ptr, packed_args)
+        vm.jit_region_spread_op_impl::<1>(caller_base_ptr, packed_fip, packed_args)
     })
 }
 
@@ -3659,13 +3686,13 @@ pub(crate) extern "win64" fn jit_array_append_ic(
 pub(crate) extern "win64" fn jit_call_spread_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
-    _packed_fip: u64,
+    packed_fip: u64,
     packed_args: u64,
     _argc: u32,
 ) -> u64 {
     catch_effectful_jit_u64(|| unsafe {
         let vm = &mut *(vm as *mut Vm);
-        vm.jit_region_spread_op_impl::<2>(caller_base_ptr, packed_args)
+        vm.jit_region_spread_op_impl::<2>(caller_base_ptr, packed_fip, packed_args)
     })
 }
 
@@ -3974,10 +4001,9 @@ pub(crate) extern "win64" fn jit_array_ctor_ic(
 }
 
 /// Win64 helper for `ToStr` (a template literal's `${v}`) in a compiled region
-/// or Tier C body: `Vm::to_str_value` on register `packed_args & 0xFFFF`. An
-/// object's `toString`/`valueOf` (or `@@toPrimitive`) is user code, so the
-/// call protocol applies: a throw bails, the call site refetches afterwards
-/// (a number's string is also an allocation).
+/// or Tier C body: `Vm::to_concat_piece` on register `packed_args & 0xFFFF`.
+/// An object's `toString`/`valueOf` (or `@@toPrimitive`) is user code, so the
+/// call protocol applies: a throw bails, the call site refetches afterwards.
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].

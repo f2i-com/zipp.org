@@ -646,9 +646,9 @@ heavy!(
         let x = Value::from_bits(cx.get(cx.a()));
         // A primitive's or a string's ToString runs no program code.
         if add_runs_no_code(vm, x, x) {
-            return added(cx, vm.to_str_value(x));
+            return added(cx, vm.to_concat_piece(x));
         }
-        finish(cx, vm.to_str_value(x))
+        finish(cx, vm.to_concat_piece(x))
     }
 );
 
@@ -3851,9 +3851,7 @@ heavy!(
         let callee_v = Value::from_bits(cx.get(cx.a()));
         let this_v = Value::from_bits(cx.get(cx.b()));
         let args_v = Value::from_bits(cx.get(cx.d()));
-        let r = vm
-            .spread_arguments(args_v.heap_index())
-            .and_then(|args| vm.call_value(callee_v, this_v, &args));
+        let r = vm.with_spread_list(args_v, |vm, args| vm.call_value(callee_v, this_v, args));
         finish(cx, r)
     }
 );

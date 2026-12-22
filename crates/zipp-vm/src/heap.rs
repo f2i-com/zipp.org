@@ -5634,6 +5634,26 @@ impl ObjMap {
         self.pos(index_key(&mut buf, index))
     }
 
+    /// The lowest Array index held at or after `from`, or with `down` the
+    /// highest at or before it, by one pass over the keys.
+    pub(crate) fn nearest_element(&self, from: u32, down: bool) -> Option<u32> {
+        let mut best = None;
+        for (_, k) in self.slot_keys() {
+            let Some(i) = canonical_array_index_key(k) else {
+                continue;
+            };
+            let nearer = match best {
+                None => true,
+                Some(b) if down => i > b,
+                Some(b) => i < b,
+            };
+            if nearer && if down { i <= from } else { i >= from } {
+                best = Some(i);
+            }
+        }
+        best
+    }
+
     /// Maintain the index across the append of `keys`' LAST entry: insert it
     /// when the index exists, build the index when the map just reached the
     /// threshold. Every structural append (set/define) funnels through here.

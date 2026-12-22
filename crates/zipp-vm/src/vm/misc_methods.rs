@@ -199,7 +199,7 @@ impl<'p> Vm<'p> {
                 // ToIntegerOrInfinity(ToNumber(radix)) and must be 2..36.
                 let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
                 if arg == Value::UNDEFINED {
-                    return Ok(Some(self.alloc_str(self.display(nv))));
+                    return self.to_str_value(nv).map(Some);
                 }
                 let r = int_arg(self, 0)? as i64;
                 if !(2..=36).contains(&r) {
@@ -208,7 +208,7 @@ impl<'p> Vm<'p> {
                     ));
                 }
                 if r == 10 {
-                    Ok(Some(self.alloc_str(self.display(nv))))
+                    self.to_str_value(nv).map(Some)
                 } else {
                     Ok(Some(self.alloc_str(num_to_radix(n, r as u32))))
                 }

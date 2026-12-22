@@ -1770,7 +1770,7 @@ impl<'p> Vm<'p> {
     /// its frame's setup would put in register 0. `None` for a sloppy
     /// function given a primitive (the setup boxes it).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    fn frame_free_this(&self, fid: u32, callee: Value, this: Value) -> Option<Value> {
+    pub(crate) fn frame_free_this(&self, fid: u32, callee: Value, this: Value) -> Option<Value> {
         let proto = self.func(fid as usize);
         if proto.lexical_this {
             return self.arrow_captured_this(callee);
@@ -1808,6 +1808,13 @@ impl<'p> Vm<'p> {
         let callee_reg = ((packed_args >> 16) & 0xFFFF) as u16;
         let arg_base = (packed_args & 0xFFFF) as u16;
         let cv = self.get(base, callee_reg);
+        self.jit_new_value(cv, base, arg_base, argc, packed_fip)
+    }
+
+    /// `new cv(...)` from compiled code, the arguments `argc` registers of the
+    /// window at `base` from `arg_base`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn jit_new_value(&mut self, cv: Value, base: usize, arg_base: u16, argc: u16, packed_fip: u64) -> u64 {
         if cv.is_heap() {
             let ci = cv.heap_index();
             match self.heap.get(ci) {
@@ -2872,22 +2879,13 @@ impl<'p> Vm<'p> {
                             return len.bits();
                         }
                     }
-                    let mut buf = [Value::UNDEFINED; 8];
-                    let small = match self.heap.get(args_v.heap_index()) {
-                        HeapObj::Array(items) if items.len() <= buf.len() => {
-                            for (slot, &v) in buf.iter_mut().zip(items.iter()) {
-                                *slot = if v.is_hole() { Value::UNDEFINED } else { v };
-                            }
-                            Some(items.len())
-                        }
-                        _ => None,
-                    };
-                    match small {
-                        Some(n) => self.call_value(callee_v, this_v, &buf[..n]),
-                        None => self
-                            .spread_arguments(args_v.heap_index())
-                            .and_then(|args| self.call_value(callee_v, this_v, &args)),
+                    // (It counts the call itself.)
+                    self.jit.hot.call_depth -= 1;
+                    if let Some(bits) = self.jit_spread_call(callee_v, this_v, args_v, base, ip) {
+                        return bits;
                     }
+                    self.jit.hot.call_depth += 1;
+                    self.with_spread_list(args_v, |vm, args| vm.call_value(callee_v, this_v, args))
                 }
                 _ => {
                     self.jit.hot.call_depth -= 1;
@@ -2904,22 +2902,13 @@ impl<'p> Vm<'p> {
                         self.jit.hot.call_depth -= 1;
                         return SELF_CALL_DEOPT;
                     }
-                    let mut buf = [Value::UNDEFINED; 8];
-                    let small = match self.heap.get(args_v.heap_index()) {
-                        HeapObj::Array(items) if items.len() <= buf.len() => {
-                            for (slot, &v) in buf.iter_mut().zip(items.iter()) {
-                                *slot = if v.is_hole() { Value::UNDEFINED } else { v };
-                            }
-                            Some(items.len())
-                        }
-                        _ => None,
-                    };
-                    match small {
-                        Some(n) => self.construct(cv, &buf[..n]),
-                        None => self
-                            .spread_arguments(args_v.heap_index())
-                            .and_then(|args| self.construct(cv, &args)),
+                    if let Some((arg_base, argc)) = self.stage_spread(base, args_v) {
+                        let bits = self.jit_new_value(cv, base, arg_base, argc, packed_fip);
+                        self.unstage(base, arg_base);
+                        self.jit.hot.call_depth -= 1;
+                        return bits;
                     }
+                    self.with_spread_list(args_v, |vm, args| vm.construct(cv, args))
                 }
                 _ => {
                     self.jit.hot.call_depth -= 1;
@@ -3171,6 +3160,7 @@ impl<'p> Vm<'p> {
     pub(crate) fn jit_region_spread_op_impl<const OP: u8>(
         &mut self,
         caller_base_ptr: *const u64,
+        packed_fip: u64,
         packed_args: u64,
     ) -> u64 {
         use crate::codegen::SELF_CALL_DEOPT;
@@ -3242,24 +3232,14 @@ impl<'p> Vm<'p> {
             _ => {
                 let callee = self.get(base, a);
                 let args = self.get(base, b);
-                // A short argument list is copied to the stack: the Vec's
-                // malloc/free was a sizeable part of a recursive `f(...xs)`.
-                let mut buf = [Value::UNDEFINED; 8];
-                let small = match self.heap.get(args.heap_index()) {
-                    HeapObj::Array(items) if items.len() <= buf.len() => {
-                        for (slot, &v) in buf.iter_mut().zip(items.iter()) {
-                            *slot = if v.is_hole() { Value::UNDEFINED } else { v };
-                        }
-                        Some(items.len())
-                    }
-                    _ => None,
-                };
-                match small {
-                    Some(n) => self.call_value(callee, Value::UNDEFINED, &buf[..n]),
-                    None => self
-                        .spread_arguments(args.heap_index())
-                        .and_then(|args| self.call_value(callee, Value::UNDEFINED, &args)),
+                let ip = (packed_fip as u32) as usize;
+                // (It counts the call itself.)
+                self.jit.hot.call_depth -= 1;
+                if let Some(bits) = self.jit_spread_call(callee, Value::UNDEFINED, args, base, ip) {
+                    return bits;
                 }
+                self.jit.hot.call_depth += 1;
+                self.with_spread_list(args, |vm, args| vm.call_value(callee, Value::UNDEFINED, args))
             }
         };
         self.jit.hot.call_depth -= 1;
@@ -3269,7 +3249,7 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// The implementation behind [`jit_to_str_ic`]: `to_str_value` on the
+    /// The implementation behind [`jit_to_str_ic`]: `to_concat_piece` on the
     /// caller's register, the result's bits.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) fn jit_region_to_str_impl(
@@ -3282,20 +3262,13 @@ impl<'p> Vm<'p> {
         // SAFETY: caller_base_ptr lies within self.regs' pinned buffer.
         let base = unsafe { caller_base_ptr.offset_from(regs_base) } as usize;
         let v = self.get(base, (packed_args & 0xFFFF) as u16);
-        // A string is its own result: no user code, nothing to count.
-        if v.is_heap()
-            && matches!(self.heap.get(v.heap_index()), HeapObj::Str(_) | HeapObj::Cons { .. })
+        // A string is its own result, and an Int stays one for the join: no
+        // user code, nothing to count.
+        if v.is_int()
+            || (v.is_heap()
+                && matches!(self.heap.get(v.heap_index()), HeapObj::Str(_) | HeapObj::Cons { .. }))
         {
             return v.bits();
-        }
-        // An Int: its decimal string, polling the collector first when it
-        // allocates (the caller's window is the only holder of live values).
-        if v.is_int() {
-            let n = v.as_int();
-            if !(0..=99).contains(&n) {
-                self.maybe_gc();
-            }
-            return self.int_str_value(n).bits();
         }
         if self.at_call_cap() {
             self.osr_deopt_exempt = true;
@@ -4130,6 +4103,14 @@ impl<'p> Vm<'p> {
                         }
                         _ => {}
                     }
+                } else if recv.is_number() && array_direct {
+                    // `n.toFixed(2)`, `n.toString()`: no call cache holds a
+                    // Number receiver, so these too went the long way round.
+                    match self.try_builtin_method(recv, key, base, arg_base, argc) {
+                        Ok(Some(v)) => return v.bits(),
+                        Ok(None) => {}
+                        Err(t) => return self.jit_thrown_to_sentinel(t),
+                    }
                 }
                 if let Some((fid, closure, callee)) = callable_method {
                     (fid, closure, recv, callee)
@@ -4389,6 +4370,14 @@ impl<'p> Vm<'p> {
                                             };
                                         }
                                         _ => {}
+                                    }
+                                }
+                                // `P.apply(this, arguments)`, likewise.
+                                if id == crate::vm::native::FN_APPLY && has_explicit_this {
+                                    let arg = |i: u16| if i < argc { self.get(base, arg_base + i) } else { Value::UNDEFINED };
+                                    let (this_v, list) = (arg(0), arg(1));
+                                    if let Some(bits) = self.jit_apply_staged(explicit_this, this_v, list, base, ip) {
+                                        return bits;
                                     }
                                 }
                                 let called = self.with_argv(base, arg_base, argc, |vm, argv| {
@@ -4830,7 +4819,8 @@ impl<'p> Vm<'p> {
             }
             let aidx = arr.heap_index();
             if !self.arr_props.is_empty() && self.arr_props.get(&aidx).is_some() {
-                return None;
+                // An `arguments` object keeps its `length` there.
+                return self.jit_apply_staged(recv, raw_this, arr, base, ip);
             }
             if !self.array_js_len.is_empty() && self.array_js_len.get(&aidx).is_some() {
                 return None;
@@ -4840,7 +4830,7 @@ impl<'p> Vm<'p> {
                     // A HOLE element would take CreateListFromArrayLike through
                     // a proto-chain Get; ≤ 32 keeps the per-call scan bounded.
                     if items.len() > 32 || Value::any_hole(&items) {
-                        return None;
+                        return self.jit_apply_staged(recv, raw_this, arr, base, ip);
                     }
                     let n = items.len().min(Self::MI_MAX_REGS);
                     buf[..n].copy_from_slice(&items[..n]);
@@ -4870,7 +4860,7 @@ impl<'p> Vm<'p> {
                 });
             }
         }
-        None
+        self.jit_apply_staged(recv, raw_this, arr, base, ip)
     }
 
     /// Materialize a `Thrown` from a region-helper-run operation exactly like

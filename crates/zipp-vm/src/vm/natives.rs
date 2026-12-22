@@ -2748,10 +2748,9 @@ impl<'p> Vm<'p> {
             FN_APPLY => {
                 // argArray null/undefined -> no args; otherwise CreateListFromArrayLike
                 // (an array-like, NOT necessarily an iterable).
-                let callargs = if a1.is_nullish() {
-                    Vec::new()
-                } else {
-                    self.create_list_from_array_like(a1)?
+                let callargs = match self.interp_apply_list(a1) {
+                    Some(list) => list,
+                    None => self.create_list_from_array_like(a1)?,
                 };
                 // The list is Rust-owned until the callee's frame copies it; an
                 // exotic callee (a native, a bound or wrapped function) can run

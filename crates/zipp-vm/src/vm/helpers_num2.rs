@@ -14,9 +14,15 @@ pub(crate) fn math_reduce(op: crate::bytecode::MathFn, nums: &[f64]) -> f64 {
     if matches!(op, M::Hypot) {
         return hypot_scaled(nums);
     }
-    let min = matches!(op, M::Min);
+    math_extreme(op, nums.iter().copied())
+}
+
+/// `Math.max`, or `Math.min` for that `op`, of ALREADY-COERCED arguments.
+#[inline]
+pub(crate) fn math_extreme(op: crate::bytecode::MathFn, nums: impl Iterator<Item = f64>) -> f64 {
+    let min = matches!(op, crate::bytecode::MathFn::Min);
     let mut acc = if min { f64::INFINITY } else { f64::NEG_INFINITY };
-    for &v in nums {
+    for v in nums {
         acc = if v.is_nan() || acc.is_nan() {
             f64::NAN
         } else if v == acc {

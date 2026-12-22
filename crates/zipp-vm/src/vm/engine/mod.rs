@@ -113,6 +113,7 @@ mod py_jit;
 #[path = "../../lang/python/jit/py_jit_attr.rs"]
 mod py_jit_attr;
 mod run;
+mod spread_args;
 pub(crate) use run::{CtorChainTarget, GLOBAL_OWN_INLINE_WORDS};
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) use run::{

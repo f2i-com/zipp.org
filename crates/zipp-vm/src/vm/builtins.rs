@@ -3081,7 +3081,10 @@ impl<'p> Vm<'p> {
         // these three names to the caller's get_prop + call_value, which invokes
         // whatever is actually installed — for an unshadowed receiver that is the
         // same type native, just reached via one call_value instead of inline.
-        if (recv.is_number() || recv.is_heap())
+        // (With one realm a Number's three are asked below whether they are
+        // still the intrinsic, like its other methods.)
+        let one_realm = self.active_realm.is_none() && self.realm_global_objs.is_empty();
+        if (recv.is_heap() || (recv.is_number() && !one_realm))
             && matches!(name, "toString" | "valueOf" | "toLocaleString" | "toJSON")
         {
             return Ok(None);
@@ -3090,7 +3093,6 @@ impl<'p> Vm<'p> {
         // only while the name is still the intrinsic on %Number.prototype%
         // (`kind_method_is_intrinsic`). With a second realm the prototype a
         // number reads is the running realm's: as before.
-        let one_realm = self.active_realm.is_none() && self.realm_global_objs.is_empty();
         if recv.is_number() {
             if one_realm && !self.kind_method_is_intrinsic(None, self.num_proto, name, 2) {
                 return Ok(None);

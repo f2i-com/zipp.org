@@ -491,7 +491,7 @@ impl<'p> Vm<'p> {
     #[inline]
     pub(crate) fn copy_arguments(&mut self, args: &[Value]) -> Result<Vec<Value>, Thrown> {
         if args.len() < Self::LONG_LIST {
-            return Ok(args.to_vec());
+            return Ok(self.heap.take_arr_from_slice(args));
         }
         self.copy_long_list(args)
     }
@@ -1476,6 +1476,19 @@ impl<'p> Vm<'p> {
         Ok(self.alloc_str(s))
     }
 
+    /// `ToStr`: ToString of a template literal's `${v}`, whose one use is as
+    /// the right side of a join with the text before it. Joining an Int to a
+    /// string is joining its ToString, so it is left as it is, and no string is
+    /// made of it just to be copied. (A double is converted here: the join's
+    /// short paths write only an Int's digits themselves.)
+    #[inline]
+    pub(crate) fn to_concat_piece(&mut self, v: Value) -> Result<Value, Thrown> {
+        if v.is_int() {
+            return Ok(v);
+        }
+        self.to_str_value(v)
+    }
+
     /// ToString of an Int as a heap string, the way `String(n)`'s compiled
     /// lane makes it (`jit_int_string`): the interned single digit or
     /// two-digit string for 0..=99, else one flat ASCII string formatted on
@@ -2230,15 +2243,46 @@ impl<'p> Vm<'p> {
     /// Shared verbatim by the interpreter arm, `jit_concat_chain` (MEM
     /// region) and Tier C — interpreter-vs-JIT byte identity by construction.
     pub(crate) fn add_values_chain(&mut self, acc: Value, b: Value) -> Result<Value, Thrown> {
-        if acc.is_heap()
-            && acc.heap_index() > crate::heap::INTERN_PINNED_END
-            && matches!(self.heap.get(acc.heap_index()), HeapObj::Str(_))
-        {
-            if let Some(r) = self.str_append_inplace(acc, b) {
+        if acc.is_heap() && acc.heap_index() > crate::heap::INTERN_PINNED_END {
+            let grown = match self.heap.get(acc.heap_index()) {
+                HeapObj::Str(s) if s.frozen() => self.chain_from_frozen(acc.heap_index(), b),
+                HeapObj::Str(_) => self.str_append_inplace(acc, b),
+                _ => None,
+            };
+            if let Some(r) = grown {
                 return Ok(r);
             }
         }
         self.add_values(acc, b)
+    }
+
+    /// A chain link onto a string that may not grow, a remembered `"k" + n`
+    /// join (`concat_memo_put`) above all: the short result as one flat string
+    /// of the chain's own, which the next links grow in place. `None` for
+    /// anything but a flat string or an Int.
+    fn chain_from_frozen(&mut self, acc: u32, b: Value) -> Option<Value> {
+        let HeapObj::Str(head) = self.heap.get(acc) else {
+            return None;
+        };
+        let units = head.units();
+        if b.is_int() {
+            let (digits, start) = fmt_i32_buf(b.as_int());
+            if units + (digits.len() - start) > SMALL_CONCAT_FLAT_UNITS {
+                return None;
+            }
+            return self.heap.alloc_concat_str_ascii(acc, &digits[start..]).map(Value::heap);
+        }
+        if !b.is_heap() {
+            return None;
+        }
+        let HeapObj::Str(tail) = self.heap.get(b.heap_index()) else {
+            return None;
+        };
+        let total = units + tail.units();
+        if tail.units() == 0 || total > SMALL_CONCAT_FLAT_UNITS {
+            return None;
+        }
+        Some(Value::heap(self.heap.alloc_concat_flat(acc, b.heap_index(), total)))
     }
 
     /// `acc + val` as a string append that MUTATES `acc`'s buffer in place when

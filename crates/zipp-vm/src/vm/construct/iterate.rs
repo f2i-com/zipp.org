@@ -1934,6 +1934,9 @@ impl<'p> Vm<'p> {
         if (crate::bytecode::ITER_PROBE..=crate::bytecode::ITER_PROBE | 0x7FFF).contains(&max) {
             return Ok(Value::bool(self.array_iter_pristine()));
         }
+        if max == crate::bytecode::ITER_LIST {
+            return self.spread_list(v);
+        }
         // Array destructuring uses GetIterator(value), which first does
         // RequireObjectCoercible — so null/undefined throw a TypeError even for an
         // empty pattern (`[] = null`), before any element is read.

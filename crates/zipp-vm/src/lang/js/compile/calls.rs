@@ -1286,7 +1286,7 @@ impl<'a> FnCompiler<'a> {
                     } else {
                         self.emit_with_callee_chain(id, &with_objs)
                     };
-                    let args_arr = self.build_spread_args(&c.args)?;
+                    let args_arr = self.append_spread_args(&c.args)?;
                     self.emit_direct_eval(callee, this_v, args_arr, 0, true, dst, false)?;
                     self.set_next_reg(save.max(dst.saturating_add(1)));
                     return Ok(dst);
@@ -2369,6 +2369,25 @@ impl<'a> FnCompiler<'a> {
     /// `...x` arg appends every element of `x` (an array, or a string's chars).
     /// Consumed by `CallSpread` / `CallMethodSpread`.
     pub(crate) fn build_spread_args(&mut self, args: &[Arg]) -> R<Reg> {
+        // `f(...xs)`: the list is `xs` itself when it can be (`ITER_LIST`).
+        if let [Arg::Spread(s)] = args {
+            let args_arr = self.temp();
+            let save = self.next_reg;
+            let src = self.expr(s)?;
+            self.emit(Instr::IterToArray {
+                dst: args_arr,
+                src,
+                count: crate::bytecode::ITER_LIST,
+            });
+            self.set_next_reg(save);
+            return Ok(args_arr);
+        }
+        self.append_spread_args(args)
+    }
+
+    /// [`Self::build_spread_args`] into an array made for the call, whatever
+    /// the arguments are.
+    pub(crate) fn append_spread_args(&mut self, args: &[Arg]) -> R<Reg> {
         let args_arr = self.temp();
         // The plain arguments before the first spread are evaluated into one
         // contiguous block and become the array's initial elements, so only

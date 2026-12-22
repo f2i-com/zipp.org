@@ -1413,7 +1413,7 @@ impl<'p> Vm<'p> {
                         let av = self.get(base, a);
                         // Identity for strings (exact — lone surrogates survive
                         // template interpolation), coercion otherwise.
-                        let r = self.to_str_value(av)?;
+                        let r = self.to_concat_piece(av)?;
                         self.set(base, dst, r);
                         ip += 1;
                     }
@@ -6227,7 +6227,7 @@ impl<'p> Vm<'p> {
         // run user code (an iterator), whose safe points can
         // promote it mid-build — every later append is then an
         // old→young store. Old holder ⇒ one card per epoch. An arm that
-        // ran user code itself ends in `array_literal_extend`, which asks
+        // ran user code itself ends in `append_spread_elements`, which asks
         // again: the literal may have been promoted since this line.
         self.heap.write_barrier(aidx);
         if spread {
@@ -6914,11 +6914,15 @@ impl<'p> Vm<'p> {
         }
         let this = self.get(base, 0);
         let args_v = self.get(base, args);
-        let arg_vec = self.spread_arguments(args_v.heap_index())?;
+        if let Some((arg_base, argc)) = self.stage_spread(base, args_v) {
+            let r = self.super_ctor_call(base, ip, ctor, home_class_id, arg_base, argc);
+            self.unstage(base, arg_base);
+            return r;
+        }
         // As `super_ctor_call`: an arrow's `super(...)` passes the captured
         // `new.target`.
         let nt = self.frame_new_target();
-        let produced = self.run_class_ctor(parent, this, &arg_vec, nt)?;
+        let produced = self.with_spread_list(args_v, |vm, args| vm.run_class_ctor(parent, this, args, nt))?;
         self.super_ctor_complete(base, this, produced, home_class_id)
     }
 
@@ -7077,9 +7081,8 @@ impl<'p> Vm<'p> {
             if self.func(func_id as usize).args_count_only {
                 self.regs[new_base + areg as usize] = Value::int(argc as i32);
             } else {
-                let argsv: Vec<Value> = (0..argc as usize)
-                    .map(|i| self.regs[caller_base + arg_base as usize + i])
-                    .collect();
+                let at = caller_base + arg_base as usize;
+                let argsv = self.heap.take_arr_from_slice(&self.regs[at..at + argc as usize]);
                 // Sloppy + simple params ⇒ MAPPED: aliases the formal registers of
                 // the frame about to be pushed (frames.len() is its index).
                 let mapinfo =

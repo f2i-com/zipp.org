@@ -1,4 +1,5 @@
 #![allow(unused_imports)]
+use super::index_walk::{concat_gap, IndexWalk};
 use super::*;
 use crate::bytecode::{Instr, Program, UpvalSource};
 use crate::heap::{
@@ -2667,7 +2668,8 @@ impl<'p> Vm<'p> {
         if depth <= 0 && mapper.is_none() && dense && self.flatten_append_block(out, sidx, source_len)? {
             return Ok(());
         }
-        for k in 0..source_len {
+        let walk = IndexWalk::new(0, source_len, false);
+        for k in walk.indices() {
             let got = if dense {
                 match self.heap.get(sidx) {
                     HeapObj::Array(items) => usize::try_from(k)
@@ -2678,7 +2680,7 @@ impl<'p> Vm<'p> {
                     _ => None,
                 }
             } else {
-                self.array_iter_get_u64(source, k)?
+                self.array_walk_get(source, k, &walk)?
             };
             let Some(got) = got else {
                 continue;
@@ -2812,12 +2814,9 @@ impl<'p> Vm<'p> {
         //   * `proto_of` excludes a `setPrototypeOf`'d receiver — and every
         //     arguments object, which always records one (values.rs:1385-1387),
         //     so its mapped/`length` shapes never reach here.
-        //   * `array_elements_overlaid` (props/array_len.rs:58-60) excludes any
-        //     receiver whose side table can shadow an ELEMENT — a `defineProperty`'d
-        //     accessor or non-default index, a sparse overlay, and (via
-        //     `overlays_elements`, heap.rs:592-594) a sealed/frozen/non-extensible
-        //     array. A RegExp match result answers `false` there, correctly: its
-        //     `index`/`input`/`groups` cannot shadow an index.
+        //   * the side table is asked for this one index (`hole_index_absent`):
+        //     a `defineProperty`'d or sparse element is present, and a sealed or
+        //     frozen array holds the same elements as before.
         // A Proxy receiver, or a Proxy on the chain, is not a `HeapObj::Array` and
         // is not reached — the `has` trap below still runs and may still throw.
         if crate::codegen::hole_absent_fast_enabled()
@@ -2825,11 +2824,9 @@ impl<'p> Vm<'p> {
             && this.is_heap()
         {
             let idx = this.heap_index();
-            if !self.proto_of.contains_key(&idx) && !self.array_elements_overlaid(idx) {
-                if let HeapObj::Array(items) = self.heap.get(idx) {
-                    if items.get(k).map_or(true, |v| v.is_hole()) {
-                        return Ok(None);
-                    }
+            if let HeapObj::Array(items) = self.heap.get(idx) {
+                if items.get(k).map_or(true, |v| v.is_hole()) && self.hole_index_absent(idx, k) {
+                    return Ok(None);
                 }
             }
         }
@@ -2966,10 +2963,11 @@ impl<'p> Vm<'p> {
     ) -> Result<Option<Value>, Thrown> {
         let idxv = |k: u64| Value::num(k as f64);
         let slot = self.host_root_slot(Value::UNDEFINED);
+        let walk = IndexWalk::new(0, len, false);
         match name {
             "forEach" => {
-                for k in 0..len {
-                    if let Some(val) = self.array_iter_get_u64(this, k)? {
+                for k in walk.indices() {
+                    if let Some(val) = self.array_walk_get(this, k, &walk)? {
                         self.run_cb_elem(native, win, cb, &[val, idxv(k), this], this_arg)?;
                     }
                 }
@@ -3018,8 +3016,8 @@ impl<'p> Vm<'p> {
                     v
                 };
                 let out = self.held_list(out);
-                for k in 0..len {
-                    if let Some(val) = self.array_iter_get_u64(this, k)? {
+                for k in walk.indices() {
+                    if let Some(val) = self.array_walk_get(this, k, &walk)? {
                         let r = self.run_cb_elem(native, win, cb, &[val, idxv(k), this], this_arg)?;
                         match target {
                             Some(a) => self.create_data_property_or_throw(a, k, r)?,
@@ -3047,8 +3045,8 @@ impl<'p> Vm<'p> {
                 self.push_host_root(target.unwrap_or(Value::UNDEFINED));
                 let out = self.held_list(Vec::new());
                 let mut n = 0u64;
-                for k in 0..len {
-                    if let Some(val) = self.array_iter_get_u64(this, k)? {
+                for k in walk.indices() {
+                    if let Some(val) = self.array_walk_get(this, k, &walk)? {
                         self.host_result_roots[slot] = val;
                         let r = self.run_cb_elem(native, win, cb, &[val, idxv(k), this], this_arg)?;
                         if self.truthy(r) {
@@ -3069,8 +3067,8 @@ impl<'p> Vm<'p> {
                 }))
             }
             "some" => {
-                for k in 0..len {
-                    if let Some(val) = self.array_iter_get_u64(this, k)? {
+                for k in walk.indices() {
+                    if let Some(val) = self.array_walk_get(this, k, &walk)? {
                         let r = self.run_cb_elem(native, win, cb, &[val, idxv(k), this], this_arg)?;
                         if self.truthy(r) {
                             return Ok(Some(Value::bool(true)));
@@ -3080,8 +3078,8 @@ impl<'p> Vm<'p> {
                 Ok(Some(Value::bool(false)))
             }
             "every" => {
-                for k in 0..len {
-                    if let Some(val) = self.array_iter_get_u64(this, k)? {
+                for k in walk.indices() {
+                    if let Some(val) = self.array_walk_get(this, k, &walk)? {
                         let r = self.run_cb_elem(native, win, cb, &[val, idxv(k), this], this_arg)?;
                         if !self.truthy(r) {
                             return Ok(Some(Value::bool(false)));
@@ -3158,9 +3156,9 @@ impl<'p> Vm<'p> {
                 let mut started = args.len() >= 2;
                 // The visit order is counted, not collected: a Vec of every
                 // index was `len` words up front, before the first callback.
-                for step in 0..len {
-                    let k = if right { len - 1 - step } else { step };
-                    let val = match self.array_iter_get_u64(this, k)? {
+                let walk = IndexWalk::new(0, len, right);
+                for k in walk.indices() {
+                    let val = match self.array_walk_get(this, k, &walk)? {
                         Some(v) => v,
                         None => continue,
                     };
@@ -4705,36 +4703,30 @@ impl<'p> Vm<'p> {
                     }
                     self.admit_lookups(count as u64)?;
                     let target = self.array_species_create(Value::heap(idx), count as u64)?;
-                    // The source index `kf` reaches 2^53-1: it is read as a
-                    // u64 (`kf as usize` saturated at 2^32-1 on a 32-bit host,
-                    // so a slice near 2^53 read that index over and over).
+                    // The source index reaches 2^53-1, so the walk counts in u64
+                    // (a `usize` saturated at 2^32-1 on a 32-bit host, and a
+                    // slice near 2^53 read that index over and over).
+                    let walk = IndexWalk::new(k0 as u64, fin as u64, false);
                     return match target {
                         Some(a) => {
-                            let mut n = 0u64;
-                            let mut kf = k0;
-                            while kf < fin {
-                                if let Some(v) =
-                                    self.array_iter_get_u64(Value::heap(idx), kf as u64)?
-                                {
-                                    self.create_data_property_or_throw(a, n, v)?;
+                            for k in walk.indices() {
+                                if let Some(v) = self.array_walk_get(Value::heap(idx), k, &walk)? {
+                                    self.create_data_property_or_throw(a, k - k0 as u64, v)?;
                                 }
-                                n += 1;
-                                kf += 1.0;
                             }
-                            self.set_prop(a, "length", Value::num(n as f64), true)?;
+                            self.set_prop(a, "length", Value::num(count), true)?;
                             Ok(Some(a))
                         }
                         None => {
                             self.preflight_materialized_array(count as usize)?;
                             let mut out = Vec::with_capacity((count as usize).min(4096));
-                            let mut kf = k0;
-                            while kf < fin {
-                                match self.array_iter_get_u64(Value::heap(idx), kf as u64)? {
-                                    Some(v) => out.push(v),
-                                    None => out.push(Value::HOLE),
+                            for k in walk.indices() {
+                                if let Some(v) = self.array_walk_get(Value::heap(idx), k, &walk)? {
+                                    out.resize((k - k0 as u64) as usize, Value::HOLE);
+                                    out.push(v);
                                 }
-                                kf += 1.0;
                             }
+                            out.resize(count as usize, Value::HOLE);
                             Ok(Some(Value::heap(self.heap.alloc_array_settled(out))))
                         }
                     };
@@ -5342,10 +5334,14 @@ impl<'p> Vm<'p> {
                                     let virt = self.array_is_virtual(eidx);
                                     self.reserve_array_result(&mut out, elen, virt)?;
                                 }
-                                for k in 0..elen {
-                                    let v = self.array_iter_get(e, k)?.unwrap_or(Value::HOLE);
-                                    self.concat_emit(species_target, &mut out, &mut n, v)?;
+                                let (start, walk) = (n, IndexWalk::new(0, elen as u64, false));
+                                for k in walk.indices() {
+                                    if let Some(v) = self.array_walk_get(e, k, &walk)? {
+                                        concat_gap(species_target, &mut out, &mut n, start + k as usize);
+                                        self.concat_emit(species_target, &mut out, &mut n, v)?;
+                                    }
                                 }
+                                concat_gap(species_target, &mut out, &mut n, start + elen);
                             }
                         } else {
                             let len_v = self.get_prop(e, "length")?;

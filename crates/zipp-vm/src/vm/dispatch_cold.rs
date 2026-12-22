@@ -94,37 +94,28 @@ impl<'p> Vm<'p> {
         this_v: u16,
         args: u16,
     ) -> Result<Value, Thrown> {
+        use crate::bytecode::MathFn as M;
         let av = self.get(base, args);
-        let elems = self.spread_arguments(av.heap_index())?;
         let callee = self.get(base, callee);
         let this_v = self.get(base, this_v);
         let native_id = native::MATH_METHOD_BASE + op as u16;
         if !self.static_builtin_is_intrinsic("Math", native_id, callee, this_v) {
-            return self.call_value(callee, this_v, &elems);
+            return self.with_spread_list(av, |vm, elems| vm.call_value(callee, this_v, elems));
         }
-        // An operand's `valueOf` may empty the array the operands came from.
-        if elems.iter().any(|&v| self.is_object_value(v)) {
-            return self.with_host_roots(&elems, |vm| vm.math_reduce(op, &elems));
-        }
-        self.math_reduce(op, &elems)
-    }
-
-    /// `Math.<op>` over a spread's operands.
-    fn math_reduce(&mut self, op: crate::bytecode::MathFn, elems: &[Value]) -> Result<Value, Thrown> {
-        use crate::bytecode::MathFn as M;
-        // The variadic ops reduce exactly like a direct call (`eval_math_args`:
-        // -0 < +0 ordering, a ±Infinity hypot argument beating NaN);
-        // f64::max/min leave the sign of a zero tie unspecified.
-        let r = match op {
-            // `eval_math_args` is the ONE reduction: Hypot goes through
-            // `hypot_scaled` there, as every other tier computes it.
-            M::Max | M::Min | M::Hypot => self.eval_math_args(op, elems)?,
-            // A non-variadic Math fn spread is unusual; apply to elem 0.
-            _ => {
-                let nums: Vec<f64> = elems.iter().map(|&v| self.to_number_strict(v)).collect::<Result<_, _>>()?;
-                self.eval_math_one(op, nums.first().copied().unwrap_or(f64::NAN))
+        // Numbers alone have nothing to coerce: reduced where they are.
+        if matches!(op, M::Max | M::Min) {
+            if let HeapObj::Array(items) = self.heap.get(av.heap_index()) {
+                if items.iter().all(|v| v.is_number()) {
+                    return Ok(Value::num(crate::vm::helpers_num2::math_extreme(
+                        op,
+                        items.iter().map(|v| v.as_f64()),
+                    )));
+                }
             }
-        };
+        }
+        // As a direct call reduces them: -0 < +0, an infinite `hypot` argument
+        // beats NaN, and the functions of two arguments take both.
+        let r = self.with_spread_list(av, |vm, elems| vm.eval_math_args(op, elems))?;
         Ok(Value::num(r))
     }
 
@@ -141,13 +132,6 @@ impl<'p> Vm<'p> {
             }
     }
 
-    /// One `IterNext` past the dense Array read, for the interpreter and for
-    /// compiled code (`jit_iter_next`) alike: a generator or a user iterator
-    /// driven by `.next()`, an intrinsic one stepped without its result
-    /// object, and the positional walk of a string, a Set, a Map, a typed
-    /// array or a holey Array. `it` is a heap value. Writes `value_dst`,
-    /// `done_dst` and the cursor `idx` of the window at `base`.
-    #[inline(never)]
     /// A user iterator's `next()` result `res` taken apart for a for-of
     /// step: IteratorNext's object check, IteratorComplete (the `done` Get)
     /// and, only while not done, IteratorValue (the `value` Get, observable
@@ -186,6 +170,13 @@ impl<'p> Vm<'p> {
         Ok(())
     }
 
+    /// One `IterNext` past the dense Array read, for the interpreter and for
+    /// compiled code (`jit_iter_next`) alike: a generator or a user iterator
+    /// driven by `.next()`, an intrinsic one stepped without its result
+    /// object, and the positional walk of a string, a Set, a Map, a typed
+    /// array or a holey Array. `it` is a heap value. Writes `value_dst`,
+    /// `done_dst` and the cursor `idx` of the window at `base`.
+    #[inline(never)]
     pub(crate) fn iter_next_step(
         &mut self,
         base: usize,
@@ -3845,9 +3836,8 @@ impl<'p> Vm<'p> {
             Instr::NewSpread { dst, callee, args } => {
                 let cv = self.get(base, callee);
                 let args_v = self.get(base, args);
-                let arg_vec = self.spread_arguments(args_v.heap_index())?;
                 self.sync_top_ip(ip);
-                let result = self.construct(cv, &arg_vec)?;
+                let result = self.with_spread_list(args_v, |vm, args| vm.construct(cv, args))?;
                 self.set(base, dst, result);
                 ip += 1;
             }
@@ -3911,8 +3901,8 @@ impl<'p> Vm<'p> {
                 if self.spread_call_frame(callee_v, Value::UNDEFINED, args_v, dst, ip + 1)? {
                     return Ok(ColdFlow::Frame);
                 }
-                let arg_vec = self.spread_arguments(args_v.heap_index())?;
-                let result = self.call_value(callee_v, Value::UNDEFINED, &arg_vec)?;
+                let result =
+                    self.with_spread_list(args_v, |vm, args| vm.call_value(callee_v, Value::UNDEFINED, args))?;
                 self.set(base, dst, result);
                 ip += 1;
             }
@@ -3928,8 +3918,7 @@ impl<'p> Vm<'p> {
                 if self.spread_call_frame(callee_v, this_v, args_v, dst, ip + 1)? {
                     return Ok(ColdFlow::Frame);
                 }
-                let arg_vec = self.spread_arguments(args_v.heap_index())?;
-                let result = self.call_value(callee_v, this_v, &arg_vec)?;
+                let result = self.with_spread_list(args_v, |vm, args| vm.call_value(callee_v, this_v, args))?;
                 self.set(base, dst, result);
                 ip += 1;
             }

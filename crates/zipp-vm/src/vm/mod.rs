@@ -6367,6 +6367,7 @@ pub(crate) use builtins::builtin_stats;
 pub(crate) use dispatch::interp_stats;
 mod agents;
 mod array_ops;
+mod index_walk;
 pub(crate) mod bigint;
 mod cldr_alias;
 mod cldr_alias_data;

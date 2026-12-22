@@ -13098,7 +13098,11 @@ impl Em<'_> {
                 let done = self.ops.new_dynamic_label();
                 let rsrc = self.gpr(src, RDX);
                 let mut try_plain_rdx = false;
-                if let Some(w) = self.f.heap.and_then(|h| h.arr_iter_witness) {
+                // An argument list (`ITER_LIST`) asks more of the Array than
+                // the test here does: that is the helper's.
+                let count = (packed >> 16) as u32;
+                let witness = self.f.heap.and_then(|h| h.arr_iter_witness);
+                if let Some(w) = witness.filter(|_| count != crate::bytecode::ITER_LIST) {
                     use crate::vm::host_api::{
                         JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET, JIT_ARRAY_REPROTO_OFFSET,
                         JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET,
@@ -13195,7 +13199,7 @@ impl Em<'_> {
                     dynasm!(self.ops
                         ; mov rdx, Rq(rsrc)
                         ; mov rcx, rdi
-                        ; mov rax, QWORD crate::vm::jit_iter_to_array_plain as *const () as i64
+                        ; mov rax, QWORD crate::vm::iter_to_array_plain_helper(count)
                         ; call rax
                         ; .bytes crate::codegen::CMP_DEOPT
                         ; je => slow

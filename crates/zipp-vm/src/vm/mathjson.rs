@@ -1324,13 +1324,6 @@ impl<'p> Vm<'p> {
         Ok(Value::num(self.eval_math(op, base, arg_base, argc)?))
     }
 
-    /// `Math.<op>` reduced to a single f64 result (used by the `MathSpread`
-    /// fallback for an unusual non-variadic spread like `Math.abs(...arr)`).
-    pub(crate) fn eval_math_one(&self, op: crate::bytecode::MathFn, x: f64) -> f64 {
-        math_unary(op, x)
-    }
-
-
     /// Evaluate a Math method over an argument SLICE (the value-form `Math.abs`
     /// invoked as a native), mirroring `eval_math`'s register-based variant.
     pub(crate) fn eval_math_args(

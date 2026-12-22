@@ -85,6 +85,13 @@ pub const KEY_WRITEBACK: u8 = 0x80;
 /// (one that did is destructured stepwise).
 pub const ITER_PROBE: u32 = 0x8000;
 
+/// `IterToArray.count` for the argument list of a call whose one argument is a
+/// spread, `f(...src)`: every element, and none of them a hole. The list is
+/// only read, by the call that follows at once, so an Array that iterates as
+/// its own elements is the list itself. A pattern of this many elements is
+/// destructured stepwise, as from [`ITER_PROBE`] on.
+pub const ITER_LIST: u32 = 0x7FFF;
+
 /// Stack slots a `FinalizeObject` build stages its values in — the baked
 /// JIT helper, the interpreter arm, the bytecode validator, and the compiler's
 /// admission cap (`OBJECT_FINALIZE_MAX_FIELDS` is defined from this) share one
@@ -492,6 +499,10 @@ pub enum Instr {
     /// literal substitutions, which `ToString` each `${…}` rather than going through
     /// `+` (whose default hint tries `valueOf` first — wrong for e.g. a Temporal
     /// value, whose `valueOf` throws but whose `toString` works).
+    ///
+    /// An Int may stay one (`Vm::to_concat_piece`): a template only ever joins
+    /// it to a string, and the join spells its digits into the result. (A
+    /// Python f-string's integer, whose string can be used alone, is a BigInt.)
     ToStr {
         dst: Reg,
         a: Reg,
@@ -2164,7 +2175,8 @@ pub enum Instr {
     /// pattern has a `...rest`) into a fresh array; arrays/strings/Map/Set (and
     /// anything else) pass through, since positional `GetIndex` already handles
     /// them. Bounding keeps `let [a,b] = infiniteIterator` from looping forever.
-    /// A `count` with [`ITER_PROBE`] set asks a question instead (see there).
+    /// A `count` with [`ITER_PROBE`] set asks a question instead, and
+    /// [`ITER_LIST`] makes an argument list (see there).
     IterToArray {
         dst: Reg,
         src: Reg,

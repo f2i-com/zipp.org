@@ -8941,6 +8941,10 @@ fn translate(
             let site = crate::vm::append_site(f.heap.func_id, dst, a);
             defs[dst as usize] = b.push_out(Op::StrAppend(x, y, site), Rep::Tagged, Some(s));
         }
+        // An Int stays one (`Vm::to_concat_piece`).
+        Instr::ToStr { dst, a } if b.insts[defs[a as usize] as usize].rep == Rep::I32 => {
+            defs[dst as usize] = defs[a as usize];
+        }
         Instr::ToStr { dst, a } => {
             let s = fs.id(b, defs);
             defs[dst as usize] = b.push_out(
