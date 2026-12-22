@@ -1251,8 +1251,8 @@ impl Regex {
                     }
                 }
             }
+            #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
             pred if self.cr.suffix_start.is_none() => {
-                #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
                 if crate::rxjit::session_enabled()
                     && !crate::classicalbacktrack::rxstats::enabled()
                 {

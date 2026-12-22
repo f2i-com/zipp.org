@@ -500,7 +500,7 @@ macro_rules! arith {
             if !(vx.is_number() && vy.is_number()) {
                 return again!(cx, $other);
             }
-            if doubles(x, y) && (*cx.op).h as usize == $name as usize {
+            if doubles(x, y) && (*cx.op).h as usize == $name as *const () as usize {
                 (*(cx.op as *mut Op)).h = $fp_name;
             }
             cx.put(cx.c(), Value::num(vx.as_f64() $fop vy.as_f64()).bits());
@@ -1755,14 +1755,14 @@ heavy!(
                             let r = vm.ta_interp_numeric_get_idx(idx, i);
                             if r.is_some() {
                                 let cur = (*cx.op).h as usize;
-                                if cur == h_get_index as usize {
+                                if cur == h_get_index as *const () as usize {
                                     (*(cx.op as *mut Op)).h = match kind {
                                         7 => h_get_index_f32,
                                         8 => h_get_index_f64,
                                         _ => h_get_index_ta,
                                     };
-                                } else if (cur == h_get_index_f32 as usize && kind != 7)
-                                    || (cur == h_get_index_f64 as usize && kind != 8)
+                                } else if (cur == h_get_index_f32 as *const () as usize && kind != 7)
+                                    || (cur == h_get_index_f64 as *const () as usize && kind != 8)
                                 {
                                     (*(cx.op as *mut Op)).h = h_get_index_ta;
                                 }
@@ -1774,7 +1774,7 @@ heavy!(
                 }
                 HeapObj::Object(_) if k.is_heap() => {
                     if let Some(v) = vm.keyed_memo_get(idx, k.heap_index()) {
-                        if (*cx.op).h as usize == h_get_index as usize {
+                        if (*cx.op).h as usize == h_get_index as *const () as usize {
                             (*(cx.op as *mut Op)).h = h_get_index_keyed;
                         }
                         Some(v)
@@ -2164,7 +2164,7 @@ heavy!(
                                 *length,
                             );
                             stored = vm.ta_interp_numeric_set_view(view, i, v);
-                            if stored && (*cx.op).h as usize == h_set_index as usize {
+                            if stored && (*cx.op).h as usize == h_set_index as *const () as usize {
                                 (*(cx.op as *mut Op)).h = h_set_index_ta;
                             }
                         }
@@ -2292,13 +2292,13 @@ heavy!(
                 // reads stay on the light handler; otherwise, if it warmed to
                 // an own-data slot, self-specialize directly into `h_get_prop_mono`.
                 let cur_h = (*cx.op).h as usize;
-                if (cur_h == h_get_prop as usize || cur_h == h_get_prop_mono as usize)
+                if (cur_h == h_get_prop as *const () as usize || cur_h == h_get_prop_mono as *const () as usize)
                     && vm.ic_way0_is_proto(cx.d(), ip)
                 {
                     (*(cx.op as *mut Op)).h = h_get_prop_proto;
                 } else {
                     #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
-                    if cur_h == h_get_prop as usize || cur_h == h_get_prop_mono as usize {
+                    if cur_h == h_get_prop as *const () as usize || cur_h == h_get_prop_mono as *const () as usize {
                         if let Some((shape, slot, _)) = vm.ic_get_prop_mono_resolve(cx.d(), ip, o, name) {
                             let op_mut = cx.op as *mut Op;
                             (*op_mut).k = (shape as u64) | ((slot as u64) << 32);
@@ -2312,7 +2312,7 @@ heavy!(
                 // An accessor site skips `h_get_prop` and `h_get_prop_memo`
                 // on subsequent reads.
                 let cur_h = (*cx.op).h as usize;
-                if (cur_h == h_get_prop as usize || cur_h == h_get_prop_mono as usize)
+                if (cur_h == h_get_prop as *const () as usize || cur_h == h_get_prop_mono as *const () as usize)
                     && vm.ic_way0_is_acc(cx.d(), ip)
                 {
                     (*(cx.op as *mut Op)).h = h_get_prop_heavy;
@@ -2587,7 +2587,7 @@ heavy!(
                 return go(cx, cx.after(1));
             }
             SetAct::Setter { fid, closure, setter } => {
-                if (*cx.op).h as usize == h_set_prop_mono as usize {
+                if (*cx.op).h as usize == h_set_prop_mono as *const () as usize {
                     (*(cx.op as *mut Op)).h = h_set_prop;
                 }
                 // A shaped receiver is an object: no boxing. Try frameless
@@ -2635,7 +2635,7 @@ heavy!(
                 go(cx, cx.after(1))
             }
             SetAct::Setter { fid, closure, setter } => {
-                if (*cx.op).h as usize == h_set_prop_mono as usize {
+                if (*cx.op).h as usize == h_set_prop_mono as *const () as usize {
                     (*(cx.op as *mut Op)).h = h_set_prop;
                 }
                 // The lean push, as for a getter: an object receiver needs
