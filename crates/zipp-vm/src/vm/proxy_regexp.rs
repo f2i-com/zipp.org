@@ -2079,6 +2079,41 @@ pub(crate) struct RegexSubjectUnits {
     reservation: super::instrument::RegexTransientReservation,
 }
 
+/// One ASCII stretch of a flat non-ASCII string, named as
+/// [`RegexSubjectUnits`] names one: a tokenizer's searches of a document
+/// stay in one stretch for as long as the document has nothing else.
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+#[derive(Clone, Copy)]
+pub(crate) struct RegexAsciiStretch {
+    idx: u32,
+    version: u32,
+    bytes: usize,
+    /// The unit position of the stretch's first character.
+    pub(crate) unit: usize,
+    /// The stretch in bytes, `end` exclusive.
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// How many bytes were read to find this string's stretches so far.
+    scanned: usize,
+}
+
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+impl RegexAsciiStretch {
+    pub(crate) const NONE: RegexAsciiStretch =
+        RegexAsciiStretch { idx: u32::MAX, version: 0, bytes: 0, unit: 0, start: 0, end: 0, scanned: 0 };
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    /// Whether the stretch runs to the end of its string.
+    #[inline]
+    pub(crate) fn ends_text(&self) -> bool {
+        self.end == self.bytes
+    }
+}
+
 /// The largest subject, in UTF-16 units, whose buffer the checked profile
 /// keeps between execs: two bytes a unit, beside the 16 MiB working
 /// allowance and inside the embedder's heap ceiling.
@@ -7280,6 +7315,23 @@ impl<'p> Vm<'p> {
         #[cfg(not(feature = "safe-sandbox"))]
         {
             let input = self.exec_spans.subject;
+            if input.is_heap() {
+                let s_idx = input.heap_index();
+                if let HeapObj::Str(js) = self.heap.get(s_idx) {
+                    // Most matches lie in the stretch they were found in.
+                    let c = &self.regex_ascii_stretch;
+                    if c.idx == s_idx
+                        && c.version == self.heap.version_of(s_idx)
+                        && c.bytes == js.as_bytes().len()
+                        && st >= c.unit
+                        && en - c.unit <= c.len()
+                    {
+                        let base = c.start;
+                        let bytes = base + (st - c.unit)..base + (en - c.unit);
+                        return self.known_ascii_slice_value(s_idx, bytes);
+                    }
+                }
+            }
             let u16s = self.regex_subject_units_take(input);
             let out = if st == 0 && en == u16s.len() {
                 input
@@ -7788,6 +7840,56 @@ impl<'p> Vm<'p> {
             }
         }
         self.value_units(subject)
+    }
+
+    /// The kept ASCII stretch, if it is one of the non-ASCII string `js` in
+    /// slot `idx` and unit `at` is in it.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn regex_ascii_stretch_kept(
+        &self,
+        idx: u32,
+        js: &crate::heap::JsStr,
+        at: usize,
+    ) -> Option<RegexAsciiStretch> {
+        let kept = &self.regex_ascii_stretch;
+        (kept.idx == idx
+            && at >= kept.unit
+            && at - kept.unit < kept.len()
+            && kept.version == self.heap.version_of(idx)
+            && kept.bytes == js.as_bytes().len())
+        .then_some(*kept)
+    }
+
+    /// The ASCII stretch around unit `at` of the flat non-ASCII string `idx`:
+    /// the one kept from the last call if `at` is in it, else the one that
+    /// starts at `at`. `None` when the unit there is not ASCII, and for a
+    /// string whose searches have jumped about so much that finding the
+    /// stretches again has cost several times its length.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn regex_ascii_stretch_at(&mut self, idx: u32, at: usize) -> Option<RegexAsciiStretch> {
+        let HeapObj::Str(js) = self.heap.get(idx) else {
+            return None;
+        };
+        let (version, bytes) = (self.heap.version_of(idx), js.as_bytes().len());
+        let kept = self.regex_ascii_stretch;
+        let mut scanned = 0;
+        if kept.idx == idx && kept.version == version && kept.bytes == bytes {
+            if at >= kept.unit && at - kept.unit < kept.len() {
+                return Some(kept);
+            }
+            scanned = kept.scanned;
+            if scanned > 4 * bytes + (1 << 16) {
+                return None;
+            }
+        }
+        let run = js.ascii_stretch_at(at)?;
+        scanned += run.len();
+        let found =
+            RegexAsciiStretch { idx, version, bytes, unit: at, start: run.start, end: run.end, scanned };
+        self.regex_ascii_stretch = found;
+        Some(found)
     }
 
     /// Return a subject buffer taken by [`Self::regex_subject_units_take`].

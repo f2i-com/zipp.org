@@ -629,6 +629,8 @@ impl<'p> Vm<'p> {
             matchall_caps_scratch: Vec::new(),
             matchall_flat_scratch: Vec::new(),
             regex_subject_units: None,
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+            regex_ascii_stretch: crate::vm::proxy_regexp::RegexAsciiStretch::NONE,
             #[cfg(feature = "safe-sandbox")]
             sandbox_caps: crate::vm::host_api::SandboxCaps::DEFAULT,
             #[cfg(feature = "safe-sandbox")]

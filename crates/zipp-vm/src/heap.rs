@@ -8497,6 +8497,11 @@ impl JsStr {
         let i = i.min(units);
         let memo = self.cursor.get();
         let (mpos, mbyte) = ((memo >> 32) as usize, memo as u32 as usize);
+        // As many bytes as units before the memo: all of that is ASCII. The
+        // memo stays, so every position before it is found at once.
+        if mpos == mbyte && i <= mpos {
+            return (i, i);
+        }
         let from_memo = mpos.abs_diff(i);
         let (mut pos, mut bi) = if from_memo <= i && from_memo <= units - i {
             (mpos, mbyte)
@@ -8563,6 +8568,34 @@ impl JsStr {
         }
         self.cursor.set(((pos as u64) << 32) | bi as u64);
         (pos, bi)
+    }
+
+    /// The ASCII stretch that starts at unit `at` of a non-ASCII string, as a
+    /// byte range: up to the next character that is not ASCII, or the end.
+    /// `None` when the unit at `at` is not ASCII, or there is none.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    pub(crate) fn ascii_stretch_at(&self, at: usize) -> Option<std::ops::Range<usize>> {
+        if self.ascii || at >= self.units as usize {
+            return None;
+        }
+        let (unit, start) = self.seek(at);
+        if unit != at {
+            return None;
+        }
+        let rest = &self.bytes[start..];
+        let mut n = 0;
+        for block in rest.chunks_exact(32) {
+            if block.iter().fold(0, |acc, &b| acc | b) >= 0x80 {
+                break;
+            }
+            n += 32;
+        }
+        n += rest[n..].iter().take_while(|&&b| b < 0x80).count();
+        if start == at {
+            // The string's own beginning: see `seek`.
+            self.note_boundary(at + n, start + n);
+        }
+        (n > 0).then(|| start..start + n)
     }
 
     /// Leave the position memo at a code-point boundary the caller has just

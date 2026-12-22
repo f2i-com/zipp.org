@@ -605,6 +605,11 @@ pub struct CompiledRegex {
     #[cfg(not(feature = "bounded-backtracking"))]
     pub(crate) anchored_first: Option<[u64; 2]>,
 
+    // PATCH (see asciirun.rs): when a match over an ASCII stretch of the
+    // text is the text's own.
+    #[cfg(all(feature = "utf16", feature = "rx-jit"))]
+    pub(crate) ascii_run: crate::asciirun::AsciiRun,
+
     // Number of loops, used to populate loop data.
     pub loops: u32,
 

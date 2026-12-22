@@ -957,6 +957,14 @@ impl Regex {
         matches!(self.cr.start_pred, crate::insn::StartPredicate::StartAnchored)
     }
 
+    /// PATCH (see asciirun.rs): when the answer of a search over an ASCII
+    /// stretch of a text is the text's own.
+    #[cfg(all(feature = "utf16", feature = "rx-jit"))]
+    #[inline]
+    pub fn ascii_run(&self) -> crate::asciirun::AsciiRun {
+        self.cr.ascii_run
+    }
+
     /// ONE attempt of the compiled program at byte `start` of an all-ASCII
     /// subject, for a caller that knows one attempt decides its search: a
     /// sticky match, or offset 0 of a [`Regex::start_anchored`] pattern.

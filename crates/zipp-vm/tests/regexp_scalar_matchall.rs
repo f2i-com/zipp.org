@@ -475,6 +475,8 @@ fn zz_scalar_mechanism_guards_and_dependency_switches() {
         cmd.args(["scalar_counts_child", "--exact", "--nocapture"])
             .env("ZIPP_RX_SCALAR_COUNTS_CHILD", mode)
             .env("ZIPP_RXSTATS", "1")
+            // The counts are of a short loop's first compiled body.
+            .env("ZIPP_NO_OPT_THREAD", "1")
             .env("ZIPP_JIT_THRESHOLD", "1")
             .env_remove("ZIPP_NOJIT")
             .env_remove("ZIPP_NO_RX_SCALAR_MATCHALL")
@@ -549,6 +551,8 @@ fn zz_scalar_default_threshold1_nojit_and_gcstress_modes() {
         cmd.args(["scalar_mode_child", "--exact", "--nocapture"])
             .env("ZIPP_RX_SCALAR_MODE_CHILD", mode)
             .env("ZIPP_RXSTATS", "1")
+            // The counts are of a short loop's first compiled body.
+            .env("ZIPP_NO_OPT_THREAD", "1")
             .env_remove("ZIPP_NOJIT")
             .env_remove("ZIPP_JIT_THRESHOLD")
             .env_remove("ZIPP_GC_STRESS")

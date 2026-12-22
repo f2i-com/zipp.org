@@ -152,6 +152,13 @@ impl Emitter {
             },
         }
 
+        /// Whether capture group `group` (from 1) is still being emitted.
+        fn is_open(stack: &[Emitter<'_>], group: u32) -> bool {
+            stack
+                .iter()
+                .any(|e| matches!(e, Emitter::EndCaptureGroup { group: g } if u32::from(*g) + 1 == group))
+        }
+
         let mut stack = vec![Emitter::Node(node)];
 
         while let Some(inst) = stack.pop() {
@@ -362,6 +369,12 @@ impl Emitter {
                             self.emit_insn(Insn::WordBoundary { invert })
                         }
                     }
+                    // PATCH: a group has no value inside itself (ES
+                    // 22.2.2.9), so a reference there matches the empty
+                    // string. The program cannot tell: once the group has
+                    // closed and an alternative in it is retried, its slot
+                    // still names the end of the failed try.
+                    &Node::BackRef { group, .. } if is_open(&stack, group) => {}
                     &Node::BackRef { group, icase } => {
                         debug_assert!(group >= 1, "Group should not be zero");
                         // -1 because \1 matches the first capture group, which has index 0.
@@ -370,6 +383,9 @@ impl Emitter {
                             icase,
                         })
                     }
+                    // The groups of one name are in alternatives of each
+                    // other: with one of them open, none has a value.
+                    Node::NamedBackRef { groups, .. } if groups.iter().any(|&g| is_open(&stack, g)) => {}
                     Node::NamedBackRef { groups, icase } => {
                         let ids = groups.len().saturating_mul(core::mem::size_of::<u32>());
                         self.bytes = self.bytes.saturating_add(ids);
@@ -667,6 +683,8 @@ pub(crate) fn emit_limited(n: &ir::Regex, max_bytes: usize) -> Result<CompiledRe
             anchored_first: startpredicate::anchored_first_ascii(n),
             #[cfg(all(not(feature = "utf16"), not(feature = "bounded-backtracking")))]
             anchored_first: None,
+            #[cfg(all(feature = "utf16", feature = "rx-jit"))]
+            ascii_run: crate::asciirun::derive(n),
             skip_hint_ip: None,
             #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
             rxjit: Default::default(),

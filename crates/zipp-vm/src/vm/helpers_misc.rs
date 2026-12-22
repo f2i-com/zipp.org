@@ -5032,6 +5032,9 @@ pub(crate) extern "efiapi" fn jit_get_index(
                         None => Value::UNDEFINED.bits(),
                     };
                 }
+            } else if let Some(u @ 0..0x80) = usize::try_from(key.as_int()).ok().and_then(|i| s.unit_at(i)) {
+                // An ASCII character of mixed text is an interned string.
+                return Value::heap(u32::from(u)).bits();
             }
         }
     }
@@ -7507,7 +7510,9 @@ pub(crate) extern "efiapi" fn jit_char_code_at(
                 Some(u) => Value::int(u as i32).bits(),
                 None => Value::num(f64::NAN).bits(),
             };
-            vm.heap.pin_ascii_str_mirror(sv.heap_index(), true);
+            if js.is_ascii() {
+                vm.heap.pin_ascii_str_mirror(sv.heap_index(), true);
+            }
             bits
         }
         _ => crate::codegen::SELF_CALL_DEOPT, // non-string → interpreter
@@ -8644,6 +8649,119 @@ fn ascii_bytes_to_val_fast(bytes: &[u8]) -> Value {
     Value::num(super::coerce::string_to_number(s))
 }
 
+/// The leftmost match at or after `start` (`sticky`: at `start`) of the ASCII
+/// text `stretch` of string `s_idx`, its groups in `caps`, by the engines an
+/// ASCII subject has. Positions are the stretch's own.
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+fn ascii_stretch_search(
+    vm: &Vm,
+    re_idx: u32,
+    s_idx: u32,
+    stretch: std::ops::Range<usize>,
+    start: usize,
+    sticky: bool,
+    caps: &mut [Option<std::ops::Range<usize>>],
+) -> Option<std::ops::Range<usize>> {
+    use crate::heap::{AsciiPlanMatch, RegExpAsciiDispatch};
+    let (HeapObj::RegExp(re), HeapObj::Str(js)) = (vm.heap.get(re_idx), vm.heap.get(s_idx)) else {
+        return None;
+    };
+    let hay = &js.as_bytes()[stretch];
+    debug_assert!(hay.is_ascii());
+    match re.core.ascii_dispatch_cached() {
+        RegExpAsciiDispatch::PureLiteral(lit) => {
+            let at = if sticky {
+                hay[start..].starts_with(lit.finder.needle()).then_some(start)
+            } else {
+                lit.finder.find(&hay[start..]).map(|rel| start + rel)
+            };
+            return at.map(|p| p..p + lit.utf16_len);
+        }
+        RegExpAsciiDispatch::AsciiPlan(plan) => match plan.find_next_checked_direct(hay, start, sticky) {
+            AsciiPlanMatch::Found(st, en) => return Some(st..en),
+            AsciiPlanMatch::Miss => return None,
+            AsciiPlanMatch::Fallback => {}
+        },
+        RegExpAsciiDispatch::Prefilter(_) | RegExpAsciiDispatch::None => {}
+    }
+    let rx = match re.ascii_twin.get() {
+        Some(Some(twin)) => twin,
+        _ => &re.regex,
+    };
+    if !sticky {
+        let mut sp = [0u32; 16];
+        let sp = &mut sp[..2 * caps.len()];
+        let found = rx.scan_ascii_spans(hay, start, sp);
+        if found == regress::Regex::ATTEMPT_MISS {
+            return None;
+        }
+        if found != regress::Regex::ATTEMPT_DECLINED {
+            for (cap, pair) in caps.iter_mut().zip(sp.chunks_exact(2)) {
+                *cap = (pair[0] != u32::MAX).then(|| pair[0] as usize..pair[1] as usize);
+            }
+            return Some((found >> 32) as usize..(found & 0xFFFF_FFFF) as usize);
+        }
+    }
+    // SAFETY: `hay` is ASCII.
+    let text = unsafe { std::str::from_utf8_unchecked(hay) };
+    rx.find_first_ascii_caps(text, start, sticky, caps)
+}
+
+/// What [`exec_in_ascii_stretch`] learned.
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+enum StretchExec {
+    /// The answer of the exec, in units of the whole string.
+    Answer(Option<std::ops::Range<usize>>),
+    /// Not decided there: search the string from this unit.
+    SearchFrom(usize),
+}
+
+/// An exec over the non-ASCII string `s_idx` from unit `start`, tried on the
+/// ASCII stretch `start` is in. The answer stands when the pattern cannot
+/// have looked beyond that stretch (`regress::AsciiRun` says which patterns
+/// and which matches); the groups are then in `caps`.
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+fn exec_in_ascii_stretch(
+    vm: &mut Vm,
+    re_idx: u32,
+    s_idx: u32,
+    start: usize,
+    sticky: bool,
+    caps: &mut [Option<std::ops::Range<usize>>],
+) -> StretchExec {
+    let undecided = StretchExec::SearchFrom(start);
+    if !crate::vm::rx_ascii_stretch_enabled() {
+        return undecided;
+    }
+    let rule = match vm.heap.get(re_idx) {
+        HeapObj::RegExp(re) => re.regex.ascii_run(),
+        _ => return undecided,
+    };
+    let Some(run) = vm.regex_ascii_stretch_at(s_idx, start) else {
+        return undecided;
+    };
+    let (from, len) = (start - run.unit, run.len());
+    let whole = run.ends_text();
+    if (rule.looks_back() && run.unit != 0) || !(whole || rule.miss_holds(from, len)) {
+        return undecided;
+    }
+    vm.ensure_regexp_ascii_twin_deferred(re_idx, len);
+    match ascii_stretch_search(vm, re_idx, s_idx, run.start..run.end, from, sticky, caps) {
+        Some(hit) if whole || rule.hit_holds(hit.start, hit.end, len) => {
+            for cap in caps.iter_mut().flatten() {
+                *cap = cap.start + run.unit..cap.end + run.unit;
+            }
+            StretchExec::Answer(Some(hit.start + run.unit..hit.end + run.unit))
+        }
+        Some(_) => {
+            caps.fill(None);
+            undecided
+        }
+        None if whole || sticky => StretchExec::Answer(None),
+        None => StretchExec::SearchFrom(rule.resume(from, len) + run.unit),
+    }
+}
+
 /// Zero-allocation, zero-GC `re.exec(s)` span helper for Tier O escape-free
 /// `re.exec()` results. Populates `vm.exec_spans` on match and returns
 /// `Value::TRUE.bits()`; clears `vm.exec_spans.valid` on miss and returns
@@ -8677,14 +8795,16 @@ fn exec_spans_non_ascii(
     use crate::vm::proxy_regexp::ITFB_UNICODE;
     // Non-ASCII strings store exact UTF-16 code-unit spans (`valid = 2`)
     // in O(1) without rescanning from byte 0; slices materialize in
-    // O(match_len) via the cached UTF-16 subject buffer.
+    // O(match_len) from the string's bytes when the match lies in an ASCII
+    // stretch, else via the cached UTF-16 subject buffer.
     if req_num_mask != 0 || allow_named {
         return SELF_CALL_DEOPT;
     }
-    let u16s = vm.regex_subject_units_take(input);
-    let u16_len = u16s.len();
+    let u16_len = match vm.heap.get(s_idx) {
+        HeapObj::Str(js) => js.units(),
+        _ => return SELF_CALL_DEOPT,
+    };
     if u16_len > i32::MAX as usize {
-        vm.regex_subject_units_put(input, u16s);
         return SELF_CALL_DEOPT;
     }
     let start = if stateful {
@@ -8693,30 +8813,37 @@ fn exec_spans_non_ascii(
         0
     };
     if start > u16_len {
-        vm.regex_subject_units_put(input, u16s);
         if stateful {
             vm.heap.set_regexp_last_index(re_idx, Value::int(0));
         }
         vm.exec_spans.valid = 0;
         return Value::NULL.bits();
     }
-    let unicode = (fbits & ITFB_UNICODE) != 0;
-    // Match ordinary RegExp.exec when lastIndex is inside a surrogate pair.
-    // Normalize before the sticky prefix check as well as the search.
-    let start = if unicode {
-        super::proxy_regexp::regex_code_point_start(&u16s, start)
-    } else {
-        start
-    };
     // exec_spans_core admits at most eight captures. Keep even short
     // non-ASCII matches off the allocator, as for the ASCII span path.
     let mut storage: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
     let caps = &mut storage[..ngroups];
-    let found = match vm.heap.get(re_idx) {
-        HeapObj::RegExp(re) => re.regex.find_first_units_caps(&u16s, start, unicode, sticky, caps),
-        _ => None,
+    let found = match exec_in_ascii_stretch(vm, re_idx, s_idx, start, sticky, caps) {
+        StretchExec::Answer(found) => found,
+        StretchExec::SearchFrom(start) => {
+            let u16s = vm.regex_subject_units_take(input);
+            let unicode = (fbits & ITFB_UNICODE) != 0;
+            // Match ordinary RegExp.exec when lastIndex is inside a surrogate
+            // pair. Normalize before the sticky prefix check as well as the
+            // search.
+            let start = if unicode {
+                super::proxy_regexp::regex_code_point_start(&u16s, start)
+            } else {
+                start
+            };
+            let found = match vm.heap.get(re_idx) {
+                HeapObj::RegExp(re) => re.regex.find_first_units_caps(&u16s, start, unicode, sticky, caps),
+                _ => None,
+            };
+            vm.regex_subject_units_put(input, u16s);
+            found
+        }
     };
-    vm.regex_subject_units_put(input, u16s);
     match found {
         None => {
             if stateful {
@@ -8766,7 +8893,8 @@ fn exec_spans_non_ascii(
 }
 
 /// [`exec_spans_core`] for the calls that need none of its general search,
-/// on a flat ASCII subject and a regex without named groups: one a
+/// on a flat subject, ASCII or in an ASCII stretch of its own at the start
+/// position ([`exec_in_ascii_stretch`]), and a regex without named groups: one a
 /// capture-less plan answers (`RegExpAsciiDispatch`), and one a single
 /// attempt of the compiled program decides (a sticky regex at its
 /// `lastIndex`, a pattern anchored at the start). Every guard, effect and
@@ -8785,7 +8913,7 @@ fn exec_spans_single_attempt(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value,
         return None;
     };
     let fb = re.core.flag_bits;
-    if fb & ITFB_INDICES != 0 || !re.last_index.is_int() || !js.is_ascii() {
+    if fb & ITFB_INDICES != 0 || !re.last_index.is_int() {
         return None;
     }
     let ngroups = re.regex.capture_count();
@@ -8794,12 +8922,33 @@ fn exec_spans_single_attempt(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value,
     }
     let sticky = fb & ITFB_STICKY != 0;
     let stateful = fb & (ITFB_GLOBAL | ITFB_STICKY) != 0;
-    let hay = js.as_bytes();
-    let subj_len = hay.len();
+    let subj_len = js.units();
     let start = if stateful { re.last_index.as_int().max(0) as usize } else { 0 };
+    let ascii = js.is_ascii();
+    // The text searched, the unit it starts at, and what a match in it is
+    // worth when it is not the whole subject.
+    let (hay, unit, rule) = if ascii {
+        (js.as_bytes(), 0, None)
+    } else {
+        // A capture turned into a number is read off an ASCII subject.
+        if (req_masks >> 16) & 0xFFFF != 0 || !crate::vm::rx_ascii_stretch_enabled() {
+            return None;
+        }
+        let run = vm.regex_ascii_stretch_kept(s_idx, js, start)?;
+        let rule = re.regex.ascii_run();
+        if (rule.looks_back() && run.unit != 0)
+            || !(run.ends_text() || rule.miss_holds(start - run.unit, run.len()))
+        {
+            return None;
+        }
+        (&js.as_bytes()[run.start..run.end], run.unit, (!run.ends_text()).then_some(rule))
+    };
+    // From here on positions are `hay`'s, until a match is published.
+    let whole_start = start;
+    let start = start.wrapping_sub(unit);
     let req_len_mask = (req_masks & 0xFFFF) as u16;
     let req_all = req_len_mask | ((req_masks >> 16) & 0xFFFF) as u16 | ((req_masks >> 32) & 0xFFFF) as u16;
-    if start > subj_len
+    if whole_start > subj_len
         || subj_len > i32::MAX as usize
         || (req_all != 0 && (15 - req_all.leading_zeros()) as usize > ngroups)
         || (stateful && !vm.arr_props.is_empty() && vm.arr_props.has(re_idx))
@@ -8849,6 +8998,15 @@ fn exec_spans_single_attempt(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value,
             }
         }
     };
+    if let Some(rule) = rule {
+        let holds = match hit {
+            Some((st, en, _)) => rule.hit_holds(st, en, hay.len()),
+            None => sticky,
+        };
+        if !holds {
+            return None;
+        }
+    }
     let Some((mstart, mend, by_plan)) = hit else {
         if stateful {
             vm.heap.set_regexp_last_index(re_idx, Value::int(0));
@@ -8873,16 +9031,25 @@ fn exec_spans_single_attempt(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value,
         }
         asked &= asked - 1;
     }
+    if unit != 0 {
+        for at in sp[..2 * ngroups].iter_mut().filter(|at| **at != u32::MAX) {
+            *at += unit as u32;
+        }
+    }
+    let (mstart, mend) = (mstart + unit, mend + unit);
     if stateful {
         vm.heap.set_regexp_last_index(re_idx, Value::int(mend as i32));
     }
     vm.exec_spans.spans[0] = mstart as u32;
     vm.exec_spans.spans[1] = mend as u32;
     if by_plan {
-        vm.regexp_record_statics_literal(input, s_idx, mstart, mend, subj_len, true);
+        vm.regexp_record_statics_literal(input, s_idx, mstart, mend, subj_len, ascii);
     } else {
         vm.exec_spans.spans[2..2 + 2 * ngroups].copy_from_slice(&sp[..2 * ngroups]);
         vm.regexp_record_statics_spans(input, s_idx, ngroups, subj_len as u32);
+        if let Some(last) = vm.regexp_last_lazy.as_mut() {
+            last.ascii = ascii;
+        }
     }
     vm.exec_spans.ngroups = ngroups as u32;
     vm.exec_spans.s_idx = s_idx;
@@ -8892,7 +9059,8 @@ fn exec_spans_single_attempt(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value,
     vm.exec_spans.subject = input;
     vm.exec_spans.materialized = Value::UNDEFINED;
     vm.exec_spans.slice_start = 0;
-    vm.exec_spans.valid = 1;
+    // Units of a subject that is not all ASCII: see `exec_span_u16_value`.
+    vm.exec_spans.valid = if ascii { 1 } else { 2 };
     Some(Value::TRUE.bits())
 }
 
@@ -17969,6 +18137,9 @@ pub(crate) extern "efiapi" fn jit_set_prop_miss(
         vm.heap.set_regexp_last_index(idx, val);
         return 0;
     }
+    if key == "length" && truncate_plain_array(vm, idx, Value::from_bits(val_bits)) {
+        return 0;
+    }
     vm.store_barrier(
         crate::heap::gcoracle::JIT_SET_PROP,
         idx,
@@ -18139,6 +18310,41 @@ pub(crate) extern "efiapi" fn jit_set_prop_miss(
     jit_set_prop_miss_cold(
         vm, obj_bits, val_bits, func_id, name_idx, site_idx, idx, key_id, mir,
     )
+}
+
+/// `array.length = n` for a plain dense array of at least `n` elements (a
+/// buffer reused with `length = 0`): `Vm::array_write_length` with nothing to
+/// coerce, refuse or keep. `false`, with nothing changed, for any other.
+#[cfg(jit_native)]
+#[inline]
+fn truncate_plain_array(vm: &mut Vm<'_>, idx: u32, n: Value) -> bool {
+    if !n.is_int() || n.as_int() < 0 {
+        return false;
+    }
+    let n = n.as_int() as usize;
+    let len = match vm.heap.get(idx) {
+        HeapObj::Array(items) => items.len(),
+        _ => return false,
+    };
+    // Attributes, sparse elements and a frozen or sealed state are kept
+    // beside the array; so are the two kinds of `length` that are not the
+    // store's own.
+    if n > len
+        || (!vm.arr_props.is_empty() && vm.arr_props.has(idx))
+        || (!vm.arguments_objs.is_empty() && vm.arguments_objs.contains_key(&idx))
+        || (!vm.array_js_len.is_empty() && vm.array_js_len.contains_key(&idx))
+        || (!vm.array_length_nonwritable.is_empty() && vm.array_length_nonwritable.contains(&idx))
+    {
+        return false;
+    }
+    if n < len {
+        if let HeapObj::Array(items) = vm.heap.get_mut(idx) {
+            items.truncate(n);
+        }
+        vm.heap.bump_version(idx);
+    }
+    vm.heap.repair_arr_mirror(idx);
+    true
 }
 
 #[cfg(jit_native)]

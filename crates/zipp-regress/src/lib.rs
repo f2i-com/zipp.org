@@ -165,6 +165,8 @@ macro_rules! dynasm {
 }
 
 pub use crate::api::*;
+#[cfg(all(feature = "utf16", feature = "rx-jit"))]
+pub use crate::asciirun::AsciiRun;
 
 /// PATCH (see FORK.md): whether `c` has the Unicode property `ID_Start`, from
 /// the table behind `\p{ID_Start}` and a named group's first character. The
@@ -261,6 +263,8 @@ mod util;
 pub use crate::util::{cold_sort_by, cold_sort_unstable_by};
 
 mod api;
+#[cfg(all(feature = "utf16", feature = "rx-jit"))]
+mod asciirun;
 mod bytesearch;
 mod charclasses;
 mod classicalbacktrack;

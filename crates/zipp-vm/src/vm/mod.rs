@@ -585,6 +585,14 @@ env_off_switch! {
     fn slice_replace_inplace_enabled() = "ZIPP_NO_SLICE_REPLACE_INPLACE"
 }
 
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// `ZIPP_NO_RX_ASCII_STRETCH=1`: search a non-ASCII subject as UTF-16
+    /// throughout, never the ASCII stretch a search starts in by itself
+    /// (same-binary A/B).
+    fn rx_ascii_stretch_enabled() = "ZIPP_NO_RX_ASCII_STRETCH"
+}
+
 /// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
 /// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys
@@ -4132,6 +4140,11 @@ pub struct Vm<'p> {
     /// instead of once per exec (see [`proxy_regexp::RegexSubjectUnits`]).
     /// Integers only: never traced; a major GC drops it with its subject.
     regex_subject_units: Option<proxy_regexp::RegexSubjectUnits>,
+    /// The ASCII stretch the last exec over a non-ASCII subject ran in (see
+    /// [`proxy_regexp::RegexAsciiStretch`]). Positions only: never traced,
+    /// and keyed by the slot version as the buffer above is.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    regex_ascii_stretch: proxy_regexp::RegexAsciiStretch,
     /// The profile's regex pattern, array join, JSON nesting and BigInt caps
     /// for this VM (`ScriptState::set_sandbox_caps`).
     #[cfg(feature = "safe-sandbox")]
