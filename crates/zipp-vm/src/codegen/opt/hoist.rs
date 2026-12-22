@@ -9730,10 +9730,8 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
         v_prop: Option<V>,
         v_lit: V,
         v_push: V,
-        push_ip: u32,
         plan_ptr: u64,
         vals: Vec<V>,
-        callee_reg: u16,
         arg_reg: u16,
     }
     struct Plan {
@@ -10090,7 +10088,7 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
                     all_ok = false;
                     break;
                 }
-                let (v_prop, push_ip, callee_reg, arg_reg, v_lit) =
+                let (v_prop, push_ip, arg_reg, v_lit) =
                     match f.insts[v_push as usize].op {
                         Op::CallOut {
                             ip,
@@ -10112,7 +10110,12 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
                                 all_ok = false;
                                 break;
                             }
-                            (Some(callee_v), ip, callee, arg_base, vl)
+                            // A bail finds `push` where the state puts it.
+                            if !f.states[push_fs as usize].regs.contains(&(callee, callee_v)) {
+                                all_ok = false;
+                                break;
+                            }
+                            (Some(callee_v), ip, arg_base, vl)
                         }
                         Op::CallOut {
                             ip,
@@ -10123,13 +10126,14 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
                                     ..
                                 },
                             ..
-                        } => (None, ip, u16::MAX, arg_base, vl),
+                        } => (None, ip, arg_base, vl),
                         _ => {
                             all_ok = false;
                             break;
                         }
                     };
                 if ppos == 0
+                    || f.states[push_fs as usize].ip != push_ip
                     || f.blocks[pbi].insts[ppos - 1] != v_lit
                     || claimed_vals.contains(&v_lit)
                     || (v_prop.is_none() && f.insts[v_lit as usize].fs.is_none())
@@ -10180,10 +10184,8 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
                             v_prop,
                             v_lit,
                             v_push,
-                            push_ip,
                             plan_ptr,
                             vals: vals.clone(),
-                            callee_reg,
                             arg_reg,
                         });
                     }
@@ -10272,9 +10274,11 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
     let mut dead_insts: FxHashSet<V> = FxHashSet::default();
     let mut fs_replace: FxHashMap<V, V> = FxHashMap::default();
     let mut insert_before: FxHashMap<V, V> = FxHashMap::default();
+    let mut stacks: Vec<(V, u16)> = Vec::new();
 
     for plan in plans {
         let stack_slot = f.virt_obj_stacks.len() as u16;
+        stacks.push((plan.v_arr, stack_slot));
         f.virt_obj_stacks.push(super::build::VirtObjStack {
             plan_ptr: plan.plan_ptr,
             shape: plan.shape,
@@ -10348,13 +10352,11 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
                 vals: pu.vals,
                 plan_ptr: pu.plan_ptr,
                 shape: plan.shape,
-                callee_reg: pu.callee_reg,
                 arg_reg: pu.arg_reg,
-                want_bits: heap.push_intrinsic_bits,
-                ip: pu.push_ip,
             };
             f.insts[pu.v_push as usize].rep = Rep::Void;
             f.insts[pu.v_push as usize].fs = Some(new_pfs);
+            f.flat_push_states.insert(new_pfs, pu.v_push);
         }
     }
 
@@ -10380,6 +10382,70 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
             next.push(v);
         }
         b.insts = next;
+    }
+    for (arr, stack_slot) in stacks {
+        clear_dead_flat_array(f, arr, stack_slot);
+    }
+}
+
+/// Clear a flat stack's slot wherever the array dies. A bail expands the
+/// array every set slot names, but only a live one is still in the window: the
+/// collector may free a dead one and give its heap index to an array of the
+/// program's, which the bail would then rewrite.
+#[cfg(not(feature = "safe-sandbox"))]
+fn clear_dead_flat_array(f: &mut Func, arr: V, stack_slot: u16) {
+    // Ordinary operands and frame states are its only readers: the plan
+    // above rejects an array a phi or a terminator reads.
+    let last_read: Vec<Option<usize>> = f
+        .blocks
+        .iter()
+        .map(|b| {
+            b.insts.iter().rposition(|&v| {
+                let inst = &f.insts[v as usize];
+                let mut read = v == arr;
+                inst.op.for_each_operand(|u| read |= u == arr);
+                if let Some(s) = inst.fs {
+                    f.states[s as usize].for_each_val(|u| read |= u == arr);
+                }
+                read
+            })
+        })
+        .collect();
+    let nb = f.blocks.len();
+    let mut live_in = vec![false; nb];
+    let mut live_out = vec![false; nb];
+    let made_in = |f: &Func, b: usize| f.blocks[b].insts.contains(&arr);
+    let mut work: Vec<usize> = (0..nb).filter(|&b| last_read[b].is_some() && !made_in(f, b)).collect();
+    while let Some(b) = work.pop() {
+        if std::mem::replace(&mut live_in[b], true) {
+            continue;
+        }
+        for &p in &f.blocks[b].preds {
+            live_out[p as usize] = true;
+            if !made_in(f, p as usize) {
+                work.push(p as usize);
+            }
+        }
+    }
+    for b in 0..nb {
+        let at = match last_read[b] {
+            _ if live_out[b] => continue,
+            Some(last) => last + 1,
+            None if f.blocks[b].preds.iter().any(|&p| live_out[p as usize]) => f.blocks[b]
+                .insts
+                .iter()
+                .position(|&v| !matches!(f.insts[v as usize].op, Op::Phi(_)))
+                .unwrap_or(f.blocks[b].insts.len()),
+            None => continue,
+        };
+        let dead = f.insts.len() as V;
+        f.insts.push(Inst {
+            op: Op::FlatArrayDead { stack_slot },
+            rep: Rep::Void,
+            fs: None,
+            block: b as B,
+        });
+        f.blocks[b].insts.insert(at, dead);
     }
 }
 

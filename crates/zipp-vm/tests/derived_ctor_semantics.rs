@@ -68,6 +68,118 @@ console.log(out.join("\n"));
 
 const EXPECTED: &str = "H 16052000\nR 4537500\nT T1:ReferenceError T2:ReferenceError T3:TypeError T4:ReferenceError T5:obj\nU 21000 ReferenceError\nN 40500\nW 9000000 150,0\nD 21";
 
+const SUPER_TWICE: &str = r##""use strict";
+// Every construction checked: the arrow's second super() must throw whichever
+// way each of its calls runs.
+const tally = (name, n, f) => {
+  const seen = new Map();
+  for (let i = 0; i < n; i++) { const v = f(i); seen.set(v, (seen.get(v) || 0) + 1); }
+  console.log(name, [...seen].map((x) => x.join(" x")).join(" "));
+};
+class A { constructor(v) { this.v = v; } }
+class U extends A {
+  constructor() {
+    const f = () => super(7);
+    f();
+    try { f(); this.twice = "no error"; } catch (e) { this.twice = e.constructor.name; }
+  }
+}
+tally("same arrow", 3000, () => { const u = new U(); return u.v + ":" + u.twice; });
+class V extends A {
+  constructor(again) {
+    const f = () => super(7);
+    f();
+    if (again) { try { f(); this.twice = "no error"; } catch (e) { this.twice = e.constructor.name; } }
+  }
+}
+tally("now and then", 3000, (i) => { const u = new V(i % 7 === 0); return u.v + ":" + u.twice; });
+class W extends A {
+  constructor() {
+    const f = () => super(7);
+    try { this.x = 1; this.early = "no error"; } catch (e) { f(); this.early = e.constructor.name; }
+  }
+}
+tally("this first", 3000, () => { const u = new W(); return u.v + ":" + u.early; });
+"##;
+
+const SUPER_TWICE_EXPECTED: &str = "same arrow 7:ReferenceError x3000\nnow and then 7:ReferenceError x429 7:undefined x2571\nthis first 7:ReferenceError x3000";
+
+#[test]
+fn super_called_twice_from_an_arrow_always_throws() {
+    let out = zipp_vm::run(SUPER_TWICE).expect("source compiles");
+    assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
+    assert_eq!(out.output.join("\n"), SUPER_TWICE_EXPECTED);
+}
+
+/// Array callbacks that need a frame of their own: `new.target` and `super()`
+/// ask it, not the constructor that called the builtin.
+#[test]
+fn callbacks_do_not_answer_for_the_calling_constructor() {
+    let src = r##""use strict";
+const tally = (name, n, f) => {
+  const seen = new Map();
+  for (let i = 0; i < n; i++) { const v = f(i); seen.set(v, (seen.get(v) || 0) + 1); }
+  console.log(name, [...seen].map((x) => x.join(" x")).join(" "));
+};
+const nm = (f) => (f === undefined ? "undefined" : f.name);
+function plain() { return new.target; }
+class K { constructor() { this.t = nm([1].map(plain)[0]); } }
+tally("class", 3000, () => new K().t);
+function Old() { this.t = nm([1].map(plain)[0]); }
+tally("function", 3000, () => new Old().t);
+class A { constructor(v) { this.v = v; } }
+class D extends A { constructor() { super(1); this.t = nm([1].map(plain)[0]) + "," + nm([1].map(() => new.target)[0]); } }
+tally("derived", 3000, () => new D().t);
+class U extends A {
+  constructor() {
+    const f = () => super(7);
+    f();
+    try { [1].forEach(f); this.twice = "no error"; } catch (e) { this.twice = e.constructor.name; }
+  }
+}
+tally("super in a callback", 3000, () => { const u = new U(); return u.v + ":" + u.twice; });
+class W extends A {
+  constructor() {
+    const f = () => super(7);
+    [1].forEach(f);
+    try { f(); this.twice = "no error"; } catch (e) { this.twice = e.constructor.name; }
+  }
+}
+tally("super after a callback", 3000, () => { const u = new W(); return u.v + ":" + u.twice; });
+"##;
+    let out = zipp_vm::run(src).expect("source compiles");
+    assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
+    assert_eq!(
+        out.output,
+        [
+            "class undefined x3000",
+            "function undefined x3000",
+            "derived undefined,D x3000",
+            "super in a callback 7:ReferenceError x3000",
+            "super after a callback 7:ReferenceError x3000",
+        ]
+    );
+}
+
+/// [`SUPER_TWICE`] with every Nth optimized guard failing.
+#[test]
+fn super_called_twice_from_an_arrow_always_throws_under_deopt_stress() {
+    let exe = std::env::current_exe().expect("test executable");
+    for every in ["1", "2", "3", "4", "5", "11"] {
+        let out = std::process::Command::new(&exe)
+            .args(["super_called_twice_from_an_arrow_always_throws", "--exact", "--nocapture"])
+            .env("ZIPP_OPT_DEOPT_EVERY", every)
+            .output()
+            .expect("spawn the test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "every {every} diverged from node:\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[test]
 fn derived_ctor_semantics_worker() {
     if std::env::var_os("ZIPP_DERIVED_CTOR_SEMANTICS_WORKER").is_none() {

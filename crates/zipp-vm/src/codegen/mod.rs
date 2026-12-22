@@ -6611,6 +6611,13 @@ impl Jit {
                         self.opt_non_d3.insert(func_id);
                         return;
                     }
+                    // Nor an arrow that calls super(): its own frame is what
+                    // tells a second call from the first.
+                    if proto.lexical_this && proto_has_super_ctor(proto) {
+                        self.clear_cross_entry(func_id);
+                        self.opt_non_d3.insert(func_id);
+                        return;
+                    }
                     self.set_cross_entry(
                         func_id,
                         proto,

@@ -5,6 +5,30 @@
 //! undefined for every script. Expected output is Node's (v24,
 //! `vm.runInThisContext` standing in for `$262.evalScript`).
 
+/// Loops hot enough to compile, in code whose statements record a completion
+/// value: an integer sum beside a value that stops being an integer, so the
+/// loop is compiled a second time for doubles. That compile looked for the
+/// completion register's home, which it does not have, and panicked.
+#[test]
+fn hot_eval_loops_return_the_completion_value() {
+    let src = r###"const loop = (body) => (0, eval)("var p = 3, k = 0, s = 0; for (var o = 0; o < 60000; o++) { " + body + " }");
+const out = [];
+const t = (body) => { const v = loop(body); out.push(String(v) + " " + s + " " + p); };
+t("k = (o & 15) * 4; if (o > 45000) { p = p * 3; } s = (s + k) | 0;");
+t("k = (o & 15) * 4; s = (s + k) | 0; if (o > 45000) { p = p * 3; }");
+t("k = (o & 15) * 4; s = (s + k) | 0; if (o < 45000) { p = p * 3; }");
+t("k = (o & 15) * 4; if (o > 45000) { p = p + 0.5; } else { s = (s + k) | 0; }");
+t("k = o & 7; if (o > 45000) { p = p * 1.5; k = 9; } s = (s + k) | 0; k = s & 3;");
+console.log(out.join("\n"));
+"###;
+    let out = zipp_vm::run(src).expect("source compiles");
+    assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
+    assert_eq!(
+        out.output.join("\n"),
+        "1800000 1800000 Infinity\nInfinity 1800000 Infinity\nundefined 1800000 Infinity\n7502.5 1349904 7502.5\n3 292491 Infinity"
+    );
+}
+
 #[test]
 fn eval_script_returns_the_completion_value() {
     let src = r###"if (typeof $262 === "undefined") globalThis.$262 = { evalScript: (s) => require("vm").runInThisContext(s) };

@@ -1071,6 +1071,10 @@ pub(crate) enum Op {
         vals: Vec<V>,
         stack_slot: u16,
     },
+    /// The flat array recorded in `stack_slot` is dead: clear the slot, so a
+    /// later bail leaves its heap index alone (`hoist::clear_dead_flat_array`).
+    #[cfg(not(feature = "safe-sandbox"))]
+    FlatArrayDead { stack_slot: u16 },
     /// Pure guard proving `%Array.prototype%.push` matches `want_bits` at
     /// `slot_ptr`, single-realm, and `!array_proto_has_index` (Step 27B).
     #[cfg(not(feature = "safe-sandbox"))]
@@ -1090,18 +1094,15 @@ pub(crate) enum Op {
     },
     /// Inline stride-`vals.len()` push onto a scalarized flat stack array
     /// (Step 27B). Grows via `jit_opt_arr_push_flat` on capacity miss or old-gen
-    /// write barrier; materializes the suppressed literal into `arg_reg` (and
-    /// `want_bits` into `callee_reg` when `!= u16::MAX`) on cold bail.
+    /// write barrier. Its frame state names every register but `arg_reg`, whose
+    /// suppressed literal a bail makes from `vals` (`Func::flat_push_states`).
     #[cfg(not(feature = "safe-sandbox"))]
     ArrPushFlat {
         arr: V,
         vals: Vec<V>,
         plan_ptr: u64,
         shape: u32,
-        callee_reg: u16,
         arg_reg: u16,
-        want_bits: u64,
-        ip: u32,
     },
     /// `SuperCtorFetch`: inline `proto_of[home_idx]` / baked `parent_bits` under
     /// `mi_class_epoch`, else `jit_super_ctor_fetch`.
@@ -1519,7 +1520,7 @@ impl Op {
                 }
             }
             #[cfg(not(feature = "safe-sandbox"))]
-            Op::GuardArrPush { .. } => {}
+            Op::GuardArrPush { .. } | Op::FlatArrayDead { .. } => {}
             #[cfg(not(feature = "safe-sandbox"))]
             Op::ArrPopFlat { arr, .. } => f(arr),
             #[cfg(not(feature = "safe-sandbox"))]
@@ -1800,7 +1801,7 @@ impl Op {
                 }
             }
             #[cfg(not(feature = "safe-sandbox"))]
-            Op::GuardArrPush { .. } => {}
+            Op::GuardArrPush { .. } | Op::FlatArrayDead { .. } => {}
             #[cfg(not(feature = "safe-sandbox"))]
             Op::ArrPopFlat { arr, .. } => *arr = f(*arr),
             #[cfg(not(feature = "safe-sandbox"))]
@@ -2306,6 +2307,10 @@ pub(crate) struct Func {
     /// Scalarized non-escaping stack-of-literals descriptors (Step 27B).
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) virt_obj_stacks: Vec<VirtObjStack>,
+    /// The frame state of each `ArrPushFlat` and the push: writing that state
+    /// makes the push's suppressed literal, whichever exit is taken.
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) flat_push_states: FxHashMap<u32, V>,
     /// Elided single-use inline regex literals keyed by consuming SSA `V`
     /// (`pack_rx_lit(func_id, pat_const, flg_const)`, Step 37A).
     #[cfg(not(feature = "safe-sandbox"))]
@@ -4919,6 +4924,12 @@ fn build_with(
     // The call sites inlined: deterministic ip order with a total inline budget
     // so representation dataflow and SSA translation always agree.
     let mut site_ips: Vec<(usize, Site)> = inputs.sites.iter().map(|(&ip, &s)| (ip, s)).collect();
+    // `x.apply(self, rest)` is called, never inlined: `rest` may still be the
+    // token, and only the call's lane makes it the Array a method of the
+    // program's own must see.
+    if let Some(rreg) = p.rest_reg.filter(|_| super::super::proto_mem::proto_rest_apply_only(p)) {
+        site_ips.retain(|&(ip, _)| !super::super::proto_mem::rest_apply_site(code, ip, rreg));
+    }
     site_ips.sort_unstable_by_key(|&(ip, _)| ip);
     let mut inline_at: FxHashMap<usize, InlinePlan> = FxHashMap::default();
     let mut inline_budget: usize = 0;
@@ -6458,6 +6469,8 @@ fn build_with(
         #[cfg(not(feature = "safe-sandbox"))]
         virt_obj_stacks: Vec::new(),
         #[cfg(not(feature = "safe-sandbox"))]
+        flat_push_states: FxHashMap::default(),
+        #[cfg(not(feature = "safe-sandbox"))]
         rx_lit_arg0: FxHashMap::default(),
         #[cfg(not(feature = "safe-sandbox"))]
         rx_lit_ips: rustc_hash::FxHashSet::default(),
@@ -7878,13 +7891,7 @@ fn translate(
                 if matches!(intr, Some(MethodIntr::FnApply(2))) {
                     if let Some(rreg) = f.p.rest_reg {
                         if super::super::proto_mem::proto_rest_apply_only(f.p)
-                            && (arg_base + 1 == rreg
-                                || (ip > 0
-                                    && matches!(
-                                        f.p.code[ip - 1],
-                                        Instr::Move { dst, src }
-                                            if dst == arg_base + 1 && src == rreg
-                                    )))
+                            && super::super::proto_mem::rest_apply_site(&f.p.code, ip, rreg)
                         {
                             intr = Some(MethodIntr::FnApplyRest(rreg));
                         }

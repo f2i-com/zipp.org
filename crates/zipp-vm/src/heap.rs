@@ -14686,7 +14686,8 @@ pub struct Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     obj_pool_pops: [usize; OBJ_POOL_BUCKETS],
     /// Cumulative pool pops per bucket across a full major-GC cycle, and the
-    /// requests the pool could not serve (`Heap::obj_pool_missed`), so major-GC
+    /// requests the pool could not serve (`Heap::obj_pool_missed`; an empty
+    /// dictionary, `alloc_empty_object_pooled`, counts only when served), so major-GC
     /// trims keep the live working set instead of chopping active pools in half
     /// right before the next document burst.
     #[cfg(not(feature = "safe-sandbox"))]

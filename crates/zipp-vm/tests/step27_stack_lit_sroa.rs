@@ -5,8 +5,8 @@
 //! push-literal materialization (`jit_opt_materialize_literal`).
 //!
 //! Expected outputs are Node 24's exact lines across default, eager JIT,
-//! no-JIT, no-Tier-O, no-D3, deopt-every-1, deopt-every-3, nursery-verify,
-//! GC-stress, and `ZIPP_NO_OPT_STACK_LIT_SROA=1` (10 modes total).
+//! no-JIT, no-Tier-O, no-D3, forced deopts, nursery-verify, GC-stress, and
+//! `ZIPP_NO_OPT_STACK_LIT_SROA=1`.
 
 const PROGRAM: &str = r##"
 "use strict";
@@ -268,6 +268,101 @@ log("27B-1:", wSum, wSkip, f64Res, mRes, deepRes);
 log("27B-2:", catchOk, catchHit, pPush, pPop, midRes, midSetterFired, ctrlRes, emptyRes);
 "##;
 
+/// Bails after the stack is dead, and one whose handler still reads it. A
+/// bail expands every flat stack its frame made; one that is no longer live
+/// may have been collected and its heap index given to another array.
+const DEAD_STACKS: &str = r##"
+"use strict";
+const leaf = (id) => ({ id, kids: [] });
+const tree = { id: 1, kids: [leaf(2), { id: 3, kids: [leaf(4), leaf(5)] }, leaf(6)] };
+
+// Rows of plain numbers: any array the engine rewrites shows up here.
+function rows(n) {
+  const out = [];
+  for (let i = 0; i < n; i++) out.push([i, i + 1, i + 2, i + 3]);
+  return out;
+}
+function damaged(all) {
+  let bad = 0;
+  for (let i = 0; i < all.length; i++) {
+    const r = all[i];
+    if (r.length !== 4 || r[0] !== i || r[1] !== i + 1 || r[2] !== i + 2 || r[3] !== i + 3) bad++;
+  }
+  return bad;
+}
+
+// The stack goes out of scope before `rows` runs; `last * 2` then leaves the
+// compiled body when `last` is a string.
+function afterScope(n, last) {
+  let sum = 0;
+  for (let once = 0; once < 1; once++) {
+    const stack = [{ node: tree, from: 0 }];
+    while (stack.length > 0) {
+      const { node, from } = stack.pop();
+      sum += node.id * 10 + from;
+      for (let i = node.kids.length - 1; i >= 0; i--) stack.push({ node: node.kids[i], from: node.id });
+    }
+  }
+  const a = rows(n), b = rows(n), c = rows(n), d = rows(n), e = rows(n);
+  const twice = last * 2;
+  return damaged(a) + damaged(b) + damaged(c) + damaged(d) + damaged(e) + ":" + sum + ":" + twice;
+}
+
+// The same with a new stack on every turn of the outer loop: the exit is in
+// the next turn, before its stack is made, and `rows` took over its register.
+function betweenTurns(n, lasts) {
+  let sum = 0, bad = 0;
+  for (let t = 0; t < lasts.length; t++) {
+    if (t > 0) {
+      const a = rows(n), b = rows(n), c = rows(n), d = rows(n), e = rows(n);
+      sum += lasts[t] * 2;
+      bad += damaged(a) + damaged(b) + damaged(c) + damaged(d) + damaged(e);
+    } else {
+      const stack = [{ node: tree, from: t }];
+      while (stack.length > 0) {
+        const { node, from } = stack.pop();
+        sum += node.id + from;
+        for (let i = node.kids.length - 1; i >= 0; i--) stack.push({ node: node.kids[i], from: node.id });
+      }
+    }
+  }
+  return bad + ":" + sum;
+}
+
+// Left half full, then read only by the handler of a later throw.
+function readByCatch(stop, boom) {
+  const stack = [{ node: tree, from: 0 }];
+  let seen = 0;
+  try {
+    while (stack.length > 0) {
+      const { node, from } = stack.pop();
+      seen += from + 1;
+      for (let i = node.kids.length - 1; i >= 0; i--) stack.push({ node: node.kids[i], from: node.id });
+      if (node.id === stop) break;
+    }
+    seen += boom.value;
+  } catch (e) {
+    return e.name + ":" + seen + ":" + stack.map((x) => x.node.id + "<" + x.from + "/" + Object.keys(x)).join(" ");
+  }
+  return "ok:" + seen;
+}
+
+const seen = new Set();
+for (let r = 0; r < 400; r++) seen.add(afterScope(2, 1));
+for (let r = 0; r < 40; r++) seen.add(afterScope(3000, "1"));
+console.log([...seen].join(" "));
+
+seen.clear();
+for (let r = 0; r < 400; r++) seen.add(betweenTurns(2, [1, 1]));
+for (let r = 0; r < 40; r++) seen.add(betweenTurns(3000, [1, "1", 1]));
+console.log([...seen].join(" "));
+
+seen.clear();
+for (let r = 0; r < 400; r++) seen.add(readByCatch(-1, { value: 1 }));
+for (let r = 0; r < 10; r++) seen.add(readByCatch(3, null));
+console.log([...seen].join(" "));
+"##;
+
 fn run_ok(src: &str) -> Vec<String> {
     zipp_vm::run(src)
         .unwrap_or_else(|e| panic!("unexpected JS error: {e:?}"))
@@ -285,6 +380,17 @@ fn step27_answers_as_node() {
 }
 
 #[test]
+fn step27_dead_stacks_answer_as_node() {
+    let expected: &[&str] = &[
+        "0:219:2",
+        "0:32 0:34",
+        "ok:16 TypeError:5:6<1/node,from 5<3/node,from 4<3/node,from",
+    ];
+    let got = run_ok(DEAD_STACKS);
+    assert_eq!(got, expected);
+}
+
+#[test]
 fn step27_all_modes_answer_identically() {
     let exe = std::env::current_exe().expect("test exe path");
     for (name, key, value) in [
@@ -294,12 +400,23 @@ fn step27_all_modes_answer_identically() {
         ("no_d3", "ZIPP_NO_OPT_D3", "1"),
         ("deopt1", "ZIPP_OPT_DEOPT_EVERY", "1"),
         ("deopt3", "ZIPP_OPT_DEOPT_EVERY", "3"),
+        // Short strides always fail in the first guards of the body. These
+        // reach the push inside the loop, whose literal is not yet made.
+        ("deopt5", "ZIPP_OPT_DEOPT_EVERY", "5"),
+        ("deopt12", "ZIPP_OPT_DEOPT_EVERY", "12"),
+        ("deopt18", "ZIPP_OPT_DEOPT_EVERY", "18"),
+        ("deopt25", "ZIPP_OPT_DEOPT_EVERY", "25"),
+        ("deopt27", "ZIPP_OPT_DEOPT_EVERY", "27"),
+        ("deopt29", "ZIPP_OPT_DEOPT_EVERY", "29"),
+        ("deopt47", "ZIPP_OPT_DEOPT_EVERY", "47"),
+        ("deopt53", "ZIPP_OPT_DEOPT_EVERY", "53"),
+        ("deopt101", "ZIPP_OPT_DEOPT_EVERY", "101"),
         ("nursery_verify", "ZIPP_NURSERY_VERIFY", "1"),
         ("gc_stress", "ZIPP_GC_STRESS", "1"),
         ("no_27b_stack_lit_sroa", "ZIPP_NO_OPT_STACK_LIT_SROA", "1"),
     ] {
         let out = std::process::Command::new(&exe)
-            .arg("step27_answers_as_node")
+            .arg("_as_node")
             .arg("--nocapture")
             .env(key, value)
             .output()

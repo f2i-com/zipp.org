@@ -2275,8 +2275,8 @@ impl Vm<'_> {
                 !file
             });
             // A value just marked may be a key an earlier edge waits on, and
-            // a leaf is marked without a push, so an empty stack is not
-            // enough to stop here.
+            // a leaf that no filed edge waits on is marked without a push:
+            // an empty stack is not enough to stop here.
             let found = waiting.len() != queued;
             pending.waiting = waiting;
             if !found {

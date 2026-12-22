@@ -1757,6 +1757,18 @@ pub(crate) fn proto_rest_apply_only(proto: &FuncProto) -> bool {
     true
 }
 
+/// Whether the call at `ip` is an `apply(thisArg, rest)` site of a
+/// [`proto_rest_apply_only`] function whose rest parameter is `rreg`. Its
+/// second argument may be the token, which only that call's own lane may read.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) fn rest_apply_site(code: &[Instr], ip: usize, rreg: u16) -> bool {
+    let Some(&Instr::CallMethod { arg_base, argc: 2, .. }) = code.get(ip) else {
+        return false;
+    };
+    arg_base + 1 == rreg
+        || (ip > 0 && matches!(code[ip - 1], Instr::Move { dst, src } if dst == arg_base + 1 && src == rreg))
+}
+
 /// Whether a Tier-C body never consults the running activation
 /// (`Vm::jit_tierc_activation`: closure, callee, upvalue base), so a cross
 /// call into it may leave the caller's activation installed. A WHITELIST: any
@@ -9160,16 +9172,8 @@ pub(crate) fn compile_proto_mem(
                         } else {
                             let arr_stub =
                                 *fn_apply_arr_stub.get_or_insert_with(|| ops.new_dynamic_label());
-                            let is_rest_apply_site = argc == 2
-                                && rest_apply_reg.is_some_and(|rreg| {
-                                    arg_base + 1 == rreg
-                                        || (ip > 0
-                                            && matches!(
-                                                proto.code[ip - 1],
-                                                Instr::Move { dst, src }
-                                                    if dst == arg_base + 1 && src == rreg
-                                            ))
-                                });
+                            let is_rest_apply_site =
+                                rest_apply_reg.is_some_and(|rreg| rest_apply_site(&proto.code, ip, rreg));
                             if is_rest_apply_site {
                                 let rreg = rest_apply_reg.unwrap();
                                 let not_tok = ops.new_dynamic_label();

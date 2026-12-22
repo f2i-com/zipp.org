@@ -25,7 +25,9 @@
 //!   * `dying`: keys that are dropped, whose values go with them;
 //!   * `leaf keys`: keys with no references of their own, which the tracer
 //!     marks without visiting. As a weak key such an object has to be
-//!     visited, or a filed value waiting on it is lost.
+//!     visited, or a filed value waiting on it is lost;
+//!   * `leaf chain`: the same keys in chains longer than the searches of the
+//!     queue, so that the later links are filed ones.
 //!
 //! A value that should have been marked and was not is freed, its slot is
 //! given to the next allocation, and the walk reads something else or stops
@@ -150,6 +152,22 @@ for (let round = 0; round < 3; round++) {
   }
   log("leaf keys", round, lost, s);
 }
+// Chains of such keys, each reached only through the value of the one before
+// it and recorded before that one.
+for (let round = 0; round < 3; round++) {
+  const wm = new WeakMap(), heads = [];
+  for (let c = 0; c < 40; c++) {
+    let next;
+    for (let i = 11; i >= 0; i--) { const k = function () {}; wm.set(k, { next, id: i }); next = k; }
+    heads.push(next);
+  }
+  churn(40000);
+  let s = 0, lost = 0;
+  for (let k of heads) {
+    while (k !== undefined) { const v = wm.get(k); if (v === undefined) { lost++; break; } s += v.id; k = v.next; }
+  }
+  log("leaf chain", round, lost, s);
+}
 console.log(out.join("\n"));
 "#;
 
@@ -182,6 +200,9 @@ fn ephemeron_minor_answers_as_node() {
             "leaf keys 0 0 4355",
             "leaf keys 1 0 4355",
             "leaf keys 2 0 4355",
+            "leaf chain 0 0 2640",
+            "leaf chain 1 0 2640",
+            "leaf chain 2 0 2640",
         ]
     );
 }

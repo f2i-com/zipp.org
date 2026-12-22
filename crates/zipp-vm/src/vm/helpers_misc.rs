@@ -19770,12 +19770,19 @@ pub(crate) extern "win64" fn jit_cross3_finish(
     }
     // Materialize a deferred `CROSS_DYN_REST_APPLY` token before handing the
     // frame off to the interpreter so `run_loop` always observes a real Array.
-    let (rest_reg, bail_apply_arg1) = {
+    // An `apply(self, rest)` it resumes at takes that Array too, even if an
+    // earlier call of this activation already made it: a Tier O body writes
+    // the token it was entered with. Any other call's argument is its own,
+    // though a small int can have the token's very bits.
+    let (rest_reg, apply_arg1) = {
         let p = vm.func(fid as usize);
-        let a1 = match p.code.get(bail as usize).copied() {
-            Some(crate::bytecode::Instr::CallMethod {
-                arg_base, argc: 2, ..
-            }) => Some(arg_base + 1),
+        let ip = bail as usize;
+        let a1 = match (p.rest_reg, p.code.get(ip)) {
+            (Some(rreg), Some(&crate::bytecode::Instr::CallMethod { arg_base, .. }))
+                if crate::codegen::rest_apply_site(&p.code, ip, rreg) =>
+            {
+                Some(arg_base + 1)
+            }
             _ => None,
         };
         (p.rest_reg, a1)
@@ -19783,14 +19790,11 @@ pub(crate) extern "win64" fn jit_cross3_finish(
     if let Some(rreg) = rest_reg {
         let rslot = new_base + rreg as usize;
         if rslot < vm.regs.len() {
-            let cur = vm.regs[rslot];
-            if cur.is_int() {
-                let arr = vm.materialize_rest_slot(rslot);
-                if let Some(a1) = bail_apply_arg1 {
-                    let aslot = new_base + a1 as usize;
-                    if aslot < vm.regs.len() && vm.regs[aslot].bits() == cur.bits() {
-                        vm.regs[aslot] = arr;
-                    }
+            let arr = vm.materialize_rest_slot(rslot);
+            if let Some(a1) = apply_arg1 {
+                let aslot = new_base + a1 as usize;
+                if aslot < vm.regs.len() {
+                    vm.regs[aslot] = arr;
                 }
             }
         }

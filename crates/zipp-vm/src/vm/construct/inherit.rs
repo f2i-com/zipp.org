@@ -1124,13 +1124,9 @@ impl<'p> Vm<'p> {
         Ok(())
     }
 
-    /// Run a class's constructor contribution on an existing instance `obj` —
-    /// for `super(...)` and the implicit-super chain. An explicit ctor runs its
-    /// own `super`; an implicit one runs the parent chain then its fields.
     /// Completion of a `super(...)` call (the SuperCtor/SuperCtorSpread ops),
-    /// AFTER the parent ctor ran (spec evaluates the SuperCall fully; only
-    /// BindThisValue then throws on re-initialization): enforce the
-    /// once-per-activation rule, rebind reg 0 to the produced `this`
+    /// after the parent ctor ran, in a constructor whose `this` was not bound
+    /// yet (`super_this_bound`): rebind reg 0 to the produced `this`
     /// (return-override), lift the this-TDZ, mark super-called, and run the
     /// home class's deferred instance-field initializers on the result.
     pub(crate) fn super_ctor_complete(
@@ -1142,11 +1138,6 @@ impl<'p> Vm<'p> {
     ) -> Result<(), Thrown> {
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         if let Some(top) = self.active_derived_ctor_mut() {
-            if top.super_done != 0 {
-                return Err(Thrown::from_static(
-                    "ReferenceError: super constructor may only be called once",
-                ));
-            }
             top.super_done = 1;
             let home_cls = top.home_class;
             let has_private_names = top.has_private_names != 0;
@@ -1178,23 +1169,6 @@ impl<'p> Vm<'p> {
                 }
             }
             return Ok(());
-        }
-        let in_arrow = self
-            .frames
-            .last()
-            .map(|f| self.func(f.func as usize).lexical_this)
-            .unwrap_or(false);
-        let already = if in_arrow {
-            // An arrow frame has no super state of its own: the lexical ctor
-            // activation already initialized `this` iff it left the TDZ.
-            this.is_heap() && !self.this_tdz.contains(&this.heap_index())
-        } else {
-            self.frames.last().map(|f| f.super_done).unwrap_or(false)
-        };
-        if already {
-            return Err(Thrown::from_static(
-                "ReferenceError: super constructor may only be called once",
-            ));
         }
         if produced.is_heap() {
             self.set(base, 0, produced);
@@ -1269,6 +1243,9 @@ impl<'p> Vm<'p> {
         ))
     }
 
+    /// Run a class's constructor contribution on an existing instance `obj` —
+    /// for `super(...)` and the implicit-super chain. An explicit ctor runs its
+    /// own `super`; an implicit one runs the parent chain then its fields.
     pub(crate) fn run_class_ctor(
         &mut self,
         cval: Value,

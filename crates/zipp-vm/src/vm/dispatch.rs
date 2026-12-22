@@ -6890,9 +6890,48 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// `SuperCtor` at `ip` (`super(...)`), out of `dispatch_body` as
-    /// [`Self::new_construct`] is.
+    /// Whether the constructor that the running `super(...)` belongs to has
+    /// its `this` already. Its mark in `this_tdz` goes when a `super()` of its
+    /// own completes, and also when one in an arrow (or `eval`) inside it
+    /// does, whose frame is another. Asked before the parent runs: a derived
+    /// parent works on the same instance and lifts the mark for itself.
+    fn super_this_bound(&self, this: Value) -> bool {
+        // (A body with an arrow or an `eval` never runs without a frame.)
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if let Some(top) = self.active_derived_ctor() {
+            return top.super_done != 0;
+        }
+        self.frames.last().is_some_and(|f| f.super_done)
+            || (this.is_heap() && !self.this_tdz.contains(&this.heap_index()))
+    }
+
+    /// A `super(...)` in a constructor that has its `this`: the parent still
+    /// constructs, an object of its own, and binding that is what throws.
+    #[cold]
     #[inline(never)]
+    fn super_ctor_again(&mut self, parent: Value, args: &[Value], new_target: Value) -> Thrown {
+        match self.construct_with_newtarget(parent, args, new_target) {
+            Err(thrown) => thrown,
+            Ok(_) => Thrown::from_static("ReferenceError: super constructor may only be called once"),
+        }
+    }
+
+    /// The parent constructor of a `super(...)` threw: `this` stays unbound,
+    /// even if the parent had bound its own, so the constructor may catch that
+    /// and call `super(...)` again.
+    #[cold]
+    #[inline(never)]
+    fn super_ctor_threw(&mut self, this: Value) {
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if self.active_derived_ctor().is_some_and(|top| top.this_tdz_skipped != 0) {
+            return;
+        }
+        if this.is_heap() {
+            self.this_tdz.insert(this.heap_index());
+            self.super_called.remove(&this.heap_index());
+        }
+    }
+
     /// `super(...args)` (`SuperCtorSpread`) on the top frame at `base`: as
     /// [`Self::super_ctor_call`], the arguments the elements of the array in
     /// register `args`. The interpreter's arm and Tier C's
@@ -6922,10 +6961,19 @@ impl<'p> Vm<'p> {
         // As `super_ctor_call`: an arrow's `super(...)` passes the captured
         // `new.target`.
         let nt = self.frame_new_target();
-        let produced = self.with_spread_list(args_v, |vm, args| vm.run_class_ctor(parent, this, args, nt))?;
+        let bound = self.super_this_bound(this);
+        let produced = self.with_spread_list(args_v, |vm, args| {
+            if bound {
+                return Err(vm.super_ctor_again(parent, args, nt));
+            }
+            vm.run_class_ctor(parent, this, args, nt).inspect_err(|_| vm.super_ctor_threw(this))
+        })?;
         self.super_ctor_complete(base, this, produced, home_class_id)
     }
 
+    /// `SuperCtor` at `ip` (`super(...)`), out of `dispatch_body` as
+    /// [`Self::new_construct`] is.
+    #[inline(never)]
     pub(crate) fn super_ctor_call(
         &mut self,
         base: usize,
@@ -6948,20 +6996,24 @@ impl<'p> Vm<'p> {
         // (`frame_new_target`); its frame's own is undefined, which the
         // parent constructor saw as its `new.target`.
         let nt = self.frame_new_target();
+        let bound = self.super_this_bound(this);
         // A class parent with a constructor of its own runs from this
         // window (`super_parent_direct`) — every `HeapObj::Class` is a
         // constructor, so checking it before `is_constructor` skips the
         // generic constructor test on every class `super()` chain; any
         // non-class or declined parent falls through with zero side effects.
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        let direct = self.super_parent_direct(parent, this, base, ip, arg_base, argc, nt);
+        let direct = if bound {
+            None
+        } else {
+            self.super_parent_direct(parent, this, base, ip, arg_base, argc, nt)
+        };
         #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
         let direct: Option<Result<Value, Thrown>> = None;
-        // super() PRODUCES `this`; completion enforces the once-only rule,
-        // rebinds reg 0 (return-override), lifts the this-TDZ and runs this
-        // class's deferred field initializers.
+        // super() PRODUCES `this`; completion rebinds reg 0 (return-override),
+        // lifts the this-TDZ and runs this class's deferred field initializers.
         let produced = match direct {
-            Some(r) => r?,
+            Some(r) => r,
             None => {
                 if !self.is_constructor(parent) {
                     return Err(Thrown::from_static("TypeError: superclass is not a constructor"));
@@ -6969,9 +7021,13 @@ impl<'p> Vm<'p> {
                 let mut small = [Value::UNDEFINED; ARGS_ON_STACK];
                 let mut big = Vec::new();
                 let args = self.arg_window(base, arg_base, argc, &mut small, &mut big);
-                self.run_class_ctor(parent, this, args, nt)?
+                if bound {
+                    return Err(self.super_ctor_again(parent, args, nt));
+                }
+                self.run_class_ctor(parent, this, args, nt)
             }
         };
+        let produced = produced.inspect_err(|_| self.super_ctor_threw(this))?;
         self.super_ctor_complete(base, this, produced, home_class_id)
     }
 

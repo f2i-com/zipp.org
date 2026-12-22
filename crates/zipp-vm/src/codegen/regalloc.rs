@@ -4648,6 +4648,14 @@ pub(crate) fn compile_region_regalloc(
         decline_emit("regalloc-emit: type-split plan");
         return None;
     }
+    // A statement-completion register has no home, and only the INT emitters
+    // write its defs to the frame. Its `LoadUndefined` has no arm here, so no
+    // region with one compiles; a `Move` to it met first would look up a home
+    // that does not exist.
+    if !plan.undef_dead.is_empty() {
+        decline_emit("regalloc-emit: statement-completion register");
+        return None;
+    }
     // W20: does this region carry the inline-cache probe? That decides the frame
     // layout (a shadow window + a volatile-home spill area + 16 bytes of probe
     // scratch) and whether the prologue pins r13/r14. Empty ⇒ every byte below is

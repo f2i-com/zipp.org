@@ -427,13 +427,17 @@ impl<'p> Vm<'p> {
             // `finally` never ran, a `catch` was missed, and the caller
             // resumed at the callback's handler target (a hang, a stray
             // TypeError, an index past the caller's code). Such a body takes
-            // only frame-backed entries, as a cross call's does.
+            // only frame-backed entries, as a cross call's does. So do
+            // `new.target` and `super(...)`: they too would ask the caller's
+            // frame, and answer for the constructor that called the builtin.
             if proto.arguments_reg.is_some()
                 || proto.rest_reg.is_some()
                 || proto.is_async
                 || proto.is_generator
                 || crate::codegen::proto_has_handler_ops(proto)
                 || self.jit.needs_live_frame(proto)
+                || crate::codegen::proto_has_new_target(proto)
+                || crate::codegen::proto_has_super_ctor(proto)
             {
                 self.native_cb_cache[cache_slot] = NativeCbCacheEntry {
                     fid,
