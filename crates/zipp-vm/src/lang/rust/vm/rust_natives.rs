@@ -963,6 +963,51 @@ impl<'p> Vm<'p> {
                         _ => Ok(Value::int(-1)),
                     }
                 }
+                "read_hex" => {
+                    let id: u32 = a.parse().unwrap_or(0);
+                    let mut buf = vec![0u8; b.parse().unwrap_or(4096usize).min(1024 * 1024)];
+                    let res = self
+                        .rust_state
+                        .as_deref_mut()
+                        .and_then(|s| s.streams.get_mut(&id))
+                        .and_then(|st| st.read(&mut buf).ok());
+                    match res {
+                        Some(n) => Ok(self.alloc_str(hex_encode(&buf[..n]))),
+                        None => Ok(Value::NULL),
+                    }
+                }
+                "write_hex" => {
+                    let id: u32 = a.parse().unwrap_or(0);
+                    let data = hex_decode(&b);
+                    let ok = self
+                        .rust_state
+                        .as_deref_mut()
+                        .and_then(|s| s.streams.get_mut(&id))
+                        .is_some_and(|st| st.write_all(&data).is_ok() && st.flush().is_ok());
+                    Ok(Value::bool(ok))
+                }
+                "clone_stream" => {
+                    let id: u32 = a.parse().unwrap_or(0);
+                    let st = self.ensure_rust_state();
+                    match st.streams.get(&id).and_then(|s| s.try_clone().ok()) {
+                        Some(stream) => {
+                            let sid = st.next_handle;
+                            st.next_handle += 1;
+                            st.streams.insert(sid, stream);
+                            Ok(Value::int(sid as i32))
+                        }
+                        None => Ok(Value::int(-1)),
+                    }
+                }
+                "set_stream" => {
+                    let id: u32 = a.parse().unwrap_or(0);
+                    let ok = self
+                        .rust_state
+                        .as_deref()
+                        .and_then(|s| s.streams.get(&id))
+                        .is_some_and(|s| set_stream(s, &b));
+                    Ok(Value::bool(ok))
+                }
                 "close_listener" => {
                     let id: u32 = a.parse().unwrap_or(0);
                     if let Some(st) = self.rust_state.as_deref_mut() {
@@ -1184,11 +1229,11 @@ impl<'p> Vm<'p> {
                 return Ok(Value::NULL);
             }
             // Minimal JSON parsing without external deps: extract program/args/cwd
-            let Some((prog, args, cwd)) = parse_proc_spec(&spec) else {
+            let Some((prog, args, cwd, env)) = parse_proc_spec(&spec) else {
                 return Ok(Value::NULL);
             };
             let mut cmd = std::process::Command::new(&prog);
-            cmd.args(&args);
+            cmd.args(&args).envs(env.chunks_exact(2).map(|e| (&e[0], &e[1])));
             if !cwd.is_empty() {
                 cmd.current_dir(&cwd);
             }
@@ -1850,26 +1895,51 @@ fn read_http1_request_json(stream: &mut TcpStream) -> Option<String> {
     Some(out)
 }
 
+/// Shut a stream down, or set an option of it: `read`, `write` or `both`,
+/// `nodelay 1`, `read_timeout 250` (milliseconds, 0 for none).
 #[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
-fn parse_proc_spec(spec: &str) -> Option<(String, Vec<String>, String)> {
-    // Simple extractor for `{"program":"...","args":[...],"cwd":"..."}`
+fn set_stream(s: &TcpStream, what: &str) -> bool {
+    let (name, value) = what.split_once(' ').unwrap_or((what, "0"));
+    let n: u64 = value.parse().unwrap_or(0);
+    let time = (n > 0).then(|| std::time::Duration::from_millis(n));
+    match name {
+        "read" => s.shutdown(std::net::Shutdown::Read),
+        "write" => s.shutdown(std::net::Shutdown::Write),
+        "both" => s.shutdown(std::net::Shutdown::Both),
+        "nodelay" => s.set_nodelay(n != 0),
+        "read_timeout" => s.set_read_timeout(time),
+        "write_timeout" => s.set_write_timeout(time),
+        _ => return false,
+    }
+    .is_ok()
+}
+
+/// Program, arguments, directory and environment of a command, from
+/// `{"program":"..","args":[..],"cwd":"..","env":[..]}`. The environment
+/// alternates names and values.
+#[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
+fn parse_proc_spec(spec: &str) -> Option<(String, Vec<String>, String, Vec<String>)> {
     let prog = extract_json_string(spec, "\"program\":")?;
     let cwd = extract_json_string(spec, "\"cwd\":").unwrap_or_default();
-    let mut args = Vec::new();
-    if let Some(pos) = spec.find("\"args\":[") {
-        let mut i = pos + 8;
-        let bytes = spec.as_bytes();
-        while i < bytes.len() && bytes[i] != b']' {
-            if bytes[i] == b'"' {
-                let (s, next) = read_json_str_at(spec, i)?;
-                args.push(s);
-                i = next;
-            } else {
-                i += 1;
-            }
+    Some((prog, json_string_list(spec, "\"args\":[")?, cwd, json_string_list(spec, "\"env\":[")?))
+}
+
+/// The strings of the list `key` in the text the runtime writes.
+#[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
+fn json_string_list(spec: &str, key: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let Some(pos) = spec.find(key) else { return Some(out) };
+    let mut i = pos + key.len();
+    while spec.as_bytes().get(i).is_some_and(|&b| b != b']') {
+        if spec.as_bytes()[i] == b'"' {
+            let (s, next) = read_json_str_at(spec, i)?;
+            out.push(s);
+            i = next;
+        } else {
+            i += 1;
         }
     }
-    Some((prog, args, cwd))
+    Some(out)
 }
 
 #[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
@@ -1904,6 +1974,13 @@ fn read_json_str_at(s: &str, start: usize) -> Option<(String, usize)> {
                 b't' => out.push('\t'),
                 b'"' => out.push('"'),
                 b'\\' => out.push('\\'),
+                b'b' => out.push('\u{8}'),
+                b'f' => out.push('\u{c}'),
+                b'u' => {
+                    let code = u32::from_str_radix(s.get(i + 1..i + 5)?, 16).ok()?;
+                    out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                    i += 4;
+                }
                 other => out.push(other as char),
             }
             i += 1;

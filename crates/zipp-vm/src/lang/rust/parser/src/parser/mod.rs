@@ -1,10 +1,12 @@
 //! Core recursive-descent parser machinery for `zipp-rsparse`.
 
+mod derive;
 mod expr;
 mod item;
 mod stmt;
 
 use crate::ast::*;
+use crate::mbe::{expand, group_end, grouped, MacroScope};
 use crate::token::{Span, Token, TokenKind};
 use crate::{Limits, ParseError};
 
@@ -14,7 +16,26 @@ pub struct Parser<'a> {
     pub(crate) pos: usize,
     pub(crate) depth: usize,
     pub(crate) limits: Limits,
+    /// The `macro_rules!` that are visible here.
+    pub(crate) macros: MacroScope,
+    expansions: usize,
+    /// Tokens that all expansions produced.
+    expanded: usize,
 }
+
+/// Where a macro call stands.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CallSite {
+    Expr,
+    /// A statement of a block.
+    Block,
+    Item,
+    /// A pattern or a type.
+    Inline,
+}
+
+const MAX_EXPANSIONS: usize = 100_000;
+const MAX_EXPANDED_DEPTH: usize = 512;
 
 impl<'a> Parser<'a> {
     pub fn new(source: &'a str, tokens: Vec<Token>, limits: Limits) -> Self {
@@ -24,7 +45,84 @@ impl<'a> Parser<'a> {
             pos: 0,
             depth: 0,
             limits,
+            macros: MacroScope::default(),
+            expansions: 0,
+            expanded: 0,
         }
+    }
+
+    /// Name and arguments of the `macro_rules!` call at the cursor.
+    fn macro_call(&self, site: CallSite) -> Option<(String, usize, usize)> {
+        let mut at = self.pos;
+        let kind = |at: usize| self.tokens.get(at).map(|t| &t.kind);
+        // Attributes other than `cfg` do nothing on a call.
+        while site == CallSite::Item && kind(at) == Some(&TokenKind::Pound) && kind(at + 1) == Some(&TokenKind::LBracket) {
+            if matches!(kind(at + 2), Some(TokenKind::Ident(s)) if s == "cfg") {
+                return None;
+            }
+            at = group_end(&self.tokens, at + 1)?;
+        }
+        if let (Some(TokenKind::Crate), Some(TokenKind::ColonColon)) = (kind(at), kind(at + 1)) {
+            at += 2;
+        }
+        let (Some(TokenKind::Ident(name)), Some(TokenKind::Bang)) = (kind(at), kind(at + 1)) else {
+            return None;
+        };
+        let opens = matches!(kind(at + 2), Some(TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace));
+        if !opens || !self.macros.contains_key(name) {
+            return None;
+        }
+        Some((name.clone(), at + 2, group_end(&self.tokens, at + 2)?))
+    }
+
+    /// Replace the `macro_rules!` call at the cursor by what it expands to.
+    pub(crate) fn expand_call(&mut self, site: CallSite) -> Result<bool, ParseError> {
+        let Some((name, open, end)) = self.macro_call(site) else {
+            return Ok(false);
+        };
+        let mut after = end;
+        let next = self.tokens[end.min(self.tokens.len() - 1)].kind.clone();
+        if site == CallSite::Block {
+            let braces = self.tokens[open].kind == TokenKind::LBrace;
+            let continues = matches!(next, TokenKind::Dot | TokenKind::Question);
+            if next != TokenKind::Semi && (!braces || continues) {
+                return Ok(false);
+            }
+        }
+        if site == CallSite::Item && next == TokenKind::Semi {
+            after += 1;
+        }
+        let rules = self.macros[&name].clone();
+        self.expansions += 1;
+        // A call that grows with every step costs as much as all steps together.
+        if self.expansions > MAX_EXPANSIONS || self.expanded.max(self.tokens.len()) > self.limits.max_tokens {
+            return Err(self.error(format!("recursion limit reached while expanding `{name}!`")));
+        }
+        let mut new = expand(&rules, &self.tokens[open + 1..end - 1], site == CallSite::Block, self.expansions)
+            .map_err(|e| self.error(format!("{e} in the call of macro `{name}!`")))?;
+        self.expanded += new.len();
+        match site {
+            CallSite::Expr => {
+                while matches!(new.last(), Some(t) if t.kind == TokenKind::Semi) {
+                    new.pop();
+                }
+                new = grouped(new);
+                // A recursive macro nests deeper than code that is written out.
+                self.limits.max_depth = (self.limits.max_depth + 4).min(MAX_EXPANDED_DEPTH);
+            }
+            CallSite::Block => {
+                // Without a semicolon of its own the last expression would run
+                // into the next statement.
+                let ends = matches!(new.last(), Some(t) if matches!(t.kind, TokenKind::Semi | TokenKind::RBrace));
+                if !ends && !matches!(next, TokenKind::Semi | TokenKind::RBrace) {
+                    let at = self.tokens[end - 1].span.end;
+                    new.push(Token::new(TokenKind::Semi, at, at));
+                }
+            }
+            CallSite::Item | CallSite::Inline => {}
+        }
+        self.tokens.splice(self.pos..after, new);
+        Ok(true)
     }
 
     pub fn parse_crate(&mut self) -> Result<Crate, ParseError> {
@@ -34,20 +132,12 @@ impl<'a> Parser<'a> {
         }
         let mut items = Vec::new();
         while !self.at_eof() {
-            if self.eat(&TokenKind::Semi) {
+            if self.eat(&TokenKind::Semi) || self.expand_call(CallSite::Item)? {
                 continue;
             }
             items.push(self.parse_item()?);
         }
         Ok(Crate { inner_attrs, items })
-    }
-
-    pub fn parse_stmt_list_until_eof(&mut self) -> Result<Vec<Stmt>, ParseError> {
-        let mut stmts = Vec::new();
-        while !self.at_eof() {
-            stmts.push(self.parse_stmt()?);
-        }
-        Ok(stmts)
     }
 
     // ---- Cursor helpers ----
@@ -337,30 +427,83 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    pub(crate) fn skip_where_clause(&mut self) -> Result<(), ParseError> {
+    /// Parse `<'a, T: Bound, const N: usize>` after an item name.
+    pub(crate) fn parse_generics(&mut self) -> Result<Generics, ParseError> {
+        let mut out = Generics::default();
+        if !self.eat(&TokenKind::Lt) {
+            return Ok(out);
+        }
+        loop {
+            if self.eat_gt() {
+                return Ok(out);
+            }
+            let _ = self.parse_outer_attrs()?;
+            if matches!(self.peek_kind(), TokenKind::Lifetime(_)) {
+                self.bump();
+                if self.eat(&TokenKind::Colon) {
+                    let _ = self.parse_trait_bounds()?;
+                }
+            } else if self.eat(&TokenKind::Const) {
+                let (name, _) = self.parse_ident()?;
+                self.expect(&TokenKind::Colon, "`:`")?;
+                let ty = self.parse_type()?;
+                if self.eat(&TokenKind::Eq) {
+                    let _ = self.parse_prefix_expr(false)?;
+                }
+                out.params.push(GenericParam {
+                    name,
+                    const_ty: Some(ty),
+                    bounds: Vec::new(),
+                    default: None,
+                });
+            } else {
+                let (name, _) = self.parse_ident()?;
+                let bounds = if self.eat(&TokenKind::Colon) {
+                    self.parse_trait_bounds()?
+                } else {
+                    Vec::new()
+                };
+                let default = match self.eat(&TokenKind::Eq) {
+                    true => Some(self.parse_type()?),
+                    false => None,
+                };
+                out.params.push(GenericParam {
+                    name,
+                    const_ty: None,
+                    bounds,
+                    default,
+                });
+            }
+            if !self.eat(&TokenKind::Comma) {
+                self.expect_gt()?;
+                return Ok(out);
+            }
+        }
+    }
+
+    pub(crate) fn parse_where_clause(&mut self, generics: &mut Generics) -> Result<(), ParseError> {
         if !self.eat(&TokenKind::Where) {
             return Ok(());
         }
-        let mut angle = 0usize;
-        while !self.at_eof() {
-            if angle == 0 && matches!(self.peek_kind(), TokenKind::LBrace | TokenKind::Semi) {
-                break;
+        while !matches!(
+            self.peek_kind(),
+            TokenKind::LBrace | TokenKind::Semi | TokenKind::Eq | TokenKind::Eof
+        ) {
+            if matches!(self.peek_kind(), TokenKind::Lifetime(_)) {
+                self.bump();
+                self.expect(&TokenKind::Colon, "`:`")?;
+                let _ = self.parse_trait_bounds()?;
+            } else {
+                if self.eat(&TokenKind::For) {
+                    self.skip_generics()?;
+                }
+                let ty = self.parse_type_no_bounds()?;
+                self.expect(&TokenKind::Colon, "`:`")?;
+                let bounds = self.parse_trait_bounds()?;
+                generics.wheres.push((ty, bounds));
             }
-            match self.peek_kind() {
-                TokenKind::Lt => {
-                    angle += 1;
-                    self.bump();
-                }
-                TokenKind::Gt | TokenKind::Shr | TokenKind::Ge | TokenKind::ShrEq if angle > 0 => {
-                    self.eat_gt();
-                    angle -= 1;
-                }
-                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
-                    let _ = self.parse_delimited_tokens()?;
-                }
-                _ => {
-                    self.bump();
-                }
+            if !self.eat(&TokenKind::Comma) {
+                break;
             }
         }
         Ok(())
@@ -377,23 +520,45 @@ impl<'a> Parser<'a> {
         loop {
             let (ident, seg_span) = self.parse_path_ident()?;
             let mut type_args = Vec::new();
-            if in_type && self.at(&TokenKind::Lt) {
-                type_args = self.parse_generic_args()?;
+            let mut bindings = Vec::new();
+            if in_type
+                && (self.at(&TokenKind::Lt)
+                    || (self.at(&TokenKind::ColonColon) && matches!(self.peek_at(1), TokenKind::Lt)))
+            {
+                self.eat(&TokenKind::ColonColon);
+                (type_args, bindings) = self.parse_path_args()?;
             } else if in_type && self.at(&TokenKind::LParen) && matches!(ident.as_str(), "Fn" | "FnMut" | "FnOnce") {
                 // `Fn(A, B) -> C`
-                let _ = self.parse_delimited_tokens()?;
-                if self.eat(&TokenKind::Arrow) {
-                    let _ = self.parse_type()?;
+                self.bump();
+                let mut params = Vec::new();
+                while !self.at(&TokenKind::RParen) && !self.at_eof() {
+                    params.push(self.parse_type()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
                 }
+                self.expect(&TokenKind::RParen, "`)`")?;
+                type_args.push(Type {
+                    kind: TypeKind::Tuple(params),
+                    span: seg_span,
+                });
+                let output = if self.eat(&TokenKind::Arrow) {
+                    self.parse_type_no_bounds()?
+                } else {
+                    Type {
+                        kind: TypeKind::Tuple(Vec::new()),
+                        span: seg_span,
+                    }
+                };
+                bindings.push(("Output".to_owned(), output));
             } else if !in_type
                 && self.at(&TokenKind::ColonColon)
                 && matches!(self.peek_at(1), TokenKind::Lt)
             {
                 self.bump(); // consume `::`
-                type_args = self.parse_generic_args()?;
+                (type_args, bindings) = self.parse_path_args()?;
             }
-            let _ = seg_span;
-            segments.push(PathSegment { ident, type_args });
+            segments.push(PathSegment { ident, type_args, bindings });
 
             if self.at(&TokenKind::ColonColon)
                 && matches!(
@@ -419,11 +584,17 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_generic_args(&mut self) -> Result<Vec<Type>, ParseError> {
+        Ok(self.parse_path_args()?.0)
+    }
+
+    /// Generic arguments of a path segment, with associated type bindings apart.
+    fn parse_path_args(&mut self) -> Result<(Vec<Type>, Vec<(String, Type)>), ParseError> {
         self.expect(&TokenKind::Lt, "`<`")?;
         let mut args = Vec::new();
+        let mut bindings = Vec::new();
         while !self.at_eof() {
             if self.eat_gt() {
-                return Ok(args);
+                return Ok((args, bindings));
             }
             // Skip lifetimes (`'a`)
             if matches!(self.peek_kind(), TokenKind::Lifetime(_)) {
@@ -435,10 +606,9 @@ impl<'a> Parser<'a> {
             if matches!(self.peek_kind(), TokenKind::Ident(_))
                 && matches!(self.peek_at(1), TokenKind::Eq)
             {
+                let (name, _) = self.parse_ident()?;
                 self.bump();
-                self.bump();
-                let ty = self.parse_type()?;
-                args.push(ty);
+                bindings.push((name, self.parse_type()?));
                 let _ = self.eat(&TokenKind::Comma);
                 continue;
             }
@@ -447,14 +617,19 @@ impl<'a> Parser<'a> {
                 self.peek_kind(),
                 TokenKind::Int(_, _) | TokenKind::True | TokenKind::False | TokenKind::LBrace | TokenKind::Minus
             ) {
-                let _ = self.parse_expr_no_struct()?;
+                if self.at(&TokenKind::LBrace) {
+                    let _ = self.parse_block()?;
+                } else {
+                    let _ = self.eat(&TokenKind::Minus);
+                    self.bump();
+                }
                 let _ = self.eat(&TokenKind::Comma);
                 continue;
             }
             args.push(self.parse_type()?);
             if !self.eat(&TokenKind::Comma) {
                 self.expect_gt()?;
-                return Ok(args);
+                return Ok((args, bindings));
             }
         }
         Err(self.error("unterminated generic argument list"))
@@ -479,6 +654,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_inner(&mut self, allow_plus: bool) -> Result<Type, ParseError> {
+        while self.expand_call(CallSite::Inline)? {}
         let start = self.peek().span;
         // Skip higher-ranked trait bounds `for<'a> ...`
         if self.eat(&TokenKind::For) {
@@ -542,13 +718,19 @@ impl<'a> Parser<'a> {
             TokenKind::LParen => {
                 self.bump();
                 let mut elems = Vec::new();
+                let mut comma = false;
                 while !self.at(&TokenKind::RParen) && !self.at_eof() {
                     elems.push(self.parse_type()?);
-                    if !self.eat(&TokenKind::Comma) {
+                    comma = self.eat(&TokenKind::Comma);
+                    if !comma {
                         break;
                     }
                 }
                 self.expect(&TokenKind::RParen, "`)`")?;
+                // `(T)` only groups, as in `&(dyn A + B)`.
+                if elems.len() == 1 && !comma {
+                    return Ok(elems.remove(0));
+                }
                 TypeKind::Tuple(elems)
             }
             TokenKind::LBracket => {
@@ -607,14 +789,20 @@ impl<'a> Parser<'a> {
             TokenKind::Lt => {
                 // Qualified type `<T as Trait>::Item`
                 self.bump();
-                let _base = self.parse_type()?;
-                if self.eat(&TokenKind::As) {
-                    let _ = self.parse_path(true)?;
-                }
+                let base = self.parse_type()?;
+                let as_trait = if self.eat(&TokenKind::As) {
+                    Some(self.parse_path(true)?)
+                } else {
+                    None
+                };
                 self.expect_gt()?;
                 self.expect(&TokenKind::ColonColon, "`::`")?;
-                let p = self.parse_path(true)?;
-                TypeKind::Path(p)
+                let item = self.parse_path(true)?;
+                TypeKind::Qualified {
+                    ty: Box::new(base),
+                    as_trait,
+                    item,
+                }
             }
             _ => {
                 let path = self.parse_path(true)?;
@@ -663,6 +851,20 @@ impl<'a> Parser<'a> {
                 self.bump();
             } else if self.eat(&TokenKind::Question) {
                 let _ = self.parse_path(true)?;
+            } else if self.eat(&TokenKind::LParen) {
+                bounds.append(&mut self.parse_trait_bounds()?);
+                self.expect(&TokenKind::RParen, "`)`")?;
+            } else if matches!(
+                self.peek_kind(),
+                TokenKind::Comma
+                    | TokenKind::Gt
+                    | TokenKind::Shr
+                    | TokenKind::LBrace
+                    | TokenKind::Semi
+                    | TokenKind::Eq
+            ) {
+                // An empty bound list, as in `T:`.
+                break;
             } else {
                 if self.eat(&TokenKind::For) {
                     self.skip_generics()?;

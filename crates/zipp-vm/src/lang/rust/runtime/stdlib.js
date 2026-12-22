@@ -49,98 +49,450 @@
         }
     }
 
+    // The first alias of a field that the object `raw` has.
+    rt.serdeAlias = function (fm, raw) {
+        return fm && fm.alias ? fm.alias.find(function (k) { return Object.prototype.hasOwnProperty.call(raw, k); }) : undefined;
+    };
     function serdeFieldKey(fieldName, fieldMeta, containerMeta) {
         if (fieldMeta && fieldMeta.rename) return fieldMeta.rename;
         if (containerMeta && containerMeta.rename_all) return applyRenameAll(fieldName, containerMeta.rename_all);
         return fieldName;
     }
 
+    // ---- JSON values ----
+    // Held as JavaScript's own. A number whose text JSON.stringify would not
+    // write as serde_json does is a JsonNum: a float such as 5.0 or 1e16, and
+    // an integer past 2^53.
+    function JsonNum(v, text) {
+        this.v = v;
+        this.text = text;
+    }
+    let sawJsonNum = false;
+    JsonNum.prototype.toJSON = function () { sawJsonNum = true; return 0; };
+    function jsonInt(v) {
+        return typeof v === "bigint" ? new JsonNum(v, String(v)) : v;
+    }
+    // `single` writes the digits of an `f32`.
+    function jsonFloat(v, single) {
+        if (!Number.isFinite(v)) return null;
+        const a = Math.abs(v), low = single ? Math.fround(1e-6) : 1e-5, high = single ? Math.fround(1e13) : 1e16;
+        if (!single && !Number.isInteger(v) && (a >= low || a < 1e-6)) return v;
+        let text = rt.fmtFloat(v, single, a === 0 || a >= low && a < high ? "d" : "e");
+        text = text.indexOf("e") < 0 ? text + (text.indexOf(".") < 0 ? ".0" : "") : text.replace(/e(?=\d)/, "e+");
+        return new JsonNum(v, text);
+    }
+    function isJsonFloat(raw) {
+        return typeof raw === "number" ? !Number.isInteger(raw) : raw instanceof JsonNum && typeof raw.v === "number";
+    }
+    function isJsonObject(raw) {
+        return raw !== null && typeof raw === "object" && !Array.isArray(raw) && !(raw instanceof JsonNum);
+    }
+    rt.isJsonObject = isJsonObject;
+    // The number as Rust code holds it, or undefined for another value.
+    function jsonNumber(raw) {
+        return typeof raw === "number" ? raw : raw instanceof JsonNum ? raw.v : undefined;
+    }
+    // Text of a JSON value, compact or with an indent of two.
+    function jsonText(raw, pretty) {
+        sawJsonNum = false;
+        const text = JSON.stringify(raw, null, pretty ? 2 : 0);
+        return sawJsonNum ? writeJson(raw, pretty ? "\n" : "") : text;
+    }
+    rt.jsonText = jsonText;
+    function writeJson(raw, line) {
+        if (raw instanceof JsonNum) return raw.text;
+        if (raw === null || typeof raw !== "object") return JSON.stringify(raw);
+        const inner = line && line + "  ", list = Array.isArray(raw);
+        const parts = list ? raw.map(function (x) { return writeJson(x, inner); })
+            : Object.keys(raw).map(function (k) { return JSON.stringify(k) + (line ? ": " : ":") + writeJson(raw[k], inner); });
+        const body = parts.length ? inner + parts.join("," + inner) + line : "";
+        return list ? "[" + body + "]" : "{" + body + "}";
+    }
+    // `Value` keeps its keys sorted.
+    function sortJson(raw) {
+        if (raw === null || typeof raw !== "object" || raw instanceof JsonNum) return raw;
+        if (Array.isArray(raw)) {
+            for (let i = 0; i < raw.length; i++) raw[i] = sortJson(raw[i]);
+            return raw;
+        }
+        const ks = Object.keys(raw);
+        let sorted = true;
+        for (let i = 0; i < ks.length; i++) {
+            setJsonKey(raw, ks[i], sortJson(raw[ks[i]]));
+            if (i > 0 && ks[i - 1] > ks[i]) sorted = false;
+        }
+        if (sorted) return raw;
+        const out = {};
+        ks.sort();
+        for (let i = 0; i < ks.length; i++) setJsonKey(out, ks[i], raw[ks[i]]);
+        return out;
+    }
+    function setJsonKey(obj, k, v) {
+        if (k === "__proto__") Object.defineProperty(obj, k, { value: v, writable: true, enumerable: true, configurable: true });
+        else obj[k] = v;
+    }
+    // `v[k] = x` for a JSON object or array.
+    rt.jsonSet = function (raw, k, v) {
+        if (Array.isArray(raw)) { raw[Number(k)] = v; return; }
+        k = strVal(k);
+        const later = Object.prototype.hasOwnProperty.call(raw, k) ? [] : Object.keys(raw).filter(function (o) { return o > k; });
+        setJsonKey(raw, k, v);
+        for (let i = 0; i < later.length; i++) {
+            const old = raw[later[i]];
+            delete raw[later[i]];
+            setJsonKey(raw, later[i], old);
+        }
+    };
+    function copyJson(raw) {
+        if (raw === null || typeof raw !== "object" || raw instanceof JsonNum) return raw;
+        if (Array.isArray(raw)) return raw.map(copyJson);
+        const out = {}, ks = Object.keys(raw);
+        for (let i = 0; i < ks.length; i++) setJsonKey(out, ks[i], copyJson(raw[ks[i]]));
+        return out;
+    }
+    rt.copyJson = copyJson;
+    // `==` of a JSON value with another one, or with a plain Rust value.
+    rt.jsonEq = function (raw, other) {
+        if (typeof other === "number" || typeof other === "bigint") {
+            const n = jsonNumber(raw);
+            return n !== undefined && n == other;
+        }
+        if (typeof other === "boolean") return raw === other;
+        if (typeof other === "string" || other.__rs === 4) return raw === strVal(other);
+        return other.__rs === 15 && other.kind === "json" && jsonText(raw) === jsonText(other.v);
+    };
+
     function mkJson(v) {
         return { __rs: 15, kind: "json", v: v === undefined ? null : v };
     }
     rt.mkJson = mkJson;
-    R.mkJson = mkJson;
+    R.mkJson = function (v) { return mkJson(sortJson(v)); };
 
-    function toJsonRaw(v) {
+    // Whether `v` is the variant `name` of `Value`, whose field goes to `__data`.
+    rt.jsonIs = function (v, name) {
+        const raw = v.v;
+        const is = raw === null ? "Null" : Array.isArray(raw) ? "Array" : raw instanceof JsonNum ? "Number"
+            : { boolean: "Bool", number: "Number", string: "String", object: "Object" }[typeof raw];
+        if (is !== name) return false;
+        v.__data = [name === "Bool" ? raw : name === "String" ? R.mkString(raw)
+            : name === "Array" || name === "Object" ? callStdMethod(v, name === "Array" ? "as_array" : "as_object", []).__data[0] : v];
+        return true;
+    };
+    // `{:?}` of a `Value`.
+    rt.fmtJson = function (raw, pretty) {
+        if (raw === null) return "Null";
+        if (typeof raw === "boolean") return "Bool(" + raw + ")";
+        if (typeof raw === "string") return rt.fmtGroup("String", "(", [rt.fmtDebug(raw)], ")", pretty);
+        if (jsonNumber(raw) !== undefined) return "Number(" + jsonText(raw) + ")";
+        const sub = function (x) { return rt.fmtJson(x, pretty); };
+        if (Array.isArray(raw)) return rt.fmtGroup("Array ", "[", raw.map(sub), "]", pretty);
+        return rt.fmtGroup("Object ", "{", Object.keys(raw).map(function (k) { return rt.fmtDebug(k) + ": " + sub(raw[k]); }), "}", pretty);
+    };
+
+    // ---- Parsing JSON text ----
+    // `at` is where an error is: a number of characters read, or
+    // `[container, key, side]` for a value inside the parsed text.
+    function JsonErr(msg, at) {
+        this.msg = msg;
+        this.at = at;
+    }
+    const EXACT = /\.0+(?!\d)|\d[eE]|\d{16}|-0(?![.\d])|\\u[dD][89a-fA-F]/;
+    // The value of a JSON text. JavaScript's parser loses which numbers are
+    // floats and the digits of large integers, so a text with such numbers is
+    // read again here, as is one with an error, for serde_json's message.
+    // `spans`, if given, gets the start and end of each value by its container
+    // and key.
+    function parseJson(text, spans) {
+        if (!spans) {
+            let raw;
+            try { raw = JSON.parse(text); } catch (_) { raw = undefined; }
+            if (raw !== undefined && !EXACT.test(text)) return raw;
+        }
+        let i = 0, depth = 0;
+        const eof = function (what) { throw new JsonErr("EOF while parsing " + what, text.length); };
+        const fail = function (msg) { throw new JsonErr(msg, i + 1); };
+        const skip = function () {
+            for (;;) {
+                const c = text.charCodeAt(i);
+                if (c !== 32 && c !== 10 && c !== 13 && c !== 9) return text[i];
+                i++;
+            }
+        };
+        const digits = function () {
+            if (i >= text.length) eof("a value");
+            if (!(text[i] >= "0" && text[i] <= "9")) fail("invalid number");
+            while (text[i] >= "0" && text[i] <= "9") i++;
+        };
+        const number = function () {
+            const from = i;
+            if (text[i] === "-") i++;
+            if (text[i] === "0") {
+                i++;
+                if (text[i] >= "0" && text[i] <= "9") fail("invalid number");
+            } else digits();
+            let float = false;
+            if (text[i] === ".") { float = true; i++; digits(); }
+            if (text[i] === "e" || text[i] === "E") {
+                float = true;
+                i++;
+                if (text[i] === "+" || text[i] === "-") i++;
+                digits();
+            }
+            const s = text.slice(from, i);
+            if (!float && s !== "-0") {
+                const v = Number(s);
+                if (Number.isSafeInteger(v)) return v;
+                const b = BigInt(s);
+                if (b >= rt.INTS.i64.min && b <= rt.INTS.u64.max) return jsonInt(b);
+            }
+            const v = Number(s);
+            if (!Number.isFinite(v)) throw new JsonErr("number out of range", i);
+            return jsonFloat(v, false);
+        };
+        const string = function () {
+            const from = i++;
+            let escaped = false;
+            for (;;) {
+                const c = text.charCodeAt(i);
+                if (i >= text.length) eof("a string");
+                if (c === 34) break;
+                if (c < 32) fail("control character (\\u0000-\\u001F) found while parsing a string");
+                if (c === 92) {
+                    escaped = true;
+                    i++;
+                    if (i >= text.length) eof("a string");
+                    if (text[i] === "u") {
+                        if (!/^[0-9a-fA-F]{4}$/.test(text.slice(i + 1, i + 5))) fail("invalid escape");
+                        const hi = parseInt(text.slice(i + 1, i + 5), 16);
+                        i += 4;
+                        if (hi >= 0xDC00 && hi < 0xE000) throw new JsonErr("lone leading surrogate in hex escape", i + 1);
+                        if (hi >= 0xD800 && hi < 0xDC00) {
+                            if (!/^\\u[dD][c-fC-F][0-9a-fA-F]{2}$/.test(text.slice(i + 1, i + 7))) fail("unexpected end of hex escape");
+                            i += 6;
+                        }
+                    } else if ('"\\/bfnrt'.indexOf(text[i]) < 0) fail("invalid escape");
+                }
+                i++;
+            }
+            i++;
+            return escaped ? JSON.parse(text.slice(from, i)) : text.slice(from + 1, i - 1);
+        };
+        const value = function (box, key) {
+            let c = skip();
+            if (c === undefined) eof("a value");
+            const from = i;
+            const word = c === "n" ? "null" : c === "t" ? "true" : c === "f" ? "false" : "";
+            let out;
+            if (word) {
+                for (let k = 0; k < word.length; k++, i++) {
+                    if (i >= text.length) eof("a value");
+                    if (text[i] !== word[k]) fail("expected ident");
+                }
+                out = word === "null" ? null : word === "true";
+            } else if (c === '"') out = string();
+            else if (c === "-" || c >= "0" && c <= "9") out = number();
+            else if (c === "[" || c === "{") {
+                const list = c === "[", end = list ? "]" : "}", what = list ? "a list" : "an object";
+                if (++depth > 127) fail("recursion limit exceeded");
+                out = list ? [] : {};
+                i++;
+                for (let first = true; ; first = false) {
+                    c = skip();
+                    if (c === undefined) eof(what);
+                    if (c === end) break;
+                    if (!first) {
+                        if (c !== ",") fail("expected `,` or `" + end + "`");
+                        i++;
+                        c = skip();
+                        if (c === end) fail("trailing comma");
+                        if (c === undefined) eof("a value");
+                    }
+                    if (list) { out.push(value(out, out.length)); continue; }
+                    if (c !== '"') fail("key must be a string");
+                    const k = string();
+                    c = skip();
+                    if (c === undefined) eof("an object");
+                    if (c !== ":") fail("expected `:`");
+                    i++;
+                    setJsonKey(out, k, value(out, k));
+                }
+                i++;
+                depth--;
+            } else fail("expected value");
+            if (spans) {
+                if (!spans.has(box)) spans.set(box, new Map());
+                spans.get(box).set(key, [from, i]);
+            }
+            return out;
+        };
+        const out = value(null, "");
+        if (skip() !== undefined) fail("trailing characters");
+        return out;
+    }
+    rt.parseJson = parseJson;
+
+    function mkJsonErr(msg, line, column) {
+        return {
+            __rs: 15, kind: "std_error", type: "serde_json::Error", line: line, column: column,
+            msg: line ? msg + " at line " + line + " column " + column : msg,
+            dbg: "Error(" + rt.fmtDebug(msg) + ", line: " + line + ", column: " + column + ")"
+        };
+    }
+    // `serde_json::from_str`: the text as a value of the type `desc`.
+    rt.fromJsonText = function (text, desc) {
+        let e;
+        try { return Ok(fromJsonRaw(parseJson(text), desc)); } catch (err) { e = err; }
+        if (!(e instanceof JsonErr)) throw e;
+        let at = e.at;
+        if (Array.isArray(at)) {
+            // Read once more to learn where the value is.
+            const spans = new Map();
+            try { fromJsonRaw(parseJson(text, spans), desc); } catch (err) { at = err.at; }
+            const span = Array.isArray(at) && spans.has(at[0]) && spans.get(at[0]).get(at[1]);
+            at = span ? span[at[2]] + (at[3] || 0) : undefined;
+        }
+        if (at === undefined) return Err(mkJsonErr(e.msg, 0, 0));
+        const before = text.slice(0, at), line = before.lastIndexOf("\n") + 1;
+        return Err(mkJsonErr(e.msg, before.split("\n").length, rt.utf8ByteLen(before.slice(line))));
+    };
+    // `serde_json::from_value`.
+    rt.fromJsonValue = function (raw, desc) {
+        try { return Ok(fromJsonRaw(copyJson(raw), desc)); } catch (e) {
+            if (!(e instanceof JsonErr)) throw e;
+            return Err(mkJsonErr(e.msg, 0, 0));
+        }
+    };
+
+    // ---- serde ----
+    const WRAPPERS = { Box: "box", Rc: "rc", Arc: "arc", RefCell: "refcell", Cell: "cell", Mutex: "mutex", RwLock: "rwlock" };
+    const SMART = /^(Box|Rc|Arc|Cow|RefCell|Cell|Mutex|RwLock|Ref|RefMut|MutexGuard|RwLockReadGuard|RwLockWriteGuard|LazyLock|LazyCell)$/;
+    const NO_TYPE = { n: "", a: [] };
+    function typeArg(t, i) {
+        return t && t.a[i] || NO_TYPE;
+    }
+    // The registered struct or enum of a type.
+    function serdeMeta(table, name) {
+        if (!name) return null;
+        const at = name.lastIndexOf("::");
+        return table[name] || (at >= 0 ? table[name.slice(at + 2)] : null) || null;
+    }
+    function variantMeta(en, name) {
+        return en && en.serde && en.serde.variants && en.serde.variants[name] || null;
+    }
+    function variantKey(en, name) {
+        const own = variantMeta(en, name);
+        if (own && own.rename) return own.rename;
+        return en && en.serde && en.serde.rename_all ? applyRenameAll(name, en.serde.rename_all) : name;
+    }
+    function isNone(v) {
+        v = deref(v);
+        return !!v && v.__rs === 2 && v.__enum === "Option" && v.__var === "None";
+    }
+    // `skip_serializing_if` names a function of the field.
+    function skipsField(fm, v) {
+        const f = fm.skip_serializing_if;
+        if (!f) return false;
+        if (f === "Option::is_none") return isNone(v);
+        if (typeof fm.skip_fn === "function") return !!deref(fm.skip_fn(v));
+        return !!deref(R.callMethod(v, f.slice(f.lastIndexOf("::") + 2), []));
+    }
+    // Put the fields of a struct or variant into a JSON object. `types` has
+    // `[name, descriptor]` pairs.
+    function fieldsToJson(out, v, names, types, meta, owner, t) {
+        const fMetas = meta && meta.fields;
+        const by = {};
+        for (let i = 0; types && i < types.length; i++) by[types[i][0]] = types[i][1];
+        for (let i = 0; i < names.length; i++) {
+            const k = names[i], fm = fMetas ? fMetas[k] : null;
+            if (fm && (fm.skip || fm.skip_serializing || skipsField(fm, v[k]))) continue;
+            const sub = toJsonRaw(v[k], by[k] ? rt.fieldTy(by[k], owner, t) : null);
+            if (fm && fm.flatten) {
+                if (isJsonObject(sub)) Object.assign(out, sub);
+                continue;
+            }
+            setJsonKey(out, serdeFieldKey(k, fm, meta), sub);
+        }
+        return out;
+    }
+    let widenF32 = true;
+    // `serde_json::to_string`, which writes the digits of an `f32` and not of
+    // the `f64` that a `Value` holds.
+    rt.toJsonText = function (v, desc, pretty) {
+        widenF32 = false;
+        try { return jsonText(toJsonRaw(v, desc), pretty); } finally { widenF32 = true; }
+    };
+    // The JSON value of `v`, whose static type `t` tells floats from integers.
+    function toJsonRaw(v, t) {
         v = deref(v);
         if (v === undefined || v === null) return null;
-        const t = typeof v;
-        if (t === "boolean" || t === "number" || t === "string") return v;
-        if (t === "bigint") return Number(v);
-        if (t !== "object") return null;
+        t = rt.parseTy(t);
+        while (t && t.a.length && SMART.test(t.n)) t = t.a[0];
+        const k = typeof v;
+        if (k === "number") {
+            const float = t && (t.n === "f64" || t.n === "f32");
+            return float || !Number.isInteger(v) ? jsonFloat(v, !widenF32 && !!t && t.n === "f32") : v;
+        }
+        if (k === "bigint") return jsonInt(v);
+        if (k === "boolean" || k === "string") return v;
+        if (k !== "object") return null;
+        const all = function (items) {
+            const et = typeArg(t, 0), out = new Array(items.length);
+            for (let i = 0; i < out.length; i++) out[i] = toJsonRaw(items[i], et);
+            return out;
+        };
         switch (v.__rs) {
             case 4: return v.s;
             case 5: return v.ch;
-            case 12:
-                return rt.dequeToArray(v).map(toJsonRaw);
+            case 12: return all(rt.dequeToArray(v));
             case 7:
-            case 13:
-                return v.items.map(toJsonRaw);
-            case 3:
-                return v.__items.map(toJsonRaw);
+            case 13: return all(v.items);
+            case 3: return v.__items.length ? v.__items.map(function (x, i) { return toJsonRaw(x, typeArg(t, i)); }) : null;
             case 1: {
-                if (v.__tuple) {
-                    const arr = [];
-                    for (let i = 0; i < v.__len; i++) arr.push(toJsonRaw(v[i]));
-                    return arr;
+                const st = rt.structs[v.__type], names = rt.userFields(v);
+                if (st && st.serde && st.serde.unit) return null;
+                const types = st && st.fields || [];
+                if (v.__tuple || st && st.serde && st.serde.transparent) {
+                    const arr = names.map(function (f, i) { return toJsonRaw(v[f], types[i] ? rt.fieldTy(types[i][1], st, t) : typeArg(t, i)); });
+                    return arr.length === 1 ? arr[0] : arr;
                 }
-                const st = rt.structs[v.__type];
-                const cMeta = st && st.serde ? st.serde : null;
-                const fMetas = (cMeta && cMeta.fields) ? cMeta.fields : null;
-                const out = {};
-                const ks = Object.keys(v);
-                for (let i = 0; i < ks.length; i++) {
-                    const k = ks[i];
-                    if (k === "__rs" || k === "__type" || k === "__tuple" || k === "__len") continue;
-                    const fm = fMetas ? fMetas[k] : null;
-                    if (fm && (fm.skip || fm.skip_serializing)) continue;
-                    const fv = v[k];
-                    if (fm && fm.skip_serializing_if === "Option::is_none") {
-                        const dv = deref(fv);
-                        if (dv && dv.__rs === 2 && dv.__enum === "Option" && dv.__var === "None") continue;
-                    }
-                    if (fm && fm.flatten) {
-                        const sub = toJsonRaw(fv);
-                        if (sub && typeof sub === "object" && !Array.isArray(sub)) Object.assign(out, sub);
-                        continue;
-                    }
-                    const jsonKey = serdeFieldKey(k, fm, cMeta);
-                    out[jsonKey] = toJsonRaw(fv);
-                }
-                return out;
+                return fieldsToJson({}, v, names, types, st && st.serde, st || {}, t);
             }
             case 2: {
-                if (v.__enum === "Option") {
-                    return v.__var === "Some" ? toJsonRaw(v.__data[0]) : null;
-                }
-                const en = rt.enums[v.__enum];
-                const cMeta = en && en.serde ? en.serde : null;
-                const vKey = (cMeta && cMeta.rename_all) ? applyRenameAll(v.__var, cMeta.rename_all) : v.__var;
-                if (v.__kind === 0) return vKey;
+                if (v.__enum === "Option") return v.__var === "Some" ? toJsonRaw(v.__data[0], typeArg(t, 0)) : null;
+                const en = rt.enums[v.__enum], how = en && en.serde || {};
+                const key = variantKey(en, v.__var);
+                let types = en && en.types ? en.types[v.__var] : null, data = null;
                 if (v.__kind === 1) {
-                    const o = {};
-                    o[vKey] = v.__data.length === 1 ? toJsonRaw(v.__data[0]) : v.__data.map(toJsonRaw);
-                    return o;
+                    if (v.__enum === "Result") types = [typeArg(t, v.__var === "Ok" ? 0 : 1)];
+                    data = v.__data.map(function (x, i) { return toJsonRaw(x, types && types[i] ? rt.fieldTy(types[i], en || {}, t) : null); });
+                    if (data.length === 1) data = data[0];
+                } else if (v.__kind === 2) {
+                    data = fieldsToJson({}, v.__data, Object.keys(v.__data), types, variantMeta(en, v.__var), en || {}, t);
                 }
-                const o = {}, inner = {};
-                const ks = Object.keys(v.__data);
-                for (let i = 0; i < ks.length; i++) inner[ks[i]] = toJsonRaw(v.__data[ks[i]]);
-                o[vKey] = inner;
-                return o;
-            }
-            case 10: {
+                if (how.untagged) return data;
                 const out = {};
-                const entries = rt.mapEntries(v);
-                for (let i = 0; i < entries.length; i++) {
-                    out[strVal(entries[i][0])] = toJsonRaw(entries[i][1]);
+                if (how.tag) {
+                    out[how.tag] = key;
+                    if (v.__kind === 0) return out;
+                    if (how.content) out[how.content] = data;
+                    else Object.assign(out, data);
+                    return out;
                 }
+                if (v.__kind === 0) return key;
+                out[key] = data;
                 return out;
             }
-            case 11:
-                return rt.setItems(v).map(toJsonRaw);
+            case 10: {
+                const out = {}, entries = rt.mapEntries(v), vt = typeArg(t, 1);
+                for (let i = 0; i < entries.length; i++) setJsonKey(out, jsonKey(entries[i][0]), toJsonRaw(entries[i][1], vt));
+                return out;
+            }
+            case 11: return all(rt.setItems(v));
+            case 14: return toJsonRaw(v.get ? v.get() : v.v, t);
             case 15:
                 if (v.kind === "json") return v.v;
                 if (v.kind === "path") return v.p;
+                if (v.kind === "uuid") return v.s;
                 if (v.kind === "datetime") return callStdMethod(v, "to_rfc3339", []).s;
                 return null;
             default:
@@ -148,6 +500,11 @@
         }
     }
     rt.toJsonRaw = toJsonRaw;
+    function jsonKey(k) {
+        k = deref(k);
+        if (k && k.__rs === 2 && k.__kind === 0) return variantKey(rt.enums[k.__enum], k.__var);
+        return strVal(k);
+    }
 
     function parseTypeDesc(desc) {
         if (!desc) return { base: "", args: [] };
@@ -168,96 +525,221 @@
         return { base: base, args: args };
     }
 
-    function fromJsonRaw(raw, targetDesc) {
-        const td = parseTypeDesc(targetDesc);
-        const targetType = td.base;
-        const shortTarget = targetType && targetType.indexOf("::") >= 0 ? targetType.slice(targetType.lastIndexOf("::") + 2) : targetType;
-        const stLookup = targetType ? (rt.structs[targetType] || rt.structs[shortTarget]) : null;
-        if (stLookup && raw && typeof raw === "object" && !Array.isArray(raw)) {
-            const st = stLookup;
-            const cMeta = st.serde || null;
-            const fMetas = (cMeta && cMeta.fields) ? cMeta.fields : null;
-            const obj = { __rs: 1, __type: st.shortName || shortTarget, __tuple: false };
-            for (let i = 0; i < st.fields.length; i++) {
-                const fname = st.fields[i][0];
-                const ftype = st.fields[i][1];
-                const fm = fMetas ? fMetas[fname] : null;
-                const jkey = serdeFieldKey(fname, fm, cMeta);
-                if (fm && (fm.skip || fm.skip_deserializing)) {
-                    obj[fname] = rt.defaultOf(parseTypeDesc(ftype).base);
-                } else if (Object.prototype.hasOwnProperty.call(raw, jkey)) {
-                    obj[fname] = fromJsonRaw(raw[jkey], ftype);
-                } else if (Object.prototype.hasOwnProperty.call(raw, fname)) {
-                    obj[fname] = fromJsonRaw(raw[fname], ftype);
-                } else if (fm && fm.alias && Object.prototype.hasOwnProperty.call(raw, fm.alias)) {
-                    obj[fname] = fromJsonRaw(raw[fm.alias], ftype);
-                } else if (fm && typeof fm.default_fn === "function") {
-                    obj[fname] = fm.default_fn();
-                } else {
-                    obj[fname] = rt.defaultOf(parseTypeDesc(ftype).base);
-                }
-            }
+    function jsonFail(msg, box, key, side, more) {
+        throw new JsonErr(msg, [box, key, side === undefined ? 1 : side, more]);
+    }
+    function jsonWrong(raw, want, box, key) {
+        const num = jsonNumber(raw);
+        const got = raw === null ? "null" : typeof raw === "boolean" ? "boolean `" + raw + "`"
+            : typeof raw === "string" ? "string " + rt.fmtDebug(raw)
+            : num !== undefined ? (isJsonFloat(raw) ? "floating point `" : "integer `") + jsonText(raw) + "`"
+            : Array.isArray(raw) ? "sequence" : "map";
+        jsonFail("invalid type: " + got + ", expected " + want, box, key, got === "sequence" || got === "map" ? 0 : 1);
+    }
+    // The elements of an array: `types` is the type of all, or with `count` a
+    // list of one for each.
+    function jsonItems(raw, want, types, count, box, key) {
+        if (!Array.isArray(raw)) jsonWrong(raw, want, box, key);
+        if (count >= 0 && raw.length < count) jsonFail("invalid length " + raw.length + ", expected " + want, box, key);
+        if (count >= 0 && raw.length > count) jsonFail("trailing characters", raw, count, 0, 1);
+        const out = new Array(raw.length);
+        for (let i = 0; i < out.length; i++) out[i] = fromJsonRaw(raw[i], count >= 0 ? types[i] : types, raw, i);
+        return out;
+    }
+    function oneOf(names) {
+        names = names.map(function (n) { return "`" + n + "`"; });
+        return names.length === 1 ? names[0] : names.length === 2 ? names.join(" or ") : "one of " + names.join(", ");
+    }
+    // Read the named fields of a struct or variant into `obj`. `types` has
+    // `[name, descriptor]` pairs, `owner` the generics, `meta` the attributes.
+    function jsonFields(obj, raw, types, meta, owner, t, want, box, key) {
+        const tyOf = function (f) { return rt.fieldTy(f[1], owner, t); };
+        if (Array.isArray(raw)) {
+            const got = jsonItems(raw, want + " with " + types.length + " elements", types.map(tyOf), types.length, box, key);
+            for (let i = 0; i < types.length; i++) obj[types[i][0]] = got[i];
             return obj;
         }
-        const enLookup = targetType ? (rt.enums[targetType] || rt.enums[shortTarget]) : null;
-        if (enLookup) {
-            const en = enLookup;
-            const enName = en.shortName || shortTarget;
-            const cMeta = en.serde || null;
-            const matchVariant = function (k) {
-                const vs = Object.keys(en.variants || {});
-                for (let i = 0; i < vs.length; i++) {
-                    const vn = vs[i];
-                    if (vn === k || (cMeta && cMeta.rename_all && applyRenameAll(vn, cMeta.rename_all) === k)) {
-                        return vn;
-                    }
-                }
-                return null;
-            };
-            if (typeof raw === "string") {
-                const vn = matchVariant(raw);
-                if (vn === null) throw new Error("unknown variant `" + raw + "` for `" + enName + "`");
-                const disc = en.variants && Object.prototype.hasOwnProperty.call(en.variants, vn) ? en.variants[vn] : null;
-                return R.mkEnumUnit(enName, vn, disc);
-            }
-            if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-                const ks = Object.keys(raw);
-                if (ks.length === 1) {
-                    const vn = matchVariant(ks[0]);
-                    if (vn === null) throw new Error("unknown variant `" + ks[0] + "` for `" + enName + "`");
-                    const val = raw[ks[0]];
-                    if (Array.isArray(val)) return R.mkEnumTuple(enName, vn, val.map(function (x) { return fromJsonRaw(x, ""); }));
-                    if (val && typeof val === "object") {
-                        const d = {};
-                        const iks = Object.keys(val);
-                        for (let i = 0; i < iks.length; i++) d[iks[i]] = fromJsonRaw(val[iks[i]], "");
-                        return R.mkEnumStruct(enName, vn, d);
-                    }
-                    return R.mkEnumTuple(enName, vn, [fromJsonRaw(val, "")]);
-                }
+        if (!isJsonObject(raw)) jsonWrong(raw, want, box, key);
+        const fMetas = meta && meta.fields, used = {}, rest = [];
+        const has = function (k) { return Object.prototype.hasOwnProperty.call(raw, k); };
+        let whole;
+        for (let i = 0; i < types.length; i++) {
+            const name = types[i][0], ty = tyOf(types[i]), fm = fMetas ? fMetas[name] : null;
+            obj[name] = undefined;
+            if (fm && fm.flatten) { rest.push([name, ty]); continue; }
+            const main = serdeFieldKey(name, fm, meta), k = has(main) ? main : rt.serdeAlias(fm, raw) || main;
+            const skip = fm && (fm.skip || fm.skip_deserializing);
+            if (!skip && has(k)) {
+                used[k] = true;
+                obj[name] = fromJsonRaw(raw[k], ty, raw, k);
+            } else if (fm && typeof fm.default_fn === "function") obj[name] = fm.default_fn();
+            else if (meta && meta.default) {
+                whole = whole || rt.defaultOf(owner.name);
+                obj[name] = whole[name];
+            } else if (skip || fm && fm.default) obj[name] = rt.defaultOf(rt.tyText(ty));
+            else if (ty && ty.n === "Option") obj[name] = None;
+            else jsonFail("missing field `" + main + "`", box, key);
+        }
+        for (let i = 0; i < rest.length; i++) {
+            const inner = serdeMeta(rt.structs, rest[i][1].n), left = {};
+            Object.keys(raw).forEach(function (k) { if (inner || !used[k]) setJsonKey(left, k, raw[k]); });
+            obj[rest[i][0]] = fromJsonRaw(left, rest[i][1], box, key);
+            if (inner) {
+                const m = inner.serde && inner.serde.fields || {};
+                inner.fields.forEach(function (f) { used[serdeFieldKey(f[0], m[f[0]], inner.serde)] = true; });
             }
         }
-        if (targetType === "Option") {
-            return raw === null || raw === undefined ? None : Some(fromJsonRaw(raw, td.args[0] || ""));
+        if (meta && meta.deny_unknown_fields && !rest.length) {
+            const extra = Object.keys(raw).find(function (k) { return !used[k]; });
+            const known = types.map(function (f) { return serdeFieldKey(f[0], fMetas && fMetas[f[0]], meta); });
+            if (extra !== undefined) jsonFail("unknown field `" + extra + "`, expected " + oneOf(known), box, key);
         }
-        if (targetType === "String") return R.mkString(raw === null || raw === undefined ? "" : String(raw));
-        if (targetType === "Vec" && Array.isArray(raw)) {
-            const elemDesc = td.args[0] || "";
-            return { __rs: 7, items: raw.map(function (x) { return fromJsonRaw(x, elemDesc); }) };
+        return obj;
+    }
+    // A JSON value as a value of the type `t`. `box` and `key` say where the
+    // value is, for errors.
+    function fromJsonRaw(raw, t, box, key) {
+        t = rt.parseTy(t || "");
+        const n = t ? t.n : "";
+        box = box || null;
+        key = key === undefined ? "" : key;
+        if (rt.INTS[n]) {
+            const v = jsonNumber(raw);
+            if (v === undefined || isJsonFloat(raw)) jsonWrong(raw, n, box, key);
+            if (v < rt.INTS[n].min || v > rt.INTS[n].max) jsonFail("invalid value: integer `" + v + "`, expected " + n, box, key);
+            return v;
         }
-        if ((targetType === "HashMap" || targetType === "BTreeMap") && raw && typeof raw === "object" && !Array.isArray(raw)) {
-            const m = rt.mkMap(targetType === "BTreeMap");
-            const valDesc = td.args[1] || "";
-            const ks = Object.keys(raw);
-            for (let i = 0; i < ks.length; i++) rt.mapSetRaw(m, R.mkString(ks[i]), fromJsonRaw(raw[ks[i]], valDesc));
-            return m;
+        switch (n) {
+            case "":
+            case "Value":
+            case "serde_json::Value":
+                return mkJson(sortJson(raw));
+            case "f64":
+            case "f32": {
+                const v = jsonNumber(raw);
+                if (v === undefined) jsonWrong(raw, n, box, key);
+                return n === "f32" ? Math.fround(Number(v)) : Number(v);
+            }
+            case "bool":
+                if (typeof raw !== "boolean") jsonWrong(raw, "a boolean", box, key);
+                return raw;
+            case "String":
+            case "str":
+                if (typeof raw !== "string") jsonWrong(raw, "a string", box, key);
+                return n === "str" ? raw : R.mkString(raw);
+            case "char": {
+                if (typeof raw !== "string") jsonWrong(raw, "a character", box, key);
+                if (Array.from(raw).length !== 1) jsonFail("invalid value: string " + rt.fmtDebug(raw) + ", expected a character", box, key);
+                return rt.mkChar(raw);
+            }
+            case "(":
+                if (t.a.length) return R.mkTuple(jsonItems(raw, "a tuple of size " + t.a.length, t.a, t.a.length, box, key));
+                if (raw !== null) jsonWrong(raw, "unit", box, key);
+                return undefined;
+            case "Option":
+                return raw === null ? None : Some(fromJsonRaw(raw, typeArg(t, 0), box, key));
+            case "Vec":
+                return { __rs: 7, items: jsonItems(raw, "a sequence", typeArg(t, 0), -1, box, key) };
+            case "VecDeque": case "LinkedList": case "HashSet": case "BTreeSet": case "BinaryHeap":
+                return rt.collectInto(rt.arrayIter(jsonItems(raw, "a sequence", typeArg(t, 0), -1, box, key)), t);
+            case "HashMap": case "BTreeMap": case "Map": {
+                if (!isJsonObject(raw)) jsonWrong(raw, "a map", box, key);
+                const m = rt.mkMap(n !== "HashMap"), kt = typeArg(t, 0), vt = typeArg(t, 1), ks = Object.keys(raw);
+                for (let i = 0; i < ks.length; i++) {
+                    let k = ks[i];
+                    if (kt.n === "" || kt.n === "String") k = R.mkString(k);
+                    else {
+                        const whole = rt.INTS[kt.n] && /^-?\d+$/.test(k);
+                        k = fromJsonRaw(whole ? jsonInt(rt.canon(BigInt(k))) : kt.n === "bool" ? k === "true" : k, kt, raw, k);
+                    }
+                    rt.mapSetRaw(m, k, fromJsonRaw(raw[ks[i]], vt, raw, ks[i]));
+                }
+                return m;
+            }
+            case "Cow":
+                return fromJsonRaw(raw, typeArg(t, 0), box, key);
+            case "PathBuf":
+                if (typeof raw !== "string") jsonWrong(raw, "path string", box, key);
+                return { __rs: 15, kind: "path", p: raw };
         }
-        if (targetType === "Value" || targetType === "serde_json::Value" || !targetType) {
-            return mkJson(raw);
+        if (WRAPPERS[n]) return rt.mkSmart(WRAPPERS[n], fromJsonRaw(raw, typeArg(t, 0), box, key));
+        const st = serdeMeta(rt.structs, n);
+        if (st) {
+            const short = rt.plainName(st.name), types = st.fields;
+            const obj = { __rs: 1, __type: st.name, __tuple: st.isTuple };
+            if (st.isTuple) {
+                const tys = types.map(function (f) { return rt.fieldTy(f[1], st, t); });
+                const got = types.length === 1 ? [fromJsonRaw(raw, tys[0], box, key)]
+                    : jsonItems(raw, "tuple struct " + short + " with " + types.length + " elements", tys, types.length, box, key);
+                obj.__len = types.length;
+                for (let i = 0; i < got.length; i++) obj[i] = got[i];
+                return obj;
+            }
+            if (st.serde && st.serde.unit) {
+                if (raw !== null) jsonWrong(raw, "unit struct " + short, box, key);
+                return obj;
+            }
+            if (st.serde && st.serde.transparent) {
+                obj[types[0][0]] = fromJsonRaw(raw, rt.fieldTy(types[0][1], st, t), box, key);
+                return obj;
+            }
+            return jsonFields(obj, raw, types, st.serde, st, t, "struct " + short, box, key);
         }
+        const en = n === "Result" ? { name: "Result", variants: { Ok: 0, Err: 1 }, types: { Ok: ["T"], Err: ["E"] }, generics: ["T", "E"] } : serdeMeta(rt.enums, n);
+        if (en) return enumFromJson(raw, en, t, box, key);
         if (typeof raw === "string") return R.mkString(raw);
         if (Array.isArray(raw)) return { __rs: 7, items: raw.map(function (x) { return fromJsonRaw(x, ""); }) };
-        return raw;
+        if (isJsonObject(raw)) return mkJson(sortJson(raw));
+        return raw === null ? undefined : jsonNumber(raw) === undefined ? raw : jsonNumber(raw);
+    }
+    function enumFromJson(raw, en, t, box, key) {
+        const how = en.serde || {}, names = Object.keys(en.variants || {}), short = rt.plainName(en.name);
+        const typesOf = function (v) { return en.types && en.types[v] || []; };
+        const find = function (k, box, key) {
+            const v = names.find(function (n) { return variantKey(en, n) === k || ((variantMeta(en, n) || {}).alias || []).indexOf(k) >= 0; });
+            if (v === undefined) jsonFail("unknown variant `" + k + "`, expected " + oneOf(names.map(function (n) { return variantKey(en, n); })), box, key);
+            return v;
+        };
+        // Variant `v` with its content, which is undefined if there is none.
+        const make = function (v, data, box, key) {
+            const types = typesOf(v), of = short + "::" + v;
+            if (!types.length) {
+                if (data !== undefined && data !== null) jsonWrong(data, "unit", box, key);
+                return R.mkEnumUnit(en.name, v, en.variants[v]);
+            }
+            if (Array.isArray(types[0])) {
+                return R.mkEnumStruct(en.name, v, jsonFields({}, data === undefined ? null : data, types, variantMeta(en, v), en, t, "struct variant " + of, box, key));
+            }
+            const tys = types.map(function (f) { return rt.fieldTy(f, en, t); });
+            if (data === undefined) throw new JsonErr("invalid type: unit variant, expected " + (tys.length === 1 ? "newtype" : "tuple") + " variant");
+            return R.mkEnumTuple(en.name, v, tys.length === 1 ? [fromJsonRaw(data, tys[0], box, key)]
+                : jsonItems(data, "tuple variant " + of + " with " + tys.length + " elements", tys, tys.length, box, key));
+        };
+        if (how.untagged) {
+            for (let i = 0; i < names.length; i++) {
+                try { return make(names[i], raw, box, key); } catch (e) { if (!(e instanceof JsonErr)) throw e; }
+            }
+            throw new JsonErr("data did not match any variant of untagged enum " + short);
+        }
+        if (how.tag) {
+            const has = function (k) { return Object.prototype.hasOwnProperty.call(raw, k); };
+            if (!isJsonObject(raw)) jsonWrong(raw, (how.content ? "adjacently" : "internally") + " tagged enum " + short, box, key);
+            if (!has(how.tag)) jsonFail("missing field `" + how.tag + "`", box, key);
+            if (typeof raw[how.tag] !== "string") jsonWrong(raw[how.tag], "variant identifier", raw, how.tag);
+            const v = find(raw[how.tag], raw, how.tag), unit = !typesOf(v).length;
+            if (how.content) {
+                if (!has(how.content) && !unit) jsonFail("missing field `" + how.content + "`", box, key);
+                return make(v, has(how.content) ? raw[how.content] : undefined, raw, how.content);
+            }
+            if (unit) return make(v, undefined);
+            const left = {};
+            Object.keys(raw).forEach(function (k) { if (k !== how.tag) setJsonKey(left, k, raw[k]); });
+            try { return make(v, left, box, key); } catch (e) { throw e instanceof JsonErr ? new JsonErr(e.msg) : e; }
+        }
+        if (typeof raw === "string") return make(find(raw, box, key), undefined);
+        const ks = isJsonObject(raw) ? Object.keys(raw) : [];
+        if (ks.length !== 1) jsonFail("expected value", box, key);
+        return make(find(ks[0], raw, ks[0]), raw[ks[0]], raw, ks[0]);
     }
 
     rt.parseTypeDesc = parseTypeDesc;
@@ -332,6 +814,99 @@
         });
     }
     rt.tcpIncomingIter = tcpIncomingIter;
+
+    function bytesToHex(bytes) {
+        let out = "";
+        for (let i = 0; i < bytes.length; i++) out += (bytes[i] < 16 ? "0" : "") + bytes[i].toString(16);
+        return out;
+    }
+    function timeoutMs(v) {
+        v = deref(v);
+        return v.__var === "Some" ? Math.max(1, Math.round(Number(deref(v.__data[0]).ns) / 1e6)) : 0;
+    }
+    // Read what the socket has into `bytes`. 0 at the end, -1 for an error.
+    function moreBytes(stream, bytes, max) {
+        const hex = netCall("read_hex", String(stream.id), String(max));
+        if (typeof hex !== "string") return -1;
+        for (let i = 0; i < hex.length; i += 2) bytes.push(parseInt(hex.slice(i, i + 2), 16));
+        return hex.length / 2;
+    }
+    // The `Read` and `BufRead` methods of a socket or of a `BufReader` on one,
+    // which keeps the bytes that were read ahead.
+    function readBytes(obj, name, args) {
+        const src = obj.src || obj;
+        const failed = Err(mkIoErr("Other", "read failed"));
+        const held = obj.src ? obj.bytes : [];
+        const until = function (end) {
+            let from = 0;
+            for (;;) {
+                const at = held.indexOf(end, from);
+                if (at >= 0) return held.splice(0, at + 1);
+                from = held.length;
+                const n = moreBytes(src, held, 8192);
+                if (n < 0) return null;
+                if (n === 0) return held.splice(0, held.length);
+            }
+        };
+        switch (name) {
+            case "read": {
+                const buf = deref(args[0]).items;
+                if (!held.length && buf.length && moreBytes(src, held, buf.length) < 0) return failed;
+                const got = held.splice(0, buf.length);
+                for (let i = 0; i < got.length; i++) buf[i] = got[i];
+                return Ok(got.length);
+            }
+            case "read_exact": {
+                const buf = deref(args[0]).items;
+                while (held.length < buf.length) {
+                    const n = moreBytes(src, held, buf.length - held.length);
+                    if (n < 0) return failed;
+                    if (n === 0) return Err(mkIoErr("UnexpectedEof", "failed to fill whole buffer"));
+                }
+                const got = held.splice(0, buf.length);
+                for (let i = 0; i < got.length; i++) buf[i] = got[i];
+                return Ok(undefined);
+            }
+            case "read_to_end":
+            case "read_to_string": {
+                for (;;) {
+                    const n = moreBytes(src, held, 65536);
+                    if (n < 0) return failed;
+                    if (n === 0) break;
+                }
+                const got = held.splice(0, held.length), dst = deref(args[0]);
+                if (name === "read_to_string") dst.s += rt.utf8BytesToStr(got);
+                else for (let i = 0; i < got.length; i++) dst.items.push(got[i]);
+                return Ok(got.length);
+            }
+        }
+        if (!obj.src) return undefined;
+        switch (name) {
+            case "read_line":
+            case "read_until": {
+                const got = until(name === "read_line" ? 10 : Number(deref(args[0])));
+                if (!got) return failed;
+                const dst = deref(args[args.length - 1]);
+                if (name === "read_line") dst.s += rt.utf8BytesToStr(got);
+                else for (let i = 0; i < got.length; i++) dst.items.push(got[i]);
+                return Ok(got.length);
+            }
+            case "lines":
+                return rt.mkIter(function () {
+                    const got = until(10);
+                    if (!got) return failed;
+                    if (!got.length) return ITER_DONE;
+                    return Ok(R.mkString(rt.utf8BytesToStr(got).replace(/\r?\n$/, "")));
+                });
+            case "get_ref":
+            case "get_mut":
+            case "into_inner":
+                return src;
+            case "by_ref":
+                return obj;
+        }
+        return undefined;
+    }
 
     // ---- Built-in HTTP/1.1 Request, Response, Router & Server ----
     function parseQueryString(qs) {
@@ -488,7 +1063,7 @@
             return mkResponse(500, rt.fmtDisplay(errVal), "text/plain; charset=utf-8");
         }
         if (res && res.__rs === 1 && res.__type === "Json" && res.__tuple) {
-            return mkResponse(200, JSON.stringify(toJsonRaw(res[0])), "application/json; charset=utf-8");
+            return mkResponse(200, rt.toJsonText(res[0], res.__json), "application/json; charset=utf-8");
         }
         if (res && (res.__rs === 1 || res.__rs === 2)) {
             const tag = res.__rs === 1 ? res.__type : res.__enum;
@@ -527,12 +1102,12 @@
             return mkResponse(200, strVal(res), "text/plain; charset=utf-8");
         }
         if (res && res.__rs === 15 && res.kind === "json") {
-            return mkResponse(200, JSON.stringify(res.v), "application/json; charset=utf-8");
+            return mkResponse(200, jsonText(res.v), "application/json; charset=utf-8");
         }
         if (res === undefined || res === null) {
             return mkResponse(204, "", "text/plain; charset=utf-8");
         }
-        return mkResponse(200, JSON.stringify(toJsonRaw(res)), "application/json; charset=utf-8");
+        return mkResponse(200, rt.toJsonText(res), "application/json; charset=utf-8");
     }
     rt.intoResponse = coerceHandlerValue;
     rt.coerceHandlerValue = coerceHandlerValue;
@@ -826,9 +1401,14 @@
                     if (!m.map.has(mk)) m.map.set(mk, [k, args[0]()]);
                     return rt.mapRef(m, mk);
                 }
+                if (name === "or_insert_with_key") {
+                    if (!m.map.has(mk)) m.map.set(mk, [k, args[0](k)]);
+                    return rt.mapRef(m, mk);
+                }
                 if (name === "or_default") {
                     if (!m.map.has(mk)) {
-                        const defVal = m.valType ? rt.defaultOf(m.valType) : 0;
+                        const type = typeArgs && typeArgs[0] || m.valType;
+                        const defVal = type ? rt.defaultOf(type) : 0;
                         m.map.set(mk, [k, defVal === undefined ? 0 : defVal]);
                     }
                     return rt.mapRef(m, mk);
@@ -837,7 +1417,23 @@
                     if (m.map.has(mk)) args[0](rt.mapRef(m, mk));
                     return obj;
                 }
-                if (name === "key") return k;
+                const pair = m.map.get(mk);
+                switch (name) {
+                    case "key": case "into_key": return k;
+                    case "get": return pair[1];
+                    case "get_mut": case "into_mut": return rt.mapRef(m, mk);
+                    case "insert": {
+                        if (pair) {
+                            const old = pair[1];
+                            pair[1] = args[0];
+                            return old;
+                        }
+                        m.map.set(mk, [k, args[0]]);
+                        return rt.mapRef(m, mk);
+                    }
+                    case "remove": m.map.delete(mk); return pair[1];
+                    case "remove_entry": m.map.delete(mk); return R.mkTuple([pair[0], pair[1]]);
+                }
                 break;
             }
             case "path": {
@@ -962,6 +1558,7 @@
                     return name === "write" ? Ok(rt.utf8ByteLen(s)) : Ok(undefined);
                 }
                 if (name === "flush") return Ok(undefined);
+                if (name === "lock" || name === "by_ref") return obj;
                 break;
             case "stderr":
                 if (name === "write_all" || name === "write") {
@@ -971,15 +1568,35 @@
                     return name === "write" ? Ok(rt.utf8ByteLen(s)) : Ok(undefined);
                 }
                 if (name === "flush") return Ok(undefined);
+                if (name === "lock" || name === "by_ref") return obj;
                 break;
-            case "stdin":
-                if (name === "read_line") {
+            case "stdin": {
+                // Ends with the line break, so only the end of the input is "".
+                const next = function () {
                     const line = typeof __zipp_rs_io === "function" ? __zipp_rs_io("stdin_line", "") : "";
+                    return typeof line === "string" ? line : "";
+                };
+                if (name === "lock" || name === "by_ref") return obj;
+                if (name === "lines") {
+                    return rt.mkIter(function () {
+                        const line = next();
+                        return line === "" ? ITER_DONE : Ok(R.mkString(line.replace(/\r?\n$/, "")));
+                    });
+                }
+                if (name === "read_to_string") {
                     const dst = deref(args[0]);
-                    if (dst && dst.__rs === 4 && typeof line === "string") dst.s += line;
-                    return Ok(typeof line === "string" ? rt.utf8ByteLen(line) : 0);
+                    let text = "";
+                    for (let line = next(); line !== ""; line = next()) text += line;
+                    dst.s += text;
+                    return Ok(rt.utf8ByteLen(text));
+                }
+                if (name === "read_line") {
+                    const line = next(), dst = deref(args[0]);
+                    if (dst && dst.__rs === 4) dst.s += line;
+                    return Ok(rt.utf8ByteLen(line));
                 }
                 break;
+            }
             case "instant": {
                 if (name === "elapsed") {
                     const now = timeCall("mono");
@@ -1011,6 +1628,67 @@
                 if (name === "subsec_millis") return Number((ns % 1000000000n) / 1000000n);
                 if (name === "is_zero") return ns === 0n;
                 if (name === "clone") return { __rs: 15, kind: "duration", ns: ns };
+                const mk = function (n) { return { __rs: 15, kind: "duration", ns: n }; };
+                if (name === "subsec_micros") return Number((ns % 1000000000n) / 1000n);
+                if (name === "mul_f64" || name === "mul_f32") return mk(BigInt(Math.round(Number(ns) * Number(deref(args[0])))));
+                if (name === "div_f64" || name === "div_f32") return mk(BigInt(Math.round(Number(ns) / Number(deref(args[0])))));
+                if (name === "checked_add") return Some(mk(ns + deref(args[0]).ns));
+                if (name === "saturating_sub" || name === "checked_sub") {
+                    const d = ns - deref(args[0]).ns;
+                    return name === "checked_sub" ? (d < 0n ? None : Some(mk(d))) : mk(d < 0n ? 0n : d);
+                }
+                if (name === "cmp") return rt.mkOrdering(cmpVal(obj, args[0]));
+                if (name === "partial_cmp") return Some(rt.mkOrdering(cmpVal(obj, args[0])));
+                break;
+            }
+            case "std_error":
+                if (name === "to_string") return R.mkString(obj.msg);
+                if (name === "clone") return obj;
+                if (name === "kind") return R.mkEnumUnit("ErrorKind", /kind: (\w+)/.exec(obj.dbg)[1]);
+                if (name === "valid_up_to") return obj.validUpTo;
+                if (name === "source") return None;
+                if (name === "line" || name === "column") return obj[name];
+                if (name === "is_eof") return obj.msg.startsWith("EOF");
+                if (name === "eq") return deref(args[0]).dbg === obj.dbg;
+                break;
+            // `debug_struct` and its relatives, which honour `{:#?}`.
+            case "debug_builder": {
+                const out = obj.out, pretty = !!(out.fmt && out.fmt.alt);
+                const show = function (v, i) { return rt.fmtDebug(v, pretty, typeArgs && typeArgs[i], out.fmt); };
+                switch (name) {
+                    case "field":
+                        obj.parts.push(args.length > 1 ? strVal(args[0]) + ": " + show(args[1], 1) : show(args[0], 0));
+                        return obj;
+                    case "entry":
+                        obj.parts.push(args.length > 1 ? show(args[0], 0) + ": " + show(args[1], 1) : show(args[0], 0));
+                        return obj;
+                    case "key": obj.key = show(args[0], 0); return obj;
+                    case "value": obj.parts.push(obj.key + ": " + show(args[0], 0)); return obj;
+                    case "entries":
+                        for (let it = R.intoIter(args[0]), x = it.next(); x !== ITER_DONE; x = it.next()) {
+                            const e = obj.form === "debug_map" ? deref(x) : null;
+                            obj.parts.push(e ? show(e.__items[0], 1) + ": " + show(e.__items[1], 2) : show(x, 1));
+                        }
+                        return obj;
+                    case "finish": case "finish_non_exhaustive": {
+                        const more = name !== "finish";
+                        let text;
+                        if (obj.form === "debug_struct") {
+                            if (more) {
+                                text = !obj.parts.length ? obj.name + " { .. }"
+                                    : pretty ? rt.fmtGroup(obj.name, " { ", obj.parts, " }", true).slice(0, -1) + "    ..\n}"
+                                    : obj.name + " { " + obj.parts.join(", ") + ", .. }";
+                            } else text = obj.parts.length ? rt.fmtGroup(obj.name, " { ", obj.parts, " }", pretty) : obj.name;
+                        } else if (obj.form === "debug_tuple") {
+                            text = obj.parts.length ? rt.fmtGroup(obj.name, "(", obj.parts, ")", pretty) : obj.name;
+                        } else {
+                            const open = obj.form === "debug_list" ? "[" : "{";
+                            text = rt.fmtGroup("", open, obj.parts, open === "[" ? "]" : "}", pretty);
+                        }
+                        out.s += text;
+                        return Ok(undefined);
+                    }
+                }
                 break;
             }
             case "tcp_listener": {
@@ -1041,38 +1719,29 @@
                     const a = netCall("peer_addr", String(obj.id));
                     return typeof a === "string" ? Ok(R.mkString(a)) : Err(mkIoErr("Other", "peer_addr failed"));
                 }
-                if (name === "read") {
-                    const buf = deref(args[0]);
-                    const maxLen = buf && buf.__rs === 7 ? buf.items.length : 4096;
-                    const s = netCall("read_str", String(obj.id), String(maxLen));
-                    if (typeof s !== "string") return Err(mkIoErr("Other", "read failed"));
-                    const bytes = rt.strToUtf8Bytes(s);
-                    if (buf && buf.__rs === 7) {
-                        const n = Math.min(bytes.length, buf.items.length);
-                        for (let i = 0; i < n; i++) buf.items[i] = bytes[i];
-                        return Ok(n);
-                    }
-                    return Ok(bytes.length);
-                }
-                if (name === "read_to_string") {
-                    const s = netCall("read_all_str", String(obj.id));
-                    if (typeof s !== "string") return Err(mkIoErr("Other", "read_to_string failed"));
-                    const dst = deref(args[0]);
-                    if (dst && dst.__rs === 4) dst.s += s;
-                    return Ok(rt.utf8ByteLen(s));
-                }
                 if (name === "write" || name === "write_all") {
                     const d = deref(args[0]);
-                    const s = (d && d.__rs === 7) ? rt.utf8BytesToStr(d.items) : strVal(d);
-                    const n = netCall("write_str", String(obj.id), s);
-                    if (typeof n !== "number" || n < 0) return Err(mkIoErr("BrokenPipe", "write failed"));
-                    return name === "write" ? Ok(n) : Ok(undefined);
+                    const isText = !(d && d.__rs === 7);
+                    const s = isText ? strVal(d) : bytesToHex(d.items);
+                    const n = netCall(isText ? "write_str" : "write_hex", String(obj.id), s);
+                    if (n === false || n === null || n < 0) return Err(mkIoErr("BrokenPipe", "write failed"));
+                    return Ok(name === "write" ? isText ? rt.utf8ByteLen(s) : d.items.length : undefined);
                 }
                 if (name === "flush") return Ok(undefined);
-                if (name === "shutdown" || name === "close") {
+                if (name === "try_clone") {
+                    const id = netCall("clone_stream", String(obj.id));
+                    return id >= 0 ? Ok({ __rs: 15, kind: "tcp_stream", id: id }) : Err(mkIoErr("Other", "try_clone failed"));
+                }
+                if (name === "close") {
                     netCall("close_stream", String(obj.id));
                     return Ok(undefined);
                 }
+                const option = name === "shutdown" ? deref(args[0]).__var.toLowerCase()
+                    : name === "set_nodelay" ? "nodelay " + (deref(args[0]) ? 1 : 0)
+                    : name === "set_read_timeout" || name === "set_write_timeout" ? name.slice(4) + " " + timeoutMs(args[0]) : "";
+                if (option) return netCall("set_stream", String(obj.id), option) ? Ok(undefined) : Err(mkIoErr("NotConnected", name + " failed"));
+                const got = readBytes(obj, name, args);
+                if (got) return got;
                 break;
             }
             case "regex": {
@@ -1113,21 +1782,27 @@
                 }
                 break;
             case "json": {
-                const raw = obj.v;
+                const raw = obj.v, num = jsonNumber(raw), float = isJsonFloat(raw);
                 if (name === "is_null") return raw === null;
                 if (name === "is_boolean") return typeof raw === "boolean";
-                if (name === "is_number") return typeof raw === "number";
+                if (name === "is_number") return num !== undefined;
                 if (name === "is_string") return typeof raw === "string";
                 if (name === "is_array") return Array.isArray(raw);
-                if (name === "is_object") return raw !== null && typeof raw === "object" && !Array.isArray(raw);
+                if (name === "is_object") return isJsonObject(raw);
+                if (name === "as_null") return raw === null ? Some(undefined) : None;
                 if (name === "as_bool") return typeof raw === "boolean" ? Some(raw) : None;
-                if (name === "as_i64" || name === "as_u64") return typeof raw === "number" ? Some(Math.trunc(raw)) : None;
-                if (name === "as_f64") return typeof raw === "number" ? Some(raw) : None;
+                if (name === "is_f64") return float;
+                if (name === "is_i64" || name === "is_u64" || name === "as_i64" || name === "as_u64") {
+                    const it = rt.INTS[name.slice(3)], fits = num !== undefined && !float && num >= it.min && num <= it.max;
+                    return name[0] === "i" ? fits : fits ? Some(num) : None;
+                }
+                if (name === "as_f64") return num !== undefined ? Some(Number(num)) : None;
+                if (name === "as_number") return num !== undefined ? Some(obj) : None;
                 if (name === "as_str") return typeof raw === "string" ? Some(raw) : None;
                 if (name === "as_array") return Array.isArray(raw) ? Some({ __rs: 7, items: raw.map(mkJson) }) : None;
                 if (name === "as_object") {
-                    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return None;
-                    const m = rt.mkMap(false);
+                    if (!isJsonObject(raw)) return None;
+                    const m = rt.mkMap(true);
                     const ks = Object.keys(raw);
                     for (let i = 0; i < ks.length; i++) rt.mapSetRaw(m, R.mkString(ks[i]), mkJson(raw[ks[i]]));
                     return Some(m);
@@ -1138,14 +1813,14 @@
                         const i = Number(k);
                         return (i >= 0 && i < raw.length) ? Some(mkJson(raw[i])) : None;
                     }
-                    if (raw && typeof raw === "object") {
+                    if (isJsonObject(raw)) {
                         const sk = strVal(k);
                         return Object.prototype.hasOwnProperty.call(raw, sk) ? Some(mkJson(raw[sk])) : None;
                     }
                     return None;
                 }
-                if (name === "to_string") return R.mkString(JSON.stringify(raw));
-                if (name === "clone") return mkJson(JSON.parse(JSON.stringify(raw)));
+                if (name === "to_string") return R.mkString(jsonText(raw));
+                if (name === "clone") return mkJson(copyJson(raw));
                 break;
             }
             case "router": {
@@ -1314,12 +1989,8 @@
                 if (name === "form") return parseQueryString(obj.body);
                 if (name === "state") return obj.state;
                 if (name === "json") {
-                    try {
-                        const raw = JSON.parse(obj.body || "null");
-                        return Ok(fromJsonRaw(raw, typeArgs && typeArgs[0] ? typeArgs[0] : ""));
-                    } catch (e) {
-                        return Err(R.mkString("invalid JSON body: " + String(e)));
-                    }
+                    const got = rt.fromJsonText(obj.body || "null", typeArgs && typeArgs[0]);
+                    return got.__var === "Ok" ? got : Err(R.mkString("invalid JSON body: " + got.__data[0].msg));
                 }
                 break;
             }
@@ -1345,12 +2016,8 @@
                     return obj;
                 }
                 if (name === "json") {
-                    try {
-                        const raw = JSON.parse(obj.body || "null");
-                        return Ok(fromJsonRaw(raw, typeArgs && typeArgs[0] ? typeArgs[0] : ""));
-                    } catch (e) {
-                        return Err(R.mkString("invalid JSON: " + String(e)));
-                    }
+                    const got = rt.fromJsonText(obj.body || "null", typeArgs && typeArgs[0]);
+                    return got.__var === "Ok" ? got : Err(R.mkString("invalid JSON: " + got.__data[0].msg));
                 }
                 break;
             }
@@ -1366,6 +2033,20 @@
             }
             case "buf_reader":
             case "cursor": {
+                if (obj.src) {
+                    const got = readBytes(obj, name, args);
+                    if (got) return got;
+                    break;
+                }
+                if (name === "read_exact" || name === "read") {
+                    const buf = deref(args[0]), all = rt.strToUtf8Bytes(obj.text.slice(obj.pos));
+                    const n = Math.min(all.length, buf.items.length);
+                    if (name === "read_exact" && n < buf.items.length) return Err(mkIoErr("UnexpectedEof", "failed to fill whole buffer"));
+                    for (let i = 0; i < n; i++) buf.items[i] = all[i];
+                    obj.text = rt.utf8BytesToStr(all.slice(n));
+                    obj.pos = 0;
+                    return Ok(name === "read" ? n : undefined);
+                }
                 if (name === "read_line") {
                     if (obj.pos >= obj.text.length) return Ok(0);
                     const nl = obj.text.indexOf("\n", obj.pos);
@@ -1419,7 +2100,7 @@
                 if (name === "body") { obj.body = strVal(args[0]); return obj; }
                 if (name === "json") {
                     rt.mapSetRaw(obj.headers, R.mkString("Content-Type"), R.mkString("application/json"));
-                    obj.body = JSON.stringify(toJsonRaw(args[0]));
+                    obj.body = rt.toJsonText(args[0], typeArgs && typeArgs[0]);
                     return obj;
                 }
                 if (name === "send") return httpClientRequest(obj.method, obj.url, obj.headers, obj.body);
@@ -1435,7 +2116,12 @@
                 if (name === "current_dir") { obj.cwd = strVal(args[0]); return obj; }
                 if (name === "env") { obj.env[strVal(args[0])] = strVal(args[1]); return obj; }
                 if (name === "output" || name === "status") {
-                    const raw = procCall("run", JSON.stringify({ program: obj.program, args: obj.args, cwd: obj.cwd, env: obj.env }));
+                    const raw = procCall("run", JSON.stringify({
+                        program: obj.program,
+                        args: obj.args,
+                        cwd: obj.cwd,
+                        env: Object.keys(obj.env).reduce(function (list, k) { return list.concat(k, obj.env[k]); }, [])
+                    }));
                     if (typeof raw !== "string") return Err(mkIoErr("PermissionDenied", "Command execution not permitted"));
                     const parsed = JSON.parse(raw);
                     if (parsed.error) return Err(mkIoErr("NotFound", parsed.error));
@@ -1457,6 +2143,11 @@
                 if (name === "code") return Some(obj.code);
                 break;
             case "hasher":
+                // The key of a map keeps what is hashed.
+                if (obj.log && name.indexOf("write") === 0) {
+                    obj.log.push(rt.mapKeyText(args[0]));
+                    return undefined;
+                }
                 if (name === "write") {
                     const d = deref(args[0]);
                     const bytes = (d && d.__rs === 7) ? d.items : rt.strToUtf8Bytes(strVal(d));
@@ -1468,7 +2159,9 @@
                     obj.h = h;
                     return undefined;
                 }
-                if (name === "finish") return obj.h;
+                if (name === "write_value") return callStdMethod(obj, "write", [String(mapKeyOf(args[0]))]);
+                if (name.indexOf("write_") === 0) return callStdMethod(obj, "write", [name + ":" + strVal(args[0])]);
+                if (name === "finish") return rt.canon(obj.h);
                 break;
             case "kv": {
                 if (name === "get") {
@@ -1507,13 +2200,25 @@
     rt.callStdMethod = callStdMethod;
 
     // ---- Associated functions & stdlib module path calls ----
+    R.mkEmpty = function (type) {
+        switch (type) {
+            case "HashMap": return rt.mkMap(false);
+            case "BTreeMap": return rt.mkMap(true);
+            case "HashSet": return rt.mkSet(false);
+            case "BTreeSet": return rt.mkSet(true);
+            case "VecDeque": return rt.mkDeque(null);
+            case "BinaryHeap": return { __rs: 13, items: [] };
+        }
+    };
+
     R.callAssoc = function (pathParts, args, typeArgs) {
         args = args || [];
         typeArgs = typeArgs || [];
         const full = pathParts.join("::");
         const last = pathParts[pathParts.length - 1];
-        const parent = pathParts.length >= 2 ? pathParts[pathParts.length - 2] : "";
         const prefix = pathParts.slice(0, -1).join("::");
+        const own = rt.structs[prefix] || rt.enums[prefix];
+        const parent = own ? own.name : pathParts.length >= 2 ? pathParts[pathParts.length - 2] : "";
 
         // 1. User-defined `From::from` / `TryFrom::try_from` multi-impl dispatch
         if (last === "from" && parent && args.length === 1) {
@@ -1525,8 +2230,11 @@
             if (c !== rt.CONVERT_MISS) return c;
         }
         // 2. User-defined struct/enum inherent or trait associated functions
-        const userFn = rt.lookupUserMethod(parent, last) || rt.lookupUserMethod(prefix, last);
+        const userFn = rt.lookupUserMethod(parent, last);
         if (userFn) return userFn.apply(null, args);
+        if (last === "default" && args.length === 0 && (rt.structs[parent] || rt.enums[parent])) {
+            return rt.defaultOf(typeArgs[0] || parent);
+        }
 
         // 2. Ecosystem crates (sqlx, axum, tower_http, tokio, tracing, argon2, jsonwebtoken, time, uuid, sha2, hmac, base64, hex, rand, reqwest, fs2, std::net, windows_sys)
         if (rt.callEcoAssoc) {
@@ -1535,20 +2243,32 @@
         }
 
         // 3. Built-in prelude / std / ecosystem types & functions
+        if (last === "default" && typeArgs.length === 1) {
+            const made = rt.defaultOf(typeArgs[0]);
+            if (made !== undefined) return made;
+        }
         switch (parent) {
             case "String":
                 if (last === "new" || last === "with_capacity" || last === "default") return R.mkString("");
                 if (last === "from") return R.mkString(args.length > 0 ? strVal(args[0]) : "");
                 if (last === "from_utf8") {
                     const d = deref(args[0]);
-                    const bytes = d && d.__rs === 7 ? d.items : [];
-                    return Ok(R.mkString(rt.utf8BytesToStr(bytes)));
+                    const r = rt.utf8Check(d.items);
+                    if (r.__var === "Ok") return Ok(R.mkString(r.__data[0]));
+                    const e = r.__data[0];
+                    return Err({
+                        __rs: 15, kind: "std_error", type: "FromUtf8Error", msg: e.msg, validUpTo: e.validUpTo,
+                        dbg: "FromUtf8Error { bytes: " + rt.fmtDebug(d) + ", error: " + e.dbg + " }"
+                    });
                 }
-                if (last === "from_utf8_lossy") {
-                    const d = deref(args[0]);
-                    const bytes = d && d.__rs === 7 ? d.items : [];
-                    return R.mkString(rt.utf8BytesToStr(bytes));
+                if (last === "from_utf8_lossy") return R.mkString(rt.utf8Lossy(deref(args[0]).items));
+                if (last === "from_utf16") {
+                    return Ok(R.mkString(deref(args[0]).items.map(function (u) { return String.fromCharCode(u); }).join("")));
                 }
+                if (last === "from_iter") return R.callMethod(R.intoIter(args[0]), "collect", [], ["String"]);
+                break;
+            case "str":
+                if (last === "from_utf8") return rt.utf8Check(deref(args[0]).items);
                 break;
             case "Vec":
                 if (last === "new" || last === "with_capacity" || last === "default") return { __rs: 7, items: [] };
@@ -1556,14 +2276,15 @@
                     const a = deref(args[0]);
                     if (a && a.__rs === 7) return cloneVal(a);
                     if (typeof a === "string" || (a && a.__rs === 4)) return { __rs: 7, items: rt.strToUtf8Bytes(strVal(a)) };
-                    return { __rs: 7, items: [] };
+                    return R.callMethod(R.intoIter(a), "collect", [], ["Vec"]);
                 }
+                if (last === "from_iter") return R.callMethod(R.intoIter(args[0]), "collect", [], ["Vec"]);
                 break;
             case "HashMap":
             case "BTreeMap": {
                 const ordered = parent === "BTreeMap";
                 if (last === "new" || last === "with_capacity" || last === "default") return rt.mkMap(ordered);
-                if (last === "from") {
+                if (last === "from" || last === "from_iter") {
                     const m = rt.mkMap(ordered);
                     const it = R.intoIter(args[0]);
                     for (;;) {
@@ -1580,28 +2301,16 @@
             case "BTreeSet": {
                 const ordered = parent === "BTreeSet";
                 if (last === "new" || last === "with_capacity" || last === "default") return rt.mkSet(ordered);
-                if (last === "from") {
-                    const s = rt.mkSet(ordered);
-                    const it = R.intoIter(args[0]);
-                    for (;;) {
-                        const x = it.next();
-                        if (x === ITER_DONE) break;
-                        s.set.set(mapKeyOf(x), x);
-                    }
-                    return s;
-                }
+                if (last === "from" || last === "from_iter") return R.callMethod(R.intoIter(args[0]), "collect", [], [parent]);
                 break;
             }
             case "VecDeque":
                 if (last === "new" || last === "with_capacity" || last === "default") return rt.mkDeque(null);
-                if (last === "from") {
-                    const a = deref(args[0]);
-                    return rt.mkDeque(a && a.__rs === 7 ? a.items.map(cloneVal) : null);
-                }
+                if (last === "from" || last === "from_iter") return R.callMethod(R.intoIter(args[0]), "collect", [], ["VecDeque"]);
                 break;
             case "BinaryHeap":
                 if (last === "new" || last === "with_capacity" || last === "default") return { __rs: 13, items: [] };
-                if (last === "from") {
+                if (last === "from" || last === "from_iter") {
                     const h = { __rs: 13, items: [] };
                     const it = R.intoIter(args[0]);
                     for (;;) { const x = it.next(); if (x === ITER_DONE) break; R.callMethod(h, "push", [x]); }
@@ -1619,19 +2328,61 @@
             case "Box":
                 if (last === "new") return { __rs: 14, kind: "box", v: args[0] };
                 break;
-            case "Rc":
-                if (last === "new") return { __rs: 14, kind: "rc", v: args[0] };
-                if (last === "clone") return args[0];
+            case "Cow":
+                // Held as the text or value itself.
+                if (last === "Owned" || last === "Borrowed" || last === "from") return args[0];
                 break;
-            case "Arc":
-                if (last === "new") return { __rs: 14, kind: "arc", v: args[0] };
-                if (last === "clone") return args[0];
+            case "Rc":
+            case "Arc": {
+                if (last === "new" || last === "from") return rt.mkSmart(parent.toLowerCase(), args[0]);
+                let p = args[0];
+                while (p && p.__rs === 6) p = rt.derefOne(p);
+                switch (last) {
+                    case "clone": return rt.shareRc(p);
+                    case "strong_count": return p.strong;
+                    case "weak_count": return p.weak;
+                    case "ptr_eq": {
+                        let q = args[1];
+                        while (q && q.__rs === 6) q = rt.derefOne(q);
+                        return p === q;
+                    }
+                    case "downgrade": p.weak++; return { __rs: 14, kind: "weak", p: p };
+                    case "get_mut": return p.strong === 1 && p.weak === 0 ? Some(rt.itemRef(p, "v")) : None;
+                    case "make_mut":
+                        if (p.strong > 1) {
+                            p.strong--;
+                            R.rset(args[0], rt.mkSmart(p.kind, cloneVal(p.v)));
+                            p = rt.derefOne(args[0]);
+                        }
+                        return rt.itemRef(p, "v");
+                    case "try_unwrap": case "into_inner":
+                        if (p.strong !== 1) return last === "into_inner" ? None : Err(p);
+                        p.strong = 0;
+                        return last === "into_inner" ? Some(p.v) : Ok(p.v);
+                    case "unwrap_or_clone": return p.strong === 1 ? p.v : cloneVal(p.v);
+                    case "new_cyclic": {
+                        const made = rt.mkSmart(parent.toLowerCase(), undefined);
+                        made.strong = 0;
+                        made.weak = 1;
+                        made.v = args[0]({ __rs: 14, kind: "weak", p: made });
+                        made.strong = 1;
+                        return made;
+                    }
+                }
+                break;
+            }
+            case "Weak":
+                if (last === "new") return { __rs: 14, kind: "weak", p: null };
+                if (last === "clone") return rt.shareRc(args[0]);
+                break;
+            case "Ref": case "RefMut": case "MutexGuard":
+                if (last === "map") return args[1](deref(args[0]));
                 break;
             case "Cell":
-                if (last === "new") return { __rs: 14, kind: "cell", v: args[0] };
+                if (last === "new" || last === "from") return { __rs: 14, kind: "cell", v: args[0] };
                 break;
             case "RefCell":
-                if (last === "new") return { __rs: 14, kind: "refcell", v: args[0] };
+                if (last === "new" || last === "from") return { __rs: 14, kind: "refcell", v: args[0] };
                 break;
             case "Mutex":
                 if (last === "new") return { __rs: 14, kind: "mutex", v: args[0] };
@@ -1647,34 +2398,46 @@
                 break;
             case "AtomicBool": case "AtomicIsize": case "AtomicUsize":
             case "AtomicI32": case "AtomicU32": case "AtomicI64": case "AtomicU64":
-                if (last === "new") return { __rs: 14, kind: "atomic", v: args[0] };
+            case "AtomicI8": case "AtomicU8": case "AtomicI16": case "AtomicU16":
+                if (last === "new" || last === "default" || last === "from") {
+                    return { __rs: 14, kind: "atomic", v: args.length ? args[0] : parent === "AtomicBool" ? false : 0, ty: parent.slice(6).toLowerCase() };
+                }
                 break;
             case "Default":
                 if (last === "default") return rt.defaultOf(typeArgs[0] || "");
                 break;
             case "mem":
                 if (last === "swap") {
-                    const tmp = R.rget(args[0]);
-                    R.rset(args[0], R.rget(args[1]));
-                    R.rset(args[1], tmp);
+                    // The contents change places; `detach` keeps what was there.
+                    const x = rt.detach(R.rget(args[0]));
+                    R.rset(args[0], rt.detach(R.rget(args[1])));
+                    R.rset(args[1], x);
                     return undefined;
                 }
                 if (last === "replace") {
-                    const old = R.rget(args[0]);
+                    const old = rt.detach(R.rget(args[0]));
                     R.rset(args[0], args[1]);
                     return old;
                 }
                 if (last === "take") {
-                    const old = R.rget(args[0]);
-                    R.rset(args[0], rt.defaultOf(rt.typeTagOf(old)));
+                    const old = rt.detach(R.rget(args[0]));
+                    let fresh = rt.defaultOf(typeArgs[0] || rt.typeTagOf(old));
+                    if (fresh === undefined && old && old.__enum === "Option") fresh = None;
+                    R.rset(args[0], fresh);
                     return old;
                 }
                 if (last === "drop" || last === "forget") return undefined;
-                if (last === "size_of") return 8;
+                if (last === "size_of") {
+                    const sizes = { bool: 1, char: 4, f32: 4, f64: 8, "()": 0, String: 24, Vec: 24 };
+                    const t = typeArgs[0] || "", int = rt.INTS[t];
+                    if (int) return int.bits / 8;
+                    if (Object.prototype.hasOwnProperty.call(sizes, t.split("<")[0])) return sizes[t.split("<")[0]];
+                    R.panic("`size_of::<" + t + ">()` is not supported: ZIPP values have no memory layout");
+                }
                 break;
-            case "cmp":
-                if (last === "min") return cmpVal(args[0], args[1]) <= 0 ? args[0] : args[1];
-                if (last === "max") return cmpVal(args[0], args[1]) >= 0 ? args[0] : args[1];
+            case "cmp": case "Ord": case "PartialOrd":
+                if (last === "min") return args[1] !== args[1] || cmpVal(args[0], args[1]) <= 0 ? args[0] : args[1];
+                if (last === "max") return cmpVal(args[0], args[1]) > 0 ? args[0] : args[1];
                 break;
             case "iter":
                 if (last === "empty") return rt.mkIter(function () { return ITER_DONE; });
@@ -1687,6 +2450,16 @@
                     const val = args[0];
                     return rt.mkIter(function () { return cloneVal(val); });
                 }
+                if (last === "repeat_with") return rt.mkIter(function () { return args[0](); });
+                if (last === "repeat_n") {
+                    let left = Number(deref(args[1]));
+                    return rt.mkIter(function () { return left-- > 0 ? cloneVal(args[0]) : ITER_DONE; });
+                }
+                if (last === "once_with") {
+                    let done = false;
+                    return rt.mkIter(function () { if (done) return ITER_DONE; done = true; return args[0](); });
+                }
+                if (last === "zip") return R.callMethod(R.intoIter(args[0]), "zip", [args[1]]);
                 if (last === "from_fn") {
                     const f = args[0];
                     return rt.mkIter(function () {
@@ -1705,13 +2478,19 @@
                     });
                 }
                 break;
+            case "hint":
+                if (last === "black_box") return args[0];
+                if (last === "spin_loop") return undefined;
+                break;
             case "panic":
+                if (last === "AssertUnwindSafe") return args[0];
                 if (last === "catch_unwind") {
                     try {
                         return Ok(args[0]());
                     } catch (e) {
-                        if (e && e.isRsPanic) return Err(R.mkString(e.message));
-                        return Err(R.mkString(String(e)));
+                        const text = R.mkString(strVal(e && e.isRsPanic ? e.message : String(e)));
+                        text.payload = (e && e.payload) || "any";
+                        return Err(text);
                     }
                 }
                 break;
@@ -1721,23 +2500,45 @@
                     if (n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) return None;
                     return Some(R.mkChar(n));
                 }
+                if (last === "from_digit") {
+                    const n = Number(deref(args[0]));
+                    if (deref(args[1]) > 36) R.panic("from_digit: radix is too high (maximum 36)");
+                    return n < Number(deref(args[1])) ? Some(R.mkChar(n.toString(36))) : None;
+                }
+                if (last === "from") {
+                    const v = deref(args[0]);
+                    return typeof v === "number" ? R.mkChar(v) : v;
+                }
+                if (last === "default") return R.mkChar(0);
                 break;
-            case "i8": case "i16": case "i32": case "i64": case "isize":
-            case "u8": case "u16": case "u32": case "u64": case "usize":
-                if (last === "from_str_radix") {
-                    const s = strVal(args[0]).trim();
-                    const r = Number(deref(args[1]));
-                    const v = parseInt(s, r);
-                    return Number.isNaN(v) ? Err(R.mkString("invalid digit")) : Ok(v);
+            case "bool":
+                if (last === "default") return false;
+                break;
+            case "f32": case "f64":
+                if (last === "from") return Number(deref(args[0]));
+                if (last === "from_bits") {
+                    const b = BigInt(deref(args[0]));
+                    return parent === "f64" ? new Float64Array(new BigUint64Array([b]).buffer)[0] : new Float32Array(new Uint32Array([Number(b)]).buffer)[0];
                 }
-                if (last === "from_le_bytes") {
-                    const b = deref(args[0]).items;
-                    return (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) | 0;
+                if (last === "default") return 0;
+                break;
+            case "i8": case "i16": case "i32": case "i64": case "isize": case "i128":
+            case "u8": case "u16": case "u32": case "u64": case "usize": case "u128": {
+                const t = rt.INTS[parent];
+                if (last === "from_str_radix") return rt.parseInteger(strVal(args[0]), Number(deref(args[1])), t);
+                if (last === "from_le_bytes" || last === "from_ne_bytes" || last === "from_be_bytes") {
+                    return rt.intFromBytes(deref(args[0]).items, last === "from_be_bytes", parent);
                 }
-                if (last === "from_be_bytes") {
-                    const b = deref(args[0]).items;
-                    return ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) | 0;
+                if (last === "from") return R.cast(args[0], parent, "i");
+                if (last === "try_from") {
+                    const v = deref(args[0]);
+                    return rt.convertNumber(v && v.__rs === 5 ? v.cp : v, "try_into", parent);
                 }
+                if (last === "default") return 0;
+                break;
+            }
+            case "convert":
+                if (last === "identity") return args[0];
                 break;
             case "io":
                 if (last === "stdout") return { __rs: 15, kind: "stdout" };
@@ -1944,15 +2745,26 @@
                 if (last === "new") return { __rs: 15, kind: "hasher", h: 0xcbf29ce484222325n };
                 break;
             case "serde_json":
-                if (last === "to_string") return Ok(R.mkString(JSON.stringify(toJsonRaw(args[0]))));
-                if (last === "to_string_pretty") return Ok(R.mkString(JSON.stringify(toJsonRaw(args[0]), null, 2)));
-                if (last === "to_value") return Ok(mkJson(toJsonRaw(args[0])));
-                if (last === "from_str") {
-                    try {
-                        const raw = JSON.parse(strVal(args[0]));
-                        return Ok(fromJsonRaw(raw, typeArgs && typeArgs[0] ? typeArgs[0] : ""));
-                    } catch (e) {
-                        return Err(R.mkString(String(e)));
+                switch (last) {
+                    case "to_string": return Ok(R.mkString(rt.toJsonText(args[0], typeArgs && typeArgs[0])));
+                    case "to_string_pretty": return Ok(R.mkString(rt.toJsonText(args[0], typeArgs && typeArgs[0], true)));
+                    case "to_vec": case "to_vec_pretty":
+                        return Ok({ __rs: 7, items: rt.strToUtf8Bytes(rt.toJsonText(args[0], typeArgs && typeArgs[0], last === "to_vec_pretty")) });
+                    case "to_writer": case "to_writer_pretty": {
+                        const text = rt.toJsonText(args[1], typeArgs && typeArgs[0], last === "to_writer_pretty");
+                        return R.callMethod(args[0], "write_all", [{ __rs: 7, items: rt.strToUtf8Bytes(text) }]);
+                    }
+                    case "to_value": return Ok(R.mkJson(toJsonRaw(args[0], typeArgs && typeArgs[0])));
+                    case "from_str": return rt.fromJsonText(strVal(args[0]), typeArgs && typeArgs[0]);
+                    case "from_slice": return rt.fromJsonText(rt.utf8BytesToStr(deref(args[0]).items), typeArgs && typeArgs[0]);
+                    case "from_reader": {
+                        const buf = R.mkString("");
+                        const got = R.callMethod(args[0], "read_to_string", [buf]);
+                        return got.__var === "Err" ? got : rt.fromJsonText(buf.s, typeArgs && typeArgs[0]);
+                    }
+                    case "from_value": {
+                        const v = deref(args[0]);
+                        return rt.fromJsonValue(v && v.__rs === 15 && v.kind === "json" ? v.v : toJsonRaw(v), typeArgs && typeArgs[0]);
                     }
                 }
                 break;
@@ -1984,7 +2796,7 @@
                 if (last === "jwt_sign") {
                     const payload = typeof args[0] === "string" || (args[0] && args[0].__rs === 4)
                         ? strVal(args[0])
-                        : JSON.stringify(toJsonRaw(args[0]));
+                        : rt.toJsonText(args[0], typeArgs && typeArgs[0]);
                     const tok = cryptoCall("jwt_sign", payload, strVal(args[1]));
                     return typeof tok === "string" && tok.length > 0
                         ? Ok(R.mkString(tok))
@@ -1999,7 +2811,7 @@
                             const nowSec = Number(timeCall("unix") / 1000000000n);
                             if (nowSec > parsed.exp) return Err(R.mkString("JWT expired"));
                         }
-                        return Ok(fromJsonRaw(parsed, typeArgs && typeArgs[0] ? typeArgs[0] : ""));
+                        return Ok(fromJsonRaw(parseJson(raw), typeArgs && typeArgs[0]));
                     } catch (e) {
                         return Err(R.mkString("invalid JWT payload"));
                     }
@@ -2031,6 +2843,12 @@
                     return R.mkString(s);
                 }
                 break;
+            // Nothing is buffered on the way out.
+            case "BufWriter":
+            case "LineWriter":
+                if (last === "new") return args[0];
+                if (last === "with_capacity") return args[1];
+                break;
             case "BufReader":
             case "Cursor":
                 if (last === "new") {
@@ -2039,6 +2857,8 @@
                     if (src && src.__rs === 15 && src.kind === "file") {
                         const r = fsCall("read", src.path);
                         txt = typeof r === "string" ? r : "";
+                    } else if (src && src.__rs === 15 && src.kind === "tcp_stream") {
+                        return { __rs: 15, kind: "buf_reader", src: src, bytes: [], text: "", pos: 0 };
                     } else if (src && src.__rs === 15 && (src.kind === "cursor" || src.kind === "buf_reader")) {
                         txt = src.text;
                     } else if (src && src.__rs === 7) {
@@ -2074,14 +2894,14 @@
                     if (typeof v === "string" || (v && v.__rs === 4)) {
                         return mkResponse(code, strVal(v), "text/plain; charset=utf-8");
                     }
-                    return mkResponse(code, JSON.stringify(toJsonRaw(v)), "application/json; charset=utf-8");
+                    return mkResponse(code, rt.toJsonText(v, typeArgs && typeArgs[0]), "application/json; charset=utf-8");
                 };
                 if (last === "ok") return mkAuto(200, args[0], "");
                 if (last === "text") return mkResponse(200, strVal(args[0]), "text/plain; charset=utf-8");
                 if (last === "created") return mkAuto(201, args[0], "");
                 if (last === "no_content") return mkResponse(204, "", "text/plain; charset=utf-8");
                 if (last === "html") return mkResponse(200, strVal(args[0]), "text/html; charset=utf-8");
-                if (last === "json") return mkResponse(200, JSON.stringify(toJsonRaw(args[0])), "application/json; charset=utf-8");
+                if (last === "json") return mkResponse(200, rt.toJsonText(args[0], typeArgs && typeArgs[0]), "application/json; charset=utf-8");
                 if (last === "status") return mkAuto(Number(deref(args[0])), args[1], "");
                 if (last === "bad_request") return mkAuto(400, args[0], "Bad Request");
                 if (last === "unauthorized") return mkAuto(401, args[0], "Unauthorized");
@@ -2147,6 +2967,13 @@
             if (last === "patch") return { __rs: 15, kind: "method_router", entries: [["PATCH", args[0]]] };
         }
 
+        // `Type::method(receiver, ...)`
+        const module = /^[a-z]/.test(parent) && !rt.INTS[parent] && !/^(f32|f64|str|char|bool|slice)$/.test(parent);
+        // A capital starts the name of a variant, here of an unknown enum.
+        if (args.length > 0 && parent && !module && !/^[A-Z]/.test(last)) {
+            const recvTy = rt.INTS[parent] || parent === "f64" || parent === "f32" ? parent : undefined;
+            return R.callMethod(args[0], last, args.slice(1), typeArgs, recvTy);
+        }
         R.panic("unresolved associated function `" + full + "`");
     };
 
@@ -2158,9 +2985,9 @@
         const parent = pathParts.length >= 2 ? pathParts[pathParts.length - 2] : "";
         if (parent === "Option" && last === "None") return None;
         if (parent === "Ordering") {
-            if (last === "Less") return R.mkEnumUnit("Ordering", "Less", -1);
-            if (last === "Equal") return R.mkEnumUnit("Ordering", "Equal", 0);
-            if (last === "Greater") return R.mkEnumUnit("Ordering", "Greater", 1);
+            if (last === "Less") return rt.mkOrdering(-1);
+            if (last === "Equal") return rt.mkOrdering(0);
+            if (last === "Greater") return rt.mkOrdering(1);
             // `std::sync::atomic::Ordering::SeqCst` etc.
             return R.mkEnumUnit("Ordering", last, 0);
         }
@@ -2183,31 +3010,35 @@
         }
         if (parent === "Value" && last === "Null") return mkJson(null);
         if (parent === "consts") {
-            if (last === "PI") return Math.PI;
-            if (last === "TAU") return Math.PI * 2;
-            if (last === "E") return Math.E;
-            if (last === "SQRT_2") return Math.SQRT2;
-            if (last === "FRAC_PI_2") return Math.PI / 2;
-            if (last === "FRAC_PI_4") return Math.PI / 4;
-            if (last === "LN_2") return Math.LN2;
-            if (last === "LN_10") return Math.LN10;
+            const known = {
+                PI: Math.PI, TAU: Math.PI * 2, E: Math.E, SQRT_2: Math.SQRT2, LN_2: Math.LN2, LN_10: Math.LN10,
+                LOG2_E: Math.LOG2E, LOG10_E: Math.LOG10E, LOG2_10: Math.log2(10), LOG10_2: Math.log10(2),
+                FRAC_PI_2: Math.PI / 2, FRAC_PI_3: Math.PI / 3, FRAC_PI_4: Math.PI / 4, FRAC_PI_6: Math.PI / 6,
+                FRAC_PI_8: Math.PI / 8, FRAC_1_PI: 1 / Math.PI, FRAC_2_PI: 2 / Math.PI,
+                FRAC_2_SQRT_PI: 2 / Math.sqrt(Math.PI), FRAC_1_SQRT_2: Math.SQRT1_2
+            };
+            if (Object.prototype.hasOwnProperty.call(known, last)) return pathParts.indexOf("f32") >= 0 ? Math.fround(known[last]) : known[last];
         }
-        if (parent === "i8") { if (last === "MIN") return -128; if (last === "MAX") return 127; }
-        if (parent === "i16") { if (last === "MIN") return -32768; if (last === "MAX") return 32767; }
-        if (parent === "i32") { if (last === "MIN") return -2147483648; if (last === "MAX") return 2147483647; }
-        if (parent === "i64" || parent === "isize") { if (last === "MIN") return -9007199254740991; if (last === "MAX") return 9007199254740991; }
-        if (parent === "u8") { if (last === "MIN") return 0; if (last === "MAX") return 255; }
-        if (parent === "u16") { if (last === "MIN") return 0; if (last === "MAX") return 65535; }
-        if (parent === "u32") { if (last === "MIN") return 0; if (last === "MAX") return 4294967295; }
-        if (parent === "u64" || parent === "usize") { if (last === "MIN") return 0; if (last === "MAX") return 9007199254740991; }
-        if (parent === "f64" || parent === "f32") {
-            if (last === "INFINITY") return Infinity;
-            if (last === "NEG_INFINITY") return -Infinity;
-            if (last === "NAN") return NaN;
-            if (last === "EPSILON") return Number.EPSILON;
-            if (last === "MAX") return Number.MAX_VALUE;
-            if (last === "MIN") return -Number.MAX_VALUE;
+        if (rt.INTS[parent] || (last !== "RADIX" && (parent === "f64" || parent === "f32"))) {
+            const t = rt.INTS[parent], single = parent === "f32";
+            if (t) {
+                if (last === "MIN") return rt.canon(t.min);
+                if (last === "MAX") return rt.canon(t.max);
+                if (last === "BITS") return t.bits;
+            } else {
+                if (last === "INFINITY") return Infinity;
+                if (last === "NEG_INFINITY") return -Infinity;
+                if (last === "NAN") return NaN;
+                if (last === "EPSILON") return single ? Math.pow(2, -23) : Number.EPSILON;
+                if (last === "MAX") return single ? 3.4028234663852886e38 : Number.MAX_VALUE;
+                if (last === "MIN") return single ? -3.4028234663852886e38 : -Number.MAX_VALUE;
+                if (last === "MIN_POSITIVE") return Math.pow(2, single ? -126 : -1022);
+            }
+            // A method used as a function value, such as `.map(f64::sqrt)`.
+            return function () { return R.callAssoc(pathParts, Array.from(arguments)); };
         }
+        if (parent === "char" && last === "MAX") return R.mkChar(0x10FFFF);
+        if (parent === "char" && last === "REPLACEMENT_CHARACTER") return R.mkChar(0xFFFD);
         if (parent === "str") {
             if (last === "to_owned" || last === "to_string") return function (x) { return R.mkString(strVal(x)); };
             if (last === "trim") return function (x) { return strVal(x).trim(); };
@@ -2225,9 +3056,7 @@
         if (parent === "Option" && last === "Some") return Some;
         if (parent === "Result" && last === "Ok") return Ok;
         if (parent === "Result" && last === "Err") return Err;
-        if ((parent === "i64" || parent === "i32" || parent === "u64" || parent === "u32" || parent === "usize" || parent === "f64") && last === "from") {
-            return function (x) { return Number(deref(x)); };
-        }
+
         if (rt.resolveEcoConst) {
             const ecoC = rt.resolveEcoConst(pathParts);
             if (ecoC !== rt.ECO_MISS) return ecoC;
@@ -2241,6 +3070,10 @@
         if (c !== undefined) return c;
         const c2 = R.getConst(last);
         if (c2 !== undefined) return c2;
+        const m = rt.lookupUserMethod(parent, last);
+        if (m) return m;
+        // A lower-case name is a function used as a value.
+        if (parent && /^[a-z]/.test(last)) return function () { return R.callAssoc(pathParts, Array.from(arguments)); };
         return R.mkEnumUnit(parent || last, last, null);
     };
 })(__zipp_rs);

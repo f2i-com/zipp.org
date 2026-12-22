@@ -51,7 +51,11 @@ impl<'a> Lexer<'a> {
                     Span::new(self.pos as u32, self.pos as u32),
                 ));
             }
-            let tok = self.next_token()?;
+            let after_dot = matches!(tokens.last(), Some(t) if t.kind == TokenKind::Dot);
+            let tok = match self.peek() {
+                Some(b'0'..=b'9') if after_dot => self.lex_tuple_index()?,
+                _ => self.next_token()?,
+            };
             tokens.push(tok);
         }
         Ok(tokens)
@@ -224,6 +228,17 @@ impl<'a> Lexer<'a> {
         let text = &self.src[start..self.pos];
         let kind = keyword_from_str(text).unwrap_or_else(|| TokenKind::Ident(text.to_owned()));
         Token::new(kind, start as u32, self.pos as u32)
+    }
+
+    /// The digits after a `.`, so that `pair.0.1` is not read as the float `0.1`.
+    fn lex_tuple_index(&mut self) -> Result<Token, ParseError> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        let span = Span::new(start as u32, self.pos as u32);
+        let index = self.src[start..self.pos].parse().map_err(|_| ParseError::new("invalid tuple index", span))?;
+        Ok(Token::new(TokenKind::Int(index, IntSuffix::None), span.start, span.end))
     }
 
     fn lex_number(&mut self, start: usize) -> Result<Token, ParseError> {

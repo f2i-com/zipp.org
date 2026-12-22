@@ -116,7 +116,15 @@ pub(crate) fn can_compile(proto: &FuncProto, self_slot: Option<u32>) -> bool {
     if !proto.is_strict && code.iter().any(|instr| tier_a_reads_reg(instr, 0)) {
         return false;
     }
+    let exits = cold_exits(code);
+    let checks = redundant_checks(code, &exits);
     for (ip, instr) in code.iter().enumerate() {
+        if exits[ip] {
+            if !proto.is_strict && instr_uses(instr).contains(&0) {
+                return false;
+            }
+            continue;
+        }
         // The compiler normally guarantees every operand is inside the
         // function's register window and every branch names an instruction.
         // Keep that invariant at the unsafe native-code boundary too: a
@@ -146,6 +154,8 @@ pub(crate) fn can_compile(proto: &FuncProto, self_slot: Option<u32>) -> bool {
             | Instr::JumpIfNotLe { .. }
             | Instr::Return { .. }
             | Instr::ReturnUndefined => {}
+            // Only as the overflow check of an integer language.
+            Instr::Bitwise { .. } if checks.1[ip].is_some() => {}
             // The function's own value: a self-call's callee (checked at the
             // Call), or any other use of its name.
             Instr::LoadGlobal { idx, .. } if Some(*idx) == self_slot => {}
@@ -174,6 +184,96 @@ pub(crate) fn can_compile(proto: &FuncProto, self_slot: Option<u32>) -> bool {
     true
 }
 
+/// The instructions that leave to the interpreter. The Rust compiler puts rare
+/// paths after the last return of a function, such as the report of an overflow.
+/// Only a branch leads to them, so the first instruction there that is not a
+/// plain load or move is an exit, and so is the rest of its block, which native
+/// code never reaches. Code without such blocks ends in a return and has none.
+fn cold_exits(code: &[Instr]) -> Vec<bool> {
+    let mut exits = vec![false; code.len()];
+    let start = code
+        .iter()
+        .rposition(|i| matches!(i, Instr::Return { .. } | Instr::ReturnUndefined))
+        .map_or(code.len(), |ip| ip + 1);
+    let heads: Vec<u32> = match start < code.len() {
+        true => code.iter().filter_map(bytecode_control_target).collect(),
+        false => return exits,
+    };
+    for ip in start..code.len() {
+        let simple = matches!(code[ip], Instr::LoadInt { .. } | Instr::Move { .. } | Instr::Jump { .. });
+        exits[ip] = !simple || ip > start && exits[ip - 1] && !heads.contains(&(ip as u32));
+    }
+    exits
+}
+
+/// Checks that the native code of an arithmetic instruction has already done:
+/// it leaves on a result outside of int32, so the result is in range and
+/// `x | 0` is `x`. Yields the instructions to skip, and those that become a
+/// plain move of the register.
+fn redundant_checks(code: &[Instr], exits: &[bool]) -> (Vec<bool>, Vec<Option<(u16, u16)>>) {
+    let mut skip = vec![false; code.len()];
+    let mut moves = vec![None; code.len()];
+    let mut entered = vec![false; code.len() + 1];
+    for i in code {
+        if let Some(t) = bytecode_control_target(i) {
+            if let Some(e) = entered.get_mut(t as usize) {
+                *e = true;
+            }
+        }
+    }
+    let unused = |reg: u16, def: usize, by: usize| !reg_value_is_observable_after_def(code, reg, def, &[by]);
+    for ip in 0..code.len() {
+        let Instr::LoadInt { dst: c, val } = code[ip] else { continue };
+        // The interpreter makes a check that native code leaves at.
+        if exits.get(ip + 1) != Some(&false) {
+            continue;
+        }
+        match code.get(ip + 1) {
+            // `x >= i32::MIN`, `x <= i32::MAX`
+            Some(&Instr::JumpIfNotLe { a, b, .. }) if !entered[ip + 1] => {
+                let x = match val {
+                    i32::MIN if a == c && b != c => b,
+                    i32::MAX if b == c && a != c => a,
+                    _ => continue,
+                };
+                if arg_is_known_int(code, exits, ip, x) && unused(c, ip, ip + 1) {
+                    skip[ip] = true;
+                    skip[ip + 1] = true;
+                }
+            }
+            // `t = x | 0; if t != x { .. }`
+            Some(&Instr::Bitwise {
+                dst: t,
+                a: x,
+                b,
+                op: crate::bytecode::BitwiseOp::Or,
+            }) if val == 0 && b == c && x != c && t != c && t != x => {
+                let (Some(&Instr::Eq { dst: e, a, b }), Some(&Instr::JumpIfFalse { cond, .. })) =
+                    (code.get(ip + 2), code.get(ip + 3))
+                else {
+                    continue;
+                };
+                let same = (a, b) == (t, x) || (a, b) == (x, t);
+                if same
+                    && cond == e
+                    && ![t, x, c].contains(&e)
+                    && !entered[ip + 1..=ip + 3].contains(&true)
+                    && arg_is_known_int(code, exits, ip, x)
+                    && unused(c, ip, ip + 1)
+                    && unused(e, ip + 2, ip + 3)
+                {
+                    skip[ip] = true;
+                    moves[ip + 1] = Some((t, x));
+                    skip[ip + 2] = true;
+                    skip[ip + 3] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (skip, moves)
+}
+
 /// Validate every operand used by Tier A before it becomes a native memory
 /// displacement or label-table index. This duplicates the compiler's ordinary
 /// FuncProto invariant deliberately: code generation is the last safe place to
@@ -190,6 +290,7 @@ fn tier_a_operands_in_bounds(instr: &Instr, reg_count: u16, code_len: usize) -> 
         | Instr::Sub { dst, a, b }
         | Instr::Mul { dst, a, b }
         | Instr::Mod { dst, a, b }
+        | Instr::Bitwise { dst, a, b, .. }
         | Instr::Lt { dst, a, b }
         | Instr::Le { dst, a, b }
         | Instr::Gt { dst, a, b }
@@ -226,6 +327,7 @@ fn tier_a_reads_reg(instr: &Instr, reg: u16) -> bool {
         | Instr::Sub { a, b, .. }
         | Instr::Mul { a, b, .. }
         | Instr::Mod { a, b, .. }
+        | Instr::Bitwise { a, b, .. }
         | Instr::Lt { a, b, .. }
         | Instr::Le { a, b, .. }
         | Instr::Gt { a, b, .. }
@@ -275,7 +377,7 @@ pub(crate) fn is_self_call(code: &[Instr], ip: usize, callee: u16, self_slot: Op
 /// let control reach `ip` bypassing the writer (possibly with a non-int value).
 /// Conservative: returns false on any doubt. Lets the base-case-inline decision
 /// skip a redundant int guard on `fib`'s `n-1` / `n-2` arguments.
-pub(crate) fn arg_is_known_int(code: &[Instr], ip: usize, reg: u16) -> bool {
+fn arg_is_known_int(code: &[Instr], exits: &[bool], ip: usize, reg: u16) -> bool {
     let mut writer = None;
     for j in (0..ip).rev() {
         if let Some(w) = writes_reg(&code[j]) {
@@ -303,7 +405,10 @@ pub(crate) fn arg_is_known_int(code: &[Instr], ip: usize, reg: u16) -> bool {
     }
     // No branch may jump into (w, ip]: such an edge could reach `ip` without
     // executing the writer at `w`.
-    for instr in code {
+    for (instr, exit) in code.iter().zip(exits) {
+        if *exit {
+            continue;
+        }
         let target = match *instr {
             Instr::Jump { target }
             | Instr::JumpIfFalse { target, .. }
@@ -648,7 +753,9 @@ pub(crate) fn compile_proto(
     {
         return None;
     }
-    let elided = elided_self_callees(&proto.code, self_slot)?;
+    let exits = cold_exits(&proto.code);
+    let (skip, moves) = redundant_checks(&proto.code, &exits);
+    let elided = elided_self_callees(&proto.code, self_slot, &exits, &skip)?;
     // If the callee (== self for our self-calls) returns its argument unchanged
     // for small inputs (`fib`: `n<2 ? n`), inline that base case at each call
     // site so leaf invocations skip the call + prologue/epilogue entirely.
@@ -671,7 +778,7 @@ pub(crate) fn compile_proto(
     // loop — `can_compile` whitelists every branch with no direction
     // restriction — so without this a JIT'd function is an unbounded native
     // path. Charges land out of line, next to the epilogue.
-    let blocks = crate::codegen::meter::block_map(meter, &proto.code, 0, n - 1);
+    let blocks = crate::codegen::meter::block_map_split(meter, &proto.code, 0, n - 1, &exits);
     let mut meter_stubs: Vec<(dynasmrt::DynamicLabel, Resume)> = Vec::new();
     // Whether any `emit_self_call` ran, or the self-Value was stored — i.e. whether
     // this body baked in "the global `self_slot` still holds me". Recorded on the `JitFn` so `try_run_jit` re-checks.
@@ -701,12 +808,27 @@ pub(crate) fn compile_proto(
         // (which would resume the interpreter at the wrong ip: a silent bug).
         let bail = ops.new_dynamic_label();
         let at = Resume { ip, elided: &elided, self_val_bits };
+        if exits[ip] {
+            emit_resume(&mut ops, at);
+            dynasm!(ops ; jmp => epilogue);
+            continue;
+        }
         if let Some((m, bl)) = blocks.as_ref() {
             if let Some(&len) = bl.get(&ip) {
                 let stub = ops.new_dynamic_label();
                 crate::codegen::meter::emit_charge(&mut ops, m, len, stub);
                 meter_stubs.push((stub, at));
             }
+        }
+        if skip[ip] {
+            continue;
+        }
+        if let Some((dst, src)) = moves[ip] {
+            dynasm!(ops
+                ; mov rax, [rbx + dreg(src)]
+                ; mov [rbx + dreg(dst)], rax
+            );
+            continue;
         }
         match *instr {
             Instr::LoadInt { dst, val } => {
@@ -817,7 +939,7 @@ pub(crate) fn compile_proto(
                         // Non-int arg → real call (which guards + bails correctly).
                         // Skip the guard when the arg provably came from an
                         // int-producing op (`fib`'s `n-1`/`n-2` from AddInt).
-                        if !arg_is_known_int(&proto.code, ip, arg_base) {
+                        if !arg_is_known_int(&proto.code, &exits, ip, arg_base) {
                             guard_int(&mut ops, arg_base, do_call);
                         }
                         dynasm!(ops
@@ -964,11 +1086,13 @@ pub(crate) fn dreg(r: u16) -> i32 {
 
 /// A callee load (`LoadGlobal(self_slot)`) Tier A emits no code for: between
 /// `load_ip` and the self-call at `call_ip`, register `reg` still holds what it
-/// held before.
+/// held before. So it does in `cold`, the instructions of the rare paths
+/// (`cold_exits`) that the code between the two branches to.
 struct ElidedCallee {
     load_ip: usize,
     call_ip: usize,
     reg: u16,
+    cold: Vec<usize>,
 }
 
 /// An instruction the interpreter resumes at: it reads the callee registers of
@@ -982,29 +1106,61 @@ pub(crate) struct Resume<'a> {
 
 /// The callee loads that need no code: read by their self-call and by nothing
 /// else. `None` when a self-call can be reached without passing its load, so
-/// its callee register need not hold this function at all.
-fn elided_self_callees(code: &[Instr], self_slot: Option<u32>) -> Option<Vec<ElidedCallee>> {
+/// its callee register need not hold this function at all. `exits` and `skip`
+/// are the instructions that native code leaves at and leaves out.
+fn elided_self_callees(
+    code: &[Instr],
+    self_slot: Option<u32>,
+    exits: &[bool],
+    skip: &[bool],
+) -> Option<Vec<ElidedCallee>> {
+    // Each branch and its target, with the part of a rare path that it runs:
+    // plain loads and moves, up to the exit.
+    let branches: Vec<_> = code
+        .iter()
+        .enumerate()
+        .filter(|&(ip, _)| !exits[ip] && !skip[ip])
+        .filter_map(|(ip, instr)| {
+            let to = bytecode_control_target(instr)? as usize;
+            let plain = |i: &Instr| matches!(i, Instr::LoadInt { .. } | Instr::Move { .. });
+            let end = (to..code.len()).find(|&j| exits[j] || !plain(&code[j]));
+            Some((ip, to, end.filter(|&j| exits[j]).map(|j| to..j + 1)))
+        })
+        .collect();
     let mut elided = Vec::new();
     for (call_ip, instr) in code.iter().enumerate() {
         let Instr::Call { callee: reg, arg_base, argc, .. } = *instr else {
             continue;
         };
+        if exits[call_ip] {
+            continue;
+        }
         let load_ip = (0..call_ip).rev().find(|&j| writes_reg(&code[j]) == Some(reg))?;
         if !matches!(code[load_ip], Instr::LoadGlobal { idx, .. } if Some(idx) == self_slot) {
             return None;
         }
-        // The arguments' code is entered at its top and left at the call.
+        // The arguments' code is entered at its top and left at the call, or
+        // for a rare path that no other code shares.
         let inside = |ip: usize| ip > load_ip && ip <= call_ip;
-        for (ip, instr) in code.iter().enumerate() {
-            if let Some(target) = bytecode_control_target(instr) {
-                if inside(target as usize) != (inside(ip) && ip != call_ip) {
-                    return None;
-                }
+        let mut cold = Vec::new();
+        for (ip, to, path) in &branches {
+            let own = inside(*ip) && *ip != call_ip;
+            match path {
+                Some(path) if own => cold.extend(path.clone()),
+                Some(_) => {}
+                None if inside(*to) != own => return None,
+                None => {}
             }
+        }
+        let shared = branches.iter().any(|(ip, _, path)| {
+            !(inside(*ip) && *ip != call_ip) && path.as_ref().is_some_and(|p| p.clone().any(|j| cold.contains(&j)))
+        });
+        if shared || cold.iter().any(|&j| !exits[j] && writes_reg(&code[j]) == Some(reg)) {
+            return None;
         }
         let is_arg = reg >= arg_base && (reg as u32) < arg_base as u32 + argc as u32;
         if !is_arg && !reg_value_is_observable_after_def(code, reg, load_ip, &[call_ip]) {
-            elided.push(ElidedCallee { load_ip, call_ip, reg });
+            elided.push(ElidedCallee { load_ip, call_ip, reg, cold });
         }
     }
     Some(elided)
@@ -1015,7 +1171,8 @@ fn elided_self_callees(code: &[Instr], self_slot: Option<u32>) -> Option<Vec<Eli
 fn emit_resume(ops: &mut crate::codegen::X64Asm, at: Resume) {
     // `f(f(n) + 1)`: the outer callee's load is behind, its call ahead.
     let mut loaded = false;
-    for e in at.elided.iter().filter(|e| e.load_ip < at.ip && at.ip < e.call_ip) {
+    let due = |e: &&ElidedCallee| e.load_ip < at.ip && at.ip < e.call_ip || e.cold.contains(&at.ip);
+    for e in at.elided.iter().filter(due) {
         if !loaded {
             dynasm!(ops ; mov rax, QWORD at.self_val_bits as i64);
             loaded = true;
@@ -1326,6 +1483,72 @@ mod control_target_tests {
             _ => unreachable!(),
         };
         assert!(!can_compile(&proto, proto.name_global));
+    }
+
+    /// `if n <= 0 { return n } return f(n + n)` in a language that reports an
+    /// overflow of the argument after the last return.
+    fn checked_argument() -> Vec<Instr> {
+        use crate::bytecode::BitwiseOp;
+        vec![
+            Instr::LoadInt { dst: 2, val: 0 },
+            Instr::JumpIfNotLe { a: 1, b: 2, target: 3 },
+            Instr::Return { src: 1 },
+            Instr::LoadGlobal { dst: 3, idx: 0 },
+            Instr::Add { dst: 5, a: 1, b: 1 },
+            Instr::LoadInt { dst: 6, val: 0 },
+            Instr::Bitwise { dst: 4, a: 5, b: 6, op: BitwiseOp::Or },
+            Instr::Eq { dst: 7, a: 4, b: 5 },
+            Instr::JumpIfFalse { cond: 7, target: 12 },
+            Instr::LoadInt { dst: 8, val: 9 },
+            Instr::Call { dst: 3, callee: 3, arg_base: 4, argc: 1 },
+            Instr::Return { src: 3 },
+            // The rare path.
+            Instr::LoadInt { dst: 9, val: 1 },
+            Instr::LoadGlobal { dst: 10, idx: 1 },
+            Instr::Call { dst: 10, callee: 10, arg_base: 9, argc: 1 },
+            Instr::Move { dst: 4, src: 10 },
+            Instr::Jump { target: 9 },
+        ]
+    }
+
+    #[test]
+    fn a_rare_path_leaves_at_its_first_real_instruction() {
+        let code = checked_argument();
+        let exits = cold_exits(&code);
+        let at: Vec<usize> = (0..code.len()).filter(|&ip| exits[ip]).collect();
+        assert_eq!(at, [13, 14, 15, 16]);
+        let (skip, moves) = redundant_checks(&code, &exits);
+        let at: Vec<usize> = (0..code.len()).filter(|&ip| skip[ip]).collect();
+        assert_eq!(at, [5, 7, 8]);
+        assert_eq!(moves[6], Some((4, 5)));
+    }
+
+    #[test]
+    fn a_rare_path_of_an_argument_restores_the_callee() {
+        let mut code = checked_argument();
+        // An argument whose check native code has to make.
+        code[4] = Instr::Move { dst: 5, src: 1 };
+        code[6] = Instr::Move { dst: 4, src: 5 };
+        let exits = cold_exits(&code);
+        let (skip, _) = redundant_checks(&code, &exits);
+        let elided = elided_self_callees(&code, Some(0), &exits, &skip).expect("a call to itself");
+        assert_eq!(elided.len(), 1);
+        assert_eq!((elided[0].load_ip, elided[0].call_ip, elided[0].reg), (3, 10, 3));
+        assert_eq!(elided[0].cold, [12, 13]);
+        // The same path from outside of the argument, where the register can
+        // hold anything.
+        code[1] = Instr::JumpIfNotLe { a: 1, b: 2, target: 12 };
+        assert!(elided_self_callees(&code, Some(0), &exits, &skip).is_none());
+    }
+
+    #[test]
+    fn a_check_on_a_rare_path_stays_with_the_interpreter() {
+        let mut code = checked_argument();
+        code[13] = Instr::LoadInt { dst: 10, val: i32::MIN };
+        code[14] = Instr::JumpIfNotLe { a: 10, b: 9, target: 9 };
+        let exits = cold_exits(&code);
+        let (skip, _) = redundant_checks(&code, &exits);
+        assert!(exits[14] && !exits[13] && !skip[13]);
     }
 
     #[test]

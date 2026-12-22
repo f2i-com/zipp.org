@@ -4,15 +4,20 @@
 //!   reg 0: `this` (unused for plain `fn` / methods; closure capture env array for capturing closures)
 //!   reg 1..=N: positional parameters directly in registers (enables direct `Instr::Call` and native x86-64 JIT!)
 
+use super::drops::Drops;
+use super::facts::{Facts, Mutated, Step};
+use super::infer::{infer_fn, infer_value, BodyTypes, Cx};
+use super::num::Cold;
 use super::scope::{
-    analyze_fn, extract_axum_params, extract_derives, extract_result_err_type,
-    extract_return_ok_desc, extract_serde_container, extract_serde_field, has_attr,
-    item_cfg_enabled, mangle, qualify, type_base_name, type_path_str, CrateSymbols,
-    FnAnalysis, NumKind,
+    extract_axum_params, extract_derives, extract_result_err_type, extract_return_ok_desc,
+    has_attr, item_cfg_enabled, mangle, qualify, serde_settings,
+    type_base_name, type_path_str, CrateSymbols,
 };
+use super::types::{for_each_block_item, for_each_body, FnDef, Len, Shape, SelfKind, Ty, TyScope, TypeTable};
+use super::visit::{walk_expr, MacroTable};
 use crate::bytecode::{FuncProto, Instr, Program, Reg};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use zipp_rsparse::ast::*;
 
@@ -56,17 +61,301 @@ impl<'a> FileCtx<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct LocalVar {
     pub reg: Reg,
     pub boxed: bool,
-    pub num_kind: NumKind,
+    pub ty: Ty,
+    /// Values an integer variable can have, when that is known.
+    pub range: Option<(i128, i128)>,
+    /// A function item of a block, by its index in `TypeTable::fns`.
+    pub fid: Option<usize>,
+    /// The variable is `&mut items[key]`, given by the two registers, and only
+    /// used as `*x`. It has no value of its own.
+    pub elem: Option<(Reg, Reg)>,
 }
 
-enum FnBinding {
-    Global(u32),
-    Block,
-    Method(Option<String>),
+impl LocalVar {
+    pub fn plain(reg: Reg, ty: Ty) -> Self {
+        Self {
+            reg,
+            boxed: false,
+            ty,
+            range: None,
+            fid: None,
+            elem: None,
+        }
+    }
+}
+
+/// Versions of a function for different type arguments. Past this number,
+/// calls use the version that works for any type.
+const MAX_INSTANCES: usize = 4000;
+
+/// What all functions of a program share.
+pub(super) struct Unit<'a> {
+    pub program: &'a RefCell<Program>,
+    pub rt_slot: u32,
+    pub syms: &'a CrateSymbols,
+    pub file: &'a FileCtx<'a>,
+    pub table: &'a TypeTable<'a>,
+    pub macros: &'a MacroTable,
+    pub mutated: Mutated,
+    /// Global slot of `Math`, or the number that has it looked up by name.
+    pub math: Reg,
+    /// Global slot by function and type arguments. No arguments stand for the
+    /// function as written, which dynamic calls use too.
+    slots: RefCell<HashMap<(usize, Rc<[Ty]>), u32>>,
+    queue: RefCell<VecDeque<(usize, Rc<[Ty]>, u32)>>,
+    /// Shared values, such as enum variants without data, by their text.
+    shared: RefCell<HashMap<String, u32>>,
+    inferred: RefCell<HashMap<usize, FnTypes>>,
+    /// Object literals made in one step so far.
+    pub plans: std::cell::Cell<usize>,
+}
+
+type FnTypes = Rc<(Rc<BodyTypes>, Vec<Ty>, Ty)>;
+
+impl<'a> Unit<'a> {
+    pub fn new(
+        program: &'a RefCell<Program>,
+        rt_slot: u32,
+        syms: &'a CrateSymbols,
+        file: &'a FileCtx<'a>,
+        table: &'a TypeTable<'a>,
+        macros: &'a MacroTable,
+    ) -> Self {
+        let bare = crate::bytecode::BARE_MATH_BY_NAME;
+        let math = program
+            .borrow()
+            .global_names
+            .iter()
+            .position(|name| name == "Math")
+            .and_then(|i| Reg::try_from(i).ok())
+            .filter(|&i| i < bare)
+            .unwrap_or(bare);
+        let mut u = Self {
+            program,
+            rt_slot,
+            syms,
+            file,
+            table,
+            macros,
+            mutated: Mutated::default(),
+            math,
+            slots: RefCell::default(),
+            queue: RefCell::default(),
+            shared: RefCell::default(),
+            inferred: RefCell::default(),
+            plans: std::cell::Cell::default(),
+        };
+        let mut mutated = Mutated::default();
+        for (fid, def) in table.fns.iter().enumerate() {
+            if let Some(body) = &def.item.body {
+                let t = u.infer(fid, &[]);
+                mutated.scan(table, &t.0, body, macros);
+            }
+        }
+        u.mutated = mutated;
+        u
+    }
+
+    pub fn cx(&self) -> Cx<'_, 'a> {
+        Cx {
+            table: self.table,
+            syms: self.syms,
+            macros: self.macros,
+            source: self.file.source,
+            is_test: self.file.is_test_mode,
+        }
+    }
+
+    fn infer(&self, fid: usize, env: &[Ty]) -> FnTypes {
+        if !env.is_empty() {
+            let (types, params, ret) = infer_fn(self.cx(), fid, env);
+            return Rc::new((Rc::new(types), params, ret));
+        }
+        if let Some(t) = self.inferred.borrow().get(&fid) {
+            return t.clone();
+        }
+        let (types, params, ret) = infer_fn(self.cx(), fid, env);
+        let t = Rc::new((Rc::new(types), params, ret));
+        self.inferred.borrow_mut().insert(fid, t.clone());
+        t
+    }
+
+    pub fn new_global(&self, name: String) -> u32 {
+        let mut p = self.program.borrow_mut();
+        let idx = p.global_names.len() as u32;
+        p.global_names.push(name);
+        p.global_count = p.global_count.max(idx + 1);
+        idx
+    }
+
+    /// Global slot of a function for these type arguments. The function is
+    /// compiled later if this is the first use.
+    pub fn slot(&self, fid: usize, env: Rc<[Ty]>) -> R<u32> {
+        let def = &self.table.fns[fid];
+        let mut env = env;
+        if env.iter().any(Ty::is_open) || self.slots.borrow().len() > MAX_INSTANCES {
+            env = Rc::from([]);
+        }
+        let key = (fid, env.clone());
+        if let Some(&slot) = self.slots.borrow().get(&key) {
+            return Ok(slot);
+        }
+        let qname = qualify(&def.module, &def.item.name);
+        let named = def.impl_id.is_none()
+            && def.trait_id.is_none()
+            && env.is_empty()
+            && self.table.fn_by_name.get(&qname) == Some(&fid);
+        let slot = match self.syms.fn_globals.get(&qname).filter(|_| named) {
+            Some(&slot) => slot,
+            None => self.new_global(format!("__rs_fn_{}_{}", mangle(&qname), self.slots.borrow().len())),
+        };
+        self.slots.borrow_mut().insert(key, slot);
+        self.queue.borrow_mut().push_back((fid, env, slot));
+        Ok(slot)
+    }
+
+    pub fn push_func(&self, proto: FuncProto) -> R<u32> {
+        let mut p = self.program.borrow_mut();
+        if p.functions.len() >= MAX_FUNCTIONS {
+            return Err("Rust: function count limit exceeded".into());
+        }
+        let id = p.functions.len() as u32;
+        p.functions.push(proto);
+        Ok(id)
+    }
+
+    /// Compile every function that has been asked for, and those they call.
+    fn drain(&'a self) -> R<Vec<(u32, u32)>> {
+        let mut done = Vec::new();
+        loop {
+            let next = self.queue.borrow_mut().pop_front();
+            let Some((fid, env, slot)) = next else {
+                return Ok(done);
+            };
+            done.push((slot, self.compile_fn(fid, &env, slot)?));
+        }
+    }
+
+    fn compile_fn(&'a self, fid: usize, env: &[Ty], slot: u32) -> R<u32> {
+        let def = &self.table.fns[fid];
+        let f = def.item;
+        let body = f.body.as_ref().ok_or("function has no body")?;
+        let types = self.infer(fid, env);
+        let (types, params, ret) = (&types.0, &types.1, &types.2);
+        let owner = def.self_ty.as_ref().map(|t| self.type_name(t)).or_else(|| def.trait_id.as_ref().map(|t| t.to_string()));
+        let proto_name = match &owner {
+            Some(o) => format!("__rs_fn_{}_{}", mangle(o), f.name),
+            None => format!("__rs_fn_{}", mangle(&qualify(&def.module, &f.name))),
+        };
+        let param_count = u16::try_from(f.params.len()).map_err(|_| "Rust: too many parameters")?;
+        let scope = TyScope {
+            module: def.module.clone(),
+            generics: def.generics.clone(),
+            self_ty: def.self_ty.clone(),
+            assoc: def.impl_id.map_or_else(HashMap::new, |i| self.table.impls[i].assoc.clone()),
+            uses: Rc::default(),
+        };
+        let mut e = RsEmitter::new(self, &proto_name, param_count, f.is_async, scope)?;
+        e.self_type = def.self_ty.as_ref().filter(|_| def.impl_id.is_some()).map(|t| self.type_name(t));
+        e.env = Rc::new(def.generics.iter().cloned().zip(env.iter().cloned()).collect());
+        e.types = types.clone();
+        e.facts = Rc::new(Facts::of_block(body, types, self.table, self.macros, self.syms));
+        e.proto.name_global = Some(slot);
+        e.ret = match ret {
+            Ty::Std(n, a) if f.is_async && &**n == "Future" => a[0].clone(),
+            t => t.clone(),
+        };
+        e.ret_err_type = self.error_name(&e.ret, f.ret_type.as_ref());
+        if !def.around.is_empty() {
+            e.declare_around(&def.around, body)?;
+        }
+        for (i, (param, ty)) in f.params.iter().zip(params).enumerate() {
+            e.bind_param(&param.pat, (1 + i) as Reg, ty)?;
+        }
+        let hint = extract_return_ok_desc(f.ret_type.as_ref());
+        let got = e.emit_block_with_hint(body, hint.as_deref())?;
+        let from = e.block_ty(body);
+        let to = e.ret.clone();
+        let got = e.coerce(got, &from, &to)?;
+        e.leave(0)?;
+        e.emit(Instr::Return { src: got })?;
+        self.push_func(e.finish()?)
+    }
+
+    /// The name the runtime knows a type by.
+    /// What `?` converts an error to in a function that returns `ret`.
+    pub fn error_name(&self, ret: &Ty, written: Option<&Type>) -> Option<String> {
+        let own = match ret {
+            Ty::Std(n, a) if &**n == "Result" => a.get(1).filter(|t| !t.is_open()),
+            _ => None,
+        };
+        match own {
+            Some(Ty::User(..)) => own.map(|t| self.type_name(t)),
+            Some(Ty::Std(n, _)) if &**n == "anyhow::Error" => Some(n.to_string()),
+            _ => extract_result_err_type(written).or_else(|| own.map(|t| self.type_name(t))),
+        }
+    }
+
+    pub fn type_name(&self, t: &Ty) -> String {
+        match t.peel() {
+            Ty::User(id, _) => self.table.user(*id).name.clone(),
+            Ty::Array(..) | Ty::Slice(_) => "Vec".to_owned(),
+            Ty::Tuple(a) if a.is_empty() => "()".to_owned(),
+            Ty::Tuple(_) => "tuple".to_owned(),
+            Ty::Fn(..) => "fn".to_owned(),
+            Ty::Std(n, _) => n.to_string(),
+            t => self.table.desc(t),
+        }
+    }
+
+    /// Compile the crate. The entry function defines all functions, then
+    /// registers types and methods and computes constants.
+    pub fn compile_crate(&'a self, items: &'a [Item]) -> R<FuncProto> {
+        let scope = TyScope::default();
+        let mut init = RsEmitter::new(self, "__rs_init", 0, false, scope.clone())?;
+        if self.table.track_guards {
+            init.helper("trackGuards", &[])?;
+        }
+        init.register(items)?;
+        init.emit_consts()?;
+        let ret = init.undefined()?;
+        init.emit(Instr::Return { src: ret })?;
+        let init = init.finish()?;
+        let fns = self.drain()?;
+        let init = self.push_func(init)?;
+        let mut entry = RsEmitter::new(self, "__zipp_rs_entry", 0, false, scope)?;
+        for (name, slot) in self.shared.borrow().iter() {
+            let mark = entry.mark();
+            let r = entry.emit_shared(name)?;
+            entry.emit(Instr::StoreGlobal { idx: *slot, src: r })?;
+            entry.release(mark);
+        }
+        for (slot, func_id) in fns {
+            let mark = entry.mark();
+            let dst = entry.alloc()?;
+            entry.emit(Instr::MakeFunc { dst, func_id })?;
+            entry.emit(Instr::StoreGlobal { idx: slot, src: dst })?;
+            entry.release(mark);
+        }
+        let f = entry.alloc()?;
+        entry.emit(Instr::MakeFunc { dst: f, func_id: init })?;
+        let ret = entry.call_raw(f, &[])?;
+        entry.emit(Instr::Return { src: ret })?;
+        entry.finish()
+    }
+}
+
+/// A constant or static that has to be computed before `main` runs.
+struct ConstDef<'a> {
+    key: String,
+    slot: Option<u32>,
+    scope: TyScope,
+    ty: Ty,
+    value: &'a Expr,
 }
 
 pub(super) struct LoopCtx {
@@ -74,16 +363,24 @@ pub(super) struct LoopCtx {
     pub result_reg: Option<Reg>,
     pub breaks: Vec<usize>,
     pub continues: Vec<usize>,
+    /// Number of frames outside the body, see `frame_depth`.
+    pub depth: usize,
 }
 
 pub(super) struct RsEmitter<'a> {
+    pub u: &'a Unit<'a>,
     pub proto: FuncProto,
-    pub rt_slot: u32,
-    pub program: &'a RefCell<Program>,
     pub syms: &'a CrateSymbols,
     pub file: &'a FileCtx<'a>,
-    pub mod_prefix: String,
+    /// Module and generic names for types written in this body.
+    pub scope: TyScope,
     pub self_type: Option<String>,
+    /// Type arguments this version of the function is compiled for.
+    pub env: Rc<Vec<(Rc<str>, Ty)>>,
+    pub types: Rc<BodyTypes>,
+    pub facts: Rc<Facts>,
+    /// Type that `return` and the body have to produce.
+    pub ret: Ty,
     /// Error type name `E` of the enclosing function if it returns `Result<_, E>` (for `?` `From` conversion).
     pub ret_err_type: Option<String>,
 
@@ -95,15 +392,18 @@ pub(super) struct RsEmitter<'a> {
 
     /// Lexical scopes (innermost last), supporting Rust variable shadowing.
     pub scopes: Vec<HashMap<String, LocalVar>>,
-    /// Variable names in THIS function that should be stored in a `{ __rs: 6, v }` ref cell.
-    pub boxed_vars: HashSet<String>,
     /// Enclosing loops for `break` / `continue` (labeled & unlabeled, `break val`).
     pub loops: Vec<LoopCtx>,
     /// Local `use` aliases declared inside blocks.
-    pub local_uses: HashMap<String, Vec<String>>,
-    /// Lexically visible function items. Nested functions can refer to these
-    /// definitions without capturing the enclosing function's registers.
-    pub block_fns: Rc<HashMap<String, u32>>,
+    /// Rare paths to place after the body.
+    pub cold: Vec<Cold>,
+    /// What a `match` in progress has read of its value: the enum object and
+    /// its variant name, or the code point of a `char`.
+    pub tags: HashMap<Reg, (Reg, Reg)>,
+    /// Elements of a matched tuple that is not made as an object.
+    pub split: HashMap<Reg, Vec<Reg>>,
+    consts: Vec<ConstDef<'a>>,
+    pub drops: Drops,
 
     string_ids: HashMap<String, u32>,
     string_consts: HashMap<u32, u32>,
@@ -111,19 +411,7 @@ pub(super) struct RsEmitter<'a> {
 }
 
 impl<'a> RsEmitter<'a> {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        name: &str,
-        param_count: u16,
-        is_async: bool,
-        rt_slot: u32,
-        program: &'a RefCell<Program>,
-        syms: &'a CrateSymbols,
-        file: &'a FileCtx<'a>,
-        mod_prefix: String,
-        self_type: Option<String>,
-        boxed_vars: HashSet<String>,
-    ) -> R<Self> {
+    pub fn new(u: &'a Unit<'a>, name: &str, param_count: u16, is_async: bool, scope: TyScope) -> R<Self> {
         let mut proto = crate::compile::placeholder(name);
         proto.is_strict = true;
         proto.non_constructable = true;
@@ -134,22 +422,27 @@ impl<'a> RsEmitter<'a> {
 
         let start_reg = 1 + param_count as usize;
         let mut e = Self {
+            u,
             proto,
-            rt_slot,
-            program,
-            syms,
-            file,
-            mod_prefix,
-            self_type,
+            syms: u.syms,
+            file: u.file,
+            scope,
+            self_type: None,
+            env: Rc::default(),
+            types: Rc::default(),
+            facts: Rc::default(),
+            ret: Ty::Unknown,
             ret_err_type: None,
             next: start_reg,
             high: start_reg,
             r_rt: 0,
             scopes: vec![HashMap::new()],
-            boxed_vars,
             loops: Vec::new(),
-            local_uses: HashMap::new(),
-            block_fns: Rc::default(),
+            cold: Vec::new(),
+            tags: HashMap::new(),
+            split: HashMap::new(),
+            consts: Vec::new(),
+            drops: Drops::default(),
             string_ids: HashMap::new(),
             string_consts: HashMap::new(),
             float_consts: HashMap::new(),
@@ -158,20 +451,39 @@ impl<'a> RsEmitter<'a> {
         let r_rt = e.alloc()?;
         e.emit(Instr::LoadGlobal {
             dst: r_rt,
-            idx: rt_slot,
+            idx: u.rt_slot,
         })?;
         e.r_rt = r_rt;
+        e.start_drops();
         Ok(e)
     }
 
-    pub fn finish(mut self) -> FuncProto {
+    /// An emitter for a closure or async block of this function.
+    pub fn nested(&self, name: &str, param_count: u16, is_async: bool) -> R<Self> {
+        let mut sub = Self::new(self.u, name, param_count, is_async, self.scope.clone())?;
+        sub.self_type = self.self_type.clone();
+        sub.env = self.env.clone();
+        sub.types = self.types.clone();
+        sub.facts = self.facts.clone();
+        // Function items of the enclosing blocks need no capture.
+        for scope in &self.scopes {
+            for (name, lv) in scope {
+                if lv.fid.is_some() {
+                    sub.scopes[0].insert(name.clone(), lv.clone());
+                } else {
+                    sub.scopes[0].remove(name);
+                }
+            }
+        }
+        Ok(sub)
+    }
+
+    pub fn finish(mut self) -> R<FuncProto> {
+        self.emit_cold()?;
         // Pure functions need no runtime object. Keeping its global load would
         // also disqualify integer-only bodies from the native function JIT.
-        let code = &mut self.proto.code;
-        if !code
-            .iter()
-            .any(|i| matches!(i, Instr::GetProp { obj, .. } if *obj == self.r_rt))
-        {
+        if !self.uses_runtime() {
+            let code = &mut self.proto.code;
             code.remove(0);
             for instr in code {
                 if let Some(target) = Self::jump_target(instr) {
@@ -183,17 +495,16 @@ impl<'a> RsEmitter<'a> {
         self.proto.code.shrink_to_fit();
         self.proto.constants.shrink_to_fit();
         self.proto.string_constants.shrink_to_fit();
-        self.proto
+        Ok(self.proto)
+    }
+
+    pub(super) fn uses_runtime(&self) -> bool {
+        let rt = self.r_rt;
+        self.proto.code.iter().any(|i| matches!(i, Instr::GetProp { obj, .. } if *obj == rt))
     }
 
     pub fn push_func(&self, proto: FuncProto) -> R<u32> {
-        let mut p = self.program.borrow_mut();
-        if p.functions.len() >= MAX_FUNCTIONS {
-            return Err("Rust: function count limit exceeded".into());
-        }
-        let id = p.functions.len() as u32;
-        p.functions.push(proto);
-        Ok(id)
+        self.u.push_func(proto)
     }
 
     // ---- Register management ----
@@ -218,8 +529,14 @@ impl<'a> RsEmitter<'a> {
         self.next
     }
 
+    /// Free the registers from `mark` on. Those of values to drop stay.
     pub fn release(&mut self, mark: usize) {
-        self.next = mark;
+        self.next = mark.max(self.held());
+    }
+
+    /// First register that no code so far uses.
+    pub fn top(&self) -> usize {
+        self.high.max(self.next)
     }
 
     // ---- Instruction emission & jump patching ----
@@ -380,7 +697,7 @@ impl<'a> RsEmitter<'a> {
     // Call and NewArray read a consecutive register range without modifying it.
     // Reuse evaluated operands when they already form such a range. In
     // particular, a one-argument recursive call never needs another copy.
-    fn argument_base(&mut self, values: &[Reg]) -> R<Reg> {
+    pub fn argument_base(&mut self, values: &[Reg]) -> R<Reg> {
         let Some(&first) = values.first() else {
             return Ok(0);
         };
@@ -431,57 +748,72 @@ impl<'a> RsEmitter<'a> {
 
     pub fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.push_frame(false);
     }
 
-    pub fn pop_scope(&mut self) {
-        if self.scopes.len() > 1 {
-            self.scopes.pop();
-        }
+    /// Leave a scope and drop its variables.
+    pub fn pop_scope(&mut self) -> R<()> {
+        self.scopes.pop();
+        self.pop_frame()
     }
 
     pub fn lookup_local(&self, name: &str) -> Option<LocalVar> {
-        for sc in self.scopes.iter().rev() {
-            if let Some(&lv) = sc.get(name) {
-                return Some(lv);
-            }
-        }
-        None
+        self.scopes.iter().rev().find_map(|sc| sc.get(name)).cloned()
     }
 
-    pub fn bind_local(&mut self, name: &str, val_reg: Reg, num_kind: NumKind) -> R<Reg> {
-        let should_box = self.boxed_vars.contains(name);
-        let slot_reg = if should_box {
-            self.helper("mkRef", &[val_reg])?
+    /// Declare a variable with the value in `val`, which it takes over.
+    pub fn bind_local(&mut self, name: &str, val: Reg, ty: Ty, is_mut: bool, range: Option<(i128, i128)>) -> R<Reg> {
+        let boxed = self.facts.boxed.contains(name);
+        let reg = if boxed {
+            self.helper("mkRef", &[val])?
         } else {
             let r = self.alloc()?;
-            if r != val_reg {
-                self.emit(Instr::Move { dst: r, src: val_reg })?;
+            if r != val {
+                self.emit(Instr::Move { dst: r, src: val })?;
             }
             r
         };
-        self.scopes.last_mut().unwrap().insert(
-            name.to_owned(),
-            LocalVar {
-                reg: slot_reg,
-                boxed: should_box,
-                num_kind,
-            },
-        );
-        Ok(slot_reg)
+        self.own_var(reg, boxed, &ty);
+        let range = if boxed { None } else { self.var_range(name, &ty, is_mut, range) };
+        let lv = LocalVar {
+            boxed,
+            range,
+            ..LocalVar::plain(reg, ty)
+        };
+        self.declare(name, lv);
+        Ok(reg)
     }
 
-    pub fn bind_existing_cell(&mut self, name: &str, cell_reg: Reg, num_kind: NumKind) {
-        self.scopes.last_mut().unwrap().insert(
-            name.to_owned(),
-            LocalVar {
-                reg: cell_reg,
-                boxed: true,
-                num_kind,
-            },
-        );
+    /// Values of an integer variable over its life. A variable that starts
+    /// small and only takes small steps cannot get past 2^53 in any time a
+    /// program can run for.
+    fn var_range(&self, name: &str, ty: &Ty, is_mut: bool, init: Option<(i128, i128)>) -> Option<(i128, i128)> {
+        const REACH: i128 = 1 << 52;
+        let Ty::Int(t) = ty else { return None };
+        let (mut lo, mut hi) = init?;
+        let steps = self.facts.steps.get(name).map_or(&[][..], |s| &s[..]);
+        if !is_mut || steps.is_empty() {
+            return Some((lo, hi));
+        }
+        let (mut down, mut up) = (0, 0);
+        for s in steps {
+            match *s {
+                Step::By(k) if (0..=8).contains(&k) => up = REACH,
+                Step::By(k) if (-8..0).contains(&k) => down = REACH,
+                Step::Set(k) => {
+                    lo = lo.min(k);
+                    hi = hi.max(k);
+                }
+                _ => return None,
+            }
+        }
+        if lo.abs() > REACH || hi.abs() > REACH {
+            return None;
+        }
+        Some(((lo - down).max(t.min()), (hi + up).min(t.max())))
     }
 
-    pub fn load_local(&mut self, lv: LocalVar) -> R<Reg> {
+    pub fn load_local(&mut self, lv: &LocalVar) -> R<Reg> {
         if lv.boxed {
             self.prop(lv.reg, "v")
         } else {
@@ -494,7 +826,7 @@ impl<'a> RsEmitter<'a> {
         }
     }
 
-    pub fn store_local(&mut self, lv: LocalVar, val: Reg) -> R<()> {
+    pub fn store_local(&mut self, lv: &LocalVar, val: Reg) -> R<()> {
         if lv.boxed {
             self.set_prop(lv.reg, "v", val)
         } else {
@@ -506,6 +838,21 @@ impl<'a> RsEmitter<'a> {
         }
     }
 
+    /// Bind a parameter that arrives in `reg`.
+    pub fn bind_param(&mut self, pat: &Pat, reg: Reg, ty: &Ty) -> R<()> {
+        if let PatKind::Ident {
+            name, subpat: None, ..
+        } = &pat.kind
+        {
+            if !self.facts.boxed.contains(name) {
+                self.own_var(reg, false, ty);
+                self.declare(name, LocalVar::plain(reg, ty.clone()));
+                return Ok(());
+            }
+        }
+        self.bind_owned(pat, reg, ty)
+    }
+
     pub fn resolve_segments(&self, raw: &[String]) -> Vec<String> {
         if let Some(first) = raw.first() {
             if first == "Self" {
@@ -515,423 +862,354 @@ impl<'a> RsEmitter<'a> {
                     return out;
                 }
             }
-            if let Some(target) = self.local_uses.get(first) {
+            if let Some(target) = self.scope.uses.get(first) {
                 let mut out = target.clone();
                 out.extend_from_slice(&raw[1..]);
-                return out;
+                return self.syms.resolve_path(&self.scope.module, &out);
             }
         }
-        self.syms.resolve_path(&self.mod_prefix, raw)
+        self.syms.resolve_path(&self.scope.module, raw)
     }
 
-    // ---- Top-level / module item compilation ----
+    // ---- Types, methods and constants of the crate ----
 
-    pub fn emit_block_fns(&mut self, block: &Block) -> R<()> {
-        // Reserve every ID before compiling any body so sibling calls can
-        // point forward, including mutually recursive functions.
-        let mut functions = Vec::new();
-        let mut declared = HashSet::new();
-        for stmt in &block.stmts {
-            let StmtKind::Item(item) = &stmt.kind else {
-                continue;
-            };
-            let ItemKind::Fn(f) = &item.kind else {
-                continue;
-            };
-            if f.body.is_none()
-                || !item_cfg_enabled(&stmt.attrs, self.file.is_test_mode)
-                || !item_cfg_enabled(&item.attrs, self.file.is_test_mode)
-            {
-                continue;
+    /// Slot of an object that every use shares, such as an enum variant
+    /// without data.
+    pub fn shared(&mut self, text: String) -> R<Reg> {
+        let known = self.u.shared.borrow().get(&text).copied();
+        let slot = match known {
+            Some(s) => s,
+            None => {
+                let s = self.u.new_global(format!("__rs_value_{text}"));
+                self.u.shared.borrow_mut().insert(text, s);
+                s
             }
-            if !declared.insert(&f.name) {
-                return Err(format!("Rust: duplicate block function `{}`", f.name));
-            }
-            let name = qualify(&self.mod_prefix, &f.name);
-            let id = self.push_func(crate::compile::placeholder(""))?;
-            Rc::make_mut(&mut self.block_fns).insert(name, id);
-            functions.push(item.as_ref());
-        }
-        for item in functions {
-            self.emit_items(std::slice::from_ref(item))?;
-        }
-        Ok(())
+        };
+        let dst = self.alloc()?;
+        self.emit(Instr::LoadGlobal { dst, idx: slot })?;
+        Ok(dst)
     }
 
-    pub fn emit_items(&mut self, items: &[Item]) -> R<()> {
-        // Deferred `#[serde(default = "fn_name")]` bindings wired in Pass 2 after functions exist.
-        let mut deferred_serde_defaults: Vec<(String, String, u32)> = Vec::new();
-        // Pass 1: register struct & enum metadata, trait defaults, and compile all functions / impl methods
-        // so forward calls work regardless of declaration order!
+    /// Make the value that `shared` hands out: `Enum::Variant`, or a table
+    /// from the lines `key TAB text` after a `#`.
+    fn emit_shared(&mut self, text: &str) -> R<Reg> {
+        if let Some(table) = text.strip_prefix('#') {
+            let obj = self.new_js_obj()?;
+            for line in table.lines() {
+                let (k, v) = line.split_once('\t').unwrap_or((line, ""));
+                let v = self.string(v)?;
+                self.set_prop(obj, k, v)?;
+            }
+            return Ok(obj);
+        }
+        let (en, var) = text.rsplit_once("::").unwrap_or((text, ""));
+        if en == "Option" {
+            return self.prop(self.r_rt, "None");
+        }
+        let (en, var) = (self.string(en)?, self.string(var)?);
+        self.helper("mkEnumUnit", &[en, var])
+    }
+
+    /// Emit registrations for items, and for the items inside function bodies.
+    fn register(&mut self, items: &'a [Item]) -> R<()> {
         for item in items {
             if !item_cfg_enabled(&item.attrs, self.file.is_test_mode) {
                 continue;
             }
-            let derives = extract_derives(&item.attrs);
-            match &item.kind {
-                ItemKind::Struct(s) => {
-                    let sqname = qualify(&self.mod_prefix, &s.name);
-                    let sname = self.string(&sqname)?;
-                    let cmeta = extract_serde_container(&item.attrs);
-                    let serde_obj = self.new_js_obj()?;
-                    if let Some(ref ra) = cmeta.rename_all {
-                        let r = self.string(ra)?;
-                        self.set_prop(serde_obj, "rename_all", r)?;
-                    }
-                    let fields_meta_obj = self.new_js_obj()?;
-                    let (is_tuple, field_regs) = match &s.fields {
-                        StructFields::Named(fs) => {
-                            let mut pairs = Vec::with_capacity(fs.len());
-                            for f in fs {
-                                let fn_r = self.string(&f.name)?;
-                                let ft_r = self.string(
-                                    &self.syms.type_desc_resolved(&self.mod_prefix, &f.ty),
-                                )?;
-                                pairs.push(self.js_array(&[fn_r, ft_r])?);
-                                let fm = extract_serde_field(&f.attrs);
-                                if fm.rename.is_some()
-                                    || fm.alias.is_some()
-                                    || fm.skip
-                                    || fm.skip_serializing
-                                    || fm.skip_deserializing
-                                    || fm.skip_serializing_if.is_some()
-                                    || fm.flatten
-                                    || fm.has_default
-                                {
-                                    let fobj = self.new_js_obj()?;
-                                    if let Some(ref rn) = fm.rename {
-                                        let v = self.string(rn)?;
-                                        self.set_prop(fobj, "rename", v)?;
-                                    }
-                                    if let Some(ref al) = fm.alias {
-                                        let v = self.string(al)?;
-                                        self.set_prop(fobj, "alias", v)?;
-                                    }
-                                    if fm.skip {
-                                        let v = self.boolean(true)?;
-                                        self.set_prop(fobj, "skip", v)?;
-                                    }
-                                    if fm.skip_serializing {
-                                        let v = self.boolean(true)?;
-                                        self.set_prop(fobj, "skip_serializing", v)?;
-                                    }
-                                    if fm.skip_deserializing {
-                                        let v = self.boolean(true)?;
-                                        self.set_prop(fobj, "skip_deserializing", v)?;
-                                    }
-                                    if let Some(ref sif) = fm.skip_serializing_if {
-                                        let v = self.string(sif)?;
-                                        self.set_prop(fobj, "skip_serializing_if", v)?;
-                                    }
-                                    if fm.flatten {
-                                        let v = self.boolean(true)?;
-                                        self.set_prop(fobj, "flatten", v)?;
-                                    }
-                                    if fm.has_default {
-                                        let v = self.boolean(true)?;
-                                        self.set_prop(fobj, "has_default", v)?;
-                                    }
-                                    if let Some(ref df) = fm.default_fn {
-                                        let raw: Vec<String> =
-                                            df.split("::").map(|s| s.trim().to_owned()).collect();
-                                        if let Some((_, slot)) =
-                                            self.syms.lookup_fn_global(&self.mod_prefix, &raw)
-                                        {
-                                            deferred_serde_defaults.push((
-                                                sqname.clone(),
-                                                f.name.clone(),
-                                                slot,
-                                            ));
-                                        }
-                                    }
-                                    self.set_prop(fields_meta_obj, &f.name, fobj)?;
-                                }
-                            }
-                            (false, self.js_array(&pairs)?)
-                        }
-                        StructFields::Tuple(fs) => {
-                            let mut pairs = Vec::with_capacity(fs.len());
-                            for (i, f) in fs.iter().enumerate() {
-                                let fn_r = self.string(&i.to_string())?;
-                                let ft_r = self.string(
-                                    &self.syms.type_desc_resolved(&self.mod_prefix, &f.ty),
-                                )?;
-                                pairs.push(self.js_array(&[fn_r, ft_r])?);
-                            }
-                            (true, self.js_array(&pairs)?)
-                        }
-                        StructFields::Unit => (false, self.js_array(&[])?),
-                    };
-                    self.set_prop(serde_obj, "fields", fields_meta_obj)?;
-                    let t_r = self.boolean(is_tuple)?;
-                    let mut d_regs = Vec::with_capacity(derives.len());
-                    for d in &derives {
-                        d_regs.push(self.string(d)?);
-                    }
-                    let d_arr = self.js_array(&d_regs)?;
-                    self.helper("regStruct", &[sname, field_regs, t_r, d_arr, serde_obj])?;
+            let mark = self.mark();
+            self.register_item(item)?;
+            self.release(mark);
+            let mut inner = Vec::new();
+            for_each_body(item, &mut |b| for_each_block_item(b, &mut |it| inner.push(it)));
+            for it in inner {
+                // Constants of a block belong to its scope.
+                if !matches!(it.kind, ItemKind::Const(_) | ItemKind::Static(_) | ItemKind::Use(_)) {
+                    self.register(std::slice::from_ref(it))?;
                 }
-                ItemKind::Enum(e) => {
-                    let ename = self.string(&e.name)?;
-                    let cmeta = extract_serde_container(&item.attrs);
-                    let serde_obj = self.new_js_obj()?;
-                    if let Some(ref ra) = cmeta.rename_all {
-                        let r = self.string(ra)?;
-                        self.set_prop(serde_obj, "rename_all", r)?;
-                    }
-                    let vobj = self.new_js_obj()?;
-                    let mut next_disc: i64 = 0;
-                    for v in &e.variants {
-                        let d_reg = if let Some(ref de) = v.discriminant {
-                            let r = self.emit_expr(de)?;
-                            next_disc += 1;
-                            r
-                        } else {
-                            let r = self.small_int(next_disc as i32)?;
-                            next_disc += 1;
-                            r
+            }
+        }
+        Ok(())
+    }
+
+    /// `[name, type]` pairs with the length of arrays, as `regStruct` and
+    /// `regEnum` take them.
+    fn field_list(&mut self, fields: &[(String, Ty)]) -> R<Reg> {
+        let mut pairs = Vec::with_capacity(fields.len());
+        for (name, ty) in fields {
+            let mut parts = vec![self.string(name)?, self.string(&self.u.table.field_desc(ty))?];
+            let (mut lens, mut t) = (Vec::new(), ty);
+            while let Ty::Array(elem, Len(Some(n))) = t {
+                lens.push(self.int(*n as i128)?);
+                t = elem;
+            }
+            if !lens.is_empty() {
+                parts.push(self.js_array(&lens)?);
+            }
+            pairs.push(self.js_array(&parts)?);
+        }
+        self.js_array(&pairs)
+    }
+
+    fn string_list(&mut self, items: &[impl AsRef<str>]) -> R<Reg> {
+        let mut regs = Vec::with_capacity(items.len());
+        for d in items {
+            regs.push(self.string(d.as_ref())?);
+        }
+        self.js_array(&regs)
+    }
+
+    /// `From` for the field that `thiserror` marks with `#[from]`.
+    fn register_error_from(&mut self, name: &str, variant: Option<&str>, fields: &StructFields) -> R<()> {
+        let from = match fields {
+            StructFields::Named(list) => list.iter().find(|f| has_attr(&f.attrs, "from")).map(|f| (Some(f.name.as_str()), &f.ty)),
+            StructFields::Tuple(list) => list.iter().find(|f| has_attr(&f.attrs, "from")).map(|f| (None, &f.ty)),
+            StructFields::Unit => None,
+        };
+        let Some((field, ty)) = from else { return Ok(()) };
+        let mut args = vec![self.string(name)?];
+        for text in [variant, field] {
+            args.push(match text {
+                Some(s) => self.string(s)?,
+                None => self.null()?,
+            });
+        }
+        args.push(self.string(&type_path_str(ty))?);
+        self.helper("regErrorFrom", &args)?;
+        Ok(())
+    }
+
+    fn register_item(&mut self, item: &'a Item) -> R<()> {
+        let derives = extract_derives(&item.attrs);
+        let module = self.scope.module.clone();
+        let table = self.u.table;
+        let user = |name: &str| table.users.iter().find(|u| u.qname == qualify(&module, name));
+        match &item.kind {
+            ItemKind::Struct(s) => {
+                let qname = qualify(&module, &s.name);
+                let Some(def) = user(&s.name) else { return Ok(()) };
+                let name = self.string(&def.name)?;
+                let path = self.string(&qname)?;
+                let serde = self.serde_object(&item.attrs)?;
+                self.serde_fields(serde, &s.fields)?;
+                if matches!(s.fields, StructFields::Unit) {
+                    let yes = self.boolean(true)?;
+                    self.set_prop(serde, "unit", yes)?;
+                }
+                let fields = self.field_list(&def.variants[0].fields)?;
+                let is_tuple = self.boolean(def.variants[0].shape == Shape::Tuple)?;
+                let derives = self.string_list(&derives)?;
+                let generics = self.string_list(&def.generics)?;
+                self.helper("regStruct", &[name, fields, is_tuple, derives, serde, generics, path])?;
+                self.register_error_from(&def.name, None, &s.fields)?;
+                let StructFields::Named(fs) = &s.fields else { return Ok(()) };
+                for f in fs {
+                    for (key, path) in serde_settings(&f.attrs)? {
+                        let what = match key {
+                            "default" => "default_fn",
+                            "skip_serializing_if" => "skip_fn",
+                            _ => continue,
                         };
-                        self.set_prop(vobj, &v.name, d_reg)?;
-                    }
-                    let mut d_regs = Vec::with_capacity(derives.len());
-                    for d in &derives {
-                        d_regs.push(self.string(d)?);
-                    }
-                    let d_arr = self.js_array(&d_regs)?;
-                    self.helper("regEnum", &[ename, vobj, d_arr, serde_obj])?;
-                    // `thiserror` `#[derive(Error)]` `#[from]` automatic `From<Src> for Enum` registration!
-                    for v in &e.variants {
-                        if let StructFields::Tuple(tfs) = &v.fields {
-                            if tfs.len() == 1 && has_attr(&tfs[0].attrs, "from") {
-                                let src_path = type_path_str(&tfs[0].ty);
-                                let vn = self.string(&v.name)?;
-                                let sp = self.string(&src_path)?;
-                                self.helper("regEnumFrom", &[ename, vn, sp])?;
-                            }
+                        let raw: Vec<String> = path.unwrap_or("").split("::").map(|s| s.trim().to_owned()).collect();
+                        if let Some((q, _)) = self.syms.lookup_fn_global(&module, &raw) {
+                            let fid = table.fn_by_name[&q];
+                            let args = [self.string(&qname)?, self.string(&f.name)?, self.string(what)?, self.load_fn(fid, Rc::from([]))?];
+                            self.helper("setSerdeFn", &args)?;
+                        } else if key == "default" && path.is_some() {
+                            return Err(format!("Rust: ZIPP cannot find the function `{}` of a serde attribute", raw.join("::")));
                         }
                     }
                 }
-                ItemKind::Trait(tr) => {
-                    for ti in &tr.items {
-                        if let ItemKind::Fn(f) = &ti.kind {
-                            if f.body.is_some() {
-                                let func_id = self.compile_fn_item(
-                                    f,
-                                    &format!("__rs_fn_{}_{}", tr.name, f.name),
-                                    FnBinding::Method(None),
-                                )?;
-                                let fn_reg = self.alloc()?;
-                                self.emit(Instr::MakeFunc {
-                                    dst: fn_reg,
-                                    func_id,
-                                })?;
-                                let tn = self.string(&tr.name)?;
-                                let mn = self.string(&f.name)?;
-                                let mut_self = self.boolean(
-                                    f.params.first().is_some_and(|p| p.is_self && p.is_mut_self),
-                                )?;
-                                self.helper("regTraitDefault", &[tn, mn, fn_reg, mut_self])?;
-                            }
-                        }
+            }
+            ItemKind::Enum(e) => {
+                let Some(def) = user(&e.name) else { return Ok(()) };
+                let name = self.string(&def.name)?;
+                let path = self.string(&def.qname)?;
+                let serde = self.serde_object(&item.attrs)?;
+                let by_variant = self.new_js_obj()?;
+                self.set_prop(serde, "variants", by_variant)?;
+                let variants = self.new_js_obj()?;
+                let types = self.new_js_obj()?;
+                let mut dflt = None;
+                let mut next = 0i128;
+                let on = |v: &&EnumVariant| item_cfg_enabled(&v.attrs, self.file.is_test_mode);
+                let list: Vec<&EnumVariant> = e.variants.iter().filter(on).collect();
+                for (v, d) in list.into_iter().zip(&def.variants) {
+                    if let Some(de) = &v.discriminant {
+                        next = self
+                            .const_int(de, None)
+                            .ok_or_else(|| format!("Rust: the discriminant of `{}::{}` is not a constant integer ZIPP can evaluate", e.name, v.name))?;
                     }
+                    let n = self.int(next)?;
+                    self.set_prop(variants, &v.name, n)?;
+                    let own = self.serde_object(&v.attrs)?;
+                    self.serde_fields(own, &v.fields)?;
+                    self.set_prop(by_variant, &v.name, own)?;
+                    next += 1;
+                    if has_attr(&v.attrs, "default") {
+                        dflt = Some(v.name.clone());
+                    }
+                    let list = match d.shape {
+                        Shape::Named => self.field_list(&d.fields)?,
+                        _ => {
+                            let descs: Vec<String> = d.fields.iter().map(|(_, t)| table.field_desc(t)).collect();
+                            self.string_list(&descs)?
+                        }
+                    };
+                    self.set_prop(types, &v.name, list)?;
                 }
-                ItemKind::Fn(f) => {
+                let derives = self.string_list(&derives)?;
+                let generics = self.string_list(&def.generics)?;
+                let dflt = match dflt {
+                    Some(d) => self.string(&d)?,
+                    None => self.null()?,
+                };
+                self.helper("regEnum", &[name, variants, derives, serde, types, generics, dflt, path])?;
+                for v in &e.variants {
+                    self.register_error_from(&def.name, Some(&v.name), &v.fields)?;
+                }
+            }
+            ItemKind::Trait(tr) => {
+                for ti in &tr.items {
+                    let ItemKind::Fn(f) = &ti.kind else { continue };
                     if f.body.is_none() {
                         continue;
                     }
-                    let qname = qualify(&self.mod_prefix, &f.name);
-                    let proto_name = format!("__rs_fn_{}", mangle(&qname));
-                    // Only module items occupy global slots. An inner fn can
-                    // shadow one without replacing its binding or JIT target.
-                    let slot = if self.scopes.len() == 1 {
-                        self.syms.fn_globals.get(&qname).copied()
-                    } else {
-                        None
-                    };
-                    let binding = slot.map_or(FnBinding::Block, FnBinding::Global);
-                    let func_id = self.compile_fn_item(f, &proto_name, binding)?;
-                    let fn_reg = self.alloc()?;
-                    self.emit(Instr::MakeFunc {
-                        dst: fn_reg,
-                        func_id,
-                    })?;
-                    if let Some(ax_params) = extract_axum_params(self.syms, &self.mod_prefix, &f.params) {
-                        let mut p_regs = Vec::with_capacity(ax_params.len());
-                        for (kind, inner) in &ax_params {
-                            let kr = self.string(kind)?;
-                            let ir = self.string(inner)?;
-                            p_regs.push(self.js_array(&[kr, ir])?);
-                        }
-                        let parr = self.js_array(&p_regs)?;
-                        self.set_prop(fn_reg, "__rs_params", parr)?;
-                    }
-                    if let Some(slot) = slot {
-                        self.emit(Instr::StoreGlobal {
-                            idx: slot,
-                            src: fn_reg,
-                        })?;
-                    } else {
-                        self.bind_local(&f.name, fn_reg, NumKind::Unknown)?;
-                        continue;
-                    }
-                    // Register `main`, `router`, and `#[test]` / `#[tokio::test]` functions
-                    if self.mod_prefix.is_empty() && f.name == "main" {
-                        self.helper("setMain", &[fn_reg])?;
-                    }
-                    if self.mod_prefix.is_empty() && f.name == "router" {
-                        let k = self.string("__rs_fn_router")?;
-                        self.helper("regConst", &[k, fn_reg])?;
-                    }
-                    if has_attr(&item.attrs, "test") {
-                        let tname = self.string(&qname)?;
-                        let sp = self.boolean(has_attr(&item.attrs, "should_panic"))?;
-                        let ign = self.boolean(has_attr(&item.attrs, "ignore"))?;
-                        self.helper("regTest", &[tname, fn_reg, sp, ign])?;
-                    }
+                    let fid = table.fn_by_ptr[&(f as *const FnItem)];
+                    let args = [self.string(&tr.name)?, self.string(&f.name)?, self.load_fn(fid, Rc::from([]))?, self.string(self_word(&table.fns[fid]))?];
+                    self.helper("regTraitDefault", &args)?;
                 }
-                ItemKind::Impl(imp) => {
-                    let self_ty_name = type_base_name(&imp.self_type);
-                    let trait_seg = imp.trait_path.as_ref().and_then(|p| p.segments.last());
-                    let trait_name = trait_seg.map(|s| s.ident.clone());
-                    let trait_src_ty = trait_seg
-                        .and_then(|s| s.type_args.first())
-                        .map(type_base_name);
-                    if let Some(ref tr) = trait_name {
-                        let tn = self.string(tr)?;
-                        let st = self.string(&self_ty_name)?;
-                        self.helper("regTraitImplEmpty", &[tn, st])?;
-                    }
-                    for ii in &imp.items {
-                        match &ii.kind {
-                            ItemKind::Fn(f) if f.body.is_some() => {
-                                let proto_name =
-                                    format!("__rs_fn_{}_{}", mangle(&self_ty_name), f.name);
-                                let func_id = self.compile_fn_item(
-                                    f,
-                                    &proto_name,
-                                    FnBinding::Method(Some(self_ty_name.clone())),
-                                )?;
-                                let fn_reg = self.alloc()?;
-                                self.emit(Instr::MakeFunc {
-                                    dst: fn_reg,
-                                    func_id,
-                                })?;
-                                let st = self.string(&self_ty_name)?;
-                                let mn = self.string(&f.name)?;
-                                let mut_self = self.boolean(
-                                    f.params.first().is_some_and(|p| p.is_self && p.is_mut_self),
-                                )?;
-                                if let Some(ref tr) = trait_name {
-                                    if tr == "From" && f.name == "from" {
-                                        let src = self.string(
-                                            trait_src_ty.as_deref().unwrap_or(""),
-                                        )?;
-                                        self.helper("regFrom", &[st, src, fn_reg])?;
-                                    } else if tr == "TryFrom" && f.name == "try_from" {
-                                        let src = self.string(
-                                            trait_src_ty.as_deref().unwrap_or(""),
-                                        )?;
-                                        self.helper("regTryFrom", &[st, src, fn_reg])?;
-                                    } else {
-                                        let tn = self.string(tr)?;
-                                        self.helper(
-                                            "regTraitImpl",
-                                            &[tn, st, mn, fn_reg, mut_self],
-                                        )?;
-                                    }
-                                } else {
-                                    self.helper("regMethod", &[st, mn, fn_reg, mut_self])?;
-                                }
-                            }
-                            ItemKind::Const(c) => {
-                                if let Some(ref val_expr) = c.value {
-                                    let saved_self = self.self_type.replace(self_ty_name.clone());
-                                    let vreg = self.emit_expr(val_expr)?;
-                                    self.self_type = saved_self;
-                                    let k = self.string(&format!("{self_ty_name}::{}", c.name))?;
-                                    self.helper("regConst", &[k, vreg])?;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                ItemKind::Mod(m) => {
-                    if let Some(sub_items) = &m.items {
-                        let next_mod = qualify(&self.mod_prefix, &m.name);
-                        let saved_mod = std::mem::replace(&mut self.mod_prefix, next_mod);
-                        self.emit_items(sub_items)?;
-                        self.mod_prefix = saved_mod;
-                    }
-                }
-                ItemKind::Use(tree) => {
-                    self.record_local_use(&[], tree);
-                }
-                _ => {}
             }
+            ItemKind::Fn(f) => {
+                if f.body.is_none() {
+                    return Ok(());
+                }
+                let Some(&fid) = table.fn_by_ptr.get(&(f as *const FnItem)) else { return Ok(()) };
+                let qname = qualify(&module, &f.name);
+                if table.fn_by_name.get(&qname) != Some(&fid) {
+                    return Ok(());
+                }
+                let func = self.load_fn(fid, Rc::from([]))?;
+                if let Some(params) = extract_axum_params(self.syms, &module, &f.params) {
+                    let mut regs = Vec::with_capacity(params.len());
+                    for (kind, inner) in &params {
+                        regs.push(self.string_list(&[kind, inner])?);
+                    }
+                    let list = self.js_array(&regs)?;
+                    self.set_prop(func, "__rs_params", list)?;
+                }
+                // Register `main`, `router`, and `#[test]` / `#[tokio::test]` functions
+                if module.is_empty() && f.name == "main" {
+                    self.helper("setMain", &[func])?;
+                }
+                if module.is_empty() && f.name == "router" {
+                    let k = self.string("__rs_fn_router")?;
+                    self.helper("regConst", &[k, func])?;
+                }
+                if has_attr(&item.attrs, "test") {
+                    let tname = self.string(&qname)?;
+                    let sp = self.boolean(has_attr(&item.attrs, "should_panic"))?;
+                    let ign = self.boolean(has_attr(&item.attrs, "ignore"))?;
+                    self.helper("regTest", &[tname, func, sp, ign])?;
+                }
+            }
+            ItemKind::Impl(imp) => self.register_impl(imp)?,
+            ItemKind::Const(ConstItem { name, value: Some(value), .. }) | ItemKind::Static(StaticItem { name, value, .. }) => {
+                let key = qualify(&module, name);
+                let slot = self.syms.static_globals.get(&key).copied();
+                let ty = table.consts.get(&key).map_or(Ty::Unknown, |(t, _)| t.clone());
+                self.consts.push(ConstDef {
+                    key,
+                    slot,
+                    scope: self.scope.clone(),
+                    ty,
+                    value,
+                });
+            }
+            ItemKind::Mod(m) => {
+                if let Some(sub) = &m.items {
+                    let scope = TyScope {
+                        module: qualify(&module, &m.name),
+                        ..TyScope::default()
+                    };
+                    let saved = std::mem::replace(&mut self.scope, scope);
+                    let done = self.register(sub);
+                    self.scope = saved;
+                    done?;
+                }
+            }
+            _ => {}
         }
+        Ok(())
+    }
 
-        // Pass 2: wire deferred `#[serde(default = "fn_name")]` callbacks and evaluate `const` / `static` initializers
-        // (after all functions & structs exist!).
-        for (sname, fname, slot) in deferred_serde_defaults {
-            let fn_r = self.alloc()?;
-            self.emit(Instr::LoadGlobal {
-                dst: fn_r,
-                idx: slot,
-            })?;
-            let sn = self.string(&sname)?;
-            let fn_name = self.string(&fname)?;
-            self.helper("setSerdeDefaultFn", &[sn, fn_name, fn_r])?;
+    fn register_impl(&mut self, imp: &'a ImplItem) -> R<()> {
+        let table = self.u.table;
+        let self_name = type_base_name(&imp.self_type);
+        // The impl's own entry holds the resolved types.
+        let def = imp.items.iter().find_map(|it| match &it.kind {
+            ItemKind::Fn(f) => table.fn_by_ptr.get(&(f as *const FnItem)).and_then(|&fid| table.fns[fid].impl_id),
+            _ => None,
+        });
+        let def = def.map(|id| &table.impls[id]);
+        let self_name = match def.map(|d| &d.self_ty) {
+            _ if def.is_some_and(|d| d.of_fns) => "fn".to_owned(),
+            Some(Ty::Param(_) | Ty::Unknown | Ty::Proj(..)) | None => self_name,
+            Some(t) => self.u.type_name(t),
+        };
+        let trait_seg = imp.trait_path.as_ref().and_then(|p| p.segments.last());
+        let source = trait_seg.and_then(|s| s.type_args.first()).map(type_base_name);
+        if let Some(tr) = trait_seg {
+            let args = [self.string(&tr.ident)?, self.string(&self_name)?];
+            self.helper("regTraitImplEmpty", &args)?;
         }
-        for item in items {
-            if !item_cfg_enabled(&item.attrs, self.file.is_test_mode) {
+        for it in &imp.items {
+            if !item_cfg_enabled(&it.attrs, self.file.is_test_mode) {
                 continue;
             }
-            match &item.kind {
-                ItemKind::Const(c) => {
-                    if let Some(ref val_expr) = c.value {
-                        let vreg = self.emit_expr(val_expr)?;
-                        let qname = qualify(&self.mod_prefix, &c.name);
-                        if let Some(&slot) = self.syms.static_globals.get(&qname) {
-                            self.emit(Instr::StoreGlobal {
-                                idx: slot,
-                                src: vreg,
-                            })?;
-                        } else {
-                            self.bind_local(&c.name, vreg, NumKind::from_type(&c.ty))?;
+            match &it.kind {
+                ItemKind::Fn(f) if f.body.is_some() => {
+                    let mark = self.mark();
+                    let fid = table.fn_by_ptr[&(f as *const FnItem)];
+                    let func = self.load_fn(fid, Rc::from([]))?;
+                    let ty = self.string(&self_name)?;
+                    let name = self.string(&f.name)?;
+                    let how = self.string(self_word(&table.fns[fid]))?;
+                    match trait_seg.map(|s| s.ident.as_str()) {
+                        Some("From" | "TryFrom") if matches!(f.name.as_str(), "from" | "try_from") => {
+                            let src = self.string(source.as_deref().unwrap_or(""))?;
+                            let reg = if f.name == "from" { "regFrom" } else { "regTryFrom" };
+                            self.helper(reg, &[ty, src, func])?;
                         }
-                        let k = self.string(&qname)?;
-                        self.helper("regConst", &[k, vreg])?;
+                        Some(tr) => {
+                            let tn = self.string(tr)?;
+                            // Operators can be implemented once per operand type.
+                            let rhs = match def.and_then(|d| d.trait_ref.as_ref()).and_then(|(_, a)| a.first()) {
+                                Some(t) => self.string(&self.u.type_name(t))?,
+                                None if has_operand(tr) => ty,
+                                None => self.undefined()?,
+                            };
+                            self.helper("regTraitImpl", &[tn, ty, name, func, how, rhs])?;
+                        }
+                        None => {
+                            self.helper("regMethod", &[ty, name, func, how])?;
+                        }
                     }
+                    self.release(mark);
                 }
-                ItemKind::Static(s) => {
-                    let qname = qualify(&self.mod_prefix, &s.name);
-                    if let Some(&slot) = self.syms.static_globals.get(&qname) {
-                        let vreg = self.emit_expr(&s.value)?;
-                        self.emit(Instr::StoreGlobal {
-                            idx: slot,
-                            src: vreg,
-                        })?;
-                    } else {
-                        // Function-local `static`: initialize once and persist across calls!
-                        let skey = format!("{}::{}@{}", self.mod_prefix, s.name, item.span.start);
-                        let k = self.string(&skey)?;
-                        let has = self.helper("hasStatic", &[k])?;
-                        let j_init = self.jump_if_false(has)?;
-                        let existing = self.helper("getStatic", &[k])?;
-                        let dst = self.alloc()?;
-                        self.emit(Instr::Move {
-                            dst,
-                            src: existing,
-                        })?;
-                        let j_done = self.jump()?;
-                        self.patch(j_init, self.here())?;
-                        let init_v = self.emit_expr(&s.value)?;
-                        self.helper("setStatic", &[k, init_v])?;
-                        self.emit(Instr::Move { dst, src: init_v })?;
-                        self.patch(j_done, self.here())?;
-                        self.bind_local(&s.name, dst, NumKind::from_type(&s.ty))?;
-                    }
+                ItemKind::Const(ConstItem { name, ty, value: Some(value), .. }) => {
+                    let self_ty = def.map(|d| d.self_ty.clone()).unwrap_or_else(|| table.lower(&imp.self_type, &self.scope, self.syms));
+                    let scope = TyScope {
+                        self_ty: Some(self_ty),
+                        ..self.scope.clone()
+                    };
+                    let ty = table.lower(ty, &scope, self.syms);
+                    self.consts.push(ConstDef {
+                        key: format!("{self_name}::{name}"),
+                        slot: None,
+                        scope,
+                        ty,
+                        value,
+                    });
                 }
                 _ => {}
             }
@@ -939,128 +1217,210 @@ impl<'a> RsEmitter<'a> {
         Ok(())
     }
 
-    fn record_local_use(&mut self, base: &[String], tree: &UseTree) {
-        let mut full = base.to_vec();
-        full.extend(tree.prefix.iter().cloned());
-        match &tree.kind {
-            UseTreeKind::Simple(alias) => {
-                if let Some(name) = alias.clone().or_else(|| full.last().cloned()) {
-                    if name != "self" {
-                        self.local_uses.insert(name, full);
+    /// The serde settings of a type, variant or field as an object: texts, or
+    /// `true` for those without one. `alias` can be given several times.
+    fn serde_object(&mut self, attrs: &[Attribute]) -> R<Reg> {
+        let obj = self.new_js_obj()?;
+        let settings = serde_settings(attrs)?;
+        let aliases: Vec<&str> = settings.iter().filter(|s| s.0 == "alias").filter_map(|s| s.1).collect();
+        if !aliases.is_empty() {
+            let list = self.string_list(&aliases)?;
+            self.set_prop(obj, "alias", list)?;
+        }
+        for (key, value) in settings {
+            let v = match value {
+                _ if key == "alias" => continue,
+                Some(v) if key != "default" => self.string(v)?,
+                _ => self.boolean(true)?,
+            };
+            self.set_prop(obj, key, v)?;
+        }
+        Ok(obj)
+    }
+
+    /// Set `fields` of a serde object to the settings by field.
+    fn serde_fields(&mut self, serde: Reg, fields: &StructFields) -> R<()> {
+        let obj = self.new_js_obj()?;
+        match fields {
+            StructFields::Named(fs) => {
+                for f in fs {
+                    if !serde_settings(&f.attrs)?.is_empty() {
+                        let own = self.serde_object(&f.attrs)?;
+                        self.set_prop(obj, &f.name, own)?;
                     }
                 }
             }
-            UseTreeKind::Group(children) => {
-                for ch in children {
-                    self.record_local_use(&full, ch);
+            StructFields::Tuple(fs) => {
+                for f in fs {
+                    if let Some((name, _)) = serde_settings(&f.attrs)?.first() {
+                        return Err(format!("Rust: ZIPP does not support the serde attribute `{name}` on a tuple field"));
+                    }
                 }
             }
-            UseTreeKind::Glob => {}
+            StructFields::Unit => {}
         }
+        self.set_prop(serde, "fields", obj)
     }
 
-    fn compile_fn_item(
-        &mut self,
-        f: &FnItem,
-        proto_name: &str,
-        binding: FnBinding,
-    ) -> R<u32> {
-        let body = f.body.as_ref().ok_or("function has no body")?;
-        let pats: Vec<Pat> = f.params.iter().map(|p| p.pat.clone()).collect();
-        let FnAnalysis {
-            boxed_vars,
-            free_vars,
-        } = analyze_fn(&pats, body, &self.syms.mut_self_methods);
-        let param_count =
-            u16::try_from(f.params.len()).map_err(|_| "Rust: too many parameters")?;
-        let mut sub = RsEmitter::new(
-            proto_name,
-            param_count,
-            f.is_async,
-            self.rt_slot,
-            self.program,
-            self.syms,
-            self.file,
-            self.mod_prefix.clone(),
-            None,
-            boxed_vars,
-        )?;
-        sub.block_fns = self.block_fns.clone();
-        let mut reserved = None;
-        match binding {
-            FnBinding::Global(slot) => sub.proto.name_global = Some(slot),
-            FnBinding::Method(ty) => sub.self_type = ty,
-            FnBinding::Block => {
-                reserved = self
-                    .block_fns
-                    .get(&qualify(&self.mod_prefix, &f.name))
-                    .copied();
+    /// Compute constants and statics, each after those its value uses.
+    fn emit_consts(&mut self) -> R<()> {
+        let defs = std::mem::take(&mut self.consts);
+        let by_key: HashMap<&str, usize> = defs.iter().enumerate().map(|(i, d)| (d.key.as_str(), i)).collect();
+        // Parsing the values' macros first lets the walk below see into them.
+        let mut types = Vec::with_capacity(defs.len());
+        for d in &defs {
+            types.push(Some(infer_value(self.u.cx(), d.scope.clone(), d.value, &d.ty)));
+        }
+        let uses = |d: &ConstDef| {
+            let mut out = Vec::new();
+            walk_expr(d.value, self.u.macros, &mut |e| {
+                let ExprKind::Path(p) = &e.kind else { return };
+                let raw: Vec<String> = p.segments.iter().map(|s| s.ident.clone()).collect();
+                if let Some((q, _)) = self.syms.lookup_static_global(&d.scope.module, &raw) {
+                    out.extend(by_key.get(q.as_str()));
+                } else if let [.., ty, name] = &raw[..] {
+                    let owner = match (ty.as_str(), &d.scope.self_ty) {
+                        ("Self", Some(t)) => self.u.type_name(t),
+                        _ => ty.clone(),
+                    };
+                    out.extend(by_key.get(format!("{owner}::{name}").as_str()));
+                }
+            });
+            out
+        };
+        fn visit(i: usize, edges: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
+            if !std::mem::replace(&mut seen[i], true) {
+                edges[i].iter().for_each(|&j| visit(j, edges, seen, order));
+                order.push(i);
             }
         }
-        if !self.block_fns.is_empty() {
-            for name in free_vars {
-                let Some(&func_id) = self.block_fns.get(&qualify(&self.mod_prefix, &name)) else {
-                    continue;
+        let edges: Vec<Vec<usize>> = defs.iter().map(uses).collect();
+        let (mut seen, mut order) = (vec![false; defs.len()], Vec::new());
+        (0..defs.len()).for_each(|i| visit(i, &edges, &mut seen, &mut order));
+        for i in order {
+            let d = &defs[i];
+            let mark = self.mark();
+            self.scope = d.scope.clone();
+            self.self_type = d.scope.self_ty.as_ref().map(|t| self.u.type_name(t));
+            self.types = Rc::new(types[i].take().unwrap());
+            self.facts = Rc::new(Facts::of(d.value, &self.types, self.u.table, self.u.macros, self.syms));
+            let v = self.emit_as(d.value, &d.ty)?;
+            if let Some(slot) = d.slot {
+                self.emit(Instr::StoreGlobal { idx: slot, src: v })?;
+            }
+            let k = self.string(&d.key)?;
+            self.helper("regConst", &[k, v])?;
+            self.forget_frame();
+            self.release(mark);
+        }
+        Ok(())
+    }
+
+    /// A constant or static declared in a block.
+    pub fn emit_block_const(&mut self, item: &Item) -> R<()> {
+        match &item.kind {
+            ItemKind::Const(ConstItem { name, ty, value: Some(value) }) => {
+                let ty = self.written(ty);
+                let range = ty.int().and_then(|t| self.const_int(value, Some(t))).map(|v| (v, v));
+                let v = self.emit_as(value, &ty)?;
+                self.bind_local(name, v, ty, false, range)?;
+            }
+            ItemKind::Static(s) => {
+                // A function-local static is set up once and lives across calls.
+                let ty = self.written(&s.ty);
+                let k = self.string(&format!("{}::{}@{}", self.scope.module, s.name, item.span.start))?;
+                let dst = self.alloc()?;
+                let mark = self.mark();
+                let has = self.helper("hasStatic", &[k])?;
+                let j_init = self.jump_if_false(has)?;
+                let existing = self.helper("getStatic", &[k])?;
+                self.emit(Instr::Move { dst, src: existing })?;
+                let j_done = self.jump()?;
+                self.patch(j_init, self.here())?;
+                let v = self.emit_as(&s.value, &ty)?;
+                // The cell is the static itself.
+                let cell = self.helper("mkRef", &[v])?;
+                self.helper("setStatic", &[k, cell])?;
+                self.emit(Instr::Move { dst, src: cell })?;
+                self.patch(j_done, self.here())?;
+                self.release(mark);
+                let lv = LocalVar {
+                    boxed: true,
+                    ..LocalVar::plain(dst, ty)
                 };
-                let dst = sub.alloc()?;
-                if Some(func_id) == reserved {
-                    sub.emit(Instr::LoadCallee { dst })?;
-                } else {
-                    sub.emit(Instr::MakeFunc { dst, func_id })?;
+                self.declare(&s.name, lv);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The items of the blocks around this function that its body uses.
+    fn declare_around(&mut self, items: &[&'a Item], body: &Block) -> R<()> {
+        self.declare_items(items.iter().copied());
+        let mut free = super::facts::Free::new(self.u.macros);
+        free.block(body);
+        let mut names = free.names;
+        // A constant can use another one.
+        let mut used = HashSet::new();
+        while let Some(name) = names.pop() {
+            for item in items {
+                if let ItemKind::Const(ConstItem { name: n, value: Some(v), .. }) | ItemKind::Static(StaticItem { name: n, value: v, .. }) = &item.kind {
+                    if *n == name && used.insert(n.clone()) {
+                        let mut free = super::facts::Free::new(self.u.macros);
+                        free.expr(v);
+                        names.extend(free.names);
+                    }
                 }
-                sub.bind_local(&name, dst, NumKind::Unknown)?;
             }
         }
-        sub.ret_err_type = extract_result_err_type(f.ret_type.as_ref());
-        // Bind positional parameters (`reg 1..=N`)
-        for (i, param) in f.params.iter().enumerate() {
-            let preg = (1 + i) as Reg;
-            let nk = param
-                .ty
-                .as_ref()
-                .map(NumKind::from_type)
-                .unwrap_or(NumKind::Unknown);
-            // If param is simple `Ident` and not boxed (or `&mut self` arriving already as a ref cell!),
-            // map it directly to `preg` with ZERO Move!
-            if let PatKind::Ident {
-                name, subpat: None, ..
-            } = &param.pat.kind
-            {
-                if param.is_self && param.is_mut_self {
-                    // `&mut self` arrives as a ref cell when called on a boxed receiver, or plain object
-                    sub.scopes.last_mut().unwrap().insert(
-                        name.clone(),
-                        LocalVar {
-                            reg: preg,
-                            boxed: false,
-                            num_kind: nk,
-                        },
-                    );
-                    continue;
-                }
-                if !sub.boxed_vars.contains(name) {
-                    sub.scopes.last_mut().unwrap().insert(
-                        name.clone(),
-                        LocalVar {
-                            reg: preg,
-                            boxed: false,
-                            num_kind: nk,
-                        },
-                    );
-                    continue;
+        for item in items {
+            if let ItemKind::Const(ConstItem { name, .. }) | ItemKind::Static(StaticItem { name, .. }) = &item.kind {
+                if used.contains(name) {
+                    self.emit_block_const(item)?;
                 }
             }
-            sub.emit_pat_bind(&param.pat, preg, nk)?;
         }
-        let ret_ok_hint = extract_return_ok_desc(f.ret_type.as_ref());
-        let ret = sub.emit_block_with_hint(body, ret_ok_hint.as_deref())?;
-        sub.emit(Instr::Return { src: ret })?;
-        let proto = sub.finish();
-        if let Some(id) = reserved {
-            self.program.borrow_mut().functions.replace(id as usize, proto);
-            Ok(id)
-        } else {
-            self.push_func(proto)
+        Ok(())
+    }
+
+    /// Make the functions and imports of a block visible.
+    pub fn declare_items<'i>(&mut self, items: impl Iterator<Item = &'i Item>) {
+        for item in items {
+            if let ItemKind::Use(tree) = &item.kind {
+                let module = self.scope.module.clone();
+                super::scope::record_use(Rc::make_mut(&mut self.scope.uses), &[], tree, &module, self.syms);
+            }
+            let ItemKind::Fn(f) = &item.kind else { continue };
+            if let Some(&fid) = self.u.table.fn_by_ptr.get(&(f as *const FnItem)) {
+                let lv = LocalVar {
+                    fid: Some(fid),
+                    ..LocalVar::plain(0, Ty::Unknown)
+                };
+                self.declare(&f.name, lv);
+            }
         }
     }
+}
+
+/// How a method takes `self`, for calls that only the runtime resolves.
+fn self_word(f: &FnDef) -> &'static str {
+    if f.self_kind == SelfKind::Mut {
+        return "mut";
+    }
+    match f.params.first() {
+        Some(Ty::Std(n, _)) if f.self_kind == SelfKind::Value => match &**n {
+            "Box" => "box",
+            "Rc" => "rc",
+            "Arc" => "arc",
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+/// Operator traits whose operand is `Self` unless it is written.
+fn has_operand(tr: &str) -> bool {
+    let op = tr.strip_suffix("Assign").unwrap_or(tr);
+    matches!(op, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr" | "PartialEq" | "PartialOrd")
 }

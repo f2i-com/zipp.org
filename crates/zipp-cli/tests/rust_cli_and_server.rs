@@ -92,6 +92,199 @@ fn cli_runs_rust_script_autodetects_rs_and_runs_tests() {
     assert!(String::from_utf8_lossy(&out4.stdout).contains("__rs_fn_fib"));
 }
 
+/// The exit status is the one `cargo run` and `cargo test` give.
+#[test]
+fn cli_rust_programs_set_the_exit_status() {
+    let dir = std::env::temp_dir().join(format!("zipp-rs-exit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("exit.rs");
+    let run = |args: &[&str], src: &str| {
+        std::fs::write(&file, src).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_zipp"))
+            .args(args)
+            .arg(&file)
+            .output()
+            .expect("run zipp rs");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, out, _) = run(&["rs"], "fn main() { println!(\"a\"); std::process::exit(3); }");
+    assert_eq!((code, out.trim()), (Some(3), "a"));
+    let (code, _, err) = run(
+        &["rs"],
+        "fn main() -> Result<(), String> { let n: i32 = \"x\".parse().map_err(|e| format!(\"{e}\"))?; println!(\"{n}\"); Ok(()) }",
+    );
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("invalid digit found in string"), "{err}");
+    let (code, _, err) = run(&["rs"], "fn main() { let v = vec![1]; let i = v.len(); println!(\"{}\", v[i]); }");
+    assert_eq!(code, Some(101), "{err}");
+    let (code, _, _) = run(&["rs"], "fn main() { println!(\"a\"); }");
+    assert_eq!(code, Some(0));
+    let tests = "#[test] fn good() {} #[test] fn bad() { assert_eq!(1, 2); }";
+    assert_eq!(run(&["rs", "--test"], tests).0, Some(101));
+    assert_eq!(run(&["rs", "--test"], "#[test] fn good() {}").0, Some(0));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Run a Rust program with `input` as its standard input.
+fn run_with_input(name: &str, src: &str, args: &[&str], input: &str) -> String {
+    let file = std::env::temp_dir().join(format!("zipp-rs-{name}-{}.rs", std::process::id()));
+    std::fs::write(&file, src).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zipp"))
+        .arg("rs")
+        .arg(&file)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run zipp rs");
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+}
+
+/// The expected output is that of the program compiled by rustc.
+#[test]
+fn cli_rust_sockets_read_write_and_close() {
+    let src = r#"
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::time::Duration;
+
+fn answer(stream: TcpStream) -> io::Result<usize> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut first = String::new();
+    reader.read_line(&mut first)?;
+    let mut size = 0;
+    for line in reader.by_ref().lines() {
+        let line = line?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some(n) = line.strip_prefix("Size: ") {
+            size = n.parse().unwrap();
+        }
+    }
+    let mut body = vec![0u8; size];
+    reader.read_exact(&mut body)?;
+    let mut out = BufWriter::new(&stream);
+    write!(out, "{} {:?}\n", first.trim_end(), body)?;
+    out.write_all(&[0, 255, 10])?;
+    out.flush()?;
+    Ok(size)
+    // Both handles are closed here, which ends the client's reading.
+}
+
+struct Client {
+    stream: TcpStream,
+    name: &'static str,
+}
+
+fn main() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let mut client = TcpStream::connect(addr)?;
+    client.set_nodelay(true)?;
+    client.write_all(b"GET /x\r\nHost: a\r\nSize: 3\r\n\r\n\x01\xfe\x00")?;
+    let (stream, _) = listener.accept()?;
+    println!("{}", answer(stream)?);
+    let mut all = Vec::new();
+    client.read_to_end(&mut all)?;
+    println!("{:?} {:?}", String::from_utf8_lossy(&all[..all.len() - 3]), &all[all.len() - 3..]);
+
+    // A socket in a struct closes with the struct, and by `drop`.
+    let one = Client { stream: TcpStream::connect(addr)?, name: "one" };
+    let (mut peer, _) = listener.accept()?;
+    (&one.stream).write_all(one.name.as_bytes())?;
+    drop(one);
+    let mut text = String::new();
+    println!("{} {text:?}", peer.read_to_string(&mut text)?);
+    println!("{text}");
+
+    let mut two = TcpStream::connect(addr)?;
+    let (mut peer, _) = listener.accept()?;
+    peer.set_read_timeout(Some(Duration::from_millis(50)))?;
+    println!("{}", peer.read(&mut [0u8; 4]).is_err());
+    two.write_all("é".as_bytes())?;
+    two.shutdown(Shutdown::Write)?;
+    let mut buf = [0u8; 8];
+    println!("{} {}", peer.read(&mut buf)?, peer.read(&mut buf)?);
+    peer.write_all(b"last")?;
+    drop(peer);
+    let mut text = String::new();
+    two.read_to_string(&mut text)?;
+    println!("{text}");
+    drop(listener);
+    println!("{}", TcpStream::connect(addr).is_err());
+    Ok(())
+}
+"#;
+    let expected = r#"3
+"GET /x [1, 254, 0]\n" [0, 255, 10]
+3 "one"
+one
+true
+2 0
+last
+true
+"#;
+    assert_eq!(run_with_input("net", src, &[], ""), expected);
+}
+
+#[test]
+fn cli_rust_reads_standard_input_by_line_and_runs_commands() {
+    let src = r#"
+use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::process::Command;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args[0] == "child" {
+        println!("{:?} {:?}", args, std::env::var("ZIPP_CHILD"));
+        return;
+    }
+    let mut first = String::new();
+    let size = io::stdin().read_line(&mut first).unwrap();
+    let mut lines = io::stdin().lock().lines();
+    let count: usize = lines.next().unwrap().unwrap().parse().unwrap();
+    let mut sum = 0i64;
+    for _ in 0..count {
+        let line = lines.next().unwrap().unwrap();
+        sum += line.split_whitespace().map(|x| x.parse::<i64>().unwrap()).sum::<i64>();
+    }
+    drop(lines);
+    let mut rest = String::new();
+    io::stdin().read_to_string(&mut rest).unwrap();
+    let mut out = BufWriter::new(io::stdout().lock());
+    writeln!(out, "{size} {first:?} {sum} {rest:?}").unwrap();
+    out.flush().unwrap();
+    drop(out);
+
+    let child = Command::new(&args[0])
+        .args(["rs", &args[1], "child", "a \"b\"", "\u{1}\u{c}é"])
+        .env("ZIPP_CHILD", "x=1")
+        .output()
+        .unwrap();
+    print!("{}", String::from_utf8_lossy(&child.stdout));
+}
+"#;
+    let file = std::env::temp_dir().join(format!("zipp-rs-child-{}.rs", std::process::id()));
+    std::fs::write(&file, src).unwrap();
+    let args = [env!("CARGO_BIN_EXE_zipp"), file.to_str().unwrap()];
+    let out = run_with_input("stdin", src, &args, "one\n2\n1 2\n-6\n\nend");
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(
+        out,
+        "4 \"one\\n\" -3 \"\\nend\"\n[\"child\", \"a \\\"b\\\"\", \"\\u{1}\\u{c}é\"] Ok(\"x=1\")\n"
+    );
+}
+
 #[test]
 fn cli_rust_http_server_serves_multifile_api() {
     let port = find_free_port();

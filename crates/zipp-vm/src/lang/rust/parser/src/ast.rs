@@ -1,5 +1,6 @@
 //! AST definitions for `zipp-rsparse`.
 
+use crate::mbe::MacroScope;
 use crate::token::{FloatSuffix, IntSuffix, Span, Token};
 
 #[derive(Debug, Clone)]
@@ -57,9 +58,28 @@ pub enum ItemKind {
     ExternCrate(String, Option<String>),
 }
 
+/// Generic parameters with the bounds written in the parameter list and in
+/// the `where` clause. Lifetimes are not kept.
+#[derive(Debug, Clone, Default)]
+pub struct Generics {
+    pub params: Vec<GenericParam>,
+    pub wheres: Vec<(Type, Vec<Path>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenericParam {
+    pub name: String,
+    /// The type of a `const N: T` parameter.
+    pub const_ty: Option<Type>,
+    pub bounds: Vec<Path>,
+    /// The type that `T = Type` gives a parameter that is left out.
+    pub default: Option<Type>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FnItem {
     pub name: String,
+    pub generics: Generics,
     pub is_async: bool,
     pub is_const: bool,
     pub is_unsafe: bool,
@@ -81,6 +101,7 @@ pub struct FnParam {
 #[derive(Debug, Clone)]
 pub struct StructItem {
     pub name: String,
+    pub generics: Generics,
     pub fields: StructFields,
 }
 
@@ -111,6 +132,7 @@ pub struct TupleFieldDef {
 #[derive(Debug, Clone)]
 pub struct EnumItem {
     pub name: String,
+    pub generics: Generics,
     pub variants: Vec<EnumVariant>,
 }
 
@@ -125,6 +147,7 @@ pub struct EnumVariant {
 
 #[derive(Debug, Clone)]
 pub struct ImplItem {
+    pub generics: Generics,
     pub trait_path: Option<Path>,
     pub self_type: Type,
     pub items: Vec<Item>,
@@ -133,6 +156,8 @@ pub struct ImplItem {
 #[derive(Debug, Clone)]
 pub struct TraitItem {
     pub name: String,
+    pub generics: Generics,
+    pub supertraits: Vec<Path>,
     pub items: Vec<Item>,
 }
 
@@ -154,6 +179,7 @@ pub struct StaticItem {
 #[derive(Debug, Clone)]
 pub struct TypeAliasItem {
     pub name: String,
+    pub generics: Generics,
     pub target: Option<Type>,
 }
 
@@ -196,6 +222,8 @@ pub struct MacroCall {
     pub delim: MacroDelim,
     pub tokens: Vec<Token>,
     pub span: Span,
+    /// The macros that the arguments can call.
+    pub scope: MacroScope,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +247,7 @@ impl Path {
             segments: vec![PathSegment {
                 ident: name.into(),
                 type_args: Vec::new(),
+                bindings: Vec::new(),
             }],
             span,
         }
@@ -237,6 +266,9 @@ impl Path {
 pub struct PathSegment {
     pub ident: String,
     pub type_args: Vec<Type>,
+    /// Associated type bindings such as `Item = u32`. `Fn(A, B) -> C` keeps
+    /// its parameters as one tuple type argument and `C` as `Output`.
+    pub bindings: Vec<(String, Type)>,
 }
 
 #[derive(Debug, Clone)]
@@ -245,9 +277,24 @@ pub struct Type {
     pub span: Span,
 }
 
+impl Type {
+    pub fn path(path: Path) -> Self {
+        Self {
+            span: path.span,
+            kind: TypeKind::Path(path),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum TypeKind {
     Path(Path),
+    /// `<T as Trait>::Item`
+    Qualified {
+        ty: Box<Type>,
+        as_trait: Option<Path>,
+        item: Path,
+    },
     Tuple(Vec<Type>),
     Array(Box<Type>, Option<Box<Expr>>),
     Slice(Box<Type>),

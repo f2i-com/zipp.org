@@ -1,6 +1,6 @@
 //! Pratt expression parser for `zipp-rsparse`.
 
-use super::Parser;
+use super::{CallSite, Parser};
 use crate::ast::*;
 use crate::token::{Span, TokenKind};
 use crate::ParseError;
@@ -21,8 +21,10 @@ impl<'a> Parser<'a> {
     pub(crate) fn parse_stmt_expr(&mut self) -> Result<Expr, ParseError> {
         self.enter()?;
         let res = (|| {
+            let start = self.pos;
             let lhs = self.parse_prefix_expr(true)?;
             if super::stmt::expr_needs_no_semi(&lhs.kind)
+                && self.tokens[start].kind != TokenKind::LParen
                 && !matches!(self.peek_kind(), TokenKind::Dot | TokenKind::Question)
             {
                 return Ok(lhs);
@@ -97,9 +99,9 @@ impl<'a> Parser<'a> {
                 }
             }
 
-            // `as Type` cast (precedence 22)
+            // `as Type` cast (precedence 23): `a * b as T` is `a * (b as T)`
             if self.at(&TokenKind::As) {
-                if 22 < min_bp {
+                if 23 < min_bp {
                     break;
                 }
                 self.bump();
@@ -126,7 +128,8 @@ impl<'a> Parser<'a> {
                 } else {
                     self.bump().span
                 };
-                let end_expr = if self.can_start_expr() {
+                // In `for i in 0.. {` the brace starts the body.
+                let end_expr = if self.can_start_expr() && (allow_struct || !self.at(&TokenKind::LBrace)) {
                     Some(Box::new(self.parse_expr_bp(5, allow_struct)?))
                 } else {
                     None
@@ -153,14 +156,16 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let rhs = self.parse_expr_bp(2, allow_struct)?;
                 let span = lhs.span.merge(rhs.span);
-                lhs = Expr {
-                    kind: ExprKind::Assign {
+                let kind = if assign_op.is_none() && destructures(&lhs) {
+                    destructure(lhs, rhs, span)
+                } else {
+                    ExprKind::Assign {
                         op: assign_op,
                         left: Box::new(lhs),
                         right: Box::new(rhs),
-                    },
-                    span,
+                    }
                 };
+                lhs = Expr { kind, span };
                 continue;
             }
 
@@ -210,34 +215,6 @@ impl<'a> Parser<'a> {
                 span: recv_span.merge(span),
             });
         }
-        // Chained tuple index `.0.1` lexed as a float token `"0.1"`
-        if matches!(self.peek_kind(), TokenKind::Float(_, _)) {
-            let tok = self.bump();
-            let raw = self
-                .source
-                .get(tok.span.start as usize..tok.span.end as usize)
-                .unwrap_or("");
-            if let Some((a, b)) = raw.split_once('.') {
-                if let (Ok(i1), Ok(i2)) = (a.parse::<usize>(), b.parse::<usize>()) {
-                    let mid = Expr {
-                        kind: ExprKind::TupleIndex {
-                            receiver: Box::new(receiver),
-                            index: i1,
-                        },
-                        span: recv_span.merge(tok.span),
-                    };
-                    return Ok(Expr {
-                        kind: ExprKind::TupleIndex {
-                            receiver: Box::new(mid),
-                            index: i2,
-                        },
-                        span: recv_span.merge(tok.span),
-                    });
-                }
-            }
-            return Err(ParseError::new("invalid tuple index", tok.span));
-        }
-
         // Field access or method call (`.foo`, `.foo()`, `.foo::<T>()`)
         let (name, nspan) = self.parse_ident()?;
         let mut type_args = Vec::new();
@@ -281,7 +258,7 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
-    fn parse_prefix_expr(&mut self, allow_struct: bool) -> Result<Expr, ParseError> {
+    pub(crate) fn parse_prefix_expr(&mut self, allow_struct: bool) -> Result<Expr, ParseError> {
         let start = self.peek().span;
         match self.peek_kind().clone() {
             // Literals
@@ -428,7 +405,8 @@ impl<'a> Parser<'a> {
                 if !inclusive {
                     self.bump();
                 }
-                let end_expr = if self.can_start_expr() {
+                // In `for i in 0.. {` the brace starts the body.
+                let end_expr = if self.can_start_expr() && (allow_struct || !self.at(&TokenKind::LBrace)) {
                     Some(Box::new(self.parse_expr_bp(5, allow_struct)?))
                 } else {
                     None
@@ -571,10 +549,29 @@ impl<'a> Parser<'a> {
                     TokenKind::While => self.parse_while_expr(Some(lbl), start),
                     TokenKind::For => self.parse_for_expr(Some(lbl), start),
                     TokenKind::LBrace => {
+                        // A loop that ends with its first round.
                         let block = self.parse_block()?;
                         let span = start.merge(block.span);
-                        Ok(Expr {
+                        let value = Expr {
                             kind: ExprKind::Block(block),
+                            span,
+                        };
+                        let leave = Expr {
+                            kind: ExprKind::Break {
+                                label: Some(lbl.clone()),
+                                value: Some(Box::new(value)),
+                            },
+                            span,
+                        };
+                        Ok(Expr {
+                            kind: ExprKind::Loop {
+                                label: Some(lbl),
+                                body: Block {
+                                    stmts: Vec::new(),
+                                    tail: Some(Box::new(leave)),
+                                    span,
+                                },
+                            },
                             span,
                         })
                     }
@@ -659,6 +656,9 @@ impl<'a> Parser<'a> {
             | TokenKind::SelfUpper
             | TokenKind::Super
             | TokenKind::Crate => {
+                if self.expand_call(CallSite::Expr)? {
+                    return self.parse_prefix_expr(allow_struct);
+                }
                 let path = self.parse_path(false)?;
                 // Macro invocation `foo!(...)`
                 if self.eat(&TokenKind::Bang) {
@@ -670,6 +670,7 @@ impl<'a> Parser<'a> {
                             delim,
                             tokens,
                             span: start.merge(end),
+                            scope: self.macros.clone(),
                         }),
                         span: start.merge(end),
                     });
@@ -713,8 +714,14 @@ impl<'a> Parser<'a> {
         let mut fields = Vec::new();
         let mut rest = None;
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-            if self.eat(&TokenKind::DotDot) {
-                rest = Some(Box::new(self.parse_expr()?));
+            if self.at(&TokenKind::DotDot) {
+                let span = self.bump().span;
+                // `S { x, .. } = s` has no base expression.
+                rest = Some(Box::new(if self.at(&TokenKind::RBrace) {
+                    Expr { kind: open_range(), span }
+                } else {
+                    self.parse_expr()?
+                }));
                 let _ = self.eat(&TokenKind::Comma);
                 break;
             }
@@ -1029,7 +1036,8 @@ impl<'a> Parser<'a> {
         // 16: &
         // 18: << >>
         // 20: + -
-        // 22: * / %  (and `as` at 22)
+        // 22: * / %
+        // 23: as
         let (op, prec) = match self.peek_kind() {
             TokenKind::PipePipe => (BinOp::Or, 6),
             TokenKind::AmpAmp => (BinOp::And, 8),
@@ -1053,4 +1061,132 @@ impl<'a> Parser<'a> {
         };
         Some((op, prec, prec + 1))
     }
+}
+
+fn open_range() -> ExprKind {
+    ExprKind::Range {
+        start: None,
+        end: None,
+        inclusive: false,
+    }
+}
+
+fn is_open_range(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Range {
+            start: None,
+            end: None,
+            inclusive: false
+        }
+    )
+}
+
+/// Whether an assignment to `left` takes a value apart.
+fn destructures(left: &Expr) -> bool {
+    match &left.kind {
+        ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Struct { .. } => true,
+        ExprKind::Call { callee, .. } => matches!(callee.kind, ExprKind::Path(_)),
+        _ => false,
+    }
+}
+
+/// `(a, b.c) = right` as `{ let (x, y) = right; a = x; b.c = y; }`.
+fn destructure(left: Expr, right: Expr, span: Span) -> ExprKind {
+    let stmt = |kind| Stmt {
+        attrs: Vec::new(),
+        kind,
+        span,
+    };
+    let bind = |pat, init| {
+        stmt(StmtKind::Let {
+            pat,
+            ty: None,
+            init: Some(init),
+            else_block: None,
+        })
+    };
+    let mut targets = Vec::new();
+    let mut stmts = Vec::new();
+    match (left.kind, right.kind) {
+        // No tuple is needed when both sides are written as one.
+        (ExprKind::Tuple(ls), ExprKind::Tuple(rs)) if ls.len() == rs.len() && !ls.iter().any(is_open_range) => {
+            for (l, r) in ls.into_iter().zip(rs) {
+                stmts.push(bind(target_pat(l, &mut targets), r));
+            }
+        }
+        (l, r) => {
+            let left = Expr { kind: l, ..left };
+            let right = Expr { kind: r, ..right };
+            stmts.push(bind(target_pat(left, &mut targets), right));
+        }
+    }
+    stmts.extend(targets.into_iter().map(|(name, target)| {
+        let value = Expr {
+            kind: ExprKind::Path(Path::simple(name, span)),
+            span,
+        };
+        stmt(StmtKind::Expr {
+            expr: Expr {
+                kind: ExprKind::Assign {
+                    op: None,
+                    left: Box::new(target),
+                    right: Box::new(value),
+                },
+                span,
+            },
+            has_semi: true,
+        })
+    }));
+    ExprKind::Block(Block {
+        stmts,
+        tail: None,
+        span,
+    })
+}
+
+/// The pattern for one side of a destructuring assignment. Every place in it
+/// becomes a variable, whose name no program can write.
+fn target_pat(e: Expr, targets: &mut Vec<(String, Expr)>) -> Pat {
+    let span = e.span;
+    let kind = match e.kind {
+        ExprKind::Path(p) if p.segments.len() == 1 && p.segments[0].ident == "_" => PatKind::Wildcard,
+        ExprKind::Tuple(es) => PatKind::Tuple(es.into_iter().map(|e| target_pat(e, targets)).collect()),
+        ExprKind::Array(es) => PatKind::Slice(es.into_iter().map(|e| target_pat(e, targets)).collect()),
+        ExprKind::Struct { path, fields, rest } => PatKind::Struct {
+            path,
+            fields: fields
+                .into_iter()
+                .map(|f| FieldPat {
+                    pat: target_pat(f.value, targets),
+                    name: f.name,
+                    span: f.span,
+                })
+                .collect(),
+            has_rest: rest.is_some(),
+        },
+        ExprKind::Call { callee, args } if matches!(callee.kind, ExprKind::Path(_)) => {
+            let ExprKind::Path(path) = callee.kind else { unreachable!() };
+            PatKind::TupleStruct {
+                path,
+                elems: args.into_iter().map(|e| target_pat(e, targets)).collect(),
+            }
+        }
+        kind => {
+            let e = Expr { kind, span };
+            if is_open_range(&e) {
+                PatKind::Rest
+            } else {
+                let name = format!("#{}", targets.len());
+                targets.push((name.clone(), e));
+                PatKind::Ident {
+                    is_mut: false,
+                    is_ref: false,
+                    name,
+                    subpat: None,
+                }
+            }
+        }
+    };
+    Pat { kind, span }
 }

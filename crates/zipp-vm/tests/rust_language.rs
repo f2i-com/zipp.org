@@ -649,7 +649,7 @@ fn serde_attributes_nested_types_and_generics() {
             user_id: i64,
             #[serde(rename = "full_name")]
             display_name: String,
-            #[serde(skip_serializing)]
+            #[serde(skip_serializing, default)]
             password_hash: String,
             #[serde(skip_serializing_if = "Option::is_none")]
             bio: Option<String>,

@@ -424,7 +424,7 @@
         }
         if (v.__rs === 7) return { __blob: v.items.map(function (b) { return Number(deref(b)) & 0xFF; }) };
         if (v.__rs === 15) {
-            if (v.kind === "json") return JSON.stringify(v.v);
+            if (v.kind === "json") return rt.jsonText(v.v);
             if (v.kind === "path") return v.p;
             if (v.kind === "uuid") return v.s;
             if (v.kind === "offset_datetime" || v.kind === "datetime") return formatOffsetDateTime(v.ns, "rfc3339");
@@ -499,7 +499,7 @@
         }
         if (base === "Value" || base === "serde_json::Value") {
             if (typeof raw === "string") {
-                try { return R.mkJson(JSON.parse(raw)); } catch (_) { return R.mkJson(raw); }
+                try { return R.mkJson(rt.parseJson(raw)); } catch (_) { return R.mkJson(raw); }
             }
             return R.mkJson(raw);
         }
@@ -598,14 +598,10 @@
             if (str === undefined || str === null) return None;
             return Some(coerceQueryScalar(str, td.args[0] || ""));
         }
-        if (base === "bool") return str === "true" || str === "1" || str === "yes";
-        if (/^[iu](8|16|32|64|size)$/.test(base)) {
-            const n = parseInt(str, 10);
-            return Number.isNaN(n) ? 0 : n;
-        }
-        if (base === "f32" || base === "f64") {
-            const f = parseFloat(str);
-            return Number.isNaN(f) ? 0 : f;
+        if (base === "bool" || base === "char" || base === "f32" || base === "f64" || rt.INTS[base]) {
+            const got = R.callMethod(str, "parse", [], [base]);
+            if (got.__var === "Err") throw rt.fmtDisplay(got.__data[0]);
+            return got.__data[0];
         }
         if (base === "String") return R.mkString(str);
         const enShort = base && base.indexOf("::") >= 0 ? base.slice(base.lastIndexOf("::") + 2) : base;
@@ -632,7 +628,7 @@
             const st = stLookup;
             const cMeta = st.serde || null;
             const fMetas = (cMeta && cMeta.fields) ? cMeta.fields : null;
-            const obj = { __rs: 1, __type: st.shortName || shortBase, __tuple: false };
+            const obj = { __rs: 1, __type: st.name || shortBase, __tuple: false };
             for (let i = 0; i < st.fields.length; i++) {
                 const fname = st.fields[i][0];
                 const ftype = st.fields[i][1];
@@ -642,12 +638,16 @@
                     obj[fname] = coerceQueryScalar(rawObj[qkey], ftype);
                 } else if (Object.prototype.hasOwnProperty.call(rawObj, fname)) {
                     obj[fname] = coerceQueryScalar(rawObj[fname], ftype);
-                } else if (fm && fm.alias && Object.prototype.hasOwnProperty.call(rawObj, fm.alias)) {
-                    obj[fname] = coerceQueryScalar(rawObj[fm.alias], ftype);
+                } else if (rt.serdeAlias(fm, rawObj)) {
+                    obj[fname] = coerceQueryScalar(rawObj[rt.serdeAlias(fm, rawObj)], ftype);
                 } else if (fm && typeof fm.default_fn === "function") {
                     obj[fname] = fm.default_fn();
+                } else if (cMeta && cMeta.default) {
+                    obj[fname] = rt.defaultOf(st.name)[fname];
+                } else if (fm && fm.default || /^Option\b/.test(ftype)) {
+                    obj[fname] = rt.defaultOf(ftype);
                 } else {
-                    obj[fname] = rt.defaultOf(rt.parseTypeDesc(ftype).base);
+                    throw "missing field `" + qkey + "`";
                 }
             }
             return obj;
@@ -688,8 +688,9 @@
             case "Path": return R.mkTupleStruct("Path", [decodePathParams(req.pathParamList || [], inner)]);
             case "Query": return R.mkTupleStruct("Query", [fromQueryMap(req.queryMap, inner)]);
             case "Json": {
-                const raw = JSON.parse(req.body || "null");
-                return R.mkTupleStruct("Json", [rt.fromJsonRaw(raw, inner)]);
+                const got = rt.fromJsonText(req.body || "null", inner);
+                if (got.__var === "Err") throw got.__data[0].msg;
+                return R.mkTupleStruct("Json", [got.__data[0]]);
             }
             case "Extension": {
                 const key = inner.split("<")[0].trim();
@@ -1041,7 +1042,10 @@
                 break;
             case "anyhow_error":
                 if (name === "to_string") return R.mkString(obj.msg);
-                if (name === "root_cause") return obj.inner || obj;
+                if (name === "root_cause") return rt.errChain(obj).pop();
+                if (name === "chain") return rt.arrayIter(rt.errChain(obj));
+                if (name === "context") return rt.withContext(obj, args[0]);
+                if (name === "source") { const s = rt.errSource(obj); return s === null ? None : Some(s); }
                 break;
             case "socket_addr":
                 if (name === "ip") return mkIpAddr(obj.ip);
@@ -1692,7 +1696,9 @@
             return R.mkEnumTuple("Message", last, args);
         }
         if (last === "Json" && (pathParts.length === 1 || parent === "axum" || parent === "extract" || parent === "response")) {
-            return R.mkTupleStruct("Json", [args[0]]);
+            const json = R.mkTupleStruct("Json", [args[0]]);
+            if (typeArgs && typeArgs[0]) json.__json = typeArgs[0];
+            return json;
         }
         if (last === "State" && (pathParts.length === 1 || parent === "axum" || parent === "extract")) {
             return R.mkTupleStruct("State", [args[0]]);
@@ -1749,7 +1755,7 @@
             if (last === "Array") return rt.mkJson(rt.toJsonRaw(args[0]));
             if (last === "String") return rt.mkJson(strVal(args[0]));
             if (last === "Bool") return rt.mkJson(!!deref(args[0]));
-            if (last === "Number") return rt.mkJson(Number(deref(args[0])));
+            if (last === "Number" || last === "from") return R.mkJson(rt.toJsonRaw(args[0], typeArgs && typeArgs[0]));
         }
         if (parent === "Number" && (last === "from_f64" || last === "from")) {
             const n = Number(deref(args[0]));
@@ -1907,7 +1913,7 @@
             return { __rs: 15, kind: "jwt_validation", leeway: 60, validate_exp: true };
         }
         if ((parent === "jsonwebtoken" || pathParts.length === 1) && last === "encode" && args.length === 3) {
-            const claimsJson = JSON.stringify(rt.toJsonRaw(args[1]));
+            const claimsJson = rt.toJsonText(args[1], typeArgs && typeArgs[0]);
             const key = deref(args[2]);
             const tok = rt.cryptoCall("jwt_sign_hex", claimsJson, key ? key.hex : "");
             return typeof tok === "string" && tok.length > 0
@@ -1927,10 +1933,10 @@
                     const leeway = val && typeof val.leeway === "number" ? val.leeway : 60;
                     if (nowSec > parsed.exp + leeway) return Err(R.mkString("JWT expired"));
                 }
-                const claims = rt.fromJsonRaw(parsed, typeArgs && typeArgs[0] ? typeArgs[0] : "");
+                const claims = rt.fromJsonRaw(rt.parseJson(raw), typeArgs && typeArgs[0]);
                 return Ok({ __rs: 1, __type: "TokenData", __tuple: false, header: { __rs: 15, kind: "jwt_header" }, claims: claims });
             } catch (e) {
-                return Err(R.mkString("invalid JWT payload: " + String(e)));
+                return Err(R.mkString("invalid JWT payload: " + (e.msg || String(e))));
             }
         }
 
@@ -1995,7 +2001,7 @@
         }
         if (parent === "anyhow") {
             if (last === "Ok") return Ok(args[0]);
-            if (last === "anyhow") return { __rs: 15, kind: "anyhow_error", msg: strVal(args[0]), inner: null };
+            if (last === "anyhow") return rt.mkAnyhow(strVal(args[0]), null);
         }
         if (parent === "Error" && last === "last_os_error") {
             return rt.mkIoErr("Other", "OS API unavailable in ZIPP VM");
@@ -2004,7 +2010,7 @@
             return rt.mkIoErr("Other", "OS error " + String(deref(args[0])));
         }
         if (parent === "Error" && last === "msg") {
-            return { __rs: 15, kind: "anyhow_error", msg: strVal(args[0]), inner: null };
+            return rt.mkAnyhow(strVal(args[0]), null);
         }
         if (parent === "SocketAddr" && (last === "new" || last === "from")) {
             if (args.length === 2) return mkSocketAddr(strVal(args[0]), Number(deref(args[1])));
@@ -2028,20 +2034,6 @@
         if (root === "windows_sys") {
             // Safe no-op fallback for raw Win32 FFI calls (e.g. OpenProcessToken / OpenProcess)
             return 0;
-        }
-        if (parent === "serde_json" && last === "from_value") {
-            const v = deref(args[0]);
-            const raw = (v && v.__rs === 15 && v.kind === "json") ? v.v : rt.toJsonRaw(v);
-            try { return Ok(rt.fromJsonRaw(raw, typeArgs && typeArgs[0] ? typeArgs[0] : "")); }
-            catch (e) { return Err(R.mkString(String(e))); }
-        }
-        if (parent === "serde_json" && last === "from_slice") {
-            try {
-                const raw = JSON.parse(bytesToStr(args[0]));
-                return Ok(rt.fromJsonRaw(raw, typeArgs && typeArgs[0] ? typeArgs[0] : ""));
-            } catch (e) {
-                return Err(R.mkString(String(e)));
-            }
         }
         // `str::to_owned` / `String::from` passed as a function value or called as associated fn
         if (parent === "str" && last === "to_owned") return R.mkString(strVal(args[0]));

@@ -1,6 +1,6 @@
 //! Item parsing (`fn`, `struct`, `enum`, `impl`, `trait`, `mod`, `use`, `const`, `static`, `type`, `macro_rules!`).
 
-use super::Parser;
+use super::{CallSite, Parser};
 use crate::ast::*;
 use crate::token::{Span, Token, TokenKind};
 use crate::ParseError;
@@ -49,7 +49,9 @@ impl<'a> Parser<'a> {
         self.enter()?;
         let res = self.parse_item_inner(attrs, start);
         self.leave();
-        res
+        let item = res?;
+        self.derive_error(&item.attrs, &item.kind, item.span)?;
+        Ok(item)
     }
 
     fn parse_item_inner(&mut self, attrs: Vec<Attribute>, start: Span) -> Result<Item, ParseError> {
@@ -168,6 +170,7 @@ impl<'a> Parser<'a> {
                     delim,
                     tokens,
                     span: start.merge(end),
+                    scope: self.macros.clone(),
                 })
             }
         };
@@ -188,7 +191,7 @@ impl<'a> Parser<'a> {
     ) -> Result<FnItem, ParseError> {
         self.expect(&TokenKind::Fn, "`fn`")?;
         let (name, _) = self.parse_ident()?;
-        self.skip_generics()?;
+        let mut generics = self.parse_generics()?;
         self.expect(&TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
         while !self.at(&TokenKind::RParen) && !self.at_eof() {
@@ -223,7 +226,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        self.skip_where_clause()?;
+        self.parse_where_clause(&mut generics)?;
         let body = if self.eat(&TokenKind::Semi) {
             None
         } else {
@@ -231,6 +234,7 @@ impl<'a> Parser<'a> {
         };
         Ok(FnItem {
             name,
+            generics,
             is_async,
             is_const,
             is_unsafe,
@@ -279,14 +283,14 @@ impl<'a> Parser<'a> {
     fn parse_struct_item(&mut self) -> Result<StructItem, ParseError> {
         self.expect(&TokenKind::Struct, "`struct`")?;
         let (name, _) = self.parse_ident()?;
-        self.skip_generics()?;
+        let mut generics = self.parse_generics()?;
         let fields = if self.at(&TokenKind::LParen) {
             let tuple_fields = self.parse_tuple_fields()?;
-            self.skip_where_clause()?;
+            self.parse_where_clause(&mut generics)?;
             self.expect(&TokenKind::Semi, "`;`")?;
             StructFields::Tuple(tuple_fields)
         } else {
-            self.skip_where_clause()?;
+            self.parse_where_clause(&mut generics)?;
             if self.at(&TokenKind::LBrace) {
                 StructFields::Named(self.parse_named_fields()?)
             } else {
@@ -294,7 +298,7 @@ impl<'a> Parser<'a> {
                 StructFields::Unit
             }
         };
-        Ok(StructItem { name, fields })
+        Ok(StructItem { name, generics, fields })
     }
 
     fn parse_named_fields(&mut self) -> Result<Vec<FieldDef>, ParseError> {
@@ -349,8 +353,8 @@ impl<'a> Parser<'a> {
     fn parse_enum_item(&mut self) -> Result<EnumItem, ParseError> {
         self.expect(&TokenKind::Enum, "`enum`")?;
         let (name, _) = self.parse_ident()?;
-        self.skip_generics()?;
-        self.skip_where_clause()?;
+        let mut generics = self.parse_generics()?;
+        self.parse_where_clause(&mut generics)?;
         self.expect(&TokenKind::LBrace, "`{`")?;
         let mut variants = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
@@ -382,12 +386,12 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&TokenKind::RBrace, "`}`")?;
-        Ok(EnumItem { name, variants })
+        Ok(EnumItem { name, generics, variants })
     }
 
     fn parse_impl_item(&mut self) -> Result<ImplItem, ParseError> {
         self.expect(&TokenKind::Impl, "`impl`")?;
-        self.skip_generics()?;
+        let mut generics = self.parse_generics()?;
         let _const_trait = self.eat(&TokenKind::Const);
         let _neg_trait = self.eat(&TokenKind::Bang);
         let first_ty = self.parse_type()?;
@@ -406,7 +410,7 @@ impl<'a> Parser<'a> {
         } else {
             (None, first_ty)
         };
-        self.skip_where_clause()?;
+        self.parse_where_clause(&mut generics)?;
         self.expect(&TokenKind::LBrace, "`{`")?;
         while self.is_inner_attr() {
             let _ = self.parse_attr(true)?;
@@ -416,10 +420,14 @@ impl<'a> Parser<'a> {
             if self.eat(&TokenKind::Semi) {
                 continue;
             }
+            if self.expand_call(CallSite::Item)? {
+                continue;
+            }
             items.push(self.parse_item()?);
         }
         self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(ImplItem {
+            generics,
             trait_path,
             self_type,
             items,
@@ -429,11 +437,13 @@ impl<'a> Parser<'a> {
     fn parse_trait_item(&mut self) -> Result<TraitItem, ParseError> {
         self.expect(&TokenKind::Trait, "`trait`")?;
         let (name, _) = self.parse_ident()?;
-        self.skip_generics()?;
-        if self.eat(&TokenKind::Colon) {
-            let _ = self.parse_trait_bounds()?;
-        }
-        self.skip_where_clause()?;
+        let mut generics = self.parse_generics()?;
+        let supertraits = if self.eat(&TokenKind::Colon) {
+            self.parse_trait_bounds()?
+        } else {
+            Vec::new()
+        };
+        self.parse_where_clause(&mut generics)?;
         self.expect(&TokenKind::LBrace, "`{`")?;
         while self.is_inner_attr() {
             let _ = self.parse_attr(true)?;
@@ -443,10 +453,13 @@ impl<'a> Parser<'a> {
             if self.eat(&TokenKind::Semi) {
                 continue;
             }
+            if self.expand_call(CallSite::Item)? {
+                continue;
+            }
             items.push(self.parse_item()?);
         }
         self.expect(&TokenKind::RBrace, "`}`")?;
-        Ok(TraitItem { name, items })
+        Ok(TraitItem { name, generics, supertraits, items })
     }
 
     fn parse_const_item(&mut self) -> Result<ConstItem, ParseError> {
@@ -483,18 +496,18 @@ impl<'a> Parser<'a> {
     fn parse_type_alias_item(&mut self) -> Result<TypeAliasItem, ParseError> {
         self.expect(&TokenKind::Type, "`type`")?;
         let (name, _) = self.parse_ident()?;
-        self.skip_generics()?;
+        let mut generics = self.parse_generics()?;
         if self.eat(&TokenKind::Colon) {
             let _ = self.parse_trait_bounds()?;
         }
-        self.skip_where_clause()?;
+        self.parse_where_clause(&mut generics)?;
         let target = if self.eat(&TokenKind::Eq) {
             Some(self.parse_type()?)
         } else {
             None
         };
         self.expect(&TokenKind::Semi, "`;`")?;
-        Ok(TypeAliasItem { name, target })
+        Ok(TypeAliasItem { name, generics, target })
     }
 
     fn parse_mod_item(&mut self) -> Result<ModItem, ParseError> {
@@ -510,6 +523,9 @@ impl<'a> Parser<'a> {
             let mut body = Vec::new();
             while !self.at(&TokenKind::RBrace) && !self.at_eof() {
                 if self.eat(&TokenKind::Semi) {
+                    continue;
+                }
+                if self.expand_call(CallSite::Item)? {
                     continue;
                 }
                 body.push(self.parse_item()?);
@@ -584,6 +600,7 @@ impl<'a> Parser<'a> {
             self.eat(&TokenKind::Semi);
         }
         let rules = parse_macro_rules_body(&tokens);
+        std::rc::Rc::make_mut(&mut self.macros).insert(name.clone(), std::rc::Rc::new(rules.clone()));
         Ok(MacroRulesItem { name, rules })
     }
 }

@@ -11,30 +11,35 @@ function __zipp_rs_worker_request(reqJson) { return __zipp_rs.__rt.dispatchWorke
     rt.exitStatus = function () { return exitCode; };
     R.setMain = function (fn) { mainFn = fn; };
 
+    function setExit(code) {
+        exitCode = code;
+        if (typeof __zipp_rs_io === "function") __zipp_rs_io("exit_status", String(code));
+    }
+
     function handleMainResult(res) {
         const v = rt.deref(res);
         if (v && typeof v === "object" && v.__rs === 2 && v.__enum === "Result" && v.__var === "Err") {
             rt.writeStderr("Error: " + rt.fmtDebug(v.__data[0]) + "\n");
-            exitCode = 1;
+            setExit(1);
         }
     }
 
     function handleFatal(e) {
         if (e && e.isRsExit) {
-            exitCode = e.code;
+            setExit(e.code);
             return;
         }
         if (e && e.isRsPanic) {
             const text = "thread 'main' panicked at: " + e.message;
             rt.writeStderr(text + "\n");
-            exitCode = 101;
+            setExit(101);
             const err = new Error(text);
             err.name = "RustPanic";
             throw err;
         }
         const text = "runtime error: " + String(e);
         rt.writeStderr(text + "\n");
-        exitCode = 101;
+        setExit(101);
         throw e;
     }
 
@@ -123,7 +128,7 @@ function __zipp_rs_worker_request(reqJson) { return __zipp_rs.__rt.dispatchWorke
         }
         const statusStr = failed === 0 ? "ok" : "FAILED";
         rt.writeStdout("\ntest result: " + statusStr + ". " + passed + " passed; " + failed + " failed; " + ignored + " ignored\n\n");
-        exitCode = failed === 0 ? 0 : 101;
+        setExit(failed === 0 ? 0 : 101);
         return failed === 0;
     };
 

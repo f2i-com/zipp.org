@@ -174,6 +174,16 @@ impl Token {
     }
 }
 
+const KEYWORDS: [&str; 38] = [
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn",
+    "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self",
+    "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+];
+
+pub fn keyword_text(kind: &TokenKind) -> Option<&'static str> {
+    KEYWORDS.into_iter().find(|w| keyword_from_str(w).as_ref() == Some(kind))
+}
+
 pub fn keyword_from_str(s: &str) -> Option<TokenKind> {
     Some(match s {
         "as" => TokenKind::As,

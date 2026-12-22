@@ -1,49 +1,10 @@
-//! Module tree resolution, symbol table, `use` alias expansion, static numeric type
-//! inference (for truncating integer division & direct JIT fast paths), and
-//! per-function closure/mutable-reference capture analysis.
+//! Module tree resolution, symbol table, `use` alias expansion and the
+//! attributes the compiler understands.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use zipp_rsparse::ast::*;
-use zipp_rsparse::token::{FloatSuffix, IntSuffix};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NumKind {
-    Int,
-    // Dynamic pointer-sized bounds can also exceed the exact Number range.
-    Size,
-    // 64/128-bit values can be represented by either a Number or a BigInt.
-    // Retain the declared width for bitwise operations.
-    Wide(IntSuffix),
-    Float,
-    Unknown,
-}
-
-impl NumKind {
-    pub fn from_type(ty: &Type) -> Self {
-        match &ty.kind {
-            TypeKind::Path(p) => match p.last_ident() {
-                "i8" | "i16" | "i32" | "u8" | "u16" | "u32" => NumKind::Int,
-                "isize" | "usize" => NumKind::Size,
-                "i64" => NumKind::Wide(IntSuffix::I64),
-                "u64" => NumKind::Wide(IntSuffix::U64),
-                "i128" => NumKind::Wide(IntSuffix::I128),
-                "u128" => NumKind::Wide(IntSuffix::U128),
-                "f32" | "f64" => NumKind::Float,
-                _ => NumKind::Unknown,
-            },
-            TypeKind::Ref { inner, .. } => Self::from_type(inner),
-            _ => NumKind::Unknown,
-        }
-    }
-
-    pub fn is_numeric(self) -> bool {
-        self != NumKind::Unknown
-    }
-
-    pub fn is_integer(self) -> bool {
-        matches!(self, NumKind::Int | NumKind::Size | NumKind::Wide(_))
-    }
-}
+use zipp_rsparse::mbe::MacroScope;
 
 pub(super) fn type_base_name(ty: &Type) -> String {
     match &ty.kind {
@@ -216,113 +177,51 @@ fn classify_axum_param(syms: &CrateSymbols, mod_prefix: &str, ty: &Type) -> (Str
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct SerdeFieldMeta {
-    pub rename: Option<String>,
-    pub alias: Option<String>,
-    pub skip: bool,
-    pub skip_serializing: bool,
-    pub skip_deserializing: bool,
-    pub skip_serializing_if: Option<String>,
-    pub flatten: bool,
-    pub has_default: bool,
-    pub default_fn: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(super) struct SerdeContainerMeta {
-    pub rename_all: Option<String>,
-}
-
-pub(super) fn extract_serde_container(attrs: &[Attribute]) -> SerdeContainerMeta {
-    let mut meta = SerdeContainerMeta::default();
-    for a in attrs {
-        if a.path.last().map(|s| s.as_str()) == Some("serde") {
-            if let AttrArgs::Delimited(toks) = &a.args {
-                let mut i = 0;
-                while i < toks.len() {
-                    if let zipp_rsparse::token::TokenKind::Ident(k) = &toks[i].kind {
-                        if k == "rename_all"
-                            && matches!(
-                                toks.get(i + 1).map(|t| &t.kind),
-                                Some(zipp_rsparse::token::TokenKind::Eq)
-                            )
-                        {
-                            if let Some(zipp_rsparse::token::TokenKind::Str(v)) =
-                                toks.get(i + 2).map(|t| &t.kind)
-                            {
-                                meta.rename_all = Some(v.clone());
-                                i += 3;
-                                continue;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
+/// The settings in the `#[serde(..)]` attributes of a type, variant or field:
+/// names with the text they are set to. One that ZIPP does not follow is an
+/// error, since the JSON would silently be another one.
+pub(super) fn serde_settings(attrs: &[Attribute]) -> Result<Vec<(&str, Option<&str>)>, String> {
+    use zipp_rsparse::token::TokenKind as T;
+    let mut out = Vec::new();
+    for a in attrs.iter().filter(|a| a.path.last().is_some_and(|s| s == "serde")) {
+        let AttrArgs::Delimited(toks) = &a.args else { continue };
+        let mut i = 0;
+        while let Some(tok) = toks.get(i) {
+            let T::Ident(name) = &tok.kind else {
+                i += 1;
+                continue;
+            };
+            let next = |n: usize| toks.get(i + n).map(|t| &t.kind);
+            let value = match (next(1), next(2)) {
+                (Some(T::Eq), Some(T::Str(v))) => Some(v.as_str()),
+                _ => None,
+            };
+            match (name.as_str(), value) {
+                ("rename" | "alias" | "rename_all" | "tag" | "content" | "skip_serializing_if" | "default", Some(_))
+                | (
+                    "skip" | "skip_serializing" | "skip_deserializing" | "flatten" | "default" | "untagged"
+                    | "transparent" | "deny_unknown_fields",
+                    None,
+                ) => out.push((name.as_str(), value)),
+                // These only guide what the derive generates.
+                ("bound" | "borrow" | "expecting", _) => {}
+                _ => return Err(format!("Rust: ZIPP does not support the serde attribute `{name}`")),
             }
+            // Go on after the next comma that is not inside parentheses.
+            let mut depth = 0;
+            while let Some(t) = toks.get(i) {
+                match t.kind {
+                    T::LParen => depth += 1,
+                    T::RParen => depth -= 1,
+                    T::Comma if depth == 0 => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            i += 1;
         }
     }
-    meta
-}
-
-pub(super) fn extract_serde_field(attrs: &[Attribute]) -> SerdeFieldMeta {
-    let mut meta = SerdeFieldMeta::default();
-    for a in attrs {
-        if a.path.last().map(|s| s.as_str()) == Some("serde") {
-            if let AttrArgs::Delimited(toks) = &a.args {
-                let mut i = 0;
-                while i < toks.len() {
-                    if let zipp_rsparse::token::TokenKind::Ident(k) = &toks[i].kind {
-                        match k.as_str() {
-                            "skip" => meta.skip = true,
-                            "skip_serializing" => meta.skip_serializing = true,
-                            "skip_deserializing" => meta.skip_deserializing = true,
-                            "flatten" => meta.flatten = true,
-                            "default" => {
-                                meta.has_default = true;
-                                if matches!(
-                                    toks.get(i + 1).map(|t| &t.kind),
-                                    Some(zipp_rsparse::token::TokenKind::Eq)
-                                ) {
-                                    if let Some(zipp_rsparse::token::TokenKind::Str(v)) =
-                                        toks.get(i + 2).map(|t| &t.kind)
-                                    {
-                                        meta.default_fn = Some(v.clone());
-                                        i += 3;
-                                        continue;
-                                    }
-                                }
-                            }
-                            "rename" | "alias" | "skip_serializing_if" => {
-                                if matches!(
-                                    toks.get(i + 1).map(|t| &t.kind),
-                                    Some(zipp_rsparse::token::TokenKind::Eq)
-                                ) {
-                                    if let Some(zipp_rsparse::token::TokenKind::Str(v)) =
-                                        toks.get(i + 2).map(|t| &t.kind)
-                                    {
-                                        match k.as_str() {
-                                            "rename" => meta.rename = Some(v.clone()),
-                                            "alias" => meta.alias = Some(v.clone()),
-                                            "skip_serializing_if" => {
-                                                meta.skip_serializing_if = Some(v.clone())
-                                            }
-                                            _ => {}
-                                        }
-                                        i += 3;
-                                        continue;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    i += 1;
-                }
-            }
-        }
-    }
-    meta
+    Ok(out)
 }
 
 /// Evaluate `#[cfg(...)]` attributes on an item or statement (supporting `test`,
@@ -415,7 +314,10 @@ fn eval_cfg_tokens(toks: &[zipp_rsparse::token::Token], is_test_mode: bool) -> b
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub(super) struct StructInfo {
+    /// The tag of its values at run time: the plain name, or the whole path
+    /// when several types of the crate share that.
     pub name: String,
+    pub qname: String,
     pub is_tuple: bool,
     pub is_unit: bool,
     pub fields: Vec<(String, String)>, // (field_name_or_idx, type_base_name)
@@ -426,6 +328,7 @@ pub(super) struct StructInfo {
 #[allow(dead_code)]
 pub(super) struct EnumInfo {
     pub name: String,
+    pub qname: String,
     pub variants: HashMap<String, VariantKind>,
     pub derives: Vec<String>,
 }
@@ -442,12 +345,8 @@ pub(super) enum VariantKind {
 pub(super) struct CrateSymbols {
     /// Qualified free function name (`foo`, `mod1::bar`) -> ZIPP global slot index.
     pub fn_globals: HashMap<String, u32>,
-    /// Qualified function name -> return `NumKind` (for fast numeric expression inference!).
-    pub fn_ret_kinds: HashMap<String, NumKind>,
     /// Qualified static / const name -> ZIPP global slot index.
     pub static_globals: HashMap<String, u32>,
-    /// Qualified const name -> `NumKind`.
-    pub const_kinds: HashMap<String, NumKind>,
     /// Qualified struct name (and short name) -> StructInfo.
     pub structs: HashMap<String, StructInfo>,
     /// Qualified enum name (and short name) -> EnumInfo.
@@ -456,8 +355,9 @@ pub(super) struct CrateSymbols {
     pub use_aliases: HashMap<String, HashMap<String, (bool, Vec<String>)>>,
     /// Per-module `use Enum::*;` glob imports: `module_prefix -> Vec<(is_crate_rooted, Vec<String>)>`.
     pub use_globs: HashMap<String, Vec<(bool, Vec<String>)>>,
-    /// User-defined `macro_rules!` definitions by name.
-    pub macro_rules: HashMap<String, Vec<MacroRule>>,
+    /// Every `macro_rules!` of the crate, for calls of those that are not
+    /// visible by their position in the source.
+    pub macros: MacroScope,
     /// Method names in this crate that take `&mut self` (so receivers calling them are boxed!).
     pub mut_self_methods: HashSet<String>,
     /// Qualified module names present in this crate (e.g. `"issue_tracker::routes::auth"`).
@@ -479,7 +379,33 @@ impl CrateSymbols {
             ..Self::default()
         };
         syms.collect_module("", items, is_test_mode, alloc_global);
+        syms.set_tags();
         syms
+    }
+
+    /// Give types of the same name in different modules a tag of their own.
+    fn set_tags(&mut self) {
+        let mut paths: HashMap<String, HashSet<String>> = HashMap::new();
+        let all = self.structs.values().map(|i| (&i.name, &i.qname));
+        for (name, qname) in all.chain(self.enums.values().map(|i| (&i.name, &i.qname))) {
+            paths.entry(name.clone()).or_default().insert(qname.clone());
+        }
+        paths.retain(|_, qnames| qnames.len() > 1);
+        for i in self.structs.values_mut().filter(|i| paths.contains_key(&i.name)) {
+            i.name = i.qname.clone();
+        }
+        for i in self.enums.values_mut().filter(|i| paths.contains_key(&i.name)) {
+            i.name = i.qname.clone();
+        }
+    }
+
+    /// The enum that `path` names inside `module`.
+    fn enum_at(&self, module: &str, path: &[String]) -> Option<&EnumInfo> {
+        let q = path.join("::");
+        self.enums
+            .get(&qualify(module, &q))
+            .or_else(|| self.enums.get(&q))
+            .or_else(|| self.enums.get(path.last()?))
     }
 
     fn collect_module(
@@ -487,25 +413,20 @@ impl CrateSymbols {
         mod_prefix: &str,
         items: &[Item],
         is_test_mode: bool,
-        alloc_global: &mut impl FnMut(String) -> u32,
+        alloc_global: &mut dyn FnMut(String) -> u32,
     ) {
         for item in items {
             if !item_cfg_enabled(&item.attrs, is_test_mode) {
                 continue;
             }
+            self.collect_bodies(mod_prefix, item, is_test_mode, alloc_global);
             let derives = extract_derives(&item.attrs);
             match &item.kind {
                 ItemKind::Fn(f) => {
                     let qname = qualify(mod_prefix, &f.name);
                     let gname = format!("__rs_fn_{}", mangle(&qname));
                     let slot = alloc_global(gname);
-                    self.fn_globals.insert(qname.clone(), slot);
-                    let rkind = f
-                        .ret_type
-                        .as_ref()
-                        .map(NumKind::from_type)
-                        .unwrap_or(NumKind::Unknown);
-                    self.fn_ret_kinds.insert(qname, rkind);
+                    self.fn_globals.insert(qname, slot);
                 }
                 ItemKind::Impl(imp) => {
                     for ii in &imp.items {
@@ -547,6 +468,7 @@ impl CrateSymbols {
                     };
                     let info = StructInfo {
                         name: s.name.clone(),
+                        qname: qname.clone(),
                         is_tuple,
                         is_unit,
                         fields,
@@ -568,6 +490,7 @@ impl CrateSymbols {
                     }
                     let info = EnumInfo {
                         name: e.name.clone(),
+                        qname: qname.clone(),
                         variants,
                         derives,
                     };
@@ -577,14 +500,12 @@ impl CrateSymbols {
                 ItemKind::Const(c) => {
                     let qname = qualify(mod_prefix, &c.name);
                     let slot = alloc_global(format!("__rs_const_{}", mangle(&qname)));
-                    self.static_globals.insert(qname.clone(), slot);
-                    self.const_kinds.insert(qname, NumKind::from_type(&c.ty));
+                    self.static_globals.insert(qname, slot);
                 }
                 ItemKind::Static(s) => {
                     let qname = qualify(mod_prefix, &s.name);
                     let slot = alloc_global(format!("__rs_static_{}", mangle(&qname)));
-                    self.static_globals.insert(qname.clone(), slot);
-                    self.const_kinds.insert(qname, NumKind::from_type(&s.ty));
+                    self.static_globals.insert(qname, slot);
                 }
                 ItemKind::Mod(m) => {
                     if let Some(sub_items) = &m.items {
@@ -597,7 +518,7 @@ impl CrateSymbols {
                     self.collect_use(mod_prefix, &[], tree);
                 }
                 ItemKind::MacroRules(mr) => {
-                    self.macro_rules.insert(mr.name.clone(), mr.rules.clone());
+                    Rc::make_mut(&mut self.macros).insert(mr.name.clone(), Rc::new(mr.rules.clone()));
                 }
                 ItemKind::TypeAlias(ta) => {
                     if let Some(Type {
@@ -631,6 +552,24 @@ impl CrateSymbols {
                 _ => {}
             }
         }
+    }
+
+    /// Types declared in a function are known by name like any other. Its
+    /// functions and constants belong to the block.
+    fn collect_bodies(
+        &mut self,
+        mod_prefix: &str,
+        item: &Item,
+        is_test_mode: bool,
+        alloc_global: &mut dyn FnMut(String) -> u32,
+    ) {
+        super::types::for_each_body(item, &mut |b| {
+            super::types::for_each_block_item(b, &mut |it| match &it.kind {
+                ItemKind::Fn(_) => self.collect_bodies(mod_prefix, it, is_test_mode, alloc_global),
+                ItemKind::Const(_) | ItemKind::Static(_) | ItemKind::Use(_) => {}
+                _ => self.collect_module(mod_prefix, std::slice::from_ref(it), is_test_mode, alloc_global),
+            })
+        });
     }
 
     pub fn collect_use(&mut self, mod_prefix: &str, base: &[String], tree: &UseTree) {
@@ -756,12 +695,21 @@ impl CrateSymbols {
                         cur = cand;
                         break;
                     }
-                    if let Some(ename) = g_exp.last() {
-                        if let Some(einfo) = self.enums.get(ename) {
-                            if einfo.variants.contains_key(&raw[0]) {
-                                cur = cand;
-                                break;
-                            }
+                    if is_std_const(&g_exp, &raw[0]) {
+                        cur = cand;
+                        break;
+                    }
+                    // A name that the module imports itself.
+                    let module = g_exp.join("::");
+                    if let Some((rooted, target)) = self.use_aliases.get(&module).and_then(|a| a.get(&raw[0])) {
+                        cur = if *rooted { target.clone() } else { self.expand_if_child_mod(&module, target) };
+                        break;
+                    }
+                    if let Some(e) = self.enum_at(mod_prefix, &g_exp) {
+                        if e.variants.contains_key(&raw[0]) {
+                            cur = e.qname.split("::").map(str::to_owned).collect();
+                            cur.push(raw[0].clone());
+                            break;
                         }
                     }
                 }
@@ -855,9 +803,7 @@ impl CrateSymbols {
         let resolved = self.resolve_path(mod_prefix, raw);
         if resolved.len() >= 2 {
             let var = resolved.last().unwrap();
-            let enum_full = resolved[..resolved.len() - 1].join("::");
-            let enum_short = &resolved[resolved.len() - 2];
-            if let Some(info) = self.enums.get(&enum_full).or_else(|| self.enums.get(enum_short)) {
+            if let Some(info) = self.enum_at(mod_prefix, &resolved[..resolved.len() - 1]) {
                 if let Some(&vk) = info.variants.get(var) {
                     return Some((info.name.clone(), var.clone(), vk));
                 }
@@ -921,6 +867,76 @@ impl CrateSymbols {
         }
     }
 }
+
+/// Record a `use` declaration written inside a block.
+pub(super) fn record_use(
+    uses: &mut HashMap<String, Vec<String>>,
+    base: &[String],
+    tree: &UseTree,
+    module: &str,
+    syms: &CrateSymbols,
+) {
+    let mut full = base.to_vec();
+    full.extend(tree.prefix.iter().cloned());
+    match &tree.kind {
+        UseTreeKind::Simple(alias) => {
+            if full.last().is_some_and(|s| s == "self") {
+                full.pop();
+            }
+            if let Some(name) = alias.clone().or_else(|| full.last().cloned()) {
+                uses.insert(name, full);
+            }
+        }
+        UseTreeKind::Group(children) => {
+            for ch in children {
+                record_use(uses, &full, ch, module, syms);
+            }
+        }
+        UseTreeKind::Glob => {
+            // `use Enum::*` brings the variants into scope.
+            let target = match full.first().and_then(|f| uses.get(f)) {
+                Some(t) => t.iter().chain(&full[1..]).cloned().collect(),
+                None => full.clone(),
+            };
+            let resolved = syms.resolve_path(module, &target);
+            for name in STD_CONSTS.iter().chain(&ORDERINGS).chain(&ENTRIES).filter(|n| is_std_const(&resolved, n)) {
+                let mut path = resolved.clone();
+                path.push(name.to_string());
+                uses.insert(name.to_string(), path);
+            }
+            if let Some(info) = syms.enum_at(module, &resolved) {
+                for v in info.variants.keys() {
+                    let mut path: Vec<String> = info.qname.split("::").map(str::to_owned).collect();
+                    path.push(v.clone());
+                    uses.insert(v.clone(), path);
+                }
+            }
+        }
+    }
+}
+
+/// Constants of `std::f64::consts` and `std::f32::consts`.
+const STD_CONSTS: [&str; 19] = [
+    "PI", "TAU", "E", "SQRT_2", "LN_2", "LN_10", "LOG2_E", "LOG10_E", "LOG2_10", "LOG10_2", "FRAC_PI_2", "FRAC_PI_3",
+    "FRAC_PI_4", "FRAC_PI_6", "FRAC_PI_8", "FRAC_1_PI", "FRAC_2_PI", "FRAC_2_SQRT_PI", "FRAC_1_SQRT_2",
+];
+
+/// Whether `use path::*` brings the standard constant or variant `name` into
+/// scope.
+fn is_std_const(path: &[String], name: &str) -> bool {
+    match path {
+        [root, _, kind] if matches!(root.as_str(), "std" | "core") => match kind.as_str() {
+            "consts" => STD_CONSTS.contains(&name),
+            "Ordering" => ORDERINGS.contains(&name),
+            _ => false,
+        },
+        [root, _, map, kind] if root == "std" && map.ends_with("_map") && kind == "Entry" => ENTRIES.contains(&name),
+        _ => false,
+    }
+}
+
+const ENTRIES: [&str; 2] = ["Occupied", "Vacant"];
+const ORDERINGS: [&str; 3] = ["Less", "Equal", "Greater"];
 
 pub(super) fn qualify(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
@@ -1004,68 +1020,6 @@ pub(super) fn has_attr(attrs: &[Attribute], name: &str) -> bool {
     attrs.iter().any(|a| a.path.last().map(|s| s.as_str()) == Some(name))
 }
 
-// ---- Per-function analysis: boxed vars (`&mut x`, closure captures) & free captures ----
-
-#[derive(Default)]
-pub(super) struct FnAnalysis {
-    /// Local names in THIS function that must be stored in a `{ __rs: 6, v }` ref cell.
-    pub boxed_vars: HashSet<String>,
-    /// Free variables referenced inside this closure/fn that are not declared locally.
-    pub free_vars: Vec<String>,
-}
-
-pub(super) fn analyze_fn(
-    params: &[Pat],
-    body: &Block,
-    mut_self_methods: &HashSet<String>,
-) -> FnAnalysis {
-    let mut declared = HashSet::new();
-    for p in params {
-        collect_pat_names(p, &mut declared);
-    }
-    let mut boxed = HashSet::new();
-    let mut free = Vec::new();
-    let mut free_seen = HashSet::new();
-    scan_block(
-        body,
-        &mut declared,
-        &mut boxed,
-        &mut free,
-        &mut free_seen,
-        mut_self_methods,
-    );
-    FnAnalysis {
-        boxed_vars: boxed,
-        free_vars: free,
-    }
-}
-
-pub(super) fn analyze_closure(
-    params: &[Pat],
-    body: &Expr,
-    mut_self_methods: &HashSet<String>,
-) -> FnAnalysis {
-    let mut declared = HashSet::new();
-    for p in params {
-        collect_pat_names(p, &mut declared);
-    }
-    let mut boxed = HashSet::new();
-    let mut free = Vec::new();
-    let mut free_seen = HashSet::new();
-    scan_expr(
-        body,
-        &mut declared,
-        &mut boxed,
-        &mut free,
-        &mut free_seen,
-        mut_self_methods,
-    );
-    FnAnalysis {
-        boxed_vars: boxed,
-        free_vars: free,
-    }
-}
-
 pub(super) fn collect_pat_names(pat: &Pat, out: &mut HashSet<String>) {
     match &pat.kind {
         PatKind::Ident { name, subpat, .. } => {
@@ -1094,245 +1048,6 @@ pub(super) fn collect_pat_names(pat: &Pat, out: &mut HashSet<String>) {
     }
 }
 
-fn scan_block(
-    block: &Block,
-    declared: &mut HashSet<String>,
-    boxed: &mut HashSet<String>,
-    free: &mut Vec<String>,
-    free_seen: &mut HashSet<String>,
-    mut_self_methods: &HashSet<String>,
-) {
-    let mut inner_decl = declared.clone();
-    for stmt in &block.stmts {
-        match &stmt.kind {
-            StmtKind::Let {
-                pat,
-                init,
-                else_block,
-                ..
-            } => {
-                if let Some(e) = init {
-                    scan_expr(e, &mut inner_decl, boxed, free, free_seen, mut_self_methods);
-                }
-                if let Some(eb) = else_block {
-                    scan_block(eb, &mut inner_decl, boxed, free, free_seen, mut_self_methods);
-                }
-                collect_pat_names(pat, &mut inner_decl);
-            }
-            StmtKind::Expr { expr, .. } => {
-                scan_expr(expr, &mut inner_decl, boxed, free, free_seen, mut_self_methods);
-            }
-            _ => {}
-        }
-    }
-    if let Some(tail) = &block.tail {
-        scan_expr(tail, &mut inner_decl, boxed, free, free_seen, mut_self_methods);
-    }
-}
-
-fn scan_if_cond(
-    cond: &IfCond,
-    declared: &mut HashSet<String>,
-    boxed: &mut HashSet<String>,
-    free: &mut Vec<String>,
-    free_seen: &mut HashSet<String>,
-    mut_self_methods: &HashSet<String>,
-) {
-    match cond {
-        IfCond::Expr(e) => scan_expr(e, declared, boxed, free, free_seen, mut_self_methods),
-        IfCond::Let { pat, expr } => {
-            scan_expr(expr, declared, boxed, free, free_seen, mut_self_methods);
-            collect_pat_names(pat, declared);
-        }
-        IfCond::Chain(cs) => {
-            for c in cs {
-                scan_if_cond(c, declared, boxed, free, free_seen, mut_self_methods);
-            }
-        }
-    }
-}
-
-fn scan_expr(
-    expr: &Expr,
-    declared: &mut HashSet<String>,
-    boxed: &mut HashSet<String>,
-    free: &mut Vec<String>,
-    free_seen: &mut HashSet<String>,
-    mut_self_methods: &HashSet<String>,
-) {
-    match &expr.kind {
-        ExprKind::Path(p) => {
-            if p.segments.len() == 1 && !p.leading_colon {
-                let name = &p.segments[0].ident;
-                if !declared.contains(name) && free_seen.insert(name.clone()) {
-                    free.push(name.clone());
-                }
-            }
-        }
-        ExprKind::Ref { is_mut: true, expr: inner } => {
-            if let ExprKind::Path(p) = &inner.kind {
-                if p.segments.len() == 1 && !p.leading_colon {
-                    boxed.insert(p.segments[0].ident.clone());
-                }
-            }
-            scan_expr(inner, declared, boxed, free, free_seen, mut_self_methods);
-        }
-        ExprKind::Ref { expr: inner, .. }
-        | ExprKind::Unary { expr: inner, .. }
-        | ExprKind::Cast { expr: inner, .. }
-        | ExprKind::Try(inner)
-        | ExprKind::Await(inner)
-        | ExprKind::Field { receiver: inner, .. }
-        | ExprKind::TupleIndex { receiver: inner, .. } => {
-            scan_expr(inner, declared, boxed, free, free_seen, mut_self_methods);
-        }
-        ExprKind::Binary { left, right, .. }
-        | ExprKind::Assign { left, right, .. }
-        | ExprKind::Index {
-            receiver: left,
-            index: right,
-        }
-        | ExprKind::Repeat {
-            elem: left,
-            count: right,
-        } => {
-            scan_expr(left, declared, boxed, free, free_seen, mut_self_methods);
-            scan_expr(right, declared, boxed, free, free_seen, mut_self_methods);
-        }
-        ExprKind::Range { start, end, .. } => {
-            if let Some(s) = start {
-                scan_expr(s, declared, boxed, free, free_seen, mut_self_methods);
-            }
-            if let Some(e) = end {
-                scan_expr(e, declared, boxed, free, free_seen, mut_self_methods);
-            }
-        }
-        ExprKind::Tuple(es) | ExprKind::Array(es) => {
-            for e in es {
-                scan_expr(e, declared, boxed, free, free_seen, mut_self_methods);
-            }
-        }
-        ExprKind::Struct { fields, rest, .. } => {
-            for f in fields {
-                scan_expr(&f.value, declared, boxed, free, free_seen, mut_self_methods);
-            }
-            if let Some(r) = rest {
-                scan_expr(r, declared, boxed, free, free_seen, mut_self_methods);
-            }
-        }
-        ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => {
-            scan_block(b, declared, boxed, free, free_seen, mut_self_methods);
-        }
-        ExprKind::AsyncBlock { block, .. } => {
-            let inner_an = analyze_fn(&[], block, mut_self_methods);
-            for fv in inner_an.free_vars {
-                if declared.contains(&fv) {
-                    boxed.insert(fv);
-                } else if free_seen.insert(fv.clone()) {
-                    free.push(fv);
-                }
-            }
-        }
-        ExprKind::Closure { params, body, .. } => {
-            let pats: Vec<Pat> = params.iter().map(|(p, _)| p.clone()).collect();
-            let inner_an = analyze_closure(&pats, body, mut_self_methods);
-            for fv in inner_an.free_vars {
-                if declared.contains(&fv) {
-                    boxed.insert(fv);
-                } else if free_seen.insert(fv.clone()) {
-                    free.push(fv);
-                }
-            }
-        }
-        ExprKind::Call { callee, args } => {
-            scan_expr(callee, declared, boxed, free, free_seen, mut_self_methods);
-            for a in args {
-                scan_expr(a, declared, boxed, free, free_seen, mut_self_methods);
-            }
-        }
-        ExprKind::MethodCall {
-            receiver,
-            method,
-            args,
-            ..
-        } => {
-            // Methods like `opt.take()`, `opt.replace(v)`, or any `&mut self` user method
-            // may reassign `*self = ...`, so box the receiver local!
-            if matches!(method.as_str(), "take" | "replace") || mut_self_methods.contains(method) {
-                if let ExprKind::Path(p) = &receiver.kind {
-                    if p.segments.len() == 1 && !p.leading_colon {
-                        boxed.insert(p.segments[0].ident.clone());
-                    }
-                }
-            }
-            scan_expr(receiver, declared, boxed, free, free_seen, mut_self_methods);
-            for a in args {
-                scan_expr(a, declared, boxed, free, free_seen, mut_self_methods);
-            }
-        }
-        ExprKind::If {
-            cond,
-            then_block,
-            else_branch,
-        } => {
-            let mut then_decl = declared.clone();
-            scan_if_cond(cond, &mut then_decl, boxed, free, free_seen, mut_self_methods);
-            scan_block(then_block, &mut then_decl, boxed, free, free_seen, mut_self_methods);
-            if let Some(eb) = else_branch {
-                scan_expr(eb, declared, boxed, free, free_seen, mut_self_methods);
-            }
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            scan_expr(scrutinee, declared, boxed, free, free_seen, mut_self_methods);
-            for arm in arms {
-                let mut arm_decl = declared.clone();
-                collect_pat_names(&arm.pat, &mut arm_decl);
-                if let Some(g) = &arm.guard {
-                    scan_expr(g, &mut arm_decl, boxed, free, free_seen, mut_self_methods);
-                }
-                scan_expr(&arm.body, &mut arm_decl, boxed, free, free_seen, mut_self_methods);
-            }
-        }
-        ExprKind::Loop { body, .. } => {
-            scan_block(body, declared, boxed, free, free_seen, mut_self_methods);
-        }
-        ExprKind::While { cond, body, .. } => {
-            let mut loop_decl = declared.clone();
-            scan_if_cond(cond, &mut loop_decl, boxed, free, free_seen, mut_self_methods);
-            scan_block(body, &mut loop_decl, boxed, free, free_seen, mut_self_methods);
-        }
-        ExprKind::For { pat, iter, body, .. } => {
-            scan_expr(iter, declared, boxed, free, free_seen, mut_self_methods);
-            let mut loop_decl = declared.clone();
-            collect_pat_names(pat, &mut loop_decl);
-            scan_block(body, &mut loop_decl, boxed, free, free_seen, mut_self_methods);
-        }
-        ExprKind::Break { value: Some(v), .. } | ExprKind::Return(Some(v)) => {
-            scan_expr(v, declared, boxed, free, free_seen, mut_self_methods);
-        }
-        ExprKind::MacroCall(mc) => {
-            for tok in &mc.tokens {
-                match &tok.kind {
-                    zipp_rsparse::token::TokenKind::Ident(id) => {
-                        if !declared.contains(id) && free_seen.insert(id.clone()) {
-                            free.push(id.clone());
-                        }
-                    }
-                    zipp_rsparse::token::TokenKind::Str(s) => {
-                        for cap in extract_format_captures(s) {
-                            if !declared.contains(&cap) && free_seen.insert(cap.clone()) {
-                                free.push(cap);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Extract Rust 1.58+ inline format captures like `"{name}"`, `"{count:?}"` from a format string.
 pub(super) fn extract_format_captures(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1355,6 +1070,17 @@ pub(super) fn extract_format_captures(s: &str) -> Vec<String> {
                 {
                     out.push(key.to_owned());
                 }
+                // `{:>width$.prec$}`
+                let spec = inside.split_once(':').map_or("", |(_, s)| s);
+                for (at, _) in spec.match_indices('$') {
+                    let start = spec[..at].rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(0, |i| {
+                        i + spec[i..].chars().next().map_or(1, char::len_utf8)
+                    });
+                    let name = spec[start..at].trim_start_matches(|c: char| c.is_ascii_digit());
+                    if !name.is_empty() {
+                        out.push(name.to_owned());
+                    }
+                }
                 i += 2 + rel_end;
                 continue;
             }
@@ -1362,15 +1088,4 @@ pub(super) fn extract_format_captures(s: &str) -> Vec<String> {
         i += 1;
     }
     out
-}
-
-pub(super) fn literal_num_kind(lit: &Literal) -> NumKind {
-    match lit {
-        Literal::Int(_, width @ (IntSuffix::I64 | IntSuffix::U64 | IntSuffix::I128 | IntSuffix::U128)) => NumKind::Wide(*width),
-        Literal::Int(v, _) if *v <= 9_007_199_254_740_991 => NumKind::Int,
-        Literal::Int(_, _) => NumKind::Unknown,
-        Literal::Float(_, FloatSuffix::None | FloatSuffix::F32 | FloatSuffix::F64) => NumKind::Float,
-        Literal::Byte(_) => NumKind::Int,
-        _ => NumKind::Unknown,
-    }
 }

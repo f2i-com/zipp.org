@@ -551,6 +551,7 @@ extern "C" fn rust_run_cli(
     let host_ref = unsafe { &*host };
     let mut out = ZippOwnedBuf::empty();
     let mut err = ZippOwnedBuf::empty();
+    let _ = natives::take_exit_status();
     let rc = (host_ref.run_zbc_program)(
         zbc.as_ptr(),
         zbc.len(),
@@ -570,8 +571,8 @@ extern "C" fn rust_run_cli(
         if !msg.is_empty() {
             eprintln!("zipp rs: {msg}");
         }
-        return 1;
+        return natives::take_exit_status().filter(|c| *c != 0).unwrap_or(1);
     }
     let _ = err.to_vec_and_free();
-    0
+    natives::take_exit_status().unwrap_or(0)
 }

@@ -3,93 +3,238 @@
 //! plus declarative `macro_rules!` token-tree matching & expansion.
 
 use super::emitter::{RsEmitter, R};
-use super::scope::extract_format_captures;
-use crate::bytecode::Reg;
-use std::collections::HashMap;
+use super::types::Ty;
+use super::visit::{FormatArgs, Json, Mac};
+use crate::bytecode::{Instr, Reg};
 use zipp_rsparse::ast::*;
 use zipp_rsparse::token::{Token, TokenKind};
-use zipp_rsparse::{parse_expr_tokens, Limits};
+
+/// How a value is formatted.
+enum How {
+    Display,
+    Debug,
+    /// `{:.2}`
+    Fixed(u8),
+}
+
+enum Hole {
+    Text(String),
+    Arg(String, How),
+}
+
+/// Parts of a format string with holes of the simplest forms only.
+fn holes(s: &str) -> Option<Vec<Hole>> {
+    let (mut parts, mut text, mut next) = (Vec::new(), String::new(), 0);
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if !matches!(c, '{' | '}') {
+            text.push(c);
+            continue;
+        }
+        if it.peek() == Some(&c) {
+            it.next();
+            text.push(c);
+            continue;
+        }
+        if c == '}' {
+            return None;
+        }
+        let mut inside = String::new();
+        loop {
+            match it.next()? {
+                '}' => break,
+                c => inside.push(c),
+            }
+        }
+        let (key, spec) = inside.split_once(':').unwrap_or((&inside, ""));
+        let how = match (spec, spec.strip_prefix('.')) {
+            ("", _) => How::Display,
+            ("?", _) => How::Debug,
+            (_, Some(n)) => How::Fixed(n.parse().ok().filter(|_| n.bytes().all(|b| b.is_ascii_digit()))?),
+            _ => return None,
+        };
+        let key = match key.trim() {
+            "" => {
+                next += 1;
+                (next - 1).to_string()
+            }
+            k => k.to_owned(),
+        };
+        if !text.is_empty() {
+            parts.push(Hole::Text(std::mem::take(&mut text)));
+        }
+        parts.push(Hole::Arg(key, how));
+    }
+    if !text.is_empty() {
+        parts.push(Hole::Text(text));
+    }
+    Some(parts)
+}
 
 impl<'a> RsEmitter<'a> {
     pub(super) fn emit_macro_call(&mut self, mc: &MacroCall) -> R<Reg> {
         let name = mc.path.last_ident();
-        // Check user-defined `macro_rules!` first
-        if let Some(rules) = self.syms.macro_rules.get(name).cloned() {
-            if let Some(expanded) = expand_macro_rules(&rules, &mc.tokens) {
-                let expr = parse_expr_tokens(self.file.source, expanded, Limits::DEFAULT)
-                    .map_err(|e| format!("Rust macro `{name}!` expansion error: {e}"))?;
-                return self.emit_expr(&expr);
+        let m = self.u.macros.get(mc, self.syms, self.file.source)?;
+        match (name, &*m) {
+            (_, Mac::Expr(e)) => self.emit_expr(e),
+            ("println" | "print" | "eprintln" | "eprint" | "format" | "format_args", Mac::Format(_, fmt)) => {
+                let helper = if name == "format_args" { "format" } else { name };
+                self.emit_format(helper, fmt.as_ref())
             }
-        }
-
-        match name {
-            "println" => self.emit_format_call("println", &mc.tokens, true),
-            "print" => self.emit_format_call("print", &mc.tokens, false),
-            "eprintln" => self.emit_format_call("eprintln", &mc.tokens, true),
-            "eprint" => self.emit_format_call("eprint", &mc.tokens, false),
-            "format" | "format_args" => self.emit_format_call("format", &mc.tokens, false),
-            "write" => self.emit_write_macro(&mc.tokens, false),
-            "writeln" => self.emit_write_macro(&mc.tokens, true),
-            "panic" => {
-                if mc.tokens.is_empty() {
-                    let msg = self.string("explicit panic")?;
-                    self.helper("panic", &[msg])
-                } else {
-                    let formatted = self.emit_format_call("format", &mc.tokens, false)?;
-                    self.helper("panic", &[formatted])
+            ("anyhow", Mac::Format(_, fmt)) => self.emit_anyhow(fmt.as_ref()),
+            ("write" | "writeln", Mac::Format(dst, fmt)) => {
+                let dst = self.emit_read(&dst[0])?;
+                let end = if name == "writeln" { "\n" } else { "" };
+                if let Some(text) = self.emit_text_of(fmt.as_ref(), end)? {
+                    return self.helper("writeText", &[dst, text]);
+                }
+                let mut args = vec![dst];
+                args.extend(self.format_args(fmt.as_ref())?);
+                let nl = self.boolean(name == "writeln")?;
+                args.insert(4, nl);
+                self.helper("writeFmt", &args)
+            }
+            ("panic" | "todo" | "unimplemented" | "unreachable", Mac::Format(_, fmt)) => {
+                let (alone, prefix) = match name {
+                    "panic" => ("explicit panic", ""),
+                    "todo" => ("not yet implemented", "not yet implemented: "),
+                    "unimplemented" => ("not implemented", "not implemented: "),
+                    _ => (
+                        "internal error: entered unreachable code",
+                        "internal error: entered unreachable code: ",
+                    ),
+                };
+                let msg = match fmt {
+                    None => self.string(alone)?,
+                    Some(FormatArgs { literal: Some(s), positional, named, .. })
+                        if positional.is_empty() && named.is_empty() && !s.contains(['{', '}']) =>
+                    {
+                        self.string(s)?
+                    }
+                    Some(_) => self.emit_format("format", fmt.as_ref())?,
+                };
+                if fmt.is_some() && !prefix.is_empty() {
+                    let p = self.string(prefix)?;
+                    return self.helper("panic", &[msg, p]);
+                }
+                self.helper("panic", &[msg])
+            }
+            ("assert" | "debug_assert", Mac::Format(args, fmt)) => {
+                let ok = self.emit_expr(&args[0])?;
+                let pass = self.jump_if_true(ok)?;
+                let msg = match fmt {
+                    Some(_) => self.emit_format("format", fmt.as_ref())?,
+                    None => {
+                        let chunks = split_top_level_commas(&mc.tokens);
+                        let text = tokens_to_source(self.file.source, &chunks[0]);
+                        self.string(&format!("assertion failed: {text}"))?
+                    }
+                };
+                self.helper("panic", &[msg])?;
+                self.patch(pass, self.here())?;
+                self.undefined()
+            }
+            ("assert_eq" | "debug_assert_eq" | "assert_ne" | "debug_assert_ne", Mac::Format(args, fmt)) => {
+                let equal = name.ends_with("eq");
+                let left = self.emit_read(&args[0])?;
+                let right = self.emit_read(&args[1])?;
+                // The message is only made when the assertion fails.
+                let ok = self.helper(if equal { "eq" } else { "ne" }, &[left, right])?;
+                let pass = self.jump_if_true(ok)?;
+                let msg = match fmt {
+                    Some(_) => self.emit_format("format", fmt.as_ref())?,
+                    None => self.undefined()?,
+                };
+                let lt = self.string(&self.desc(&self.ty(&args[0])))?;
+                let rt = self.string(&self.desc(&self.ty(&args[1])))?;
+                let helper = if equal { "assertEq" } else { "assertNe" };
+                self.helper(helper, &[left, right, msg, lt, rt])?;
+                self.patch(pass, self.here())?;
+                self.undefined()
+            }
+            ("vec", Mac::Repeat(elem, count)) => self.emit_repeat(elem, count),
+            ("vec", Mac::Args(elems)) => {
+                let arr = self.emit_list(elems)?;
+                self.helper("mkVec", &[arr])
+            }
+            ("dbg", Mac::Args(args)) => {
+                let texts = split_top_level_commas(&mc.tokens);
+                let mut regs = Vec::with_capacity(args.len());
+                for (e, text) in args.iter().zip(texts) {
+                    let val = self.emit_expr(e)?;
+                    let label = self.string(&tokens_to_source(self.file.source, &text))?;
+                    let ty = self.string(&self.desc(&self.ty(e)))?;
+                    regs.push(self.helper("dbg", &[label, val, ty])?);
+                }
+                match regs[..] {
+                    [] => self.undefined(),
+                    [r] => Ok(r),
+                    _ => {
+                        let arr = self.js_array(&regs)?;
+                        self.helper("mkTuple", &[arr])
+                    }
                 }
             }
-            "todo" => {
-                let msg = if mc.tokens.is_empty() {
-                    self.string("not yet implemented")?
-                } else {
-                    self.emit_format_call("format", &mc.tokens, false)?
-                };
-                self.helper("panic", &[msg])
+            // `tokio::join!(a, b)` -> `(a.await, b.await)`
+            ("join", Mac::Args(args)) => {
+                let mut regs = Vec::with_capacity(args.len());
+                for e in args {
+                    let r = self.emit_expr(e)?;
+                    regs.push(self.emit_await(r)?);
+                }
+                let arr = self.js_array(&regs)?;
+                self.helper("mkTuple", &[arr])
             }
-            "unimplemented" => {
-                let msg = if mc.tokens.is_empty() {
-                    self.string("not implemented")?
-                } else {
-                    self.emit_format_call("format", &mc.tokens, false)?
-                };
-                self.helper("panic", &[msg])
+            ("try_join", Mac::Args(args)) => self.emit_try_join(args),
+            ("select", Mac::Args(arms)) => self.emit_select(arms),
+            ("json", Mac::Json(j)) => {
+                let raw = self.emit_json(j)?;
+                self.helper("mkJson", &[raw])
             }
-            "unreachable" => {
-                let msg = if mc.tokens.is_empty() {
-                    self.string("entered unreachable code")?
-                } else {
-                    self.emit_format_call("format", &mc.tokens, false)?
-                };
-                self.helper("panic", &[msg])
+            ("info" | "warn" | "error" | "debug" | "trace", Mac::Log(fields, fmt)) => {
+                self.emit_log(&name.to_ascii_uppercase(), fields, fmt.as_ref())
             }
-            "vec" => self.emit_vec_macro(&mc.tokens),
-            "assert" | "debug_assert" => self.emit_assert_macro(&mc.tokens),
-            "assert_eq" | "debug_assert_eq" => self.emit_assert_cmp_macro("assertEq", &mc.tokens),
-            "assert_ne" | "debug_assert_ne" => self.emit_assert_cmp_macro("assertNe", &mc.tokens),
-            "dbg" => self.emit_dbg_macro(&mc.tokens),
-            "matches" => self.emit_matches_macro(&mc.tokens),
-            "json" => self.emit_json_macro(&mc.tokens),
-            "concat" => self.emit_concat_macro(&mc.tokens),
-            "stringify" => {
+            ("bail", Mac::Format(_, fmt)) => {
+                let e = self.emit_anyhow(fmt.as_ref())?;
+                self.return_error(e)?;
+                self.undefined()
+            }
+            ("ensure", Mac::Format(args, fmt)) => {
+                let ok = self.emit_expr(&args[0])?;
+                let pass = self.jump_if_true(ok)?;
+                let e = match fmt {
+                    Some(_) => self.emit_anyhow(fmt.as_ref())?,
+                    None => {
+                        let chunks = split_top_level_commas(&mc.tokens);
+                        let text = tokens_to_source(self.file.source, &chunks[0]);
+                        let text = self.string(&format!("Condition failed: `{text}`"))?;
+                        self.helper("anyhow", &[text])?
+                    }
+                };
+                self.return_error(e)?;
+                self.patch(pass, self.here())?;
+                self.undefined()
+            }
+            ("concat", _) => self.emit_concat_macro(&mc.tokens),
+            ("stringify", _) => {
                 let text = tokens_to_source(self.file.source, &mc.tokens);
                 self.string(&text)
             }
-            "file" => self.string(self.file.file),
-            "line" => {
+            ("file", _) => self.string(self.file.file),
+            ("line", _) => {
                 let line = self.file.line_of(mc.span.start);
                 self.small_int(line as i32)
             }
-            "column" => self.small_int(1),
-            "module_path" => {
-                let mp = if self.mod_prefix.is_empty() {
+            ("column", _) => self.small_int(1),
+            ("module_path", _) => {
+                let mp = if self.scope.module.is_empty() {
                     "crate".to_owned()
                 } else {
-                    format!("crate::{}", self.mod_prefix)
+                    format!("crate::{}", self.scope.module)
                 };
                 self.string(&mp)
             }
-            "cfg" => {
+            ("cfg", _) => {
                 let s = tokens_to_source(self.file.source, &mc.tokens);
                 let ok = match s.trim() {
                     "test" => self.file.is_test_mode,
@@ -100,724 +245,377 @@ impl<'a> RsEmitter<'a> {
                 };
                 self.boolean(ok)
             }
-            "env" | "option_env" => {
-                let args = split_top_level_commas(&mc.tokens);
-                let key = if let Some(first) = args.first() {
-                    let e = parse_expr_tokens(self.file.source, first.clone(), Limits::DEFAULT)
-                        .map_err(|e| format!("env! arg error: {e}"))?;
-                    self.emit_expr(&e)?
-                } else {
-                    return Err("env! requires a key argument".into());
+            ("env" | "option_env", _) => {
+                let Some(TokenKind::Str(key)) = mc.tokens.first().map(|t| &t.kind) else {
+                    return Err("env! requires a string literal".into());
                 };
                 let p1 = self.string("std")?;
                 let p2 = self.string("env")?;
                 let p3 = self.string(if name == "env" { "var" } else { "var_os" })?;
                 let path_arr = self.js_array(&[p1, p2, p3])?;
+                let key = self.string(key)?;
                 let arg_arr = self.js_array(&[key])?;
                 let res = self.helper("callAssoc", &[path_arr, arg_arr])?;
                 if name == "env" {
-                    let m = self.string("unwrap")?;
-                    let empty = self.js_array(&[])?;
-                    self.helper("callMethod", &[res, m, empty])
+                    self.helper("unwrap", &[res])
                 } else {
                     Ok(res)
                 }
             }
-            "include_str" => {
-                let args = split_top_level_commas(&mc.tokens);
-                let rel = match args.first().and_then(|ts| ts.first()).map(|t| &t.kind) {
-                    Some(TokenKind::Str(s)) => s.clone(),
-                    _ => return Err("include_str! expects a string literal path".into()),
+            ("include_str" | "include_bytes", _) => {
+                let Some(TokenKind::Str(rel)) = mc.tokens.first().map(|t| &t.kind) else {
+                    return Err(format!("{name}! expects a string literal path"));
                 };
-                let content = (self.file.read_relative)(&rel)?;
-                self.string(&content)
-            }
-            "include_bytes" => {
-                let args = split_top_level_commas(&mc.tokens);
-                let rel = match args.first().and_then(|ts| ts.first()).map(|t| &t.kind) {
-                    Some(TokenKind::Str(s)) => s.clone(),
-                    _ => return Err("include_bytes! expects a string literal path".into()),
-                };
-                let content = (self.file.read_relative)(&rel)?;
-                let mut regs = Vec::with_capacity(content.len());
-                for &b in content.as_bytes() {
-                    regs.push(self.small_int(b as i32)?);
+                let content = (self.file.read_relative)(rel)?;
+                if name == "include_str" {
+                    return self.string(&content);
                 }
-                let arr = self.js_array(&regs)?;
-                self.helper("mkVec", &[arr])
+                self.emit_literal(&Literal::ByteStr(content.into_bytes()), &Ty::Unknown)
             }
-            "info" | "warn" | "error" | "debug" | "trace" => {
-                let level = name.to_ascii_uppercase();
-                self.emit_log_macro(&level, &mc.tokens)
-            }
-            "anyhow" => self.emit_format_call("format", &mc.tokens, false),
-            "bail" => {
-                let msg = self.emit_format_call("format", &mc.tokens, false)?;
-                let err = self.helper("Err", &[msg])?;
-                let ret_err = if let Some(ref et) = self.ret_err_type.clone() {
-                    let et_r = self.string(et)?;
-                    self.helper("tryErr", &[err, et_r])?
-                } else {
-                    err
-                };
-                self.emit(crate::bytecode::Instr::Return { src: ret_err })?;
-                self.undefined()
-            }
-            "ensure" => {
-                let chunks = split_top_level_commas(&mc.tokens);
-                if chunks.is_empty() {
-                    return Err("ensure! requires a condition".into());
-                }
-                let cond_e = parse_expr_tokens(self.file.source, chunks[0].clone(), Limits::DEFAULT)
-                    .map_err(|e| format!("ensure! cond error: {e}"))?;
-                let cond_r = self.emit_expr(&cond_e)?;
-                let j_ok = self.jump_if_true(cond_r)?;
-                let msg = if chunks.len() > 1 {
-                    let rest = join_chunks_with_commas(&chunks[1..]);
-                    self.emit_format_call("format", &rest, false)?
-                } else {
-                    self.string("condition failed")?
-                };
-                let err = self.helper("Err", &[msg])?;
-                self.emit(crate::bytecode::Instr::Return { src: err })?;
-                self.patch(j_ok, self.here())?;
-                self.undefined()
-            }
-            "join" => {
-                // `tokio::join!(a, b)` -> `(a.await, b.await)`
-                let parts = split_top_level_commas(&mc.tokens);
-                let mut regs = Vec::with_capacity(parts.len());
-                for p in parts {
-                    if p.is_empty() {
-                        continue;
-                    }
-                    let e = parse_expr_tokens(self.file.source, p, Limits::DEFAULT)
-                        .map_err(|e| format!("join! arg error: {e}"))?;
-                    let r = self.emit_expr(&e)?;
-                    if self.proto.is_async {
-                        let dst = self.alloc()?;
-                        self.emit(crate::bytecode::Instr::Await { dst, val: r })?;
-                        regs.push(dst);
-                    } else {
-                        regs.push(r);
-                    }
-                }
-                let arr = self.js_array(&regs)?;
-                self.helper("mkTuple", &[arr])
-            }
-            "try_join" => self.emit_try_join_macro(&mc.tokens),
-            "select" => self.emit_select_macro(&mc.tokens),
-            "format_description" => {
-                // `time::macros::format_description!("[year]-[month]-[day]")`
-                let chunks = split_top_level_commas(&mc.tokens);
-                let desc = chunks
-                    .iter()
-                    .find_map(|ch| {
-                        ch.last().and_then(|t| match &t.kind {
-                            TokenKind::Str(s) => Some(s.clone()),
-                            _ => None,
-                        })
+            // `time::macros::format_description!("[year]-[month]-[day]")`
+            ("format_description", _) => {
+                let desc = split_top_level_commas(&mc.tokens).iter().find_map(|ch| {
+                    ch.last().and_then(|t| match &t.kind {
+                        TokenKind::Str(s) => Some(s.clone()),
+                        _ => None,
                     })
-                    .unwrap_or_default();
-                self.string(&desc)
+                });
+                self.string(&desc.unwrap_or_default())
             }
             _ => Err(format!("Rust: unsupported macro `{name}!`")),
         }
     }
 
-    fn emit_format_call(
-        &mut self,
-        helper_name: &str,
-        tokens: &[Token],
-        allow_empty: bool,
-    ) -> R<Reg> {
-        if tokens.is_empty() {
-            if allow_empty {
-                return self.helper(helper_name, &[]);
-            }
-            let empty = self.string("")?;
-            let pos = self.js_array(&[])?;
-            return self.helper(helper_name, &[empty, pos]);
-        }
-        let arg_chunks = split_top_level_commas(tokens);
-        if arg_chunks.is_empty() {
-            return self.helper(helper_name, &[]);
-        }
-        let tmpl_expr = parse_expr_tokens(self.file.source, arg_chunks[0].clone(), Limits::DEFAULT)
-            .map_err(|e| format!("{helper_name}! template parse error: {e}"))?;
-        let tmpl_lit = match &tmpl_expr.kind {
-            ExprKind::Literal(Literal::Str(s)) => Some(s.clone()),
-            _ => None,
+    /// The `anyhow::Error` of a message or of another error.
+    fn emit_anyhow(&mut self, fmt: Option<&FormatArgs>) -> R<Reg> {
+        let v = match fmt {
+            Some(f) if f.literal.is_none() => self.emit_expr(&f.template)?,
+            _ => self.emit_format("format", fmt)?,
         };
-        let tmpl_reg = self.emit_expr(&tmpl_expr)?;
-        let mut pos_regs = Vec::new();
-        let mut named: Vec<(String, Reg)> = Vec::new();
-
-        for chunk in arg_chunks.iter().skip(1) {
-            if chunk.is_empty() {
-                continue;
-            }
-            // Named format argument: `name = expr`
-            if chunk.len() >= 3
-                && matches!(chunk[0].kind, TokenKind::Ident(_))
-                && matches!(chunk[1].kind, TokenKind::Eq)
-            {
-                let TokenKind::Ident(k) = &chunk[0].kind else {
-                    unreachable!()
-                };
-                let val_expr =
-                    parse_expr_tokens(self.file.source, chunk[2..].to_vec(), Limits::DEFAULT)
-                        .map_err(|e| format!("{helper_name}! named arg `{k}` error: {e}"))?;
-                let vreg = self.emit_expr(&val_expr)?;
-                named.push((k.clone(), vreg));
-            } else {
-                let val_expr = parse_expr_tokens(self.file.source, chunk.clone(), Limits::DEFAULT)
-                    .map_err(|e| format!("{helper_name}! arg error: {e}"))?;
-                pos_regs.push(self.emit_expr(&val_expr)?);
-            }
-        }
-
-        // Rust 1.58+ inline captured format arguments: `println!("x={x}, y={y:?}")`
-        if let Some(ref s) = tmpl_lit {
-            for cap in extract_format_captures(s) {
-                if !named.iter().any(|(k, _)| k == &cap) {
-                    let vreg = self.emit_path(&Path::simple(cap.clone(), tmpl_expr.span))?;
-                    named.push((cap, vreg));
-                }
-            }
-        }
-
-        let pos_arr = self.js_array(&pos_regs)?;
-        if named.is_empty() {
-            self.helper(helper_name, &[tmpl_reg, pos_arr])
-        } else {
-            let obj = self.new_js_obj()?;
-            for (k, v) in named {
-                self.set_prop(obj, &k, v)?;
-            }
-            self.helper(helper_name, &[tmpl_reg, pos_arr, obj])
-        }
+        self.helper("anyhow", &[v])
     }
 
-    fn emit_log_macro(&mut self, level: &str, tokens: &[Token]) -> R<Reg> {
-        let lvl = self.string(level)?;
-        let chunks = split_top_level_commas(tokens);
-        // Handle `tracing` structured fields (`target: "..."`, `key = %val`, `key = ?val`,
-        // `key = val`, `%val`, `?val`, bare `ident`) before an optional format message.
-        let mut msg_start = chunks.len();
-        let mut field_pairs: Vec<(String, Reg)> = Vec::new();
-        for (idx, ch) in chunks.iter().enumerate() {
-            if ch.is_empty() {
-                continue;
-            }
-            // String literal starts the format message!
-            if matches!(ch[0].kind, TokenKind::Str(_)) {
-                msg_start = idx;
-                break;
-            }
-            // `target: expr` / `parent: expr` -> skip metadata label
-            if ch.len() >= 2
-                && matches!(ch[0].kind, TokenKind::Ident(_))
-                && matches!(ch[1].kind, TokenKind::Colon)
-            {
-                continue;
-            }
-            // `key = [%/?]expr` (also dotted keys like `http.status = expr`)
-            if let Some(eq_pos) = find_top_level_token(ch, &TokenKind::Eq) {
-                let key = tokens_to_source(self.file.source, &ch[..eq_pos]);
-                let mut val_toks = &ch[eq_pos + 1..];
-                if matches!(
-                    val_toks.first().map(|t| &t.kind),
-                    Some(TokenKind::Percent | TokenKind::Question)
-                ) {
-                    val_toks = &val_toks[1..];
-                }
-                if !val_toks.is_empty() {
-                    let e = parse_expr_tokens(self.file.source, val_toks.to_vec(), Limits::DEFAULT)
-                        .map_err(|e| format!("tracing field `{key}` error: {e}"))?;
-                    let r = self.emit_expr(&e)?;
-                    field_pairs.push((key, r));
-                }
-                continue;
-            }
-            // Shorthand `%expr` or `?expr`
-            if matches!(ch[0].kind, TokenKind::Percent | TokenKind::Question) && ch.len() >= 2 {
-                let val_toks = &ch[1..];
-                let key = tokens_to_source(self.file.source, val_toks);
-                let e = parse_expr_tokens(self.file.source, val_toks.to_vec(), Limits::DEFAULT)
-                    .map_err(|e| format!("tracing field `{key}` error: {e}"))?;
-                let r = self.emit_expr(&e)?;
-                field_pairs.push((key, r));
-                continue;
-            }
-            // Bare identifier field shorthand (e.g. `tracing::warn!(current, shipped, "msg")`)
-            if ch.len() == 1 && matches!(ch[0].kind, TokenKind::Ident(_)) {
-                let TokenKind::Ident(ref k) = ch[0].kind else {
-                    unreachable!()
-                };
-                let e = parse_expr_tokens(self.file.source, ch.clone(), Limits::DEFAULT)
-                    .map_err(|e| format!("tracing field `{k}` error: {e}"))?;
-                let r = self.emit_expr(&e)?;
-                field_pairs.push((k.clone(), r));
-                continue;
-            }
-            // Otherwise treat from here on as a format call
-            msg_start = idx;
-            break;
+    /// Return `Err(e)`, converted to the function's error type.
+    fn return_error(&mut self, e: Reg) -> R<()> {
+        let mut err = self.helper("Err", &[e])?;
+        if let Some(et) = self.ret_err_type.clone() {
+            let et = self.string(&et)?;
+            err = self.helper("tryErr", &[err, et])?;
         }
-        let msg_reg = if msg_start < chunks.len() {
-            let msg_toks = join_chunks_with_commas(&chunks[msg_start..]);
-            self.emit_format_call("format", &msg_toks, true)?
-        } else {
-            self.string("")?
+        self.leave(0)?;
+        self.emit(Instr::Return { src: err })?;
+        Ok(())
+    }
+
+    fn emit_format(&mut self, helper: &str, fmt: Option<&FormatArgs>) -> R<Reg> {
+        let (out, end) = match helper {
+            "print" => ("outText", ""),
+            "println" => ("outText", "\n"),
+            "eprint" => ("errText", ""),
+            "eprintln" => ("errText", "\n"),
+            _ => ("", ""),
         };
-        if field_pairs.is_empty() {
-            let tmpl = self.string("{}")?;
-            let pos = self.js_array(&[msg_reg])?;
-            self.helper("logMsg", &[lvl, tmpl, pos])
-        } else {
-            let mut tmpl_s = String::new();
-            let mut pos_regs = Vec::with_capacity(field_pairs.len() + 1);
-            for (k, r) in field_pairs {
-                if !tmpl_s.is_empty() {
-                    tmpl_s.push(' ');
-                }
-                tmpl_s.push_str(&k);
-                tmpl_s.push_str("={}");
-                pos_regs.push(r);
+        if let Some(text) = self.emit_text_of(fmt, end)? {
+            if !out.is_empty() {
+                return self.helper(out, &[text]);
             }
-            tmpl_s.push_str(" {}");
-            pos_regs.push(msg_reg);
-            let tmpl = self.string(&tmpl_s)?;
-            let pos = self.js_array(&pos_regs)?;
-            self.helper("logMsg", &[lvl, tmpl, pos])
+            let vals = [self.int(4)?, text];
+            return self.js_object(&["__rs", "s"], &vals);
         }
+        if fmt.is_none() && helper != "format" {
+            return self.helper(helper, &[]);
+        }
+        let args = self.format_args(fmt)?;
+        self.helper(helper, &args)
+    }
+
+    /// The formatted text and `end`, joined here if the template has only
+    /// plain holes.
+    fn emit_text_of(&mut self, fmt: Option<&FormatArgs>, end: &str) -> R<Option<Reg>> {
+        let Some(f) = fmt else {
+            return if end.is_empty() { Ok(None) } else { self.string(end).map(Some) };
+        };
+        let Some(mut parts) = f.literal.as_deref().and_then(holes) else {
+            return Ok(None);
+        };
+        let find = |key: &str| {
+            let at = f.named.iter().position(|(n, _)| n == key).map(|i| i + f.positional.len());
+            key.parse::<usize>().ok().filter(|&i| i < f.positional.len()).or(at)
+        };
+        let args: Vec<&Expr> = f.positional.iter().chain(f.named.iter().map(|(_, e)| e)).collect();
+        let types: Vec<Ty> = args.iter().map(|e| self.ty(e)).collect();
+        for p in &parts {
+            if let Hole::Arg(key, how) = p {
+                let Some(t) = find(key).map(|i| types[i].peel()) else { return Ok(None) };
+                let fits = match how {
+                    How::Display => !t.is_open(),
+                    How::Debug => matches!(t, Ty::Int(_) | Ty::Bool),
+                    How::Fixed(_) => matches!(t, Ty::F32 | Ty::F64),
+                };
+                if !fits {
+                    return Ok(None);
+                }
+            }
+        }
+        if !end.is_empty() {
+            match parts.last_mut() {
+                Some(Hole::Text(s)) => s.push_str(end),
+                _ => parts.push(Hole::Text(end.to_owned())),
+            }
+        }
+        // All arguments are evaluated before any is formatted.
+        let mut regs = Vec::with_capacity(args.len());
+        for e in args {
+            regs.push(self.emit_read(e)?);
+        }
+        if !matches!(parts.first(), Some(Hole::Text(_))) {
+            parts.insert(0, Hole::Text(String::new()));
+        }
+        let mut text = None;
+        for p in &parts {
+            let part = match p {
+                Hole::Text(s) => self.string(s)?,
+                Hole::Arg(key, how) => {
+                    let i = find(key).unwrap_or(0);
+                    self.shown(regs[i], &types[i], how)?
+                }
+            };
+            text = Some(match text {
+                None => part,
+                Some(a) => {
+                    let dst = self.alloc()?;
+                    self.emit(Instr::Add { dst, a, b: part })?;
+                    dst
+                }
+            });
+        }
+        Ok(text)
+    }
+
+    /// What `{}` shows of a value: a script string, integer or boolean.
+    fn shown(&mut self, r: Reg, ty: &Ty, how: &How) -> R<Reg> {
+        if let How::Fixed(n) = how {
+            let r = self.number(r, ty)?;
+            let n = self.small_int(*n as i32)?;
+            return self.helper("fmtFixed", &[r, n]);
+        }
+        match ty.peel() {
+            Ty::Int(_) => return self.number(r, ty),
+            Ty::Str => return self.text_of(r, ty),
+            Ty::Std(n, _) if &**n == "String" => return self.text_of(r, ty),
+            Ty::Bool | Ty::Char if !matches!(ty, Ty::Bool | Ty::Char | Ty::Ref(false, _)) => {}
+            Ty::Bool if !matches!(ty, Ty::Ref(_, t) if matches!(**t, Ty::Ref(..))) => return Ok(r),
+            Ty::Char if !matches!(ty, Ty::Ref(_, t) if matches!(**t, Ty::Ref(..))) => return self.prop(r, "ch"),
+            _ => {}
+        }
+        let t = match self.u.table.has_float(ty) {
+            true => {
+                let d = self.desc(ty);
+                self.string(&d)?
+            }
+            false => self.undefined()?,
+        };
+        self.helper("show", &[r, t])
+    }
+
+    /// Template, positional arguments, named arguments and their types, as the
+    /// runtime's format functions take them.
+    fn format_args(&mut self, fmt: Option<&FormatArgs>) -> R<Vec<Reg>> {
+        let Some(f) = fmt else {
+            return Ok(vec![self.string("")?, self.js_array(&[])?, self.null()?, self.undefined()?]);
+        };
+        let tmpl = self.emit_read(&f.template)?;
+        let mut pos = Vec::with_capacity(f.positional.len());
+        for e in &f.positional {
+            pos.push(self.emit_read(e)?);
+        }
+        let mut named = Vec::with_capacity(f.named.len());
+        for (_, e) in &f.named {
+            named.push(self.emit_read(e)?);
+        }
+        // Whole floats print like integers do at run time, and negative
+        // integers print in hexadecimal by their width.
+        let radix = f.literal.as_ref().map_or(true, |s| {
+            ["x}", "X}", "b}", "o}", "e}"].iter().any(|end| s.contains(end)) || s.contains("x?}") || s.contains("X?}")
+        });
+        let mut types = String::new();
+        let names = (0..f.positional.len()).map(|i| i.to_string()).chain(f.named.iter().map(|(n, _)| n.clone()));
+        for (key, e) in names.zip(f.positional.iter().chain(f.named.iter().map(|(_, e)| e))) {
+            let t = self.ty(e);
+            if self.u.table.has_float(&t) || radix && !matches!(t.peel(), Ty::Unknown | Ty::Str) {
+                let d = self.desc(&t);
+                if !d.is_empty() {
+                    types.push_str(&format!("{key}\t{d}\n"));
+                }
+            }
+        }
+        let pos = self.js_array(&pos)?;
+        let names: Vec<&str> = f.named.iter().map(|(n, _)| n.as_str()).collect();
+        let named = if names.is_empty() { self.null()? } else { self.js_object(&names, &named)? };
+        let types = if types.is_empty() {
+            self.undefined()?
+        } else {
+            self.shared(format!("#{types}"))?
+        };
+        Ok(vec![tmpl, pos, named, types])
+    }
+
+    fn emit_log(&mut self, level: &str, fields: &[(String, Expr)], fmt: Option<&FormatArgs>) -> R<Reg> {
+        let lvl = self.string(level)?;
+        let mut tmpl = String::new();
+        let mut pos = Vec::with_capacity(fields.len() + 1);
+        for (k, e) in fields {
+            tmpl.push_str(&k.replace('{', "{{").replace('}', "}}"));
+            tmpl.push_str("={} ");
+            pos.push(self.emit_expr(e)?);
+        }
+        tmpl.push_str("{}");
+        pos.push(match fmt {
+            Some(_) => self.emit_format("format", fmt)?,
+            None => self.string("")?,
+        });
+        let tmpl = self.string(&tmpl)?;
+        let pos = self.js_array(&pos)?;
+        self.helper("logMsg", &[lvl, tmpl, pos])
     }
 
     /// `tokio::try_join!(f1, f2, ...)` -> awaits each future, short-circuits on `Err`,
     /// otherwise returns `Ok((v1, v2, ...))`.
-    fn emit_try_join_macro(&mut self, tokens: &[Token]) -> R<Reg> {
-        let parts = split_top_level_commas(tokens);
+    fn emit_try_join(&mut self, args: &[Expr]) -> R<Reg> {
         let dst = self.alloc()?;
-        let mut ok_regs = Vec::with_capacity(parts.len());
+        let mut ok_regs = Vec::with_capacity(args.len());
         let mut err_jumps = Vec::new();
-        for p in parts {
-            if p.is_empty() {
-                continue;
-            }
-            let e = parse_expr_tokens(self.file.source, p, Limits::DEFAULT)
-                .map_err(|e| format!("try_join! arg error: {e}"))?;
-            let r = self.emit_expr(&e)?;
-            let awaited = if self.proto.is_async {
-                let d = self.alloc()?;
-                self.emit(crate::bytecode::Instr::Await { dst: d, val: r })?;
-                d
-            } else {
-                r
-            };
+        for e in args {
+            let r = self.emit_expr(e)?;
+            let awaited = self.emit_await(r)?;
             let is_err = self.helper("isErr", &[awaited])?;
             let j_ok = self.jump_if_false(is_err)?;
-            self.emit(crate::bytecode::Instr::Move { dst, src: awaited })?;
+            self.emit(Instr::Move { dst, src: awaited })?;
             err_jumps.push(self.jump()?);
             self.patch(j_ok, self.here())?;
-            let val = self.helper("unwrapOk", &[awaited])?;
-            ok_regs.push(val);
+            ok_regs.push(self.helper("unwrapOk", &[awaited])?);
         }
         let arr = self.js_array(&ok_regs)?;
         let tup = self.helper("mkTuple", &[arr])?;
         let ok = self.helper("Ok", &[tup])?;
-        self.emit(crate::bytecode::Instr::Move { dst, src: ok })?;
-        let end = self.here();
+        self.emit(Instr::Move { dst, src: ok })?;
         for j in err_jumps {
-            self.patch(j, end)?;
+            self.patch(j, self.here())?;
         }
         Ok(dst)
     }
 
-    /// `tokio::select! { pat = fut => body, ... }`
-    /// Races all arm futures via `__zipp_rs.selectRace([...])` and executes the
-    /// winning arm's pattern bind + body.
-    fn emit_select_macro(&mut self, tokens: &[Token]) -> R<Reg> {
-        // Split tokens into `pat = fut => body [,]` arms.
-        let mut arms: Vec<(Vec<Token>, Vec<Token>, Vec<Token>)> = Vec::new();
-        let mut i = 0usize;
-        while i < tokens.len() {
-            while i < tokens.len() && matches!(tokens[i].kind, TokenKind::Comma | TokenKind::Semi) {
-                i += 1;
-            }
-            if i >= tokens.len() {
-                break;
-            }
-            // Skip optional `biased;`
-            if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "biased")
-                && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Semi))
-            {
-                i += 2;
-                continue;
-            }
-            // Find top-level `=` (pat = fut)
-            let eq_rel = find_top_level_token(&tokens[i..], &TokenKind::Eq)
-                .ok_or_else(|| "select! arm missing `=`".to_owned())?;
-            let pat_toks = tokens[i..i + eq_rel].to_vec();
-            i += eq_rel + 1;
-            // Find top-level `=>` (fut [if guard] => body)
-            let arrow_rel = find_top_level_token(&tokens[i..], &TokenKind::FatArrow)
-                .ok_or_else(|| "select! arm missing `=>`".to_owned())?;
-            let fut_toks = tokens[i..i + arrow_rel].to_vec();
-            i += arrow_rel + 1;
-            // Parse body: either `{ ... }` block or expression up to `,`
-            if i >= tokens.len() {
-                return Err("select! arm missing body".into());
-            }
-            let body_toks = if matches!(tokens[i].kind, TokenKind::LBrace) {
-                let mut depth = 0usize;
-                let start = i;
-                while i < tokens.len() {
-                    match tokens[i].kind {
-                        TokenKind::LBrace => depth += 1,
-                        TokenKind::RBrace => {
-                            depth -= 1;
-                            if depth == 0 {
-                                i += 1;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                tokens[start..i].to_vec()
-            } else {
-                let mut depth = 0usize;
-                let start = i;
-                while i < tokens.len() {
-                    match tokens[i].kind {
-                        TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
-                        TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
-                            depth = depth.saturating_sub(1);
-                        }
-                        TokenKind::Comma if depth == 0 => break,
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                tokens[start..i].to_vec()
+    /// `tokio::select! { pat = fut => body, ... }`, whose arms arrive as
+    /// `match fut.await { pat => body, _ => {} }`. Races the futures through
+    /// `__zipp_rs.selectRace([...])` and runs the winning arm.
+    fn emit_select(&mut self, arms: &[Expr]) -> R<Reg> {
+        let mut parts = Vec::with_capacity(arms.len());
+        let mut futures = Vec::with_capacity(arms.len());
+        for e in arms {
+            let ExprKind::Match { scrutinee, arms } = &e.kind else {
+                return Err("select! arm did not parse".into());
             };
-            arms.push((pat_toks, fut_toks, body_toks));
+            let ExprKind::Await(fut) = &scrutinee.kind else {
+                return Err("select! arm did not parse".into());
+            };
+            futures.push(self.emit_expr(fut)?);
+            parts.push((&**scrutinee, &arms[0]));
         }
-
-        if arms.is_empty() {
+        if parts.is_empty() {
             return self.undefined();
         }
-        // Emit all arm futures into a JS array and await `__zipp_rs.selectRace(futs)`
-        // which returns `[winning_idx, resolved_val]`.
-        let mut fut_regs = Vec::with_capacity(arms.len());
-        for (_, fut_toks, _) in &arms {
-            // Strip optional `, if guard` from fut_toks if present
-            let fut_e = parse_expr_tokens(self.file.source, fut_toks.clone(), Limits::DEFAULT)
-                .map_err(|e| format!("select! future error: {e}"))?;
-            fut_regs.push(self.emit_expr(&fut_e)?);
-        }
-        let fut_arr = self.js_array(&fut_regs)?;
-        let raced_p = self.helper("selectRace", &[fut_arr])?;
-        let raced = if self.proto.is_async {
-            let d = self.alloc()?;
-            self.emit(crate::bytecode::Instr::Await { dst: d, val: raced_p })?;
-            d
-        } else {
-            raced_p
-        };
+        // `selectRace` resolves to `[index, value]`.
+        let futures = self.js_array(&futures)?;
+        let raced = self.helper("selectRace", &[futures])?;
+        let raced = self.emit_await(raced)?;
         let zero = self.small_int(0)?;
         let one = self.small_int(1)?;
-        let win_idx = self.alloc()?;
-        self.emit(crate::bytecode::Instr::GetIndex {
-            dst: win_idx,
+        let won = self.alloc()?;
+        self.emit(Instr::GetIndex {
+            dst: won,
             obj: raced,
             key: zero,
         })?;
-        let win_val = self.alloc()?;
-        self.emit(crate::bytecode::Instr::GetIndex {
-            dst: win_val,
+        let val = self.alloc()?;
+        self.emit(Instr::GetIndex {
+            dst: val,
             obj: raced,
             key: one,
         })?;
-
         let dst = self.undefined()?;
-        let mut end_jumps = Vec::new();
-        for (arm_i, (pat_toks, _, body_toks)) in arms.iter().enumerate() {
-            let idx_r = self.small_int(arm_i as i32)?;
-            let eq_r = self.alloc()?;
-            self.emit(crate::bytecode::Instr::Eq {
-                dst: eq_r,
-                a: win_idx,
-                b: idx_r,
+        let mut done = Vec::new();
+        for (i, (scrutinee, arm)) in parts.into_iter().enumerate() {
+            let i = self.small_int(i as i32)?;
+            let is_arm = self.alloc()?;
+            self.emit(Instr::Eq {
+                dst: is_arm,
+                a: won,
+                b: i,
             })?;
-            let j_next = self.jump_if_false(eq_r)?;
+            let mut fails = vec![self.jump_if_false(is_arm)?];
+            self.push_scope();
+            let ty = self.ty(scrutinee);
+            self.emit_pat_match(&arm.pat, val, &ty, &mut fails)?;
+            let res = self.emit_expr(&arm.body)?;
+            self.emit(Instr::Move { dst, src: res })?;
+            self.settle_moves(None)?;
+            self.pop_scope()?;
+            done.push(self.jump()?);
+            for j in fails {
+                self.patch(j, self.here())?;
+            }
+        }
+        for j in done {
+            self.patch(j, self.here())?;
+        }
+        Ok(dst)
+    }
 
-            // Parse `pat` and `body` via synthetic `match __sel_v { pat => body, _ => {} }`
-            let pat_src = tokens_to_source(self.file.source, pat_toks);
-            let body_src = tokens_to_source(self.file.source, body_toks);
-            let synth = format!("fn _s() {{ match __sel_v {{ {pat_src} => {body_src}, _ => {{}} }} }}");
-            let parsed = zipp_rsparse::parse(&synth, Limits::DEFAULT)
-                .map_err(|e| format!("select! arm {arm_i} parse error: {e}"))?;
-            if let Some(Item {
-                kind: ItemKind::Fn(f),
-                ..
-            }) = parsed.items.first()
-            {
-                if let Some(Expr {
-                    kind: ExprKind::Match { arms: m_arms, .. },
-                    ..
-                }) = f.body.as_ref().and_then(|b| b.tail.as_deref())
-                {
-                    if let Some(arm) = m_arms.first() {
-                        self.push_scope();
-                        let mut fails = Vec::new();
-                        self.emit_pat_match(&arm.pat, win_val, &mut fails)?;
-                        let res = self.emit_expr(&arm.body)?;
-                        self.emit(crate::bytecode::Instr::Move { dst, src: res })?;
-                        self.pop_scope();
-                        let fail_pc = self.here();
-                        for fj in fails {
-                            self.patch(fj, fail_pc)?;
+    /// Raw JSON value of `serde_json::json!` arguments.
+    fn emit_json(&mut self, j: &Json) -> R<Reg> {
+        match j {
+            Json::Null => self.null(),
+            Json::Str(s) => self.string(s),
+            Json::List(items) => {
+                let mut regs = Vec::with_capacity(items.len());
+                for i in items {
+                    regs.push(self.emit_json(i)?);
+                }
+                self.js_array(&regs)
+            }
+            Json::Object(entries) => {
+                let obj = self.new_js_obj()?;
+                for (k, v) in entries {
+                    match k {
+                        Json::Str(k) => {
+                            let v = self.emit_json(v)?;
+                            self.set_prop(obj, k, v)?;
+                        }
+                        k => {
+                            let key = self.emit_json(k)?;
+                            let val = self.emit_json(v)?;
+                            self.emit(Instr::SetIndex { obj, key, val })?;
                         }
                     }
                 }
+                Ok(obj)
             }
-            end_jumps.push(self.jump()?);
-            self.patch(j_next, self.here())?;
-        }
-        let end_pc = self.here();
-        for j in end_jumps {
-            self.patch(j, end_pc)?;
-        }
-        Ok(dst)
-    }
-
-    fn emit_write_macro(&mut self, tokens: &[Token], newline: bool) -> R<Reg> {
-        let chunks = split_top_level_commas(tokens);
-        if chunks.is_empty() {
-            return Err("write! requires a destination argument".into());
-        }
-        let dst_expr = parse_expr_tokens(self.file.source, chunks[0].clone(), Limits::DEFAULT)
-            .map_err(|e| format!("write! dst error: {e}"))?;
-        let dst_reg = self.emit_expr(&dst_expr)?;
-        if chunks.len() == 1 {
-            let empty = self.string("")?;
-            let pos = self.js_array(&[])?;
-            let null_r = self.null()?;
-            let nl = self.boolean(newline)?;
-            return self.helper("writeFmt", &[dst_reg, empty, pos, null_r, nl]);
-        }
-        // Reassemble remaining chunks into format args
-        let mut rest_tokens = Vec::new();
-        for (i, ch) in chunks.iter().skip(1).enumerate() {
-            if i > 0 {
-                rest_tokens.push(Token::new(TokenKind::Comma, 0, 0));
-            }
-            rest_tokens.extend(ch.iter().cloned());
-        }
-        let formatted = self.emit_format_call("format", &rest_tokens, true)?;
-        let tmpl = self.string("{}")?;
-        let pos = self.js_array(&[formatted])?;
-        let null_r = self.null()?;
-        let nl = self.boolean(newline)?;
-        self.helper("writeFmt", &[dst_reg, tmpl, pos, null_r, nl])
-    }
-
-    fn emit_vec_macro(&mut self, tokens: &[Token]) -> R<Reg> {
-        if tokens.is_empty() {
-            let arr = self.js_array(&[])?;
-            return self.helper("mkVec", &[arr]);
-        }
-        // Check `vec![elem; count]`
-        if let Some(semi_pos) = find_top_level_token(tokens, &TokenKind::Semi) {
-            let elem_e = parse_expr_tokens(
-                self.file.source,
-                tokens[..semi_pos].to_vec(),
-                Limits::DEFAULT,
-            )
-            .map_err(|e| format!("vec! repeat elem error: {e}"))?;
-            let count_e = parse_expr_tokens(
-                self.file.source,
-                tokens[semi_pos + 1..].to_vec(),
-                Limits::DEFAULT,
-            )
-            .map_err(|e| format!("vec! repeat count error: {e}"))?;
-            let er = self.emit_expr(&elem_e)?;
-            let cr = self.emit_expr(&count_e)?;
-            return self.helper("mkRepeat", &[er, cr]);
-        }
-        let chunks = split_top_level_commas(tokens);
-        let mut regs = Vec::with_capacity(chunks.len());
-        for ch in chunks {
-            if ch.is_empty() {
-                continue;
-            }
-            let e = parse_expr_tokens(self.file.source, ch, Limits::DEFAULT)
-                .map_err(|e| format!("vec! elem error: {e}"))?;
-            regs.push(self.emit_expr(&e)?);
-        }
-        let arr = self.js_array(&regs)?;
-        self.helper("mkVec", &[arr])
-    }
-
-    fn emit_assert_macro(&mut self, tokens: &[Token]) -> R<Reg> {
-        let chunks = split_top_level_commas(tokens);
-        if chunks.is_empty() {
-            return Err("assert! requires a condition".into());
-        }
-        let cond_e = parse_expr_tokens(self.file.source, chunks[0].clone(), Limits::DEFAULT)
-            .map_err(|e| format!("assert! cond error: {e}"))?;
-        let cond_r = self.emit_expr(&cond_e)?;
-        if chunks.len() > 1 {
-            let msg_tokens = join_chunks_with_commas(&chunks[1..]);
-            let msg_r = self.emit_format_call("format", &msg_tokens, false)?;
-            self.helper("assert", &[cond_r, msg_r])
-        } else {
-            self.helper("assert", &[cond_r])
-        }
-    }
-
-    fn emit_assert_cmp_macro(&mut self, helper_name: &str, tokens: &[Token]) -> R<Reg> {
-        let chunks = split_top_level_commas(tokens);
-        if chunks.len() < 2 {
-            return Err(format!("{helper_name}: requires left and right arguments"));
-        }
-        let lhs_e = parse_expr_tokens(self.file.source, chunks[0].clone(), Limits::DEFAULT)
-            .map_err(|e| format!("assert lhs error: {e}"))?;
-        let rhs_e = parse_expr_tokens(self.file.source, chunks[1].clone(), Limits::DEFAULT)
-            .map_err(|e| format!("assert rhs error: {e}"))?;
-        let lhs_r = self.emit_expr(&lhs_e)?;
-        let rhs_r = self.emit_expr(&rhs_e)?;
-        if chunks.len() > 2 {
-            let msg_tokens = join_chunks_with_commas(&chunks[2..]);
-            let msg_r = self.emit_format_call("format", &msg_tokens, false)?;
-            self.helper(helper_name, &[lhs_r, rhs_r, msg_r])
-        } else {
-            self.helper(helper_name, &[lhs_r, rhs_r])
-        }
-    }
-
-    fn emit_dbg_macro(&mut self, tokens: &[Token]) -> R<Reg> {
-        let chunks = split_top_level_commas(tokens);
-        if chunks.is_empty() {
-            return self.undefined();
-        }
-        let mut regs = Vec::with_capacity(chunks.len());
-        for ch in chunks {
-            if ch.is_empty() {
-                continue;
-            }
-            let text = tokens_to_source(self.file.source, &ch);
-            let e = parse_expr_tokens(self.file.source, ch, Limits::DEFAULT)
-                .map_err(|e| format!("dbg! error: {e}"))?;
-            let val = self.emit_expr(&e)?;
-            let label = self.string(&text)?;
-            regs.push(self.helper("dbg", &[label, val])?);
-        }
-        if regs.len() == 1 {
-            Ok(regs[0])
-        } else {
-            let arr = self.js_array(&regs)?;
-            self.helper("mkTuple", &[arr])
-        }
-    }
-
-    fn emit_matches_macro(&mut self, tokens: &[Token]) -> R<Reg> {
-        let chunks = split_top_level_commas(tokens);
-        if chunks.len() < 2 {
-            return Err("matches! requires (expr, pat)".into());
-        }
-        let expr_str = tokens_to_source(self.file.source, &chunks[0]);
-        let pat_str = tokens_to_source(self.file.source, &chunks[1]);
-        let synth = format!("match ({expr_str}) {{ {pat_str} => true, _ => false }}");
-        let parsed = zipp_rsparse::parse(&format!("fn _m() {{ {synth} }}"), Limits::DEFAULT)
-            .map_err(|e| format!("matches! parse error: {e}"))?;
-        if let Some(Item {
-            kind: ItemKind::Fn(f),
-            ..
-        }) = parsed.items.first()
-        {
-            if let Some(tail) = f.body.as_ref().and_then(|b| b.tail.as_deref()) {
-                return self.emit_expr(tail);
-            }
-        }
-        Err("matches! expansion failed".into())
-    }
-
-    /// `serde_json::json!({ "key": expr, "arr": [1, 2, null, true] })`
-    fn emit_json_macro(&mut self, tokens: &[Token]) -> R<Reg> {
-        let raw = self.emit_json_tokens(tokens)?;
-        self.helper("mkJson", &[raw])
-    }
-
-    fn emit_json_tokens(&mut self, tokens: &[Token]) -> R<Reg> {
-        if tokens.is_empty() {
-            return self.null();
-        }
-        if tokens.len() == 1 {
-            match &tokens[0].kind {
-                TokenKind::Ident(s) if s == "null" => return self.null(),
-                TokenKind::True => return self.boolean(true),
-                TokenKind::False => return self.boolean(false),
-                TokenKind::Str(s) => return self.string(s),
-                _ => {}
-            }
-        }
-        // JSON object `{ "k": v, ... }`
-        if matches!(tokens.first().map(|t| &t.kind), Some(TokenKind::LBrace))
-            && matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::RBrace))
-        {
-            let inner = &tokens[1..tokens.len() - 1];
-            let entries = split_top_level_commas(inner);
-            let obj = self.new_js_obj()?;
-            for entry in entries {
-                if entry.is_empty() {
-                    continue;
+            // Any Rust expression, converted by the runtime.
+            Json::Expr(e) => {
+                let ty = self.ty(e);
+                let val = self.emit_expr(e)?;
+                if matches!(ty.peel(), Ty::Int(t) if t.small()) {
+                    return self.plain(val, &ty);
                 }
-                let Some(colon) = find_top_level_token(&entry, &TokenKind::Colon) else {
-                    return Err("json! object entry missing `:`".into());
-                };
-                let key = match &entry[0].kind {
-                    TokenKind::Str(s) => s.clone(),
-                    TokenKind::Ident(s) => s.clone(),
-                    _ => return Err("json! object key must be string or ident".into()),
-                };
-                let val_r = self.emit_json_tokens(&entry[colon + 1..])?;
-                self.set_prop(obj, &key, val_r)?;
-            }
-            return Ok(obj);
-        }
-        // JSON array `[a, b, c]`
-        if matches!(tokens.first().map(|t| &t.kind), Some(TokenKind::LBracket))
-            && matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::RBracket))
-        {
-            let inner = &tokens[1..tokens.len() - 1];
-            let elems = split_top_level_commas(inner);
-            let mut regs = Vec::with_capacity(elems.len());
-            for el in elems {
-                if el.is_empty() {
-                    continue;
+                let rt = self.prop(self.r_rt, "__rt")?;
+                let callee = self.prop(rt, "toJsonRaw")?;
+                let mut args = vec![val];
+                if self.u.table.has_float(&ty) {
+                    args.push(self.string(&self.desc(&ty))?);
                 }
-                regs.push(self.emit_json_tokens(&el)?);
+                self.call_raw(callee, &args)
             }
-            return self.js_array(&regs);
         }
-        // General Rust expression inside `json!`: evaluate and convert via `toJsonRaw`
-        let expr = parse_expr_tokens(self.file.source, tokens.to_vec(), Limits::DEFAULT)
-            .map_err(|e| format!("json! expr error: {e}"))?;
-        let val = self.emit_expr(&expr)?;
-        let rt_obj = self.prop(self.r_rt, "__rt")?;
-        let callee = self.prop(rt_obj, "toJsonRaw")?;
-        let dst = self.alloc()?;
-        self.emit(crate::bytecode::Instr::Call {
-            dst,
-            callee,
-            arg_base: val,
-            argc: 1,
-        })?;
-        Ok(dst)
     }
 
     fn emit_concat_macro(&mut self, tokens: &[Token]) -> R<Reg> {
@@ -890,7 +688,7 @@ pub(super) fn split_top_level_commas(tokens: &[Token]) -> Vec<Vec<Token>> {
     parts
 }
 
-fn find_top_level_token(tokens: &[Token], needle: &TokenKind) -> Option<usize> {
+pub(super) fn find_top_level_token(tokens: &[Token], needle: &TokenKind) -> Option<usize> {
     let mut depth = 0usize;
     let mut angle_depth = 0usize;
     for (i, tok) in tokens.iter().enumerate() {
@@ -925,22 +723,15 @@ fn find_top_level_token(tokens: &[Token], needle: &TokenKind) -> Option<usize> {
     None
 }
 
-fn join_chunks_with_commas(chunks: &[Vec<Token>]) -> Vec<Token> {
-    let mut out = Vec::new();
-    for (i, ch) in chunks.iter().enumerate() {
-        if i > 0 {
-            out.push(Token::new(TokenKind::Comma, 0, 0));
-        }
-        out.extend(ch.iter().cloned());
-    }
-    out
-}
-
-fn tokens_to_source(_source: &str, tokens: &[Token]) -> String {
+pub(super) fn tokens_to_source(source: &str, tokens: &[Token]) -> String {
     let mut out = String::new();
+    let tokens: Vec<&Token> = tokens.iter().filter(|t| t.span.start != zipp_rsparse::mbe::GROUP).collect();
+    let written = |from: u32, to: u32| source.get(from as usize..to as usize);
     for (i, tok) in tokens.iter().enumerate() {
         if i > 0 {
-            let needs_space = !matches!(
+            // As written, when the tokens follow each other in the source.
+            let gap = written(tokens[i - 1].span.end, tok.span.start).filter(|s| s.trim().is_empty());
+            let needs_space = gap.map(|s| !s.is_empty()).unwrap_or_else(|| !matches!(
                 tok.kind,
                 TokenKind::Comma
                     | TokenKind::Semi
@@ -961,7 +752,7 @@ fn tokens_to_source(_source: &str, tokens: &[Token]) -> String {
                     | TokenKind::Amp
                     | TokenKind::Bang
                     | TokenKind::Minus
-            );
+            ));
             if needs_space {
                 out.push(' ');
             }
@@ -972,8 +763,15 @@ fn tokens_to_source(_source: &str, tokens: &[Token]) -> String {
                 out.push('\'');
                 out.push_str(s);
             }
+            TokenKind::Int(..) | TokenKind::Float(..)
+                if written(tok.span.start, tok.span.end).is_some_and(|s| {
+                    s.starts_with(|c: char| c.is_ascii_digit()) && !s.contains(char::is_whitespace)
+                }) =>
+            {
+                out.push_str(written(tok.span.start, tok.span.end).unwrap_or_default());
+            }
             TokenKind::Int(v, _) => out.push_str(&v.to_string()),
-            TokenKind::Float(v, _) => out.push_str(&v.to_string()),
+            TokenKind::Float(v, _) => out.push_str(&format!("{v:?}")),
             TokenKind::Char(c) => {
                 out.push('\'');
                 out.push_str(&c.escape_default().to_string());
@@ -1073,229 +871,6 @@ fn tokens_to_source(_source: &str, tokens: &[Token]) -> String {
             TokenKind::ShrEq => out.push_str(">>="),
             TokenKind::Eof => {}
         }
-    }
-    out
-}
-
-// ---- Declarative `macro_rules!` matcher & expander ----
-
-fn expand_macro_rules(rules: &[MacroRule], input: &[Token]) -> Option<Vec<Token>> {
-    for rule in rules {
-        let mut bindings: HashMap<String, Vec<Token>> = HashMap::new();
-        let mut rep_bindings: HashMap<String, Vec<Vec<Token>>> = HashMap::new();
-        if match_rule(&rule.matcher, input, &mut bindings, &mut rep_bindings) {
-            return Some(substitute_body(&rule.body, &bindings, &rep_bindings));
-        }
-    }
-    None
-}
-
-fn match_rule(
-    pat: &[Token],
-    input: &[Token],
-    bindings: &mut HashMap<String, Vec<Token>>,
-    rep_bindings: &mut HashMap<String, Vec<Vec<Token>>>,
-) -> bool {
-    let mut pi = 0usize;
-    let mut ii = 0usize;
-    while pi < pat.len() {
-        // Repetition `$( ... ) sep *|+`
-        if matches!(pat[pi].kind, TokenKind::Dollar)
-            && matches!(pat.get(pi + 1).map(|t| &t.kind), Some(TokenKind::LParen))
-        {
-            let mut depth = 1usize;
-            let mut end_p = pi + 2;
-            while end_p < pat.len() && depth > 0 {
-                match pat[end_p].kind {
-                    TokenKind::LParen => depth += 1,
-                    TokenKind::RParen => depth -= 1,
-                    _ => {}
-                }
-                end_p += 1;
-            }
-            let inner = &pat[pi + 2..end_p - 1];
-            let mut next_p = end_p;
-            let sep = if !matches!(
-                pat.get(next_p).map(|t| &t.kind),
-                Some(TokenKind::Star | TokenKind::Plus | TokenKind::Question)
-            ) {
-                let s = pat.get(next_p).map(|t| t.kind.clone());
-                next_p += 1;
-                s
-            } else {
-                None
-            };
-            let op = pat.get(next_p).map(|t| t.kind.clone());
-            next_p += 1;
-            let mut count = 0usize;
-            while ii < input.len() {
-                if count > 0 {
-                    if let Some(ref s) = sep {
-                        if input.get(ii).map(|t| &t.kind) == Some(s) {
-                            ii += 1;
-                            if ii >= input.len() {
-                                break; // trailing separator
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                let mut sub_b = HashMap::new();
-                let mut sub_r = HashMap::new();
-                // Capture up to next separator or end
-                let seg_end = if let Some(ref s) = sep {
-                    find_top_level_token(&input[ii..], s)
-                        .map(|off| ii + off)
-                        .unwrap_or(input.len())
-                } else {
-                    (ii + 1).min(input.len())
-                };
-                if !match_rule(inner, &input[ii..seg_end], &mut sub_b, &mut sub_r) {
-                    break;
-                }
-                for (k, v) in sub_b {
-                    rep_bindings.entry(k).or_default().push(v);
-                }
-                ii = seg_end;
-                count += 1;
-            }
-            if op == Some(TokenKind::Plus) && count == 0 {
-                return false;
-            }
-            pi = next_p;
-            continue;
-        }
-
-        // Metavariable `$name:frag`
-        if matches!(pat[pi].kind, TokenKind::Dollar)
-            && matches!(pat.get(pi + 1).map(|t| &t.kind), Some(TokenKind::Ident(_)))
-            && matches!(pat.get(pi + 2).map(|t| &t.kind), Some(TokenKind::Colon))
-        {
-            let TokenKind::Ident(var) = &pat[pi + 1].kind else {
-                unreachable!()
-            };
-            let frag = match pat.get(pi + 3).map(|t| &t.kind) {
-                Some(TokenKind::Ident(f)) => f.as_str(),
-                _ => "tt",
-            };
-            pi += 4;
-            let stop_tok = pat.get(pi).map(|t| &t.kind);
-            if frag == "ident" || frag == "literal" || frag == "tt" {
-                let Some(tok) = input.get(ii) else {
-                    return false;
-                };
-                bindings.insert(var.clone(), vec![tok.clone()]);
-                ii += 1;
-            } else {
-                // `expr`, `ty`, `pat`, `stmt`, `path`: consume until `stop_tok` at depth 0
-                let start = ii;
-                let mut depth = 0usize;
-                while ii < input.len() {
-                    if depth == 0 && stop_tok == Some(&input[ii].kind) {
-                        break;
-                    }
-                    match input[ii].kind {
-                        TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
-                        TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
-                            depth = depth.saturating_sub(1);
-                        }
-                        _ => {}
-                    }
-                    ii += 1;
-                }
-                if ii == start {
-                    return false;
-                }
-                bindings.insert(var.clone(), input[start..ii].to_vec());
-            }
-            continue;
-        }
-
-        // Literal token match
-        if input.get(ii).map(|t| &t.kind) != Some(&pat[pi].kind) {
-            return false;
-        }
-        pi += 1;
-        ii += 1;
-    }
-    ii == input.len()
-}
-
-fn substitute_body(
-    body: &[Token],
-    bindings: &HashMap<String, Vec<Token>>,
-    rep_bindings: &HashMap<String, Vec<Vec<Token>>>,
-) -> Vec<Token> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < body.len() {
-        if matches!(body[i].kind, TokenKind::Dollar)
-            && matches!(body.get(i + 1).map(|t| &t.kind), Some(TokenKind::LParen))
-        {
-            let mut depth = 1usize;
-            let mut end_p = i + 2;
-            while end_p < body.len() && depth > 0 {
-                match body[end_p].kind {
-                    TokenKind::LParen => depth += 1,
-                    TokenKind::RParen => depth -= 1,
-                    _ => {}
-                }
-                end_p += 1;
-            }
-            let inner = &body[i + 2..end_p - 1];
-            let mut next_i = end_p;
-            let sep = if !matches!(
-                body.get(next_i).map(|t| &t.kind),
-                Some(TokenKind::Star | TokenKind::Plus | TokenKind::Question)
-            ) {
-                let s = body.get(next_i).cloned();
-                next_i += 1;
-                s
-            } else {
-                None
-            };
-            next_i += 1; // skip `*` / `+`
-            // Determine repeat count from first repeated variable referenced inside `inner`
-            let mut n = 0usize;
-            for k in 0..inner.len() {
-                if matches!(inner[k].kind, TokenKind::Dollar) {
-                    if let Some(TokenKind::Ident(name)) = inner.get(k + 1).map(|t| &t.kind) {
-                        if let Some(list) = rep_bindings.get(name) {
-                            n = list.len();
-                            break;
-                        }
-                    }
-                }
-            }
-            for rep_idx in 0..n {
-                if rep_idx > 0 {
-                    if let Some(ref s) = sep {
-                        out.push(s.clone());
-                    }
-                }
-                let mut iter_bindings = bindings.clone();
-                for (k, list) in rep_bindings {
-                    if let Some(item) = list.get(rep_idx) {
-                        iter_bindings.insert(k.clone(), item.clone());
-                    }
-                }
-                out.extend(substitute_body(inner, &iter_bindings, rep_bindings));
-            }
-            i = next_i;
-            continue;
-        }
-        if matches!(body[i].kind, TokenKind::Dollar) {
-            if let Some(TokenKind::Ident(var)) = body.get(i + 1).map(|t| &t.kind) {
-                if let Some(val) = bindings.get(var) {
-                    out.extend(val.iter().cloned());
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-        out.push(body[i].clone());
-        i += 1;
     }
     out
 }

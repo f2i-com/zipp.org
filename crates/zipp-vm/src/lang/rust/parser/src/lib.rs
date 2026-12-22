@@ -4,9 +4,11 @@
 
 pub mod ast;
 pub mod lexer;
+pub mod mbe;
 pub mod parser;
 pub mod token;
 
+use mbe::MacroScope;
 use std::fmt;
 use token::Span;
 
@@ -69,36 +71,28 @@ impl std::error::Error for ParseError {}
 
 /// Parse a Rust source file into an [`ast::Crate`].
 pub fn parse(source: &str, limits: Limits) -> Result<ast::Crate, ParseError> {
+    parse_in(source, limits, &mut MacroScope::default())
+}
+
+/// Parse a source file that can call the macros of `scope`, and add its own.
+pub fn parse_in(source: &str, limits: Limits, scope: &mut MacroScope) -> Result<ast::Crate, ParseError> {
     let tokens = lexer::Lexer::new(source, limits.max_tokens).tokenize()?;
     let mut p = parser::Parser::new(source, tokens, limits);
-    p.parse_crate()
+    p.macros = scope.clone();
+    let krate = p.parse_crate()?;
+    *scope = p.macros;
+    Ok(krate)
 }
 
-/// Parse a Rust expression from a slice of tokens (used by macro expansion).
+/// Parse an expression from the arguments of a macro.
 pub fn parse_expr_tokens(
     source: &str,
-    mut tokens: Vec<token::Token>,
+    tokens: Vec<token::Token>,
     limits: Limits,
+    scope: &MacroScope,
 ) -> Result<ast::Expr, ParseError> {
-    if !matches!(tokens.last().map(|t| &t.kind), Some(token::TokenKind::Eof)) {
-        let end = tokens.last().map(|t| t.span.end).unwrap_or(0);
-        tokens.push(token::Token::new(token::TokenKind::Eof, end, end));
-    }
-    let mut p = parser::Parser::new(source, tokens, limits);
+    let mut p = parser::Parser::new(source, mbe::with_eof(&tokens), limits);
+    p.macros = scope.clone();
     let expr = p.parse_expr()?;
     Ok(expr)
-}
-
-/// Parse a sequence of Rust statements/items from tokens (used by macro expansion).
-pub fn parse_stmts_tokens(
-    source: &str,
-    mut tokens: Vec<token::Token>,
-    limits: Limits,
-) -> Result<Vec<ast::Stmt>, ParseError> {
-    if !matches!(tokens.last().map(|t| &t.kind), Some(token::TokenKind::Eof)) {
-        let end = tokens.last().map(|t| t.span.end).unwrap_or(0);
-        tokens.push(token::Token::new(token::TokenKind::Eof, end, end));
-    }
-    let mut p = parser::Parser::new(source, tokens, limits);
-    p.parse_stmt_list_until_eof()
 }

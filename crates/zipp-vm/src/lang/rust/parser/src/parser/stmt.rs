@@ -1,6 +1,6 @@
 //! Block, statement, and pattern parsing for `zipp-rsparse`.
 
-use super::Parser;
+use super::{CallSite, Parser};
 use crate::ast::*;
 use crate::token::TokenKind;
 use crate::ParseError;
@@ -8,7 +8,10 @@ use crate::ParseError;
 impl<'a> Parser<'a> {
     pub(crate) fn parse_block(&mut self) -> Result<Block, ParseError> {
         self.enter()?;
+        // Macros of the block are gone at its end.
+        let macros = self.macros.clone();
         let res = self.parse_block_inner();
+        self.macros = macros;
         self.leave();
         res
     }
@@ -21,7 +24,7 @@ impl<'a> Parser<'a> {
         let mut stmts = Vec::new();
         let mut tail: Option<Box<Expr>> = None;
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-            if self.eat(&TokenKind::Semi) {
+            if self.eat(&TokenKind::Semi) || self.expand_call(CallSite::Block)? {
                 continue;
             }
             let stmt_start = self.peek().span;
@@ -90,43 +93,6 @@ impl<'a> Parser<'a> {
             stmts,
             tail,
             span: start.merge(end),
-        })
-    }
-
-    pub(crate) fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
-        if self.eat(&TokenKind::Semi) {
-            let span = self.tokens[self.pos.saturating_sub(1)].span;
-            return Ok(Stmt {
-                attrs: Vec::new(),
-                kind: StmtKind::Empty,
-                span,
-            });
-        }
-        let stmt_start = self.peek().span;
-        let attrs = if self.is_outer_attr() {
-            self.parse_outer_attrs()?
-        } else {
-            Vec::new()
-        };
-        if self.at(&TokenKind::Let) {
-            return self.parse_let_stmt(attrs, stmt_start);
-        }
-        if self.can_start_item_body() {
-            let item = self.parse_item_with_attrs(attrs, stmt_start)?;
-            let span = item.span;
-            return Ok(Stmt {
-                attrs: Vec::new(),
-                kind: StmtKind::Item(Box::new(item)),
-                span,
-            });
-        }
-        let expr = self.parse_stmt_expr()?;
-        let span = stmt_start.merge(expr.span);
-        let has_semi = self.eat(&TokenKind::Semi);
-        Ok(Stmt {
-            attrs,
-            kind: StmtKind::Expr { expr, has_semi },
-            span,
         })
     }
 
@@ -200,6 +166,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pat_atom(&mut self) -> Result<Pat, ParseError> {
+        while self.expand_call(CallSite::Inline)? {}
         let start = self.peek().span;
         match self.peek_kind().clone() {
             TokenKind::DotDot => {
@@ -269,13 +236,19 @@ impl<'a> Parser<'a> {
             TokenKind::LParen => {
                 self.bump();
                 let mut elems = Vec::new();
+                let mut comma = false;
                 while !self.at(&TokenKind::RParen) && !self.at_eof() {
                     elems.push(self.parse_pat()?);
-                    if !self.eat(&TokenKind::Comma) {
+                    comma = self.eat(&TokenKind::Comma);
+                    if !comma {
                         break;
                     }
                 }
                 let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                // `(p)` only groups, as in `x @ (1 | 2)`.
+                if elems.len() == 1 && !comma && !matches!(elems[0].kind, PatKind::Rest) {
+                    return Ok(elems.remove(0));
+                }
                 Ok(Pat {
                     kind: PatKind::Tuple(elems),
                     span: start.merge(end),

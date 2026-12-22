@@ -1,10 +1,13 @@
-//! Guarded Rust arithmetic and collection operations. Fast paths read their
+//! Guarded collection operations and object literals. Fast paths read their
 //! operands from already evaluated registers. Fallbacks reuse the same values.
 use super::emitter::{RsEmitter, R};
-use super::scope::{literal_num_kind, NumKind};
-use crate::bytecode::{typeof_code, BitwiseOp, Instr, MathFn, Reg, BARE_MATH_BY_NAME, NO_REG};
-use zipp_rsparse::ast::{BinOp, Expr, ExprKind, Literal};
-use zipp_rsparse::token::IntSuffix;
+use super::num::ColdArg;
+use super::types::Ty;
+use crate::bytecode::{typeof_code, BitwiseOp, Instr, Reg, StaticKeyPlan, FINALIZE_STAGE_SLOTS};
+
+/// Object literals of a program that are made in one step. The VM keeps the
+/// key lists for as long as the program is loaded.
+const MAX_PLANS: usize = 16_384;
 
 #[derive(Clone, Copy)]
 pub(super) enum BufferOp {
@@ -44,179 +47,64 @@ impl RsEmitter<'_> {
         Ok(dst)
     }
 
-    // Ordinary and compound assignments must agree on representation,
-    // integer division, panic behavior and trait dispatch.
-    pub(super) fn emit_binary_values(
-        &mut self,
-        op: BinOp,
-        lk: NumKind,
-        rk: NumKind,
-        a: Reg,
-        b: Reg,
-        rhs: &Expr,
-    ) -> R<Reg> {
-        let wide = match (lk, rk) {
-            (NumKind::Wide(w), _) => Some(w),
-            (NumKind::Int, NumKind::Wide(w)) if !matches!(op, BinOp::Shl | BinOp::Shr) => Some(w),
-            _ => None,
-        };
-        let both_num = lk.is_numeric() && rk.is_numeric();
-        let is_float = lk == NumKind::Float || rk == NumKind::Float;
+    /// Object literal with fixed keys, made in one step.
+    pub(super) fn js_object(&mut self, keys: &[&str], vals: &[Reg]) -> R<Reg> {
+        let base = self.argument_base(vals)?;
         let dst = self.alloc()?;
-        let (helper, instruction) = match op {
-            BinOp::Div if both_num && is_float => {
-                self.emit(Instr::Div { dst, a, b })?;
+        let count = keys.len() as u16;
+        let fits = keys.len() <= FINALIZE_STAGE_SLOTS && !keys.contains(&"__proto__");
+        if fits && self.u.plans.get() < MAX_PLANS {
+            let plans = &mut self.proto.static_key_plans;
+            let known = plans
+                .iter()
+                .position(|p| p.len() == keys.len() && p.keys().iter().zip(keys).all(|(a, b)| a == b));
+            let at = known.unwrap_or(plans.len());
+            if let Ok(plan) = u16::try_from(at) {
+                if known.is_none() {
+                    self.u.plans.set(self.u.plans.get() + 1);
+                    plans.push(StaticKeyPlan::new(keys.iter().map(|k| (*k).to_owned()).collect()));
+                }
+                self.emit(Instr::FinalizeObject {
+                    dst,
+                    plan,
+                    val_base: base,
+                    count,
+                })?;
                 return Ok(dst);
             }
-            BinOp::Div | BinOp::Rem if both_num && !is_float => {
-                return self.emit_checked_int(op, dst, a, b, rhs);
-            }
-            BinOp::Div | BinOp::Rem => {
-                let int_flag = self.boolean(!is_float)?;
-                return self.helper(
-                    if op == BinOp::Div { "div" } else { "rem" },
-                    &[a, b, int_flag],
-                );
-            }
-            BinOp::And | BinOp::Or => unreachable!("short-circuited before evaluating RHS"),
-            BinOp::Add => ("add", Instr::Add { dst, a, b }),
-            BinOp::Sub => ("sub", Instr::Sub { dst, a, b }),
-            BinOp::Mul => ("mul", Instr::Mul { dst, a, b }),
-            BinOp::Lt => ("lt", Instr::Lt { dst, a, b }),
-            BinOp::Le => ("le", Instr::Le { dst, a, b }),
-            BinOp::Gt => ("gt", Instr::Gt { dst, a, b }),
-            BinOp::Ge => ("ge", Instr::Ge { dst, a, b }),
-            BinOp::Eq => ("eq", Instr::Eq { dst, a, b }),
-            BinOp::Ne => ("ne", Instr::Ne { dst, a, b }),
-            bitwise => {
-                if both_num && wide.is_none() && !is_float {
-                    return self.emit_checked_int(bitwise, dst, a, b, rhs);
-                }
-                let (name, _) = bitwise_op(bitwise);
-                if let Some(width) = wide {
-                    return self.emit_wide_bits(width, name, &[a, b]);
-                }
-                return self.helper(name, &[a, b]);
-            }
-        };
-        if both_num && wide.is_none() {
-            self.emit(instruction)?;
-            return Ok(dst);
         }
-        if self.loops.is_empty() {
-            return self.helper(helper, &[a, b]);
+        self.emit(Instr::NewObject { dst, hint: count })?;
+        for (i, k) in keys.iter().enumerate() {
+            self.set_prop(dst, k, base + i as Reg)?;
         }
-        let mark = self.mark();
-        let left = self.guard_number(dst, a)?;
-        let right = self.guard_number(dst, b)?;
-        self.emit(instruction)?;
-        self.finish_guarded(dst, mark, &[left, right], |this| {
-            this.helper(helper, &[a, b])
-        })
-    }
-
-    // Integer hints can cover references and BigInts, so skip the runtime
-    // helper only for actual Numbers. Division by zero must still panic.
-    fn emit_checked_int(&mut self, op: BinOp, dst: Reg, a: Reg, b: Reg, rhs: &Expr) -> R<Reg> {
-        let mark = self.mark();
-        let (helper, bitwise) = match op {
-            BinOp::Div => ("div", None),
-            BinOp::Rem => ("rem", None),
-            _ => {
-                let (name, op) = bitwise_op(op);
-                (name, Some(op))
-            }
-        };
-        let slow_a = self.guard_number(dst, a)?;
-        // Explicit 128-bit and out-of-range literals are emitted as BigInts.
-        let fixed = matches!(&rhs.kind, ExprKind::Literal(lit @ Literal::Int(v, _))
-            if *v != 0 && literal_num_kind(lit) == NumKind::Int);
-        let slow_b = if fixed {
-            None
-        } else {
-            Some(self.guard_number(dst, b)?)
-        };
-        let zero = if !fixed && bitwise.is_none() {
-            Some(self.jump_if_false(b)?)
-        } else {
-            None
-        };
-        if let Some(op) = bitwise {
-            self.emit(Instr::Bitwise { dst, op, a, b })?;
-        } else {
-            if op == BinOp::Rem {
-                self.emit(Instr::Mod { dst, a, b })?;
-            } else {
-                let math = self
-                    .program
-                    .borrow()
-                    .global_names
-                    .iter()
-                    .position(|name| name == "Math")
-                    .and_then(|i| Reg::try_from(i).ok())
-                    .filter(|&i| i < BARE_MATH_BY_NAME)
-                    .unwrap_or(BARE_MATH_BY_NAME);
-                let quotient = self.alloc()?;
-                self.emit(Instr::Div {
-                    dst: quotient,
-                    a,
-                    b,
-                })?;
-                self.emit(Instr::MathOp {
-                    dst,
-                    op: MathFn::Trunc,
-                    callee: NO_REG,
-                    this_v: math,
-                    arg_base: quotient,
-                    argc: 1,
-                })?;
-            }
-            // Math.trunc and JS remainder preserve signed zero. Rust integers
-            // have just one zero. Adding 0 avoids narrowing large quotients.
-            self.emit(Instr::AddInt {
-                dst,
-                a: dst,
-                imm: 0,
-                upd: false,
-            })?;
-        }
-        let done = self.jump()?;
-        for branch in [Some(slow_a), slow_b, zero].into_iter().flatten() {
-            self.patch(branch, self.here())?;
-        }
-        self.release(mark);
-        let fallback = if bitwise.is_none() {
-            let flag = self.boolean(true)?;
-            self.helper(helper, &[a, b, flag])?
-        } else {
-            self.helper(helper, &[a, b])?
-        };
-        self.emit(Instr::Move { dst, src: fallback })?;
-        self.patch(done, self.here())?;
-        self.release(mark);
         Ok(dst)
     }
 
-    pub(super) fn emit_wide_bits(
-        &mut self,
-        width: IntSuffix,
-        method: &str,
-        operands: &[Reg],
-    ) -> R<Reg> {
-        let cast = match width {
-            IntSuffix::I64 => "i64",
-            IntSuffix::U64 => "u64",
-            IntSuffix::I128 => "i128",
-            IntSuffix::U128 => "u128",
-            _ => unreachable!(),
-        };
-        let ty = self.string(cast)?;
-        let method = self.string(method)?;
-        match operands {
-            [a] => self.helper("wideBits", &[ty, method, *a]),
-            [a, b] => self.helper("wideBits", &[ty, method, *a, *b]),
-            _ => unreachable!(),
-        }
+    /// Storage of the `Vec`, array or slice `obj`, once `key` is known to be
+    /// within it. Slices that share another array take the rare path.
+    pub(super) fn check_bounds(&mut self, obj: Reg, key: Reg) -> R<Reg> {
+        let items = self.prop(obj, "items")?;
+        let mark = self.mark();
+        let len = self.alloc()?;
+        self.emit(Instr::LenOf { dst: len, obj: items })?;
+        let miss = self.emit(Instr::JumpIfNotLt {
+            a: key,
+            b: len,
+            target: 0,
+        })?;
+        self.cold(vec![miss], "itemsAt", vec![ColdArg::Reg(obj), ColdArg::Reg(key)], items);
+        self.release(mark);
+        Ok(items)
+    }
+
+    /// Element of a `Vec`, array or slice.
+    pub(super) fn emit_element(&mut self, obj: Reg, key: Reg, _elem: &Ty) -> R<Reg> {
+        let dst = self.alloc()?;
+        let mark = self.mark();
+        let items = self.check_bounds(obj, key)?;
+        self.emit(Instr::GetIndex { dst, obj: items, key })?;
+        self.release(mark);
+        Ok(dst)
     }
 
     // Keep direct Vec access inside the loop's JIT region. The same syntax
@@ -310,8 +198,10 @@ impl RsEmitter<'_> {
                 b: vec_tag,
             })?;
             let other = self.jump_if_false(dst)?;
+            // A slice of another array has no length of its own for `LenOf`.
             let items = self.prop(recv, "items")?;
-            self.emit(Instr::LenOf { dst, obj: items })?;
+            let name = self.string_index("length");
+            self.emit(Instr::GetProp { dst, obj: items, name })?;
             vec_done = Some(self.jump()?);
             self.patch(other, self.here())?;
         }
@@ -442,16 +332,5 @@ impl RsEmitter<'_> {
         }
         self.release(mark);
         Ok(dst)
-    }
-}
-
-fn bitwise_op(op: BinOp) -> (&'static str, BitwiseOp) {
-    match op {
-        BinOp::BitAnd => ("bitAnd", BitwiseOp::And),
-        BinOp::BitOr => ("bitOr", BitwiseOp::Or),
-        BinOp::BitXor => ("bitXor", BitwiseOp::Xor),
-        BinOp::Shl => ("shl", BitwiseOp::Shl),
-        BinOp::Shr => ("shr", BitwiseOp::Shr),
-        _ => unreachable!(),
     }
 }

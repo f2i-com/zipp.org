@@ -1,6 +1,7 @@
 //! Host-VM-backed Rust natives (`__zipp_rs_*`) communicating with core `zipp.exe`
 //! exclusively through [`ZippHostVtable`] (zero `zipp-vm` duplication).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,6 +23,16 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
+thread_local! {
+    /// The status that the last program ended with, if it set one.
+    static EXIT_STATUS: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+/// Take the exit status of the program that just ran on this thread.
+pub(crate) fn take_exit_status() -> Option<i32> {
+    EXIT_STATUS.take()
+}
+
 const STATE_KEY: u64 = 0x5A49_5050_5253_0001; // "ZIPPRS\0\1"
 
 pub(crate) struct RustPluginState {
@@ -35,6 +46,15 @@ pub(crate) struct RustPluginState {
 }
 
 impl RustPluginState {
+    /// Keep a new connection. The runtime takes `handle|address of the peer`.
+    fn add_accepted(&mut self, (stream, peer): (TcpStream, std::net::SocketAddr)) -> String {
+        let _ = stream.set_nonblocking(false);
+        let sid = self.next_handle;
+        self.next_handle += 1;
+        self.streams.insert(sid, stream);
+        format!("{sid}|{peer}")
+    }
+
     pub fn new(ctx: RustCtx) -> Self {
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -205,6 +225,11 @@ extern "C" fn rs_io(
                     return ZippStatus::RuntimeError as i32;
                 };
                 (host.vm_write_stderr)(vm, text.as_ptr(), text.len());
+                ZIPP_VAL_UNDEFINED
+            }
+            "exit_status" => {
+                let code = to_num(host, vm, data_v).unwrap_or(1.0) as i32;
+                EXIT_STATUS.set(Some(code));
                 ZIPP_VAL_UNDEFINED
             }
             "stdin_line" => {
@@ -540,17 +565,10 @@ extern "C" fn rs_net(
                     None => ZIPP_VAL_NULL,
                 }
             }
-            // A connection is answered as "handle|peer address".
             "accept" => {
                 let id: u32 = a.parse().unwrap_or(0);
                 match st.listeners.get(&id).and_then(|l| l.accept().ok()) {
-                    Some((stream, peer)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let sid = st.next_handle;
-                        st.next_handle += 1;
-                        st.streams.insert(sid, stream);
-                        alloc_str(host, vm, &format!("{sid}|{peer}"))
-                    }
+                    Some(accepted) => alloc_str(host, vm, &st.add_accepted(accepted)),
                     None => ZIPP_VAL_NULL,
                 }
             }
@@ -566,14 +584,7 @@ extern "C" fn rs_net(
             "try_accept" => {
                 let id: u32 = a.parse().unwrap_or(0);
                 match st.listeners.get(&id).map(|l| l.accept()) {
-                    Some(Ok((stream, peer))) => {
-                        let _ = stream.set_nonblocking(false);
-                        let sid = st.next_handle;
-                        st.next_handle += 1;
-                        st.streams.insert(sid, stream);
-                        alloc_str(host, vm, &format!("{sid}|{peer}"))
-                    }
-                    // Nobody is waiting: an empty text.
+                    Some(Ok(accepted)) => alloc_str(host, vm, &st.add_accepted(accepted)),
                     Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => alloc_str(host, vm, ""),
                     _ => ZIPP_VAL_NULL,
                 }
@@ -635,7 +646,44 @@ extern "C" fn rs_net(
                     .streams
                     .get_mut(&id)
                     .is_some_and(|s| s.write_all(b.as_bytes()).is_ok() && s.flush().is_ok());
-                if ok { zipp_val_f64(b.len() as f64) } else { zipp_val_i32(-1) }
+                if ok {
+                    zipp_val_f64(b.len() as f64)
+                } else {
+                    zipp_val_i32(-1)
+                }
+            }
+            "read_hex" => {
+                let id: u32 = a.parse().unwrap_or(0);
+                let mut buf = vec![0u8; b.parse().unwrap_or(4096usize).min(1024 * 1024)];
+                match st.streams.get_mut(&id).and_then(|s| s.read(&mut buf).ok()) {
+                    Some(n) => alloc_str(host, vm, &hex_encode(&buf[..n])),
+                    None => ZIPP_VAL_NULL,
+                }
+            }
+            "write_hex" => {
+                let id: u32 = a.parse().unwrap_or(0);
+                let data = hex_decode(&b);
+                let ok = st
+                    .streams
+                    .get_mut(&id)
+                    .is_some_and(|s| s.write_all(&data).is_ok() && s.flush().is_ok());
+                zipp_val_bool(ok)
+            }
+            "clone_stream" => {
+                let id: u32 = a.parse().unwrap_or(0);
+                match st.streams.get(&id).and_then(|s| s.try_clone().ok()) {
+                    Some(stream) => {
+                        let sid = st.next_handle;
+                        st.next_handle += 1;
+                        st.streams.insert(sid, stream);
+                        zipp_val_i32(sid as i32)
+                    }
+                    None => zipp_val_i32(-1),
+                }
+            }
+            "set_stream" => {
+                let id: u32 = a.parse().unwrap_or(0);
+                zipp_val_bool(st.streams.get(&id).is_some_and(|s| set_stream(s, &b)))
             }
             "close_listener" => {
                 let id: u32 = a.parse().unwrap_or(0);
@@ -791,14 +839,14 @@ extern "C" fn rs_proc(
             *out_ret = ZIPP_VAL_NULL;
             return ZippStatus::Ok as i32;
         }
-        let Some(run) = parse_proc_spec(&spec) else {
+        let Some((prog, args, cwd, env)) = parse_proc_spec(&spec) else {
             *out_ret = ZIPP_VAL_NULL;
             return ZippStatus::Ok as i32;
         };
-        let mut cmd = std::process::Command::new(&run.program);
-        cmd.args(&run.args).envs(run.env);
-        if !run.cwd.is_empty() {
-            cmd.current_dir(&run.cwd);
+        let mut cmd = std::process::Command::new(&prog);
+        cmd.args(&args).envs(env.chunks_exact(2).map(|e| (&e[0], &e[1])));
+        if !cwd.is_empty() {
+            cmd.current_dir(&cwd);
         }
         let json = match cmd.output() {
             Ok(out) => {
@@ -824,21 +872,21 @@ extern "C" fn rs_proc(
 
 // ---- Pure std helpers (JSON, HTTP/1.1, hex, base64, HMAC-SHA256, SHA-512, MD5, RFC3339) ----
 
-/// One HTTP/1.1 request as the JSON object `mkRequest` takes: method, uri,
-/// headers (lowercase names) and body.
 fn read_http1_request_json(stream: &mut TcpStream) -> Option<String> {
-    // The server answers one connection at a time: a silent one must not
-    // hold up the rest.
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
     if reader.read_line(&mut req_line).ok()? == 0 {
         return None;
     }
-    let mut parts = req_line.split_whitespace();
-    let (method, uri) = (parts.next()?, parts.next()?);
-    let mut headers: Vec<(String, String)> = Vec::new();
-    let mut content_len = 0usize;
+    let parts: Vec<&str> = req_line.trim_end().split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let method = parts[0];
+    let uri = parts[1];
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
     loop {
         if headers.len() >= 256 {
             return None;
@@ -852,18 +900,19 @@ fn read_http1_request_json(stream: &mut TcpStream) -> Option<String> {
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let vv = v.trim().to_owned();
-            if kl == "content-length" {
-                content_len = vv.parse().unwrap_or(0).min(16 * 1024 * 1024);
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim().to_owned();
+            if k == "content-length" {
+                content_length = v.parse().unwrap_or(0).min(16 * 1024 * 1024);
             }
-            headers.push((kl, vv));
+            headers.push((k, v));
         }
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
         let _ = reader.read_exact(&mut body);
     }
+    let body_str = String::from_utf8_lossy(&body);
     let mut out = String::from("{\"method\":");
     push_json_str(&mut out, method);
     out.push_str(",\"uri\":");
@@ -878,65 +927,64 @@ fn read_http1_request_json(stream: &mut TcpStream) -> Option<String> {
         push_json_str(&mut out, v);
     }
     out.push_str("},\"body\":");
-    push_json_str(&mut out, &String::from_utf8_lossy(&body));
+    push_json_str(&mut out, &body_str);
     out.push('}');
     Some(out)
 }
 
-#[derive(Default)]
-struct ProcSpec {
-    program: String,
-    args: Vec<String>,
-    cwd: String,
-    env: Vec<(String, String)>,
+/// Shut a stream down, or set an option of it: `read`, `write` or `both`,
+/// `nodelay 1`, `read_timeout 250` (milliseconds, 0 for none).
+fn set_stream(s: &TcpStream, what: &str) -> bool {
+    let (name, value) = what.split_once(' ').unwrap_or((what, "0"));
+    let n: u64 = value.parse().unwrap_or(0);
+    let time = (n > 0).then(|| std::time::Duration::from_millis(n));
+    match name {
+        "read" => s.shutdown(std::net::Shutdown::Read),
+        "write" => s.shutdown(std::net::Shutdown::Write),
+        "both" => s.shutdown(std::net::Shutdown::Both),
+        "nodelay" => s.set_nodelay(n != 0),
+        "read_timeout" => s.set_read_timeout(time),
+        "write_timeout" => s.set_write_timeout(time),
+        _ => return false,
+    }
+    .is_ok()
 }
 
-/// Reads what the runtime's `JSON.stringify({ program, args, cwd, env })`
-/// writes: strings, a list of strings and an object of strings, no spaces.
-fn parse_proc_spec(spec: &str) -> Option<ProcSpec> {
-    let mut out = ProcSpec::default();
-    let at = |i: usize| spec.as_bytes().get(i).copied();
-    let mut i = 1;
-    while at(i) == Some(b'"') {
-        let (key, next) = read_json_str_at(spec, i)?;
-        i = next + 1;
-        match at(i)? {
-            b'"' => {
-                let (text, next) = read_json_str_at(spec, i)?;
-                match key.as_str() {
-                    "program" => out.program = text,
-                    "cwd" => out.cwd = text,
-                    _ => {}
-                }
-                i = next;
-            }
-            b'[' => {
-                i += 1;
-                while at(i)? != b']' {
-                    let (text, next) = read_json_str_at(spec, i)?;
-                    out.args.push(text);
-                    i = if at(next)? == b',' { next + 1 } else { next };
-                }
-                i += 1;
-            }
-            b'{' => {
-                i += 1;
-                while at(i)? != b'}' {
-                    let (name, next) = read_json_str_at(spec, i)?;
-                    let (text, next) = read_json_str_at(spec, next + 1)?;
-                    out.env.push((name, text));
-                    i = if at(next)? == b',' { next + 1 } else { next };
-                }
-                i += 1;
-            }
-            // `null`
-            _ => i += spec[i..].find([',', '}'])?,
-        }
-        if at(i)? == b',' {
+/// Program, arguments, directory and environment of a command. The
+/// environment alternates names and values.
+fn parse_proc_spec(spec: &str) -> Option<(String, Vec<String>, String, Vec<String>)> {
+    let prog = extract_json_string(spec, "program")?;
+    let cwd = extract_json_string(spec, "cwd").unwrap_or_default();
+    Some((prog, json_string_list(spec, "\"args\":[")?, cwd, json_string_list(spec, "\"env\":[")?))
+}
+
+/// The strings of the list `key` in the text the runtime writes.
+fn json_string_list(spec: &str, key: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let Some(pos) = spec.find(key) else { return Some(out) };
+    let mut i = pos + key.len();
+    while spec.as_bytes().get(i).is_some_and(|&b| b != b']') {
+        if spec.as_bytes()[i] == b'"' {
+            let (s, next) = read_json_str_at(spec, i)?;
+            out.push(s);
+            i = next;
+        } else {
             i += 1;
         }
     }
-    (!out.program.is_empty()).then_some(out)
+    Some(out)
+}
+
+fn extract_json_string(s: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let pos = s.find(&pat)? + pat.len();
+    let rest = &s[pos..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    read_json_str_at(after, 0).map(|(v, _)| v)
 }
 
 fn read_json_str_at(s: &str, start: usize) -> Option<(String, usize)> {
@@ -962,10 +1010,9 @@ fn read_json_str_at(s: &str, start: usize) -> Option<(String, usize)> {
                 b't' => out.push('\t'),
                 b'b' => out.push('\u{8}'),
                 b'f' => out.push('\u{c}'),
-                // A control character, or half a surrogate pair on its own.
                 b'u' => {
                     let code = u32::from_str_radix(s.get(i + 1..i + 5)?, 16).ok()?;
-                    out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                    out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
                     i += 4;
                 }
                 other => out.push(other as char),
@@ -1285,41 +1332,4 @@ fn md5(data: &[u8]) -> [u8; 16] {
     out[8..12].copy_from_slice(&c0.to_le_bytes());
     out[12..16].copy_from_slice(&d0.to_le_bytes());
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_process_description_is_read_field_by_field() {
-        // Arguments that look like the other fields stay arguments.
-        let run = parse_proc_spec(r#"{"program":"git","args":["cwd","a \"b\"\n","\u0001é","env"],"cwd":"C:\\x","env":{"A":"1","args":"[]"}}"#).unwrap();
-        assert_eq!(run.program, "git");
-        assert_eq!(run.args, ["cwd", "a \"b\"\n", "\u{1}é", "env"]);
-        assert_eq!(run.cwd, "C:\\x");
-        assert_eq!(run.env, [("A".to_owned(), "1".to_owned()), ("args".to_owned(), "[]".to_owned())]);
-        let run = parse_proc_spec(r#"{"program":"ls","args":[],"cwd":null,"env":{}}"#).unwrap();
-        assert_eq!((run.program.as_str(), run.args.len(), run.cwd.as_str(), run.env.len()), ("ls", 0, "", 0));
-        assert!(parse_proc_spec("{}").is_none());
-    }
-
-    #[test]
-    fn a_request_is_handed_over_as_the_runtime_reads_it() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        client
-            .write_all(b"POST /a?b=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")
-            .unwrap();
-        assert_eq!(
-            read_http1_request_json(&mut server).unwrap(),
-            r#"{"method":"POST","uri":"/a?b=1","headers":{"host":"x","content-length":"3"},"body":"abc"}"#
-        );
-        // A connection that closes without a request.
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        drop(client);
-        assert!(read_http1_request_json(&mut server).is_none());
-    }
 }

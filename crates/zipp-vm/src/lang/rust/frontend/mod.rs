@@ -1,17 +1,28 @@
 //! Rust frontend entry: compiles Rust source (including external `mod foo;` files)
 //! + memoized JS runtime seed into a ZIPP `Program`.
 
+mod chains;
 #[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
 mod code_cache;
+mod drops;
 mod emitter;
 mod exprs;
+mod facts;
+mod infer;
 mod macros;
+mod methods;
+mod num;
 mod ops;
+mod options;
 mod pat;
 mod scope;
+mod stdsig;
+mod typed;
+mod types;
+mod visit;
 
-use crate::bytecode::{Instr, Program, RustCtx};
-use emitter::{FileCtx, RsEmitter};
+use crate::bytecode::{Program, RustCtx};
+use emitter::{FileCtx, Unit};
 use scope::CrateSymbols;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -19,7 +30,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use zipp_rsparse::ast::{Item, ItemKind};
-use zipp_rsparse::{parse, Limits};
+use zipp_rsparse::mbe::MacroScope;
+use zipp_rsparse::{parse_in, Limits};
 
 type R<T> = Result<T, String>;
 
@@ -153,13 +165,37 @@ pub(crate) fn compile_program(source: &str, config: RustProgramConfig) -> R<Prog
         config.base_dir.clone()
     };
 
-    let mut krate = parse(source, Limits::DEFAULT)
-        .map_err(|e| e.format_with_source(source, &config.file))?;
-
     let is_test_mode = config.mode == "test";
+    let load = |source: &str, file: &str, dir: &Path| -> R<Vec<Item>> {
+        let mut macros = MacroScope::default();
+        let mut own = 0;
+        // Files of the crate can define macros that the first file calls, so
+        // that one is read again when there are any.
+        loop {
+            let mut items = parse_in(source, Limits::DEFAULT, &mut macros)
+                .map_err(|e| e.format_with_source(source, file))?
+                .items;
+            let known = own.max(macros.len());
+            resolve_external_mods(
+                &mut items,
+                dir,
+                true,
+                is_test_mode,
+                config.vfs.as_ref(),
+                config.allow_native_fs,
+                0,
+                &mut macros,
+            )?;
+            if own > 0 || macros.len() == known || !macros.keys().any(|k| source.contains(&format!("{k}!"))) {
+                return Ok(items);
+            }
+            own = macros.len();
+        }
+    };
     // Discover Cargo.toml (in `dir` or its parent if `dir` is `.../src`) for `CARGO_PKG_*` env
     // vars and automatic sibling `src/lib.rs` crate module mounting!
     let mut pkg_env = Vec::new();
+    let mut first = Vec::new();
     let mut lib_crate_name: Option<String> = None;
     let manifest = discover_cargo_manifest(Path::new(&dir), config.vfs.as_ref(), config.allow_native_fs);
     if let Some(ref m) = manifest {
@@ -180,31 +216,24 @@ pub(crate) fn compile_program(source: &str, config: RustProgramConfig) -> R<Prog
             if let Some((lib_src, lib_file, lib_dir)) =
                 load_sibling_lib_rs(Path::new(&dir), config.vfs.as_ref(), config.allow_native_fs)
             {
-                let mut lib_krate = parse(&lib_src, Limits::DEFAULT)
-                    .map_err(|e| e.format_with_source(&lib_src, &lib_file))?;
-                resolve_external_mods(
-                    &mut lib_krate.items,
-                    &lib_dir,
-                    true,
-                    is_test_mode,
-                    config.vfs.as_ref(),
-                    config.allow_native_fs,
-                    0,
-                )?;
+                let lib_items = load(&lib_src, &lib_file, &lib_dir)?;
                 lib_crate_name = Some(crate_ident.clone());
                 let lib_mod = Item {
                     attrs: Vec::new(),
                     vis: zipp_rsparse::ast::Visibility::Public,
                     kind: ItemKind::Mod(zipp_rsparse::ast::ModItem {
                         name: crate_ident,
-                        items: Some(lib_krate.items),
+                        items: Some(lib_items),
                     }),
                     span: zipp_rsparse::token::Span::default(),
                 };
-                krate.items.insert(0, lib_mod);
+                first.push(lib_mod);
             }
         }
     }
+
+    let mut items = first;
+    items.extend(load(source, &config.file, Path::new(&dir))?);
 
     // Merge caller-provided environment variables after Cargo manifest defaults (caller overrides).
     for (k, v) in config.env {
@@ -215,17 +244,6 @@ pub(crate) fn compile_program(source: &str, config: RustProgramConfig) -> R<Prog
         }
     }
 
-    // Resolve external `mod foo;` declarations from VFS or native disk
-    resolve_external_mods(
-        &mut krate.items,
-        Path::new(&dir),
-        true,
-        is_test_mode,
-        config.vfs.as_ref(),
-        config.allow_native_fs,
-        0,
-    )?;
-
     let seed = runtime_seed()?;
     let mut program = seed.program;
     let entry_fn = seed.entry_fn;
@@ -233,7 +251,7 @@ pub(crate) fn compile_program(source: &str, config: RustProgramConfig) -> R<Prog
     let name_global = program.functions[entry_fn].name_global;
 
     // Collect crate symbols and allocate global slots on `program`
-    let syms = CrateSymbols::collect(&krate.items, is_test_mode, lib_crate_name, &mut |gname| {
+    let syms = CrateSymbols::collect(&items, is_test_mode, lib_crate_name, &mut |gname| {
         let idx = program.global_names.len() as u32;
         program.global_names.push(gname);
         program.global_count = program.global_count.max(idx + 1);
@@ -268,22 +286,14 @@ pub(crate) fn compile_program(source: &str, config: RustProgramConfig) -> R<Prog
 
     let file_ctx = FileCtx::new(&config.file, source, config.mode == "test", &read_rel);
     let prog_cell = RefCell::new(program);
-    let mut emitter = RsEmitter::new(
-        "__zipp_rs_entry",
-        0,
-        false,
-        rt_slot,
-        &prog_cell,
-        &syms,
-        &file_ctx,
-        String::new(),
-        None,
-        std::collections::HashSet::new(),
-    )?;
-    emitter.emit_items(&krate.items)?;
-    let ret = emitter.undefined()?;
-    emitter.emit(Instr::Return { src: ret })?;
-    let mut entry_proto = emitter.finish();
+    let table = types::TypeTable::build(&items, &syms, is_test_mode);
+    if let Some(name) = &table.unknown_macro {
+        return Err(format!("Rust: unsupported macro `{name}!`"));
+    }
+    let macros = visit::MacroTable::default();
+    let unit = Unit::new(&prog_cell, rt_slot, &syms, &file_ctx, &table, &macros);
+    let mut entry_proto = unit.compile_crate(&items)?;
+    drop(unit);
     entry_proto.name_global = name_global;
 
     let mut program = prog_cell.into_inner();
@@ -475,6 +485,7 @@ fn resolve_external_mods(
     vfs: Option<&HashMap<String, Vec<u8>>>,
     allow_native_fs: bool,
     depth: usize,
+    macros: &mut MacroScope,
 ) -> R<()> {
     if depth > 16 {
         return Err("Rust: module nesting depth exceeded".into());
@@ -495,6 +506,7 @@ fn resolve_external_mods(
                     vfs,
                     allow_native_fs,
                     depth + 1,
+                    macros,
                 )?;
             } else {
                 let (mod_src, mod_file, next_dir, child_is_dir_owner) = load_external_mod(
@@ -505,7 +517,7 @@ fn resolve_external_mods(
                     vfs,
                     allow_native_fs,
                 )?;
-                let mut parsed = parse(&mod_src, Limits::DEFAULT)
+                let mut parsed = parse_in(&mod_src, Limits::DEFAULT, macros)
                     .map_err(|e| e.format_with_source(&mod_src, &mod_file))?;
                 resolve_external_mods(
                     &mut parsed.items,
@@ -515,6 +527,7 @@ fn resolve_external_mods(
                     vfs,
                     allow_native_fs,
                     depth + 1,
+                    macros,
                 )?;
                 m.items = Some(parsed.items);
             }
