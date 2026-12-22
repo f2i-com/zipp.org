@@ -3920,6 +3920,8 @@ pub(crate) fn compile_proto_mem(
     prop_shape: &PropShapePlan,
     // The class-method lane's plan (`ClassReadPlan`).
     class_read: &crate::codegen::ClassReadPlan,
+    atoms: &crate::codegen::AtomSet,
+    lit_shapes: &crate::codegen::LitShapes,
     // `LoadClassValue` constants (`Vm::class_value_fixed`) and `SuperCtorFetch`
     // `(home_idx, parent_bits)` constants by class id, valid while
     // `Vm::mi_class_epoch` is the third value.
@@ -5547,7 +5549,7 @@ pub(crate) fn compile_proto_mem(
                 // multi-char string (bits rooted in jit_const_strings). Mirrors
                 // the region LoadConst arm. mem_can_compile gated the kinds.
                 if let Some((x, cases)) = str_case_chains.get(&ip) {
-                    let all_atoms = cases.iter().all(|c| heap.is_atom_bits(c.bits));
+                    let all_atoms = cases.iter().all(|c| atoms.has(c.bits));
                     let after_label = labels.get(ip + 3 * cases.len()).copied();
                     emit_str_case_bits(&mut ops, *x, cases, &labels, all_atoms, after_label);
                 }
@@ -6926,13 +6928,9 @@ pub(crate) fn compile_proto_mem(
                                 && !pl.has_element_key()
                                 && (count as usize) < crate::heap::PROP_INDEX_THRESHOLD
                         })
-                        .map(|pl| {
-                            let data = crate::shape::attr_bits(true, true, true, false);
-                            let mut shape = crate::shape::EMPTY;
-                            for key in pl.keys() {
-                                shape = crate::shape::add(shape, key, data);
-                            }
-                            (pl as *const crate::bytecode::StaticKeyPlan as u64, shape)
+                        .and_then(|pl| {
+                            let at = pl as *const crate::bytecode::StaticKeyPlan;
+                            Some((at as u64, *lit_shapes.get(&(at as usize))?))
                         })
                 } else {
                     None

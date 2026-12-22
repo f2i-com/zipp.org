@@ -4454,6 +4454,9 @@ impl<'p> Vm<'p> {
     #[cold]
     #[inline(never)]
     pub(crate) fn jit_compile_on_entry(&mut self, func_id: u32, base: usize) {
+        if self.jit.opt_settle(func_id) {
+            return;
+        }
         // Long `eval` / `new Function` code compiles after more calls.
         if self.jit.runtime_fn_wait(func_id) {
             return;
@@ -4549,8 +4552,6 @@ impl<'p> Vm<'p> {
                 heap_helper_addrs.acc_lanes = self.build_acc_lane_plan(func_id);
                 heap_helper_addrs.priv_lanes = self.build_priv_lane_plan(func_id);
                 let const_strs = self.jit_build_const_strs(func_id);
-                heap_helper_addrs.atoms_raw = self.heap.atoms_raw;
-                heap_helper_addrs.atoms_words = self.heap.atoms_words;
                 // Tier-C leaf-inline plan for the whole function (from the live
                 // ICs). Built BEFORE the &mut self.jit borrow. Opt out with
                 // ZIPP_NO_TIERC_LEAF (region leaf inlining is unaffected).
@@ -4616,6 +4617,25 @@ impl<'p> Vm<'p> {
                 if self.py_plans_skipped(func_id) {
                     self.py_attr_inline_plan(func_id);
                 }
+                let atoms = self.compile_atoms(&const_strs, &opt_callees);
+                let lit_shapes = self.compile_lit_shapes(proto_ref, &opt_callees);
+                let plans = Box::new(crate::codegen::CompilePlans {
+                    const_strs,
+                    leaf_plan,
+                    method_plan,
+                    cross_plan,
+                    yield_heads,
+                    random_fuse,
+                    callable_make,
+                    prop_shape,
+                    class_read,
+                    opt_callees,
+                    prop_key_ids,
+                    enum_switches,
+                    slow_global_loads,
+                    atoms,
+                    lit_shapes,
+                });
                 self.jit.compile(
                     func_id,
                     proto_ref,
@@ -4623,23 +4643,60 @@ impl<'p> Vm<'p> {
                     self_val,
                     jit_globals_base as *const () as usize,
                     heap_helper_addrs,
-                    &const_strs,
-                    &leaf_plan,
-                    &method_plan,
-                    &cross_plan,
-                    &yield_heads,
-                    &random_fuse,
-                    &callable_make,
-                    &prop_shape,
-                    &class_read,
-                    &opt_callees,
-                    &prop_key_ids,
-                    &enum_switches,
-                    &slow_global_loads,
+                    plans,
                     self.global_route_epoch,
                 );
             }
         }
+    }
+
+    /// The atoms among the constants a compile embeds.
+    #[cfg(jit_native)]
+    pub(crate) fn compile_atoms(
+        &self,
+        const_strs: &rustc_hash::FxHashMap<u32, u64>,
+        callees: &crate::codegen::OptCallees,
+    ) -> crate::codegen::AtomSet {
+        let strs = const_strs
+            .values()
+            .chain(callees.bodies.values().flat_map(|c| c.const_strs.values()))
+            .chain(callees.const_globals.values())
+            .chain(callees.const_props.values().map(|(_, _, bits)| bits))
+            .chain(callees.bodies.values().flat_map(|c| c.const_props.values().map(|(_, _, bits)| bits)));
+        crate::codegen::AtomSet(
+            strs.copied()
+                .filter(|&bits| {
+                    let v = Value::from_bits(bits);
+                    v.is_heap() && self.heap.is_atom(v.heap_index())
+                })
+                .collect(),
+        )
+    }
+
+    /// The shapes of the object literals a compile may bake whole: those of
+    /// `proto` and its callees, and the ones keyed by constants.
+    #[cfg(jit_native)]
+    pub(crate) fn compile_lit_shapes(
+        &self,
+        proto: &crate::bytecode::FuncProto,
+        callees: &crate::codegen::OptCallees,
+    ) -> crate::codegen::LitShapes {
+        let mut shapes = crate::codegen::LitShapes::default();
+        let mut add = |plan: &crate::bytecode::StaticKeyPlan| {
+            if !plan.runtime_valid() || plan.has_element_key() || plan.len() >= crate::heap::PROP_INDEX_THRESHOLD {
+                return;
+            }
+            let data = crate::shape::attr_bits(true, true, true, false);
+            let shape = plan.keys().iter().fold(crate::shape::EMPTY, |s, key| crate::shape::add(s, key, data));
+            shapes.insert(plan as *const crate::bytecode::StaticKeyPlan as usize, shape);
+        };
+        proto.static_key_plans.iter().for_each(&mut add);
+        callees.bodies.values().flat_map(|c| &c.proto.static_key_plans).for_each(&mut add);
+        for &(_, plan) in callees.keyed_lits.values().flatten() {
+            // SAFETY: a plan the VM boxed for its own life (`Vm::keyed_literal_pins`).
+            add(unsafe { &*(plan as *const crate::bytecode::StaticKeyPlan) });
+        }
+        shapes
     }
 
     /// The OSR loop-region compile trigger on a back-edge, out of `dispatch_body`:
@@ -6783,7 +6840,7 @@ impl<'p> Vm<'p> {
                         fid,
                         crate::codegen::OptCallee {
                             fid,
-                            warmed: self.jit.has_opt_body(fid),
+                            warmed: self.jit.has_opt_body(fid) || self.jit.opt_is_pending(fid),
                             proto: callee,
                             prop_shape: c_prop,
                             const_strs: c_strs,

@@ -245,6 +245,9 @@ pub(crate) struct Inputs<'a> {
     pub(crate) plain_makefunc: &'a FxHashMap<usize, u32>,
     /// Helper addresses + compile-time `atoms` snapshot (`HeapHelpers::is_atom_bits`).
     pub(crate) heap: &'a super::super::HeapHelpers,
+    /// `CompilePlans::atoms` and `CompilePlans::lit_shapes`.
+    pub(crate) atoms: &'a super::super::AtomSet,
+    pub(crate) lit_shapes: &'a super::super::LitShapes,
     /// Cross-call and class-read plans plus already-proven non-D3 functions,
     /// used to gate D3 probes on normal Tier O call sites.
     pub(crate) cross_plan: &'a super::CrossCallPlan,
@@ -4715,6 +4718,8 @@ struct Fn<'a> {
     multi_prop: &'a [bool],
     /// Helper addresses + compile-time `atoms` snapshot.
     heap: &'a super::super::HeapHelpers,
+    atoms: &'a super::super::AtomSet,
+    lit_shapes: &'a super::super::LitShapes,
     /// Cross-call / class-read plans & proven non-D3 fids (top-level only).
     cross_plan: Option<&'a super::CrossCallPlan>,
     class_read: Option<&'a super::ClassReadPlan>,
@@ -5926,6 +5931,8 @@ fn build_with(
         partial_cold: None,
         math: inputs.math,
         heap: *inputs.heap,
+        atoms: inputs.atoms,
+        lit_shapes: inputs.lit_shapes,
         shape_memo: Vec::new(),
         atom_memo: Vec::new(),
         const_obj_memo: Vec::new(),
@@ -6108,6 +6115,8 @@ fn build_with(
         plain_closures: Some(inputs.plain_closures),
         multi_prop: &multi_prop,
         heap: inputs.heap,
+        atoms: inputs.atoms,
+        lit_shapes: inputs.lit_shapes,
         cross_plan: Some(inputs.cross_plan),
         class_read: Some(inputs.class_read),
         opt_non_d3: Some(inputs.opt_non_d3),
@@ -6544,7 +6553,6 @@ fn keyed_literal_baked(b: &Builder, f: &Fn, ip: usize, defs: &[V], key_base: u16
             _ => return None,
         }
     }
-    let data = crate::shape::attr_bits(true, true, true, false);
     for &(shape, plan_ptr) in f.keyed_lits?.get(&ip)? {
         // SAFETY: a plan the VM boxed for its own life (`Vm::keyed_literal_plans`).
         let plan = unsafe { &*(plan_ptr as *const crate::bytecode::StaticKeyPlan) };
@@ -6554,11 +6562,7 @@ fn keyed_literal_baked(b: &Builder, f: &Fn, ip: usize, defs: &[V], key_base: u16
         if !plan.keys().iter().zip(&keys).all(|(have, want)| have.as_str() == *want) {
             continue;
         }
-        let mut made = crate::shape::EMPTY;
-        for key in plan.keys() {
-            made = crate::shape::add(made, key, data);
-        }
-        if made == shape {
+        if f.lit_shapes.get(&(plan_ptr as usize)) == Some(&shape) {
             return Some((plan_ptr, shape));
         }
     }
@@ -7087,12 +7091,11 @@ fn translate(
                     && (count as usize) < crate::heap::PROP_INDEX_THRESHOLD
                     && val_base as usize + count as usize <= f.p.reg_count as usize
             });
-            if let Some(pl) = baked {
-                let data = crate::shape::attr_bits(true, true, true, false);
-                let mut shape = crate::shape::EMPTY;
-                for key in pl.keys() {
-                    shape = crate::shape::add(shape, key, data);
-                }
+            let baked = baked.and_then(|pl| {
+                let shape = *f.lit_shapes.get(&(pl as *const crate::bytecode::StaticKeyPlan as usize))?;
+                Some((pl, shape))
+            });
+            if let Some((pl, shape)) = baked {
                 if !f.is_top && shape == crate::shape::DICT {
                     return None;
                 }
@@ -7281,7 +7284,7 @@ fn translate(
             };
             let atom_const = |b: &Builder, v: V| -> Option<u64> {
                 match b.insts[v as usize].op {
-                    Op::ConstTagged(bits) if f.heap.is_atom_bits(bits) => Some(bits),
+                    Op::ConstTagged(bits) if f.atoms.has(bits) => Some(bits),
                     _ => None,
                 }
             };
@@ -9675,6 +9678,8 @@ struct Builder<'a> {
     ta_count: u8,
     /// Shared `TA_RECORD` slot per `(inlined_callee_fid, callee_obj_reg)`.
     inlined_ta: FxHashMap<(u64, u16), u8>,
+    atoms: &'a super::super::AtomSet,
+    lit_shapes: &'a super::super::LitShapes,
     /// Immutable evaluated ES module `const` global values (`gidx -> Value bits`).
     const_globals: &'a FxHashMap<u32, u64>,
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
@@ -10528,6 +10533,7 @@ impl Builder<'_> {
             defs[1 + k] = a;
         }
         let heap = self.heap;
+        let (atoms, lit_shapes) = (self.atoms, self.lit_shapes);
         let const_globals = self.const_globals;
         let const_global_fids = self.const_global_fids;
         let const_rooted_fns = self.const_rooted_fns;
@@ -10578,6 +10584,8 @@ impl Builder<'_> {
             plain_closures: Some(&callee_info.plain_closures),
             multi_prop: &[],
             heap: &heap,
+            atoms,
+            lit_shapes,
             cross_plan: None,
             class_read: None,
             opt_non_d3: None,
@@ -10700,6 +10708,7 @@ impl Builder<'_> {
         let undef = self.konst(Op::ConstTagged(Value::UNDEFINED.bits()), Rep::Tagged);
         let math = self.math;
         let heap = self.heap;
+        let (atoms, lit_shapes) = (self.atoms, self.lit_shapes);
         let const_globals = self.const_globals;
         let const_global_fids = self.const_global_fids;
         let const_rooted_fns = self.const_rooted_fns;
@@ -10750,6 +10759,8 @@ impl Builder<'_> {
             plain_closures: Some(&callee_info.plain_closures),
             multi_prop: &[],
             heap: &heap,
+            atoms,
+            lit_shapes,
             cross_plan: None,
             class_read: None,
             opt_non_d3: None,

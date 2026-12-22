@@ -4846,8 +4846,6 @@ impl<'p> Vm<'p> {
             forin_keys: jit_forin_keys as *const () as usize,
             acc_lanes: None,
             priv_lanes: None,
-            atoms_raw: self.heap.atoms_raw,
-            atoms_words: self.heap.atoms_words,
         }
     }
 

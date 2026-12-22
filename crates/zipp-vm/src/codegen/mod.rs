@@ -1721,6 +1721,67 @@ pub struct CrossEntryRec {
     pub fid: u32,
 }
 
+/// The constant strings of a compile that are atoms (`Heap::atoms`): equal
+/// text is equal bits.
+#[derive(Default)]
+pub(crate) struct AtomSet(pub(crate) FxHashSet<u64>);
+
+impl AtomSet {
+    /// Whether `bits` is an atom known to the compile. The single-character
+    /// strings and the empty one always are.
+    pub(crate) fn has(&self, bits: u64) -> bool {
+        let v = crate::value::Value::from_bits(bits);
+        v.is_heap() && (v.heap_index() <= crate::heap::INTERN_EMPTY || self.0.contains(&bits))
+    }
+}
+
+/// The shapes an object literal's keys make, by the address of their
+/// `StaticKeyPlan`. The shape tree belongs to the VM's thread.
+pub(crate) type LitShapes = FxHashMap<usize, u32>;
+
+/// What a function is compiled from: the plans made of the caches and the
+/// heap on the VM's thread.
+pub struct CompilePlans<'p> {
+    /// The string constants, rooted (`Vm::jit_build_const_strs`).
+    pub(crate) const_strs: FxHashMap<u32, u64>,
+    /// Tier C's leaf inlines, from the live ICs (empty under
+    /// `ZIPP_NO_TIERC_LEAF`).
+    pub(crate) leaf_plan: FxHashMap<usize, LeafInlinePlan>,
+    /// Tier C's transactional own-method/global plans.
+    pub(crate) method_plan: FxHashMap<usize, MethodInlinePlan>,
+    /// The `Call` ips whose live IC names a plain user function (B83): they
+    /// get the native cross-call attempt, with `call_ic` as the fallback.
+    pub(crate) cross_plan: CrossCallPlan,
+    /// B206: loop heads owned by live reg-homed regions; the body bails
+    /// unconditionally at each, so the regions keep the loops.
+    pub(crate) yield_heads: Vec<u32>,
+    /// B205: fused random-scale windows, by the window's first ip.
+    pub(crate) random_fuse: FxHashMap<usize, RandomScaleFusePlan>,
+    /// B257 / C3: plain `MakeFunc` and inline `MakeClosure`/`MakeArrow`.
+    pub(crate) callable_make: CallableMakePlan,
+    pub(crate) prop_shape: PropShapePlan,
+    pub(crate) class_read: ClassReadPlan,
+    /// Tier O's inlinable callees (empty unless this compile is Tier O's).
+    pub(crate) opt_callees: OptCallees<'p>,
+    /// VM-wide property key ids by `name_idx`.
+    pub(crate) prop_key_ids: Vec<u32>,
+    /// Constant enum-object switches, by chain start ip.
+    pub(crate) enum_switches: FxHashMap<usize, EnumSwitchPlan>,
+    /// Global slots not directly routable when planned (an unbound `window` in
+    /// `typeof window !== 'undefined'`), read through pure slow helpers.
+    pub(crate) slow_global_loads: FxHashSet<u32>,
+    pub(crate) atoms: AtomSet,
+    pub(crate) lit_shapes: LitShapes,
+}
+
+/// `Jit::cross_entries`: a function's entry, its fill mask and its plans.
+type CrossEntry = (
+    *const u8,
+    u64,
+    Option<JsonWalkPlan>,
+    Option<MarkdownInlinePlan>,
+);
+
 /// B205: the fused `Math.random() * k | 0` window against a recognized
 /// seeded-xorshift override. Everything baked is revalidated per run:
 /// the Math binding by VALUE bits, its settled shape, the `random` own
@@ -2574,10 +2635,6 @@ pub struct HeapHelperAddrs {
     /// The compiling function's private-field lanes (`PrivLanePlan`), when
     /// the caller planned them.
     pub(crate) priv_lanes: Option<&'static PrivLanePlan>,
-    /// Snapshot of `Heap::atoms_raw` and `Heap::atoms_words` taken after
-    /// `jit_build_const_strs` for compile-time atom proofs in `str_case_chains`.
-    pub(crate) atoms_raw: u64,
-    pub(crate) atoms_words: u64,
 }
 
 env_off_switch! {
@@ -2706,8 +2763,6 @@ impl HeapHelperAddrs {
             forin_keys: self.forin_keys,
             acc_lanes: self.acc_lanes,
             priv_lanes: self.priv_lanes,
-            atoms_raw: self.atoms_raw,
-            atoms_words: self.atoms_words,
             ic_base_idx,
             opt_tier_up: 0,
         }
@@ -4036,6 +4091,11 @@ impl CodeBuf {
         Some(CodeBuf::Owned(exec))
     }
 
+    /// Copy finished code to executable memory. `link` runs the final
+    /// address-dependent fixups on the private bytes, only once space is
+    /// reserved in a slab, and answers how many of them to keep: the code
+    /// must also work in an independent mapping, whose address is not known
+    /// yet.
     #[cfg(not(target_arch = "aarch64"))]
     fn from_bytes(bytes: &mut [u8], _link: &dyn Fn(&mut [u8], usize) -> usize) -> Option<Self> {
         if bytes.is_empty() {
@@ -4105,23 +4165,18 @@ impl core::ops::Deref for CodeBuf {
 }
 
 pub(crate) fn finalize_code(ops: X64Asm) -> Option<CodeBuf> {
-    finalize_linked_code(ops, &|bytes, _| bytes.len())
+    CodeBuf::from_bytes(&mut take_code(ops)?, &|bytes, _| bytes.len())
 }
 
-/// Run final address-dependent fixups on the private assembly buffer only
-/// once space is reserved in a slab. The original code must also work in
-/// an independent mapping, where the final RX address is not yet known.
-fn finalize_linked_code(
-    mut ops: X64Asm,
-    link: &dyn Fn(&mut [u8], usize) -> usize,
-) -> Option<CodeBuf> {
+/// The finished bytes of `ops`, whose assembler this thread keeps.
+pub(crate) fn take_code(mut ops: X64Asm) -> Option<Vec<u8>> {
     // take() resolves relocations, clears the labels and transfers the
     // bytes. Discard failed and unusually large assemblers outright.
-    let mut bytes = ops.take().ok()?;
+    let bytes = ops.take().ok()?;
     if bytes.len() <= 64 * 1024 {
         let _ = SPARE_ASM.try_with(|slot| slot.replace(Some(ops)));
     }
-    CodeBuf::from_bytes(&mut bytes, link)
+    Some(bytes)
 }
 
 /// One compiled native function plus the buffer backing it.
@@ -5155,6 +5210,12 @@ pub struct Jit {
     opt_counters: FxHashMap<u32, Box<u32>>,
     opt_ready: FxHashSet<u32>,
     opt_osr_runs: FxHashMap<u32, u8>,
+    /// Tier C bodies out of use until their function's next entry, the
+    /// functions whose Tier O body the helper thread is making, and that
+    /// thread (`Jit::opt_hand_over`).
+    opt_parked: FxHashMap<u32, opt::ParkedTierC>,
+    opt_pending: FxHashMap<u32, opt::OptInstall>,
+    pub(crate) opt_worker: opt::worker::Worker,
     /// The reads each installed Tier O body built knowing nothing of their
     /// receivers (`opt::compile`): the only ones a replan may build better.
     opt_plain_reads: FxHashMap<u32, FxHashSet<u32>>,
@@ -5200,12 +5261,7 @@ pub struct Jit {
     /// [`MarkdownInlinePlan`]. They never change native code generation; the
     /// cross-call helper consumes each as a guarded prefix and otherwise runs
     /// this entry.
-    cross_entries: Vec<(
-        *const u8,
-        u64,
-        Option<JsonWalkPlan>,
-        Option<MarkdownInlinePlan>,
-    )>,
+    cross_entries: Vec<CrossEntry>,
     /// Owned multi-word W7 masks for cross-callable functions with more than
     /// 64 registers, indexed exactly like `cross_entries`. `None` means full
     /// fill. Words contain register indices only — no bytecode, heap, or raw
@@ -5686,6 +5742,7 @@ impl Jit {
         // No regions remain live, so the W9 per-func region census resets too
         // — a stale count would suppress Tier C for a metered VM forever.
         self.fn_reg_region.clear();
+        self.opt_forget_all();
         self.compiled.clear();
         self.fn_entries.clear();
         self.counts.clear();
@@ -5795,6 +5852,7 @@ impl Jit {
         if std::mem::replace(&mut self.live_frames, true) {
             return;
         }
+        self.opt_forget_all();
         let compiled: Vec<u32> = self.compiled.keys().copied().collect();
         for func_id in compiled {
             if self.opt_bodies.contains(&func_id) {
@@ -6356,6 +6414,15 @@ impl Jit {
             }
             self.clear_region_count(key.0, key.1);
         }
+        // One being made is planned again, as it would be once installed.
+        if self.opt_pending.contains_key(&fid) {
+            let n = self.opt_cross_retries.entry(fid).or_insert(0);
+            if *n < OPT_CROSS_RETRIES {
+                *n += 1;
+                self.opt_forget(fid);
+            }
+            return;
+        }
         // A Tier O body takes a callee's new cross entry into its emitted
         // call lanes too, but only twice: its other recompiles are its own.
         if self.opt_bodies.contains(&fid) && self.compiled.contains_key(&fid) {
@@ -6603,38 +6670,7 @@ impl Jit {
         self_val_bits: u64,
         globals_base_helper: usize,
         heap_helpers: HeapHelperAddrs,
-        const_strs: &FxHashMap<u32, u64>,
-        // Tier-C leaf-inline plan for this whole function (built by the caller from
-        // the live ICs; empty = no inlining, e.g. when ZIPP_NO_TIERC_LEAF is set).
-        leaf_plan: &FxHashMap<usize, LeafInlinePlan>,
-        // Tier-C transactional own-method/global plans. Empty keeps the
-        // existing live method-cross-call path byte-for-byte.
-        method_plan: &FxHashMap<usize, MethodInlinePlan>,
-        // Tier-C cross-call plan (B83): the `Call` ips whose live interpreter IC
-        // names a plain user-function callee — those sites get the native
-        // cross-call attempt with the unchanged `call_ic` helper as fallback.
-        // Empty = no cross-call emission (e.g. ZIPP_NO_CROSSCALL).
-        cross_plan: &CrossCallPlan,
-        // B206: loop-head ips owned by live reg-homed regions — the emitted
-        // body bails unconditionally at each so the regions keep the loops.
-        yield_heads: &[u32],
-        // B205: fused random-scale windows, keyed by the window's first ip.
-        random_fuse: &FxHashMap<usize, RandomScaleFusePlan>,
-        // B257 / C3: plain `MakeFunc` and inline `MakeClosure`/`MakeArrow` plans.
-        callable_make: &CallableMakePlan,
-        // The known-shape property lane's plan (`PropShapePlan`).
-        prop_shape: &PropShapePlan,
-        // The class-method lane's plan (`ClassReadPlan`).
-        class_read: &ClassReadPlan,
-        // Tier O's inlinable callees (empty unless Tier O is on).
-        opt_callees: &OptCallees,
-        // Canonical VM-wide property key IDs indexed by `name_idx`.
-        prop_key_ids: &[u32],
-        // Constant enum-object switch jump-table plans keyed by chain start ip.
-        enum_switches: &FxHashMap<usize, EnumSwitchPlan>,
-        // Global slots not directly routable at compile time (e.g. unbound `window`
-        // in `typeof window !== 'undefined'`), emitted via pure slow helpers.
-        slow_global_loads: &FxHashSet<u32>,
+        plans: Box<CompilePlans<'_>>,
         // The `Vm::global_route_epoch` at which this function's direct global
         // accesses were validated.
         route_epoch: u32,
@@ -6642,6 +6678,23 @@ impl Jit {
         if self.compiled.contains_key(&func_id) || self.blacklist.contains(&func_id) {
             return;
         }
+        let CompilePlans {
+            const_strs,
+            leaf_plan,
+            method_plan,
+            cross_plan,
+            yield_heads,
+            random_fuse,
+            callable_make,
+            prop_shape,
+            class_read,
+            opt_callees,
+            prop_key_ids,
+            enum_switches,
+            slow_global_loads,
+            atoms,
+            lit_shapes,
+        } = &*plans;
         if !self.fn_body_eligible(&proto.code) {
             self.blacklist.insert(func_id);
             self.set_fn_state(func_id, FN_DEAD);
@@ -6695,6 +6748,7 @@ impl Jit {
                 } else {
                     0
                 };
+                self.retire_parked(func_id);
                 self.compiled.insert(func_id, f);
                 if has_slow_globals {
                     self.slow_global_loads.insert(func_id, slow_global_loads.clone());
@@ -6754,149 +6808,42 @@ impl Jit {
             let slot = &mut self.shared_stubs[gen_lane as usize];
             if let Some(shared_stubs) = proto_mem::SharedStubs::ensure(slot, &opt_heap) {
                 let env = opt::Env {
-                    const_strs,
+                    proto,
+                    func_id,
                     math: heap_helpers.math_imul_guard,
                     gen_lane,
                     body_gen,
                     ic_base,
-                    generic: self.opt_feedback.get(&func_id).map(|fb| &fb.generic),
+                    generic: self.opt_feedback.get(&func_id).map(|fb| fb.generic.clone()),
                     heap: opt_heap,
-                    prop_key_ids,
-                    arith_fb: arith_fb_vec.as_deref(),
-                    callable_make,
-                    enum_switches,
-                    slow_global_loads,
+                    arith_fb: arith_fb_vec,
                     shared_stubs,
                     route_epoch,
-                    opt_non_d3: &self.opt_non_d3,
+                    opt_non_d3: self.opt_non_d3.clone(),
                 };
-                if let Some((f, d3_entry, _d3_arg_mask, d3_switch_tail, plain, inlined_callees)) =
-                    opt::compile(proto, func_id, prop_shape, cross_plan, class_read, opt_callees, &env)
-                {
-                    self.opt_plain_reads.insert(func_id, plain);
-                    if has_slow_globals {
-                        self.slow_global_loads.insert(func_id, slow_global_loads.clone());
-                    } else {
-                        self.slow_global_loads.remove(&func_id);
-                    }
-                    let entry = f.entry();
-                    {
-                        let (a, n) = f.code_span();
-                        crate::vm::prof::pc::register(a, n, || {
-                            Self::perf_map_label(func_id, &proto.name, "tier-o")
-                        });
-                    }
-                    self.compiled.insert(func_id, f);
-                    self.set_fn_entry(
-                        func_id,
-                        if !proto.is_generator && !proto.is_async {
-                            entry as usize
-                        } else {
-                            0
-                        },
-                    );
-                    self.opt_bodies.insert(func_id);
-                    self.opt_gen.insert(func_id, body_gen);
-                    self.cross_no_refresh.remove(&func_id);
-                    self.set_fn_state(func_id, FN_COMPILED);
-                    if let Some(a) = tier_a_fallback.take() {
-                        let (at, n) = a.code_span();
-                        crate::vm::prof::pc::register(at, n, || {
-                            Self::perf_map_label(func_id, &proto.name, "int-body")
-                        });
-                        self.int_bodies.insert(func_id, a);
-                    }
-                    // A body with handler ops mutates its frame's handler stack
-                    // unless every bracket is lazy (`lazy_frame_free_opt`): in
-                    // that case it runs frame-free (`cross_lazy_ff`) and its
-                    // exit stubs defer handler pushes via `jit_lazy_push`.
-                    let has_handlers = proto_has_handler_ops(proto);
-                    let lazy_ff = has_handlers && proto_mem::lazy_frame_free_opt(proto);
-                    let needs_frame = has_handlers && !lazy_ff;
-                    if has_handlers && !cross_framed_entry_enabled() {
-                        self.clear_cross_entry(func_id);
-                        return;
-                    }
-                    let (mask, wide_mask) = if needs_frame || !crosscall2_enabled() {
-                        (u64::MAX, None)
-                    } else {
-                        let small = cross_uninit_mask(proto);
-                        let wide = if small == u64::MAX && crosscall_wide_mask_enabled() {
-                            cross_uninit_wide_mask(proto)
-                        } else {
-                            None
-                        };
-                        (small, wide)
-                    };
-                    let tier_o_zero_free = !needs_frame
-                        && crosscall2_enabled()
-                        && !has_handlers
-                        && proto.rest_reg.is_none()
-                        && proto.param_count <= 62;
-                    let has_globals = proto_has_direct_globals(&proto.code)
-                        || inlined_callees.iter().any(|&cid| {
-                            opt_callees
-                                .bodies
-                                .get(&cid)
-                                .is_some_and(|c| proto_has_direct_globals(&c.proto.code))
-                        });
-                    if !inlined_callees.is_empty() {
-                        self.opt_inlined_callees.insert(func_id, inlined_callees);
-                    }
-                    // As in Tier C, legacy f.arguments and f.caller walk the
-                    // live frame stack. Tiering up must not make the body
-                    // reachable through a frame-free dynamic call or apply.
-                    if self.needs_live_frame(proto) {
-                        self.clear_cross_entry(func_id);
-                        self.opt_non_d3.insert(func_id);
-                        return;
-                    }
-                    // Nor an arrow that calls super(): its own frame is what
-                    // tells a second call from the first.
-                    if proto.lexical_this && proto_has_super_ctor(proto) {
-                        self.clear_cross_entry(func_id);
-                        self.opt_non_d3.insert(func_id);
-                        return;
-                    }
-                    self.set_cross_entry(
-                        func_id,
-                        proto,
-                        entry,
-                        mask,
-                        wide_mask,
-                        None,
-                        None,
-                        needs_frame,
-                        lazy_ff,
-                        route_epoch,
-                        has_globals,
-                        tier_o_zero_free,
-                    );
-                    if d3_entry != 0
-                        && !needs_frame
-                        && self
-                            .cross_table
-                            .get(func_id as usize)
-                            .is_some_and(|r| (r.dyn_flags & CROSS_DYN_OK) != 0)
-                    {
-                        self.set_d3_entry(func_id, d3_entry);
-                        #[cfg(not(feature = "safe-sandbox"))]
-                        self.set_d3_arg_mask(func_id, _d3_arg_mask);
-                        if d3_switch_tail {
-                            if let Some(rec) = self.cross_table.get_mut(func_id as usize) {
-                                rec.dyn_flags |= CROSS_DYN_D3_SWITCH;
-                            }
-                        }
-                        self.opt_non_d3.remove(&func_id);
-                    } else {
-                        self.opt_non_d3.insert(func_id);
-                    }
+                let install = opt::OptInstall {
+                    proto,
+                    body_gen,
+                    slow_global_loads: slow_global_loads.clone(),
+                    route_epoch,
+                    int_body: tier_a_fallback.take(),
+                };
+                if self.opt_can_hand_over(func_id) {
+                    self.opt_hand_over(func_id, install, opt::Job::new(env, plans));
                     return;
-                } else {
-                    self.opt_non_d3.insert(func_id);
                 }
+                let install = match opt::make(&env, &plans) {
+                    Some(made) => match self.install_opt(func_id, install, made) {
+                        Ok(()) => return,
+                        Err(install) => install,
+                    },
+                    None => install,
+                };
+                tier_a_fallback = install.int_body;
+                self.opt_non_d3.insert(func_id);
             }
         }
+        self.retire_parked(func_id);
         if proto.rest_reg.is_some()
             || proto.arguments_reg.is_some()
             || proto.is_generator
@@ -6992,6 +6939,8 @@ impl Jit {
                             arith_fb_base,
                             prop_shape,
                             class_read,
+                            atoms,
+                            lit_shapes,
                             (
                                 &opt_callees.class_values,
                                 &opt_callees.super_parents,
@@ -7025,6 +6974,8 @@ impl Jit {
                         arith_fb_base,
                         prop_shape,
                         class_read,
+                        atoms,
+                        lit_shapes,
                         (
                             &opt_callees.class_values,
                             &opt_callees.super_parents,
@@ -9083,6 +9034,7 @@ mod int_splice;
 mod kernels;
 pub(crate) mod meter;
 mod opt;
+pub(crate) use opt::worker::{Guard as OptWorkerGuard, Worker as OptWorker};
 pub(crate) use opt::{
     admits as opt_admits, opt_builtin_const_prop_enabled, opt_call_computed_stub_enabled,
     opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,

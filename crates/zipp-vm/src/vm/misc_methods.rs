@@ -472,7 +472,7 @@ impl<'p> Vm<'p> {
             };
             return None;
         }
-        if self.jit.get(fid).is_none() {
+        if self.jit.get(fid).is_none() && !self.jit.opt_settle(fid) {
             let proto: *const crate::bytecode::FuncProto = self.func(fid as usize);
             // SAFETY: program functions are immutable during execution; the raw
             // ptr dodges the self.jit (&mut) vs self.program (&) borrow conflict.
@@ -517,10 +517,8 @@ impl<'p> Vm<'p> {
                 .and_then(|s| self.globals.get(s as usize).copied())
                 .unwrap_or(Value::UNDEFINED)
                 .bits();
-            let mut heap_helper_addrs = self.jit_heap_helper_addrs();
+            let heap_helper_addrs = self.jit_heap_helper_addrs();
             let const_strs = self.jit_build_const_strs(fid);
-            heap_helper_addrs.atoms_raw = self.heap.atoms_raw;
-            heap_helper_addrs.atoms_words = self.heap.atoms_words;
             let tierc_leaf_on = {
                 static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 *ON.get_or_init(|| crate::env_var_os("ZIPP_NO_TIERC_LEAF").is_none())
@@ -559,6 +557,25 @@ impl<'p> Vm<'p> {
             }
             let prop_key_ids = self.build_prop_key_ids(fid);
             let enum_switches = self.build_enum_switch_plan(fid);
+            let atoms = self.compile_atoms(&const_strs, &opt_callees);
+            let lit_shapes = self.compile_lit_shapes(proto_ref, &opt_callees);
+            let plans = Box::new(crate::codegen::CompilePlans {
+                const_strs,
+                leaf_plan,
+                method_plan,
+                cross_plan,
+                yield_heads: Vec::new(),
+                random_fuse: rustc_hash::FxHashMap::default(),
+                callable_make,
+                prop_shape,
+                class_read,
+                opt_callees,
+                prop_key_ids,
+                enum_switches,
+                slow_global_loads,
+                atoms,
+                lit_shapes,
+            });
             self.jit.compile(
                 fid,
                 proto_ref,
@@ -566,19 +583,7 @@ impl<'p> Vm<'p> {
                 self_val,
                 jit_globals_base as *const () as usize,
                 heap_helper_addrs,
-                &const_strs,
-                &leaf_plan,
-                &method_plan,
-                &cross_plan,
-                &[],
-                &rustc_hash::FxHashMap::default(),
-                &callable_make,
-                &prop_shape,
-                &class_read,
-                &opt_callees,
-                &prop_key_ids,
-                &enum_switches,
-                &slow_global_loads,
+                plans,
                 self.global_route_epoch,
             );
         }

@@ -22673,7 +22673,7 @@ pub(crate) fn emit(
     a: &Alloc,
     prop_key_ids: &[u32],
     shared: &super::super::proto_mem::SharedStubAddrs,
-) -> Option<(JitFn, u64, u8, bool)> {
+) -> Option<Assembled> {
     let mut ops = crate::codegen::new_x64_body_asm(f.states.len());
     let block_labels: Vec<DynamicLabel> = f.blocks.iter().map(|_| ops.new_dynamic_label()).collect();
     let stubs: Vec<DynamicLabel> = f.states.iter().map(|_| ops.new_dynamic_label()).collect();
@@ -24228,38 +24228,60 @@ pub(crate) fn emit(
         None
     };
     // Both entries end in a return or jump. Keep data past every exit.
-    let buf = if near {
+    let end = if near {
         deopt.finish(&mut ops);
         let end = ops.offset().0;
         stub_calls.finish(&mut ops);
-        crate::codegen::finalize_linked_code(ops, &|bytes, base| {
-            if stub_calls.link(bytes, base) {
-                end
-            } else {
-                bytes.len()
-            }
-        })?
+        end
     } else {
         stub_calls.finish(&mut ops);
         deopt.finish(&mut ops);
-        crate::codegen::finalize_code(ops)?
+        0
     };
+    Some(Assembled {
+        func_id: f.func_id,
+        bytes: crate::codegen::take_code(ops)?,
+        link: near.then_some((stub_calls, end)),
+        d3: d3_offset.map(|(off, mask, tail)| (off, mask, tail, d3_kind == D3Kind::CommitTailMut)),
+    })
+}
+
+/// A body's finished machine code, still in ordinary memory: nothing in it
+/// depends on the thread that made it.
+pub(crate) struct Assembled {
+    func_id: u32,
+    bytes: Vec<u8>,
+    /// The calls to link once the code's address is known, and where the
+    /// code ends if every one of them links directly.
+    link: Option<(StubCalls, usize)>,
+    /// The D3 entry's offset, argument mask, switch-tail flag, and whether
+    /// it commits a mutation in its tail.
+    d3: Option<(dynasmrt::AssemblyOffset, u8, bool, bool)>,
+}
+
+impl Assembled {
+    /// Whether the D3 entry, if there is one, commits a mutation in its tail.
+    pub(crate) fn d3_commits(&self) -> Option<bool> {
+        self.d3.map(|d| d.3)
+    }
+}
+
+/// Copy `a` to executable memory: the body, its D3 entry (0: none), the
+/// entry's argument mask and its switch-tail flag.
+pub(crate) fn publish(mut a: Assembled) -> Option<(JitFn, u64, u8, bool)> {
+    let link = a.link;
+    let buf = crate::codegen::CodeBuf::from_bytes(&mut a.bytes, &|bytes, base| match &link {
+        Some((calls, end)) if calls.link(bytes, base) => *end,
+        _ => bytes.len(),
+    })?;
     let entry = buf.ptr(dynasmrt::AssemblyOffset(0));
-    let (d3_entry, d3_arg_mask, d3_switch_tail) = match d3_offset {
-        Some((off, mask, sw_tail)) => {
-            let addr = buf.ptr(off) as u64;
-            let tagged = if d3_kind == D3Kind::CommitTailMut {
-                addr | 1
-            } else {
-                addr
-            };
-            (tagged, mask, sw_tail)
-        }
+    let (d3_entry, d3_arg_mask, d3_switch_tail) = match a.d3 {
+        Some((off, mask, tail, commits)) => (buf.ptr(off) as u64 | commits as u64, mask, tail),
         None => (0, 0b111, false),
     };
     // `ZIPP_OPT_DUMP=<dir>`: the body's bytes, for a disassembler.
     if let Some(dir) = crate::env_var_os("ZIPP_OPT_DUMP") {
-        let path = std::path::Path::new(&dir).join(format!("opt_fn{}.bin", f.func_id));
+        let path = std::path::Path::new(&dir).join(format!("opt_fn{}.bin", a.func_id));
         let _ = std::fs::write(path, &buf[..]);
     }
     Some((

@@ -28,6 +28,7 @@ mod alloc;
 mod build;
 mod emit;
 mod hoist;
+pub(crate) mod worker;
 
 use rustc_hash::FxHashMap;
 
@@ -1301,40 +1302,6 @@ fn only_fns() -> Option<&'static [u32]> {
 /// The stress countdown the emitted guards decrement (`stress_every`).
 pub(crate) static STRESS_COUNTDOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// What a compile knows of the running VM.
-pub(crate) struct Env<'a> {
-    /// The function's string constants, rooted (`Vm::jit_build_const_strs`).
-    pub(crate) const_strs: &'a FxHashMap<u32, u64>,
-    /// The intrinsic `Math` and its methods.
-    pub(crate) math: Option<MathIntrinsicGuard>,
-    /// The nursery barrier may test generation bytes.
-    pub(crate) gen_lane: bool,
-    /// The body's number (`Func::body_gen`).
-    pub(crate) body_gen: u32,
-    /// The inline cache sites reserved for the body (`Func::ic_sites`).
-    pub(crate) ic_base: Option<u32>,
-    /// The sites earlier bodies deopted at (`OptFeedback::generic`).
-    pub(crate) generic: Option<&'a rustc_hash::FxHashSet<u32>>,
-    /// The helpers Tier C's emitted cross-call lanes call.
-    pub(crate) heap: super::HeapHelpers,
-    /// Canonical VM-wide property key IDs indexed by `name_idx`.
-    pub(crate) prop_key_ids: &'a [u32],
-    /// Tier C per-IP arithmetic type feedback (`ARITH_FB_DOUBLE` / `ARITH_FB_OTHER`).
-    pub(crate) arith_fb: Option<&'a [u8]>,
-    /// Statically proven plain closure / MakeFunc plans (`ReadyClosures`).
-    pub(crate) callable_make: &'a super::CallableMakePlan,
-    /// Constant enum-object switch jump-table plans keyed by chain start ip.
-    pub(crate) enum_switches: &'a FxHashMap<usize, super::EnumSwitchPlan>,
-    /// Global slots not directly routable at compile time, emitted via pure helpers.
-    pub(crate) slow_global_loads: &'a rustc_hash::FxHashSet<u32>,
-    /// VM-wide shared JIT helper stub addresses.
-    pub(crate) shared_stubs: super::proto_mem::SharedStubAddrs,
-    /// Validated `Vm::global_route_epoch` at compile time, guarded by D3 entries
-    /// that read direct globals.
-    pub(crate) route_epoch: u32,
-    /// Functions already compiled to Tier O and proven non-D3 (`d3_entry == 0`).
-    pub(crate) opt_non_d3: &'a rustc_hash::FxHashSet<u32>,
-}
 
 /// What a function's Tier O bodies learned by deopting.
 #[derive(Default)]
@@ -1370,19 +1337,88 @@ const ROUTE_EXITS_LIMIT: u32 = 64;
 /// the call to the interpreter, whatever came before it.
 const ROUTE_RETURN_CYCLES: u64 = 20_000;
 
-/// Tier O's body for `proto`, or `None` when it admits none, the ips of
-/// the reads it built knowing nothing of their receivers, and the exact
-/// callee function IDs actually inlined into the body.
+/// What a compile knows of the running VM besides the function's plans
+/// (`CompilePlans`). With those it is all a compile reads, so it may be made
+/// on another thread (`worker`).
+pub(crate) struct Env {
+    pub(crate) proto: *const FuncProto,
+    pub(crate) func_id: u32,
+    /// The intrinsic `Math` and its methods.
+    pub(crate) math: Option<MathIntrinsicGuard>,
+    /// The nursery barrier may test generation bytes.
+    pub(crate) gen_lane: bool,
+    /// The body's number (`Func::body_gen`).
+    pub(crate) body_gen: u32,
+    /// The inline cache sites reserved for the body (`Func::ic_sites`).
+    pub(crate) ic_base: Option<u32>,
+    /// The sites earlier bodies deopted at (`OptFeedback::generic`).
+    pub(crate) generic: Option<rustc_hash::FxHashSet<u32>>,
+    /// The helpers Tier C's emitted cross-call lanes call.
+    pub(crate) heap: super::HeapHelpers,
+    /// Tier C per-IP arithmetic type feedback (`ARITH_FB_DOUBLE` / `ARITH_FB_OTHER`).
+    pub(crate) arith_fb: Option<Vec<u8>>,
+    /// VM-wide shared JIT helper stub addresses.
+    pub(crate) shared_stubs: super::proto_mem::SharedStubAddrs,
+    /// Validated `Vm::global_route_epoch` at compile time, guarded by D3 entries
+    /// that read direct globals.
+    pub(crate) route_epoch: u32,
+    /// Functions already compiled to Tier O and proven non-D3 (`d3_entry == 0`).
+    pub(crate) opt_non_d3: rustc_hash::FxHashSet<u32>,
+}
+
+/// A compile for the helper thread.
+pub(crate) struct Job {
+    env: Env,
+    /// `native_call_cap` of the VM's thread.
+    call_cap: u32,
+    plans: Box<super::CompilePlans<'static>>,
+}
+
+// SAFETY: a job owns its tables. Its addresses are of bytecode, plans and
+// helper code that live as long as the VM, are never written once made, and
+// are read only as such (the VM waits for the worker before it drops any:
+// `worker::Guard`); heap values in it are numbers here, never followed.
+unsafe impl Send for Job {}
+
+impl Job {
+    pub(crate) fn new(env: Env, plans: Box<super::CompilePlans<'_>>) -> Job {
+        // SAFETY: only the lifetime of the bytecode the plans borrow, which
+        // `worker::Guard` keeps the thread within.
+        let plans = unsafe {
+            std::mem::transmute::<Box<super::CompilePlans<'_>>, Box<super::CompilePlans<'static>>>(plans)
+        };
+        Job {
+            env,
+            call_cap: crate::vm::native_call_cap(),
+            plans,
+        }
+    }
+
+    fn run(&self) -> Option<Made> {
+        crate::vm::set_native_call_cap(self.call_cap);
+        make(&self.env, &self.plans)
+    }
+}
+
+/// `make`'s result: the code, the ips of the reads it was built knowing
+/// nothing of their receivers, the functions inlined into it, and whether it
+/// reads globals directly.
+pub(crate) struct Made {
+    pub(crate) code: emit::Assembled,
+    pub(crate) plain: rustc_hash::FxHashSet<u32>,
+    pub(crate) inlined_callees: Vec<u32>,
+    pub(crate) has_globals: bool,
+}
+
+/// Tier O's code for `env.proto`, or `None` when the tier does not admit it.
+/// Reads its arguments and nothing else of the VM.
 #[cold]
-pub(crate) fn compile(
-    proto: &FuncProto,
-    func_id: u32,
-    prop_shape: &PropShapePlan,
-    cross_plan: &CrossCallPlan,
-    class_read: &ClassReadPlan,
-    callees: &OptCallees,
-    env: &Env,
-) -> Option<(JitFn, u64, u8, bool, rustc_hash::FxHashSet<u32>, Vec<u32>)> {
+pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
+    // SAFETY: a function's bytecode outlives the VM.
+    let proto = unsafe { &*env.proto };
+    let func_id = env.func_id;
+    let super::CompilePlans { prop_shape, cross_plan, class_read, opt_callees: callees, .. } = plans;
+    let generic = env.generic.as_ref();
     if stress_every() != 0 && STRESS_COUNTDOWN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         STRESS_COUNTDOWN.store(stress_every(), std::sync::atomic::Ordering::Relaxed);
     }
@@ -1450,21 +1486,23 @@ pub(crate) fn compile(
         super_ctors: &callees.super_ctors,
         add_sets: &callees.add_sets,
         harvest_poly: callees.harvest_poly,
-        enum_switches: env.enum_switches,
-        slow_global_loads: env.slow_global_loads,
+        enum_switches: &plans.enum_switches,
+        slow_global_loads: &plans.slow_global_loads,
         prop_shape,
         sites: &sites,
         callees: &callees.bodies,
-        const_strs: env.const_strs,
+        const_strs: &plans.const_strs,
         math: env.math,
-        generic: env.generic,
-        arith_fb: env.arith_fb,
-        plain_closures: &env.callable_make.plain_closures,
-        plain_makefunc: &env.callable_make.plain_makefunc,
+        generic,
+        arith_fb: env.arith_fb.as_deref(),
+        plain_closures: &plans.callable_make.plain_closures,
+        plain_makefunc: &plans.callable_make.plain_makefunc,
         heap: &env.heap,
+        atoms: &plans.atoms,
+        lit_shapes: &plans.lit_shapes,
         cross_plan,
         class_read,
-        opt_non_d3: env.opt_non_d3,
+        opt_non_d3: &env.opt_non_d3,
         const_globals: &callees.const_globals,
         const_global_fids: &callees.const_global_fids,
         const_rooted_fns: &callees.const_rooted_fns,
@@ -1479,12 +1517,13 @@ pub(crate) fn compile(
         func.local_class_versions.clone_from(&callees.local_class_versions);
     }
     func.heap = Some(env.heap);
-    hoist::optimize_regexp_exec(&mut func, proto, env.generic);
+    let pure_factory_ips = &callees.pure_factory_ips;
+    hoist::optimize_regexp_exec(&mut func, proto, generic);
     let show_ir = ir_wanted(func_id);
     if show_ir {
         print_ir(&func, "built");
     }
-    hoist::optimize(&mut func, env.generic);
+    hoist::optimize(&mut func, generic);
     if crate::vm::opt_range_fold_enabled() {
         hoist::fold_int_ranges(&mut func);
     }
@@ -1496,7 +1535,7 @@ pub(crate) fn compile(
     hoist::schedule_join_loads(&mut func);
     #[cfg(not(feature = "safe-sandbox"))]
     if opt_match_count_fuse_enabled() {
-        hoist::fuse_match_count(&mut func, env.generic);
+        hoist::fuse_match_count(&mut func, generic);
     }
     #[cfg(not(feature = "safe-sandbox"))]
     if crate::vm::opt_split_direct_enabled() {
@@ -1534,15 +1573,15 @@ pub(crate) fn compile(
     }
     #[cfg(not(feature = "safe-sandbox"))]
     if crate::vm::opt_rx_lit_elide_enabled() {
-        hoist::elide_regexp_literals(&mut func, proto, env.generic);
+        hoist::elide_regexp_literals(&mut func, proto, generic);
     }
     #[cfg(not(feature = "safe-sandbox"))]
     if opt_stack_lit_sroa_enabled() {
         hoist::scalarize_stack_lits(&mut func);
     }
     #[cfg(not(feature = "safe-sandbox"))]
-    if crate::vm::opt_pure_factory_memo_enabled() && !callees.pure_factory_ips.is_empty() {
-        hoist::rewrite_pure_factory_calls(&mut func, &callees.pure_factory_ips);
+    if crate::vm::opt_pure_factory_memo_enabled() && !pure_factory_ips.is_empty() {
+        hoist::rewrite_pure_factory_calls(&mut func, pure_factory_ips);
     }
     if show_ir {
         print_ir(&func, "optimised");
@@ -1585,8 +1624,7 @@ pub(crate) fn compile(
         }
     }
     let alloc = alloc::allocate(&func, None);
-    let (f, d3_entry, d3_arg_mask, d3_switch_tail) =
-        emit::emit(&func, &alloc, env.prop_key_ids, &env.shared_stubs)?;
+    let code = emit::emit(&func, &alloc, &plans.prop_key_ids, &env.shared_stubs)?;
     // The reads built knowing nothing of their receivers: the ones a replan
     // may build better (`Jit::opt_slow_read_due`).
     let opt_slow_helper = crate::vm::jit_opt_get_prop_slow as *const () as u64;
@@ -1604,14 +1642,10 @@ pub(crate) fn compile(
         })
         .collect();
     if crate::jitlog_enabled() {
-        let d3_tag = if d3_entry != 0 {
-            if (d3_entry & 1) != 0 {
-                ", d3-mut".to_string()
-            } else {
-                ", d3".to_string()
-            }
-        } else {
-            format!(", no-d3({})", emit::d3_reject_reason(&func))
+        let d3_tag = match code.d3_commits() {
+            Some(true) => ", d3-mut".to_string(),
+            Some(false) => ", d3".to_string(),
+            None => format!(", no-d3({})", emit::d3_reject_reason(&func)),
         };
         eprintln!(
             "[jit] Tier O fn{func_id} compiled ({} ops, {} blocks, {} values, {} guards, {} spills, {} inlined{d3_tag})",
@@ -1623,7 +1657,61 @@ pub(crate) fn compile(
             func.inlined,
         );
     }
-    Some((f, d3_entry, d3_arg_mask, d3_switch_tail, plain, func.inlined_callees))
+    let has_globals = super::proto_has_direct_globals(&proto.code)
+        || func
+            .inlined_callees
+            .iter()
+            .any(|cid| callees.bodies.get(cid).is_some_and(|c| super::proto_has_direct_globals(&c.proto.code)));
+    Some(Made {
+        code,
+        plain,
+        inlined_callees: func.inlined_callees,
+        has_globals,
+    })
+}
+
+/// Entries of a Tier C body between its looks for the Tier O code that will
+/// replace it.
+const POLL_ENTRIES: u32 = 32;
+
+/// A Tier C body out of use between `Jit::opt_tier_up` and the function's next
+/// entry, and what `clear_cross_entry` dropped with it.
+pub(crate) struct ParkedTierC {
+    body: JitFn,
+    entry: usize,
+    rec: Option<super::CrossEntryRec>,
+    cross: Option<super::CrossEntry>,
+    wide_uninit: Option<Box<[u64]>>,
+    needs_frame: bool,
+    lazy_ff: bool,
+}
+
+/// What installing a Tier O body needs besides its code.
+pub(crate) struct OptInstall {
+    pub(super) proto: *const FuncProto,
+    pub(super) body_gen: u32,
+    pub(super) slow_global_loads: rustc_hash::FxHashSet<u32>,
+    pub(super) route_epoch: u32,
+    pub(super) int_body: Option<JitFn>,
+}
+
+/// Whether Tier O's code is made on a helper thread while the Tier C body
+/// runs on (`worker`): the default where there is a second processor.
+/// `ZIPP_NO_OPT_THREAD=1` makes it on the VM's thread, and so do the switches
+/// that log or stress compiles, whose output has to come in a fixed order;
+/// `ZIPP_OPT_THREAD=1` uses the helper with those too.
+pub(crate) fn opt_thread_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !cfg!(jit_native) || crate::env_var_os("ZIPP_NO_OPT_THREAD").is_some() {
+            return false;
+        }
+        crate::env_var_os("ZIPP_OPT_THREAD").is_some()
+            || (!crate::jitlog_enabled()
+                && stress_every() == 0
+                && crate::env_var_os("ZIPP_OPT_IR").is_none()
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1))
+    })
 }
 
 impl super::Jit {
@@ -1696,7 +1784,17 @@ impl super::Jit {
     /// (it may be the one running, which runs on) and the function's next
     /// entry compiles it again, for Tier O this time, from the caches and
     /// callee entries the Tier C body's runs filled.
+    ///
+    /// While that compile is on the helper thread the Tier C body is back in
+    /// use, counting down to its next look for the finished code.
     pub(crate) fn opt_tier_up(&mut self, func_id: u32) {
+        if self.opt_pending.contains_key(&func_id) {
+            self.opt_poll();
+            if self.opt_pending.contains_key(&func_id) {
+                self.opt_poll_after(func_id);
+                return;
+            }
+        }
         if let Some(c) = self.opt_counters.get_mut(&func_id) {
             // Clamp high so a still-running Tier C loop back-edge does not
             // re-enter `jit_opt_tier_up` on every subsequent iteration.
@@ -1705,13 +1803,28 @@ impl super::Jit {
         if !self.opt_ready.insert(func_id) {
             return;
         }
+        let entry = self.fn_entries.get(func_id as usize).copied().unwrap_or(0);
         let Some(f) = self.take_tier_c_body(func_id) else {
             return;
         };
         if crate::jitlog_enabled() {
             eprintln!("[jit] Tier C fn{func_id} tiers up");
         }
-        self.retired_fns.push(f);
+        if opt_thread_enabled() {
+            let i = func_id as usize;
+            let parked = ParkedTierC {
+                body: f,
+                entry,
+                rec: self.cross_table.get(i).copied(),
+                cross: self.cross_entries.get_mut(i).map(|e| (e.0, e.1, e.2.take(), e.3.take())),
+                wide_uninit: self.cross_wide_uninit.get_mut(i).and_then(Option::take),
+                needs_frame: self.cross_needs_frame.get(i).copied().unwrap_or(false),
+                lazy_ff: self.cross_lazy_ff.get(i).copied().unwrap_or(false),
+            };
+            self.opt_parked.insert(func_id, parked);
+        } else {
+            self.retired_fns.push(f);
+        }
         let rearm = self.fn_threshold().saturating_sub(1);
         self.set_count(func_id, rearm);
         self.set_fn_state(func_id, super::FN_COLD);
@@ -1737,6 +1850,10 @@ impl super::Jit {
             || self.opt_non_d3.contains(&func_id)
             || self.opt_blacklist.contains(&func_id)
         {
+            return false;
+        }
+        if self.opt_pending.contains_key(&func_id) {
+            self.opt_poll();
             return false;
         }
         if self.opt_ready.contains(&func_id) {
@@ -1799,6 +1916,279 @@ impl super::Jit {
         }
         let rearm = self.fn_threshold().saturating_sub(1);
         self.set_count(func_id, rearm);
+    }
+
+    /// Whether the helper thread should make `func_id`'s Tier O body: it has
+    /// a Tier C body to run meanwhile (`opt_hand_over`).
+    pub(super) fn opt_can_hand_over(&self, func_id: u32) -> bool {
+        self.opt_parked.contains_key(&func_id)
+    }
+
+    /// Give `job` to the helper thread, and `func_id` its Tier C body back
+    /// until the code is ready.
+    pub(super) fn opt_hand_over(&mut self, func_id: u32, install: OptInstall, job: Job) {
+        let parked = self.opt_parked.remove(&func_id).expect("opt_can_hand_over");
+        self.opt_worker.submit(func_id, install.body_gen, job);
+        self.opt_pending.insert(func_id, install);
+        self.restore_tier_c(func_id, parked);
+        self.opt_poll_after(func_id);
+    }
+
+    /// Undo `opt_tier_up`'s parking: `clear_cross_entry` in reverse.
+    fn restore_tier_c(&mut self, func_id: u32, p: ParkedTierC) {
+        let i = func_id as usize;
+        self.compiled.insert(func_id, p.body);
+        self.set_fn_entry(func_id, p.entry);
+        self.set_fn_state(func_id, super::FN_COMPILED);
+        if let (Some(to), Some(from)) = (self.cross_table.get_mut(i), p.rec) {
+            // Only the entry's own recompile changes the generation.
+            debug_assert_eq!(to.mask_gen, from.mask_gen);
+            *to = from;
+        }
+        if let (Some(to), Some(from)) = (self.cross_entries.get_mut(i), p.cross) {
+            *to = from;
+        }
+        // The same allocation: `rec.uninit_mask` may be its address.
+        if let Some(to) = self.cross_wide_uninit.get_mut(i) {
+            *to = p.wide_uninit;
+        }
+        if let Some(to) = self.cross_needs_frame.get_mut(i) {
+            *to = p.needs_frame;
+        }
+        if let Some(to) = self.cross_lazy_ff.get_mut(i) {
+            *to = p.lazy_ff;
+        }
+        self.cross_code_epoch = self.cross_code_epoch.wrapping_add(1);
+        self.cross_parked.remove(&func_id);
+        if self.cross_entries.get(i).is_some_and(|e| !e.0.is_null()) {
+            if let Some(callers) = self.cross_pending.remove(&func_id) {
+                for caller in callers {
+                    self.evict_for_cross_retry(caller);
+                }
+            }
+        }
+    }
+
+    /// `func_id`'s Tier C body asks again after `POLL_ENTRIES` entries.
+    fn opt_poll_after(&mut self, func_id: u32) {
+        if let Some(c) = self.opt_counters.get_mut(&func_id) {
+            **c = POLL_ENTRIES * TIER_UP_SCALE;
+        }
+    }
+
+    /// Whether `func_id`'s Tier O body is being made on the helper thread.
+    pub(crate) fn opt_is_pending(&self, func_id: u32) -> bool {
+        self.opt_pending.contains_key(&func_id)
+    }
+
+    /// Install the bodies the helper thread has finished.
+    #[inline]
+    pub(crate) fn opt_poll(&mut self) {
+        if self.opt_worker.ready() {
+            self.opt_install_made();
+        }
+    }
+
+    #[cold]
+    fn opt_install_made(&mut self) {
+        for (func_id, body_gen, made) in self.opt_worker.take() {
+            // A compile given up on meanwhile (`opt_forget`).
+            if self.opt_pending.get(&func_id).is_none_or(|p| p.body_gen != body_gen) {
+                continue;
+            }
+            let install = self.opt_pending.remove(&func_id).expect("just looked up");
+            let installed = made.is_some_and(|made| self.install_opt(func_id, install, made).is_ok());
+            if !installed {
+                // It keeps its Tier C body, or gets one at its next entry.
+                self.opt_non_d3.insert(func_id);
+            }
+            if let Some(c) = self.opt_counters.get_mut(&func_id) {
+                **c = i32::MAX as u32;
+            }
+        }
+    }
+
+    /// Called before `func_id` is planned: whether it has a body after all,
+    /// from the helper thread. One that lost its Tier C body while its
+    /// Tier O code was being made waits for that code.
+    pub(crate) fn opt_settle(&mut self, func_id: u32) -> bool {
+        self.opt_poll();
+        if let Some(p) = self.opt_pending.get(&func_id) {
+            if !self.compiled.contains_key(&func_id) {
+                let body_gen = p.body_gen;
+                self.opt_worker.wait(body_gen);
+                self.opt_install_made();
+            }
+        }
+        self.compiled.contains_key(&func_id)
+    }
+
+    /// Give up on the Tier O body being made of `func_id`, planned from what
+    /// is no longer so; its next entry plans it again. Whether there was one.
+    pub(super) fn opt_forget(&mut self, func_id: u32) -> bool {
+        let Some(p) = self.opt_pending.remove(&func_id) else {
+            return false;
+        };
+        self.opt_worker.cancel(p.body_gen);
+        if self.compiled.contains_key(&func_id) {
+            self.opt_ready.remove(&func_id);
+            self.opt_tier_up(func_id);
+        }
+        true
+    }
+
+    /// Give up on every body being made, and on every Tier C body parked to
+    /// come back.
+    pub(super) fn opt_forget_all(&mut self) {
+        for (_, p) in std::mem::take(&mut self.opt_pending) {
+            self.opt_worker.cancel(p.body_gen);
+        }
+        for (_, p) in std::mem::take(&mut self.opt_parked) {
+            self.retired_fns.push(p.body);
+        }
+    }
+
+    /// `func_id` is getting another body: its parked one is not coming back.
+    pub(super) fn retire_parked(&mut self, func_id: u32) {
+        if let Some(p) = self.opt_parked.remove(&func_id) {
+            self.retired_fns.push(p.body);
+        }
+    }
+
+    /// Make `made` the body of `func_id`. Gives `install` back when there is
+    /// no memory for the code.
+    pub(super) fn install_opt(
+        &mut self,
+        func_id: u32,
+        install: OptInstall,
+        made: Made,
+    ) -> Result<(), OptInstall> {
+        let Made { code, plain, inlined_callees, has_globals } = made;
+        let Some((f, d3_entry, d3_arg_mask, d3_switch_tail)) = emit::publish(code) else {
+            return Err(install);
+        };
+        let OptInstall { proto, body_gen, slow_global_loads, route_epoch, int_body } = install;
+        // SAFETY: a function's bytecode outlives the VM.
+        let proto = unsafe { &*proto };
+        #[cfg(feature = "safe-sandbox")]
+        let _ = d3_arg_mask;
+        self.opt_plain_reads.insert(func_id, plain);
+        if slow_global_loads.is_empty() {
+            self.slow_global_loads.remove(&func_id);
+        } else {
+            self.slow_global_loads.insert(func_id, slow_global_loads);
+        }
+        // The body it replaces may be running.
+        self.retire_parked(func_id);
+        if let Some(old) = self.compiled.remove(&func_id) {
+            self.retired_fns.push(old);
+        }
+        let entry = f.entry();
+        {
+            let (a, n) = f.code_span();
+            crate::vm::prof::pc::register(a, n, || {
+                Self::perf_map_label(func_id, &proto.name, "tier-o")
+            });
+        }
+        self.compiled.insert(func_id, f);
+        self.set_fn_entry(
+            func_id,
+            if !proto.is_generator && !proto.is_async {
+                entry as usize
+            } else {
+                0
+            },
+        );
+        self.opt_bodies.insert(func_id);
+        self.opt_gen.insert(func_id, body_gen);
+        self.cross_no_refresh.remove(&func_id);
+        self.set_fn_state(func_id, super::FN_COMPILED);
+        if let Some(a) = int_body {
+            let (at, n) = a.code_span();
+            crate::vm::prof::pc::register(at, n, || {
+                Self::perf_map_label(func_id, &proto.name, "int-body")
+            });
+            self.int_bodies.insert(func_id, a);
+        }
+        // A body with handler ops mutates its frame's handler stack
+        // unless every bracket is lazy (`lazy_frame_free_opt`): in
+        // that case it runs frame-free (`cross_lazy_ff`) and its
+        // exit stubs defer handler pushes via `jit_lazy_push`.
+        let has_handlers = super::proto_has_handler_ops(proto);
+        let lazy_ff = has_handlers && super::proto_mem::lazy_frame_free_opt(proto);
+        let needs_frame = has_handlers && !lazy_ff;
+        if has_handlers && !super::cross_framed_entry_enabled() {
+            self.clear_cross_entry(func_id);
+            return Ok(());
+        }
+        let (mask, wide_mask) = if needs_frame || !super::crosscall2_enabled() {
+            (u64::MAX, None)
+        } else {
+            let small = super::cross_uninit_mask(proto);
+            let wide = if small == u64::MAX && super::crosscall_wide_mask_enabled() {
+                super::cross_uninit_wide_mask(proto)
+            } else {
+                None
+            };
+            (small, wide)
+        };
+        let tier_o_zero_free = !needs_frame
+            && super::crosscall2_enabled()
+            && !has_handlers
+            && proto.rest_reg.is_none()
+            && proto.param_count <= 62;
+        if !inlined_callees.is_empty() {
+            self.opt_inlined_callees.insert(func_id, inlined_callees);
+        }
+        // As in Tier C, legacy f.arguments and f.caller walk the
+        // live frame stack. Tiering up must not make the body
+        // reachable through a frame-free dynamic call or apply.
+        if self.needs_live_frame(proto) {
+            self.clear_cross_entry(func_id);
+            self.opt_non_d3.insert(func_id);
+            return Ok(());
+        }
+        // Nor an arrow that calls super(): its own frame is what
+        // tells a second call from the first.
+        if proto.lexical_this && super::proto_has_super_ctor(proto) {
+            self.clear_cross_entry(func_id);
+            self.opt_non_d3.insert(func_id);
+            return Ok(());
+        }
+        self.set_cross_entry(
+            func_id,
+            proto,
+            entry,
+            mask,
+            wide_mask,
+            None,
+            None,
+            needs_frame,
+            lazy_ff,
+            route_epoch,
+            has_globals,
+            tier_o_zero_free,
+        );
+        if d3_entry != 0
+            && !needs_frame
+            && self
+                .cross_table
+                .get(func_id as usize)
+                .is_some_and(|r| (r.dyn_flags & super::CROSS_DYN_OK) != 0)
+        {
+            self.set_d3_entry(func_id, d3_entry);
+            #[cfg(not(feature = "safe-sandbox"))]
+            self.set_d3_arg_mask(func_id, d3_arg_mask);
+            if d3_switch_tail {
+                if let Some(rec) = self.cross_table.get_mut(func_id as usize) {
+                    rec.dyn_flags |= super::CROSS_DYN_D3_SWITCH;
+                }
+            }
+            self.opt_non_d3.remove(&func_id);
+        } else {
+            self.opt_non_d3.insert(func_id);
+        }
+        Ok(())
     }
 
     /// Whether body `body_gen` is `func_id`'s installed Tier O body, not a

@@ -252,6 +252,13 @@ pub(crate) fn stack_addr() -> usize {
     core::hint::black_box(&probe) as *const u8 as usize
 }
 
+/// Compile on this thread for a VM on one whose cap is `cap`: compiled code
+/// holds the cap as a constant.
+#[cfg(jit_native)]
+pub(crate) fn set_native_call_cap(cap: u32) {
+    JIT_CALL_CAP.with(|c| c.set(cap));
+}
+
 /// How deep native calls go in a VM made on this thread now.
 #[cfg(jit_native)]
 pub(crate) fn native_call_cap() -> u32 {

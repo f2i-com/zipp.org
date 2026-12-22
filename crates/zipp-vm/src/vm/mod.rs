@@ -3416,6 +3416,9 @@ pub(crate) struct RegExpLiteralSite {
 }
 
 pub struct Vm<'p> {
+    /// First, so dropped first: the JIT's helper thread reads the bytecode.
+    #[cfg(jit_native)]
+    _opt_worker: crate::codegen::OptWorkerGuard,
     program: &'p Program,
     /// Functions compiled at runtime by `eval` / `new Function`. Each is a leaked
     /// `Box<FuncProto>` so its address is stable (the whole-function JIT and the

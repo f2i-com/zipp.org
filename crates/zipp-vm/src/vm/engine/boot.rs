@@ -406,8 +406,12 @@ impl<'p> Vm<'p> {
                 crate::bytecode::STATIC_KEY_PLAN_VM_MAX_SITES,
                 crate::bytecode::STATIC_KEY_PLAN_MAX_RETAINED_BYTES,
             ));
+        #[cfg(jit_native)]
+        let opt_worker = crate::codegen::OptWorker::default();
         #[allow(unused_mut)]
         let mut vm = Vm {
+            #[cfg(jit_native)]
+            _opt_worker: opt_worker.guard(),
             program,
             eval_funcs: Vec::new(),
             funcs: program.functions.iter().collect(),
@@ -1153,6 +1157,7 @@ impl<'p> Vm<'p> {
             #[cfg(jit_native)]
             jit: {
                 let mut jit = crate::codegen::Jit::new();
+                jit.opt_worker = opt_worker;
                 // A Python program compiles only its Python-emitted bodies;
                 // see `Jit::set_python_program`.
                 jit.set_python_program(program.python_natives, &program.functions);
