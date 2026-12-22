@@ -153,7 +153,8 @@ function numericSort(n, budget, exhausted = false, interleave = false) {
 }
 const fixed = numericSort(1, 100);
 for (const n of [2, 8, 8192]) {
-  const exact = fixed + n * Math.log2(n);
+  // A long array is sorted in a copy, and copying 64 elements is a step.
+  const exact = fixed + n * Math.log2(n) + (n < 8192 ? 0 : n / 64);
   assert.equal(numericSort(n, exact), exact);
   numericSort(n, exact - 1, true);
 }

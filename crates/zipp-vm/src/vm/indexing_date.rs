@@ -1800,6 +1800,7 @@ impl<'p> Vm<'p> {
                     // place, so the view below sees its bytes (it is read as a key
                     // whatever path the read takes).
                     self.heap.flatten(kidx);
+                    self.charge_text_scan(kidx);
                     if plain_receiver {
                         let mut own_hit = None;
                         // Both flat strings (excluding escaped `@@…`) and Symbols
@@ -2848,6 +2849,7 @@ impl<'p> Vm<'p> {
                     )
                 {
                     let s = self.heap.str_cow(prim.heap_index()).unwrap().into_owned();
+                    self.charge_native_work(s.len() as u64 / 8)?;
                     return Ok(parse_date(&s));
                 }
                 Ok(time_clip(self.to_number_strict(prim)?))

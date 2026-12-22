@@ -384,9 +384,12 @@ pub fn set_unhandled_rejections_fatal(on: bool) {
 }
 
 /// This thread's stack holds at least `bytes`, so compiled code in a VM made on
-/// it may recurse deeper before it falls back to interpreted frames. A thread
-/// that says nothing, an agent's worker among them, keeps a depth any default
-/// stack holds.
+/// it may recurse deeper before it falls back to interpreted frames, and
+/// recursion through builtins, which runs on that stack, ends in a catchable
+/// RangeError before its end. A thread that says nothing keeps a depth of
+/// compiled calls any default stack holds, and has only fixed depth caps, not
+/// its real size, to stop the other kind: declare the stack wherever guest code
+/// is not trusted.
 pub fn set_native_stack_bytes(bytes: usize) {
     vm::set_native_stack_bytes(bytes);
 }
@@ -479,8 +482,8 @@ pub mod safe_native_limits {
     pub use crate::vm::temporal::MAX_TEMPORAL_CALENDAR_ITERATIONS;
     pub use crate::vm::typedarray::MAX_ARRAY_BUFFER_LEN;
     pub use crate::vm::{
-        MAX_DENSE_ARRAY_LEN, MAX_EAGER_ITER_RESULT, MAX_NATIVE_ITERATION_WORK, MAX_STRING_BYTES,
-        MAX_STRING_UNITS,
+        MAX_BUILTIN_CALL_DEPTH, MAX_DENSE_ARRAY_LEN, MAX_EAGER_ITER_RESULT,
+        MAX_MATERIALIZED_ARRAY_LEN, MAX_NATIVE_ITERATION_WORK, MAX_STRING_BYTES, MAX_STRING_UNITS,
     };
 }
 mod shape;

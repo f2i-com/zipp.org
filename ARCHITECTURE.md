@@ -44,8 +44,8 @@ zipp_lang_lua  zipp_plugin_node  zipp_lang_ts  zipp_lang_rust  zipp_lang_php  zi
    - Native plugins are trusted machine code, not sandboxed guest applications.
    - `./plugins/` (CWD) is **disabled by default** and requires explicit opt-in (`--allow-cwd-plugins` / `ZIPP_ALLOW_CWD_PLUGINS=1`).
    - Default discovery searches only `<exe_dir>/plugins/`, `$ZIPP_PLUGIN_DIR` (if explicitly configured), and `~/.zipp/plugins/` (or `%LOCALAPPDATA%\zipp\plugins`).
-   - `--strict-plugins` (`ZIPP_STRICT_PLUGINS=1`) verifies every library's SHA-256 digest against `plugins.sha256` **before** calling `LoadLibraryW`/`dlopen`.
-   - `--no-plugins` (`ZIPP_NO_PLUGINS=1`), `--allow-plugins=<ids>`, and `--plugin-dir <dir>` give deterministic production controls.
+   - `--strict-plugins` (`ZIPP_PLUGIN_STRICT=1`) verifies every library's SHA-256 digest against `plugins.sha256` **before** loading it. The file is resolved to one absolute path and held open from the check until it is mapped, so the library that loads is the one that was verified.
+   - `--no-plugins` (`ZIPP_NO_PLUGINS=1`), `--allow-plugins=<ids>` (`ZIPP_ALLOW_PLUGINS=<ids>`; an empty list allows nothing), and `--plugin-dir <dir>` give deterministic production controls.
    - `zipp sandbox` unconditionally sets `ZIPP_NO_PLUGINS=1` so untrusted sandboxed runs never load native plugins.
 4. **First-Class Dynamic Natives, GC Rooting & Per-VM State**: `crates/zipp-vm/src/vm/plugin_host.rs` reserves native IDs `PLUGIN_NATIVE_BASE` (`0x8000..`) for dynamically registered plugin functions, supports explicit GC root stack frames (`vm_root_push` / `vm_root_pop`) and GC-traced per-VM rooted plugin state (`vm_plugin_state_set_rooted`, traced in both minor nursery and major mark-sweep collections), and guarantees deterministic `Drop` cleanup when a `Vm` exits.
 5. **Process-Lifetime Plugin Pinning**: Once a plugin's code or callbacks are registered into the process, `LoadedPlugin::pin_for_process()` keeps the shared library mapped for the lifetime of the process so function pointers, `'static` descriptor slices, and TLS state can never dangle after `Vm` destruction.

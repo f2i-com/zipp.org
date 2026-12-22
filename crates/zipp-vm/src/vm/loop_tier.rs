@@ -3851,8 +3851,9 @@ heavy!(
         let callee_v = Value::from_bits(cx.get(cx.a()));
         let this_v = Value::from_bits(cx.get(cx.b()));
         let args_v = Value::from_bits(cx.get(cx.d()));
-        let arg_vec = vm.array_snapshot(args_v.heap_index());
-        let r = vm.call_value(callee_v, this_v, &arg_vec);
+        let r = vm
+            .spread_arguments(args_v.heap_index())
+            .and_then(|args| vm.call_value(callee_v, this_v, &args));
         finish(cx, r)
     }
 );

@@ -2274,44 +2274,21 @@ impl<'p> Vm<'p> {
                 // A string receiver iterates its EXACT code points (a lone
                 // surrogate yields a real 1-unit surrogate string); other
                 // receivers coerce through ToString (observable, may throw).
-                let cp_list: Vec<u32> =
-                    if this.is_heap() && self.heap.is_str_like(this.heap_index()) {
-                        let si = this.heap_index();
-                        self.heap.flatten(si);
-                        let byte_len = match self.heap.get(si) {
-                            HeapObj::Str(js) => js.as_bytes().len(),
-                            _ => 0,
-                        };
-                        self.preflight_native_iteration_work(byte_len as u64)?;
-                        let mut list = Vec::new();
-                        list.try_reserve_exact(byte_len).map_err(|_| {
-                            Thrown::from_static("RangeError: string iterator allocation failed")
-                        })?;
-                        if let HeapObj::Str(js) = self.heap.get(si) {
-                            list.extend(js.code_points());
-                        }
-                        list
-                    } else {
-                        let s = self.to_js_string(this)?;
-                        self.preflight_native_iteration_work(s.len() as u64)?;
-                        let mut list = Vec::new();
-                        list.try_reserve_exact(s.len()).map_err(|_| {
-                            Thrown::from_static("RangeError: string iterator allocation failed")
-                        })?;
-                        list.extend(s.chars().map(u32::from));
-                        list
-                    };
-                let mut cps: Vec<Value> = Vec::new();
-                cps.try_reserve_exact(cp_list.len())
-                    .map_err(|_| Thrown::from_static("RangeError: string iterator allocation failed"))?;
-                for cp in cp_list {
-                    cps.push(self.str_from_cp(cp));
-                }
+                let text = if this.is_heap() && self.heap.is_str_like(this.heap_index()) {
+                    this
+                } else {
+                    let s = self.to_js_string(this)?;
+                    self.alloc_str(s)
+                };
+                let units = self.heap.str_units(text.heap_index()).unwrap_or(0);
+                self.preflight_native_iteration_work(units as u64)?;
+                let cps = self.string_iter_values(text, usize::MAX)?.unwrap_or_default();
                 self.make_iterator(cps, self.string_iter_proto)
             }
             SYMBOL_FOR => {
                 // `Symbol.for(key)`: shared registry symbol for the ToString(key).
                 let key = self.to_js_string(a0)?;
+                self.charge_native_work(key.len() as u64)?;
                 if let Some(&sym) = self.symbol_registry.get(&key) {
                     sym
                 } else {
@@ -2365,6 +2342,7 @@ impl<'p> Vm<'p> {
                         "RangeError: toString() radix must be between 2 and 36",
                     ));
                 }
+                self.charge_bigint_text(n.bits(), radix as u32)?;
                 self.alloc_str(n.to_radix_string(radix as u32))
             }
             BIGINT_TO_LOCALE_STRING => {
@@ -2412,6 +2390,7 @@ impl<'p> Vm<'p> {
                     ));
                 }
                 let x = self.to_bigint(a1)?;
+                self.charge_bigint_op(BigOp::Add, x.bits(), 0)?;
                 if id == BIGINT_AS_INTN {
                     self.bigint_as_intn_val(bits, x)?
                 } else {
@@ -2872,7 +2851,7 @@ impl<'p> Vm<'p> {
                 // Array.of(...items): A = IsConstructor(this) ? Construct(this,«len»)
                 // : ArrayCreate(len); then CreateDataPropertyOrThrow each item. The
                 // plain `Array.of(...)` receiver is %Array% → fast dense array.
-                let items = args.to_vec();
+                let items = self.copy_arguments(args)?;
                 let n = items.len();
                 let use_default = !self.is_constructor(this)
                     || (this.is_heap()
@@ -3231,7 +3210,8 @@ impl<'p> Vm<'p> {
                     _ => Vec::new(),
                 };
                 let mut map = ObjMap::new();
-                for kv in keys {
+                for (n, kv) in keys.into_iter().enumerate() {
+                    self.instrument_drain_heap_check(n + 1)?;
                     let ks = self.key_of(kv);
                     let desc = match self.proxy_gopd(o, &ks)? {
                         Some(d) => d,
@@ -4353,10 +4333,12 @@ impl<'p> Vm<'p> {
                 } else {
                     0
                 };
+                self.charge_native_work(s.len() as u64 / 8)?;
                 Value::num(parse_int(&s, radix))
             }
             GLOBAL_PARSE_FLOAT => {
                 let s = self.to_js_string(a0)?;
+                self.charge_native_work(s.len() as u64 / 8)?;
                 Value::num(parse_float(&s))
             }
             // URI codecs. The `extra`/`reserved` byte sets are the ASCII chars
@@ -4367,7 +4349,7 @@ impl<'p> Vm<'p> {
                 // Encode 6.2.c: a LONE surrogate is a URIError. The lossy
                 // coercion above hides it (U+FFFD) — check the exact bytes.
                 self.uri_check_wellformed(a0)?;
-                self.preflight_native_iteration_work((s.len() as u64).saturating_mul(2))?;
+                self.admit_native_work((s.len() as u64).saturating_mul(2))?;
                 let out_len = uri_encode_output_len(&s, URI_KEEP)?;
                 let mut out = self.guest_string_with_capacity(out_len)?;
                 uri_encode_into(&s, URI_KEEP, &mut out);
@@ -4377,7 +4359,7 @@ impl<'p> Vm<'p> {
             GLOBAL_ENCODE_URI_COMPONENT => {
                 let s = self.to_js_string(a0)?;
                 self.uri_check_wellformed(a0)?; // lone surrogate -> URIError
-                self.preflight_native_iteration_work((s.len() as u64).saturating_mul(2))?;
+                self.admit_native_work((s.len() as u64).saturating_mul(2))?;
                 let out_len = uri_encode_output_len(&s, URI_COMPONENT_KEEP)?;
                 let mut out = self.guest_string_with_capacity(out_len)?;
                 uri_encode_into(&s, URI_COMPONENT_KEEP, &mut out);
@@ -4388,6 +4370,8 @@ impl<'p> Vm<'p> {
                 // The input must be read EXACTLY (a raw lone surrogate is a
                 // non-'%' code unit the Decode algorithm copies verbatim).
                 let sv = self.to_str_value(a0)?;
+                let units = self.heap.str_units(sv.heap_index()).unwrap_or(0);
+                self.charge_native_work((units as u64).saturating_mul(2))?;
                 let r = {
                     let bytes = self.heap.str_wtf8_cow(sv.heap_index()).unwrap_or_default();
                     self.preflight_native_iteration_work(bytes.len() as u64)?;
@@ -4397,6 +4381,8 @@ impl<'p> Vm<'p> {
             }
             GLOBAL_DECODE_URI_COMPONENT => {
                 let sv = self.to_str_value(a0)?;
+                let units = self.heap.str_units(sv.heap_index()).unwrap_or(0);
+                self.charge_native_work((units as u64).saturating_mul(2))?;
                 let r = {
                     let bytes = self.heap.str_wtf8_cow(sv.heap_index()).unwrap_or_default();
                     self.preflight_native_iteration_work(bytes.len() as u64)?;
@@ -4408,7 +4394,7 @@ impl<'p> Vm<'p> {
                 // The argument's code units, lone surrogates included (a Rust
                 // `String` turned each one into `%uFFFD`).
                 let s = self.to_wtf8_string(a0)?;
-                self.preflight_native_iteration_work((s.len() as u64).saturating_mul(2))?;
+                self.admit_native_work((s.len() as u64).saturating_mul(2))?;
                 let out_len = escape_output_len(&s)?;
                 let mut out = self.guest_string_with_capacity(out_len)?;
                 escape_str_into(&s, &mut out);
@@ -4417,7 +4403,7 @@ impl<'p> Vm<'p> {
             }
             GLOBAL_UNESCAPE => {
                 let s = self.to_js_string(a0)?;
-                self.preflight_native_iteration_work(s.len() as u64)?;
+                self.admit_native_work(s.len() as u64)?;
                 self.preflight_guest_string_size(s.len())?;
                 let r = unescape_str(&s)?;
                 Value::heap(self.heap.alloc_js(r))
@@ -4478,6 +4464,7 @@ impl<'p> Vm<'p> {
             DATE_NOW => Value::num(crate::vm::clock::now_epoch_ms()),
             DATE_PARSE => {
                 let source = self.to_js_string(a0)?;
+                self.charge_native_work(source.len() as u64 / 8)?;
                 Value::num(parse_date(&source))
             }
             DATE_UTC => Value::num(self.date_utc_ms(args)?),
@@ -5927,7 +5914,7 @@ impl<'p> Vm<'p> {
         }
         if self.bind_lazy_name_length_ok(this) {
             let bound_proto = self.object_get_prototype_of(this);
-            let bound: Vec<Value> = args.get(1..).map_or_else(Vec::new, <[Value]>::to_vec);
+            let bound = self.copy_arguments(args.get(1..).unwrap_or(&[]))?;
             let idx = self.heap.alloc(HeapObj::Bound {
                 target: this,
                 this: a0,
@@ -5945,11 +5932,7 @@ impl<'p> Vm<'p> {
             length_get = Some(self.get_prop(this, "length")?);
         }
         let name_get = self.get_prop(this, "name")?;
-        let bound: Vec<Value> = if args.len() > 1 {
-            args[1..].to_vec()
-        } else {
-            Vec::new()
-        };
+        let bound = self.copy_arguments(args.get(1..).unwrap_or(&[]))?;
         let idx = self.heap.alloc(HeapObj::Bound {
             target: this,
             this: a0,
@@ -6040,7 +6023,7 @@ impl<'p> Vm<'p> {
         };
         let detached = || Thrown::from_static("TypeError: Uint8Array buffer is detached");
         let len = self.ta_effective_len(idx).ok_or_else(detached)?;
-        self.preflight_native_iteration_work(len as u64)?;
+        self.admit_native_work(len as u64)?;
         let out_len = if base64 {
             base64_output_len(len, omit)?
         } else {
@@ -6110,7 +6093,7 @@ impl<'p> Vm<'p> {
             (false, 0)
         };
         let input = self.to_js_string(arg)?;
-        self.preflight_native_iteration_work((input.len() as u64).saturating_mul(2))?;
+        self.admit_native_work((input.len() as u64).saturating_mul(2))?;
         let max_len = match target {
             Some(idx) => self.ta_effective_len(idx)
                 .ok_or_else(|| Thrown::from_static("TypeError: Uint8Array buffer is detached"))?,

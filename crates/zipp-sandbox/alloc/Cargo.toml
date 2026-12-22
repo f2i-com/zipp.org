@@ -1,0 +1,12 @@
+[package]
+name = "zipp-sandbox-alloc"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "The global allocator wrapper of zipp-sandbox: it reports what is outstanding"
+publish = false
+
+# `GlobalAlloc` is an unsafe trait and zipp-sandbox forbids unsafe code, so the
+# wrapper is a crate of its own. It has no dependencies: the allocator behind it
+# and what hears the reports are the executable's.
+[dependencies]

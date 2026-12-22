@@ -1051,22 +1051,16 @@ impl<'p> Vm<'p> {
             // ProxyCreate step 7: a Proxy has [[Construct]] only when its
             // target does, so `new` on a Proxy around an arrow (or a method,
             // a generator, a bound one of those) throws before the handler's
-            // `construct` is even read (f2i-com/zipp.org#71). A Proxy target
-            // gave it the one its own target gave that Proxy when it was
-            // made, which its revocation since does not take away.
-            let mut inner = target;
-            while inner.is_heap() {
-                match self.proxy_parts(inner.heap_index()) {
-                    Some((t, _, _)) => inner = t,
-                    None => break,
-                }
-            }
-            if !self.is_constructor(inner) {
+            // `construct` is even read (f2i-com/zipp.org#71). It was settled
+            // when the Proxy was made: revoking a Proxy it wraps since does
+            // not take it away.
+            if !matches!(self.heap.get(ci), HeapObj::Proxy { constructor: true, .. }) {
                 return Err(Thrown::from_static("TypeError: value is not a constructor"));
             }
             return match self.proxy_trap(handler, "construct")? {
                 Some(trap) => {
-                    let arr = Value::heap(self.heap.alloc(HeapObj::Array(args.to_vec())));
+                    let list = self.copy_arguments(args)?;
+                    let arr = Value::heap(self.heap.alloc(HeapObj::Array(list)));
                     // The trap's 3rd arg is the REAL newTarget, not the proxy itself.
                     let res = self.call_value(trap, handler, &[target, arr, new_target])?;
                     // ProxyConstruct: the trap result must be an Object.
@@ -1120,7 +1114,8 @@ impl<'p> Vm<'p> {
                 let r = if args.len() == 1 && a0.is_number() {
                     self.alloc_array_by_length(a0.as_f64())?
                 } else {
-                    Value::heap(self.heap.alloc(HeapObj::Array(args.to_vec())))
+                    let list = self.copy_arguments(args)?;
+                    Value::heap(self.heap.alloc(HeapObj::Array(list)))
                 };
                 return Ok(self.set_ctor_proto(r, over));
             }
@@ -1275,6 +1270,9 @@ impl<'p> Vm<'p> {
                 target = t;
             }
             let mut combined: Vec<Value> = Vec::new();
+            if combined.try_reserve(args.len()).is_err() {
+                return Err(self.allocation_refused());
+            }
             for bargs in levels.iter().rev() {
                 combined.extend_from_slice(bargs);
             }
@@ -1593,7 +1591,7 @@ impl<'p> Vm<'p> {
                 items.extend_from_slice(args);
                 (items, None)
             } else {
-                (args.to_vec(), None)
+                (self.copy_arguments(args)?, None)
             };
             self.heap.replace(oidx, HeapObj::Array(items));
             if let Some(n) = sparse {

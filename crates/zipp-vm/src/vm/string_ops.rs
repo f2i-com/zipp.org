@@ -104,6 +104,7 @@ impl<'p> Vm<'p> {
         idx: u32,
         upper: bool,
     ) -> Result<Option<Value>, Thrown> {
+        self.charge_text_scan(idx);
         let len = match self.heap.get(idx) {
             HeapObj::Str(js) if js.is_ascii() => {
                 let b = js.as_bytes();
@@ -369,7 +370,7 @@ impl<'p> Vm<'p> {
         // re-run IsRegExp, which a Proxy or getter observes (kangax
         // compat-table "Proxy, internal 'get' calls").
         self.with_host_roots(&[Value::heap(s_idx)], |vm| {
-            let mut coerced = args.to_vec();
+            let mut coerced = vm.copy_arguments(args)?;
             if name == "split" {
                 if let Some(limit) = args.get(1).copied().filter(|v| !v.is_undefined()) {
                     let lim = crate::vm::helpers_num2::to_uint32(vm.to_number_strict(limit)?);
@@ -736,8 +737,9 @@ impl<'p> Vm<'p> {
             .map_err(|message| Thrown(message.into()))?;
         #[cfg(not(feature = "instrument"))]
         let _ = total;
-        out.try_reserve(len)
-            .map_err(|_| Thrown::from_static("RangeError: string allocation failed"))?;
+        if !crate::heap::text_fits(out, len, self.heap.string_room(0)) {
+            return Err(self.string_too_long());
+        }
         if let HeapObj::Str(js) = self.heap.get(idx) {
             crate::heap::wtf8_push(out, js.as_bytes());
         }
@@ -783,12 +785,28 @@ impl<'p> Vm<'p> {
         #[cfg(feature = "instrument")]
         self.instrument_preflight_builder_growth(total, text.len())
             .map_err(|message| Thrown(message.into()))?;
-        #[cfg(not(feature = "instrument"))]
-        let _ = total;
-        out.try_reserve(text.len())
-            .map_err(|_| Thrown::from_static("RangeError: string allocation failed"))?;
+        let limit = self.heap.string_room(0);
+        if text.len() > out.capacity() - out.len() {
+            // Doubling, but not past the longest string the heap may hold.
+            let size = total.max(out.capacity().saturating_mul(2).min(limit));
+            out.try_reserve_exact(size - out.len())
+                .map_err(|_| Thrown::from_static("RangeError: string allocation failed"))?;
+        }
         out.push_str(text);
         Ok(())
+    }
+
+    /// The error for a string that `Heap::string_room` has no room for: too
+    /// long for the engine, or for the heap ceiling when that is lower.
+    #[cold]
+    pub(crate) fn string_too_long(&mut self) -> Thrown {
+        #[cfg(feature = "instrument")]
+        if self.heap.string_room(0) < MAX_STRING_BYTES {
+            if let Some(message) = self.instrument_allocation_refused() {
+                return Thrown(message.into());
+            }
+        }
+        invalid_string_length()
     }
 
     /// Admit a complete guest-visible string result before constructing it.
@@ -870,12 +888,8 @@ impl<'p> Vm<'p> {
             && arg0.is_heap()
             && matches!(name, "indexOf" | "lastIndexOf" | "includes" | "startsWith" | "endsWith")
         {
-            if let (HeapObj::Str(hay), HeapObj::Str(needle)) =
-                (self.heap.get(idx), self.heap.get(arg0.heap_index()))
-            {
-                if let Some(result) = Self::flat_string_search(name, hay, needle) {
-                    return Ok(Some(result));
-                }
+            if let Some(result) = self.search_flat_strings(name, idx, arg0.heap_index()) {
+                return Ok(Some(result));
             }
         }
         // The position is an i64 ToIntegerOrInfinity: `usize::try_from` (not
@@ -934,6 +948,7 @@ impl<'p> Vm<'p> {
             // trimmed (strings have no identity). The general path below
             // copied the receiver first, and copied the result again.
             "trim" | "trimStart" | "trimEnd" => {
+                let mut trimmed_bytes = 0usize;
                 let trimmed = match self.heap.get(idx) {
                     HeapObj::Str(js) if js.is_wellformed() => {
                         let s = js.as_str_wf();
@@ -946,12 +961,14 @@ impl<'p> Vm<'p> {
                         if t.len() == s.len() {
                             Some(None)
                         } else {
+                            trimmed_bytes = s.len() - t.len();
                             let start = t.as_ptr() as usize - s.as_ptr() as usize;
                             Some(Some((start, start + t.len(), js.is_ascii())))
                         }
                     }
                     _ => None,
                 };
+                self.charge_native_work(trimmed_bytes as u64 / 8)?;
                 match trimmed {
                     Some(None) => return Ok(Some(Value::heap(idx))),
                     Some(Some((a, b, is_ascii))) => {
@@ -1149,6 +1166,47 @@ impl<'p> Vm<'p> {
                 };
                 return Ok(self.slice_str_units(idx, start as usize, end as usize, len as usize));
             }
+            // Legacy substr(start, length); a negative start counts from the
+            // end. Copying the receiver first made a scan by `substr`
+            // quadratic in its length.
+            "substr" => {
+                let len = self.heap_str_units(idx) as i64;
+                let start = if args.is_empty() { 0 } else { self.to_integer_strict(arg0)? };
+                let start = if start < 0 { len.saturating_add(start).max(0) } else { start.min(len) };
+                let count = if args.len() < 2 || args[1] == Value::UNDEFINED {
+                    len
+                } else {
+                    self.to_integer_strict(args[1])?
+                };
+                let end = start + count.clamp(0, len - start);
+                return Ok(self.slice_str_units(idx, start as usize, end as usize, len as usize));
+            }
+            // As `+` does it: a long result is a rope, so appending with
+            // `s = s.concat(x)` costs what `s += x` does. Each argument is
+            // ToString'd in turn (a Symbol throws).
+            "concat" => {
+                return self.with_host_roots(args, |vm| {
+                    let mut out = Value::heap(idx);
+                    let slot = vm.host_result_roots.len();
+                    vm.push_host_root(out);
+                    for &a in args {
+                        let part = vm.to_str_value(a)?;
+                        out = vm.add_values(out, part)?;
+                        vm.host_result_roots[slot] = out;
+                    }
+                    Ok(Some(out))
+                });
+            }
+            // (One that is not well-formed is rebuilt below.)
+            "toWellFormed" if matches!(self.heap.get(idx), HeapObj::Str(js) if js.is_wellformed()) => {
+                return Ok(Some(Value::heap(idx)));
+            }
+            "isWellFormed" => {
+                return Ok(match self.heap.get(idx) {
+                    HeapObj::Str(js) => Some(Value::bool(js.is_wellformed())),
+                    _ => None,
+                });
+            }
             "substring" => {
                 // Each index clamps to [0,len] (negatives -> 0), then start/end
                 // swap so start <= end (distinct from slice's negative-from-end).
@@ -1274,6 +1332,7 @@ impl<'p> Vm<'p> {
         // length — so byte offsets/unit positions computed on `s` are valid for
         // `js_recv` too. For a well-formed receiver (the overwhelmingly common
         // case) `s` IS the exact content.
+        self.charge_text_scan(idx);
         let (js_recv, ascii) = match self.heap.get(idx) {
             HeapObj::Str(js) => (js.clone(), js.is_ascii()),
             _ => return Ok(None),
@@ -1295,9 +1354,6 @@ impl<'p> Vm<'p> {
                 crate::heap::str_units(s)
             }
         };
-        // Substring by unit positions [a, b) — EXACT (slices the WTF-8 bytes;
-        // a bound splitting a surrogate pair keeps the REAL covered half).
-        let subu = |a: usize, b: usize| -> crate::heap::JsStr { js_recv.slice_units(a, b) };
         match name {
             "toUpperCase" => {
                 let mapped_len = case_map_exact_len(js_recv.as_bytes(), true)?;
@@ -1536,80 +1592,12 @@ impl<'p> Vm<'p> {
                 let t = s.trim_end_matches(crate::vm::helpers_numeric::str_white_space);
                 Ok(Some(self.alloc_recv_slice(&js_recv, &s, t)))
             }
-            "concat" => {
-                // Each argument is ToString-coerced (honours @@toPrimitive/toString/
-                // valueOf, throws on a Symbol), not rendered via display(). Built
-                // as WTF-8 with seam canonicalization: a string argument joins
-                // EXACTLY (its lone surrogates survive, and a trailing high +
-                // leading low across arguments merges into the astral scalar).
-                // Every append is charged against the guest string cap BEFORE
-                // it happens: `s = s.concat(s)` doubles each round, and an
-                // unbounded build asked the allocator for 137 GB and ABORTED
-                // the process where the spec (and node) raise RangeError.
-                let mut out: Vec<u8> = js_recv.as_bytes().to_vec();
-                for a in args {
-                    let av = *a;
-                    if av.is_heap() && self.heap.is_str_like(av.heap_index()) {
-                        let part = self
-                            .heap
-                            .str_wtf8_cow(av.heap_index())
-                            .map(|c| c.into_owned())
-                            .unwrap_or_default();
-                        self.preflight_guest_string_size(out.len().saturating_add(part.len()))?;
-                        crate::heap::wtf8_push(&mut out, &part);
-                    } else if self.is_object_value(av) {
-                        // An object's ToString result is kept as the string
-                        // VALUE it is (a `toString` returning a lone surrogate).
-                        let sv = self.to_str_value(av)?;
-                        let part = self
-                            .heap
-                            .str_wtf8_cow(sv.heap_index())
-                            .map(|c| c.into_owned())
-                            .unwrap_or_default();
-                        self.preflight_guest_string_size(out.len().saturating_add(part.len()))?;
-                        crate::heap::wtf8_push(&mut out, &part);
-                    } else {
-                        let part = self.to_js_string(av)?;
-                        self.preflight_guest_string_size(out.len().saturating_add(part.len()))?;
-                        crate::heap::wtf8_push(&mut out, part.as_bytes());
-                    }
-                }
-                let js = crate::heap::JsStr::from_wtf8(out);
-                Ok(Some(Value::heap(self.heap.alloc_js(js))))
-            }
-            "substr" => {
-                // Legacy substr(start, length); negative start counts from the end.
-                let len = unit_len(&s) as i64;
-                let mut start = if args.is_empty() {
-                    0
-                } else {
-                    self.to_integer_strict(arg0)?
-                };
-                if start < 0 {
-                    start = (len + start).max(0);
-                }
-                let start = start.min(len) as usize;
-                let avail = len as usize - start;
-                let count = if args.len() < 2 || args[1] == Value::UNDEFINED {
-                    avail
-                } else {
-                    let c = self.to_integer_strict(args[1])?;
-                    if c < 0 {
-                        0
-                    } else {
-                        // Clamped in i64: `c as usize` wraps 2^32 to 0 on a
-                        // 32-bit host.
-                        c.min(avail as i64) as usize
-                    }
-                };
-                let sub = subu(start, start + count);
-                Ok(Some(Value::heap(self.heap.alloc_js(sub))))
-            }
             // Without ECMA-402 use a deterministic, canonically equivalent
             // ordering. Stream decomposed code points, preserving lone surrogates.
             #[cfg(feature = "wasm-lite")]
             "localeCompare" => {
                 let that = self.to_js_str_owned(arg0)?;
+                self.charge_native_work(js_recv.as_bytes().len() as u64)?;
                 let ord = lite_collation_units(&js_recv).cmp(lite_collation_units(&that));
                 Ok(Some(Value::int(ord as i32)))
             }
@@ -1628,6 +1616,7 @@ impl<'p> Vm<'p> {
                 // `that` is ToString'd to a string VALUE and copied out before
                 // the Collator's options can run user code.
                 let that = self.to_js_str_owned(arg0)?;
+                self.charge_native_work(js_recv.as_bytes().len() as u64)?;
                 let locales = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let options = args.get(2).copied().unwrap_or(Value::UNDEFINED);
                 let coll = self.make_intl(crate::vm::native::INTL_COLLATOR, locales, options)?;
@@ -1652,6 +1641,9 @@ impl<'p> Vm<'p> {
                     return Err(Thrown::from_static(
                         "RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.",
                     ));
+                }
+                if !js_recv.is_ascii() {
+                    self.charge_native_work(js_recv.as_bytes().len() as u64)?;
                 }
                 if !js_recv.is_wellformed() {
                     // The lossy view shows each lone surrogate as U+FFFD, and
@@ -1731,15 +1723,10 @@ impl<'p> Vm<'p> {
             }
             // Real well-formedness: the WTF-8 representation tracks lone
             // surrogates, and the flag is computed once at construction (O(1)).
-            "isWellFormed" => Ok(Some(Value::bool(js_recv.is_wellformed()))),
             // `s` is the lossy view — each lone surrogate already replaced with
             // U+FFFD, which is EXACTLY the ToWellFormed result. A well-formed
             // receiver returns itself (identity is unobservable for strings).
-            "toWellFormed" => Ok(Some(if js_recv.is_wellformed() {
-                Value::heap(idx)
-            } else {
-                self.alloc_str(s.to_string())
-            })),
+            "toWellFormed" => Ok(Some(self.alloc_str(s.to_string()))),
             // String.prototype.valueOf/toString return the string primitive itself
             // (used by a boxed String's valueOf/toString after unwrapping).
             "valueOf" | "toString" => Ok(Some(Value::heap(idx))),
@@ -1997,6 +1984,7 @@ impl<'p> Vm<'p> {
                 };
                 return Some(Value::heap(self.heap.alloc_str_settled_packed_ascii(js)));
             }
+            self.preflight_guest_string_size(slen).ok()?;
             let mut buf = self.heap.take_byte_buf(b - a);
             if let HeapObj::Str(js) = self.heap.get(idx) {
                 buf.extend_from_slice(&js.as_bytes()[a..b]);
@@ -2005,6 +1993,8 @@ impl<'p> Vm<'p> {
                 self.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(buf)),
             ));
         }
+        // (A refusal is terminal: the caller's own path reports it.)
+        self.preflight_guest_string_size(to - from).ok()?;
         let out = match self.heap.get(idx) {
             HeapObj::Str(js) => js.slice_units(from, to),
             _ => return None,
@@ -2225,6 +2215,65 @@ impl<'p> Vm<'p> {
         })
     }
 
+    /// [`Self::flat_string_search`] of two heap strings, with the scan of a
+    /// long receiver charged to the step budget.
+    #[inline]
+    pub(crate) fn search_flat_strings(&mut self, name: &str, hay: u32, needle: u32) -> Option<Value> {
+        let (HeapObj::Str(h), HeapObj::Str(n)) = (self.heap.get(hay), self.heap.get(needle)) else {
+            return None;
+        };
+        let long = h.as_bytes().len();
+        let result = Self::flat_string_search(name, h, n)?;
+        if long >= LONG_SCAN_BYTES {
+            let from = if name == "lastIndexOf" { h.units() } else { 0 };
+            self.charge_string_search(name, hay, needle, from, result);
+        }
+        Some(result)
+    }
+
+    /// Charge a method that reads the whole of the flat string `idx`, when it
+    /// is long. A spent budget is terminal, so the next instruction reports it.
+    #[inline]
+    pub(crate) fn charge_text_scan(&mut self, idx: u32) {
+        if let HeapObj::Str(js) = self.heap.get(idx) {
+            let bytes = js.as_bytes().len();
+            if bytes >= LONG_SCAN_BYTES {
+                let _ = self.charge_native_work(bytes as u64 / 8);
+            }
+        }
+    }
+
+    /// Charge a search of a long string for what it read: from unit `from` to
+    /// the hit, or to the end. A spent budget is terminal, so the next
+    /// instruction reports it.
+    #[cold]
+    #[inline(never)]
+    fn charge_string_search(&mut self, name: &str, hay: u32, needle: u32, from: usize, result: Value) {
+        #[cfg(feature = "instrument")]
+        if self.instr_rec.is_some() {
+            let (HeapObj::Str(h), HeapObj::Str(n)) = (self.heap.get(hay), self.heap.get(needle)) else {
+                return;
+            };
+            let hit = result.is_int().then(|| usize::try_from(result.as_int()).ok()).flatten();
+            let read = match name {
+                "indexOf" => hit.unwrap_or(h.units()).saturating_sub(from),
+                "lastIndexOf" => from.saturating_sub(hit.unwrap_or(0)),
+                // The answer does not say where, so look again.
+                "includes" => {
+                    let bytes = &h.as_bytes()[h.unit_byte_bounds(from).1..];
+                    match result == Value::TRUE {
+                        true => Self::find_bytes(bytes, n.as_bytes()).unwrap_or(0),
+                        false => bytes.len(),
+                    }
+                }
+                _ => 0,
+            };
+            let _ = self.charge_native_work(read as u64 / 8);
+        }
+        #[cfg(not(feature = "instrument"))]
+        let _ = (name, hay, needle, from, result);
+    }
+
     /// Byte search shared by `string_search` and the JIT. memmem builds a searcher
     /// (its SIMD prefilter) on every call, which costs more than the scan
     /// itself when the match is near, as in a find-the-next-delimiter loop.
@@ -2311,7 +2360,7 @@ impl<'p> Vm<'p> {
             let n = ned.as_bytes();
             let is_char_boundary = |i: usize| i >= s.len() || (s[i] & 0xC0) != 0x80;
             let (lo, hi) = hay.unit_byte_bounds(pos);
-            return Ok(match name {
+            let result = match name {
                 "indexOf" => match Self::find_bytes(&s[hi..], n) {
                     Some(b) if hay.is_ascii() => Value::int((hi + b) as i32),
                     Some(b) => {
@@ -2359,7 +2408,11 @@ impl<'p> Vm<'p> {
                         }
                     }
                 }
-            });
+            };
+            if s.len() >= LONG_SCAN_BYTES {
+                self.charge_string_search(name, idx, nidx, pos, result);
+            }
+            return Ok(result);
         }
 
         let (hay_len, ned_len, ned_units) = (
@@ -2694,6 +2747,7 @@ impl<'p> Vm<'p> {
         if !search_v.is_heap() || !repl_v.is_heap() {
             return Ok(None);
         }
+        self.charge_text_scan(idx);
         let (first, count, total, ascii) = {
             let (HeapObj::Str(hay), HeapObj::Str(needle), HeapObj::Str(rep)) = (
                 self.heap.get(idx),
@@ -2776,6 +2830,7 @@ impl<'p> Vm<'p> {
         // undefined `flags` is a TypeError) and `ToString(flags)` must contain "g".
         // All of this BEFORE the @@replace delegation and before any ToString of the
         // receiver/searchValue. String.prototype.replace has no such restriction.
+        self.charge_text_scan(s_idx);
         if all
             && search_v != Value::UNDEFINED
             && search_v != Value::NULL
@@ -3065,8 +3120,9 @@ impl<'p> Vm<'p> {
             .map_err(|message| Thrown(message.into()))?;
         #[cfg(not(feature = "instrument"))]
         let _ = total;
-        out.try_reserve(seg.len())
-            .map_err(|_| Thrown::from_static("RangeError: string allocation failed"))?;
+        if !crate::heap::text_fits(out, seg.len(), self.heap.string_room(0)) {
+            return Err(self.string_too_long());
+        }
         crate::heap::wtf8_push(out, seg);
         Ok(())
     }
@@ -3102,7 +3158,7 @@ impl<'p> Vm<'p> {
     }
 }
 
-fn invalid_string_length() -> Thrown {
+pub(super) fn invalid_string_length() -> Thrown {
     Thrown::from_static("RangeError: Invalid string length")
 }
 
@@ -3130,6 +3186,9 @@ pub(crate) fn fmt_i32_into(i: i32, buf: &mut [u8; 11]) -> usize {
 /// A `split` receiver at most this long never takes the counting pass: its
 /// result is bounded by its length and admitted after the ranges are found.
 const SPLIT_ADMIT_BYTES: usize = 4096;
+
+/// A receiver this long has its searches charged to the step budget.
+const LONG_SCAN_BYTES: usize = 32 * 1024;
 
 /// Limit the size and number of comparisons before building a searcher.
 const SHORT_NEEDLE: usize = 8;

@@ -156,8 +156,13 @@ name = "zipp-sandbox"
 version = "0.0.1"
 dependencies = [
  "mimalloc",
+ "zipp-sandbox-alloc",
  "zipp-vm",
 ]
+
+[[package]]
+name = "zipp-sandbox-alloc"
+version = "0.0.1"
 
 [[package]]
 name = "zipp-vm"

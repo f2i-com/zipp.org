@@ -2409,6 +2409,10 @@ impl<'p> Vm<'p> {
             Heap(Vec<u8>),
         }
 
+        // A result longer than a string may be is refused where it is first
+        // seen to be one, not after it is built: a subject and a replacement of
+        // 100 KB each make 10 GB.
+        let room = self.heap.string_room(0);
         let (out_buf, all_ascii, total_count) = {
             let heap = &self.heap;
             let HeapObj::Str(subj_s) = heap.get(subj_idx) else {
@@ -2444,6 +2448,9 @@ impl<'p> Vm<'p> {
                         let mut last = 0usize;
                         let mut pos = first;
                         loop {
+                            if !crate::heap::text_fits(next_buf, pos - last + rep.len(), room) {
+                                return Err(self.string_too_long());
+                            }
                             next_buf.extend_from_slice(&cur[last..pos]);
                             next_buf.extend_from_slice(rep);
                             total_count += 1;
@@ -2503,9 +2510,12 @@ impl<'p> Vm<'p> {
                             overflow = true;
                         }
                         if overflow {
-                            let mut next_buf = Vec::with_capacity(cur_len + rep.len() * 4 + 64);
+                            let mut next_buf = Vec::with_capacity(cur_len + rep.len().min(1024) * 4 + 64);
                             next_buf.extend_from_slice(&dst_buf[..dpos]);
                             loop {
+                                if !crate::heap::text_fits(&mut next_buf, pos - last + rep.len(), room) {
+                                    return Err(self.string_too_long());
+                                }
                                 next_buf.extend_from_slice(&src_buf[last..pos]);
                                 next_buf.extend_from_slice(rep);
                                 total_count += 1;
@@ -2550,6 +2560,9 @@ impl<'p> Vm<'p> {
                     let mut last = 0usize;
                     let mut pos = first;
                     loop {
+                        if !crate::heap::text_fits(&mut next_buf, pos - last + rep.len(), room) {
+                            return Err(self.string_too_long());
+                        }
                         next_buf.extend_from_slice(&cur[last..pos]);
                         next_buf.extend_from_slice(rep);
                         total_count += 1;

@@ -2674,6 +2674,18 @@ impl<'p> Vm<'p> {
             (HeapObj::Array(d), HeapObj::Array(s)) => i32::try_from(d.len() + s.len()).ok()?,
             _ => return None,
         };
+        // The list is charged as the interpreter's copy of it is, so that a
+        // program's step count does not depend on the tier that ran it. A
+        // refusal is terminal, and the generic path reports it.
+        let listed = match self.heap.get(args) {
+            HeapObj::Array(items) => items.len(),
+            _ => return None,
+        };
+        if self.admit_bulk(listed, std::mem::size_of::<Value>()).is_err()
+            || self.reserve_array_store(dst, listed).is_err()
+        {
+            return None;
+        }
         // The helper declines aliases and holes before any mutation, applies
         // the nursery barrier and invalidates raw array snapshots on growth.
         if !self.heap.array_extend_from_array(dst, args) {
@@ -2821,14 +2833,15 @@ impl<'p> Vm<'p> {
                             Err(e) => Err(e),
                         }
                     } else {
-                        let arg_vec = self.array_snapshot(args_v.heap_index());
-                        match self.dispatch_builtin_method(recv, key, &arg_vec) {
-                            Ok(Some(v)) => Ok(v),
-                            Ok(None) => self
-                                .get_prop(recv, key)
-                                .and_then(|prop| self.call_value(prop, recv, &arg_vec)),
-                            Err(e) => Err(e),
-                        }
+                        self.spread_arguments(args_v.heap_index()).and_then(|arg_vec| {
+                            match self.dispatch_builtin_method(recv, key, &arg_vec)? {
+                                Some(v) => Ok(v),
+                                None => {
+                                    let prop = self.get_prop(recv, key)?;
+                                    self.call_value(prop, recv, &arg_vec)
+                                }
+                            }
+                        })
                     }
                 }
                 _ => {
@@ -2871,10 +2884,9 @@ impl<'p> Vm<'p> {
                     };
                     match small {
                         Some(n) => self.call_value(callee_v, this_v, &buf[..n]),
-                        None => {
-                            let arg_vec = self.array_snapshot(args_v.heap_index());
-                            self.call_value(callee_v, this_v, &arg_vec)
-                        }
+                        None => self
+                            .spread_arguments(args_v.heap_index())
+                            .and_then(|args| self.call_value(callee_v, this_v, &args)),
                     }
                 }
                 _ => {
@@ -2904,10 +2916,9 @@ impl<'p> Vm<'p> {
                     };
                     match small {
                         Some(n) => self.construct(cv, &buf[..n]),
-                        None => {
-                            let arg_vec = self.array_snapshot(args_v.heap_index());
-                            self.construct(cv, &arg_vec)
-                        }
+                        None => self
+                            .spread_arguments(args_v.heap_index())
+                            .and_then(|args| self.construct(cv, &args)),
                     }
                 }
                 _ => {
@@ -3215,11 +3226,13 @@ impl<'p> Vm<'p> {
                     && vv.is_heap()
                     && matches!(self.heap.get(vv.heap_index()), HeapObj::Set(_))
                     && self.builtin_iter_fast(vv, false)
-                    && self.heap.array_extend_from_set(
-                        arr.heap_index(),
-                        vv.heap_index(),
-                        self.coll_dead_prefix(vv.heap_index()),
-                    )
+                    && self
+                        .extend_from_set(
+                            arr.heap_index(),
+                            vv.heap_index(),
+                            self.coll_dead_prefix(vv.heap_index()),
+                        )
+                        .unwrap_or(false)
                 {
                     Ok(arr)
                 } else {
@@ -3243,10 +3256,9 @@ impl<'p> Vm<'p> {
                 };
                 match small {
                     Some(n) => self.call_value(callee, Value::UNDEFINED, &buf[..n]),
-                    None => {
-                        let argv = self.array_snapshot(args.heap_index());
-                        self.call_value(callee, Value::UNDEFINED, &argv)
-                    }
+                    None => self
+                        .spread_arguments(args.heap_index())
+                        .and_then(|args| self.call_value(callee, Value::UNDEFINED, &args)),
                 }
             }
         };

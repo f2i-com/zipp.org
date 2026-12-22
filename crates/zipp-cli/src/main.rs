@@ -594,7 +594,7 @@ plugin security flags:\n\
 environment:\n\
   ZIPP_NO_PLUGINS=1                       disable native plugins completely (hard-set in sandbox)\n\
   ZIPP_PLUGIN_STRICT=1                    require plugins.sha256 manifest verification\n\
-  ZIPP_ALLOW_PLUGINS=<id1,id2>            comma-separated plugin ID allowlist\n\
+  ZIPP_ALLOW_PLUGINS=<id1,id2>            comma-separated plugin ID allowlist (empty: none may load)\n\
   ZIPP_PLUGIN_DIR=<dirs>                  extra plugin search directories\n\
   ZIPP_GPU=0                              disable native WebGPU acceleration (force CPU fallback)\n\
   ZIPP_NOJIT=1                            disable native JIT (interpreter only)\n\

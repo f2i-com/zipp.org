@@ -292,6 +292,10 @@ var __zipp_py = (function () {
         if (e instanceof RangeError && /call stack/i.test(String(e.message))) {
             return makeExc(E.RecursionError, ["maximum recursion depth exceeded"]);
         }
+        // More text or more items than the engine holds.
+        if (e instanceof RangeError && /^Invalid (string|array) length$|allocation failed$/.test(String(e.message))) {
+            return makeExc(E.MemoryError, [String(e.message)]);
+        }
         if (e instanceof Error) {
             const kind = e.name === "RangeError" ? E.OverflowError : e.name === "TypeError" ? E.TypeError : E.RuntimeError;
             return makeExc(kind, [String(e.message)]);

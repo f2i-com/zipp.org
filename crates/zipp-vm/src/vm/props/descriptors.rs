@@ -486,6 +486,7 @@ impl<'p> Vm<'p> {
                 .collect();
             return Ok(self.alloc_array_current_realm(strs));
         }
+        self.admit_own_keys(obj)?;
         // Collect the key strings under the (immutable) heap borrow, then allocate
         // the result strings afterwards (alloc needs `&mut self`).
         let mut keys: Vec<String> = Vec::new();
@@ -871,7 +872,11 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        let names: Vec<Value> = keys.into_iter().map(|k| self.alloc_key_str(k)).collect();
+        let mut names: Vec<Value> = Vec::with_capacity(keys.len());
+        for k in keys {
+            self.instrument_drain_heap_check(names.len() + 1)?;
+            names.push(self.alloc_key_str(k));
+        }
         Ok(self.alloc_array_current_realm(names))
     }
 

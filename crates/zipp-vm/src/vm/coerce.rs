@@ -366,8 +366,159 @@ impl<'p> Vm<'p> {
             *out = self.heap.take_arr_buf(grown);
             return Ok(());
         }
-        out.try_reserve_exact(grown - out.len())
-            .map_err(|_| Thrown::from_static("RangeError: array allocation failed"))
+        if out.try_reserve_exact(grown - out.len()).is_err() {
+            return Err(self.allocation_refused());
+        }
+        Ok(())
+    }
+
+    /// Make room for `additional` more elements in the dense store of the
+    /// array at `idx`, before a bulk append (a spread, `push(...b)`, `splice`)
+    /// grows it. The store doubles inside one instruction, so its new size is
+    /// admitted against the heap ceiling before it is asked for, and an
+    /// allocator that refuses it is an error the guest sees, not an abort.
+    /// Short stores are left to the Vec: the poll behind the instruction is
+    /// soon enough for them.
+    #[inline]
+    pub(crate) fn reserve_array_store(&mut self, idx: u32, additional: usize) -> Result<(), Thrown> {
+        const SMALL_STORE: usize = 8192;
+        match self.heap.get(idx) {
+            HeapObj::Array(items)
+                if items.capacity() - items.len() < additional
+                    && items.len().saturating_add(additional) >= SMALL_STORE =>
+            {
+                self.reserve_array_store_grow(idx, additional)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_array_store_grow(&mut self, idx: u32, additional: usize) -> Result<(), Thrown> {
+        let (len, cap) = match self.heap.get(idx) {
+            HeapObj::Array(items) => (items.len(), items.capacity()),
+            _ => return Ok(()),
+        };
+        let grown = len.saturating_add(additional).max(cap.saturating_mul(2));
+        self.admit_bulk(grown, std::mem::size_of::<Value>())?;
+        let refused = match self.heap.get_mut(idx) {
+            HeapObj::Array(items) => items.try_reserve_exact(grown - len).is_err(),
+            _ => false,
+        };
+        if refused {
+            return Err(self.allocation_refused());
+        }
+        Ok(())
+    }
+
+    /// [`crate::heap::Heap::array_extend_from_array`] with the growth
+    /// admitted first and the copy charged. An error leaves both arrays as
+    /// they were, except for a spent step budget, which is terminal anyway.
+    #[inline]
+    pub(crate) fn extend_from_array(&mut self, dst: u32, src: u32) -> Result<bool, Thrown> {
+        let n = match self.heap.get(src) {
+            HeapObj::Array(items) => items.len(),
+            _ => return Ok(false),
+        };
+        self.reserve_array_store(dst, n)?;
+        if !self.heap.array_extend_from_array(dst, src) {
+            return Ok(false);
+        }
+        self.charge_native_work(n as u64)?;
+        Ok(true)
+    }
+
+    /// [`Self::extend_from_array`] for a Set's values, from slot `from` on.
+    #[inline]
+    pub(crate) fn extend_from_set(&mut self, dst: u32, src: u32, from: usize) -> Result<bool, Thrown> {
+        let n = match self.heap.get(src) {
+            HeapObj::Set(items) => items.len(),
+            _ => return Ok(false),
+        };
+        self.reserve_array_store(dst, n)?;
+        if !self.heap.array_extend_from_set(dst, src, from) {
+            return Ok(false);
+        }
+        self.charge_native_work(n as u64)?;
+        Ok(true)
+    }
+
+    /// A Vec with room for `len` elements copied from the guest, admitted and
+    /// refused as [`Self::reserve_array_store`]'s growth is.
+    pub(crate) fn bulk_vec(&mut self, len: usize) -> Result<Vec<Value>, Thrown> {
+        self.admit_bulk(len, std::mem::size_of::<Value>())?;
+        let mut out = Vec::new();
+        if out.try_reserve_exact(len).is_err() {
+            return Err(self.allocation_refused());
+        }
+        Ok(out)
+    }
+
+    /// The arguments of `f(...list)`, copied from the Array its elements were
+    /// gathered in. A long list is admitted first, as any bulk copy is.
+    #[inline]
+    pub(crate) fn spread_arguments(&mut self, idx: u32) -> Result<Vec<Value>, Thrown> {
+        match self.heap.get(idx) {
+            HeapObj::Array(items) if items.len() >= Self::LONG_LIST => {
+                let n = items.len();
+                let mut out = self.bulk_vec(n)?;
+                if let HeapObj::Array(items) = self.heap.get(idx) {
+                    out.extend(items.iter().map(|&v| if v.is_hole() { Value::UNDEFINED } else { v }));
+                }
+                Ok(out)
+            }
+            _ => Ok(self.array_snapshot(idx)),
+        }
+    }
+
+    /// The least number of arguments whose copies are worth a look: those of
+    /// `instrument_admit_bulk`'s smallest request.
+    pub(crate) const LONG_LIST: usize = 8192;
+
+    /// The store of a rest array: what a call passes past its `params` named
+    /// parameters.
+    #[inline]
+    pub(crate) fn rest_elements(&mut self, args: &[Value], params: usize) -> Result<Vec<Value>, Thrown> {
+        let rest = args.get(params..).unwrap_or(&[]);
+        if rest.len() < Self::LONG_LIST {
+            return Ok(self.heap.take_arr_from_slice(rest));
+        }
+        self.copy_long_list(rest)
+    }
+
+    /// A copy of a call's arguments for its `arguments` object.
+    #[inline]
+    pub(crate) fn copy_arguments(&mut self, args: &[Value]) -> Result<Vec<Value>, Thrown> {
+        if args.len() < Self::LONG_LIST {
+            return Ok(args.to_vec());
+        }
+        self.copy_long_list(args)
+    }
+
+    /// The caller admitted the list itself, and the poll in the new frame sees
+    /// the array this becomes. What is left is that the allocator may refuse,
+    /// which must not end the process.
+    #[cold]
+    #[inline(never)]
+    fn copy_long_list(&mut self, list: &[Value]) -> Result<Vec<Value>, Thrown> {
+        let mut out = Vec::new();
+        if out.try_reserve_exact(list.len()).is_err() {
+            return Err(self.allocation_refused());
+        }
+        out.extend_from_slice(list);
+        Ok(out)
+    }
+
+    /// Admit a loop over `n` property keys that holds each as a String of its
+    /// own until it ends (an own-key listing, a string spread into an object):
+    /// a step of work and 48 bytes a key.
+    #[inline]
+    pub(crate) fn admit_keys(&mut self, n: usize) -> Result<(), Thrown> {
+        const KEY_BYTES: usize = 48;
+        self.preflight_native_iteration_work(n as u64)?;
+        self.charge_native_work((n as u64).saturating_mul(super::NATIVE_STEP_UNITS))?;
+        self.admit_bulk(n, KEY_BYTES)
     }
 
     /// Admit `additional` more entries on the host-root stack, the same way
@@ -389,9 +540,10 @@ impl<'p> Vm<'p> {
         self.instrument_preflight_heap_growth(grown.saturating_mul(std::mem::size_of::<Value>()))
             .map_err(|message| Thrown(message.into()))?;
         let more = grown - self.host_result_roots.len();
-        self.host_result_roots
-            .try_reserve_exact(more)
-            .map_err(|_| Thrown::from_static("RangeError: array allocation failed"))
+        if self.host_result_roots.try_reserve_exact(more).is_err() {
+            return Err(self.allocation_refused());
+        }
+        Ok(())
     }
 
     /// Admit a dense result of `len` elements sized by a LENGTH rather than by
@@ -1107,11 +1259,13 @@ impl<'p> Vm<'p> {
                 && !Value::any_hole(&items)
                 && !self.arr_props.get(&idx).is_some_and(|m| m.has_element_key())
             {
-                self.preflight_native_iteration_work(items.len() as u64)?;
-                let mut out = Vec::new();
-                out.try_reserve_exact(items.len())
-                    .map_err(|_| Thrown::from_static("RangeError: argument-list allocation failed"))?;
-                out.extend_from_slice(items);
+                let n = items.len();
+                self.preflight_native_iteration_work(n as u64)?;
+                self.charge_native_work(n as u64)?;
+                let mut out = self.bulk_vec(n)?;
+                if let HeapObj::Array(items) = self.heap.get(idx) {
+                    out.extend_from_slice(items);
+                }
                 return Ok(out); // dense fast path
             }
         }
@@ -1140,6 +1294,10 @@ impl<'p> Vm<'p> {
             out.try_reserve_exact(len.min(1 << 16))
                 .map_err(|_| Thrown::from_static("RangeError: argument-list allocation failed"))?;
             for i in 0..len {
+                if out.len() == out.capacity() {
+                    // The list and its roots, both about to double.
+                    vm.admit_bulk(out.len(), 4 * std::mem::size_of::<Value>())?;
+                }
                 let v = vm.get_index(obj, Value::num(i as f64))?;
                 vm.push_host_root(v);
                 out.push(v);
@@ -1351,7 +1509,13 @@ impl<'p> Vm<'p> {
         // primitive BigInt; only a Boxed BigInt object takes the protocol).
         match self.heap.get(v.heap_index()) {
             HeapObj::BigInt(b) => return Ok(b.to_string()),
-            HeapObj::BigIntBig(b) => return Ok(b.to_string()),
+            HeapObj::BigIntBig(b) => {
+                let bits = b.bits();
+                self.charge_bigint_text(bits, 10)?;
+                if let HeapObj::BigIntBig(b) = self.heap.get(v.heap_index()) {
+                    return Ok(b.to_string());
+                }
+            }
             _ => {}
         }
         // ToString(object) is ToPrimitive(input, "string") then a string coercion.
@@ -1451,17 +1615,11 @@ impl<'p> Vm<'p> {
                     v = *target;
                     continue;
                 }
-                // A non-revoked Proxy is a constructor iff its target is (the
+                // A non-revoked Proxy is a constructor iff its target was (the
                 // `construct` trap is only callable when the target has [[Construct]]).
                 HeapObj::Proxy {
-                    target, revoked, ..
-                } => {
-                    if *revoked {
-                        return false;
-                    }
-                    v = *target;
-                    continue;
-                }
+                    revoked, constructor, ..
+                } => *constructor && !*revoked,
                 _ => false,
             };
         }
@@ -1679,7 +1837,7 @@ impl<'p> Vm<'p> {
                         .as_bytes()
                         .len()
                         .checked_add(add_bytes)
-                        .is_some_and(|bytes| bytes <= MAX_STRING_BYTES)
+                        .is_some_and(|bytes| bytes <= self.heap.string_room(0))
             }
             _ => false,
         }
@@ -1735,6 +1893,9 @@ impl<'p> Vm<'p> {
                     .ok_or_else(|| Thrown::from_static("RangeError: Invalid string length"))?;
                 if llen == 0 || rlen == 0 || total <= SMALL_CONCAT_FLAT_UNITS {
                     return Ok(Value::heap(self.heap.alloc_concat_flat(li, ri, total)));
+                }
+                if total > self.heap.string_room(0) {
+                    return Err(self.string_too_long());
                 }
                 return Ok(Value::heap(self.heap.alloc_cons(li, ri, total)));
             }
@@ -1810,6 +1971,9 @@ impl<'p> Vm<'p> {
             // Small result → flat eagerly (see the string+string fast path).
             if total <= SMALL_CONCAT_FLAT_UNITS {
                 return Ok(Value::heap(self.heap.alloc_concat_flat(li, ri, total)));
+            }
+            if total > self.heap.string_room(0) {
+                return Err(self.string_too_long());
             }
             return Ok(Value::heap(self.heap.alloc_cons(li, ri, total)));
         }
@@ -2206,7 +2370,7 @@ impl<'p> Vm<'p> {
             .unwrap_or(0)
             .checked_add(add_units)?;
         let total_bytes = s.len().checked_add(add.len())?;
-        if total_units > MAX_STRING_UNITS || total_bytes > MAX_STRING_BYTES {
+        if total_units > MAX_STRING_UNITS || total_bytes > self.heap.string_room(0) {
             return None;
         }
         if total_units == 0 {
@@ -3044,6 +3208,7 @@ impl<'p> Vm<'p> {
                 | HeapObj::Str(_)
                 | HeapObj::Cons { .. }
         ) {
+            self.charge_text_scan(v.heap_index());
             return self.to_number(v);
         }
         // A boxed wrapper (and any ordinary object) ToPrimitive(number) first, so an
@@ -3093,6 +3258,7 @@ impl<'p> Vm<'p> {
                 HeapObj::Symbol { .. } => {
                     return Err(Thrown::from_static("TypeError: Cannot convert a Symbol value to a number"));
                 }
+                HeapObj::Str(_) => self.charge_text_scan(prim.heap_index()),
                 _ => {}
             }
         }

@@ -199,8 +199,8 @@ const JIT_CALL_CAP_DEFAULT: u32 = 64;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 const JIT_STACK_PER_CALL: usize = 64 * 1024;
 
-// A stack is a thread's: an agent's worker runs on the default one, whatever
-// the thread that started it declared.
+// A stack is a thread's: an agent's worker declares its own, whatever the
+// thread that started it declared.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 thread_local! {
     static JIT_CALL_CAP: std::cell::Cell<u32> = const { std::cell::Cell::new(JIT_CALL_CAP_DEFAULT) };
@@ -666,7 +666,8 @@ pub(crate) extern "win64" fn jit_str_index_of(
     // A rope receiver must be materialised before its bytes can be read.
     vm.heap.flatten(r.heap_index());
     match (vm.heap.get(r.heap_index()), vm.heap.get(n.heap_index())) {
-        (HeapObj::Str(hay), HeapObj::Str(needle)) => Vm::flat_string_search("indexOf", hay, needle)
+        (HeapObj::Str(_), HeapObj::Str(_)) => vm
+            .search_flat_strings("indexOf", r.heap_index(), n.heap_index())
             .map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits),
         _ => crate::codegen::SELF_CALL_DEOPT,
     }
@@ -1743,6 +1744,8 @@ fn jit_str_ascii_case_impl(vm: *mut core::ffi::c_void, recv_bits: u64, upper: bo
     if idx as usize >= vm.heap.len() || !vm.string_memo_is_intrinsic(memo_slot, method_name) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
+    // Charged as the interpreter's own call is (`ascii_case_map_str`).
+    vm.charge_text_scan(idx);
     // Zero-allocation ASCII fast path (no GC safe point needed): unchanged
     // strings, single-byte ASCII, and cached short strings.
     let ascii_alloc_len = match vm.heap.get(idx) {
@@ -1797,7 +1800,9 @@ fn jit_str_ascii_case_impl(vm: *mut core::ffi::c_void, recv_bits: u64, upper: bo
         vm.maybe_gc();
         match vm.string_method(idx, method_name, &[]) {
             Ok(Some(result)) => result.bits(),
-            Ok(None) | Err(_) => std::process::abort(),
+            // A result over the length limit or the heap ceiling: the
+            // interpreter runs the call again and raises its error.
+            Ok(None) | Err(_) => crate::codegen::SELF_CALL_DEOPT,
         }
     })
 }
@@ -2829,6 +2834,7 @@ impl<'p> Vm<'p> {
         }
         let action = if k.is_heap() {
             let kidx = k.heap_index();
+            self.charge_text_scan(kidx);
             let borrowed_key: Option<(&str, u64)> = match self.heap.get(kidx) {
                 HeapObj::Str(js) if js.is_wellformed() && !js.as_bytes().starts_with(b"@@") => {
                     Some((js.as_str_wf(), js.seeded_hash()))
@@ -3608,7 +3614,7 @@ pub(crate) extern "win64" fn jit_array_append_spread_plain(
                 || vm.try_cache_arr_sub_proto(Value::from_bits(raw_proto));
             if proto_ok
                 && vm.builtin_array_iter_pristine()
-                && vm.heap.array_extend_from_array(aidx, sidx)
+                && vm.extend_from_array(aidx, sidx).unwrap_or(false)
             {
                 return arr_bits;
             }
@@ -3620,7 +3626,7 @@ pub(crate) extern "win64" fn jit_array_append_spread_plain(
         && vm.builtin_iter_fast(val, false)
     {
         let dead = vm.coll_dead_prefix(sidx);
-        if vm.heap.array_extend_from_set(aidx, sidx, dead) {
+        if vm.extend_from_set(aidx, sidx, dead).unwrap_or(false) {
             return arr_bits;
         }
     }
@@ -7804,7 +7810,8 @@ fn str_lane_call(vm: &mut Vm<'_>, recv: Value, memo: u8, args: &[Value], proven:
             (vm.heap.get(recv.heap_index()), vm.heap.get(args[0].heap_index()))
         {
             if args.len() == 1 {
-                if let Some(v) = Vm::flat_string_search(name, hay, needle) {
+                let (hay, needle) = (recv.heap_index(), args[0].heap_index());
+                if let Some(v) = vm.search_flat_strings(name, hay, needle) {
                     return v.bits();
                 }
             } else if matches!(memo, 9 | 10) && args[1].is_int() && hay.is_ascii() {
@@ -7982,12 +7989,15 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
                 if vm.heap.gc_requested || vm.gc_stress {
                     return crate::codegen::SELF_CALL_DEOPT;
                 }
+                if !matches!(vm.heap.get(idx), HeapObj::Str(hay) if hay.is_ascii()) {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                }
+                if matches!(str_memo, 19 | 20) {
+                    vm.charge_text_scan(idx);
+                }
                 let HeapObj::Str(hay) = vm.heap.get(idx) else {
                     return crate::codegen::SELF_CALL_DEOPT;
                 };
-                if !hay.is_ascii() {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                }
                 let bytes = hay.as_bytes();
                 match str_memo {
                     6 | 16 | 17 => {
@@ -8008,6 +8018,15 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
                             return recv_bits;
                         }
                         let len = en - st;
+                        // Charged as `string_method` charges what it trims.
+                        let trimmed_bytes = bytes.len() - len;
+                        if trimmed_bytes >= 32 * 1024 {
+                            let _ = vm.charge_native_work(trimmed_bytes as u64 / 8);
+                        }
+                        let HeapObj::Str(hay) = vm.heap.get(idx) else {
+                            return crate::codegen::SELF_CALL_DEOPT;
+                        };
+                        let bytes = hay.as_bytes();
                         if len == 0 {
                             return Value::heap(crate::heap::INTERN_EMPTY).bits();
                         }
@@ -8098,12 +8117,7 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
             if argc != 1 || !arg0.is_heap() {
                 return crate::codegen::SELF_CALL_DEOPT;
             }
-            let (HeapObj::Str(hay), HeapObj::Str(needle)) =
-                (vm.heap.get(idx), vm.heap.get(arg0.heap_index()))
-            else {
-                return crate::codegen::SELF_CALL_DEOPT;
-            };
-            Vm::flat_string_search(name, hay, needle)
+            vm.search_flat_strings(name, idx, arg0.heap_index())
                 .map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits)
         }
         HeapObj::Array(_) if matches!(arr_memo, 2 | 3 | 4 | 20 | 27) => {
@@ -11533,7 +11547,7 @@ pub(crate) extern "win64" fn jit_d3_str_concat(
     if vm.heap.is_str_like(li) && vm.heap.is_str_like(ri) {
         if let (Some(llen), Some(rlen)) = (vm.heap.str_units(li), vm.heap.str_units(ri)) {
             if let Some(total) = llen.checked_add(rlen).filter(|&n| n <= crate::vm::MAX_STRING_UNITS) {
-                if total > crate::vm::SMALL_CONCAT_FLAT_UNITS {
+                if total > crate::vm::SMALL_CONCAT_FLAT_UNITS && total <= vm.heap.string_room(0) {
                     return Value::heap(vm.heap.alloc_cons(li, ri, total)).bits();
                 }
             }
@@ -14357,6 +14371,7 @@ pub(crate) extern "win64" fn jit_str_case_pure_pin(
         vm.heap.pin_ascii_str_mirror(idx, false);
     }
     if unchanged {
+        vm.charge_text_scan(idx);
         return obj_bits;
     }
     if !is_ascii {
@@ -14387,6 +14402,7 @@ pub(crate) extern "win64" fn jit_str_case_pure_pin(
     }
     if !vm.heap.gc_requested() && !vm.gc_stress {
         if let Ok(v) = vm.ascii_case_map_alloc(idx, len, upper != 0) {
+            vm.charge_text_scan(idx);
             vm.heap.pin_ascii_str_mirror(v.heap_index(), false);
             return v.bits();
         }

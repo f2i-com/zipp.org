@@ -455,10 +455,17 @@
     reg("str_starts_with", function (h, n) { return rt.toStr(h).startsWith(rt.toStr(n)); });
     reg("str_ends_with", function (h, n) { return rt.toStr(h).endsWith(rt.toStr(n)); });
 
+    // `rep` is text: a `$` in it is not one of replaceAll's patterns. The
+    // result is measured before it is built, which split and join cannot do.
     function strReplaceOneFast(out, needle, rep) {
         if (needle.length === 0) return out;
         if (out.indexOf(needle) < 0) return out;
-        return out.replaceAll(needle, rep);
+        return out.replaceAll(needle, rep.indexOf("$") < 0 ? rep : rep.replaceAll("$", "$$$$"));
+    }
+    function countText(text, needle) {
+        let n = 0;
+        for (let i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + needle.length)) n++;
+        return n;
     }
     function strReplaceImpl(search, replace, subject, ci, countRef) {
         search = rt.deref(search); replace = rt.deref(replace); subject = rt.deref(subject);
@@ -475,7 +482,7 @@
                     const rvStep = rIter.next();
                     const rv = rvStep.done ? "" : rvStep.value;
                     const rep = typeof rv === "string" ? rv : rt.toStr(rv);
-                    if (needle.length > 0 && out.indexOf(needle) >= 0) out = out.replaceAll(needle, rep);
+                    out = strReplaceOneFast(out, needle, rep);
                 }
                 return out;
             }
@@ -483,7 +490,7 @@
                 let out = subject;
                 for (const sv of search.m.values()) {
                     const needle = typeof sv === "string" ? sv : rt.toStr(sv);
-                    if (needle.length > 0 && out.indexOf(needle) >= 0) out = out.replaceAll(needle, replace);
+                    out = strReplaceOneFast(out, needle, replace);
                 }
                 return out;
             }
@@ -499,10 +506,8 @@
                 if (needle.length === 0) continue;
                 const rep = i < rArr.length ? rt.toStr(rArr[i]) : (rArr.length === 1 && !rIsArr ? rt.toStr(rArr[0]) : "");
                 if (!ci) {
-                    if (out.indexOf(needle) < 0) continue;
-                    const parts = out.split(needle);
-                    total += parts.length - 1;
-                    out = parts.join(rep);
+                    if (countRef) total += countText(out, needle);
+                    out = strReplaceOneFast(out, needle, rep);
                 } else {
                     const low = out.toLowerCase(), nlow = needle.toLowerCase();
                     let res = "", pos = 0;

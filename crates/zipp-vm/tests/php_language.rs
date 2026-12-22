@@ -1720,6 +1720,24 @@ echo "{$u1['hdr']}|{$u1['sp']}|{$u1['zt']}|{$u1['hx']}|{$u1['tag']}|{$u1['val']}
     );
 }
 
+/// A replacement is text: `$&` and `$1` in it mean nothing to `str_replace`,
+/// also when an argument is not a string and the runtime's own path runs.
+#[test]
+fn str_replace_takes_the_replacement_literally() {
+    check_case(
+        "str_replace_literal_replacement",
+        r#"<?php
+echo str_replace('a', '$&', 'cat'), '|';
+echo str_replace([1.5, 'a'], '$&', 'a1.5b'), '|';
+echo str_replace([1.5, 'a'], ['$$', "$'"], 'a1.5b'), '|';
+echo str_replace(1.5, '$`x', 'a1.5b1.5', $n), $n, '|';
+echo implode(',', str_replace(['a', 'b'], '$1$', ['x' => 'abba', 'y' => 'zz', 'z' => 'b'], $m)), $m, '|';
+echo str_ireplace('A', '$&', 'cat'), "\n";
+"#,
+        "c$&t|$&$&b|$'$$b|a$`xb$`x2|$1$$1$$1$$1$,zz,$1$5|c$&t\n",
+    );
+}
+
 #[test]
 fn openssl_hardware_simd_lengths_and_auth_parity() {
     let src = r#"<?php

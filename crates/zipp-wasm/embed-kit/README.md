@@ -140,7 +140,9 @@ the page and treat a program's output as untrusted data.
 The engine also has fixed ceilings (heap, string size, output, nesting);
 `zipp.profile.limits` lists them. Failures are `ZippSandboxError`s with a
 `category` (`guest`, `source`, `resource`, `timeout`, `host`, `usage`), a
-`terminal` flag, and `output`: what was printed before the failure.
+`terminal` flag, and `output`: what was printed before the failure. If the
+host itself stops the module (a WebAssembly trap), that is a terminal
+`resource` failure, and programs started later get a fresh instance of it.
 
 ## TypeScript
 

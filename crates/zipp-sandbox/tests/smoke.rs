@@ -160,3 +160,52 @@ fn windows_network_and_device_paths_are_rejected_before_io() {
         stderr(&device)
     );
 }
+
+/// Memory taken inside single instructions meets the heap ceiling: the
+/// allocator reports it, and what one instruction asks for is admitted first.
+/// (`max` alone would pass 4 GB before the time limit.)
+#[test]
+fn heap_ceiling_stops_bulk_allocation() {
+    let scratch = Scratch::new("bulk");
+    for (name, source) in [
+        ("double", "let b = [0, 1, 2, 3]; for (;;) b = [...b, ...b];"),
+        ("push", "let b = [0, 1, 2, 3]; for (;;) b.push(...b);"),
+        ("keep", "const a = Array(1e6).fill(1), k = []; for (;;) k.push([...a]);"),
+        ("parse", "JSON.parse('[' + '[],'.repeat(8e6) + '0]');"),
+        ("amplify", "'a'.repeat(1e5).replace(/a/g, 'b'.repeat(1e5));"),
+    ] {
+        let path = scratch.write(&format!("{name}.js"), source);
+        let output = sandbox(&["--timeout-ms", "30000", "--max-heap-mb", "64", path_arg(&path)]);
+        assert!(!output.status.success(), "{name}: {output:?}");
+        assert!(stderr(&output).contains("memory budget"), "{name}: {}", stderr(&output));
+    }
+    let path = scratch.write(
+        "garbage.js",
+        "const a = Array(1e6).fill(1); let m = 0;\n\
+         for (let i = 0; i < 60; i++) m = Math.max(...a);\n\
+         console.log(m);",
+    );
+    let output = sandbox(&["--timeout-ms", "30000", "--max-heap-mb", "64", path_arg(&path)]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
+}
+
+/// Builtins calling builtins recurse on the engine's own stack, which is
+/// declared to it: running out is an error the script can catch.
+#[test]
+fn runaway_builtin_recursion_is_catchable() {
+    let scratch = Scratch::new("recursion");
+    let path = scratch.write(
+        "recursion.js",
+        "const shapes = [\n\
+           () => String({ toString: String.prototype.trim }),\n\
+           () => { const h = {}, p = new Proxy({}, h); Object.setPrototypeOf(h, p); return 'x' in p; },\n\
+           () => { let i = [1].values(); for (let k = 0; k < 1e5; k++) i = i.map(x => x); return i.next(); },\n\
+         ];\n\
+         for (const f of shapes) try { f(); console.log('ran'); } catch (e) { console.log(e instanceof RangeError); }",
+    );
+    let output = sandbox(&["--timeout-ms", "30000", path_arg(&path)]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout).replace("ran", "true");
+    assert_eq!(stdout.split_whitespace().collect::<Vec<_>>(), ["true"; 3]);
+}

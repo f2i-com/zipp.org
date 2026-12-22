@@ -321,6 +321,31 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Charge the step budget for `op` on operands of `a` and `b` bits: at
+    /// the size cap one product takes milliseconds and one quotient tens of
+    /// them, inside an instruction. A division is one pass over the divisor
+    /// for each limb of the quotient; a product grows about as fast as the
+    /// longer operand times the root of the shorter one. Operands of a few
+    /// thousand bits cost nothing (`charge_native_work`'s free amount).
+    pub(crate) fn charge_bigint_op(&mut self, op: BigOp, a: u64, b: u64) -> Result<(), Thrown> {
+        const LIMB_UNITS: u64 = 4;
+        let (a, b) = (a / 64 + 1, b / 64 + 1);
+        let limbs = match op {
+            BigOp::Mul | BigOp::Pow => a.max(b).saturating_mul(a.min(b).isqrt()),
+            BigOp::Div | BigOp::Mod => (a.saturating_sub(b) + 1).saturating_mul(b),
+            _ => a.max(b),
+        };
+        self.charge_native_work(limbs.saturating_mul(LIMB_UNITS))
+    }
+
+    /// Charge the step budget for writing a BigInt of `bits` in `radix`, or
+    /// reading one: quadratic, except that a power of two only regroups bits.
+    pub(crate) fn charge_bigint_text(&mut self, bits: u64, radix: u32) -> Result<(), Thrown> {
+        let limbs = bits / 64 + 1;
+        let passes = if radix.is_power_of_two() { 64 } else { limbs };
+        self.charge_native_work(limbs.saturating_mul(passes))
+    }
+
     /// Allocate a BigInt Value from a `BigVal` (canonical by construction).
     pub(crate) fn make_bigint_val(&mut self, v: BigVal) -> Value {
         match v {
@@ -377,13 +402,15 @@ impl<'p> Vm<'p> {
     #[cfg(not(feature = "meter-only"))]
     pub(crate) fn bigint_big_op(&mut self, op: BigOp, va: Value, vb: Value) -> Option<Value> {
         let max = self.max_bigint_bits();
-        let r = {
+        let (r, a, b) = {
             let (a, b) = (self.bigint_ref(va)?, self.bigint_ref(vb)?);
             if matches!((a, b), (BigRef::Small(_), BigRef::Small(_))) {
                 return None;
             }
-            big_ref_op(op, a, b, max)?
+            (big_ref_op(op, a, b, max)?, a.bits(), b.bits())
         };
+        // A budget this empties stops the script at its next instruction.
+        let _ = self.charge_bigint_op(op, a, b);
         Some(self.make_bigint_num(r))
     }
 
@@ -628,6 +655,7 @@ impl<'p> Vm<'p> {
             }
         }
         // Big path: exact num-bigint math, result re-canonicalized.
+        self.charge_bigint_op(op, a.bits(), b.bits())?;
         let (x, y) = (a.into_num(), b.into_num());
         let r = match op {
             BigOp::Add => x + y,
@@ -750,6 +778,9 @@ impl<'p> Vm<'p> {
         if a.bits().saturating_mul(e) > self.max_bigint_bits() {
             return Err(Thrown(BIGINT_SIZE_ERR.into()));
         }
+        // The squarings double in size, so the last one is most of the work.
+        let half = a.bits() * e / 2;
+        self.charge_bigint_op(BigOp::Pow, half, half)?;
         // bits(a) ≥ 2 here, so e ≤ MAX_BIGINT_BITS/2 < u32::MAX.
         Ok(self.make_bigint_num(a.into_num().pow(e as u32)))
     }

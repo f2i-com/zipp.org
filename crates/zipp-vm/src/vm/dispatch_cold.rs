@@ -95,7 +95,7 @@ impl<'p> Vm<'p> {
         args: u16,
     ) -> Result<Value, Thrown> {
         let av = self.get(base, args);
-        let elems = self.array_snapshot(av.heap_index());
+        let elems = self.spread_arguments(av.heap_index())?;
         let callee = self.get(base, callee);
         let this_v = self.get(base, this_v);
         let native_id = native::MATH_METHOD_BASE + op as u16;
@@ -1314,7 +1314,7 @@ impl<'p> Vm<'p> {
                     return Err(Thrown::join3("TypeError: super.", &*key, " is not a function"));
                 }
                 let args_v = self.get(base, args);
-                let arg_vec = self.array_snapshot(args_v.heap_index());
+                let arg_vec = self.spread_arguments(args_v.heap_index())?;
                 let r = self.call_value(m, this, &arg_vec)?;
                 self.set(base, dst, r);
                 ip += 1;
@@ -1341,7 +1341,7 @@ impl<'p> Vm<'p> {
                     return Err(Thrown::join3("TypeError: super[", &*ks, "] is not a function"));
                 }
                 let args_v = self.get(base, args);
-                let arg_vec = self.array_snapshot(args_v.heap_index());
+                let arg_vec = self.spread_arguments(args_v.heap_index())?;
                 let r = self.call_value(m, this, &arg_vec)?;
                 self.set(base, dst, r);
                 ip += 1;
@@ -1398,7 +1398,7 @@ impl<'p> Vm<'p> {
                 let k = self.get(base, key);
                 let kstr = self.display(k);
                 let args_v = self.get(base, args);
-                let arg_vec = self.array_snapshot(args_v.heap_index());
+                let arg_vec = self.spread_arguments(args_v.heap_index())?;
                 let result = match self.dispatch_builtin_method(recv, &kstr, &arg_vec)? {
                     Some(r) => r,
                     None => {
@@ -2022,7 +2022,7 @@ impl<'p> Vm<'p> {
                                 "InternalError: DirectEval ARGS_ARRAY operand is not an array",
                             ));
                         }
-                        self.array_snapshot(args_v.heap_index())
+                        self.spread_arguments(args_v.heap_index())?
                     } else {
                         self.copy_args_vec(base, arg_base, argc)
                     };
@@ -2082,8 +2082,11 @@ impl<'p> Vm<'p> {
                             "InternalError: DirectEval ARGS_ARRAY operand is not an array",
                         ));
                     }
-                    let spread_argv = self.array_snapshot(args_v.heap_index());
-                    spread_argv.first().copied().unwrap_or(Value::UNDEFINED)
+                    match self.heap.get(args_v.heap_index()) {
+                        HeapObj::Array(items) => items.first().copied().filter(|v| !v.is_hole()),
+                        _ => None,
+                    }
+                    .unwrap_or(Value::UNDEFINED)
                 } else if argc == 0 {
                     Value::UNDEFINED
                 } else {
@@ -3399,7 +3402,7 @@ impl<'p> Vm<'p> {
                 let key: &'p str =
                     &self.func(func_id as usize).string_constants[name as usize];
                 let args_v = self.get(base, args);
-                let arg_vec = self.array_snapshot(args_v.heap_index());
+                let arg_vec = self.spread_arguments(args_v.heap_index())?;
                 // Builtin (array/string/number) method, else a user method
                 // resolved off the receiver and called with `this = recv`.
                 let result = match self.dispatch_builtin_method(recv, key, &arg_vec)? {
@@ -3754,6 +3757,7 @@ impl<'p> Vm<'p> {
             Instr::DateParse { dst, src } => {
                 let s = self.get(base, src);
                 let str = self.to_js_string(s)?;
+                self.charge_native_work(str.len() as u64 / 8)?;
                 self.set(base, dst, Value::num(parse_date(&str)));
                 ip += 1;
             }
@@ -3841,7 +3845,7 @@ impl<'p> Vm<'p> {
             Instr::NewSpread { dst, callee, args } => {
                 let cv = self.get(base, callee);
                 let args_v = self.get(base, args);
-                let arg_vec = self.array_snapshot(args_v.heap_index());
+                let arg_vec = self.spread_arguments(args_v.heap_index())?;
                 self.sync_top_ip(ip);
                 let result = self.construct(cv, &arg_vec)?;
                 self.set(base, dst, result);
@@ -3907,7 +3911,7 @@ impl<'p> Vm<'p> {
                 if self.spread_call_frame(callee_v, Value::UNDEFINED, args_v, dst, ip + 1)? {
                     return Ok(ColdFlow::Frame);
                 }
-                let arg_vec = self.array_snapshot(args_v.heap_index());
+                let arg_vec = self.spread_arguments(args_v.heap_index())?;
                 let result = self.call_value(callee_v, Value::UNDEFINED, &arg_vec)?;
                 self.set(base, dst, result);
                 ip += 1;
@@ -3924,7 +3928,7 @@ impl<'p> Vm<'p> {
                 if self.spread_call_frame(callee_v, this_v, args_v, dst, ip + 1)? {
                     return Ok(ColdFlow::Frame);
                 }
-                let arg_vec = self.array_snapshot(args_v.heap_index());
+                let arg_vec = self.spread_arguments(args_v.heap_index())?;
                 let result = self.call_value(callee_v, this_v, &arg_vec)?;
                 self.set(base, dst, result);
                 ip += 1;
@@ -4960,7 +4964,7 @@ impl<'p> Vm<'p> {
             vm.pending_gen_callee = callee;
             let fp = vm.func(fid as usize);
             if !fp.is_generator {
-                Ok(vm.alloc_async(fid, closure, recv, argv))
+                vm.alloc_async(fid, closure, recv, argv)
             } else if fp.is_async {
                 vm.alloc_async_generator(fid, closure, recv, argv)
             } else {

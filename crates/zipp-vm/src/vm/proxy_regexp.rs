@@ -16,6 +16,8 @@ struct ReplaceBuffer {
     copied: Option<usize>,
     ascii: bool,
     has_dollar: bool,
+    /// `Heap::string_room` of an empty string.
+    limit: usize,
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
@@ -26,11 +28,12 @@ impl ReplaceBuffer {
             copied: None,
             ascii,
             has_dollar,
+            limit: heap.string_room(0),
         }
     }
 
     fn push(&mut self, part: &[u8], ascii: bool) -> bool {
-        if part.len() > MAX_STRING_BYTES.saturating_sub(self.bytes.len()) {
+        if !crate::heap::text_fits(&mut self.bytes, part.len(), self.limit) {
             return false;
         }
         if ascii {
@@ -96,8 +99,7 @@ impl ReplaceBuffer {
         } else if self.ascii && !self.has_dollar
             // At most one nonempty hit per byte. If the conservative bound
             // doesn't fit, keep checking the actual output size per match.
-            && subject.len().saturating_mul(1 + template.len().saturating_sub(width))
-                <= MAX_STRING_BYTES
+            && subject.len().saturating_mul(1 + template.len().saturating_sub(width)) <= self.limit
         {
             // Repeated short replacements can use a single word store instead
             // of a variable-size copy per hit. Only write the padding when it
@@ -223,15 +225,16 @@ impl ReplaceBuffer {
         self.push(&template[start..], self.ascii)
     }
 
-    fn finish(mut self, heap: &mut Heap, subject: u32) -> Result<Value, Thrown> {
+    /// The result string, `None` past the length limit.
+    fn finish(mut self, heap: &mut Heap, subject: u32) -> Option<Value> {
         let Some(last) = self.copied else {
             heap.return_byte_buf(self.bytes);
-            return Ok(Value::heap(subject));
+            return Some(Value::heap(subject));
         };
         let HeapObj::Str(s) = heap.get(subject) else { unreachable!() };
         if !self.push(&s.as_bytes()[last..], true) {
             heap.return_byte_buf(self.bytes);
-            return Err(Thrown::from_static("RangeError: Invalid string length"));
+            return None;
         }
         let out = self.bytes;
         if self.ascii && out.len() <= crate::heap::STR_INLINE_CAP {
@@ -241,7 +244,7 @@ impl ReplaceBuffer {
                 _ => heap.alloc_str_settled(crate::heap::JsStr::from_ascii_slice(&out)),
             };
             heap.return_byte_buf(out);
-            return Ok(Value::heap(idx));
+            return Some(Value::heap(idx));
         }
         heap.note_byte_buf_demand(out.capacity());
         let js = if self.ascii {
@@ -249,7 +252,7 @@ impl ReplaceBuffer {
         } else {
             crate::heap::JsStr::from_wtf8(out)
         };
-        Ok(Value::heap(heap.alloc_str_settled(js)))
+        Some(Value::heap(heap.alloc_str_settled(js)))
     }
 }
 
@@ -434,15 +437,43 @@ fn short_line_cuts(
 /// Match ranges for one ASCII scan. Most calls stay in the inline array.
 /// On overflow keep all ranges together so consumers need only one loop.
 #[cfg(not(feature = "safe-sandbox"))]
-#[derive(Default)]
 struct AsciiSpans {
     local: [(usize, usize); 32],
     len: usize,
     spill: Vec<(usize, usize)>,
+    /// The bytes `spill` may take: the heap ceiling, if there is one. A range
+    /// is sixteen for a match that may be one character of the subject.
+    most: usize,
+    /// More ranges were found than fit, and dropped: the scan is no answer.
+    over: bool,
+}
+
+/// Keep one more match of a scan, unless the list of them would have to grow
+/// past `most` bytes: the heap ceiling, which a scan cannot ask as it goes.
+#[cfg(not(feature = "safe-sandbox"))]
+#[inline]
+fn keep_match<T>(list: &mut Vec<T>, found: T, most: usize) -> bool {
+    if list.len() == list.capacity()
+        && list.len().saturating_mul(2 * std::mem::size_of::<T>()) > most
+    {
+        return false;
+    }
+    list.push(found);
+    true
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
 impl AsciiSpans {
+    fn new(most: usize) -> Self {
+        Self {
+            local: [(0, 0); 32],
+            len: 0,
+            spill: Vec::new(),
+            most,
+            over: false,
+        }
+    }
+
     #[inline]
     fn push(&mut self, start: usize, end: usize) {
         if self.len < self.local.len() {
@@ -452,9 +483,21 @@ impl AsciiSpans {
                 self.spill.reserve(self.len * 2);
                 self.spill.extend_from_slice(&self.local);
             }
+            if self.spill.len() == self.spill.capacity() && !self.grow() {
+                return;
+            }
             self.spill.push((start, end));
         }
         self.len += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) -> bool {
+        let more = self.spill.len();
+        self.over = more.saturating_mul(2 * std::mem::size_of::<(usize, usize)>()) > self.most
+            || self.spill.try_reserve_exact(more).is_err();
+        !self.over
     }
 
     #[inline]
@@ -2217,10 +2260,18 @@ impl<'p> Vm<'p> {
                 "TypeError: Cannot create proxy with a non-object as target or handler",
             ));
         }
+        let callable = self.is_callable(target);
+        // A revoked Proxy still has its [[Construct]], which only throws.
+        let constructor = match self.heap.get(target.heap_index()) {
+            HeapObj::Proxy { constructor, .. } => *constructor,
+            _ => self.is_constructor(target),
+        };
         Ok(Value::heap(self.heap.alloc(HeapObj::Proxy {
             target,
             handler,
             revoked: false,
+            callable,
+            constructor,
         })))
     }
 
@@ -2230,6 +2281,7 @@ impl<'p> Vm<'p> {
                 target,
                 handler,
                 revoked,
+                ..
             } => Some((*target, *handler, *revoked)),
             _ => None,
         }
@@ -2262,7 +2314,9 @@ impl<'p> Vm<'p> {
     ) -> Result<Option<Value>, Thrown> {
         // Where the memo says the handler keeps it (`trap_front_get`); else a
         // plain handler object's own (or inherited) data property, read
-        // where it lies (`plain_handler_trap`); anything else is the Get.
+        // where it lies (`plain_handler_trap`); anything else is the Get. A
+        // handler that is a proxy, or inherits from one, looks its own trap up
+        // the same way, so the Get is a recursion edge.
         let t = match self.trap_front_get(handler, name) {
             Some(t) => t.unwrap_or(Value::UNDEFINED),
             None => match self.plain_handler_trap(handler, name) {
@@ -2270,7 +2324,7 @@ impl<'p> Vm<'p> {
                     self.trap_front_fill(handler, name);
                     t
                 }
-                None => self.get_prop(handler, name)?,
+                None => self.with_native_recursion_guard(|vm| vm.get_prop(handler, name))?,
             },
         };
         if t.is_undefined() || t.is_null() {
@@ -3413,11 +3467,11 @@ impl<'p> Vm<'p> {
                     named_defined,
                     named_in_order: true,
                 });
-                let limit = MAX_STRING_BYTES.saturating_sub(accumulated.len());
+                let limit = self.heap.string_room(accumulated.len());
                 let mut expanded: Vec<u8> = Vec::new();
                 expand_replacement_pieces(&replace_tmpl, &src, &mut |piece| {
                     if piece.wtf8_len() > limit.saturating_sub(expanded.len()) {
-                        return Err(Thrown::from_static("RangeError: Invalid string length"));
+                        return Err(self.string_too_long());
                     }
                     #[cfg(feature = "safe-sandbox")]
                     {
@@ -3463,8 +3517,8 @@ impl<'p> Vm<'p> {
                 )?;
                 #[cfg(not(feature = "safe-sandbox"))]
                 {
-                    if replacement.len() > MAX_STRING_BYTES.saturating_sub(accumulated.len()) {
-                        return Err(Thrown::from_static("RangeError: Invalid string length"));
+                    if !self.heap.string_fits(&mut accumulated, replacement.len()) {
+                        return Err(self.string_too_long());
                     }
                     crate::heap::wtf8_push(&mut accumulated, &replacement);
                 }
@@ -3843,11 +3897,7 @@ impl<'p> Vm<'p> {
         if count <= crate::heap::ARR_POOL_MAX_CAP {
             return Ok(self.heap.take_arr_buf(count));
         }
-        let mut elems = Vec::new();
-        elems.try_reserve_exact(count).map_err(|_| {
-            Thrown::from_static("RangeError: RegExp match-result allocation failed")
-        })?;
-        Ok(elems)
+        self.bulk_vec(count)
     }
 
     /// One allocation and one statics update, whether a deterministic plan
@@ -3869,6 +3919,7 @@ impl<'p> Vm<'p> {
         let mut memo = MatchSliceMemo::new();
         for &(st, en) in spans {
             elems.push(self.ascii_slice_value_memo(idx, st..en, &mut memo));
+            self.instrument_drain_heap_check(elems.len())?;
         }
         self.regexp_record_statics_caps(input, idx, start, end, caps, units, true);
         Ok(Value::heap(self.heap.alloc_array_settled(elems)))
@@ -3905,8 +3956,11 @@ impl<'p> Vm<'p> {
                             Some((count, last, 1, last, std::slice::from_ref(b)))
                         }
                         Dispatch::AsciiPlan(plan) if is_ascii => {
-                            let mut found = AsciiSpans::default();
+                            let mut found = AsciiSpans::new(self.heap.ceiling());
                             if found.scan(plan, hay) {
+                                if found.over {
+                                    return Err(self.allocation_refused());
+                                }
                                 return self.regexp_ascii_matches(
                                     input, subj_units_fast, found.ranges(), &[],
                                 );
@@ -3985,7 +4039,7 @@ impl<'p> Vm<'p> {
                     _ => ascii_units,
                 };
                 self.ensure_regexp_ascii_twin_deferred(re, scan_len);
-                let mut found = AsciiSpans::default();
+                let mut found = AsciiSpans::new(self.heap.ceiling());
                 let mut cur_caps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
                 let mut last_caps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
                 if let (HeapObj::RegExp(r), HeapObj::Str(js)) = (self.heap.get(re), self.heap.get(s_idx)) {
@@ -4002,6 +4056,9 @@ impl<'p> Vm<'p> {
                         true
                     });
                 }
+                if found.over {
+                    return Err(self.allocation_refused());
+                }
                 let spans = found.ranges();
                 if is_ascii {
                     return self.regexp_ascii_matches(
@@ -4017,6 +4074,7 @@ impl<'p> Vm<'p> {
                     // Every matched span consists solely of pure ASCII bytes (< 0x80).
                     for &(st, en) in spans {
                         elems.push(self.known_ascii_slice_value(s_idx, st..en));
+                        self.instrument_drain_heap_check(elems.len())?;
                     }
                     let ustart = match self.heap.get(s_idx) {
                         HeapObj::Str(js) => utf16_len_of_utf8(&js.as_bytes()[..last_span.0]),
@@ -4048,6 +4106,8 @@ impl<'p> Vm<'p> {
         }
         let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
         let mut last: Option<regress::Match> = None;
+        let most = self.heap.ceiling();
+        let mut over = false;
         let u16s: Vec<u16> = if is_ascii {
             self.ensure_regexp_ascii_twin_deferred(re, ascii_units);
             let subj: &str = match self.heap.get(s_idx) {
@@ -4060,7 +4120,10 @@ impl<'p> Vm<'p> {
                     _ => &*r.regex,
                 };
                 for m in regex.find_from_ascii(subj, 0) {
-                    ranges.push(m.range());
+                    if !keep_match(&mut ranges, m.range(), most) {
+                        over = true;
+                        break;
+                    }
                     last = Some(m);
                 }
             }
@@ -4071,18 +4134,27 @@ impl<'p> Vm<'p> {
                 let regex = &r.core.regex;
                 if unicode {
                     for m in regex.find_from_utf16(&u16s, 0) {
-                        ranges.push(m.range());
+                        if !keep_match(&mut ranges, m.range(), most) {
+                            over = true;
+                            break;
+                        }
                         last = Some(m);
                     }
                 } else {
                     for m in regex.find_from_ucs2(&u16s, 0) {
-                        ranges.push(m.range());
+                        if !keep_match(&mut ranges, m.range(), most) {
+                            over = true;
+                            break;
+                        }
                         last = Some(m);
                     }
                 }
             }
             u16s
         };
+        if over {
+            return Err(self.allocation_refused());
+        }
         // The generic loop runs one more exec than it finds matches.
         self.preflight_native_iteration_work(ranges.len() as u64 + 1)?;
         let subj_units = if is_ascii { ascii_units } else { u16s.len() };
@@ -4104,6 +4176,7 @@ impl<'p> Vm<'p> {
                     } else {
                         self.units_value_memo(&u16s, r, &mut memo)
                     });
+                    self.instrument_drain_heap_check(elems.len())?;
                 }
                 let defer = subj_units <= u32::MAX as usize;
                 self.regexp_record_statics(
@@ -4189,7 +4262,7 @@ impl<'p> Vm<'p> {
         let HeapObj::Str(js) = self.heap.get(idx) else { unreachable!("flat split subject") };
         let bytes = js.as_bytes();
         let len = bytes.len();
-        let mut cuts = AsciiSpans::default();
+        let mut cuts = AsciiSpans::new(usize::MAX);
         let mut p = 0;
         while let Some((st, en)) = next_line_cut(bytes, p) {
             cuts.push(st, en);
@@ -4329,14 +4402,13 @@ impl<'p> Vm<'p> {
                     )));
                 }
             }
-            let mut cuts = AsciiSpans::default();
+            let mut cuts = AsciiSpans::new(self.heap.ceiling());
             let planned = cuts.split_plan(dispatch, js.as_bytes(), lim);
             let scanned = if let Some(hit_lim) = planned {
                 Some((hit_lim, cuts.len as u64, cuts.ranges().last().copied()))
             } else if ascii_units != 0 && ascii_units <= u32::MAX as usize {
                 // A plan can decline after producing tentative matches.
-                cuts.len = 0;
-                cuts.spill.clear();
+                cuts = AsciiSpans::new(self.heap.ceiling());
                 self.ensure_regexp_ascii_twin_deferred(re, ascii_units);
                 let mut p = 0;
                 let mut attempts = 0u64;
@@ -4369,23 +4441,23 @@ impl<'p> Vm<'p> {
             };
             if let Some((hit_lim, attempts, last)) = scanned {
                 self.preflight_native_iteration_work(attempts + 1)?;
+                if cuts.over {
+                    return Err(self.allocation_refused());
+                }
                 let spans = cuts.ranges();
                 let est = spans.len() + usize::from(!hit_lim);
                 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                 if est <= crate::heap::READY_ARRAY_CAP && crate::vm::split_single_ready_enabled() {
                     return Ok(Some(self.regexp_ready_split(input, ascii_units, spans, hit_lim, last)));
                 }
-                let mut a = if est <= crate::heap::ARR_POOL_MAX_CAP {
-                    self.heap.take_arr_buf(est)
-                } else {
-                    Vec::with_capacity(est.min(4096))
-                };
+                let mut a = self.regexp_match_buf(est)?;
                 if spans.is_empty() {
                     a.push(input);
                 } else {
                     let mut p = 0;
                     for &(st, en) in spans {
                         a.push(self.ascii_slice_value(s_idx, p..st));
+                        self.instrument_drain_heap_check(a.len())?;
                         p = en;
                     }
                     if !hit_lim {
@@ -4399,6 +4471,10 @@ impl<'p> Vm<'p> {
             }
         }
         let mut found: Vec<regress::Match> = Vec::new();
+        // The scan borrows the subject and the program: it stops, rather than
+        // raises, where its matches would pass the heap ceiling.
+        let most = self.heap.ceiling();
+        let mut over = false;
         let u16s: Vec<u16> = if is_ascii {
             self.ensure_regexp_ascii_twin_deferred(re, ascii_units);
             let subj: &str = match self.heap.get(s_idx) {
@@ -4413,7 +4489,10 @@ impl<'p> Vm<'p> {
                 if ascii_units == 0 {
                     found.extend(regex.match_at_ascii(subj, 0));
                 } else {
-                    found.extend(regex.find_from_ascii(subj, 0).take_while(|m| m.start() < ascii_units));
+                    over = regex
+                        .find_from_ascii(subj, 0)
+                        .take_while(|m| m.start() < ascii_units)
+                        .any(|m| !keep_match(&mut found, m, most));
                 }
             }
             Vec::new()
@@ -4422,14 +4501,23 @@ impl<'p> Vm<'p> {
             let size = u16s.len();
             if let HeapObj::RegExp(r) = self.heap.get(re) {
                 let regex = &r.core.regex;
-                if unicode {
-                    found.extend(regex.find_from_utf16(&u16s, 0).take_while(|m| m.start() < size));
+                over = if unicode {
+                    regex
+                        .find_from_utf16(&u16s, 0)
+                        .take_while(|m| m.start() < size)
+                        .any(|m| !keep_match(&mut found, m, most))
                 } else {
-                    found.extend(regex.find_from_ucs2(&u16s, 0).take_while(|m| m.start() < size));
-                }
+                    regex
+                        .find_from_ucs2(&u16s, 0)
+                        .take_while(|m| m.start() < size)
+                        .any(|m| !keep_match(&mut found, m, most))
+                };
             }
             u16s
         };
+        if over {
+            return Err(self.allocation_refused());
+        }
         let size = if is_ascii { ascii_units } else { u16s.len() };
         // One exec per match plus the failed one that ends the generic loop.
         self.preflight_native_iteration_work(found.len() as u64 + 1)?;
@@ -4445,11 +4533,7 @@ impl<'p> Vm<'p> {
         } else {
             (found.len().saturating_add(1)).min(lim as usize)
         };
-        let mut a: Vec<Value> = if est <= crate::heap::ARR_POOL_MAX_CAP {
-            self.heap.take_arr_buf(est)
-        } else {
-            Vec::with_capacity(est.min(4096))
-        };
+        let mut a: Vec<Value> = self.regexp_match_buf(est)?;
         // The last successful exec: the match the loop stopped at when `limit`
         // ends it, else the last one (every match from `q < size` is tried).
         let mut last = found.len().checked_sub(1);
@@ -4468,6 +4552,7 @@ impl<'p> Vm<'p> {
                 }
                 let piece = mk(self, p..q);
                 a.push(piece);
+                self.instrument_drain_heap_check(i + 1)?;
                 if a.len() as u64 == lim {
                     done = true;
                     last = Some(i);
@@ -8046,13 +8131,17 @@ impl<'p> Vm<'p> {
             if let Some(out) = self.regexp_string_iter_drain_ascii_fast(
                 it, it_idx, regexp, string, subj_units,
             ) {
-                return Some(Ok(out));
+                return Some(out);
             }
         }
         let root_base = self.host_result_roots.len();
         self.host_result_roots.push(it);
         let mut out: Vec<Value> = Vec::new();
         loop {
+            if let Err(e) = self.instrument_drain_heap_check(out.len() + 1) {
+                self.host_result_roots.truncate(root_base);
+                return Some(Err(e));
+            }
             let Some(step) = self.regexp_string_iter_step(it_idx) else {
                 break;
             };
@@ -8086,7 +8175,7 @@ impl<'p> Vm<'p> {
         regexp: u32,
         string: Value,
         subj_units: usize,
-    ) -> Option<Vec<Value>> {
+    ) -> Option<Result<Vec<Value>, Thrown>> {
         let li_v = match self.heap.get(regexp) {
             HeapObj::RegExp(re) if re.last_index.is_number() && !re.core.regex.has_named_groups() => {
                 re.last_index
@@ -8114,7 +8203,7 @@ impl<'p> Vm<'p> {
             if let Some(e) = self.regexp_string_iters.get_mut(&it_idx) {
                 e.done = true;
             }
-            return Some(Vec::new());
+            return Some(Ok(Vec::new()));
         }
         let s_idx = string.heap_index();
         self.ensure_regexp_ascii_twin(regexp);
@@ -8125,7 +8214,13 @@ impl<'p> Vm<'p> {
         let mut last_match: Option<(usize, usize, usize, [Option<std::ops::Range<usize>>; 8])> = None;
         let compact = match_variant_enabled();
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::RegexExec);
+        let mut drained = 0usize;
         loop {
+            drained += DRAIN_CHUNK_CAP;
+            if let Err(e) = self.instrument_drain_heap_check(drained) {
+                self.host_result_roots.truncate(root_base);
+                return Some(Err(e));
+            }
             let mut flat = std::mem::take(&mut self.matchall_flat_scratch);
             flat.clear();
             let mut ncaps: usize = 0;
@@ -8268,7 +8363,7 @@ impl<'p> Vm<'p> {
             e.done = true;
         }
         self.host_result_roots.truncate(root_base);
-        Some(out)
+        Some(Ok(out))
     }
 
     /// Zero-allocation match count for fused `[...str.matchAll(re)].length`.
@@ -10391,8 +10486,8 @@ impl<'p> Vm<'p> {
                 regex_append_wtf8(self, &mut out_reservation, &mut out, &bytes)?;
                 #[cfg(not(feature = "safe-sandbox"))]
                 {
-                    if bytes.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
-                        return Err(Thrown::from_static("RangeError: Invalid string length"));
+                    if !self.heap.string_fits(&mut out, bytes.len()) {
+                        return Err(self.string_too_long());
                     }
                     crate::heap::wtf8_push(&mut out, &bytes);
                 }
@@ -10405,14 +10500,14 @@ impl<'p> Vm<'p> {
                 let mut substitution_reservation = self
                     .instrument_reserve_regex_transient(0)
                     .map_err(|message| Thrown(message.into()))?;
-                let limit = MAX_STRING_BYTES.saturating_sub(out.len());
+                let limit = self.heap.string_room(out.len());
                 let mut rep: Vec<u8> = Vec::new();
                 let src = SubSource::Match(SubSubject::Units(&u16s), m);
                 expand_replacement_pieces(&repl_tmpl, &src, &mut |piece| {
                     // The template limit caps a `$1`-heavy expansion of a huge
                     // capture (staging/sm/String/replace-math.js).
                     if piece.wtf8_len() > limit.saturating_sub(rep.len()) {
-                        return Err(Thrown::from_static("RangeError: Invalid string length"));
+                        return Err(self.string_too_long());
                     }
                     #[cfg(feature = "safe-sandbox")]
                     {
@@ -10789,7 +10884,7 @@ impl<'p> Vm<'p> {
                     heap_buf = Some(v);
                 }
                 let out = heap_buf.as_mut().unwrap();
-                if gap > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                if !self.heap.string_fits(out, gap) {
                     ok = false;
                     break;
                 }
@@ -10798,7 +10893,7 @@ impl<'p> Vm<'p> {
                 }
                 if let HeapObj::Str(rj) = self.heap.get(rv_idx) {
                     let rb = rj.as_bytes();
-                    if rb.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                    if !self.heap.string_fits(out, rb.len()) {
                         ok = false;
                         break;
                     }
@@ -10824,7 +10919,7 @@ impl<'p> Vm<'p> {
         let last_base = flat.len() - stride;
         self.matchall_flat_scratch = flat;
         let result = if let Some(mut out) = heap_buf {
-            if tail_len > MAX_STRING_BYTES.saturating_sub(out.len()) {
+            if !self.heap.string_fits(&mut out, tail_len) {
                 self.heap.return_byte_buf(out);
                 return None;
             }
@@ -11165,7 +11260,7 @@ impl<'p> Vm<'p> {
                             }
                             let Some(last_span) = last else {
                                 self.heap.return_byte_buf(out.bytes);
-                                return Err(Thrown::from_static("RangeError: Invalid string length"));
+                                return Err(self.string_too_long());
                             };
                             if subj_len_hint <= u32::MAX as usize {
                                 self.regexp_record_statics_literal(
@@ -11177,7 +11272,9 @@ impl<'p> Vm<'p> {
                                     true,
                                 );
                             }
-                            return out.finish(&mut self.heap, s_idx);
+                            return out
+                .finish(&mut self.heap, s_idx)
+                .ok_or_else(|| self.string_too_long());
                         }
                         self.ensure_regexp_ascii_twin_deferred(re, subj_len_hint);
                         // Zero-allocation ASCII replacement fast path for 0..=8 captures
@@ -11239,7 +11336,7 @@ impl<'p> Vm<'p> {
                             }
                             if overflow {
                                 self.heap.return_byte_buf(out.bytes);
-                                return Err(Thrown::from_static("RangeError: Invalid string length"));
+                                return Err(self.string_too_long());
                             }
                             self.regexp_record_statics_caps(
                                 Value::heap(s_idx),
@@ -11250,7 +11347,9 @@ impl<'p> Vm<'p> {
                                 subj_len_hint,
                                 true,
                             );
-                            return out.finish(&mut self.heap, s_idx);
+                            return out
+                .finish(&mut self.heap, s_idx)
+                .ok_or_else(|| self.string_too_long());
                         }
                         // General regex path: pop an already-warm pooled byte buffer
                         // (zero allocs on no-match; returned to pool if unused) and run
@@ -11295,7 +11394,7 @@ impl<'p> Vm<'p> {
                         }
                         if overflow {
                             self.heap.return_byte_buf(out.bytes);
-                            return Err(Thrown::from_static("RangeError: Invalid string length"));
+                            return Err(self.string_too_long());
                         }
                         let Some(m) = last_match else {
                             self.heap.return_byte_buf(out.bytes);
@@ -11317,7 +11416,9 @@ impl<'p> Vm<'p> {
                             true,
                             &mk,
                         );
-                        return out.finish(&mut self.heap, s_idx);
+                        return out
+                .finish(&mut self.heap, s_idx)
+                .ok_or_else(|| self.string_too_long());
                     }
                 }
             } else if self.is_callable(repl) {
@@ -11472,7 +11573,7 @@ impl<'p> Vm<'p> {
                             out_ascii: &mut bool,
                         ) -> bool {
                             let gap = st.saturating_sub(last);
-                            if gap > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                            if !heap.string_fits(out, gap) {
                                 return false;
                             }
                             if let HeapObj::Str(sj) = heap.get(s_idx) {
@@ -11480,7 +11581,7 @@ impl<'p> Vm<'p> {
                             }
                             if let HeapObj::Str(rj) = heap.get(rv_idx) {
                                 let bytes = rj.as_bytes();
-                                if bytes.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                                if !heap.string_fits(out, bytes.len()) {
                                     return false;
                                 }
                                 if rj.is_ascii() {
@@ -11600,9 +11701,7 @@ impl<'p> Vm<'p> {
                                         &mut out,
                                         &mut out_ascii,
                                     ) {
-                                        err = Some(Thrown::from_static(
-                                            "RangeError: Invalid string length",
-                                        ));
+                                        err = Some(self.string_too_long());
                                         break;
                                     }
                                     last = en;
@@ -11638,9 +11737,7 @@ impl<'p> Vm<'p> {
                                             &mut out,
                                             &mut out_ascii,
                                         ) {
-                                            err = Some(Thrown::from_static(
-                                                "RangeError: Invalid string length",
-                                            ));
+                                            err = Some(self.string_too_long());
                                         } else {
                                             last = en;
                                         }
@@ -11728,9 +11825,7 @@ impl<'p> Vm<'p> {
                                         &mut out,
                                         &mut out_ascii,
                                     ) {
-                                        err = Some(Thrown::from_static(
-                                            "RangeError: Invalid string length",
-                                        ));
+                                        err = Some(self.string_too_long());
                                         break;
                                     }
                                     last = en;
@@ -11742,10 +11837,8 @@ impl<'p> Vm<'p> {
                         if err.is_none() {
                             if let HeapObj::Str(sj) = self.heap.get(s_idx) {
                                 let tail = &sj.as_bytes()[last..];
-                                if tail.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
-                                    err = Some(Thrown::from_static(
-                                        "RangeError: Invalid string length",
-                                    ));
+                                if !self.heap.string_fits(&mut out, tail.len()) {
+                                    err = Some(self.string_too_long());
                                 } else {
                                     out.extend_from_slice(tail);
                                 }
@@ -11810,10 +11903,8 @@ impl<'p> Vm<'p> {
                             }
                             if let HeapObj::Str(rj) = self.heap.get(rv_idx) {
                                 let bytes = rj.as_bytes();
-                                if bytes.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
-                                    err = Some(Thrown::from_static(
-                                        "RangeError: Invalid string length",
-                                    ));
+                                if !self.heap.string_fits(&mut out, bytes.len()) {
+                                    err = Some(self.string_too_long());
                                     break;
                                 }
                                 if rj.is_ascii() {
@@ -12013,8 +12104,8 @@ impl<'p> Vm<'p> {
                     }
                     if let HeapObj::Str(rj) = self.heap.get(rv_idx) {
                         let bytes = rj.as_bytes();
-                        if bytes.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
-                            err = Some(Thrown::from_static("RangeError: Invalid string length"));
+                        if !self.heap.string_fits(&mut out, bytes.len()) {
+                            err = Some(self.string_too_long());
                             break;
                         }
                         if rj.is_ascii() {
@@ -12184,8 +12275,8 @@ impl<'p> Vm<'p> {
                     }
                     out.extend_from_slice(&subject.as_bytes()[last..st]);
                     if !repl_tmpl.is_empty() {
-                        if repl_tmpl.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
-                            return Err(Thrown::from_static("RangeError: Invalid string length"));
+                        if !self.heap.string_fits(&mut out, repl_tmpl.len()) {
+                            return Err(self.string_too_long());
                         }
                         if repl_ascii {
                             out.extend_from_slice(&repl_tmpl);
@@ -12203,16 +12294,19 @@ impl<'p> Vm<'p> {
                         continue;
                     }
                     out.extend_from_slice(&subject.as_bytes()[last..st]);
-                    let limit = MAX_STRING_BYTES.saturating_sub(out.len());
+                    let limit = self.heap.string_room(out.len());
                     rep.clear();
                     let src = SubSource::Match(SubSubject::Ascii(subject), m);
-                    expand_replacement_pieces(&repl_tmpl, &src, &mut |piece| {
+                    let fits = expand_replacement_pieces(&repl_tmpl, &src, &mut |piece| {
                         if piece.wtf8_len() > limit.saturating_sub(rep.len()) {
-                            return Err(Thrown::from_static("RangeError: Invalid string length"));
+                            return Err(super::string_ops::invalid_string_length());
                         }
                         piece.append(&mut rep);
                         Ok(())
-                    })?;
+                    });
+                    if fits.is_err() {
+                        return Err(self.string_too_long());
+                    }
                     if repl_ascii {
                         out.extend_from_slice(&rep);
                     } else {
@@ -12412,8 +12506,8 @@ impl<'p> Vm<'p> {
                 regex_append_wtf8(self, &mut out_reservation, &mut out, &bytes)?;
                 #[cfg(not(feature = "safe-sandbox"))]
                 {
-                    if bytes.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
-                        return Err(Thrown::from_static("RangeError: Invalid string length"));
+                    if !self.heap.string_fits(&mut out, bytes.len()) {
+                        return Err(self.string_too_long());
                     }
                     crate::heap::wtf8_push(&mut out, &bytes);
                 }
@@ -12425,7 +12519,7 @@ impl<'p> Vm<'p> {
                 let mut substitution_reservation = self
                     .instrument_reserve_regex_transient(0)
                     .map_err(|message| Thrown(message.into()))?;
-                let limit = MAX_STRING_BYTES.saturating_sub(out.len());
+                let limit = self.heap.string_room(out.len());
                 let mut rep: Vec<u8> = Vec::new();
                 let src = SubSource::Match(SubSubject::Ascii(&subject), m);
                 expand_replacement_pieces(
@@ -12433,7 +12527,7 @@ impl<'p> Vm<'p> {
                     &src,
                     &mut |piece| {
                         if piece.wtf8_len() > limit.saturating_sub(rep.len()) {
-                            return Err(Thrown::from_static("RangeError: Invalid string length"));
+                            return Err(self.string_too_long());
                         }
                         #[cfg(feature = "safe-sandbox")]
                         {

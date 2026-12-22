@@ -78,6 +78,10 @@ fn signal_started(started: &Arc<(Mutex<bool>, Condvar)>) {
     cv.notify_all();
 }
 
+/// A worker agent's stack.
+#[cfg(not(feature = "wasm-single-agent"))]
+const AGENT_STACK_BYTES: usize = 32 << 20;
+
 /// A worker agent's thread main: compile `src` IN-THREAD (the oxc `Allocator`
 /// is per-thread and the thread owns its `Program`, so the Vm's `'p` borrow is
 /// this scope), run it with a fresh realm sharing only `shared`, then serve
@@ -157,10 +161,18 @@ impl<'p> Vm<'p> {
         let shared = self.agent_shared();
         let (tx, rx) = mpsc::channel();
         let started = Arc::new((Mutex::new(false), Condvar::new()));
-        shared.agents.lock().unwrap().push(AgentHandle { tx });
         let started2 = Arc::clone(&started);
         let shared2 = Arc::clone(&shared);
-        std::thread::spawn(move || agent_worker(src, shared2, rx, started2));
+        // The worker's stack is declared as the CLI's is: recursion through
+        // builtins must end in a RangeError there too, not off the stack.
+        std::thread::Builder::new()
+            .stack_size(AGENT_STACK_BYTES)
+            .spawn(move || {
+                crate::vm::set_native_stack_bytes(AGENT_STACK_BYTES);
+                agent_worker(src, shared2, rx, started2)
+            })
+            .map_err(|_| Thrown::from_static("RangeError: cannot start an agent thread"))?;
+        shared.agents.lock().unwrap().push(AgentHandle { tx });
         let (lock, cv) = &*started;
         let mut running = lock.lock().unwrap();
         while !*running {

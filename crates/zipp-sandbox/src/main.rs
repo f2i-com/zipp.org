@@ -10,18 +10,35 @@ use std::process::ExitCode;
 #[allow(dead_code)]
 mod sandbox;
 
+/// The engine's heap ceiling and collector hear of every large block as it is
+/// allocated, as they do in the `zipp` CLI and the WebAssembly modules.
+struct EngineReport;
+
+impl zipp_sandbox_alloc::Report for EngineReport {
+    #[inline]
+    fn note(old_size: usize, new_size: usize) {
+        zipp_vm::note_large_block(old_size, new_size);
+    }
+}
+
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: zipp_sandbox_alloc::Reporting<mimalloc::MiMalloc, EngineReport> =
+    zipp_sandbox_alloc::Reporting::new(mimalloc::MiMalloc);
+
+/// The engine thread's stack. Native builtins can re-enter the VM on the Rust
+/// stack, so it is large (and lazily committed), and declared to the engine,
+/// which stops recursion before its end.
+const ENGINE_STACK_BYTES: usize = 256 * 1024 * 1024;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = std::thread::Builder::new()
         .name("zipp-sandbox-engine".into())
-        // Native builtins can re-enter the VM on the Rust stack. Reserve a
-        // large, lazily committed stack so zipp-vm's explicit depth guards
-        // remain authoritative on platforms whose main thread is small.
-        .stack_size(256 * 1024 * 1024)
-        .spawn(move || dispatch(&args))
+        .stack_size(ENGINE_STACK_BYTES)
+        .spawn(move || {
+            zipp_vm::set_native_stack_bytes(ENGINE_STACK_BYTES);
+            dispatch(&args)
+        })
         .expect("spawn zipp-sandbox engine thread")
         .join()
         .expect("zipp-sandbox engine thread panicked");

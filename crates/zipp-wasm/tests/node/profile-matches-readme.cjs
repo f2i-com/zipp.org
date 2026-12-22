@@ -36,6 +36,11 @@ row("All runtime compilation (`eval`, `Function`, `ShadowRealm`, and host eval)"
 row("VM execution", limits.lifetimeSteps, limits.maxInstructionBudgetSteps);
 row("Payload-aware VM heap high-water", limits.approxHeapBytes);
 row("WebAssembly linear memory", limits.linkedMemoryMaxBytes);
+row("One materialized guest string", limits.guestStringBytes, limits.concatenatedStringUnits);
+row("One eager dense array/result", limits.denseArrayElements, limits.arrayLikeMapElements);
+row("One `ArrayBuffer`", limits.arrayBufferBytes);
+row("Builtins calling builtins", limits.builtinCallDepth);
+row("Guarded array-like/list-building native loops", limits.nativeIterations);
 row("Lifetime console output", limits.lifetimeOutputBytes);
 row("Synchronous host bridge", limits.syncBridgeKindBytes, limits.syncBridgeArgs, limits.syncBridgeBytes);
 row("Host value conversion", limits.hostValueNodes, limits.hostValueStringBytes, limits.hostValueWorkPerNode,

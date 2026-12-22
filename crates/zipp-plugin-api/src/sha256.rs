@@ -150,8 +150,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Compute lowercase hex SHA-256 of a file on disk using a 64 KiB streaming buffer.
 pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let mut f = std::fs::File::open(path)
+    let f = std::fs::File::open(path)
         .map_err(|e| format!("failed to open {} for SHA-256 verification: {e}", path.display()))?;
+    sha256_open_file_hex(&f, path)
+}
+
+/// [`sha256_file_hex`] of an open file, read from where it stands; `path`
+/// names it in errors.
+pub fn sha256_open_file_hex(mut f: &std::fs::File, path: &Path) -> Result<String, String> {
     #[cfg(feature = "accelerated-sha256")]
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();

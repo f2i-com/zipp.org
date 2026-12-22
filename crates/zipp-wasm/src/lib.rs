@@ -371,6 +371,23 @@ pub fn zipp_install_panic_hook() {
 pub fn zipp_start() {
     console_error_panic_hook::set_once();
     zipp_vm::install_clock(js_sys::Date::now, mono_now);
+    #[cfg(target_arch = "wasm32")]
+    zipp_vm::set_native_stack_bytes(stack_left());
+}
+
+/// What is left of the module's linked stack below the caller, which every VM
+/// made afterwards must stay above. A guest that ran past it wrote over the
+/// end of the linear memory and trapped, and since a trap does not restore the
+/// stack pointer, every other engine of the instance trapped from then on.
+#[cfg(target_arch = "wasm32")]
+fn stack_left() -> usize {
+    extern "C" {
+        /// The lowest address of the stack, defined by the linker.
+        static __stack_low: u8;
+    }
+    let here = 0u8;
+    let here = std::hint::black_box(&raw const here) as usize;
+    here.saturating_sub(&raw const __stack_low as usize)
 }
 
 /// `performance.now()` where the host has one, else the wall clock — coarser
@@ -4041,6 +4058,13 @@ pub fn zipp_profile() -> String {
             "\"maxInstructionBudgetSteps\":{max_budget},",
             "\"approxHeapBytes\":{heap},",
             "\"linkedMemoryMaxBytes\":{linked_memory},",
+            "\"guestStringBytes\":{guest_string},",
+            "\"concatenatedStringUnits\":{concatenated_string},",
+            "\"denseArrayElements\":{dense_array},",
+            "\"arrayLikeMapElements\":{array_like_map},",
+            "\"arrayBufferBytes\":{array_buffer},",
+            "\"nativeIterations\":{native_iterations},",
+            "\"builtinCallDepth\":{builtin_depth},",
             "\"lifetimeOutputBytes\":{output},",
             "\"syncBridgeKindBytes\":{bridge_kind},",
             "\"syncBridgeArgs\":{bridge_args},",
@@ -4079,6 +4103,13 @@ pub fn zipp_profile() -> String {
         max_budget = MAX_INSTRUCTION_BUDGET_STEPS,
         heap = MAX_APPROX_HEAP_BYTES,
         linked_memory = LINKED_MEMORY_MAX_BYTES,
+        guest_string = zipp_vm::safe_native_limits::MAX_STRING_BYTES,
+        concatenated_string = zipp_vm::safe_native_limits::MAX_STRING_UNITS,
+        dense_array = zipp_vm::safe_native_limits::MAX_MATERIALIZED_ARRAY_LEN,
+        array_like_map = zipp_vm::safe_native_limits::MAX_EAGER_ITER_RESULT,
+        array_buffer = zipp_vm::safe_native_limits::MAX_ARRAY_BUFFER_LEN,
+        native_iterations = zipp_vm::safe_native_limits::MAX_NATIVE_ITERATION_WORK,
+        builtin_depth = zipp_vm::safe_native_limits::MAX_BUILTIN_CALL_DEPTH,
         output = MAX_LIFETIME_OUTPUT_BYTES,
         bridge_kind = MAX_SYNC_BRIDGE_KIND_BYTES,
         bridge_args = MAX_SYNC_BRIDGE_ARGS,

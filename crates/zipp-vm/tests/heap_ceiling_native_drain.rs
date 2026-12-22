@@ -58,9 +58,21 @@ fn assert_drain_is_convicted_under_the_ceiling(body: &str) {
     );
 }
 
+/// The drain of an iterator into an array collects its results as it goes, so
+/// what stops this one is the cap on the elements, with next to nothing held.
 #[test]
-fn array_from_a_string_iterator_stops_at_the_ceiling() {
-    assert_drain_is_convicted_under_the_ceiling("held.push(Array.from('ab'.repeat(3000000)))");
+fn array_from_a_string_iterator_stops_at_the_cap() {
+    let mut state = embed::compile_script(
+        "let held = []\nfunction run() { held.push(Array.from('ab'.repeat(3000000))) }\n",
+    )
+    .expect("script compiles");
+    state.run_init().expect("script initializes");
+    state.set_limits(u64::MAX, None);
+    state.set_heap_limit(CEILING);
+    let run = slot(&state, "run");
+    let error = state.call_slot(run, &[]).expect_err("six million elements are past the cap");
+    assert!(error.contains("more values than the engine's limit"), "{error}");
+    assert!(state.heap_bytes() <= CEILING, "{} bytes", state.heap_bytes());
 }
 
 #[test]

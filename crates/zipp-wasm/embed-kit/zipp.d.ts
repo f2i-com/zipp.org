@@ -127,6 +127,7 @@ export interface ZippSandbox {
   usage(): Promise<Record<string, unknown>>;
   /** End it: a run or call waiting on host requests settles with a `closed` error, and every host request is aborted. */
   close(): Promise<void>;
+  /** Whether it is finished: closed, or stopped by a terminal failure. */
   readonly closed: boolean;
 }
 
@@ -136,7 +137,10 @@ export interface Zipp {
   readonly profile: { version: string; variant?: string; languages: string[]; source?: { sha: string | null }; limits?: Record<string, number> } & Record<string, unknown>;
   readonly module: WebAssembly.Module;
   readonly packages: readonly WebAssembly.Module[];
-  /** The module's wasm-bindgen bindings, initialized. */
+  /**
+   * The module's wasm-bindgen bindings, initialized. They and `Engine` are
+   * replaced, by those of a fresh instance, after a trap has ended this one.
+   */
   readonly bindings: typeof ZippEngine;
   readonly Engine: typeof ZippEngine.Engine;
   readonly languages: readonly string[];

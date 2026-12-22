@@ -374,6 +374,9 @@ fn search_range(len: i64, from: Option<i64>, reverse: bool) -> std::ops::Range<i
     }
 }
 
+/// Units of native work for each element an array's `join` spells.
+const JOIN_UNITS: u64 = 4;
+
 impl<'p> Vm<'p> {
     /// `find`/`findIndex`/`some`/`every` (`name`) on Array `idx` with
     /// predicate `cb`: its scan kernel over the elements while each result
@@ -943,6 +946,7 @@ impl<'p> Vm<'p> {
             return None;
         }
 
+        let _ = self.charge_native_work((len as u64).saturating_mul(JOIN_UNITS));
         const STACK_CAP: usize = 128;
         let mut stack = [0u8; STACK_CAP];
         let mut stack_len = 0usize;
@@ -1038,7 +1042,7 @@ impl<'p> Vm<'p> {
         let est = stack_len
             .saturating_add(avg.saturating_mul(len - k_spill))
             .max(256)
-            .min(super::MAX_STRING_BYTES);
+            .min(self.heap.string_room(0));
         if self.preflight_guest_string_size(est).is_err() {
             return None;
         }
@@ -1102,15 +1106,8 @@ impl<'p> Vm<'p> {
                                 ok = false;
                                 break;
                             };
-                        let Some(next_len) = out.len().checked_add(add_sep).and_then(|n| n.checked_add(elem.len())) else {
-                            ok = false;
-                            break;
-                        };
-                        if next_len > super::MAX_STRING_BYTES {
-                            ok = false;
-                            break;
-                        }
-                        if next_len > out.capacity() && out.try_reserve(next_len - out.len()).is_err() {
+                        // (The sum of two string lengths does not overflow.)
+                        if !crate::heap::text_fits(&mut out, add_sep + elem.len(), self.heap.string_room(0)) {
                             ok = false;
                             break;
                         }
@@ -1218,6 +1215,7 @@ impl<'p> Vm<'p> {
         // conditions an entry is settled under (`settle_arr_mirror_after_store`),
         // so it is settled here.
         if op == 0 && arr_mutate_direct_enabled() {
+            self.charge_array_move(idx);
             let value = match self.heap.get_mut(idx) {
                 HeapObj::Array(items) if !items.is_empty() => items.remove(0),
                 _ => Value::UNDEFINED,
@@ -1229,6 +1227,7 @@ impl<'p> Vm<'p> {
             return Some(value);
         }
         if op == 1 && arr_mutate_direct_enabled() {
+            self.charge_array_move(idx);
             // Nursery barrier (see `push`).
             for &a in args {
                 self.heap.write_barrier_val(idx, a);
@@ -1260,7 +1259,7 @@ impl<'p> Vm<'p> {
     /// potentially observable fromIndex coercion.
     #[cfg(any(not(feature = "meter-only"), all(feature = "jit", target_arch = "x86_64")))]
     #[inline]
-    pub(crate) fn array_search_dense(&self, idx: u32, name: &str, args: &[Value]) -> Option<Value> {
+    pub(crate) fn array_search_dense(&mut self, idx: u32, name: &str, args: &[Value]) -> Option<Value> {
         let HeapObj::Array(items) = self.heap.get(idx) else {
             return None;
         };
@@ -1297,22 +1296,31 @@ impl<'p> Vm<'p> {
         let start = bounds.start as usize;
         let slice = &items[start..bounds.end as usize];
         let target = args.first().copied().unwrap_or(Value::UNDEFINED);
-        Some(self.search_slice(slice, start, name, target))
+        let (found, read) = self.search_slice(slice, start, name, target);
+        // (A spent budget is terminal: the next instruction reports it.)
+        let _ = self.charge_native_work(read as u64);
+        Some(found)
     }
 
-    /// The caller has proved that each hole in this range is absent.
-    fn search_slice(&self, slice: &[Value], start: usize, name: &str, target: Value) -> Value {
+    /// The caller has proved that each hole in this range is absent. Returns
+    /// the answer and how many elements were read for it.
+    #[inline]
+    fn search_slice(&self, slice: &[Value], start: usize, name: &str, target: Value) -> (Value, usize) {
         if name == "includes" {
             // A hole reads as undefined. Other keys use SameValueZero,
-            // including NaN. For membership the position is immaterial.
-            return Value::bool(if target.is_undefined() {
-                slice.iter().any(|v| v.is_undefined() || v.is_hole())
+            // including NaN.
+            let pos = if target.is_undefined() {
+                slice.iter().position(|v| v.is_undefined() || v.is_hole())
             } else {
-                super::collections::svz_position(&self.heap, slice, target).is_some()
-            });
+                super::collections::svz_position(&self.heap, slice, target)
+            };
+            return (Value::bool(pos.is_some()), pos.unwrap_or(slice.len()));
         }
-        let pos = super::collections::strict_eq_position(&self.heap, slice, target, name == "lastIndexOf");
-        pos.map_or(Value::int(-1), |p| len_value(p + start))
+        let reverse = name == "lastIndexOf";
+        match super::collections::strict_eq_position(&self.heap, slice, target, reverse) {
+            Some(p) => (len_value(p + start), if reverse { slice.len() - p } else { p }),
+            None => (Value::int(-1), slice.len()),
+        }
     }
 
     /// `slice(start, end)` of the plain dense array `idx`, its positions
@@ -1347,13 +1355,21 @@ impl<'p> Vm<'p> {
         };
         let start = pos(args.first(), 0.0) as usize;
         let end = pos(args.get(1), len) as usize;
+        let count = items.len();
+        let slice_len = end.saturating_sub(start);
+        // (A refusal is terminal: the caller's own path reports it.)
+        if self.admit_bulk(slice_len, std::mem::size_of::<Value>()).is_err() {
+            return None;
+        }
         // Full slices can clone directly into a recycled array. A foreign
         // callee still needs alloc_array_current_realm to install its prototype.
         #[cfg(not(target_arch = "wasm32"))]
-        if start == 0 && end == items.len() && self.native_callee_realm.is_none() {
+        if start == 0 && end == count && self.native_callee_realm.is_none() {
             return self.heap.clone_dense_array_pooled(idx).map(Value::heap);
         }
-        let slice_len = end.saturating_sub(start);
+        let HeapObj::Array(items) = self.heap.get(idx) else {
+            return None;
+        };
         if slice_len > 0 && Value::any_hole(&items[start..end]) {
             return None;
         }
@@ -1407,6 +1423,9 @@ impl<'p> Vm<'p> {
             Some(&d) => int(d).clamp(0.0, (len - start) as f64) as usize,
         };
         let insert = args.get(2..).unwrap_or(&[]);
+        if self.admit_splice(idx, len - start - del, del, insert.len()).is_err() {
+            return None;
+        }
         for &v in insert {
             self.heap.write_barrier_val(idx, v);
         }
@@ -2626,10 +2645,18 @@ impl<'p> Vm<'p> {
         native: &Option<super::misc_methods::NativeCb>,
         win: usize,
     ) -> Result<(), Thrown> {
+        let before = *work;
         *work = work
             .checked_add(source_len)
             .ok_or_else(|| Thrown::from_static("RangeError: native builtin iteration limit exceeded"))?;
         self.preflight_native_iteration_work(*work)?;
+        // Charged at eight units an element, by the chunk of the whole walk:
+        // a small array visited a million times is no charge by itself.
+        const CHUNK: u64 = 1024;
+        let chunks = *work / CHUNK - before / CHUNK;
+        if chunks != 0 {
+            self.charge_native_work(chunks.saturating_mul(8 * CHUNK))?;
+        }
         // Hoisted out of the loop: `array_iter_get`'s per-element side-table
         // probe is the whole cost of a plain `[1,2,3].flat()`.
         let mut dense = self.flatten_dense(source);
@@ -2680,7 +2707,9 @@ impl<'p> Vm<'p> {
             // numeric array are never spreadable.
             if depth > 0 && v.is_heap() && self.value_is_array_throwing(v)? {
                 // A mapper-made nested array is only a Rust local while its
-                // own length/element Gets run.
+                // own length/element Gets run, and only for as long: an array
+                // nested many times over (`b = [b, b]`) left one root behind
+                // per visit, gigabytes of them.
                 let roots = self.host_result_roots.len();
                 self.push_host_root(v);
                 // A plain Array's `length` is an own non-configurable data
@@ -2706,7 +2735,9 @@ impl<'p> Vm<'p> {
                         "RangeError: array flattening nesting limit exceeded",
                     ));
                 }
-                self.flatten_into_array_at(out, v, n, depth - 1, None, next_depth, work, &None, win)?;
+                self.with_builtin_call_guard(|vm| {
+                    vm.flatten_into_array_at(out, v, n, depth - 1, None, next_depth, work, &None, win)
+                })?;
                 self.host_result_roots.truncate(roots);
                 // The nested walk's Gets can be Proxy traps or accessors.
                 dense = self.flatten_dense(source);
@@ -2846,7 +2877,7 @@ impl<'p> Vm<'p> {
             _ => return Ok(Vec::new()),
         };
         let this = Value::heap(idx);
-        let mut out = Vec::with_capacity(len);
+        let mut out = self.bulk_vec(len)?;
         for k in 0..len {
             out.push(self.array_iter_get(this, k)?.unwrap_or(Value::UNDEFINED));
         }
@@ -3200,12 +3231,14 @@ impl<'p> Vm<'p> {
                         if tail && includes && search.is_undefined() {
                             return Ok(Some(Value::bool(true)));
                         }
-                        return Ok(Some(self.search_slice(slice, start, name, search)));
+                        let (found, read) = self.search_slice(slice, start, name, search);
+                        self.charge_native_work(read as u64)?;
+                        return Ok(Some(found));
                     }
                 }
             }
         }
-        self.preflight_native_iteration_work((range.end - range.start) as u64)?;
+        self.admit_lookups((range.end - range.start) as u64)?;
         let idxv = |k: i64| Value::num(k as f64);
         while let Some(k) = if reverse { range.next_back() } else { range.next() } {
             // Only includes reads holes. HasProperty and Get may invoke
@@ -3355,7 +3388,7 @@ impl<'p> Vm<'p> {
             len
         };
         let mut count = (rel(e0) - from).min(len - to).max(0);
-        self.preflight_native_iteration_work(count as u64)?;
+        self.admit_lookups(count as u64)?;
         let mut dir = 1i64;
         if from < to && to < from + count {
             dir = -1;
@@ -3425,7 +3458,7 @@ impl<'p> Vm<'p> {
             len
         };
         let end = rel(e0);
-        self.preflight_native_iteration_work(end.saturating_sub(k) as u64)?;
+        self.admit_lookups(end.saturating_sub(k) as u64)?;
         while k < end {
             // Set(O, Pk, value, THROW) — the `true` matters: a non-writable
             // element or a non-extensible receiver must raise a TypeError, not
@@ -3516,7 +3549,7 @@ impl<'p> Vm<'p> {
                 }
             }
             "shift" => {
-                self.preflight_native_iteration_work(len.saturating_sub(1).max(0) as u64)?;
+                self.admit_lookups(len.saturating_sub(1).max(0) as u64)?;
                 if len == 0 {
                     self.al_set_len(this, 0)?;
                     Value::UNDEFINED
@@ -3540,7 +3573,7 @@ impl<'p> Vm<'p> {
             "unshift" => {
                 let argc = args.len() as i64;
                 if argc > 0 {
-                    self.preflight_native_iteration_work(len as u64)?;
+                    self.admit_lookups(len as u64)?;
                     if len + argc > MAX_SAFE {
                         return Err(Thrown::from_static("TypeError: Array length exceeds the maximum"));
                     }
@@ -3568,7 +3601,7 @@ impl<'p> Vm<'p> {
             }
             "reverse" => {
                 let middle = len / 2;
-                self.preflight_native_iteration_work(middle as u64)?;
+                self.admit_lookups(middle as u64)?;
                 let mut lower = 0;
                 while lower != middle {
                     let upper = len - lower - 1;
@@ -3630,7 +3663,7 @@ impl<'p> Vm<'p> {
                 let work = actual_delete.checked_add(shifted_tail).ok_or_else(|| {
                     Thrown::from_static("RangeError: native builtin iteration limit exceeded")
                 })?;
-                self.preflight_native_iteration_work(work as u64)?;
+                self.admit_lookups(work as u64)?;
                 // Step 9: ArraySpeciesCreate(O, actualDeleteCount) runs BEFORE any
                 // element read; the no-species ArrayCreate path rejects > 2^32-1
                 // immediately (a 2^32-length receiver must not loop 4e9 reads).
@@ -4549,7 +4582,7 @@ impl<'p> Vm<'p> {
                         {
                             return Err(Thrown::from_static("RangeError: Invalid string length"));
                         }
-                        vm.preflight_native_iteration_work(len)?;
+                        vm.admit_lookups(len)?;
                         let mut out: Vec<u8> = Vec::new();
                         for k in 0..len {
                             let v = vm.get_index(Value::heap(idx), Value::num(k as f64))?;
@@ -4610,7 +4643,7 @@ impl<'p> Vm<'p> {
                         };
                         (s, d)
                     };
-                    let insert: Vec<Value> = args.get(2..).unwrap_or(&[]).to_vec();
+                    let insert = self.copy_arguments(args.get(2..).unwrap_or(&[]))?;
                     let new_len = len - del + insert.len() as i64;
                     // Step 12: newLen > 2^53-1 is a TypeError; step 13 ArrayCreate
                     // rejects > 2^32-1 with a RangeError.
@@ -4670,7 +4703,7 @@ impl<'p> Vm<'p> {
                     if count > 4_294_967_295.0 {
                         return Err(Thrown::from_static("RangeError: Invalid array length"));
                     }
-                    self.preflight_native_iteration_work(count as u64)?;
+                    self.admit_lookups(count as u64)?;
                     let target = self.array_species_create(Value::heap(idx), count as u64)?;
                     // The source index `kf` reaches 2^53-1: it is read as a
                     // u64 (`kf as usize` saturated at 2^32-1 on a 32-bit host,
@@ -4908,6 +4941,9 @@ impl<'p> Vm<'p> {
                 for &a in args {
                     self.heap.write_barrier_val(idx, a);
                 }
+                if args.len() > 1 {
+                    self.reserve_array_store(idx, args.len())?;
+                }
                 let last = match self.heap.array_push_slice(idx, args) {
                     Some(n) => Value::int(n as i32),
                     None => Value::UNDEFINED,
@@ -4925,6 +4961,7 @@ impl<'p> Vm<'p> {
                 Ok(Some(value))
             }
             "shift" => {
+                self.charge_array_move(idx);
                 let value = match self.heap.get_mut(idx) {
                     HeapObj::Array(items) if !items.is_empty() => items.remove(0),
                     _ => Value::UNDEFINED,
@@ -4938,11 +4975,11 @@ impl<'p> Vm<'p> {
                 for &a in args {
                     self.heap.write_barrier_val(idx, a);
                 }
+                self.charge_array_move(idx);
+                self.admit_splice(idx, 0, 0, args.len())?;
                 // Prepend all args (preserving order) and return the new length.
                 let len = if let HeapObj::Array(items) = self.heap.get_mut(idx) {
-                    for (i, &v) in args.iter().enumerate() {
-                        items.insert(i, v);
-                    }
+                    items.splice(0..0, args.iter().copied());
                     items.len()
                 } else {
                     0
@@ -4970,6 +5007,7 @@ impl<'p> Vm<'p> {
                         HeapObj::Array(items) => items.len(),
                         _ => 0,
                     };
+                    vm.charge_native_work((len as u64).saturating_mul(JOIN_UNITS))?;
                     // The separator and every part are taken as EXACT strings:
                     // `['\uD83D', '\uDE00'].join('')` is the astral character
                     // they spell, and `s.split('').join('')` is `s` again. The
@@ -5220,6 +5258,7 @@ impl<'p> Vm<'p> {
                 Ok(Some(v))
             }
             "reverse" => {
+                self.charge_array_move(idx);
                 if let HeapObj::Array(items) = self.heap.get_mut(idx) {
                     items.reverse();
                 }
@@ -5396,6 +5435,7 @@ impl<'p> Vm<'p> {
                 };
                 let start = norm_index(s0.clamp(i32::MIN as i64, i32::MAX as i64) as i32, len);
                 let end = norm_index(e0.clamp(i32::MIN as i64, i32::MAX as i64) as i32, len);
+                self.charge_native_work((end - start).max(0) as u64)?;
                 // A `valueOf` may have shrunk or frozen the array: each index is
                 // then Set as the assignment would, up to the length read first.
                 if args.iter().skip(1).any(|&a| self.is_object_value(a)) {
@@ -5462,6 +5502,8 @@ impl<'p> Vm<'p> {
                 let slice: Vec<Value> = if start < end {
                     if clean {
                         let count = (end - start) as usize;
+                        self.charge_native_work(count as u64)?;
+                        self.admit_bulk(count, std::mem::size_of::<Value>())?;
                         let mut v = self.heap.take_arr_buf(count);
                         if let HeapObj::Array(items) = self.heap.get(idx) {
                             v.extend_from_slice(&items[start as usize..end as usize]);
@@ -5559,11 +5601,14 @@ impl<'p> Vm<'p> {
                     _ => false,
                 };
                 if fast {
-                    let mut snapshot = match self.heap.get(idx) {
-                        HeapObj::Array(items) => items.clone(),
-                        _ => Vec::new(),
+                    let n = match self.heap.get(idx) {
+                        HeapObj::Array(items) => items.len(),
+                        _ => 0,
                     };
-                    let n = snapshot.len();
+                    let mut snapshot = self.bulk_vec(n)?;
+                    if let HeapObj::Array(items) = self.heap.get(idx) {
+                        snapshot.extend_from_slice(items);
+                    }
                     self.sort_values_held(receiver, &mut snapshot, cmp)?;
                     // The comparator may have taken elements out of the array,
                     // and a collection since may have made it old.
@@ -5616,6 +5661,9 @@ impl<'p> Vm<'p> {
                             }
                         }
                         None => {
+                            // Every index is looked up here and again below, for
+                            // the trailing deletes: a length only names them.
+                            vm.admit_lookups((len as u64).saturating_mul(2))?;
                             for i in 0..len {
                                 // array_iter_get = ? HasProperty(O,i) ? ? Get(O,i) : skip.
                                 if let Some(v) = vm.array_iter_get(receiver, i)? {
@@ -5822,6 +5870,8 @@ impl<'p> Vm<'p> {
                     _ => 0,
                 };
                 let this = Value::heap(idx);
+                self.charge_native_work((len as u64).saturating_mul(8))?;
+                self.admit_bulk(len, std::mem::size_of::<Value>())?;
                 let mut out = if len > 0 {
                     self.heap.take_arr_buf(len)
                 } else {
@@ -5857,7 +5907,8 @@ impl<'p> Vm<'p> {
                     let d = self.to_integer_or_zero(args[1])?;
                     d.clamp(0, (len - start) as i64) as usize
                 };
-                let insert: Vec<Value> = args.get(2..).unwrap_or(&[]).to_vec();
+                let insert = self.copy_arguments(args.get(2..).unwrap_or(&[]))?;
+                self.admit_splice(idx, len - start - del, del, insert.len())?;
                 // Step 8: ArraySpeciesCreate(O, actualDeleteCount) precedes every
                 // element read and the mutation itself — a `constructor`/@@species
                 // getter, and the species constructor, must observe the array as it
@@ -5956,6 +6007,7 @@ impl<'p> Vm<'p> {
                 let value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let this = Value::heap(idx);
                 let mut out = if len > 0 {
+                    self.admit_bulk(len as usize, std::mem::size_of::<Value>())?;
                     self.heap.take_arr_buf(len as usize)
                 } else {
                     Vec::new()
@@ -6001,7 +6053,10 @@ impl<'p> Vm<'p> {
                     };
                     d.clamp(0, (len - start) as i64) as usize
                 };
-                let insert: Vec<Value> = args.get(2..).unwrap_or(&[]).to_vec();
+                let insert = self.copy_arguments(args.get(2..).unwrap_or(&[]))?;
+                if out.try_reserve_exact(insert.len().saturating_sub(del)).is_err() {
+                    return Err(self.allocation_refused());
+                }
                 out.splice(start..start + del, insert);
                 Ok(Some(self.alloc_array_current_realm(out)))
             }
@@ -6040,6 +6095,8 @@ impl<'p> Vm<'p> {
                 let end = norm_index(i32c(e0), len);
                 let count = (end - start).min(len - target).max(0);
                 if count > 0 {
+                    self.charge_native_work(count as u64)?;
+                    self.admit_bulk(len as usize, std::mem::size_of::<Value>())?;
                     // A coerced arg's valueOf may have resized the array between
                     // capturing `len` and here: guard targets against the CURRENT
                     // length, and a now-out-of-range SOURCE deletes its target
@@ -6098,9 +6155,37 @@ impl<'p> Vm<'p> {
     }
 
     /// SortIndexedProperties over the gathered values. The callers have
+    /// Charge a method that moves the whole dense store of `idx` in place, at
+    /// an eighth of a unit an element: it is one `memmove`, and a queue taken
+    /// from the front of an array does it for every element. (A spent budget
+    /// is terminal: the next instruction reports it.)
+    #[inline]
+    fn charge_array_move(&mut self, idx: u32) {
+        if let HeapObj::Array(items) = self.heap.get(idx) {
+            let _ = self.charge_native_work(items.len() as u64 / 8);
+        }
+    }
+
+    /// Admit a splice of `insert` elements for `del` in the dense array `idx`,
+    /// before `tail` more: the store's growth, the array of what was removed,
+    /// and the tail that moves (as in [`Self::charge_array_move`]).
+    fn admit_splice(&mut self, idx: u32, tail: usize, del: usize, insert: usize) -> Result<(), Thrown> {
+        let moved = if insert == del { 0 } else { tail };
+        self.charge_native_work(insert as u64 + moved as u64 / 8)?;
+        self.admit_bulk(del, std::mem::size_of::<Value>())?;
+        self.reserve_array_store(idx, insert.saturating_sub(del))
+    }
+
+    /// SortIndexedProperties over the gathered values. Both callers have
     /// validated the comparator. Undefined sorts last without a comparison.
     fn sort_values(&mut self, items: &mut Vec<Value>, cmp: Value) -> Result<(), Thrown> {
         let len = items.len();
+        // A comparator pays its own steps; the default order is compared here,
+        // about log2(len) times an element.
+        if cmp == Value::UNDEFINED {
+            let units = 16 * u64::from(usize::BITS - len.leading_zeros());
+            self.charge_native_work((len as u64).saturating_mul(units))?;
+        }
         items.retain(|&v| v != Value::UNDEFINED);
         // A lone defined value is never compared. Even ToString would be
         // observable for objects and would incorrectly throw for a Symbol.

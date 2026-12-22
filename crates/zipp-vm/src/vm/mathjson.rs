@@ -12,6 +12,14 @@ use crate::value::Value;
 /// message parsed, read and dropped.
 const JSON_PRETENURE_MIN_BYTES: usize = 16 * 1024;
 
+/// How much text `JSON.parse` reads between two looks at the heap ceiling:
+/// at most 100 KB or so of values, for the densest text there is.
+const JSON_POLL_BYTES: usize = 4096;
+
+/// Native work a byte of JSON is charged as: parsing or writing 8 bytes takes
+/// about as long as an interpreted instruction.
+const JSON_BYTE_WORK: u64 = 8;
+
 /// `ZIPP_NO_JSON_LEAF_FAST=1` restores the old JSON.stringify leaf emission:
 /// the `into_owned` copy per string leaf, the fresh `String` per number
 /// (`fmt_f64`), and the cloned-key + `pos()` re-lookup object walk. Kept so
@@ -112,6 +120,14 @@ struct JsonKeySnapshotBudget {
 #[derive(Clone, Copy)]
 struct JsonOutputError;
 
+thread_local! {
+    /// The most bytes the output now being written may take, as
+    /// `Heap::string_room` had it when `JSON.stringify` began: less than
+    /// MAX_STRING_BYTES under a lower heap ceiling. Read only where the buffer
+    /// grows, and kept here because the walk that writes it borrows the heap.
+    static JSON_OUTPUT_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_STRING_BYTES) };
+}
+
 #[inline]
 fn json_reserve_bounded(out: &mut String, additional: usize) -> Result<(), JsonOutputError> {
     let target = out
@@ -124,8 +140,12 @@ fn json_reserve_bounded(out: &mut String, additional: usize) -> Result<(), JsonO
         // fallible reservation into quadratic copying. The requested capacity
         // is itself capped; `try_reserve_exact` prevents `String::push` from
         // taking an infallible allocation path.
-        let doubled = out.capacity().checked_mul(2).unwrap_or(MAX_STRING_BYTES);
-        let desired = target.max(doubled.max(16)).min(MAX_STRING_BYTES);
+        let limit = JSON_OUTPUT_LIMIT.get();
+        if target > limit {
+            return Err(JsonOutputError);
+        }
+        let doubled = out.capacity().checked_mul(2).unwrap_or(limit);
+        let desired = target.max(doubled.max(16)).min(limit);
         // `try_reserve_exact` takes bytes beyond the current *length*, not
         // beyond the current capacity. Passing `target - capacity` can be a
         // no-op and leave the following push free to invoke an infallible,
@@ -816,6 +836,7 @@ impl<'p> Vm<'p> {
         {
             return None;
         }
+        JSON_OUTPUT_LIMIT.set(self.heap.string_room(0));
         let no_own_tojson = |vm: &Self, idx: u32| match vm.heap.get(idx) {
             HeapObj::Object(map) => map.pos("toJSON").is_none(),
             _ => vm
@@ -1329,6 +1350,9 @@ impl<'p> Vm<'p> {
                 let nums: &mut [f64] = if args.len() <= small.len() {
                     &mut small[..args.len()]
                 } else {
+                    if large.try_reserve_exact(args.len()).is_err() {
+                        return Err(self.allocation_refused());
+                    }
                     large.resize(args.len(), 0.0);
                     &mut large
                 };
@@ -1449,6 +1473,8 @@ impl<'p> Vm<'p> {
     /// markers [`Self::json_indent`] put into a gap. Without a marker in the
     /// gap the output is already exact and is allocated as it stands.
     pub(crate) fn json_stringify_result(&mut self, out: String, indent: &str) -> Value {
+        // (A spent budget is terminal: the next instruction reports it.)
+        let _ = self.charge_native_work((out.len() as u64).saturating_mul(JSON_BYTE_WORK));
         if !indent.contains('\u{1}') {
             return self.alloc_str(out);
         }
@@ -1618,6 +1644,7 @@ impl<'p> Vm<'p> {
         replacer: Value,
         allowlist: Option<&[String]>,
     ) -> Result<Option<String>, Thrown> {
+        JSON_OUTPUT_LIMIT.set(self.heap.string_room(0));
         let mut out = String::new();
         let snapshot_budget = JsonKeySnapshotBudget::default();
         if let Some(list) = allowlist {
@@ -2440,6 +2467,7 @@ impl<'p> Vm<'p> {
     /// flushed as UTF-8 slices). Allocates heap objects/arrays/strings.
     pub(crate) fn json_parse(&mut self, src: &[u8]) -> Result<Value, Thrown> {
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::JsonParse);
+        self.json_begin_parse(src)?;
         // W9 static pretenure (docs/archive/NURSERY_DESIGN.md §4): the parsed tree is the
         // measured pretenure case (B119's oracle: json-large's 48% old-trace
         // share with ~zero old→young stores), so the whole builder allocates
@@ -2464,6 +2492,35 @@ impl<'p> Vm<'p> {
         r
     }
 
+    /// Charge the parse of `src` to the step budget, and have it look at the
+    /// heap ceiling as it goes: the whole tree is built inside one
+    /// instruction.
+    fn json_begin_parse(&mut self, src: &[u8]) -> Result<(), Thrown> {
+        self.json_poll_at = usize::MAX;
+        #[cfg(feature = "instrument")]
+        if self.instr_rec.is_some() {
+            self.json_poll_at = JSON_POLL_BYTES;
+        }
+        self.charge_native_work((src.len() as u64).saturating_mul(JSON_BYTE_WORK))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn json_parse_poll(&mut self, at: usize) -> Result<(), Thrown> {
+        self.json_poll_at = at + JSON_POLL_BYTES;
+        self.instrument_drain_heap_check(0)
+    }
+
+    /// Admit the doubling of a parsed array's elements, `size` bytes each: the
+    /// Vec is not on the heap yet, so the poll above does not see it.
+    #[inline(always)]
+    fn json_admit_growth<T>(&mut self, items: &Vec<T>) -> Result<(), Thrown> {
+        if items.len() == items.capacity() && items.len() >= 8192 {
+            self.admit_bulk(items.len() * 2, std::mem::size_of::<T>())?;
+        }
+        Ok(())
+    }
+
     fn json_parse_scoped(&mut self, src: &[u8]) -> Result<Value, Thrown> {
         #[cfg(not(feature = "wasm-lite"))]
         self.json_key_plans.begin_parse();
@@ -2485,6 +2542,9 @@ impl<'p> Vm<'p> {
         i: &mut usize,
         depth: usize,
     ) -> Result<Value, Thrown> {
+        if *i >= self.json_poll_at {
+            self.json_parse_poll(*i)?;
+        }
         let b = src;
         match b.get(*i).copied() {
             Some(b'{') => self.json_parse_object(src, i, depth),
@@ -2551,6 +2611,7 @@ impl<'p> Vm<'p> {
         }
         loop {
             let v = self.json_parse_value(src, i, depth + 1)?;
+            self.json_admit_growth(&items)?;
             items.push(v);
             json_skip_ws(b, i);
             match b.get(*i) {
@@ -2979,6 +3040,7 @@ impl<'p> Vm<'p> {
         src: &'s [u8],
     ) -> Result<(Value, JsonSrc<'s>), Thrown> {
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::JsonParse);
+        self.json_begin_parse(src)?;
         // W9 static pretenure — same scope as `json_parse`; the reviver runs
         // later, outside this call, so its results stay young.
         let pretenure = src.len() >= JSON_PRETENURE_MIN_BYTES;
@@ -3015,6 +3077,9 @@ impl<'p> Vm<'p> {
         i: &mut usize,
         depth: usize,
     ) -> Result<(Value, JsonSrc<'s>), Thrown> {
+        if *i >= self.json_poll_at {
+            self.json_parse_poll(*i)?;
+        }
         let b = src;
         match b.get(*i).copied() {
             Some(b'{') => self.json_parse_object_src(src, i, depth),
@@ -3044,7 +3109,9 @@ impl<'p> Vm<'p> {
             loop {
                 json_skip_ws(b, i);
                 let (v, s) = self.json_parse_value_src(src, i, depth + 1)?;
+                self.json_admit_growth(&items)?;
                 items.push(v);
+                self.json_admit_growth(&srcs)?;
                 srcs.push(s);
                 json_skip_ws(b, i);
                 match b.get(*i) {

@@ -136,3 +136,5 @@ Native plugins are **trusted native code**. They are NOT sandboxed guest applica
 - `zipp sandbox` and `zipp js --sandbox` unconditionally enforce `ZIPP_NO_PLUGINS=1` and never call `LoadLibraryW`/`dlopen`.
 - Auto-discovery from the current working directory (`./plugins`) and raw executable directory (`<exe_dir>`) is **disabled by default** to prevent CWD DLL hijacking.
 - Production and multi-tenant hosts should run with `--no-plugins` (for pure JS) or `--strict-plugins` paired with an explicit `--allow-plugins=<ids>` allowlist and a verified `plugins.sha256` SHA-256 manifest (`zipp plugin manifest`).
+- `--allow-plugins=` and `ZIPP_ALLOW_PLUGINS=""` are lists with nothing on them: no plugin loads. Leave the variable unset for no restriction.
+- The library is held open while it is verified and mapped. On Windows it cannot be written, replaced or deleted meanwhile; on Linux it is mapped through the open descriptor, so a file put in its place is not the one that runs. Its owner can still write into the file itself on Linux: keep plugin directories writable only by accounts you trust.

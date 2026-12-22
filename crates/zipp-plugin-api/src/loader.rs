@@ -89,14 +89,15 @@ impl PluginPolicy {
     /// - `ZIPP_NO_PLUGINS=1` -> `disabled = true`
     /// - `ZIPP_PLUGIN_STRICT=1` -> `strict = true`, `require_manifest = true`,
     ///   `allow_env_dirs = false`, `allow_user_home = false`, `allow_cwd = false`
-    /// - `ZIPP_ALLOW_PLUGINS=id1,id2` -> explicit allowlist
+    /// - `ZIPP_ALLOW_PLUGINS=id1,id2` -> explicit allowlist (an empty one allows nothing)
     pub fn from_env() -> Self {
         let disabled = env_truthy("ZIPP_NO_PLUGINS");
         let strict = env_truthy("ZIPP_PLUGIN_STRICT");
-        let allowlist = std::env::var("ZIPP_ALLOW_PLUGINS")
-            .ok()
-            .map(|csv| parse_allowlist_csv(&csv))
-            .filter(|v| !v.is_empty());
+        // Set but empty (or `,`) is a list with nothing on it, as
+        // `--allow-plugins=` is: no plugin may load. Only an unset variable
+        // leaves plugins unrestricted.
+        let allowlist = std::env::var_os("ZIPP_ALLOW_PLUGINS")
+            .map(|csv| parse_allowlist_csv(&csv.to_string_lossy()));
         Self {
             disabled,
             strict,
@@ -277,7 +278,108 @@ fn canonical_stem_for_alias(name: &str) -> Option<&'static str> {
 /// Verify `path` against `<parent>/plugins.sha256` (if present, or mandatory when `require_manifest`).
 /// Returns the computed lowercase hex SHA-256 digest of `path`.
 pub fn verify_plugin_integrity(path: &Path, require_manifest: bool) -> Result<String, String> {
-    let digest = sha256::sha256_file_hex(path)?;
+    HeldFile::open(path)?.verify(require_manifest)
+}
+
+/// A plugin library held open from its integrity check until the operating
+/// system has mapped it, so that what is loaded is what was hashed.
+///
+/// On Windows the handle denies writing, deleting and renaming, to the file
+/// and to the directories above it, and the library is loaded by the name the
+/// system gives for the handle. On Linux it is loaded through the descriptor,
+/// so a file put in its place is not the one that runs; the owner of the file
+/// can still write into it, as they can after it is mapped. Other systems have
+/// no such name and load the absolute path.
+struct HeldFile {
+    file: std::fs::File,
+    /// Absolute, as the caller's path resolved when this was made: a relative
+    /// one means another file to `LoadLibraryW`, which starts at the
+    /// executable's directory.
+    path: PathBuf,
+}
+
+impl HeldFile {
+    fn open(path: &Path) -> Result<Self, String> {
+        let path = std::path::absolute(path)
+            .map_err(|e| format!("invalid plugin path {}: {e}", path.display()))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            options.share_mode(FILE_SHARE_READ);
+        }
+        let file = options.open(&path).map_err(|e| {
+            format!("failed to open {} for SHA-256 verification: {e}", path.display())
+        })?;
+        Ok(Self { file, path })
+    }
+
+    /// Check the file against the manifest beside it. Returns its digest.
+    fn verify(&self, require_manifest: bool) -> Result<String, String> {
+        let digest = sha256::sha256_open_file_hex(&self.file, &self.path)?;
+        check_manifest(&self.path, digest, require_manifest)
+    }
+
+    /// The name to load this very file by, whatever its path leads to by now.
+    #[cfg(windows)]
+    fn load_path(&self) -> Result<PathBuf, String> {
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFinalPathNameByHandleW(
+                hFile: *mut c_void,
+                lpszFilePath: *mut u16,
+                cchFilePath: u32,
+                dwFlags: u32,
+            ) -> u32;
+        }
+        let handle = self.file.as_raw_handle().cast::<c_void>();
+        let mut buf = vec![0u16; 512];
+        loop {
+            // SAFETY: the handle is open, and `buf` has the length passed.
+            let n = unsafe {
+                GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
+            } as usize;
+            if n == 0 {
+                // A file system without final names (some network and RAM
+                // drives). The open handle still pins the file.
+                return Ok(self.path.clone());
+            }
+            if n < buf.len() {
+                buf.truncate(n);
+                break;
+            }
+            buf.resize(n + 1, 0);
+        }
+        // `\\?\C:\dir\x.dll` as a module's name would reach plugins that ask
+        // for their own path, so a short drive path drops the prefix.
+        let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+        let short = buf.len() < 260
+            && buf.starts_with(&prefix)
+            && buf.get(prefix.len() + 1) == Some(&u16::from(b':'));
+        let name = if short { &buf[prefix.len()..] } else { &buf[..] };
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(name)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_path(&self) -> Result<PathBuf, String> {
+        use std::os::fd::AsRawFd;
+        let name = PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
+        // No /proc in some containers.
+        Ok(if name.exists() { name } else { self.path.clone() })
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn load_path(&self) -> Result<PathBuf, String> {
+        Ok(self.path.clone())
+    }
+}
+
+/// Check `digest`, of the file at `path`, against the manifest beside it.
+fn check_manifest(path: &Path, digest: String, require_manifest: bool) -> Result<String, String> {
     let Some(dir) = path.parent() else {
         if require_manifest {
             return Err(format!(
@@ -357,6 +459,10 @@ pub struct LoadedPlugin {
     file_size: u64,
     sha256: String,
     pinned: AtomicBool,
+    /// The file the library was mapped from. Kept open where its descriptor
+    /// number is the name it was loaded by: the dynamic linker answers a name
+    /// it knows with the library it has, so the number must not be reused.
+    _file: Option<std::fs::File>,
 }
 
 unsafe impl Send for LoadedPlugin {}
@@ -386,10 +492,15 @@ impl LoadedPlugin {
             ));
         }
         // Verify SHA-256 BEFORE mapping/executing DllMain or ELF constructors!
-        let digest = verify_plugin_integrity(path, policy.require_manifest)?;
+        let held = HeldFile::open(path)?;
+        let digest = held.verify(policy.require_manifest)?;
 
-        let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let handle = unsafe { os_dlopen(path)? };
+        let file_size = held.file.metadata().map(|m| m.len()).unwrap_or(0);
+        let load_path = held.load_path()?;
+        let handle = unsafe { os_dlopen(&load_path, path, policy.strict)? };
+        let by_descriptor = cfg!(target_os = "linux") && load_path != held.path;
+        let HeldFile { file, path: full_path } = held;
+        let file = by_descriptor.then_some(file);
         let sym = unsafe { os_dlsym(handle, ZIPP_PLUGIN_ENTRY_SYMBOL) };
         let Some(sym_ptr) = sym else {
             unsafe { os_dlclose(handle) };
@@ -426,10 +537,11 @@ impl LoadedPlugin {
         let loaded = Self {
             handle,
             descriptor: desc,
-            path: path.to_path_buf(),
+            path: full_path,
             file_size,
             sha256: digest,
             pinned: AtomicBool::new(false),
+            _file: file,
         };
         let names = loaded.names();
         if !policy.is_plugin_allowed(loaded.id(), &names, path) {
@@ -800,25 +912,36 @@ fn _unused_manifest_map(_: HashMap<String, String>) {}
 
 // ---- Platform OS dynamic library bindings (zero external dependencies) ----
 
+/// Map the library at `path`, an absolute one; `shown` names it in errors.
+/// Under a strict policy the libraries it needs in turn come from its own
+/// directory, the executable's or the system's, never from the current
+/// directory or `PATH`.
 #[cfg(windows)]
-unsafe fn os_dlopen(path: &Path) -> Result<*mut c_void, String> {
+unsafe fn os_dlopen(path: &Path, shown: &Path, strict: bool) -> Result<*mut c_void, String> {
     use std::os::windows::ffi::OsStrExt;
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(lpLibFileName: *const u16, hFile: *mut c_void, dwFlags: u32) -> *mut c_void;
         fn GetLastError() -> u32;
     }
+    let flags = if strict {
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    } else {
+        0
+    };
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+    let h = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
     if h.is_null() {
         let err = unsafe { GetLastError() };
         Err(format!(
             "LoadLibraryW failed for {} (Win32 error {err})",
-            path.display()
+            shown.display()
         ))
     } else {
         Ok(h)
@@ -851,7 +974,7 @@ unsafe fn os_dlclose(handle: *mut c_void) {
 }
 
 #[cfg(unix)]
-unsafe fn os_dlopen(path: &Path) -> Result<*mut c_void, String> {
+unsafe fn os_dlopen(path: &Path, shown: &Path, _strict: bool) -> Result<*mut c_void, String> {
     use std::ffi::{c_char, c_int, CString};
     use std::os::unix::ffi::OsStrExt;
     extern "C" {
@@ -871,7 +994,7 @@ unsafe fn os_dlopen(path: &Path) -> Result<*mut c_void, String> {
                 std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
             }
         };
-        Err(format!("dlopen failed for {}: {err}", path.display()))
+        Err(format!("dlopen failed for {}: {err}", shown.display()))
     } else {
         Ok(h)
     }
@@ -965,6 +1088,35 @@ mod tests {
         let err = verify_plugin_integrity(&plugin_file, false).unwrap_err();
         assert!(err.contains("SHA-256 mismatch"), "unexpected err: {err}");
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The file that was hashed cannot become another one before it is mapped.
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn a_verified_file_stays_the_one_that_loads() {
+        let tmp = std::env::temp_dir().join(format!("zipp_plugin_held_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let plugin = tmp.join(format!("zipp_lang_fake.{PLUGIN_EXT}"));
+        let other = tmp.join("other.bin");
+        std::fs::write(&plugin, b"trusted").unwrap();
+        std::fs::write(&other, b"swapped").unwrap();
+        let held = HeldFile::open(&plugin).unwrap();
+        let replaced = std::fs::rename(&other, &plugin);
+        if cfg!(windows) {
+            assert!(replaced.is_err(), "the held file was replaced");
+            assert!(std::fs::write(&plugin, b"swapped").is_err(), "the held file was written");
+            assert!(std::fs::remove_file(&plugin).is_err(), "the held file was deleted");
+            assert!(
+                std::fs::rename(&tmp, tmp.with_extension("moved")).is_err(),
+                "the held file's directory was moved"
+            );
+        } else {
+            replaced.unwrap();
+        }
+        assert_eq!(std::fs::read(held.load_path().unwrap()).unwrap(), b"trusted");
+        drop(held);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -458,7 +458,7 @@ impl<'p> Vm<'p> {
         let n = args.len().min(param_count);
         regs[1..1 + n].copy_from_slice(&args[..n]);
         if let Some(rr) = rest_reg {
-            let extra: Vec<Value> = args.get(param_count..).unwrap_or(&[]).to_vec();
+            let extra = self.rest_elements(args, param_count)?;
             regs[rr as usize] = Value::heap(self.heap.alloc(HeapObj::Array(extra)));
         }
         // `arguments` (a generator that references it) — the spec-shaped object,
@@ -473,7 +473,8 @@ impl<'p> Vm<'p> {
         if let Some(areg) = arguments_reg {
             let mapinfo =
                 (!is_strict && simple).then(|| (self.frames.len(), new_base, param_count));
-            let arr = self.build_arguments_object(args.to_vec(), gen_callee, is_strict, mapinfo);
+            let list = self.copy_arguments(args)?;
+            let arr = self.build_arguments_object(list, gen_callee, is_strict, mapinfo);
             regs[areg as usize] = arr;
             if mapinfo.is_some() {
                 args_obj = arr.heap_index();
@@ -2383,7 +2384,7 @@ impl<'p> Vm<'p> {
         closure: u32,
         this: Value,
         args: &[Value],
-    ) -> Value {
+    ) -> Result<Value, Thrown> {
         let gen_callee = std::mem::replace(&mut self.pending_gen_callee, Value::UNDEFINED);
         // An async arrow captures `this` lexically (call sites pass UNDEFINED/recv).
         let this = self.rebind_arrow_this(func_id, closure, this);
@@ -2414,7 +2415,7 @@ impl<'p> Vm<'p> {
         let n = args.len().min(param_count);
         regs[1..1 + n].copy_from_slice(&args[..n]);
         if let Some(rr) = rest_reg {
-            let extra: Vec<Value> = args.get(param_count..).unwrap_or(&[]).to_vec();
+            let extra = self.rest_elements(args, param_count)?;
             regs[rr as usize] = Value::heap(self.heap.alloc(HeapObj::Array(extra)));
         }
         // `arguments` (an async function that references it) — the spec-shaped
@@ -2428,7 +2429,8 @@ impl<'p> Vm<'p> {
                 (p.is_strict, p.simple_params)
             };
             let mapinfo = (!is_strict && simple).then(|| (usize::MAX, 0usize, param_count));
-            let arr = self.build_arguments_object(args.to_vec(), gen_callee, is_strict, mapinfo);
+            let list = self.copy_arguments(args)?;
+            let arr = self.build_arguments_object(list, gen_callee, is_strict, mapinfo);
             regs[areg as usize] = arr;
             if mapinfo.is_some() {
                 args_obj = arr.heap_index();
@@ -2465,7 +2467,7 @@ impl<'p> Vm<'p> {
         // Run from the top until the first await suspends it (or it finishes —
         // settling `result` either way).
         self.drive_async(idx, Resume::Value(Value::UNDEFINED));
-        Value::heap(result)
+        Ok(Value::heap(result))
     }
 
     /// Calling an `async function*` builds a suspended AsyncGenerator (an async
@@ -2508,12 +2510,13 @@ impl<'p> Vm<'p> {
         let n = args.len().min(param_count);
         regs[1..1 + n].copy_from_slice(&args[..n]);
         if let Some(rr) = rest_reg {
-            let extra: Vec<Value> = args.get(param_count..).unwrap_or(&[]).to_vec();
+            let extra = self.rest_elements(args, param_count)?;
             regs[rr as usize] = Value::heap(self.heap.alloc(HeapObj::Array(extra)));
         }
         // `arguments` (an async generator that references it).
         if let Some(areg) = arguments_reg {
-            let arr = Value::heap(self.heap.alloc(HeapObj::Array(args.to_vec())));
+            let list = self.copy_arguments(args)?;
+            let arr = Value::heap(self.heap.alloc(HeapObj::Array(list)));
             regs[areg as usize] = arr;
         }
         // Run the parameter prologue up to `GenStart` (see `alloc_generator`).

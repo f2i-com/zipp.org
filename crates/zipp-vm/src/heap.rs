@@ -13350,6 +13350,18 @@ mod gc_courier {
         SetV(Vec<super::Value>),
     }
 
+    impl Item {
+        fn bytes(&self) -> usize {
+            let values = |v: &Vec<super::Value>| v.capacity() * std::mem::size_of::<super::Value>();
+            match self {
+                Item::Obj(m) => m.resident_bytes(),
+                Item::Str(s) => s.as_bytes().len(),
+                Item::Arr(v) | Item::SetV(v) => values(v),
+                Item::MapKv(k, v) => values(k) + values(v),
+            }
+        }
+    }
+
     #[cfg(feature = "meter-only")]
     #[inline(always)]
     const fn enabled() -> bool {
@@ -13385,18 +13397,19 @@ mod gc_courier {
         }
     }
 
-    fn sender() -> Option<&'static mpsc::Sender<Vec<Item>>> {
+    fn sender() -> Option<&'static mpsc::Sender<(Vec<Item>, usize)>> {
         if !enabled() {
             return None;
         }
-        static TX: OnceLock<Option<mpsc::Sender<Vec<Item>>>> = OnceLock::new();
+        static TX: OnceLock<Option<mpsc::Sender<(Vec<Item>, usize)>>> = OnceLock::new();
         TX.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<Vec<Item>>();
+            let (tx, rx) = mpsc::channel::<(Vec<Item>, usize)>();
             std::thread::Builder::new()
                 .name("zipp-gc-courier".into())
                 .spawn(move || {
-                    while let Ok(batch) = rx.recv() {
+                    while let Ok((batch, bytes)) = rx.recv() {
                         drop(batch);
+                        QUEUED_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::Release);
                         IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Release);
                     }
                 })
@@ -13408,15 +13421,33 @@ mod gc_courier {
 
     /// Ship a sweep's batch; on any failure the batch drops HERE (inline),
     /// which is exactly the pre-courier behavior.
+    ///
+    /// So does one that would queue more than `MAX_QUEUED_BYTES` behind
+    /// another: on a busy machine the courier may not run for a while, and a
+    /// loop that makes and drops megabyte arrays under a 32 MB heap ceiling
+    /// had a gigabyte waiting to be freed.
     pub(super) fn ship(batch: Vec<Item>) {
+        use std::sync::atomic::Ordering;
         if let Some(tx) = sender() {
-            IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Release);
-            if tx.send(batch).is_err() {
+            let bytes = batch.iter().map(Item::bytes).sum::<usize>();
+            let queued = QUEUED_BYTES.load(Ordering::Acquire);
+            if queued != 0 && queued.saturating_add(bytes) > MAX_QUEUED_BYTES {
+                return;
+            }
+            QUEUED_BYTES.fetch_add(bytes, Ordering::Release);
+            IN_FLIGHT.fetch_add(1, Ordering::Release);
+            if tx.send((batch, bytes)).is_err() {
                 // The batch came back in the error and has dropped here.
-                IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                QUEUED_BYTES.fetch_sub(bytes, Ordering::Release);
+                IN_FLIGHT.fetch_sub(1, Ordering::Release);
             }
         }
     }
+
+    const MAX_QUEUED_BYTES: usize = 64 << 20;
+
+    /// The buffers of the batches shipped and not yet dropped.
+    static QUEUED_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// Batches shipped and not yet dropped, over the process. While it is not
     /// zero the allocator still holds memory a sweep has given up, so a
@@ -14019,10 +14050,15 @@ pub enum HeapObj {
     },
     /// A JS `Proxy`: property/call operations route through `handler`'s traps (or
     /// fall through to `target`). `revoked` cuts it off (every op then throws).
+    /// Whether it has [[Call]] and [[Construct]] is its target's answer when it
+    /// was made: asking the target each time walked a chain of proxies once a
+    /// level, so calling through one was quadratic in its depth.
     Proxy {
         target: Value,
         handler: Value,
         revoked: bool,
+        callable: bool,
+        constructor: bool,
     },
     /// A `Temporal.*` value. `kind` selects the type (0=Duration, 1=PlainDate,
     /// 2=PlainTime, 3=PlainDateTime, …); `fields` holds its integer slots in a
@@ -14752,6 +14788,10 @@ pub struct Heap {
     /// refuse to DOUBLE past it. `usize::MAX` (the native default) leaves
     /// `Vec` growth alone. See [`Heap::reserve_slot_growth`].
     resident_ceiling: usize,
+    /// The longest string this heap may hold, in bytes: the engine's own
+    /// limit, or the ceiling above when that is lower. The builders that work
+    /// under a heap borrow compare with it.
+    string_limit: usize,
     /// The part of the ceiling's figure that is not this heap's: the VM's
     /// side tables and, in a JIT VM, its pinned register file, as the latest
     /// audit found it (`Vm::audit_heap_bytes`). The ceiling is enforced on
@@ -15308,6 +15348,21 @@ pub(crate) fn footprint_bytes() -> usize {
     ALLOCATOR_NET_BYTES.load(Ordering::Relaxed)
 }
 
+/// Room for `additional` more bytes in a text buffer that may hold `limit`:
+/// false when they do not fit. The buffer doubles, capped at the limit.
+#[inline(always)]
+pub(crate) fn text_fits(out: &mut Vec<u8>, additional: usize, limit: usize) -> bool {
+    additional <= limit.saturating_sub(out.len())
+        && (additional <= out.capacity() - out.len() || grow_text(out, additional, limit))
+}
+
+#[cold]
+#[inline(never)]
+fn grow_text(out: &mut Vec<u8>, additional: usize, limit: usize) -> bool {
+    let size = (out.len() + additional).max(out.capacity().saturating_mul(2).max(16).min(limit));
+    out.try_reserve_exact(size - out.len()).is_ok()
+}
+
 /// Footprint growth between looks. Under a heap ceiling the step is the byte
 /// schedule's own, and growth in few objects asks for a major at each.
 ///
@@ -15627,6 +15682,7 @@ impl Heap {
             live,
             gc_requested: false,
             resident_ceiling: usize::MAX,
+            string_limit: crate::vm::MAX_STRING_BYTES,
             non_heap_resident: Cell::new(0),
             // Keep the historical number of collectable allocations before
             // the first GC: the 100 new pad2 prefix slots are permanent OLD
@@ -20082,6 +20138,12 @@ impl Heap {
         }
     }
 
+    /// Have the poll behind the next collection reconcile the payloads.
+    #[cfg(feature = "instrument")]
+    pub(crate) fn request_growth_walk(&mut self) {
+        self.growth_walk_due = true;
+    }
+
     /// Whether footprint growth asked for a payload walk, clearing the ask.
     #[cfg(feature = "instrument")]
     #[inline]
@@ -20331,11 +20393,35 @@ impl Heap {
         Some(idx)
     }
 
+    /// Whether a string being built in `out` may take `additional` more bytes.
+    /// If so there is room for them: the buffer doubles, but near a heap
+    /// ceiling not past what the string may take, where a plain append would
+    /// have held twice the ceiling.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    pub(crate) fn string_fits(&self, out: &mut Vec<u8>, additional: usize) -> bool {
+        text_fits(out, additional, self.string_limit)
+    }
+
+    /// The embedder's ceiling on what is resident, `usize::MAX` without one.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    pub(crate) fn ceiling(&self) -> usize {
+        self.resident_ceiling
+    }
+
+    /// How many more bytes a string of `used` bytes may take.
+    #[inline(always)]
+    pub(crate) fn string_room(&self, used: usize) -> usize {
+        self.string_limit.saturating_sub(used)
+    }
+
     /// Record the embedder's resident-byte ceiling (`usize::MAX` = none).
     /// Only the instrumented profile has a ceiling to mirror.
     #[cfg(feature = "instrument")]
     pub(crate) fn set_resident_ceiling(&mut self, bytes: usize) {
         self.resident_ceiling = bytes;
+        self.string_limit = crate::vm::MAX_STRING_BYTES.min(bytes);
         // Under a ceiling the payload figure has a consumer from the first
         // allocation on. Left lazy, the estimate ignored every payload until
         // the first reconciliation walk -- a handful of 48 MiB spread results
@@ -24400,7 +24486,7 @@ impl Heap {
             };
             if len != 0 && suffix != 0 {
                 let total = len.checked_add(suffix)?;
-                if total > crate::vm::MAX_STRING_UNITS {
+                if total > self.string_limit {
                     return None;
                 }
                 if rope || suffix_rope || total > STR_INLINE_CAP {
@@ -24434,7 +24520,7 @@ impl Heap {
         let llen = self.str_units(left)?;
         let rlen = self.str_units(right)?;
         let total = llen.checked_add(rlen)?;
-        if total > crate::vm::MAX_STRING_UNITS {
+        if total > self.string_limit {
             return None;
         }
         if total <= limit || llen == 0 || rlen == 0 {
@@ -24466,7 +24552,7 @@ impl Heap {
         debug_assert!(right < INTERN_EMPTY);
         match *self.get_for_ic(left) {
             HeapObj::Cons { len, .. }
-                if len != 0 && len < crate::vm::MAX_STRING_UNITS
+                if len != 0 && len < self.string_limit
                     && (len >= crate::vm::SMALL_CONCAT_FLAT_UNITS || small_cons_concat_enabled()) =>
             {
                 Some(self.alloc_cons(left, right, len + 1))
@@ -24530,6 +24616,7 @@ impl Heap {
         max_units: usize,
         allow_empty_identity: bool,
     ) -> Option<u32> {
+        let max_units = max_units.min(self.string_limit);
         let small_cons = small_cons_concat_enabled();
         match (&self.objs[left as usize], &self.objs[right as usize]) {
             (HeapObj::Str(l), HeapObj::Str(r)) => {

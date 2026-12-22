@@ -600,7 +600,7 @@ impl<'p> Vm<'p> {
         self.reserve_jit_regs();
         // Module top-level `this` is undefined. alloc_async builds + drives the
         // activation to its first await; drain_microtasks runs it to completion.
-        let p = self.alloc_async(0, NO_CLOSURE, Value::UNDEFINED, &[]);
+        let p = self.alloc_async(0, NO_CLOSURE, Value::UNDEFINED, &[])?;
         // Its rejection is the program's error below, never an unhandled one.
         self.mark_promise_handled(p);
         self.run_event_loop();
@@ -747,7 +747,7 @@ impl<'p> Vm<'p> {
                     if self.realm_global_objs.is_empty() && self.realm_fns.is_empty() =>
                 {
                     let id = *id;
-                    return self.call_native_held(id, this, args);
+                    return self.with_builtin_call_guard(|vm| vm.call_native_held(id, this, args));
                 }
                 _ => {}
             }
@@ -921,8 +921,12 @@ impl<'p> Vm<'p> {
                 return self.with_host_roots(&[callee, this, target, handler], |vm| {
                     vm.with_host_roots(args, |vm| match vm.proxy_trap(handler, "apply")? {
                         Some(trap) => {
-                            let arr = Value::heap(vm.heap.alloc(HeapObj::Array(args.to_vec())));
-                            vm.call_value(trap, handler, &[target, this, arr])
+                            let list = vm.copy_arguments(args)?;
+                            let arr = Value::heap(vm.heap.alloc(HeapObj::Array(list)));
+                            // (The trap can be this very Proxy.)
+                            vm.with_builtin_call_guard(|vm| {
+                                vm.call_value(trap, handler, &[target, this, arr])
+                            })
                         }
                         None => {
                             vm.with_native_recursion_guard(|vm| vm.call_value(target, this, args))
@@ -1060,7 +1064,9 @@ impl<'p> Vm<'p> {
                 } else if bargs.is_empty() {
                     return self.with_native_recursion_guard(|vm| vm.call_value(t, th, args));
                 }
-                let (t, th, all) = self.unwrap_bound_call(callee, args);
+                let Some((t, th, all)) = self.unwrap_bound_call(callee, args) else {
+                    return Err(self.allocation_refused());
+                };
                 return self.with_native_recursion_guard(|vm| vm.call_value(t, th, &all));
             }
             // A createRealm child's `eval` / `evalScript`: run the code against
@@ -1083,7 +1089,7 @@ impl<'p> Vm<'p> {
                     let r = self.get_function_realm(callee);
                     let prev = self.native_callee_realm;
                     self.native_callee_realm = (r != 0).then_some(r);
-                    let res = self.call_native(id, this, args);
+                    let res = self.with_builtin_call_guard(|vm| vm.call_native(id, this, args));
                     self.native_callee_realm = prev;
                     if r != 0 {
                         if let Err(ref t) = res {
@@ -1096,7 +1102,7 @@ impl<'p> Vm<'p> {
                     }
                     return res;
                 }
-                return self.call_native(id, this, args);
+                return self.with_builtin_call_guard(|vm| vm.call_native(id, this, args));
             }
             // A state-carrying builtin (a decorator context's `addInitializer` /
             // `access.get` / …): the captured state is cloned out before the call
@@ -1104,7 +1110,7 @@ impl<'p> Vm<'p> {
             // the VM (it calls user code) and may allocate or GC.
             if let HeapObj::NativeClosure { id, state, .. } = self.heap.get(callee.heap_index()) {
                 let (id, state) = (*id, state.clone());
-                return self.call_native_closure(id, &state, this, args);
+                return self.with_builtin_call_guard(|vm| vm.call_native_closure(id, &state, this, args));
             }
         }
         // A native resolve/reject function settles its bound promise.
@@ -1346,7 +1352,7 @@ impl<'p> Vm<'p> {
         // then returns its result Promise.
         if is_async {
             self.pending_gen_callee = callee;
-            return Ok(self.alloc_async(func_id, closure, this, args));
+            return self.alloc_async(func_id, closure, this, args);
         }
         if self.frames.len() >= MAX_FRAMES {
             return Err(Thrown::from_static("RangeError: Maximum call stack size exceeded"));
@@ -1389,9 +1395,13 @@ impl<'p> Vm<'p> {
         }
         // Rest parameter: gather any args beyond the fixed params into an array.
         if let Some(rreg) = rest_reg {
-            let extra = self
-                .heap
-                .take_arr_from_slice(args.get(callee_params..).unwrap_or(&[]));
+            let extra = match self.rest_elements(args, callee_params) {
+                Ok(extra) => extra,
+                Err(t) => {
+                    self.regs.truncate(new_base);
+                    return Err(t);
+                }
+            };
             let arr = Value::heap(self.heap.alloc_array_settled(extra));
             self.regs[new_base + rreg as usize] = arr;
         }
@@ -1411,7 +1421,14 @@ impl<'p> Vm<'p> {
                 // the frame about to be pushed (frames.len() is its index).
                 let mapinfo =
                     (!is_strict && simple).then(|| (self.frames.len(), new_base, callee_params));
-                let arr = self.build_arguments_object(args.to_vec(), callee, is_strict, mapinfo);
+                let list = match self.copy_arguments(args) {
+                    Ok(list) => list,
+                    Err(t) => {
+                        self.regs.truncate(new_base);
+                        return Err(t);
+                    }
+                };
+                let arr = self.build_arguments_object(list, callee, is_strict, mapinfo);
                 self.regs[new_base + areg as usize] = arr;
                 if mapinfo.is_some() {
                     args_obj = arr.heap_index();
@@ -2860,8 +2877,8 @@ impl<'p> Vm<'p> {
 
     /// The target, `this` and arguments a call of the bound function `f` with
     /// `args` reaches, through every level of a bind-of-bind chain (see the
-    /// call in `call_value`).
-    pub(crate) fn unwrap_bound_call(&self, f: Value, args: &[Value]) -> (Value, Value, Vec<Value>) {
+    /// call in `call_value`). `None` where the allocator refuses the list.
+    pub(crate) fn unwrap_bound_call(&self, f: Value, args: &[Value]) -> Option<(Value, Value, Vec<Value>)> {
         let mut levels: Vec<&[Value]> = Vec::new();
         let (mut target, mut this) = (f, Value::UNDEFINED);
         while target.is_heap() {
@@ -2879,12 +2896,13 @@ impl<'p> Vm<'p> {
             }
         }
         let n = levels.iter().map(|b| b.len()).sum::<usize>() + args.len();
-        let mut all = Vec::with_capacity(n);
+        let mut all = Vec::new();
+        all.try_reserve_exact(n).ok()?;
         for bargs in levels.iter().rev() {
             all.extend_from_slice(bargs);
         }
         all.extend_from_slice(args);
-        (target, this, all)
+        Some((target, this, all))
     }
 
     /// Resume `callee`'s activation on the interpreter at bytecode `ip`, over

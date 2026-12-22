@@ -458,6 +458,47 @@ for (const isolate of [false, true]) {
   }
 }
 
+// A trap ends its sandbox with an error that says so, and the next program
+// gets a fresh instance. The engine is meant never to trap, so what one leaves
+// behind is staged here: the call throws the host's error, and every use of
+// the engine after it throws too, `disposed` included.
+{
+  const kit = await loadZipp(find("-javascript.wasm"));
+  const { Engine, bindings } = kit;
+  const staged = method => {
+    Engine.prototype[method] = function () {
+      for (const name of ["disposed", "lastErrorKind", "takeOutput", "takeFailedConsole", "resourceUsage", "dispose", "free"]) {
+        Object.defineProperty(this, name, { get() { throw new Error("recursive use of an object detected"); } });
+      }
+      throw new WebAssembly.RuntimeError("unreachable");
+    };
+  };
+  const real = Engine.prototype.callFunction;
+  const sb = await kit.createSandbox({ isolate: false });
+  const other = await kit.createSandbox({ isolate: false });
+  await sb.run("function f() { return 1 }");
+  await other.run("function f() { return 2 }");
+  assert.equal(sb.closed, false);
+  staged("callFunction");
+  const trapped = e => e instanceof ZippSandboxError && e.category === "resource" && e.terminal && /unreachable/.test(e.message);
+  await assert.rejects(sb.call("f"), trapped);
+  Engine.prototype.callFunction = real;
+  assert.equal(sb.closed, true);
+  await assert.rejects(sb.call("f"), e => e instanceof ZippSandboxError && e.terminal);
+  await assert.rejects(sb.usage(), e => e instanceof ZippSandboxError && e.terminal);
+  await sb.close();
+  assert.equal((await other.call("f")).value, 2);
+  await other.close();
+  // A one-shot run cannot wait for the new instance; it says so, and starts it.
+  assert.throws(() => kit.run("console.log(1)"), e => e instanceof ZippSandboxError && /being loaded again/.test(e.message));
+  const next = await kit.createSandbox({ isolate: false });
+  assert.deepEqual((await next.run("console.log('fresh')")).output, ["fresh"]);
+  await next.close();
+  assert.notEqual(kit.bindings, bindings);
+  assert.deepEqual(kit.run("console.log(6 * 7)").output, ["42"]);
+  ok("in-process: a trap is a terminal resource error, and the next program gets a fresh instance");
+}
+
 // Only isolation can stop a program that never yields.
 {
   const started = Date.now();

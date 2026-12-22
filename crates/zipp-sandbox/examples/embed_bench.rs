@@ -19,7 +19,10 @@ fn main() -> ExitCode {
     std::thread::Builder::new()
         .name("embed-bench".into())
         .stack_size(256 * 1024 * 1024)
-        .spawn(move || run(&args))
+        .spawn(move || {
+            zipp_vm::set_native_stack_bytes(256 * 1024 * 1024);
+            run(&args)
+        })
         .expect("spawn the engine thread")
         .join()
         .expect("engine thread panicked")

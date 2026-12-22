@@ -1535,6 +1535,7 @@ impl<'p> Vm<'p> {
                             // or a valueOf returning a BigInt) negates AS a BigInt.
                             let p = self.numeric_prim(va)?;
                             if let Some(b) = self.bigint_val(p) {
+                                self.charge_bigint_op(BigOp::Sub, b.bits(), 0)?;
                                 self.make_bigint_val(b.neg())
                             } else {
                                 Value::num(-self.to_number(p)?)
@@ -1608,6 +1609,7 @@ impl<'p> Vm<'p> {
                             // object's ToPrimitive) stays a BigInt (~x = -x-1).
                             let p = self.numeric_prim(va)?;
                             let r = if let Some(b) = self.bigint_val(p) {
+                                self.charge_bigint_op(BigOp::Sub, b.bits(), 0)?;
                                 match b {
                                     BigVal::Small(n) => self.make_bigint(!n),
                                     BigVal::Big(big) => self.make_bigint_num(!big),
@@ -4472,9 +4474,7 @@ impl<'p> Vm<'p> {
             self.regs[base + 1 + i] = a;
         }
         if let Some(rreg) = rest_reg {
-            let extra = self
-                .heap
-                .take_arr_from_slice(argv.get(callee_params..).unwrap_or(&[]));
+            let extra = self.rest_elements(argv, callee_params)?;
             let arr = Value::heap(self.heap.alloc_array_settled(extra));
             self.regs[base + rreg as usize] = arr;
         }
@@ -4485,7 +4485,8 @@ impl<'p> Vm<'p> {
             } else {
                 let mapinfo =
                     (!p_strict && simple).then(|| (self.frames.len() - 1, base, callee_params));
-                let arr = self.build_arguments_object(argv.to_vec(), callee_v, p_strict, mapinfo);
+                let list = self.copy_arguments(argv)?;
+                let arr = self.build_arguments_object(list, callee_v, p_strict, mapinfo);
                 self.regs[base + areg as usize] = arr;
                 if mapinfo.is_some() {
                     args_obj = arr.heap_index();
@@ -6248,7 +6249,7 @@ impl<'p> Vm<'p> {
                         || self.try_cache_arr_sub_proto(Value::from_bits(raw_proto));
                     if proto_ok
                         && self.builtin_array_iter_pristine()
-                        && self.heap.array_extend_from_array(aidx, sidx)
+                        && self.extend_from_array(aidx, sidx)?
                     {
                         return Ok(());
                     }
@@ -6283,24 +6284,21 @@ impl<'p> Vm<'p> {
             {
                 if let Some(res) = self.regexp_string_iter_drain_to_vec(vv) {
                     let elems = res?;
-                    self.array_literal_extend(aidx, elems);
-                    return Ok(());
+                    return self.append_spread_elements(aidx, elems);
                 }
             }
             if vv.is_heap() && !self.builtin_iter_fast(vv, false) {
                 let m = self.get_prop(vv, "@@iterator")?;
                 if !self.builtin_iter_pristine(vv, m, false) {
                     let elems = self.iterate_with_method(vv, m)?;
-                    self.array_literal_extend(aidx, elems);
-                    return Ok(());
+                    return self.append_spread_elements(aidx, elems);
                 }
             }
             // A string spreads by CODE POINT, exactly: a lone
             // surrogate is its own one-unit string (the lossy
             // `char` view made it U+FFFD).
-            if let Some(elems) = self.string_iter_values(vv, usize::MAX) {
-                self.array_literal_extend(aidx, elems);
-                return Ok(());
+            if let Some(elems) = self.string_iter_values(vv, usize::MAX)? {
+                return self.append_spread_elements(aidx, elems);
             }
             // A TypedArray has no inline arm below: its element
             // count is the view's LIVE length (a length-tracking
@@ -6312,8 +6310,7 @@ impl<'p> Vm<'p> {
                 && matches!(self.heap.get(vv.heap_index()), HeapObj::TypedArray { .. })
             {
                 let elems = self.positional_iteration_elements(vv)?;
-                self.array_literal_extend(aidx, elems);
-                return Ok(());
+                return self.append_spread_elements(aidx, elems);
             }
             // Materialize the spread source's elements (array/set â†’
             // elements; map â†’ [k,v] entries) WITHOUT holding a heap
@@ -6331,7 +6328,7 @@ impl<'p> Vm<'p> {
                             && !self.array_elements_overlaid(sidx)
                             && (self.array_js_len.is_empty() || !self.array_js_len.has(sidx))
                             && (self.arguments_objs.is_empty() || !self.arguments_objs.has(sidx))
-                            && self.heap.array_extend_from_array(aidx, sidx)
+                            && self.extend_from_array(aidx, sidx)?
                         {
                             return Ok(());
                         }
@@ -6339,7 +6336,7 @@ impl<'p> Vm<'p> {
                     }
                     HeapObj::Set(_) => {
                         let dead = self.coll_dead_prefix(sidx);
-                        if self.heap.array_extend_from_set(aidx, sidx, dead) {
+                        if self.extend_from_set(aidx, sidx, dead)? {
                             return Ok(());
                         }
                         if let HeapObj::Set(items) = self.heap.get(sidx) {
@@ -6348,7 +6345,7 @@ impl<'p> Vm<'p> {
                                 .copied()
                                 .filter(|v| !v.is_hole())
                                 .collect();
-                            self.array_literal_extend(aidx, elems);
+                            self.append_spread_elements(aidx, elems)?;
                         }
                     }
                     HeapObj::Map { keys, vals } => {
@@ -6373,16 +6370,15 @@ impl<'p> Vm<'p> {
             }
             if let Some(src_idx) = array_src {
                 let elems = self.spread_array_elements(src_idx)?;
-                self.array_literal_extend(aidx, elems);
+                self.append_spread_elements(aidx, elems)?;
             }
             if let Some(pairs) = map_pairs {
-                let elems: Vec<Value> = pairs
-                    .into_iter()
-                    .map(|(k, v)| {
-                        Value::heap(self.heap.alloc(HeapObj::Array(vec![k, v])))
-                    })
-                    .collect();
-                self.array_literal_extend(aidx, elems);
+                let mut elems = self.bulk_vec(pairs.len())?;
+                for (i, (k, v)) in pairs.into_iter().enumerate() {
+                    self.instrument_drain_heap_check(i + 1)?;
+                    elems.push(Value::heap(self.heap.alloc(HeapObj::Array(vec![k, v]))));
+                }
+                self.append_spread_elements(aidx, elems)?;
             }
         } else {
             self.heap.array_push_val(aidx, vv);
@@ -6390,18 +6386,23 @@ impl<'p> Vm<'p> {
         Ok(())
     }
 
-    /// Append the elements a spread drained to the array literal `aidx`.
-    /// Draining them may have run user code and its collections, so the
-    /// literal can be old by now while the elements are young.
-    fn array_literal_extend(&mut self, aidx: u32, elems: Vec<Value>) {
+    /// Append a spread source's materialised elements to the literal at
+    /// `aidx`: an empty literal takes the Vec itself. Draining them may have
+    /// run user code and its collections, so the literal can be old by now
+    /// while the elements are young.
+    fn append_spread_elements(&mut self, aidx: u32, elems: Vec<Value>) -> Result<(), Thrown> {
         self.heap.write_barrier(aidx);
-        if let HeapObj::Array(items) = self.heap.get_mut(aidx) {
-            if items.is_empty() {
-                *items = elems;
-            } else {
-                items.extend(elems);
+        if let HeapObj::Array(dst) = self.heap.get_mut(aidx) {
+            if dst.is_empty() {
+                *dst = elems;
+                return Ok(());
             }
         }
+        self.reserve_array_store(aidx, elems.len())?;
+        if let HeapObj::Array(dst) = self.heap.get_mut(aidx) {
+            dst.extend(elems);
+        }
+        Ok(())
     }
 
     /// The cell heap-index captured at upvalue slot `idx` of the closure heap
@@ -6913,7 +6914,7 @@ impl<'p> Vm<'p> {
         }
         let this = self.get(base, 0);
         let args_v = self.get(base, args);
-        let arg_vec = self.array_snapshot(args_v.heap_index());
+        let arg_vec = self.spread_arguments(args_v.heap_index())?;
         // As `super_ctor_call`: an arrow's `super(...)` passes the captured
         // `new.target`.
         let nt = self.frame_new_target();
@@ -7176,9 +7177,13 @@ impl<'p> Vm<'p> {
             self.regs[new_base + 1 + i] = v;
         }
         if let Some(rreg) = rest_reg {
-            let extra = self
-                .heap
-                .take_arr_from_slice(args.get(callee_params..).unwrap_or(&[]));
+            let extra = match self.rest_elements(args, callee_params) {
+                Ok(extra) => extra,
+                Err(t) => {
+                    self.regs.truncate(new_base);
+                    return Err(t);
+                }
+            };
             let arr = Value::heap(self.heap.alloc_array_settled(extra));
             self.regs[new_base + rreg as usize] = arr;
         }
@@ -7188,7 +7193,14 @@ impl<'p> Vm<'p> {
                 self.regs[new_base + areg as usize] = Value::int(args.len() as i32);
             } else {
                 let mapinfo = (!is_strict && simple).then(|| (self.frames.len(), new_base, callee_params));
-                let arr = self.build_arguments_object(args.to_vec(), callee_val, is_strict, mapinfo);
+                let list = match self.copy_arguments(args) {
+                    Ok(list) => list,
+                    Err(t) => {
+                        self.regs.truncate(new_base);
+                        return Err(t);
+                    }
+                };
+                let arr = self.build_arguments_object(list, callee_val, is_strict, mapinfo);
                 self.regs[new_base + areg as usize] = arr;
                 if mapinfo.is_some() {
                     args_obj = arr.heap_index();

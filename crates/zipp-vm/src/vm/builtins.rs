@@ -349,6 +349,9 @@ impl<'p> Vm<'p> {
         }
         self.preflight_native_iteration_work(typed_array_sort_work_bound(len))?;
         if !callback {
+            self.charge_native_work((len as u64).saturating_mul(8))?;
+        }
+        if !callback {
             // No guest code can resize the validated view during the sort.
             // Encode both domains as unsigned keys. Equal keys represent
             // identical values, so an unstable sort preserves visible ties.
@@ -409,7 +412,7 @@ impl<'p> Vm<'p> {
         // Array.prototype.sort's merge sort: the elements are Numbers or
         // BigInts, never undefined, and a heap BigInt is rooted there. Nothing
         // below runs guest code.
-        let mut snap = self.ta_snapshot(idx);
+        let mut snap = self.ta_snapshot(idx)?;
         self.sort_values_held(Value::heap(idx), &mut snap, cmp)?;
         if copy {
             return self.ta_build_from(kind, &snap);
@@ -764,7 +767,7 @@ impl<'p> Vm<'p> {
             return false;
         };
         let n = items.len();
-        if Value::any_hole(&items) {
+        if Value::any_hole(&items) || self.admit_bulk(n, std::mem::size_of::<Value>()).is_err() {
             return false;
         }
         if !self.arguments_objs.contains_key(&idx) {
@@ -779,6 +782,9 @@ impl<'p> Vm<'p> {
             let HeapObj::Array(items) = self.heap.get(idx) else {
                 return false;
             };
+            if out.try_reserve_exact(n).is_err() {
+                return false;
+            }
             out.extend_from_slice(items);
             return true;
         }
@@ -802,7 +808,9 @@ impl<'p> Vm<'p> {
         if self.preflight_native_iteration_work(n as u64).is_err() {
             return false;
         }
-        out.reserve(n);
+        if out.try_reserve_exact(n).is_err() {
+            return false;
+        }
         for i in 0..n {
             let v = match self.args_mapped_get(idx, i) {
                 Some(v) => v,
@@ -839,8 +847,10 @@ impl<'p> Vm<'p> {
         } else {
             Ok(false)
         };
-        args.clear();
-        self.apply_scratch = args;
+        if args.capacity() <= Self::LONG_LIST {
+            args.clear();
+            self.apply_scratch = args;
+        }
         r
     }
 
@@ -2141,6 +2151,7 @@ impl<'p> Vm<'p> {
                         !bytes.iter().any(|b| b.is_ascii_lowercase())
                     };
                     if unchanged {
+                        self.charge_text_scan(idx);
                         return Ok(Some(Value::heap(idx)));
                     }
                 }
@@ -3852,9 +3863,11 @@ impl<'p> Vm<'p> {
         }
     }
     /// Snapshot a TypedArray's elements as Values (numbers / BigInts).
-    pub(crate) fn ta_snapshot(&mut self, idx: u32) -> Vec<Value> {
+    pub(crate) fn ta_snapshot(&mut self, idx: u32) -> Result<Vec<Value>, Thrown> {
         let len = self.ta_len_kind(idx).0;
-        (0..len).map(|i| self.ta_element_get(idx, i)).collect()
+        let mut out = self.bulk_vec(len)?;
+        out.extend((0..len).map(|i| self.ta_element_get(idx, i)));
+        Ok(out)
     }
     /// Build a fresh TypedArray of `kind` from element Values (coerced/encoded).
     pub(crate) fn ta_build_from(&mut self, kind: u8, vals: &[Value]) -> Result<Value, Thrown> {
@@ -4125,7 +4138,7 @@ impl<'p> Vm<'p> {
                 } else {
                     self.to_js_str_owned(a0)?
                 };
-                self.preflight_native_iteration_work(len as u64)?;
+                self.admit_native_work(len as u64)?;
                 // The element COUNT is fixed at entry; a detach (or resizable shrink)
                 // during separator ToString makes each now-out-of-range element read
                 // as "" (Get → undefined → ""), so e.g. a detached length-3 array
@@ -4146,7 +4159,7 @@ impl<'p> Vm<'p> {
                 Ok(Some(self.alloc_wtf8(out)))
             }
             "toString" => {
-                self.preflight_native_iteration_work(len as u64)?;
+                self.admit_native_work(len as u64)?;
                 let mut out = String::new();
                 for i in 0..len {
                     let part = self.ta_elem_string(idx, i);
@@ -4216,6 +4229,8 @@ impl<'p> Vm<'p> {
                 // can still match a searched undefined, while indexOf/lastIndexOf
                 // skip them (HasProperty is false); a grow leaves the entry bound.
                 let mut found: i64 = -1;
+                // What the search read, at eight units an element.
+                let mut read = 0usize;
                 if name == "lastIndexOf" {
                     let hi = if from < 0 {
                         entry_len + from
@@ -4234,6 +4249,7 @@ impl<'p> Vm<'p> {
                                 break;
                             }
                         }
+                        read = (hi - found.max(0)) as usize;
                     }
                 } else {
                     let lo = if from < 0 {
@@ -4256,7 +4272,9 @@ impl<'p> Vm<'p> {
                             break;
                         }
                     }
+                    read = if found >= 0 { found as usize } else { entry_len as usize } - lo;
                 }
+                self.charge_native_work((read as u64).saturating_mul(8))?;
                 Ok(Some(if name == "includes" {
                     Value::bool(found >= 0)
                 } else {
@@ -4416,7 +4434,7 @@ impl<'p> Vm<'p> {
                         "TypeError: Cannot fill a detached or out-of-bounds TypedArray",
                     ));
                 }
-                self.preflight_native_iteration_work(end.saturating_sub(start) as u64)?;
+                self.admit_native_work(end.saturating_sub(start) as u64)?;
                 if !is_big {
                     // `v` is a Number: storing it runs no user code.
                     let f = v.as_f64();
@@ -4429,8 +4447,8 @@ impl<'p> Vm<'p> {
                 Ok(Some(recv))
             }
             "reverse" => {
-                self.preflight_native_iteration_work(len as u64)?;
-                let mut snap = self.ta_snapshot(idx);
+                self.admit_native_work(len as u64)?;
+                let mut snap = self.ta_snapshot(idx)?;
                 snap.reverse();
                 for (i, v) in snap.into_iter().enumerate() {
                     self.ta_element_set(idx, i, v)?;
@@ -4439,8 +4457,8 @@ impl<'p> Vm<'p> {
             }
             // ES2023 change-array-by-copy: build a NEW typed array of the same kind.
             "toReversed" => {
-                self.preflight_native_iteration_work(len as u64)?;
-                let mut snap = self.ta_snapshot(idx);
+                self.admit_native_work(len as u64)?;
+                let mut snap = self.ta_snapshot(idx)?;
                 snap.reverse();
                 Ok(Some(self.ta_build_from(kind, &snap)?))
             }
@@ -4489,7 +4507,8 @@ impl<'p> Vm<'p> {
                 // element (shrunk indices read undefined -> 0/0n via Set), and the
                 // replacement is silently skipped when its now-valid index lies
                 // beyond the entry length.
-                let mut snap: Vec<Value> = (0..len).map(|i| self.ta_element_get(idx, i)).collect();
+                let mut snap = self.bulk_vec(len)?;
+                snap.extend((0..len).map(|i| self.ta_element_get(idx, i)));
                 if let Some(slot) = snap.get_mut(actual as usize) {
                     *slot = coerced;
                 }
@@ -4499,7 +4518,7 @@ impl<'p> Vm<'p> {
                 let start = self.ta_rel_index(a0, 0, len)?;
                 let end = self.ta_rel_index(a1, len, len)?;
                 let count = end.max(start) - start;
-                self.preflight_native_iteration_work(count as u64)?;
+                self.admit_native_work(count as u64)?;
                 // TypedArraySpeciesCreate (constructor[@@species]) FIRST — it can run
                 // user code that detaches the source buffer.
                 let dest = self.ta_species_create(idx, count)?;
@@ -4665,7 +4684,7 @@ impl<'p> Vm<'p> {
                 // byte loop ends at the live boundary).
                 let cur = self.ta_effective_len(idx).unwrap_or(0);
                 let bound = count.min(cur.saturating_sub(start.max(target)));
-                self.preflight_native_iteration_work(bound as u64)?;
+                self.admit_native_work(bound as u64)?;
                 if !self.ta_raw_memmove(idx, start, idx, target, bound) {
                     return Err(Thrown::from_static(
                         "TypeError: TypedArray buffer changed during copyWithin",
@@ -4724,7 +4743,7 @@ impl<'p> Vm<'p> {
                             "RangeError: source array is too long for the target offset",
                         ));
                     }
-                    self.preflight_native_iteration_work(source_len as u64)?;
+                    self.admit_native_work(source_len as u64)?;
                     // Same-kind copies are specified in terms of source bytes.
                     // Snapshotting those bytes also gives overlapping views their
                     // required memmove behavior without canonicalising NaNs.
@@ -4744,7 +4763,7 @@ impl<'p> Vm<'p> {
                         self.ta_store_numbers(idx, offset, src.into_iter());
                         return Ok(Some(Value::UNDEFINED));
                     }
-                    let src = self.ta_snapshot(source_idx);
+                    let src = self.ta_snapshot(source_idx)?;
                     for (k, v) in src.into_iter().enumerate() {
                         self.ta_element_set(idx, offset + k, v)?;
                     }
@@ -4765,7 +4784,7 @@ impl<'p> Vm<'p> {
                 // work check has run. Casting first makes 2^32 become zero on
                 // wasm32, bypassing both the bounds check and the native-loop
                 // budget.
-                self.preflight_native_iteration_work(src_len_u64)?;
+                self.admit_lookups(src_len_u64)?;
                 let src_len = usize::try_from(src_len_u64).map_err(|_| {
                     Thrown::from_static("RangeError: source array is too long for the target offset")
                 })?;
@@ -5038,6 +5057,7 @@ impl<'p> Vm<'p> {
                 }
                 // The coercion above may have pinned it.
                 self.require_buffer_unpinned(idx, "resize")?;
+                self.admit_bulk(n as usize, 1)?;
                 if let HeapObj::ArrayBuffer { data, .. } = self.heap.get_mut(idx) {
                     data.resize_bytes(n as usize);
                 }
@@ -5066,6 +5086,7 @@ impl<'p> Vm<'p> {
                         "RangeError: SharedArrayBuffer grow length out of range",
                     ));
                 }
+                self.admit_bulk(n as usize, 1)?;
                 // The shared store re-checks the live length inside a SeqCst CAS
                 // retry. A re-entrant or concurrent larger growth therefore makes
                 // this request a RangeError instead of moving the length backwards.
@@ -5913,6 +5934,7 @@ impl<'p> Vm<'p> {
             | "isSubsetOf"
             | "isSupersetOf"
             | "isDisjointFrom" => {
+                self.charge_set_walk(&[recv, a0])?;
                 // A Set-like argument's size, has() and keys() are user code.
                 self.with_host_roots(&[recv, a0], |vm| vm.set_algebra(idx, name, a0)).map(Some)
             }

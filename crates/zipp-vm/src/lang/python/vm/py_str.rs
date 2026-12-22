@@ -244,6 +244,23 @@ use super::py_rt::hint;
 /// `rt.MAX_TEXT` (UTF-16 units).
 const STRM_MAX_TEXT: usize = 1 << 26;
 
+/// Bytes of `s` with up to `limit` occurrences of `old` replaced by `new`: the
+/// size of `s` itself while the result is short or no longer than it, and
+/// counted once it could be long.
+fn replaced_len(s: &[u8], old: &[u8], new: &[u8], limit: usize) -> usize {
+    const SHORT: usize = 1 << 16;
+    let grow = new.len().saturating_sub(old.len());
+    if old.is_empty() || grow == 0 {
+        return s.len();
+    }
+    let most = (s.len() / old.len()).min(limit);
+    if s.len().saturating_add(most.saturating_mul(grow)) <= SHORT {
+        return s.len();
+    }
+    let found = memchr::memmem::find_iter(s, old).take(limit).count();
+    s.len().saturating_add(found.saturating_mul(grow))
+}
+
 /// Python's whitespace among the ASCII characters: what `str.isspace` is
 /// true for, which `strip()` and `split()` without an argument go by. It has
 /// the four separators U+001C to U+001F, which JavaScript's `\s` and `trim`
@@ -1429,6 +1446,18 @@ impl<'p> Vm<'p> {
                         return Some(self.py_short_ascii(out));
                     }
                 }
+                // The result's size, before any of it is built when it could be
+                // long: a text and a replacement of 100 KB each make 10 GB.
+                // (`rt.checkedText` reports one too long, on the way back.)
+                let total = replaced_len(
+                    self.py_strm_bytes(s_idx),
+                    self.py_strm_bytes(old_idx),
+                    self.py_strm_bytes(new_idx),
+                    limit,
+                );
+                if total > self.heap.string_room(0) || self.admit_bulk(total, 1).is_err() {
+                    return None;
+                }
                 let mut out = self.heap.take_byte_buf(n as usize);
                 let replaced = {
                     let s = self.py_strm_bytes(s_idx);
@@ -1452,7 +1481,7 @@ impl<'p> Vm<'p> {
                                     pos += 1;
                                 }
                             } else {
-                                out.reserve(s.len());
+                                out.reserve(total);
                                 let mut last = 0;
                                 let mut at = first;
                                 let mut done = 0usize;
@@ -1478,7 +1507,7 @@ impl<'p> Vm<'p> {
                     } else {
                         let finder = memchr::memmem::Finder::new(old);
                         if let Some(first) = finder.find(s) {
-                            out.reserve(s.len());
+                            out.reserve(total);
                             let mut last = 0;
                             let mut at = first;
                             let mut done = 0usize;

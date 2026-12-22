@@ -143,6 +143,7 @@ impl<'p> Vm<'p> {
                     _ => None,
                 };
                 if let Some(copy) = copy {
+                    self.charge_native_work(copy.vals_slice().len() as u64 * 16)?;
                     for &v in copy.vals_slice() {
                         if v.is_heap() {
                             self.heap.write_barrier_val(ti, v);
@@ -244,6 +245,9 @@ impl<'p> Vm<'p> {
             // A string source spreads as index→1-UNIT string, like an array —
             // the String exotic's own keys are unit positions; a surrogate half
             // is a REAL 1-unit lone-surrogate string.
+            if let Some(n) = self.heap.str_units(src.heap_index()) {
+                self.admit_keys(n)?;
+            }
             let str_units: Option<Vec<u16>> = match self.heap.get(src.heap_index()) {
                 HeapObj::Str(_) | HeapObj::Cons { .. } => Some(
                     crate::heap::wtf8_units_iter(
@@ -255,6 +259,7 @@ impl<'p> Vm<'p> {
             };
             if let Some(units) = str_units {
                 for (i, u) in units.into_iter().enumerate() {
+                    self.instrument_drain_heap_check(i + 1)?;
                     let k = i.to_string();
                     let v = self.str_from_unit(u);
                     self.object_assign_set(target, tidx, string_target, &k, v)?;
@@ -363,6 +368,12 @@ impl<'p> Vm<'p> {
         if !sets_plain {
             return false;
         }
+        // (A spent budget is terminal: the next instruction reports it.)
+        let n = match self.heap.get(sidx) {
+            HeapObj::Object(sm) => sm.live_len(),
+            _ => 0,
+        };
+        let _ = self.charge_native_work(n as u64 * 16);
         if target_empty {
             let copy = match self.heap.get(sidx) {
                 HeapObj::Object(sm) => sm.spread_copy(),
@@ -462,6 +473,7 @@ impl<'p> Vm<'p> {
             self.heap.get(src.heap_index()),
             HeapObj::Str(_) | HeapObj::Cons { .. }
         ) {
+            self.admit_keys(self.heap_str_units(src.heap_index()))?;
             let units: Vec<u16> =
                 crate::heap::wtf8_units_iter(&self.heap.str_wtf8_cow(src.heap_index()).unwrap())
                     .collect();
@@ -759,7 +771,7 @@ impl<'p> Vm<'p> {
     }
 
     #[inline]
-    pub(crate) fn is_callable(&self, mut v: Value) -> bool {
+    pub(crate) fn is_callable(&self, v: Value) -> bool {
         #[cfg(feature = "jit")]
         if crate::vm::array_cb_fast_path_enabled()
             && v.is_heap()
@@ -767,45 +779,39 @@ impl<'p> Vm<'p> {
         {
             return true;
         }
-        loop {
-            // An [[IsHTMLDDA]] exotic (`document.all`) is callable (returns undefined).
-            if v.is_heap() && self.is_htmldda_index(v.heap_index()) {
-                return true;
+        if !v.is_heap() {
+            return false;
+        }
+        // An [[IsHTMLDDA]] exotic (`document.all`) is callable (returns undefined).
+        if self.is_htmldda_index(v.heap_index()) {
+            return true;
+        }
+        match self.heap.get(v.heap_index()) {
+            HeapObj::Func(_)
+            | HeapObj::Closure { .. }
+            | HeapObj::Bound { .. }
+            | HeapObj::Wrapped { .. }
+            | HeapObj::Native(_)
+            | HeapObj::NativeClosure { .. } => true,
+            // The native resolve/reject functions (new Promise executor args,
+            // capability functions) and combinator elements are functions.
+            HeapObj::BoundResolver { .. } | HeapObj::CombinatorResolver { .. } => true,
+            // A class constructor IS callable (typeof is "function"): it can be
+            // bound (`C.bind()`) and passed where a function is expected. Calling
+            // one without `new` still throws (the Call op / call_value route a
+            // Class to resolve_callable, which rejects it) — per spec that throw
+            // is "class constructor cannot be invoked without 'new'".
+            HeapObj::Class(_) => true,
+            // A built-in constructor object (String/Number/Array/…) is callable
+            // (typeof is "function"); so is %Function.prototype% itself (a
+            // built-in function that accepts any args and returns undefined).
+            HeapObj::Object(m) => {
+                m.is_ctor || (self.fn_proto != 0 && v.heap_index() == self.fn_proto)
             }
-            if !v.is_heap() {
-                return false;
-            }
-            return match self.heap.get(v.heap_index()) {
-                HeapObj::Func(_)
-                | HeapObj::Closure { .. }
-                | HeapObj::Bound { .. }
-                | HeapObj::Wrapped { .. }
-                | HeapObj::Native(_)
-                | HeapObj::NativeClosure { .. } => true,
-                // The native resolve/reject functions (new Promise executor args,
-                // capability functions) and combinator elements are functions.
-                HeapObj::BoundResolver { .. } | HeapObj::CombinatorResolver { .. } => true,
-                // A class constructor IS callable (typeof is "function"): it can be
-                // bound (`C.bind()`) and passed where a function is expected. Calling
-                // one without `new` still throws (the Call op / call_value route a
-                // Class to resolve_callable, which rejects it) — per spec that throw
-                // is "class constructor cannot be invoked without 'new'".
-                HeapObj::Class(_) => true,
-                // A built-in constructor object (String/Number/Array/…) is callable
-                // (typeof is "function"); so is %Function.prototype% itself (a
-                // built-in function that accepts any args and returns undefined).
-                HeapObj::Object(m) => {
-                    m.is_ctor || (self.fn_proto != 0 && v.heap_index() == self.fn_proto)
-                }
-                // A Proxy is callable iff its target is — the [[Call]] slot is
-                // fixed at creation, and REVOCATION does not change callability
-                // (the target field survives revocation behind the flag).
-                HeapObj::Proxy { target, .. } => {
-                    v = *target;
-                    continue;
-                }
-                _ => false,
-            };
+            // A Proxy is callable iff its target was — the [[Call]] slot is
+            // fixed at creation, and REVOCATION does not change callability.
+            HeapObj::Proxy { callable, .. } => *callable,
+            _ => false,
         }
     }
 
@@ -1708,20 +1714,32 @@ impl<'p> Vm<'p> {
     /// one two-unit string, a lone surrogate its own one-unit string (never
     /// U+FFFD), ASCII from the interned single-character table. `None` when
     /// `v` is not a string.
-    pub(crate) fn string_iter_values(&mut self, v: Value, max: usize) -> Option<Vec<Value>> {
+    pub(crate) fn string_iter_values(
+        &mut self,
+        v: Value,
+        max: usize,
+    ) -> Result<Option<Vec<Value>>, Thrown> {
         if !v.is_heap() {
-            return None;
+            return Ok(None);
         }
         let si = match self.heap.get(v.heap_index()) {
             HeapObj::Str(_) | HeapObj::Cons { .. } => v.heap_index(),
             HeapObj::Boxed { kind: 0, value } if value.is_heap() => value.heap_index(),
-            _ => return None,
+            _ => return Ok(None),
         };
-        let cps: Vec<u32> = {
-            let bytes = self.heap.str_wtf8_cow(si)?;
-            crate::heap::wtf8_code_points(&bytes).take(max).collect()
+        let most = self.heap.str_units(si).unwrap_or(0).min(max);
+        self.charge_native_work((most as u64).saturating_mul(16))?;
+        self.admit_bulk(most, std::mem::size_of::<u32>())?;
+        let cps: Vec<u32> = match self.heap.str_wtf8_cow(si) {
+            Some(bytes) => crate::heap::wtf8_code_points(&bytes).take(max).collect(),
+            None => return Ok(None),
         };
-        Some(cps.into_iter().map(|cp| self.str_from_cp(cp)).collect())
+        let mut out = self.bulk_vec(cps.len())?;
+        for (i, cp) in cps.into_iter().enumerate() {
+            self.instrument_drain_heap_check(i + 1)?;
+            out.push(self.str_from_cp(cp));
+        }
+        Ok(Some(out))
     }
 
     /// GetIterator that ALWAYS returns a real iterator OBJECT by invoking
@@ -1978,7 +1996,7 @@ impl<'p> Vm<'p> {
                     self.get_prop(v, "@@iterator")?
                 };
                 if fast || self.builtin_iter_pristine(v, it, true) {
-                    if let Some(cps) = self.string_iter_values(v, max as usize) {
+                    if let Some(cps) = self.string_iter_values(v, max as usize)? {
                         return Ok(self.alloc_array_current_realm(cps));
                     }
                     // Array destructuring's GetIterator reaches
@@ -2204,7 +2222,7 @@ impl<'p> Vm<'p> {
                 None => break,
             };
             native_work = native_work.saturating_add(1);
-            if let Err(e) = self.preflight_native_iteration_work(native_work) {
+            if let Err(e) = self.bound_native_loop(native_work) {
                 close_and_throw!(e);
             }
             if !self.is_object_value(entry) {
@@ -2235,6 +2253,16 @@ impl<'p> Vm<'p> {
             map.set(&pk, v);
         }
         Ok(self.alloc_object_current_realm(map))
+    }
+
+    /// Bound, charge and admit a fill of a Set or Map from the `count` entries
+    /// of a pristine source, which runs inside one instruction.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn admit_collection_fill(&mut self, count: usize) -> Result<(), Thrown> {
+        // An entry and its place in the hash index.
+        const ENTRY_BYTES: usize = 32;
+        self.admit_lookups(count as u64)?;
+        self.admit_bulk(count, ENTRY_BYTES)
     }
 
     /// AddEntriesFromIterable using a collection's OBSERVABLE adder (Map/WeakMap
@@ -2281,7 +2309,7 @@ impl<'p> Vm<'p> {
                     match src_kind {
                         SetSrc::Arr(len) => {
                             if len > 0 {
-                                self.preflight_native_iteration_work(len as u64)?;
+                                self.admit_collection_fill(len)?;
                                 if let HeapObj::Set(dst) = self.heap.get_mut(cidx) {
                                     if dst.is_empty() && len > 4 {
                                         dst.reserve(len);
@@ -2302,7 +2330,7 @@ impl<'p> Vm<'p> {
                         }
                         SetSrc::Set(len) => {
                             if len > 0 {
-                                self.preflight_native_iteration_work(len as u64)?;
+                                self.admit_collection_fill(len)?;
                                 if let HeapObj::Set(dst) = self.heap.get_mut(cidx) {
                                     if dst.is_empty() && len > 4 {
                                         dst.reserve(len);
@@ -2376,7 +2404,7 @@ impl<'p> Vm<'p> {
                     match src_kind {
                         MapSrc::Arr(len) => {
                             if len > 0 {
-                                self.preflight_native_iteration_work(len as u64)?;
+                                self.admit_collection_fill(len)?;
                                 if let HeapObj::Map { keys, vals } = self.heap.get_mut(cidx) {
                                     if keys.is_empty() && len > 4 {
                                         keys.reserve(len);
@@ -2403,7 +2431,7 @@ impl<'p> Vm<'p> {
                         }
                         MapSrc::Map(len) => {
                             if len > 0 {
-                                self.preflight_native_iteration_work(len as u64)?;
+                                self.admit_collection_fill(len)?;
                                 if let HeapObj::Map { keys, vals } = self.heap.get_mut(cidx) {
                                     if keys.is_empty() && len > 4 {
                                         keys.reserve(len);
@@ -2471,7 +2499,7 @@ impl<'p> Vm<'p> {
                 None => break,
             };
             native_work = native_work.saturating_add(1);
-            if let Err(e) = self.preflight_native_iteration_work(native_work) {
+            if let Err(e) = self.bound_native_loop(native_work) {
                 close_and_throw!(e);
             }
             if pair {
@@ -2626,10 +2654,15 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        let mut items = match self.heap.get(arr_idx) {
-            HeapObj::Array(items) => items.clone(),
+        let len = match self.heap.get(arr_idx) {
+            HeapObj::Array(items) => items.len(),
             _ => return Ok(Vec::new()),
         };
+        self.charge_native_work(len as u64)?;
+        let mut items = self.bulk_vec(len)?;
+        if let HeapObj::Array(from) = self.heap.get(arr_idx) {
+            items.extend_from_slice(from);
+        }
         if !Value::any_hole(&items) {
             return Ok(items);
         }
@@ -2710,6 +2743,10 @@ impl<'p> Vm<'p> {
     ) -> Result<(), Thrown> {
         let mut n = 0usize;
         loop {
+            // The accumulator is about to double.
+            if n >= 8192 && n.is_power_of_two() {
+                self.admit_bulk(n * 2, std::mem::size_of::<Value>())?;
+            }
             let res = match next {
                 Some(f) => {
                     let res = self.call_value(f, iter, &[])?;
@@ -2877,7 +2914,7 @@ impl<'p> Vm<'p> {
         // A string splits by CODE POINT, exactly — a lone surrogate is its own
         // one-unit string, as the String iterator yields it, not the U+FFFD
         // the lossy `char` view substituted.
-        if let Some(cps) = self.string_iter_values(v, usize::MAX) {
+        if let Some(cps) = self.string_iter_values(v, usize::MAX)? {
             return Ok(cps);
         }
         enum Plan {
@@ -2932,8 +2969,10 @@ impl<'p> Vm<'p> {
                         "TypeError: TypedArray is detached or out of bounds",
                     ));
                 };
-                self.preflight_native_iteration_work(n as u64)?;
-                (0..n).map(|i| self.ta_element_get(ta, i)).collect()
+                self.admit_native_work((n as u64).saturating_mul(8))?;
+                let mut out = self.bulk_vec(n)?;
+                out.extend((0..n).map(|i| self.ta_element_get(ta, i)));
+                out
             }
             Plan::Pairs(ps) => ps
                 .into_iter()
@@ -2989,6 +3028,12 @@ impl<'p> Vm<'p> {
             && self.builtin_iter_fast(src, false)
         {
             let sidx = src.heap_index();
+            let count = match self.heap.get(sidx) {
+                HeapObj::Array(items) => items.len(),
+                HeapObj::Set(items) => items.len(),
+                _ => 0,
+            };
+            self.admit_bulk(count, std::mem::size_of::<Value>())?;
             match self.heap.get(sidx) {
                 HeapObj::Array(_)
                     if (self.array_js_len.is_empty() || !self.array_js_len.has(sidx))
@@ -3014,7 +3059,7 @@ impl<'p> Vm<'p> {
                         let mut elems = if len <= crate::heap::ARR_POOL_MAX_CAP {
                             self.heap.take_arr_buf(len)
                         } else {
-                            Vec::with_capacity(len)
+                            self.bulk_vec(len)?
                         };
                         if let HeapObj::Str(js) = self.heap.get(sidx) {
                             elems.extend(js.as_bytes().iter().map(|&b| Value::heap(b as u32)));
@@ -3283,6 +3328,9 @@ impl<'p> Vm<'p> {
                     "RangeError: iterator produced more values than the engine's limit",
                 ));
             }
+            if let Err(e) = self.reserve_array_store(acc, 1) {
+                close_and_throw!(e);
+            }
             if let HeapObj::Array(items) = self.heap.get_mut(acc) {
                 items.push(mapped);
             }
@@ -3488,6 +3536,9 @@ impl<'p> Vm<'p> {
                         break Err(Thrown::from_static(
                             "RangeError: iterator produced more values than the engine's limit",
                         ));
+                    }
+                    if let Err(e) = self.reserve_array_store(acc, 1) {
+                        close_and_throw!(e);
                     }
                     if let HeapObj::Array(items) = self.heap.get_mut(acc) {
                         items.push(mapped);

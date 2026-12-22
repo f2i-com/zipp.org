@@ -396,6 +396,18 @@ const HEAP_WALK_FOOTPRINT_SLACK: usize = 64 * 1024;
 /// own. See `Recorder::growth_level`.
 const HEAP_GROWTH_MAJOR_STEP: usize = 8 * 1024 * 1024;
 
+/// The smallest request [`super::Vm::instrument_admit_bulk`] looks at. Below it
+/// the poll behind the instruction is soon enough.
+const BULK_ADMIT_BYTES: usize = 64 * 1024;
+
+/// Work done natively for the guest, against the step budget. A unit is what
+/// moving one element takes, and 64 of those (512 bytes) take about as long as
+/// an interpreted instruction does in a WebAssembly module.
+const NATIVE_UNITS_PER_STEP: u64 = super::NATIVE_STEP_UNITS;
+
+/// Work that is not charged at all: a short array or string costs what it did.
+const NATIVE_WORK_FREE_UNITS: u64 = 4096;
+
 fn heap_walk_stride_for(slots: usize) -> u32 {
     if slots < 4_096 {
         1
@@ -485,6 +497,11 @@ pub(crate) struct Recorder {
     growth_major: u64,
     /// A walk asked for a major on growth; cleared when one completes.
     growth_gc_pending: bool,
+    /// What bulk operations have taken since `note_bulk_bytes` last asked for
+    /// a collection.
+    bulk_bytes: usize,
+    /// The heap estimate as the last major collection left it: no garbage.
+    live_after_major: usize,
     /// Combined UTF-8 bytes retained for stdout/stderr lines, including the
     /// newline written for each line; `usize::MAX` means unlimited.
     pub(crate) output_limit: usize,
@@ -609,6 +626,8 @@ impl Recorder {
             growth_level: 0,
             growth_major: u64::MAX,
             growth_gc_pending: false,
+            bulk_bytes: 0,
+            live_after_major: 0,
             output_limit: usize::MAX,
             output_used: 0,
             output_exhausted: false,
@@ -1382,11 +1401,20 @@ impl super::Vm<'_> {
         if let Some(message) = rec.terminal_message() {
             return Err(message);
         }
-        // The walk is priced only when a finite ceiling actually consumes it.
-        if rec.heap_limit == usize::MAX {
-            return Ok(());
+        if bytes > rec.heap_limit {
+            // Never admitted, so nothing is done that could be charged.
+            let rec = rec_mut!(self).expect("recorder checked present above");
+            return Err(rec.exhaust(ResourceExhaustion::Heap));
         }
-        let heap_limit = rec.heap_limit;
+        if fresh >= BULK_ADMIT_BYTES {
+            self.charge_bulk_bytes(fresh)?;
+            self.note_bulk_bytes(fresh);
+        }
+        // The walk is priced only when a finite ceiling actually consumes it.
+        let heap_limit = match self.instr_rec.as_ref() {
+            Some(rec) if rec.heap_limit != usize::MAX => rec.heap_limit,
+            _ => return Ok(()),
+        };
 
         // The early returns above spare an UNinstrumented run the walk. They do
         // nothing for the hardened profile, which always attaches a recorder and
@@ -1415,7 +1443,7 @@ impl super::Vm<'_> {
         //     ticks. The drift window is bounded by the stride, not by the
         //     workload.
         let estimate = self.instrument_heap_estimate();
-        if bytes > heap_limit.saturating_sub(estimate) {
+        if self.builder_over_ceiling(bytes, fresh, estimate, heap_limit) {
             let rec = rec_mut!(self)
                 .expect("recorder checked present above");
             return Err(rec.exhaust(ResourceExhaustion::Heap));
@@ -1433,12 +1461,155 @@ impl super::Vm<'_> {
 
         // The live audit, not the reported peak (`heap_bytes`).
         let resident = self.audit_heap_bytes();
-        let rec = rec_mut!(self)
-            .expect("recorder checked present above");
-        if bytes > heap_limit.saturating_sub(resident) {
+        if self.builder_over_ceiling(bytes, 0, resident, heap_limit) {
+            let rec = rec_mut!(self)
+                .expect("recorder checked present above");
             return Err(rec.exhaust(ResourceExhaustion::Heap));
         }
         Ok(())
+    }
+
+    /// Whether `bytes` more is past the ceiling of a heap that holds `held`.
+    /// Of what it holds, what has come since the last major collection may be
+    /// garbage. If the request fits without that, and stays within half as much
+    /// again with it, it is let through: the poll behind the instruction
+    /// collects first and decides.
+    /// A builtin that collects as it goes, a replacement for one, is asked to
+    /// now and then: a collection for each append took a minute for 100,000.
+    #[inline]
+    fn builder_over_ceiling(&mut self, bytes: usize, fresh: usize, held: usize, limit: usize) -> bool {
+        if bytes <= limit.saturating_sub(held) {
+            return false;
+        }
+        let most = limit.saturating_add(limit / 2);
+        let Some(rec) = self.instr_rec.as_ref() else {
+            return false;
+        };
+        let live = rec.live_after_major.max(rec.heap_audit_non_heap.get());
+        if bytes > limit.saturating_sub(live) || bytes > most.saturating_sub(held) {
+            return true;
+        }
+        if fresh < BULK_ADMIT_BYTES {
+            self.note_bulk_bytes(fresh);
+        }
+        false
+    }
+
+    /// Admit `bytes` one instruction is about to take in one piece, or hold
+    /// until it ends: the doubled store of a bulk append, an argument list, the
+    /// key strings of a wide object.
+    ///
+    /// The work of filling them is charged to the step budget with it.
+    ///
+    /// The poll behind the instruction gives the ceiling's verdict, and it can
+    /// collect first, so what would only be over by garbage is not refused
+    /// here. This stops what that poll would come too late for: a request
+    /// larger than the whole ceiling, or one that takes the heap past half as
+    /// much again. `[...b, ...b]` in a loop had no such stop: the store
+    /// doubled past the ceiling inside one instruction, to where the allocator
+    /// refused, which aborts a native process and traps a WebAssembly module.
+    #[inline]
+    pub(crate) fn instrument_admit_bulk(&mut self, bytes: usize) -> Tick {
+        if self.instr_rec.is_none() || bytes < BULK_ADMIT_BYTES {
+            return Ok(());
+        }
+        self.instrument_admit_bulk_recorded(bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn instrument_admit_bulk_recorded(&mut self, bytes: usize) -> Tick {
+        let Some(rec) = rec_mut!(self) else {
+            return Ok(());
+        };
+        if let Some(message) = rec.terminal_message() {
+            return Err(message);
+        }
+        let limit = rec.heap_limit;
+        if bytes > limit.saturating_sub(rec.heap_audit_non_heap.get()) {
+            return Err(rec.exhaust(ResourceExhaustion::Heap));
+        }
+        self.charge_bulk_bytes(bytes)?;
+        self.note_bulk_bytes(bytes);
+        if limit == usize::MAX {
+            return Ok(());
+        }
+        let most = limit.saturating_add(limit / 2);
+        let fits = |held: usize| bytes <= most.saturating_sub(held);
+        // The allocator's figure also asks for a walk: it sees growth in place,
+        // which the estimate does not. It counts what is not this heap's too,
+        // so it never convicts by itself, and only a request that moves as much
+        // memory as the walk reads is worth one.
+        let walk = !fits(self.instrument_heap_estimate())
+            || (bytes / 16 >= self.heap.len() && !fits(crate::heap::footprint_bytes()));
+        if !walk || fits(self.audit_heap_bytes()) {
+            return Ok(());
+        }
+        let rec = rec_mut!(self).expect("recorder checked present above");
+        Err(rec.exhaust(ResourceExhaustion::Heap))
+    }
+
+    /// Count what bulk operations take, and ask for a collection each time it
+    /// comes to a quarter of the room the ceiling leaves the heap. What they
+    /// drop is garbage that a refusal cannot tell from what is held, and a
+    /// host whose allocator reports nothing has no other sign of it.
+    fn note_bulk_bytes(&mut self, bytes: usize) {
+        let Some(rec) = rec_mut!(self) else {
+            return;
+        };
+        if rec.heap_limit == usize::MAX {
+            return;
+        }
+        let room = rec.heap_limit.saturating_sub(rec.heap_audit_non_heap.get());
+        rec.bulk_bytes = rec.bulk_bytes.saturating_add(bytes);
+        if rec.bulk_bytes >= room / 4 {
+            rec.bulk_bytes = 0;
+            // Much of it grew stores in place, which only the walk behind that
+            // collection sees.
+            self.heap.request_major();
+            self.heap.request_growth_walk();
+        }
+    }
+
+    /// The allocator refused memory for a guest's request. Under a heap
+    /// ceiling that is the ceiling's own exhaustion: there is no more memory,
+    /// whatever the figures say.
+    #[cold]
+    pub(crate) fn instrument_allocation_refused(&mut self) -> Option<&'static str> {
+        let rec = rec_mut!(self)?;
+        if rec.heap_limit == usize::MAX {
+            return None;
+        }
+        Some(rec.terminal_message().unwrap_or_else(|| rec.exhaust(ResourceExhaustion::Heap)))
+    }
+
+    /// Charge `units` of work a builtin does on `n` guest elements inside one
+    /// instruction, at a step for every [`NATIVE_UNITS_PER_STEP`]. A short
+    /// operation costs nothing, as before; a long one no longer runs for free
+    /// against a budget that is a WebAssembly module's only clock.
+    #[inline]
+    pub(crate) fn instrument_native_work(&mut self, units: u64) -> Tick {
+        if units < NATIVE_WORK_FREE_UNITS || self.instr_rec.is_none() {
+            return Ok(());
+        }
+        self.instrument_native_work_recorded(units)
+    }
+
+    /// The work of filling `bytes` a builtin takes in one piece.
+    #[cold]
+    #[inline(never)]
+    fn charge_bulk_bytes(&mut self, bytes: usize) -> Tick {
+        self.instrument_native_work_recorded(bytes as u64 / 8)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn instrument_native_work_recorded(&mut self, units: u64) -> Tick {
+        self.charge_steps((units / NATIVE_UNITS_PER_STEP).min(i64::MAX as u64) as i64);
+        match self.instr_rec.as_ref().and_then(|rec| rec.terminal_message()) {
+            Some(message) => Err(message),
+            None => Ok(()),
+        }
     }
 
     /// Mark retained growth outside `HeapObj` payloads. The cheap heap estimate
@@ -2542,8 +2713,10 @@ impl super::Vm<'_> {
         }
         // A conviction that waited for this major is decided now.
         if after_major {
+            let live = self.instrument_heap_estimate();
             if let Some(rec) = rec_mut!(self) {
                 rec.ceiling_gc_pending = false;
+                rec.live_after_major = live;
             }
         }
         let force = !self.heap.payload_accounting_enabled();
@@ -2696,9 +2869,14 @@ impl super::Vm<'_> {
     /// every 1,024 steps turns that into the ceiling's catchable RangeError
     /// while the request is still affordable; the check is the O(1) estimate
     /// with the growth reserve, and it never advances the walk stride.
+    ///
+    /// Each element is charged as a step too, by the 1,024.
     pub(crate) fn instrument_drain_heap_check(&mut self, steps: usize) -> Result<(), super::Thrown> {
         if steps & 1023 != 0 {
             return Ok(());
+        }
+        if steps != 0 {
+            self.charge_native_work(1024 * NATIVE_UNITS_PER_STEP)?;
         }
         self.instrument_heap_poll_inner(0, false)
             .map_err(|message| super::Thrown(message.into()))

@@ -1303,6 +1303,33 @@ const MAX_NATIVE_RECURSION_DEPTH: u32 = 32;
 #[cfg(not(feature = "safe-sandbox"))]
 const MAX_NATIVE_RECURSION_DEPTH: u32 = 4096;
 
+/// Hard cap on builtins entered from builtins (`with_builtin_call_guard`): a
+/// `toString` that is itself a builtin, an iterator helper stepping the helper
+/// under it. Such a call pushes no interpreter frame and starts no `run_loop`,
+/// so neither cap above ever saw it, and
+/// `String({toString: String.prototype.trim})` ran off the stack.
+///
+/// A declared stack is bounded by its floor, which is exact, so the cap is only
+/// for a host that declared none (`builtin_call_cap`). In a WebAssembly module
+/// it always applies as well: the floor watches the module's own stack, and the
+/// machine stack under it, which the embedder owns, cannot be measured from
+/// here. It is higher than the two caps above because honest programs chain
+/// this way (an iterator pipeline, nested arrays printed) and a level is one
+/// call, not a whole interpreter activation.
+#[cfg(target_arch = "wasm32")]
+pub const MAX_BUILTIN_CALL_DEPTH: u32 = 200;
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_BUILTIN_CALL_DEPTH: u32 = 4096;
+
+/// How deep builtins may enter builtins in a VM made on this thread now.
+fn builtin_call_cap() -> u32 {
+    if cfg!(target_arch = "wasm32") || helpers_misc::declared_stack_floor() == 0 {
+        MAX_BUILTIN_CALL_DEPTH
+    } else {
+        u32::MAX
+    }
+}
+
 /// Hard cap on CONSECUTIVE tail-reuse activations (`try_tail_reuse`) with no
 /// intervening frame pop. Proper tail calls run in O(1) frames, so runaway
 /// strict-mode tail recursion (`return f()` forever) never trips MAX_FRAMES —
@@ -4164,6 +4191,10 @@ pub struct Vm<'p> {
     /// meta-operations. Unlike `run_loop_depth`, this covers transparent native
     /// forwarding that never re-enters the bytecode loop.
     native_recursion_depth: u32,
+    /// Builtins entered from builtins and still running, and how many may be
+    /// (see [`MAX_BUILTIN_CALL_DEPTH`]).
+    builtin_call_depth: u32,
+    builtin_call_cap: u32,
     /// Consecutive `try_tail_reuse` activations since the last frame pop.
     /// Tail reuse grows neither `frames` nor the native stack, so runaway
     /// tail recursion is invisible to both depth guards — this streak counter
@@ -4228,6 +4259,9 @@ pub struct Vm<'p> {
     /// followed by a 0 byte, which no escape-free member name holds), the
     /// plan its objects share and their shape (`mathjson::JsonKeyPlans`).
     pub(crate) json_key_plans: mathjson::JsonKeyPlans,
+    /// Where in its text the running `JSON.parse` next looks at the heap
+    /// ceiling; `usize::MAX` without a recorder.
+    json_poll_at: usize,
     /// Short-subject ASCII execs each RegExp without a byte-optimized twin
     /// has run on its base program (`ensure_regexp_ascii_twin_deferred`),
     /// keyed by heap index; an entry leaves when its twin is built. A reused
@@ -6139,6 +6173,84 @@ impl<'p> Vm<'p> {
     }
 }
 
+/// Units of native work ([`Vm::charge_native_work`]) in one step.
+pub(crate) const NATIVE_STEP_UNITS: u64 = 64;
+
+impl<'p> Vm<'p> {
+    /// Admit `count` items of `size` bytes that one instruction is about to
+    /// take (`instrument_admit_bulk`). Nothing to ask without a recorder.
+    #[inline]
+    pub(crate) fn admit_bulk(&mut self, count: usize, size: usize) -> Result<(), Thrown> {
+        #[cfg(feature = "instrument")]
+        self.instrument_admit_bulk(count.saturating_mul(size))
+            .map_err(|message| Thrown(message.into()))?;
+        #[cfg(not(feature = "instrument"))]
+        let _ = (count, size);
+        Ok(())
+    }
+
+    /// Charge native work that grows with its input to the step budget: a unit
+    /// for each element copied, [`NATIVE_STEP_UNITS`] for each property looked
+    /// up (`instrument_native_work`).
+    #[inline]
+    pub(crate) fn charge_native_work(&mut self, units: u64) -> Result<(), Thrown> {
+        #[cfg(feature = "instrument")]
+        self.instrument_native_work(units)
+            .map_err(|message| Thrown(message.into()))?;
+        #[cfg(not(feature = "instrument"))]
+        let _ = units;
+        Ok(())
+    }
+
+    /// Bound a loop over `count` guest elements inside one instruction
+    /// (`preflight_native_iteration_work`) and charge the step budget for it.
+    /// For a count known before the loop; a running total is only bounded.
+    #[inline]
+    pub(crate) fn admit_native_work(&mut self, count: u64) -> Result<(), Thrown> {
+        self.preflight_native_iteration_work(count)?;
+        self.charge_native_work(count)
+    }
+
+    /// [`Self::admit_native_work`] for a loop that looks each of `count`
+    /// indices up as a property (an array-like, an array with an overlay).
+    #[inline]
+    pub(crate) fn admit_lookups(&mut self, count: u64) -> Result<(), Thrown> {
+        self.preflight_native_iteration_work(count)?;
+        self.charge_native_work(count.saturating_mul(NATIVE_STEP_UNITS))
+    }
+
+    /// Charge a set operation for the elements of the Sets among `sets`, each
+    /// of which it may look up.
+    pub(crate) fn charge_set_walk(&mut self, sets: &[Value]) -> Result<(), Thrown> {
+        let mut elements = 0u64;
+        for v in sets {
+            if let Some(crate::heap::HeapObj::Set(items)) = v.is_heap().then(|| self.heap.get(v.heap_index())) {
+                elements += items.len() as u64;
+            }
+        }
+        self.charge_native_work(elements.saturating_mul(NATIVE_STEP_UNITS))
+    }
+
+    /// Bound, charge and watch the memory of a loop that steps an iterator it
+    /// does not know the length of; `done` is how many elements it has had.
+    #[inline]
+    pub(crate) fn bound_native_loop(&mut self, done: u64) -> Result<(), Thrown> {
+        self.preflight_native_iteration_work(done)?;
+        self.instrument_drain_heap_check(done as usize)
+    }
+
+    /// The error for memory the allocator refused: the heap ceiling's own
+    /// under a ceiling, a RangeError the guest can catch without one.
+    #[cold]
+    pub(crate) fn allocation_refused(&mut self) -> Thrown {
+        #[cfg(feature = "instrument")]
+        if let Some(message) = self.instrument_allocation_refused() {
+            return Thrown(message.into());
+        }
+        Thrown::from_static("RangeError: array allocation failed")
+    }
+}
+
 impl<'p> Vm<'p> {
     /// May another native re-entry (a nested `run_loop`, a compiled callback's
     /// native entry) not start here? Past the depth cap, or below the floor
@@ -6169,10 +6281,30 @@ impl<'p> Vm<'p> {
         self.native_recursion_depth -= 1;
         result
     }
+
+    /// Run a builtin that another builtin calls (`call_value` with a native
+    /// callee, and the natives that recurse into themselves over nested data).
+    /// The interpreter's own calls of a builtin do not come this way: they
+    /// start from a `run_loop`, which is bounded already.
+    #[inline]
+    pub(crate) fn with_builtin_call_guard<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Thrown>,
+    ) -> Result<T, Thrown> {
+        if self.builtin_call_depth >= self.builtin_call_cap
+            || helpers_misc::stack_addr() < self.stack_floor
+        {
+            return Err(native_recursion_exceeded());
+        }
+        self.builtin_call_depth += 1;
+        let result = f(self);
+        self.builtin_call_depth -= 1;
+        result
+    }
 }
 
-/// [`Vm::with_native_recursion_guard`]'s refusal, out of the generic body:
-/// one copy of the message's construction, not one per caller.
+/// The refusal of the two guards above, out of the generic bodies: one copy of
+/// the message's construction, not one per caller.
 #[cold]
 #[inline(never)]
 fn native_recursion_exceeded() -> Thrown {

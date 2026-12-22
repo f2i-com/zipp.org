@@ -844,8 +844,8 @@ The table is held to the artifact by `tests/node/profile-matches-readme.cjs`:
 every figure below that the engine owns is read back from `zippProfile()`, the
 JSON record the module exports of its own limits and semantics, so a host can
 inspect what it loaded rather than trust this page. The rows the table does not
-cover that way (string, regex, BigInt, array and nesting ceilings) come from
-`zipp-vm`'s own constants. Four of them — the regex pattern size, the BigInt
+cover that way (regex, BigInt and nesting ceilings) come from `zipp-vm`'s own
+constants. Four of them — the regex pattern size, the BigInt
 magnitude, `join` recursion and JSON nesting — are `SandboxCaps::DEFAULT`,
 which a native `zipp-vm` embedder of the `safe-sandbox` profile can move per
 VM with `ScriptState::set_sandbox_caps`; this module keeps the defaults.
@@ -861,14 +861,16 @@ VM with `ScriptState::set_sandbox_caps`; this module keeps the defaults.
 | VM execution | 50,000,000 bytecode instructions total by default, starting at guest top-level execution; a host may size the allowance through `setInstructionBudget`, before or after `initScript`, up to 2,000,000,000 |
 | Payload-aware VM heap high-water | 536,870,912 bytes |
 | WebAssembly linear memory | 1,073,741,824-byte link-time maximum |
-| One materialized guest string | 1,048,576 WTF-8 bytes; concatenation ropes and padding additionally cap their UTF-16-unit growth at 262,144 |
+| One materialized guest string | 134,217,728 WTF-8 bytes; concatenation and padding additionally stop at 67,108,864 UTF-16 units |
 | One regular-expression pattern | 16,384 UTF-8/WTF-8 source bytes; 32 nested groups/Unicode sets and 64 explicit alternatives per disjunction; Unicode-property expansion limited to 32,768 intervals, 4,096 string alternatives, and 65,536 string code points; 4,194,304 retained compiled-program bytes; compile cache limited to 32 entries |
 | One BigInt magnitude | 1,048,576 bits (approximately 128 KiB) |
-| One eager dense array/result | 131,072 elements; larger spec-visible lengths remain sparse where supported |
+| One eager dense array/result | 4,194,304 elements; larger spec-visible lengths remain sparse where supported, and `map` over an array-like or an array with holes stops at 131,072 |
+| One `ArrayBuffer` | 134,217,728 bytes |
 | JavaScript call frames | 4,096 active frames |
 | Native VM re-entry | 32 simultaneous interpreter entries (`MAX_RUN_LOOP_DEPTH`: the outer run plus at most 31 nested callbacks, traps and builtin-resumed generators); a 33rd throws a catchable `RangeError`. The release gate runs `tests/node/native-depth.cjs` against both variants' stacks: 20 nested entries run and 200 are refused without a trap |
+| Builtins calling builtins | 200 active calls (an accessor, iterator helper or conversion whose function is itself a builtin); one more throws a catchable `RangeError` |
 | Proxy/prototype native meta-operation recursion | 32 guest-controlled transparent forwarding/prototype edges |
-| Guarded array-like/list-building native loops | 262,144 guest-directed iterations; recursive array flattening is capped at 64 active levels |
+| Guarded array-like/list-building native loops | 67,108,864 guest-directed iterations, and work proportional to a length is charged to the instruction budget; recursive array flattening is capped at 64 active levels |
 | Array `join`/`toString`/`toLocaleString` recursion | 4 active nested arrays; cycles contribute an empty element and deeper acyclic graphs throw `RangeError` |
 | JSON parse/stringify nesting | 64 levels, with bounded traversal/output work |
 | JSON replacer/object-key snapshots | 8,388,608 private allocation bytes per stringify, including key and container capacities |

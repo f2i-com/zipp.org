@@ -63,6 +63,28 @@ for (const [name, [lang, make, expected, hostileDepth = HOSTILE_DEPTH]] of Objec
   ok(`${name}: ${hostileDepth} is refused as a catchable error, not a trap`, !deep.ok && /call stack|RecursionError|recursion/i.test(message), deep.ok ? "ran" : message.slice(0, 80));
   ok(`${name}: the instance stays healthy afterwards`, healthy());
 }
+// Builtins that call builtins, with no guest code between them: no run loop is
+// entered, so their own cap (MAX_BUILTIN_CALL_DEPTH) refuses the runaway, on
+// the module's shadow stack and the host's machine stack alike.
+for (const [name, body] of Object.entries({
+  "a toString that is a String method": "const o = {}; for (const k of ['trim', 'toUpperCase', 'normalize']) { o.toString = String.prototype[k]; try { String(o); } catch (e) { if (!(e instanceof RangeError)) throw e; } } o.toString = String.prototype.padEnd; String(o);",
+  "a then that is Promise.prototype.catch": "const p = {}; p.then = Promise.prototype.catch; p.then();",
+  "a proxy handler that inherits its proxy": "const h = {}, p = new Proxy({}, h); Object.setPrototypeOf(h, p); p.x;",
+  "a proxy that is its handler's trap": "const h = {}, p = new Proxy(function () {}, h); h.apply = p; p();",
+  "proxies of proxies": "let p = {}; for (let i = 0; i < 1e4; i++) p = new Proxy(p, { get: Reflect.get }); p.x;",
+  "iterator helpers of iterator helpers": "let i = [1].values(); for (let k = 0; k < 1e4; k++) i = i.map((x) => x); i.next();",
+  "a sort comparator that is a chain of proxies": "let c = (a, b) => a - b; for (let i = 0; i < 1e4; i++) c = new Proxy(c, {}); [2, 1].sort(c);",
+})) {
+  const r = run("javascript", `try { ${body} console.log("ran"); } catch (e) { console.log(e instanceof RangeError); }`);
+  ok(`${name}: refused as a catchable RangeError`, r.ok && r.out === "true", r.ok ? r.out : r.error);
+  ok(`${name}: the instance stays healthy afterwards`, healthy());
+}
+{
+  // What such recursion is used for runs: 60 helpers over helpers, an array
+  // nested as deep as JSON allows, one shared so often that it has 2**20 paths.
+  const r = run("javascript", "let i = [1, 2].values(); for (let k = 0; k < 60; k++) i = i.map((x) => x + 1); console.log([...i].join()); let a = [7]; for (let k = 0; k < 60; k++) a = [a]; console.log(a.flat(Infinity)[0]); let g = []; for (let k = 0; k < 20; k++) g = [g, g]; console.log(g.flat(Infinity).length);");
+  ok("ordinary nesting of builtins runs", r.ok && r.out === "61,6270", r.ok ? r.out : r.error);
+}
 if (hasPython) {
   // Runtime paths that call back into Python from a loop of their own (a
   // `sorted` key, `list.count` with a user `__eq__`, a dataclass `__eq__`)

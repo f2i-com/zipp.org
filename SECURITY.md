@@ -76,7 +76,13 @@ It does not independently deny filesystem or network system calls, and it is not
 a complete memory-safety boundary: the native allocator, standard library,
 toolchain output, and OS remain outside the engines' unsafe-code prohibition.
 Resource meters are also not exact RSS accounting, and a single expensive
-native operation may run between instruction polls.
+native operation may run between instruction polls. Builtins and spreads that
+copy, scan or build in proportion to a length are charged to the instruction
+budget for it, and a large request is admitted against the heap limit before it
+is allocated. Not everything is priced: joining the pieces of a concatenated
+string, comparing long strings, a regular expression's literal search and
+number parsing are not, and the process can still hold a few times the limit
+for a moment while a buffer doubles. The wall-clock deadline is the backstop.
 The VM heap limit starts after parsing and compilation; the source-size cap and
 supervisor deadline cover that phase, but an OS memory limit is needed to bound
 the worker's total resident memory.
@@ -122,7 +128,10 @@ expression chains and the finished tree's depth — so a deeply nested script,
 `eval` or `Function` source fails with a catchable RangeError instead of
 overflowing the native stack. Those bounds are sized for the CLI's 256 MiB
 interpreter thread: an embedder that compiles guest-supplied source with the
-default features should run the engine on a thread with a comparable stack.
+default features should run the engine on a thread with a comparable stack, and
+declare its size with `zipp_vm::set_native_stack_bytes` so that recursion
+through builtins and callbacks is stopped by the stack it has rather than by a
+fixed depth.
 
 ### WebAssembly embedding
 

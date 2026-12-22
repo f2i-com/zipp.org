@@ -50,7 +50,7 @@ fn child(declare: bool) -> String {
 }
 
 /// A declaration is the declaring thread's: a VM on a thread with the default
-/// stack, as an agent's worker has, keeps the small cap and does not overflow.
+/// stack keeps the small cap and does not overflow.
 fn other_thread() -> String {
     zipp_vm::set_native_stack_bytes(STACK);
     let out = std::thread::spawn(|| zipp_vm::run(PROGRAM).expect("compiles"))

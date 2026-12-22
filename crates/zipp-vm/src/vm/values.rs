@@ -3308,6 +3308,7 @@ impl<'p> Vm<'p> {
             if let HeapObj::Symbol { prop_key, .. } = self.heap.get(prim.heap_index()) {
                 return Ok(prop_key.to_string());
             }
+            self.charge_text_scan(prim.heap_index());
         }
         self.to_js_string(prim).map(escape_guest_key)
     }
@@ -3350,6 +3351,8 @@ impl<'p> Vm<'p> {
             if t.is_empty() {
                 return Ok(BigVal::Small(0));
             }
+            // (About four bits a digit.)
+            self.charge_bigint_text((t.len() as u64).saturating_mul(4), 10)?;
             return parse_bigint_str(t)
                 .ok_or_else(|| Thrown::join3("SyntaxError: Cannot convert ", t, " to a BigInt"));
         }
@@ -4229,10 +4232,12 @@ impl<'p> Vm<'p> {
                 } else {
                     0
                 };
+                self.charge_native_work(s.len() as u64 / 8)?;
                 Value::num(parse_int(&s, radix))
             }
             G::ParseFloat => {
                 let s = self.to_js_string(a0)?;
+                self.charge_native_work(s.len() as u64 / 8)?;
                 Value::num(parse_float(&s))
             }
             // isNaN/isFinite are `Number::isNaN/isFinite(? ToNumber(x))`:

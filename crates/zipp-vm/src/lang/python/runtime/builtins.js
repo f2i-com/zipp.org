@@ -883,7 +883,8 @@
             let out = ""; for (let i = 0; i < n; i++) out += to + cps[i];
             return rt.checkedText(out + cps.slice(n).join(""));
         }
-        if (count < 0) return rt.checkedText(s.split(from).join(to));
+        // (`replaceAll` measures its result before it builds one; "$" is special in what it inserts.)
+        if (count < 0) return rt.checkedText(to.indexOf("$") < 0 ? s.replaceAll(from, to) : s.split(from).join(to));
         let out = "", rest = s, n = 0; while (n < count) { const i = rest.indexOf(from); if (i < 0) break; out += rest.slice(0, i) + to; rest = rest.slice(i + from.length); n++; } return rt.checkedText(out + rest);
     }, 3);
     // Parse optional [start, end] code-point bounds onto UTF-16 [u0, u1],

@@ -114,6 +114,7 @@ impl<'p> Vm<'p> {
         if matches!(what, EnumWhat::Keys) && !self.index_key_strs_upto(len) {
             return None;
         }
+        self.charge_listed_keys(len);
         let out: Vec<Value> = match self.heap.get(idx) {
             HeapObj::Array(items) => {
                 let present = items.iter().enumerate().filter(|(_, v)| !v.is_hole());
@@ -187,6 +188,7 @@ impl<'p> Vm<'p> {
             }
             _ => return None,
         }
+        self.charge_listed_keys(vals.len());
         for (pos, k) in misses {
             keys[pos] = self.alloc_key_str(k);
         }
@@ -202,6 +204,12 @@ impl<'p> Vm<'p> {
             }
         };
         Some(self.alloc_array_current_realm(out))
+    }
+
+    /// Charge the walk of an object's own store for `n` keys or values. (A
+    /// spent budget is terminal: the next instruction reports it.)
+    fn charge_listed_keys(&mut self, n: usize) {
+        let _ = self.charge_native_work((n as u64).saturating_mul(16));
     }
 
     /// Ordinary objects whose keys live entirely in their map. Constructors,
@@ -249,6 +257,7 @@ impl<'p> Vm<'p> {
             }
             _ => return,
         }
+        self.charge_listed_keys(out.len());
         for (pos, k) in misses {
             out[pos] = self.alloc_key_str(k);
         }
@@ -352,9 +361,11 @@ impl<'p> Vm<'p> {
         what: EnumWhat,
     ) -> Result<(), Thrown> {
         if matches!(what, EnumWhat::Keys) {
+            self.instrument_drain_heap_check(out.len() + 1)?;
             out.push(self.alloc_key_str(key));
             return Ok(());
         }
+        self.instrument_drain_heap_check(out.len() + 1)?;
         let value = self.get_member(obj, &key, obj)?;
         let item = if matches!(what, EnumWhat::Entries) {
             let k = self.alloc_key_str(key);
@@ -369,19 +380,49 @@ impl<'p> Vm<'p> {
 
     /// Typed arrays and classes have already snapshotted both keys and values.
     #[inline(never)]
-    fn enum_data_pairs(&mut self, pairs: Vec<(String, Value)>, what: EnumWhat) -> Value {
-        let out: Vec<Value> = pairs
-            .into_iter()
-            .map(|(k, v)| match what {
+    fn enum_data_pairs(
+        &mut self,
+        pairs: Vec<(String, Value)>,
+        what: EnumWhat,
+    ) -> Result<Value, Thrown> {
+        let mut out: Vec<Value> = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            self.instrument_drain_heap_check(out.len() + 1)?;
+            out.push(match what {
                 EnumWhat::Keys => self.alloc_key_str(k),
                 EnumWhat::Values => v,
                 EnumWhat::Entries => {
                     let ks = self.alloc_key_str(k);
                     self.alloc_array_current_realm(vec![ks, v])
                 }
-            })
-            .collect();
-        self.alloc_array_current_realm(out)
+            });
+        }
+        Ok(self.alloc_array_current_realm(out))
+    }
+
+    /// How many own properties `obj` holds in the store a key listing walks:
+    /// its elements, a string's units, or its named properties.
+    fn own_key_count(&self, obj: Value) -> usize {
+        if !obj.is_heap() {
+            return 0;
+        }
+        let idx = obj.heap_index();
+        match self.heap.get(idx) {
+            HeapObj::Object(m) => m.live_len(),
+            HeapObj::Array(items) => items.len(),
+            HeapObj::TypedArray { .. } => self.ta_len_kind(idx).0,
+            HeapObj::Boxed { kind: 0, .. } | HeapObj::Str(_) | HeapObj::Cons { .. } => {
+                self.string_exotic_chars(obj).map_or(0, |(_, n)| n)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Admit listing the own keys of `obj`: the names are held in host memory
+    /// until the last is made, and each is a property lookup.
+    pub(super) fn admit_own_keys(&mut self, obj: Value) -> Result<(), Thrown> {
+        let n = self.own_key_count(obj);
+        self.admit_keys(n)
     }
 
     fn object_enum_own_inner(&mut self, obj: Value, what: EnumWhat) -> Result<Value, Thrown> {
@@ -394,6 +435,7 @@ impl<'p> Vm<'p> {
             // insertion order; use the ordinary side-table implementation.
             self.materialize_regexp_result_props(obj.heap_index());
         }
+        self.admit_own_keys(obj)?;
         // A Proxy enumerates via its ownKeys trap, keeping the STRING keys whose
         // [[GetOwnProperty]] (the gopd trap) reports enumerable.
         if let Some(keys) = self.proxy_own_keys(obj)? {
@@ -459,7 +501,7 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
-            return Ok(self.enum_data_pairs(pairs, what));
+            return self.enum_data_pairs(pairs, what);
         }
         // An Array enumerates its dense indices `0..length` (skipping any special
         // index defineProperty made non-enumerable), then its enumerable named own
@@ -564,6 +606,7 @@ impl<'p> Vm<'p> {
             let recheck = self.arr_props.contains_key(&idx);
             let mut out: Vec<Value> = Vec::with_capacity(ks.len());
             for (n, k) in ks {
+                self.instrument_drain_heap_check(out.len() + 1)?;
                 if matches!(what, EnumWhat::Keys) {
                     let kv = self.alloc_key_str(k);
                     out.push(kv);
@@ -604,6 +647,7 @@ impl<'p> Vm<'p> {
         if let Some((sval, len)) = self.string_exotic_chars(obj) {
             let mut out: Vec<Value> = Vec::with_capacity(len);
             for i in 0..len {
+                self.instrument_drain_heap_check(i + 1)?;
                 let kv = self.alloc_str(i.to_string());
                 match what {
                     EnumWhat::Keys => out.push(kv),
@@ -786,7 +830,7 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        Ok(self.enum_data_pairs(pairs, what))
+        self.enum_data_pairs(pairs, what)
     }
 
     /// EnumerateObjectProperties (for-in): the own + INHERITED enumerable string
@@ -999,6 +1043,7 @@ impl<'p> Vm<'p> {
                     }
                     _ => (Vec::new(), false),
                 };
+                self.charge_listed_keys(emit.len());
                 if !emit.is_empty() && seen.is_none() && !plain_levels.is_empty() {
                     seen = Some(self.shadow_set_of(&plain_levels));
                 }
