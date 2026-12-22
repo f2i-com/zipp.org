@@ -351,11 +351,17 @@
         }
         return true;
     });
-    reg("set_error_handler", function (cb) { return rt.setErrorHandler(cb); });
+    reg("set_error_handler", function (cb, levels) {
+        rt.needCallable(cb, "set_error_handler", 1, true);
+        return rt.setErrorHandler(cb, levels);
+    });
     reg("restore_error_handler", function () { return rt.restoreErrorHandler(); });
-    reg("set_exception_handler", function (cb) { return rt.setExceptionHandler(cb); });
+    reg("set_exception_handler", function (cb) {
+        rt.needCallable(cb, "set_exception_handler", 1, true);
+        return rt.setExceptionHandler(rt.deref(cb));
+    });
     reg("restore_exception_handler", function () { return rt.restoreExceptionHandler(); });
-    reg("register_shutdown_function", function (cb) { rt.registerShutdown(cb, Array.from(arguments).slice(1)); return null; });
+    reg("register_shutdown_function", function (cb) { rt.needCallable(cb, "register_shutdown_function", 1); rt.registerShutdown(cb, Array.from(arguments).slice(1)); return null; });
 
     // ---- Worker Mode registration (`zipp_handle_requests(callable $handler)`) ----
     reg("zipp_handle_requests", function (cb) {
@@ -365,8 +371,22 @@
     rt.getWorkerHandler = function () { return workerHandler; };
 
     // ---- Dynamic include / require / eval ----
+    // The code of a file runs with the variables, `$this` and class scope of the code that includes
+    // it. It takes the class from here when it starts.
+    let fileScopeCls = null;
+    R.fileScope = function () {
+        const cls = fileScopeCls;
+        fileScopeCls = null;
+        return cls;
+    };
+    function runFile(code, scopeMap, phpThis, calledCls, scopeCls) {
+        fileScopeCls = scopeCls || null;
+        const holder = { code: code, statics: null };
+        return holder.code([], phpThis || null, calledCls || null, scopeMap || rt.globalScope);
+    }
+
     // kind: 0 = include, 1 = include_once, 2 = require, 3 = require_once
-    R.include = function (kind, pathVal, curFile, curDir, scopeMap) {
+    R.include = function (kind, pathVal, curFile, curDir, scopeMap, phpThis, calledCls, scopeCls) {
         const reqPath = rt.toStr(pathVal);
         const once = kind === 1 || kind === 3;
         const required = kind === 2 || kind === 3;
@@ -374,6 +394,7 @@
             if (required) rt.throwError("Error", "Failed opening required '" + reqPath + "' (dynamic include unavailable)");
             return false;
         }
+        rt.flushStreams();
         const compiled = __zipp_php_include(reqPath, curDir || "", once ? 1 : 0);
         if (compiled === null || compiled === undefined) {
             if (required) rt.throwError("Error", "Failed opening required '" + reqPath + "'");
@@ -385,19 +406,17 @@
         }
         rt.includedFiles.add(reqPath);
         // `compiled` is a JS function (`FuncProto`) expecting (args, phpThis, calledCls, scopeMap)
-        const holder = { code: compiled, statics: null };
-        const res = holder.code([], null, null, scopeMap || rt.globalScope);
+        const res = runFile(compiled, scopeMap, phpThis, calledCls, scopeCls);
         return res === undefined ? 1n : res;
     };
 
-    R.evalCode = function (codeVal, curDir, scopeMap) {
+    R.evalCode = function (codeVal, curDir, scopeMap, phpThis, calledCls, scopeCls) {
         const src = "<?php " + rt.toStr(codeVal);
         if (typeof __zipp_php_include !== "function") {
             rt.throwError("Error", "eval() is not available in this build");
         }
         const compiled = __zipp_php_include(src, curDir || "", 2); // mode 2 = inline eval source
-        const holder = { code: compiled, statics: null };
-        const res = holder.code([], null, null, scopeMap || rt.globalScope);
+        const res = runFile(compiled, scopeMap, phpThis, calledCls, scopeCls);
         return res === undefined ? null : res;
     };
 

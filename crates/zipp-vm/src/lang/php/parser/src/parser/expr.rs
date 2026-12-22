@@ -613,6 +613,7 @@ impl<'a> Parser<'a> {
                 // Property or method call `$o->p`, `$o?->p`, `$o->m(...)`, `$o?->m(...)`
                 TokenKind::Arrow | TokenKind::NullsafeArrow => {
                     let nullsafe = matches!(self.advance().kind, TokenKind::NullsafeArrow);
+                    let method_at = self.span().start;
                     let prop = self.parse_prop_name()?;
                     if matches!(self.kind(), TokenKind::LParen) {
                         let args = self.parse_call_args()?;
@@ -621,6 +622,7 @@ impl<'a> Parser<'a> {
                             kind: ExprKind::MethodCall {
                                 target: Box::new(expr),
                                 method: prop,
+                                method_at,
                                 nullsafe,
                                 args,
                             },

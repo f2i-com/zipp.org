@@ -1,0 +1,70 @@
+bool(true)
+bool(true)
+bool(false)
+bool(false)
+int(8)
+int(5)
+string(13) "one
+two
+three"
+array(3) {
+  [0]=>
+  string(3) "one"
+  [1]=>
+  string(3) "two"
+  [2]=>
+  string(5) "three"
+}
+int(13)
+string(3) "two"
+string(4) "hree"
+bool(true)
+bool(true)
+bool(true)
+string(13) "ONE
+two
+three"
+string(17) "ONE
+two
+three
+end"
+bool(true)
+bool(false)
+bool(false)
+string(3) "ONE"
+string(19) "ONE
+two
+three
+end!?"
+string(7) "two
+two"
+string(5) "short"
+bool(true)
+string(8) "8f2890a2"
+bool(true)
+int(1000000000)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(false)
+array(4) {
+  [0]=>
+  string(1) "."
+  [1]=>
+  string(2) ".."
+  [2]=>
+  string(5) "a.txt"
+  [3]=>
+  string(5) "c.txt"
+}
+. .. a.txt c.txt
+a.txt c.txt
+one two six ten three
+open
+bool(false)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(false)

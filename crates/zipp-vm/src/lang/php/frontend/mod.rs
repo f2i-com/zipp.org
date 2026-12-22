@@ -6,6 +6,8 @@ mod code_cache;
 mod emitter;
 mod exprs;
 mod fast_int;
+mod num_ops;
+mod props;
 mod resolve;
 mod stmts;
 mod symtable;
@@ -39,7 +41,17 @@ const RUNTIME_JS: &str = concat!(
     "\n",
     phpsrc!("runtime/stdlib.js"),
     "\n",
+    phpsrc!("runtime/preg.js"),
+    "\n",
+    phpsrc!("runtime/params.js"),
+    "\n",
     phpsrc!("runtime/spl_reflection.js"),
+    "\n",
+    phpsrc!("runtime/streams.js"),
+    "\n",
+    phpsrc!("runtime/dates.js"),
+    "\n",
+    phpsrc!("runtime/extra.js"),
     "\n",
     phpsrc!("runtime/sapi.js"),
     "\n",
@@ -269,8 +281,22 @@ enum OpcachePayload {
 struct OpcacheEntry {
     mtime_nanos: u128,
     file_len: u64,
+    /// The time and size stand for the text (`is_settled`), so a hit need not read the file.
+    /// False for an entry read from a disk pack until its text was compared once.
+    settled: bool,
     stamp: u64,
     payload: OpcachePayload,
+}
+
+/// Whether a file last changed at `mtime_nanos` was left alone long enough that another change
+/// moves its time: two writes within one tick of the file system's clock keep it. PHP's OPcache
+/// waits as long (`opcache.file_update_protection`).
+fn is_settled(mtime_nanos: u128) -> bool {
+    const PROTECTION_NANOS: u128 = 2_000_000_000;
+    mtime_nanos != 0
+        && std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|now| now.as_nanos() >= mtime_nanos + PROTECTION_NANOS)
 }
 
 static OPCACHE: OnceLock<Mutex<HashMap<String, OpcacheEntry>>> = OnceLock::new();
@@ -317,6 +343,7 @@ fn preload_opcache_pack(entry_file: &str) {
             cache.entry(pe.file_key).or_insert_with(|| OpcacheEntry {
                 mtime_nanos: pe.mtime_nanos,
                 file_len: pe.file_len,
+                settled: false,
                 stamp: pe.stamp,
                 payload: OpcachePayload::Encoded(pe.blob),
             });
@@ -378,7 +405,8 @@ fn source_stamp(source: &str) -> u64 {
     h
 }
 
-/// Stat-validated OPcache hit without reading the source file from disk.
+/// OPcache hit without reading the source file from disk, for an entry whose time and size stand
+/// for the text (`is_settled`). Any other entry is checked against the text itself.
 /// Decodes an `Encoded` pack blob lazily straight into an owned `Vec<FuncProto>`
 /// and relocates in place with zero `FuncProto` cloning on one-shot CLI runs!
 pub(crate) fn lookup_opcache_by_stat(
@@ -393,7 +421,7 @@ pub(crate) fn lookup_opcache_by_stat(
     let payload = {
         let cache = opcache().lock().unwrap_or_else(|e| e.into_inner());
         let entry = cache.get(cache_key)?;
-        if entry.mtime_nanos != mtime_nanos || entry.file_len != file_len {
+        if !entry.settled || entry.mtime_nanos != mtime_nanos || entry.file_len != file_len {
             return None;
         }
         entry.payload.clone()
@@ -432,24 +460,21 @@ pub(crate) fn compile_dynamic_unit_cached(
     let stamp = source_stamp(source);
     if let Some(key) = cache_key {
         let hit = {
-            let cache = opcache().lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .get(key)
-                .filter(|e| e.stamp == stamp)
-                .map(|e| e.payload.clone())
+            let mut cache = opcache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.get_mut(key).filter(|e| e.stamp == stamp).map(|e| {
+                if let Some((mtime_nanos, file_len)) = stat {
+                    e.mtime_nanos = mtime_nanos;
+                    e.file_len = file_len;
+                    e.settled = is_settled(mtime_nanos);
+                }
+                e.payload.clone()
+            })
         };
         if let Some(payload) = hit {
             match payload {
                 #[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
                 OpcachePayload::Encoded(blob) => {
                     if let Ok(mut protos) = crate::bytecode_codec::decode_functions(&blob) {
-                        if let Some((mt, fl)) = stat {
-                            let mut cache = opcache().lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(e) = cache.get_mut(key) {
-                                e.mtime_nanos = mt;
-                                e.file_len = fl;
-                            }
-                        }
                         relocate_protos_in_place(&mut protos, base_func_id);
                         return Ok(protos);
                     }
@@ -511,6 +536,7 @@ pub(crate) fn compile_dynamic_unit_cached(
             OpcacheEntry {
                 mtime_nanos,
                 file_len,
+                settled: is_settled(mtime_nanos),
                 stamp,
                 payload: OpcachePayload::Decoded(shared),
             },

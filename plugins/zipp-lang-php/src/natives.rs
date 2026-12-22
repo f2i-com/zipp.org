@@ -3,9 +3,9 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zipp_bytecode::bytecode::PhpCtx;
 use zipp_plugin_api::abi::{
@@ -433,6 +433,25 @@ extern "C" fn php_fs(
                 };
                 zipp_val_bool(ok)
             }
+            // What is there of the standard input, at most 8 KiB; null at its end.
+            "stdin" => {
+                let mut buf = [0u8; 8192];
+                match std::io::stdin().read(&mut buf) {
+                    Ok(n) if n > 0 => alloc_str(host, vm, &bytes_to_js_bstr(&buf[..n])),
+                    _ => ZIPP_VAL_NULL,
+                }
+            }
+            "stderr" => zipp_val_bool(std::io::stderr().write_all(&js_bstr_to_bytes(&a)).is_ok()),
+            // Sets the modification time to `b` seconds, or to now.
+            "touch" => {
+                let at = match b.parse::<i64>() {
+                    Ok(s) if s >= 0 => UNIX_EPOCH.checked_add(Duration::from_secs(s as u64)),
+                    Ok(s) => UNIX_EPOCH.checked_sub(Duration::from_secs(s.unsigned_abs())),
+                    Err(_) => Some(SystemTime::now()),
+                };
+                let file = std::fs::OpenOptions::new().write(true).open(resolve(&a));
+                zipp_val_bool(at.is_some_and(|at| file.and_then(|f| f.set_modified(at)).is_ok()))
+            }
             "rmdir" => zipp_val_bool(std::fs::remove_dir(resolve(&a)).is_ok()),
             "unlink" => zipp_val_bool(std::fs::remove_file(resolve(&a)).is_ok()),
             "rename" => zipp_val_bool(std::fs::rename(resolve(&a), resolve(&b)).is_ok()),
@@ -516,7 +535,7 @@ extern "C" fn php_crypto(
                 let data = js_bstr_to_bytes(&to_str(host, vm, b_v).unwrap_or_default());
                 let binary = (host.vm_truthy)(vm, c_v) != 0;
                 let Some(digest) = compute_hash(&algo, &data) else {
-                    let msg = format!("ValueError: hash(): Unknown hashing algorithm {algo}");
+                    let msg = "ValueError: hash(): Argument #1 ($algo) must be a valid hashing algorithm";
                     (host.vm_throw_error)(vm, msg.as_ptr(), msg.len());
                     return ZippStatus::RuntimeError as i32;
                 };
@@ -536,7 +555,7 @@ extern "C" fn php_crypto(
                 let key = js_bstr_to_bytes(key_str);
                 let binary = bin_flag == "1";
                 let Some(digest) = compute_hmac(&algo, &key, &data) else {
-                    let msg = format!("ValueError: hash_hmac(): Unknown hashing algorithm {algo}");
+                    let msg = "ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm";
                     (host.vm_throw_error)(vm, msg.as_ptr(), msg.len());
                     return ZippStatus::RuntimeError as i32;
                 };
@@ -1380,6 +1399,28 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 fn sha512(data: &[u8]) -> [u8; 64] {
+    sha512_from(
+        [
+            0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+            0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+        ],
+        data,
+    )
+}
+
+/// SHA-384 is SHA-512 from another start state, cut to 48 bytes.
+fn sha384(data: &[u8]) -> Vec<u8> {
+    let full = sha512_from(
+        [
+            0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+            0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+        ],
+        data,
+    );
+    full[..48].to_vec()
+}
+
+fn sha512_from(mut h: [u64; 8], data: &[u8]) -> [u8; 64] {
     const K: [u64; 80] = [
         0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
         0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
@@ -1401,10 +1442,6 @@ fn sha512(data: &[u8]) -> [u8; 64] {
         0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
         0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
         0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
-    ];
-    let mut h: [u64; 8] = [
-        0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
-        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
     ];
     let mut msg = data.to_vec();
     msg.push(0x80);
@@ -1508,7 +1545,9 @@ fn compute_hash(algo: &str, data: &[u8]) -> Option<Vec<u8>> {
         "md5" => Some(md5(data).to_vec()),
         "sha1" => Some(sha1(data).to_vec()),
         "sha256" => Some(sha256(data).to_vec()),
+        "sha384" => Some(sha384(data)),
         "sha512" => Some(sha512(data).to_vec()),
+        "crc32b" => Some(crc32_ieee(data).to_be_bytes().to_vec()),
         _ => None,
     }
 }
@@ -1516,7 +1555,7 @@ fn compute_hash(algo: &str, data: &[u8]) -> Option<Vec<u8>> {
 fn compute_hmac(algo: &str, key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     let block = match algo.to_ascii_lowercase().as_str() {
         "md5" | "sha1" | "sha256" => 64,
-        "sha512" => 128,
+        "sha384" | "sha512" => 128,
         _ => return None,
     };
     let mut k = vec![0u8; block];

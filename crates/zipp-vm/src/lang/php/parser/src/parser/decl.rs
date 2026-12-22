@@ -90,9 +90,8 @@ impl<'a> Parser<'a> {
     pub(crate) fn parse_function_decl(
         &mut self,
         attributes: Vec<Attribute>,
-        start: Span,
     ) -> Result<FunctionDecl, ParseError> {
-        self.expect(&TokenKind::KwFunction, "'function'")?;
+        let start = self.expect(&TokenKind::KwFunction, "'function'")?;
         let by_ref = self.eat(&TokenKind::Amp);
         let (name, _) = self.expect_member_name()?;
         let params = self.parse_params(false)?;
@@ -434,6 +433,8 @@ impl<'a> Parser<'a> {
 
         // Method: `[modifiers] function [&]name(params)[: ret] { ... } | ;`
         if self.eat(&TokenKind::KwFunction) {
+            // PHP counts a function's lines from the `function` keyword.
+            let start = self.prev_span();
             let by_ref = self.eat(&TokenKind::Amp);
             let (name, _) = self.expect_member_name()?;
             let allow_promo = name.eq_ignore_ascii_case("__construct");

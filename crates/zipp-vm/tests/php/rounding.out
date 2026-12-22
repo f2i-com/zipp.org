@@ -1,0 +1,54 @@
+0.2 0.12 0 2 1.00 0.3
+[   42|42   |-0042|+42|ff|FF|10|101|A|1.234568e+3|1.234E-4|1.234e-5|1.0E+20|1|*******pad|left      |cu|%|18446744073709551615]
+x 0007 7
+3 arguments are required, 2 given
+Unknown format specifier "z"
+float(1.01)
+float(9)
+float(1.96)
+float(5.06)
+float(-1.01)
+float(1200)
+float(3)
+float(-3)
+float(4)
+float(3)
+float(5)
+float(20)
+float(1.0E+20)
+float(0.29)
+float(1.5)
+float(1242000)
+float(NAN)
+float(INF)
+string(1) "0"
+string(25) "9,223,372,036,854,775,807"
+string(4) "1.01"
+string(4) "0.13"
+string(12) "1.234.567,89"
+string(6) "-1,235"
+string(1) "1"
+string(7) "1234568"
+string(8) "1,000.00"
+string(4) "0.00"
+string(21) "1 000 000 000 000 000"
+float(-2)
+float(-0)
+float(5)
+int(-3)
+float(INF)
+float(-1.5)
+int(1)
+int(-1)
+float(9.223372036854776E+18)
+int(4611686018427387904)
+float(0.5)
+int(-8)
+int(1)
+int(1000000000000000000)
+float(1.0E+19)
+float(1.4142135623730951)
+float(3.141592653589793)
+float(3)
+float(2.718281828459045)
+float(5)

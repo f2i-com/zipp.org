@@ -1,0 +1,63 @@
+23{"a":1,"0":5}{"a":1,"0":5,"b":2}
+bool(true)
+bool(true)
+bool(false)
+object(ArrayObject)# (1) {
+  ["storage":"ArrayObject":private]=>
+  array(1) {
+    [0]=>
+    int(1)
+  }
+}
+ArrayObject Object
+(
+    [storage:ArrayObject:private] => Array
+        (
+            [0] => 1
+        )
+
+)
+\ArrayObject::__set_state(array(
+   0 => 1,
+))
+O:11:"ArrayObject":4:{i:0;i:0;i:1;a:1:{i:0;i:1;}i:2;a:0:{}i:3;N;}
+2024-01-31T10:00:00+00:002024-02-01T10:00:00+00:00
+bool(true)
+bool(true)
+int(-1)
+object(DateTime)# (3) {
+  ["date"]=>
+  string(26) "2024-01-31 10:00:00.000000"
+  ["timezone_type"]=>
+  int(3)
+  ["timezone"]=>
+  string(3) "UTC"
+}
+{"date":"2024-01-31 10:00:00.000000","timezone_type":3,"timezone":"UTC"}
+int(1)
+DateInterval Object
+(
+    [y] => 0
+    [m] => 0
+    [d] => 1
+    [h] => 2
+    [i] => 0
+    [s] => 0
+    [f] => 0
+    [invert] => 0
+    [days] => 
+    [from_string] => 
+)
+\DateTime::__set_state(array(
+   'date' => '2024-01-31 10:00:00.000000',
+   'timezone_type' => 3,
+   'timezone' => 'UTC',
+))O:8:"DateTime":3:{s:4:"date";s:26:"2024-01-31 10:00:00.000000";s:13:"timezone_type";i:3;s:8:"timezone";s:3:"UTC";}
+12x
+{"1":1,"2":2,"0":3}{"1":1,"2":2,"0":3}
+223
+33
+Trying to clone an uncloneable object of class Generator
+Trying to clone an uncloneable object of class E
+SelfP::f(): Argument # ($x) must be of type ?SelfP, int given
+SelfP::r(): Return value must be of type SelfP, int returned

@@ -1,0 +1,160 @@
+object(DateInterval)# (10) {
+  ["y"]=>
+  int(4)
+  ["m"]=>
+  int(0)
+  ["d"]=>
+  int(29)
+  ["h"]=>
+  int(23)
+  ["i"]=>
+  int(30)
+  ["s"]=>
+  int(15)
+  ["f"]=>
+  float(0.5)
+  ["invert"]=>
+  int(0)
+  ["days"]=>
+  int(1490)
+  ["from_string"]=>
+  bool(false)
+}
+{"y":4,"m":0,"d":29,"h":23,"i":30,"s":15,"f":0.5,"invert":0,"days":1490,"from_string":false}
+DateInterval Object
+(
+    [y] => 4
+    [m] => 0
+    [d] => 29
+    [h] => 23
+    [i] => 30
+    [s] => 15
+    [f] => 0.5
+    [invert] => 0
+    [days] => 1490
+    [from_string] => 
+)
+04|4|00|0|29|29|23|23|30|30|15|15|500000|500000|1490|+||%|%z|
+object(DateInterval)# (2) {
+  ["from_string"]=>
+  bool(true)
+  ["date_string"]=>
+  string(15) "-1 day +2 hours"
+}
+{"from_string":true,"date_string":"-1 day +2 hours"}-1
+-1 2 (unknown) +
+object(DateInterval)# (10) {
+  ["y"]=>
+  int(1)
+  ["m"]=>
+  int(2)
+  ["d"]=>
+  int(25)
+  ["h"]=>
+  int(5)
+  ["i"]=>
+  int(6)
+  ["s"]=>
+  int(7)
+  ["f"]=>
+  float(0)
+  ["invert"]=>
+  int(0)
+  ["days"]=>
+  bool(false)
+  ["from_string"]=>
+  bool(false)
+}
+DateMalformedIntervalStringException: Unknown or bad format (P)
+DateMalformedIntervalStringException: Unknown or bad format (PT)
+DateMalformedIntervalStringException: Unknown or bad format (P1)
+DateMalformedIntervalStringException: Unknown or bad format (1D)
+DateMalformedIntervalStringException: Unknown or bad format (P1DT)
+DateMalformedIntervalStringException: Unknown or bad format (P-1D)
+P0001-02-03T04:05:06 1 2 3 4 5 6
+DateMalformedIntervalStringException: Unknown or bad format (P1.5D)
+DateMalformedIntervalStringException: Unknown or bad format (PT1.5S)
+P1W2D 0 0 9 0 0 0
+DateMalformedIntervalStringException: Unknown or bad format ()
+DateMalformedIntervalStringException: Unknown or bad format (P1H)
+DateMalformedIntervalStringExceptionUnknown or bad format (garbage) at position 0 (g): The timezone could not be found in the database
+0DateTime 2024-01-30
+1DateTime 2024-03-01
+2DateTime 2024-04-01
+3DateTime 2024-05-01
+0DateTimeImmutable 2024-01-02
+1DateTimeImmutable 2024-01-03
+bool(true)
+int(0)
+bool(false)
+string(25) "2024-01-04T00:00:00+00:00"
+NULL
+O:12:"DateInterval":10:{s:1:"y";i:0;s:1:"m";i:0;s:1:"d";i:1;s:1:"h";i:0;s:1:"i";i:0;s:1:"s";i:0;s:1:"f";d:0;s:6:"invert";i:0;s:4:"days";b:0;s:11:"from_string";b:0;}
+\DateInterval::__set_state(array(
+   'y' => 0,
+   'm' => 0,
+   'd' => 1,
+   'h' => 0,
+   'i' => 0,
+   's' => 0,
+   'f' => 0.0,
+   'invert' => 0,
+   'days' => false,
+   'from_string' => false,
+))O:12:"DateInterval":2:{s:11:"from_string";b:1;s:11:"date_string";s:15:"-1 day +2 hours";}
+2999
+bool(false)
+bool(true)
+int(1490)
+bool(true)
+2024-03-02T00:00:00+00:00
+2023-12-31T00:00:00+00:00
+2024-01-31T00:00:00+00:00 5000002024-01-30T23:59:59+00:00 500000
+2024-01-01T00:00:00+00:002021-01-03T00:00:00+00:00
+DateMalformedStringExceptionDateTime::modify(): Failed to parse time string (garbage) at position 0 (g): The timezone could not be found in the database
+DateMalformedStringExceptionDateTimeImmutable::modify(): Failed to parse time string (garbage) at position 0 (g): The timezone could not be found in the database
+bool(false)
+object(DatePeriod)# (7) {
+  ["start"]=>
+  object(DateTime)# (3) {
+    ["date"]=>
+    string(26) "2024-01-30 00:00:00.000000"
+    ["timezone_type"]=>
+    int(3)
+    ["timezone"]=>
+    string(3) "UTC"
+  }
+  ["current"]=>
+  NULL
+  ["end"]=>
+  NULL
+  ["interval"]=>
+  object(DateInterval)# (10) {
+    ["y"]=>
+    int(0)
+    ["m"]=>
+    int(1)
+    ["d"]=>
+    int(0)
+    ["h"]=>
+    int(0)
+    ["i"]=>
+    int(0)
+    ["s"]=>
+    int(0)
+    ["f"]=>
+    float(0)
+    ["invert"]=>
+    int(0)
+    ["days"]=>
+    bool(false)
+    ["from_string"]=>
+    bool(false)
+  }
+  ["recurrences"]=>
+  int(4)
+  ["include_start_date"]=>
+  bool(true)
+  ["include_end_date"]=>
+  bool(false)
+}

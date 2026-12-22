@@ -1,0 +1,23 @@
+get x;isset a;get a;isset b;isset a;get a;isset b;isset a;get a;isset b;get x;get x;get x;get x;isset b;bool(true)
+int(5)
+bool(false)
+bool(true)
+bool(true)
+int(0)
+string(1) "d"
+bool(false)
+bool(false)
+bool(false)
+bool(true)
+string(2) "dd"
+bool(false)
+bool(false)
+exists z;oget z;exists n;exists k;oget k;exists n;exists z;oget z;exists k;oget k;exists n;exists k;oget k;exists z;bool(true)
+bool(true)
+bool(false)
+string(1) "d"
+int(0)
+bool(true)
+bool(false)
+bool(true)
+bool(true)

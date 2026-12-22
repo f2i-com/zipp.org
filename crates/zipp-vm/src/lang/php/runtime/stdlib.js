@@ -49,7 +49,18 @@
     defC("JSON_UNESCAPED_UNICODE", 256n);
     defC("JSON_THROW_ON_ERROR", 4194304n);
     defC("JSON_ERROR_NONE", 0n);
+    defC("JSON_ERROR_DEPTH", 1n);
+    defC("JSON_ERROR_STATE_MISMATCH", 2n);
+    defC("JSON_ERROR_CTRL_CHAR", 3n);
     defC("JSON_ERROR_SYNTAX", 4n);
+    defC("JSON_ERROR_UTF8", 5n);
+    defC("JSON_ERROR_RECURSION", 6n);
+    defC("JSON_ERROR_INF_OR_NAN", 7n);
+    defC("JSON_ERROR_UNSUPPORTED_TYPE", 8n);
+    defC("JSON_ERROR_INVALID_PROPERTY_NAME", 9n);
+    defC("JSON_ERROR_UTF16", 10n);
+    defC("PREG_BAD_UTF8_OFFSET_ERROR", 5n);
+    defC("PREG_JIT_STACKLIMIT_ERROR", 6n);
     defC("PREG_PATTERN_ORDER", 1n);
     defC("PREG_SET_ORDER", 2n);
     defC("PREG_OFFSET_CAPTURE", 256n);
@@ -70,6 +81,16 @@
     defC("PHP_ROUND_HALF_DOWN", 2n);
     defC("PHP_ROUND_HALF_EVEN", 3n);
     defC("PHP_ROUND_HALF_ODD", 4n);
+    defC("PHP_FLOAT_DIG", 15n);
+    defC("M_LOG2E", Math.LOG2E);
+    defC("M_LOG10E", Math.LOG10E);
+    defC("M_PI_2", Math.PI / 2);
+    defC("M_PI_4", Math.PI / 4);
+    defC("M_1_PI", 1 / Math.PI);
+    defC("M_2_PI", 2 / Math.PI);
+    defC("M_SQRT1_2", Math.SQRT1_2);
+    defC("LOCK_SH", 1n);
+    defC("LOCK_UN", 3n);
     defC("E_ERROR", 1n);
     defC("E_WARNING", 2n);
     defC("E_PARSE", 4n);
@@ -133,7 +154,7 @@
         if (typeof v === "number") return "float";
         if (typeof v === "string") return "string";
         if (v.__php === 1) return "array";
-        if (v.__php === 2) return v.cls.name;
+        if (v.__php === 2) return rt.shownClass(v.cls.name);
         if (v.__php === 3) return "Closure";
         if (v.__php === 4) return v.closed ? "resource (closed)" : "resource (" + v.kind + ")";
         return "unknown";
@@ -169,6 +190,7 @@
         }
         return rt.funcs.get("count").builtin(v);
     };
+    R.sizeof = function (v) { return rt.funcs.get("sizeof").builtin(v); };
     reg("is_object", function (v) { v = rt.deref(v); return !!(v && (v.__php === 2 || v.__php === 3)); });
     reg("is_resource", function (v) { v = rt.deref(v); return !!(v && v.__php === 4 && !v.closed); });
     reg("is_callable", function (v) { return rt.isCallable(v); });
@@ -186,12 +208,27 @@
         v = rt.deref(v);
         return !!(v && (v.__php === 1 || (v.__php === 2 && rt.isSubtype(v.cls, rt.classes.get("traversable")))));
     });
+    // The integer at the start of `s` in the given base; 0 takes the base from its prefix.
+    function intInBase(s, base) {
+        const m = /^[ \t\n\r\v\f]*([+-]?)(0[xXbBoO]?)?([0-9a-zA-Z]*)/.exec(s);
+        const prefix = (m[2] || "").toLowerCase();
+        const own = prefix === "0x" ? 16 : prefix === "0b" ? 2 : prefix === "0o" ? 8 : prefix === "0" ? 8 : 10;
+        let digits = m[3];
+        if (base === 0) base = own;
+        else if (prefix.length === 2 && base !== own) digits = m[2].slice(1) + digits;
+        let n = 0n;
+        for (const c of digits) {
+            const d = parseInt(c, 36);
+            if (d >= base) break;
+            n = n * BigInt(base) + BigInt(d);
+        }
+        if (m[1] === "-") return n > -rt.I64_MIN ? rt.I64_MIN : -n;
+        return n > rt.I64_MAX ? rt.I64_MAX : n;
+    }
     reg("intval", function (v, base) {
         v = rt.deref(v);
         if (base !== undefined && typeof v === "string") {
-            const b = Number(rt.toInt(base));
-            const n = parseInt(v.trim(), b);
-            return Number.isNaN(n) ? 0n : BigInt(n);
+            return intInBase(v, Number(rt.toInt(base)));
         }
         return rt.toInt(v);
     });
@@ -223,48 +260,67 @@
         const n = rt.toStr(name).replace(/^\\/, "");
         if (n.includes("::")) {
             const [c, k] = n.split("::");
-            return R.staticConst(c, k, null, null);
+            return R.staticConst(c, k, rt.curScopeCls, rt.curScopeCls);
         }
         return R.getConst(n, null);
     });
 
     // ---- var_dump / print_r / var_export / serialize / unserialize ----
+    // Arrays and objects that are being printed, to stop at a cycle.
+    const dumpStack = [];
+    // Visibility (0 public, 1 protected, 2 private), name and owner class of a property key.
+    function propInfo(obj, k) {
+        if (k.charCodeAt(0) === 0) {
+            const e = k.lastIndexOf("\0");
+            return { vis: 2, name: k.slice(e + 1), cls: rt.shownClass(k.slice(1, e)) };
+        }
+        const pm = obj.cls.props.get(k);
+        return { vis: pm !== undefined ? pm.vis : 0, name: k, cls: "" };
+    }
     function formatVarDump(v, indent) {
-        v = rt.deref(v);
         const pad = " ".repeat(indent);
-        if (v === null || v === undefined) return pad + "NULL\n";
-        if (typeof v === "boolean") return pad + "bool(" + (v ? "true" : "false") + ")\n";
-        if (typeof v === "bigint") return pad + "int(" + v.toString() + ")\n";
-        if (typeof v === "number") return pad + "float(" + rt.formatFloat(v) + ")\n";
-        if (typeof v === "string") return pad + "string(" + v.length + ') "' + v + '"\n';
+        const lead = indent > 0 && rt.isRef(v) && v.n > 1 ? pad + "&" : pad;
+        v = rt.deref(v);
+        if (v === null || v === undefined) return lead + "NULL\n";
+        if (typeof v === "boolean") return lead + "bool(" + (v ? "true" : "false") + ")\n";
+        if (typeof v === "bigint") return lead + "int(" + v.toString() + ")\n";
+        if (typeof v === "number") return lead + "float(" + rt.formatFloatRepr(v) + ")\n";
+        if (typeof v === "string") return lead + "string(" + v.length + ') "' + v + '"\n';
         if (v.__php === 1) {
-            let out = pad + "array(" + v.m.size + ") {\n";
+            if (dumpStack.includes(v)) return pad + "*RECURSION*\n";
+            dumpStack.push(v);
+            let out = lead + "array(" + v.m.size + ") {\n";
             for (const [k, val] of v.m) {
                 const ks = typeof k === "bigint" ? k.toString() : ('"' + k + '"');
                 out += pad + "  [" + ks + "]=>\n" + formatVarDump(val, indent + 2);
             }
+            dumpStack.pop();
             return out + pad + "}\n";
         }
         if (v.__php === 2) {
             if (v.enumCase !== undefined) {
-                return pad + "enum(" + v.cls.name + "::" + v.enumCase + ")\n";
+                return lead + "enum(" + rt.shownClass(v.cls.name) + "::" + v.enumCase + ")\n";
             }
-            const pkeys = Object.keys(v.props);
-            let out = pad + "object(" + v.cls.name + ")#" + v.id + " (" + pkeys.length + ") {\n";
+            if (dumpStack.includes(v)) return pad + "*RECURSION*\n";
+            dumpStack.push(v);
+            const props = rt.shown(v, true);
+            const pkeys = props === v.props ? rt.propKeys(v, true) : Object.keys(props);
+            let n = 0, body = "";
             for (let i = 0; i < pkeys.length; i++) {
-                const k = pkeys[i], val = v.props[k];
-                let label;
-                if (k.charCodeAt(0) === 0) {
-                    const parts = k.slice(1).split("\0");
-                    label = '"' + parts[1] + '":"' + parts[0] + '":private';
+                const k = pkeys[i], val = props[k], pi = propInfo(v, k);
+                body += pad + '  ["' + pi.name + '"' + (pi.vis === 2 ? ':"' + pi.cls + '":private' : pi.vis === 1 ? ":protected" : "") + "]=>\n";
+                if (val === undefined) {
+                    body += pad + "  uninitialized(" + v.cls.props.get(k).ty + ")\n";
                 } else {
-                    label = '"' + k + '"';
+                    n++;
+                    body += formatVarDump(val, indent + 2);
                 }
-                out += pad + "  [" + label + "]=>\n" + formatVarDump(val, indent + 2);
             }
-            return out + pad + "}\n";
+            dumpStack.pop();
+            return lead + "object(" + rt.shownClass(v.cls.name) + ")#" + v.id + " (" + n + ") {\n" + body + pad + "}\n";
         }
-        return pad + "object(Closure)#1 (0) {\n" + pad + "}\n";
+        if (v.__php === 4) return lead + "resource(" + (v.id || 1) + ") of type (" + (v.closed ? "Unknown" : v.type || "stream") + ")\n";
+        return lead + "object(Closure)#1 (0) {\n" + pad + "}\n";
     }
     reg("var_dump", function () {
         for (let i = 0; i < arguments.length; i++) rt.echoStr(formatVarDump(arguments[i], 0));
@@ -280,21 +336,32 @@
         if (typeof v === "string") return v;
         const pad = " ".repeat(indent);
         if (v.__php === 1) {
+            if (dumpStack.includes(v)) return "Array\n *RECURSION*";
+            dumpStack.push(v);
             let out = "Array\n" + pad + "(\n";
             for (const [k, val] of v.m) {
                 out += pad + "    [" + String(k) + "] => " + formatPrintR(val, indent + 8) + "\n";
             }
+            dumpStack.pop();
             return out + pad + ")\n";
         }
         if (v.__php === 2) {
-            let out = v.cls.name + " Object\n" + pad + "(\n";
-            for (const k in v.props) {
-                const label = k.charCodeAt(0) === 0 ? k.slice(1).split("\0")[1] + ":" + k.slice(1).split("\0")[0] + ":private" : k;
-                out += pad + "    [" + label + "] => " + formatPrintR(v.props[k], indent + 8) + "\n";
+            const head = rt.shownClass(v.cls.name) + (v.enumCase === undefined ? " Object\n" : v.cls.backingType ? " Enum:" + v.cls.backingType + "\n" : " Enum\n");
+            if (dumpStack.includes(v)) return head + " *RECURSION*";
+            dumpStack.push(v);
+            let out = head + pad + "(\n";
+            const props = rt.shown(v, true);
+            const pkeys = props === v.props ? rt.propKeys(v) : Object.keys(props);
+            for (let i = 0; i < pkeys.length; i++) {
+                const pi = propInfo(v, pkeys[i]);
+                const label = pi.name + (pi.vis === 2 ? ":" + pi.cls + ":private" : pi.vis === 1 ? ":protected" : "");
+                out += pad + "    [" + label + "] => " + formatPrintR(props[pkeys[i]], indent + 8) + "\n";
             }
+            dumpStack.pop();
             return out + pad + ")\n";
         }
-        return "Closure Object\n(\n)\n";
+        if (v.__php === 4) return rt.toStr(v);
+        return "Closure Object\n" + pad + "(\n" + pad + ")\n";
     }
     reg("print_r", function (v, ret) {
         const s = formatPrintR(v, 0);
@@ -307,22 +374,48 @@
         v = rt.deref(v);
         if (v === null || v === undefined) return "NULL";
         if (typeof v === "boolean") return v ? "true" : "false";
-        if (typeof v === "bigint") return v.toString();
+        // -9223372036854775808 is not a valid int literal.
+        if (typeof v === "bigint") return v === rt.I64_MIN ? "-9223372036854775807-1" : v.toString();
         if (typeof v === "number") {
-            const s = rt.formatFloat(v);
-            return s.includes(".") || s.includes("E") ? s : s + ".0";
+            const s = rt.formatFloatRepr(v);
+            return /[.EN]/.test(s) ? s : s + ".0";
         }
-        if (typeof v === "string") return "'" + v.replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
+        if (typeof v === "string") {
+            const s = "'" + v.replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
+            return s.includes("\0") ? s.replace(/\0/g, "' . \"\\0\" . '") : s;
+        }
+        const pad = " ".repeat(indent);
+        // Arrays and objects inside another value start on their own line.
+        const lead = dumpStack.length > 0 ? "\n" + pad : "";
+        if (dumpStack.includes(v)) return "NULL";
         if (v.__php === 1) {
-            const pad = " ".repeat(indent);
-            let out = "array (\n";
+            dumpStack.push(v);
+            let out = lead + "array (\n";
             for (const [k, val] of v.m) {
                 const ks = typeof k === "bigint" ? k.toString() : formatVarExport(k, 0);
                 out += pad + "  " + ks + " => " + formatVarExport(val, indent + 2) + ",\n";
             }
+            dumpStack.pop();
             return out + pad + ")";
         }
-        return "NULL";
+        if (v.__php === 2) {
+            if (v.enumCase !== undefined) return lead + "\\" + v.cls.name + "::" + v.enumCase;
+            dumpStack.push(v);
+            const std = v.cls.canon === "stdclass";
+            let out = lead + (std ? "(object) array(\n" : "\\" + v.cls.name + "::__set_state(array(\n");
+            const props = rt.shown(v, false);
+            if (props !== v.props && props.__php === 1) {
+                for (const [k, val] of props.m) out += pad + "   " + formatVarExport(k, 0) + " => " + formatVarExport(val, indent + 2) + ",\n";
+            } else {
+                const pkeys = props === v.props ? rt.propKeys(v) : Object.keys(props);
+                for (let i = 0; i < pkeys.length; i++) {
+                    out += pad + "   " + formatVarExport(propInfo(v, pkeys[i]).name, 0) + " => " + formatVarExport(props[pkeys[i]], indent + 2) + ",\n";
+                }
+            }
+            dumpStack.pop();
+            return out + pad + (std ? ")" : "))");
+        }
+        return v.__php === 3 ? lead + "\\Closure::__set_state(array(\n" + pad + "))" : "NULL";
     }
     reg("var_export", function (v, ret) {
         const s = formatVarExport(v, 0);
@@ -331,79 +424,226 @@
         return null;
     });
 
-    function phpSerialize(v) {
-        v = rt.deref(v);
-        if (v === null || v === undefined) return "N;";
-        if (typeof v === "boolean") return "b:" + (v ? "1" : "0") + ";";
-        if (typeof v === "bigint") return "i:" + v.toString() + ";";
-        if (typeof v === "number") return "d:" + rt.formatFloat(v) + ";";
-        if (typeof v === "string") return "s:" + v.length + ':"' + v + '";';
-        if (v.__php === 1) {
-            let out = "a:" + v.m.size + ":{";
-            for (const [k, val] of v.m) out += phpSerialize(k) + phpSerialize(val);
-            return out + "}";
+    function phpSerialize(root) {
+        // Every value has a number; a repeated object or reference is written as the number of
+        // its first occurrence. Array keys and property names do not count.
+        const seen = new Map();
+        let count = 0;
+        function str(s) { return "s:" + s.length + ':"' + s + '";'; }
+        function entries(m) {
+            let out = "";
+            for (const [k, val] of m) out += (typeof k === "bigint" ? "i:" + k + ";" : str(k)) + ser(val);
+            return out;
         }
-        if (v.__php === 2) {
-            const pkeys = Object.keys(v.props);
-            let out = "O:" + v.cls.name.length + ':"' + v.cls.name + '":' + pkeys.length + ":{";
-            for (let i = 0; i < pkeys.length; i++) out += phpSerialize(pkeys[i]) + phpSerialize(v.props[pkeys[i]]);
-            return out + "}";
+        function ser(v) {
+            count++;
+            if (v !== null && typeof v === "object" && v.__php === 5) {
+                const cell = v;
+                v = v.v;
+                if (v === null || typeof v !== "object" || v.__php !== 2) {
+                    const at = seen.get(cell);
+                    if (at !== undefined) { count--; return "R:" + at + ";"; }
+                    seen.set(cell, count);
+                }
+            }
+            if (v === null || v === undefined) return "N;";
+            if (typeof v === "boolean") return "b:" + (v ? "1" : "0") + ";";
+            if (typeof v === "bigint") return "i:" + v.toString() + ";";
+            if (typeof v === "number") return "d:" + rt.formatFloatRepr(v) + ";";
+            if (typeof v === "string") return str(v);
+            if (v.__php === 1) return "a:" + v.m.size + ":{" + entries(v.m) + "}";
+            if (v.__php === 2) {
+                const at = seen.get(v);
+                if (at !== undefined) return "r:" + at + ";";
+                seen.set(v, count);
+                const cn = v.cls.name;
+                if (v.enumCase !== undefined) return "E:" + (cn.length + 1 + v.enumCase.length) + ':"' + cn + ":" + v.enumCase + '";';
+                const head = "O:" + cn.length + ':"' + cn + '":';
+                const sm = rt.findMethod(v.cls, "__serialize");
+                if (sm) {
+                    const data = rt.deref(rt.invokeMethod(v, sm, [], null, v.cls, v.cls, false));
+                    if (!data || data.__php !== 1) rt.throwError("TypeError", cn + "::__serialize() must return an array");
+                    return head + data.m.size + ":{" + entries(data.m) + "}";
+                }
+                if (v.cls.canon === "generator" || v.cls.canon.includes("@anonymous")) {
+                    rt.throwError("Exception", "Serialization of '" + cn.split("\0")[0] + "' is not allowed");
+                }
+                const props = rt.shown(v, false);
+                let pkeys = props === v.props ? rt.propKeys(v) : Object.keys(props);
+                const slm = rt.findMethod(v.cls, "__sleep");
+                if (slm) {
+                    const names = rt.deref(rt.invokeMethod(v, slm, [], null, v.cls, v.cls, false));
+                    pkeys = [];
+                    if (names && names.__php === 1) {
+                        for (const nv of names.m.values()) {
+                            const n = rt.toStr(nv), priv = "\0" + cn + "\0" + n;
+                            const k = props[priv] !== undefined ? priv : n;
+                            if (props[k] !== undefined) pkeys.push(k);
+                        }
+                    }
+                }
+                let out = head + pkeys.length + ":{";
+                for (let i = 0; i < pkeys.length; i++) {
+                    const k = pkeys[i];
+                    out += str(propInfo(v, k).vis === 1 ? "\0*\0" + k : k) + ser(props[k]);
+                }
+                return out + "}";
+            }
+            if (v.__php === 3) rt.throwError("Exception", "Serialization of 'Closure' is not allowed");
+            return "i:0;";
         }
-        return "N;";
+        return ser(root);
     }
+    const BAD_SERIAL = {}; // thrown inside phpUnserialize for malformed input
     function phpUnserialize(s) {
         let p = 0;
-        function readUntil(ch) {
+        const slots = [null]; // value number -> function that returns a reference to the value
+        const wakeups = [];
+        function expect(t) {
+            if (!s.startsWith(t, p)) throw BAD_SERIAL;
+            p += t.length;
+        }
+        function readUntil(ch, re) {
             const i = s.indexOf(ch, p);
-            if (i < 0) throw new Error("bad serialize");
+            if (i < 0) throw BAD_SERIAL;
             const r = s.slice(p, i);
+            if (!re.test(r)) throw BAD_SERIAL;
             p = i + 1;
             return r;
         }
-        function parse() {
+        function size(ch) { return Number(readUntil(ch, /^\d+$/)); }
+        function quoted(len) {
+            expect('"');
+            const r = s.slice(p, p + len);
+            p += len;
+            expect('"');
+            return r;
+        }
+        function key() {
+            const k = s[p] === "i" || s[p] === "s" ? value(null) : undefined;
+            if (k === undefined) throw BAD_SERIAL;
+            return k;
+        }
+        // `slot` makes the place of the value a reference; null for keys, which have no number.
+        function value(slot) {
             const t = s[p++];
-            if (t === "N") { p++; return null; }
-            p++; // ':'
-            if (t === "b") { const v = readUntil(";"); return v === "1"; }
-            if (t === "i") { return BigInt(readUntil(";")); }
-            if (t === "d") { return Number(readUntil(";")); }
+            if (slot !== null && t !== "R") slots.push(slot);
+            if (t === "N") { expect(";"); return null; }
+            expect(":");
+            if (t === "b") return readUntil(";", /^[01]$/) === "1";
+            if (t === "i") return BigInt(readUntil(";", /^[+-]?\d+$/));
+            if (t === "d") {
+                const d = readUntil(";", /^([+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?|-?INF|NAN)$/);
+                return d === "INF" ? Infinity : d === "-INF" ? -Infinity : d === "NAN" ? NaN : Number(d);
+            }
             if (t === "s") {
-                const len = Number(readUntil(":"));
-                p++; // '"'
-                const str = s.slice(p, p + len);
-                p += len + 2; // '";'
-                return str;
+                const r = quoted(size(":"));
+                expect(";");
+                return r;
             }
             if (t === "a") {
-                const n = Number(readUntil(":"));
-                p++; // '{'
+                const n = size(":");
+                expect("{");
                 const arr = rt.makeArr();
-                for (let i = 0; i < n; i++) {
-                    const k = parse(), v = parse();
-                    rt.arrSetInPlace(arr, k, v);
-                }
-                p++; // '}'
+                items(n, arr);
+                expect("}");
                 return arr;
             }
+            if (t === "E") {
+                const id = quoted(size(":")).split(":");
+                expect(";");
+                const ec = rt.resolveClass(id[0], null, null, true);
+                const item = ec ? ec.consts.get(id[1]) : undefined;
+                if (item === undefined || !item.isEnumCase) throw BAD_SERIAL;
+                return rt.constVal(item, id[1]);
+            }
+            if (t === "r" || t === "R") {
+                const at = slots[size(";")];
+                if (at === undefined || at === null) throw BAD_SERIAL;
+                const cell = at();
+                return t === "R" ? cell : cell.v;
+            }
             if (t === "O") {
-                const clen = Number(readUntil(":"));
-                p++; // '"'
-                const cname = s.slice(p, p + clen);
-                p += clen + 2; // '":'
-                const n = Number(readUntil(":"));
-                p++; // '{'
-                const cls = rt.resolveClass(cname, null, null, true) || rt.classes.get("stdclass");
-                const obj = rt.allocInstance(cls);
-                for (let i = 0; i < n; i++) {
-                    const k = rt.toStr(parse()), v = parse();
-                    obj.props[k] = v;
+                const cname = quoted(size(":"));
+                expect(":");
+                const n = size(":");
+                expect("{");
+                const cls = rt.resolveClass(cname, null, null, true);
+                const obj = rt.allocInstance(cls || rt.classes.get("stdclass"));
+                if (!cls) obj.props["__PHP_Incomplete_Class_Name"] = cname;
+                if (slot !== null) slots[slots.length - 1] = function () { return { v: obj }; };
+                const um = cls ? rt.findMethod(cls, "__unserialize") : null;
+                if (um) {
+                    const data = rt.makeArr();
+                    items(n, data);
+                    wakeups.push([obj, um, [data]]);
+                } else {
+                    for (let i = 0; i < n; i++) {
+                        const k = propKey(obj, rt.toStr(key()));
+                        obj.props[k] = null;
+                        const v = value(function () { return refSlot(obj.props, k, obj); });
+                        obj.props[k] = v;
+                        if (rt.isRef(v)) { rt.hold(v); rt.dropViews(obj); }
+                        if (obj.readonlyInit) obj.readonlyInit.add(k);
+                    }
+                    const wm = cls ? rt.findMethod(cls, "__wakeup") : null;
+                    if (wm) wakeups.push([obj, wm, []]);
                 }
-                p++; // '}'
+                expect("}");
                 return obj;
             }
-            throw new Error("bad serialize tag");
+            throw BAD_SERIAL;
         }
-        try { return parse(); } catch (_) { return false; }
+        function items(n, arr) {
+            for (let i = 0; i < n; i++) {
+                const k = rt.arrKey(key());
+                const v = value(function () {
+                    let cell = arr.m.get(k);
+                    if (!rt.isRef(cell)) {
+                        cell = rt.mkRef(cell);
+                        arr.m.set(k, cell);
+                        arr.hasRefs = true; arr._e = null;
+                    }
+                    return cell;
+                });
+                if (rt.isRef(v)) {
+                    rt.arrSetInPlace(arr, k, null);
+                    arr.m.set(k, rt.hold(v));
+                    arr.hasRefs = true; arr._e = null;
+                } else {
+                    rt.arrSetInPlace(arr, k, v);
+                }
+            }
+        }
+        function refSlot(props, k, obj) {
+            let cell = props[k];
+            if (!rt.isRef(cell)) {
+                cell = rt.mkRef(cell);
+                props[k] = cell;
+                rt.dropViews(obj);
+            }
+            return cell;
+        }
+        // "\0*\0name" is protected and "\0Class\0name" private; find the slot in this class.
+        function propKey(obj, k) {
+            const n = rt.propName(k);
+            if (obj.cls.props.has(k)) return k;
+            if (obj.cls.props.has(n)) return n;
+            const priv = "\0" + obj.cls.name + "\0" + n;
+            return obj.cls.props.has(priv) ? priv : n;
+        }
+        let res;
+        try {
+            res = value(function () { return { v: res }; });
+        } catch (e) {
+            if (e === BAD_SERIAL) return false;
+            throw e;
+        }
+        for (let i = 0; i < wakeups.length; i++) {
+            const w = wakeups[i];
+            rt.invokeMethod(w[0], w[1], w[2], null, w[0].cls, w[0].cls, false);
+        }
+        return rt.deref(res);
     }
     reg("serialize", phpSerialize);
     reg("unserialize", function (s) { return phpUnserialize(rt.toStr(s)); });
@@ -432,7 +672,7 @@
         return i < 0 ? false : BigInt(i);
     });
     reg("stripos", function (hay, needle, offset) {
-        hay = rt.toStr(hay).toLowerCase(); needle = rt.toStr(needle).toLowerCase();
+        hay = rt.asciiLower(rt.toStr(hay)); needle = rt.asciiLower(rt.toStr(needle));
         let off = offset !== undefined ? Number(rt.toInt(offset)) : 0;
         if (off < 0) off = Math.max(0, hay.length + off);
         const i = hay.indexOf(needle, off);
@@ -509,7 +749,7 @@
                     if (countRef) total += countText(out, needle);
                     out = strReplaceOneFast(out, needle, rep);
                 } else {
-                    const low = out.toLowerCase(), nlow = needle.toLowerCase();
+                    const low = rt.asciiLower(out), nlow = rt.asciiLower(needle);
                     let res = "", pos = 0;
                     for (;;) {
                         const idx = low.indexOf(nlow, pos);
@@ -526,7 +766,10 @@
         let result;
         if (subject && subject.__php === 1) {
             result = rt.makeArr();
-            for (const [k, v] of subject.m) rt.arrSetInPlace(result, k, repOne(v));
+            for (const [k, sv] of subject.m) {
+                const v = rt.deref(sv);
+                rt.arrSetInPlace(result, k, v !== null && typeof v === "object" ? v : repOne(v));
+            }
         } else {
             result = repOne(subject);
         }
@@ -542,7 +785,7 @@
 
     // An immediately consumed, by-value foreach only needs the packed values.
     function splitValues(sep, str) {
-        if (sep.length === 0) rt.throwError("ValueError", "explode(): Argument #1 ($separator) cannot be empty");
+        if (sep.length === 0) rt.throwError("ValueError", "explode(): Argument #1 ($separator) must not be empty");
         return str.split(sep);
     }
     R.explodeValues = function (sep, str) {
@@ -571,16 +814,22 @@
         }
         return out;
     });
-    function implodeFn(a, b) {
-        let sep = "", arr;
-        if (arguments.length === 1) { arr = rt.toArray(a); }
-        else { sep = rt.toStr(a); arr = rt.toArray(b); }
+    for (const fname of ["implode", "join"]) reg(fname, function (a, b) {
+        let sep = "", arr = b === undefined ? null : rt.deref(b);
+        a = rt.deref(a);
+        if (arr !== null) {
+            if (arr.__php !== 1) rt.badArg(fname, 2, "?array", arr);
+            if (a !== null && a.__php === 1) rt.badArg(fname, 1, "string", a);
+            sep = rt.toStr(a);
+        } else if (a !== null && a.__php === 1) {
+            arr = a;
+        } else {
+            rt.throwError("TypeError", fname + "(): If argument #1 ($separator) is of type string, argument #2 ($array) must be of type array, null given");
+        }
         const parts = [];
         for (const v of arr.m.values()) parts.push(rt.toStr(v));
         return parts.join(sep);
-    }
-    reg("implode", implodeFn);
-    reg("join", implodeFn);
+    });
 
     function expandTrimChars(chars) {
         const set = new Set();
@@ -681,7 +930,7 @@
         const target = Number(rt.toInt(len));
         if (target <= s.length) return s;
         const p = pad === undefined ? " " : rt.toStr(pad);
-        if (p.length === 0) rt.throwError("ValueError", "str_pad(): Argument #3 ($pad_string) must be a non-empty string");
+        if (p.length === 0) rt.throwError("ValueError", "str_pad(): Argument #3 ($pad_string) must not be empty");
         const mode = type === undefined ? 1 : Number(rt.toInt(type));
         const need = target - s.length;
         const fill = function (n) { return p.repeat(Math.ceil(n / p.length)).slice(0, n); };
@@ -694,21 +943,20 @@
         const n = len === undefined ? 1 : Number(rt.toInt(len));
         if (n < 1) rt.throwError("ValueError", "str_split(): Argument #2 ($length) must be greater than 0");
         const out = rt.makeArr();
-        if (s.length === 0) { rt.arrPushInPlace(out, ""); return out; }
         for (let i = 0; i < s.length; i += n) rt.arrPushInPlace(out, s.slice(i, i + n));
         return out;
     });
     reg("strrev", function (s) { return rt.toStr(s).split("").reverse().join(""); });
     reg("substr_count", function (h, n, off, len) {
         h = rt.toStr(h); n = rt.toStr(n);
-        if (n.length === 0) rt.throwError("ValueError", "substr_count(): Argument #2 ($needle) cannot be empty");
+        if (n.length === 0) rt.throwError("ValueError", "substr_count(): Argument #2 ($needle) must not be empty");
         const sub = off !== undefined ? rt.funcs.get("substr").builtin(h, off, len) : h;
         let c = 0n, pos = 0;
         for (;;) { const i = sub.indexOf(n, pos); if (i < 0) break; c++; pos = i + n.length; }
         return c;
     });
     reg("strcmp", function (a, b) { a = rt.toStr(a); b = rt.toStr(b); return a < b ? -1n : a > b ? 1n : 0n; });
-    reg("strcasecmp", function (a, b) { a = rt.toStr(a).toLowerCase(); b = rt.toStr(b).toLowerCase(); return a < b ? -1n : a > b ? 1n : 0n; });
+    reg("strcasecmp", function (a, b) { a = rt.asciiLower(rt.toStr(a)); b = rt.asciiLower(rt.toStr(b)); return a < b ? -1n : a > b ? 1n : 0n; });
     reg("strncmp", function (a, b, n) { const k = Number(rt.toInt(n)); a = rt.toStr(a).slice(0, k); b = rt.toStr(b).slice(0, k); return a < b ? -1n : a > b ? 1n : 0n; });
     reg("strstr", function (h, n, before) {
         h = rt.toStr(h); n = rt.toStr(n);
@@ -776,24 +1024,11 @@
         return out;
     });
 
-    // HTML / URL encoding & query strings
-    reg("htmlspecialchars", function (s, flags) {
-        s = rt.toStr(s);
-        const f = flags === undefined ? 3 : Number(rt.toInt(flags));
-        let out = s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-        if ((f & 2) !== 0) out = out.replace(/"/g, "&quot;");
-        if ((f & 1) !== 0) out = out.replace(/'/g, "&#039;");
-        return out;
-    });
-    reg("htmlspecialchars_decode", function (s) {
-        return rt.toStr(s).replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-    });
-    reg("htmlentities", function (s, flags) { return rt.funcs.get("htmlspecialchars").builtin(s, flags); });
+    // URL encoding & query strings
     reg("nl2br", function (s, xhtml) {
         const br = (xhtml === undefined || rt.truthy(xhtml)) ? "<br />" : "<br>";
         return rt.toStr(s).replace(/\r\n|\n\r|\r|\n/g, m => br + m);
     });
-    reg("strip_tags", function (s) { return rt.toStr(s).replace(/<[^>]*>/g, ""); });
 
     function rawUrlEncode(s) {
         s = rt.toStr(s);
@@ -891,76 +1126,146 @@
     });
 
     // sprintf / printf / vsprintf / number_format
-    function doVsprintf(fmt, args) {
+    // %e, %f and %g of a float, without padding. The sign of -0.0 only shows with %g.
+    function formatFloatSpec(f, spec, prec) {
+        if (f !== f) return "NaN";
+        if (!Number.isFinite(f)) return f < 0 ? "-INF" : "INF";
+        if (spec === "f" || spec === "F") return rt.fixedHalfEven(f === 0 ? 0 : f, prec < 0 ? 6 : prec);
+        if (spec === "e" || spec === "E") {
+            const s = rt.expHalfEven(Math.abs(f), (prec < 0 ? 6 : prec) + 1);
+            return (f < 0 ? "-" : "") + (spec === "E" ? s.toUpperCase() : s);
+        }
+        return rt.formatFloatG(f, prec < 0 ? 6 : prec === 0 ? 1 : prec, spec === "G" || spec === "H" ? "E" : "e");
+    }
+    function doVsprintf(fmt, args, isArray) {
         fmt = rt.toStr(fmt);
-        let idx = 0;
-        return fmt.replace(/%(?:(\d+)\$)?([+\- 0]|'.)?(\d+)?(?:\.(\d+))?([%bcdeEfFgGosuxX])/g, function (_, pos, flags, width, prec, spec) {
-            if (spec === "%") return "%";
-            const arg = pos !== undefined ? args[Number(pos) - 1] : args[idx++];
-            flags = flags || "";
-            const left = flags.includes("-");
-            const plus = flags.includes("+");
-            const padCh = (flags.startsWith("'") && flags.length > 1) ? flags[1] : (flags.includes("0") && !left ? "0" : " ");
-            let s;
-            if (spec === "s") {
-                s = rt.toStr(arg);
-                if (prec !== undefined) s = s.slice(0, Number(prec));
-            } else if (spec === "d") {
-                const n = rt.toInt(arg);
-                s = (n >= 0n && plus ? "+" : "") + n.toString();
-            } else if (spec === "u") {
-                s = BigInt.asUintN(64, rt.toInt(arg)).toString();
-            } else if (spec === "x" || spec === "X") {
-                s = BigInt.asUintN(64, rt.toInt(arg)).toString(16);
-                if (spec === "X") s = s.toUpperCase();
-            } else if (spec === "o") {
-                s = BigInt.asUintN(64, rt.toInt(arg)).toString(8);
-            } else if (spec === "b") {
-                s = BigInt.asUintN(64, rt.toInt(arg)).toString(2);
-            } else if (spec === "c") {
-                s = String.fromCharCode(Number(rt.toInt(arg) & 0xFFn));
-            } else if (spec === "f" || spec === "F") {
-                const f = rt.toFloat(arg);
-                const p = prec !== undefined ? Number(prec) : 6;
-                s = (f >= 0 && plus ? "+" : "") + f.toFixed(p);
-            } else if (spec === "e" || spec === "E") {
-                const f = rt.toFloat(arg);
-                const p = prec !== undefined ? Number(prec) : 6;
-                s = (f >= 0 && plus ? "+" : "") + f.toExponential(p);
-                if (spec === "E") s = s.toUpperCase();
-            } else if (spec === "g" || spec === "G") {
-                const f = rt.toFloat(arg);
-                const p = prec !== undefined ? Math.max(1, Number(prec)) : 6;
-                s = Number(f.toPrecision(p)).toString();
-                if (spec === "G") s = s.toUpperCase();
-            } else {
-                s = rt.toStr(arg);
+        const n = fmt.length;
+        const fail = function (msg) { rt.throwError("ValueError", msg); };
+        let out = "", at = 0, idx = 0, missing = 0;
+        const take = function (k) {
+            if (k < args.length) return args[k];
+            if (k >= missing) missing = k + 1;
+            return null;
+        };
+        const digits = function () {
+            const from = at;
+            while (at < n && fmt.charCodeAt(at) >= 48 && fmt.charCodeAt(at) <= 57) at++;
+            return Number(fmt.slice(from, at));
+        };
+        for (;;) {
+            const p = fmt.indexOf("%", at);
+            if (p < 0) { out += at === 0 ? fmt : fmt.slice(at); break; }
+            if (p > at) out += fmt.slice(at, p);
+            at = p + 1;
+            let c = fmt[at];
+            if (c === "%") { out += "%"; at++; continue; }
+            let pos = -1, left = false, plus = false, pad = " ", width = 0, prec = -1;
+            if (c >= "0" && c <= "9") {
+                const from = at, k = digits();
+                if (fmt[at] === "$") {
+                    if (k < 1 || k > 2147483646) fail("Argument number specifier must be greater than zero and less than 2147483647");
+                    pos = k - 1;
+                    at++;
+                } else at = from;
             }
-            if (width !== undefined) {
-                const w = Number(width);
-                if (s.length < w) {
-                    const pad = padCh.repeat(w - s.length);
-                    if (left) s = s + pad;
-                    else if (padCh === "0" && (s.startsWith("-") || s.startsWith("+"))) s = s[0] + pad + s.slice(1);
-                    else s = pad + s;
+            for (;; at++) {
+                c = fmt[at];
+                if (c === "0" || c === " ") pad = c;
+                else if (c === "-") left = true;
+                else if (c === "+") plus = true;
+                else if (c === "'") {
+                    if (at + 1 >= n) fail("Missing padding character");
+                    pad = fmt[++at];
+                } else break;
+            }
+            if (c === "*") { at++; width = Number(rt.toInt(take(idx++))); }
+            else width = digits();
+            if (fmt[at] === ".") {
+                at++;
+                if (fmt[at] === "*") { at++; prec = Number(rt.toInt(take(idx++))); }
+                else prec = digits();
+            }
+            if (fmt[at] === "l") at++;
+            if (at >= n) fail("Missing format specifier at end of string");
+            const spec = fmt[at++];
+            if (spec === "%") { out += "%"; continue; }
+            if ("sducoxXbeEfFgGhH".indexOf(spec) < 0) fail('Unknown format specifier "' + spec + '"');
+            const arg = take(pos >= 0 ? pos : idx++);
+            let s, num = false;
+            switch (spec) {
+                case "s": s = rt.toStr(arg); if (prec >= 0) s = s.slice(0, prec); break;
+                case "d": {
+                    const v = rt.toInt(arg);
+                    num = true;
+                    if (left && pad === "0") pad = " ";
+                    s = v < 0n ? v.toString() : (plus ? "+" : "") + v.toString();
+                    break;
+                }
+                case "u": if (left && pad === "0") pad = " "; s = BigInt.asUintN(64, rt.toInt(arg)).toString(); break;
+                case "x": s = BigInt.asUintN(64, rt.toInt(arg)).toString(16); break;
+                case "X": s = BigInt.asUintN(64, rt.toInt(arg)).toString(16).toUpperCase(); break;
+                case "o": s = BigInt.asUintN(64, rt.toInt(arg)).toString(8); break;
+                case "b": s = BigInt.asUintN(64, rt.toInt(arg)).toString(2); break;
+                case "c": out += String.fromCharCode(Number(rt.toInt(arg) & 0xFFn)); continue;
+                default: {
+                    const f = rt.toFloat(arg);
+                    s = formatFloatSpec(f, spec, prec > 53 && "gGhH".indexOf(spec) >= 0 ? 53 : prec);
+                    // INF and NaN take neither a sign nor padding.
+                    if (!Number.isFinite(f)) { out += s; continue; }
+                    num = true;
+                    if (plus && s[0] !== "-") s = "+" + s;
                 }
             }
-            return s;
-        });
+            if (s.length < width) {
+                const fill = pad.repeat(width - s.length);
+                if (left) s += fill;
+                else if (num && pad === "0" && (s[0] === "-" || s[0] === "+")) s = s[0] + fill + s.slice(1);
+                else s = fill + s;
+            }
+            out += s;
+        }
+        if (missing > 0) {
+            if (isArray) fail("The arguments array must contain " + missing + " items, " + args.length + " given");
+            rt.throwError("ArgumentCountError", (missing + 1) + " arguments are required, " + (args.length + 1) + " given");
+        }
+        return out;
     }
-    reg("sprintf", function (fmt) { return doVsprintf(fmt, Array.from(arguments).slice(1)); });
-    reg("vsprintf", function (fmt, arr) { return doVsprintf(fmt, Array.from(rt.toArray(arr).m.values())); });
-    reg("printf", function (fmt) { const s = doVsprintf(fmt, Array.from(arguments).slice(1)); rt.echoStr(s); return BigInt(s.length); });
-    reg("vprintf", function (fmt, arr) { const s = doVsprintf(fmt, Array.from(rt.toArray(arr).m.values())); rt.echoStr(s); return BigInt(s.length); });
+    function restArgs(a) {
+        const r = [];
+        for (let i = 1; i < a.length; i++) r.push(a[i]);
+        return r;
+    }
+    reg("sprintf", function (fmt) { return doVsprintf(fmt, restArgs(arguments), false); });
+    reg("vsprintf", function (fmt, arr) { return doVsprintf(fmt, Array.from(rt.toArray(arr).m.values()), true); });
+    reg("printf", function (fmt) { const s = doVsprintf(fmt, restArgs(arguments), false); rt.echoStr(s); return BigInt(s.length); });
+    reg("vprintf", function (fmt, arr) { const s = doVsprintf(fmt, Array.from(rt.toArray(arr).m.values()), true); rt.echoStr(s); return BigInt(s.length); });
     reg("number_format", function (num, dec, decSep, thouSep) {
-        const f = rt.toFloat(num);
-        const d = dec === undefined ? 0 : Math.max(0, Number(rt.toInt(dec)));
-        const ds = decSep === undefined ? "." : rt.toStr(decSep);
-        const ts = thouSep === undefined ? "," : rt.toStr(thouSep);
-        const fixed = f.toFixed(d);
-        const parts = fixed.split(".");
-        parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ts);
-        return parts.length > 1 ? parts[0] + ds + parts[1] : parts[0];
+        num = numArg(num, "number_format", "num");
+        let d = dec === undefined ? 0 : Number(rt.toInt(dec));
+        const ds = decSep === undefined || rt.deref(decSep) === null ? "." : rt.toStr(decSep);
+        const ts = thouSep === undefined || rt.deref(thouSep) === null ? "," : rt.toStr(thouSep);
+        let s;
+        if (typeof num === "bigint") {
+            if (d < 0) {
+                // Round half away from zero on the exact integer.
+                const m = 10n ** BigInt(Math.min(-d, 30)), abs = num < 0n ? -num : num;
+                const r = (abs + m / 2n) / m * m;
+                num = num < 0n ? -r : r;
+            }
+            s = num.toString();
+            if (d > 0) s += "." + "0".repeat(d);
+        } else {
+            num = rt.roundFloat(num, d, 1);
+            if (!Number.isFinite(num)) return num !== num ? "nan" : num < 0 ? "-inf" : "inf";
+            s = rt.fixedHalfEven(num === 0 ? 0 : num, Math.max(0, d));
+        }
+        if (d < 0) d = 0;
+        let sign = "";
+        if (s[0] === "-") { sign = "-"; s = s.slice(1); }
+        const dot = s.indexOf(".");
+        let int = dot < 0 ? s : s.slice(0, dot), grouped = "";
+        while (int.length > 3) { grouped = ts + int.slice(-3) + grouped; int = int.slice(0, -3); }
+        return sign + int + grouped + (dot < 0 ? "" : ds + s.slice(dot + 1));
     });
 
     // mbstring basics (UTF-8 aware over byte-strings!)
@@ -987,42 +1292,119 @@
     });
 
     // ---- Math ----
-    reg("abs", function (v) {
+    // The int or float value of an argument declared as int|float.
+    function numArg(v, fn, name) {
         v = rt.deref(v);
+        const n = rt.numOperand(v);
+        if (n === undefined) rt.throwError("TypeError", fn + "(): Argument #1 ($" + name + ") must be of type int|float, " + rt.valueName(v) + " given");
+        return n;
+    }
+    // The int value of an argument declared as int.
+    function intArg(v, fn, n, name) {
+        v = rt.deref(v);
+        if (typeof v === "bigint") return v;
+        if (v !== null && typeof v === "object" || (typeof v === "string" && rt.parseNumericString(v) === null && !/^\s*[+-]?\d/.test(v))) {
+            rt.throwError("TypeError", fn + "(): Argument #" + n + " ($" + name + ") must be of type int, " + rt.valueName(v) + " given");
+        }
+        if (typeof v === "number" && !(v >= -9223372036854775808 && v < 9223372036854775808)) {
+            rt.throwError("TypeError", fn + "(): Argument #" + n + " ($" + name + ") must be of type int, float given");
+        }
+        return rt.toInt(v);
+    }
+    reg("abs", function (v) {
+        v = numArg(v, "abs", "num");
         if (typeof v === "bigint") return v < 0n ? rt.clampInt64OrFloat(-v) : v;
-        return Math.abs(rt.toFloat(v));
+        return Math.abs(v);
     });
-    reg("floor", function (v) { return Math.floor(rt.toFloat(v)); });
-    reg("ceil", function (v) { return Math.ceil(rt.toFloat(v)); });
-    reg("round", function (v, prec) {
-        const f = rt.toFloat(v);
+    reg("floor", function (v) { return Math.floor(typeof v === "number" ? v : Number(numArg(v, "floor", "num"))); });
+    reg("ceil", function (v) { return Math.ceil(typeof v === "number" ? v : Number(numArg(v, "ceil", "num"))); });
+
+    const POW10 = [];
+    for (let i = 0; i <= 22; i++) POW10.push(Number("1e" + i));
+    // Rounds as PHP 8.4 does: the value itself is compared with the decimal half-way point, so
+    // 1.005 at two places is a tie although the double is below it. Modes: 1 half up, 2 half
+    // down, 3 half even, 4 half odd, 5 ceiling, 6 floor, 7 toward zero, 8 away from zero.
+    rt.roundFloat = function (value, places, mode) {
+        if (!Number.isFinite(value) || value === 0) return value;
+        const ap = Math.abs(places), ex = ap <= 22 ? POW10[ap] : Number("1e" + ap);
+        const abs = Math.abs(value), scaled = places >= 0 ? abs * ex : abs / ex;
+        if (!(scaled < 1e16)) return value;
+        const back = function (x) { return places >= 0 ? x / ex : x * ex; };
+        let r = Math.floor(scaled);
+        // The product can be just off a whole number: 0.29 * 100 is below 29.
+        if (back(r + 1) <= abs) r++;
+        else if (back(r) > abs) r--;
+        let up = false;
+        if (mode <= 4) {
+            const edge = back(r + 0.5);
+            if (abs > edge) up = true;
+            else if (abs === edge) up = mode === 1 || (mode === 3 && r % 2 === 1) || (mode === 4 && r % 2 === 0);
+        } else if (abs > back(r)) {
+            up = mode === 8 || (mode === 5 && value > 0) || (mode === 6 && value < 0);
+        }
+        if (up) r++;
+        let x;
+        if (ap <= 22) x = back(r);
+        else {
+            x = Number(r + "e" + (-places));
+            if (!Number.isFinite(x)) return value;
+        }
+        return value < 0 ? -x : x;
+    };
+    const ROUND_MODES = {
+        HalfAwayFromZero: 1, HalfTowardsZero: 2, HalfEven: 3, HalfOdd: 4,
+        PositiveInfinity: 5, NegativeInfinity: 6, TowardsZero: 7, AwayFromZero: 8
+    };
+    reg("round", function (v, prec, mode) {
+        v = numArg(v, "round", "num");
         const p = prec === undefined ? 0 : Number(rt.toInt(prec));
-        const mul = Math.pow(10, p);
-        const scaled = f * mul;
-        const r = scaled >= 0 ? Math.floor(scaled + 0.5) : Math.ceil(scaled - 0.5);
-        return r / mul;
+        let m = 1;
+        if (mode !== undefined) {
+            mode = rt.deref(mode);
+            m = mode !== null && typeof mode === "object" ? ROUND_MODES[mode.enumCase] : Number(rt.toInt(mode));
+            if (!(m >= 1 && m <= 8)) rt.throwError("ValueError", "round(): Argument #3 ($mode) must be a valid rounding mode (RoundingMode::*)");
+        }
+        if (typeof v === "bigint" && p >= 0) return Number(v);
+        return rt.roundFloat(Number(v), p, m);
     });
     reg("pow", function (a, b) { return R.pow(a, b); });
+    reg("fpow", function (a, b) { return R.pow(rt.toFloat(a), rt.toFloat(b)); });
+    reg("fdiv", function (a, b) { return rt.toFloat(a) / rt.toFloat(b); });
     reg("sqrt", function (v) { return Math.sqrt(rt.toFloat(v)); });
     reg("intdiv", function (a, b) {
-        const ia = rt.toInt(a), ib = rt.toInt(b);
+        const ia = intArg(a, "intdiv", 1, "num1"), ib = intArg(b, "intdiv", 2, "num2");
         if (ib === 0n) rt.throwError("DivisionByZeroError", "Division by zero");
         if (ia === rt.I64_MIN && ib === -1n) rt.throwError("ArithmeticError", "Division of PHP_INT_MIN by -1 is not an integer");
         return ia / ib;
     });
     reg("fmod", function (a, b) { return rt.toFloat(a) % rt.toFloat(b); });
-    reg("min", function () {
-        const list = (arguments.length === 1 && arguments[0] && arguments[0].__php === 1)
-            ? Array.from(arguments[0].m.values()).map(rt.deref) : Array.from(arguments).map(rt.deref);
-        let best = list[0];
-        for (let i = 1; i < list.length; i++) if (R.lt(list[i], best)) best = list[i];
+    // The values of the only argument of min() or max(), which must be a non-empty array.
+    function listArg(fn, args) {
+        if (args.length === 0) rt.throwError("ArgumentCountError", fn + "() expects at least 1 argument, 0 given");
+        const a = rt.deref(args[0]);
+        if (a === null || typeof a !== "object" || a.__php !== 1) rt.throwError("TypeError", fn + "(): Argument #1 ($value) must be of type array, " + rt.valueName(a) + " given");
+        if (a.m.size === 0) rt.throwError("ValueError", fn + "(): Argument #1 ($value) must contain at least one element");
+        return Array.from(a.m.values());
+    }
+    // An int beyond 2^53 does not take part in min() and max() as a float.
+    function isNum(v) { return typeof v === "number" || (typeof v === "bigint" && v <= 9007199254740992n && v >= -9007199254740992n); }
+    reg("min", function (a, b) {
+        if (arguments.length === 2) { a = rt.deref(a); b = rt.deref(b); return R.lt(a, b) ? a : b; }
+        const list = arguments.length < 2 ? listArg("min", arguments) : arguments;
+        let best = rt.deref(list[0]);
+        for (let i = 1; i < list.length; i++) { const v = rt.deref(list[i]); if (R.lt(v, best)) best = v; }
         return best;
     });
-    reg("max", function () {
-        const list = (arguments.length === 1 && arguments[0] && arguments[0].__php === 1)
-            ? Array.from(arguments[0].m.values()).map(rt.deref) : Array.from(arguments).map(rt.deref);
-        let best = list[0];
-        for (let i = 1; i < list.length; i++) if (R.gt(list[i], best)) best = list[i];
+    reg("max", function (a, b) {
+        if (arguments.length === 2) {
+            a = rt.deref(a); b = rt.deref(b);
+            // Two numbers: a NAN never wins the test, so the second one is taken. Anything else
+            // keeps the first value unless the second is greater.
+            return isNum(a) && isNum(b) ? (R.gte(a, b) ? a : b) : R.lt(a, b) ? b : a;
+        }
+        const list = arguments.length < 2 ? listArg("max", arguments) : arguments;
+        let best = rt.deref(list[0]);
+        for (let i = 1; i < list.length; i++) { const v = rt.deref(list[i]); if (R.lt(best, v)) best = v; }
         return best;
     });
     reg("pi", function () { return Math.PI; });
@@ -1042,7 +1424,21 @@
     reg("is_finite", function (v) { return Number.isFinite(rt.toFloat(v)); });
     reg("is_infinite", function (v) { const f = rt.toFloat(v); return !Number.isFinite(f) && !Number.isNaN(f); });
     reg("is_nan", function (v) { return Number.isNaN(rt.toFloat(v)); });
-    reg("log", function (v, base) { return base === undefined ? Math.log(rt.toFloat(v)) : Math.log(rt.toFloat(v)) / Math.log(rt.toFloat(base)); });
+    reg("log", function (v, base) {
+        const x = rt.toFloat(v);
+        if (base === undefined) return Math.log(x);
+        const b = rt.toFloat(base);
+        if (b === 2) return Math.log2(x);
+        if (b === 10) return Math.log10(x);
+        if (b === 1) return NaN;
+        if (b <= 0) rt.throwError("ValueError", "log(): Argument #2 ($base) must be greater than 0");
+        return Math.log(x) / Math.log(b);
+    });
+    reg("log1p", function (v) { return Math.log1p(rt.toFloat(v)); });
+    reg("expm1", function (v) { return Math.expm1(rt.toFloat(v)); });
+    reg("asinh", function (v) { return Math.asinh(rt.toFloat(v)); });
+    reg("acosh", function (v) { return Math.acosh(rt.toFloat(v)); });
+    reg("atanh", function (v) { return Math.atanh(rt.toFloat(v)); });
 
     // `strtok` (stateful 2-arg / 1-arg string tokenizer)
     let strtokStr = "";
@@ -1070,18 +1466,24 @@
     reg("log2", function (v) { return Math.log2(rt.toFloat(v)); });
     reg("exp", function (v) { return Math.exp(rt.toFloat(v)); });
     reg("dechex", function (v) { return BigInt.asUintN(64, rt.toInt(v)).toString(16); });
-    reg("hexdec", function (s) { return BigInt("0x" + (rt.toStr(s).replace(/[^0-9a-fA-F]/g, "") || "0")); });
+    // A value beyond 64 bits becomes a float.
+    reg("hexdec", function (s) { return rt.clampInt64OrFloat(BigInt("0x" + (rt.toStr(s).replace(/[^0-9a-fA-F]/g, "") || "0"))); });
     reg("decbin", function (v) { return BigInt.asUintN(64, rt.toInt(v)).toString(2); });
-    reg("bindec", function (s) { return BigInt("0b" + (rt.toStr(s).replace(/[^01]/g, "") || "0")); });
+    reg("bindec", function (s) { return rt.clampInt64OrFloat(BigInt("0b" + (rt.toStr(s).replace(/[^01]/g, "") || "0"))); });
     reg("decoct", function (v) { return BigInt.asUintN(64, rt.toInt(v)).toString(8); });
-    reg("octdec", function (s) { return BigInt("0o" + (rt.toStr(s).replace(/[^0-7]/g, "") || "0")); });
-    reg("rand", function (lo, hi) {
-        if (arguments.length < 2) return BigInt(Math.floor(Math.random() * 2147483647));
-        const a = rt.toInt(lo), b = rt.toInt(hi);
-        const span = Number(b - a) + 1;
-        return a + BigInt(Math.floor(Math.random() * span));
+    reg("octdec", function (s) { return rt.clampInt64OrFloat(BigInt("0o" + (rt.toStr(s).replace(/[^0-7]/g, "") || "0"))); });
+    reg("base_convert", function (s, from, to) {
+        const f = Number(rt.toInt(from)), t = Number(rt.toInt(to));
+        if (f < 2 || f > 36) rt.throwError("ValueError", "base_convert(): Argument #2 ($from_base) must be between 2 and 36 (inclusive)");
+        if (t < 2 || t > 36) rt.throwError("ValueError", "base_convert(): Argument #3 ($to_base) must be between 2 and 36 (inclusive)");
+        s = rt.asciiLower(rt.toStr(s));
+        let n = 0n;
+        for (let i = 0; i < s.length; i++) {
+            const d = parseInt(s[i], 36);
+            if (d < f) n = n * BigInt(f) + BigInt(d);
+        }
+        return n.toString(t);
     });
-    reg("mt_rand", function (lo, hi) { return rt.funcs.get("rand").builtin.apply(null, arguments); });
     reg("uniqid", function (pfx, more) {
         const now = Date.now();
         const hex = Math.floor(now / 1000).toString(16).padStart(8, "0") + ((now % 1000) * 1000 + Math.floor(Math.random() * 1000)).toString(16).padStart(5, "0");
@@ -1089,864 +1491,365 @@
     });
 
     // ---- JSON (json_encode / json_decode) ----
-    let lastJsonErr = 0n;
-    let lastJsonMsg = "No error";
+    let lastJsonErr = 0;
+    const JSON_MSG = [
+        "No error", "Maximum stack depth exceeded", "State mismatch (invalid or malformed JSON)",
+        "Control character error, possibly incorrectly encoded", "Syntax error",
+        "Malformed UTF-8 characters, possibly incorrectly encoded", "Recursion detected",
+        "Inf and NaN cannot be JSON encoded", "Type is not supported",
+        "The decoded property name is invalid", "Single unpaired UTF-16 surrogate in unicode escape",
+        "Non-backed enums have no default serialization"
+    ];
+    const _hasFastInit = typeof __zipp_php_fast_init === "function";
+    function setJsonErr(code) {
+        lastJsonErr = code;
+        if (_hasFastInit) __zipp_php_fast_init(1, code);
+    }
+    // Thrown to leave the encoder or the decoder with jErr set.
+    const JSON_STOP = { jsonStop: true };
 
-    function isAsciiStr(s) {
-        for (let i = 0, n = s.length; i < n; i++) {
-            if (s.charCodeAt(i) >= 0x80) return false;
+    // ---- Encoder. Its state for the current json_encode() call: ----
+    let jFlags = 0, jErr = 0, jDepth = 0, jMax = 512;
+    let jStack = [];
+    // Notes an error. Without JSON_PARTIAL_OUTPUT_ON_ERROR it ends the encoding.
+    function jsonFail(code, partial) {
+        if (jErr === 0 || (jFlags & 512) !== 0) jErr = code;
+        if ((jFlags & 512) === 0) throw JSON_STOP;
+        return partial;
+    }
+    const JSON_SPECIAL = /[^ !#-.0-\[\]-\x7f]/;
+    const JSON_HEX = { "<": "\\u003C", ">": "\\u003E", "&": "\\u0026", "'": "\\u0027" };
+    function jsonU(ch) { return "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"); }
+    function jsonEncStr(s) {
+        // Strings without a quote, slash, backslash, control or non-ASCII character are copied.
+        if ((jFlags & 47) === 0 && !JSON_SPECIAL.test(s)) return '"' + s + '"';
+        if ((jFlags & 32) !== 0) {
+            const p = rt.parseNumericString(s);
+            if (p !== null) return p.isInt ? p.iv.toString() : jsonEncFloat(p.fv);
         }
+        let ascii = rt.isAscii(s);
+        if (!ascii) {
+            const valid = rt.isUtf8(s);
+            if (!valid && (jFlags & 0x300000) === 0) return jsonFail(5, "null");
+            s = rt.bytesToUtf8(s);
+            if (!valid && (jFlags & 0x100000) !== 0) s = s.replaceAll("\ufffd", "");
+        }
+        let out = JSON.stringify(s);
+        if ((jFlags & 64) === 0 && out.indexOf("/") >= 0) out = out.split("/").join("\\/");
+        if ((jFlags & 7) !== 0) {
+            out = out.replace(/[<>&']/g, function (c) {
+                return (jFlags & (c === "&" ? 2 : c === "'" ? 4 : 1)) !== 0 ? JSON_HEX[c] : c;
+            });
+        }
+        if ((jFlags & 8) !== 0) out = '"' + out.slice(1, -1).replace(/\\(.)/g, function (m, c) { return c === '"' ? "\\u0022" : m; }) + '"';
+        if (ascii) return out;
+        if ((jFlags & 256) === 0) return out.replace(/[\x80-\uffff]/g, jsonU);
+        if ((jFlags & 2048) === 0) out = out.replace(/[\u2028\u2029]/g, jsonU);
+        return rt.utf8ToBytes(out);
+    }
+    function jsonEncFloat(v) {
+        if (!Number.isFinite(v)) return jsonFail(7, "0");
+        const s = rt.formatFloatRepr(v, "e");
+        return (jFlags & 1024) !== 0 && !/[.e]/.test(s) ? s + ".0" : s;
+    }
+    function jsonIsList(a) {
+        if (a._list && a.m.size === Number(a.next)) return true;
+        let i = 0n;
+        for (const k of a.m.keys()) { if (k !== i) return false; i++; }
         return true;
     }
-
-    function phpToJsonVal(v, flags) {
+    // Encodes a value. `ind` is the line break and indentation of its container when
+    // JSON_PRETTY_PRINT is on, else "".
+    function jsonEnc(v, ind) {
         if (v !== null && typeof v === "object" && v.__php === 5) v = v.v;
-        if (v === null || v === undefined || typeof v === "boolean") return v;
-        if (typeof v === "bigint") return Number(v);
-        if (typeof v === "number") return Number.isFinite(v) ? v : 0;
-        if (typeof v === "string") return rt.bytesToUtf8(v);
-        if (v.__php === 1) {
-            const forceObj = (flags & 16) !== 0;
-            let isList = !forceObj;
-            if (isList) {
-                if (v._list && v.m.size === Number(v.next)) {
-                    // O(1) verified dense 0..n-1 list!
-                } else {
-                    let i = 0n;
-                    for (const k of v.m.keys()) { if (k !== i) { isList = false; break; } i++; }
-                }
-            }
-            if (isList) {
-                const out = [];
-                for (const val of v.m.values()) out.push(phpToJsonVal(val, flags));
-                return out;
-            }
-            const obj = {};
-            for (const [k, val] of v.m) {
-                const ks = typeof k === "string" ? rt.bytesToUtf8(k) : String(k);
-                obj[ks] = phpToJsonVal(val, flags);
-            }
-            return obj;
+        switch (typeof v) {
+            case "string": return jsonEncStr(v);
+            case "bigint": return v.toString();
+            case "boolean": return v ? "true" : "false";
+            case "number": return jsonEncFloat(v);
         }
-        if (v.__php === 2) {
-            if (v.enumVal !== undefined) return phpToJsonVal(v.enumVal, flags);
-            const js = rt.findMethod(v.cls, "jsonserialize");
-            if (js) return phpToJsonVal(rt.invokeMethod(v, js, [], null, v.cls, v.cls, false), flags);
-            const obj = {};
-            for (const k in v.props) {
-                if (k.charCodeAt(0) !== 0) obj[rt.bytesToUtf8(k)] = phpToJsonVal(v.props[k], flags);
-            }
-            return obj;
-        }
-        return null;
-    }
-
-    function jsonEncStr(s, escSlash, escUni) {
-        // Fast scan: if no special/control/quote/backslash/slash/non-ASCII chars, wrap directly in quotes!
-        let simple = true;
-        for (let i = 0, n = s.length; i < n; i++) {
-            const c = s.charCodeAt(i);
-            if (c < 0x20 || c === 0x22 || c === 0x5C || c >= 0x80 || (escSlash && c === 0x2F)) {
-                simple = false;
-                break;
-            }
-        }
-        if (simple) return '"' + s + '"';
-        let out = JSON.stringify(rt.bytesToUtf8(s));
-        if (escSlash && out.indexOf("/") >= 0) out = out.replaceAll("/", "\\/");
-        if (escUni) {
-            if (!isAsciiStr(out)) {
-                out = out.replace(/[\u0080-\uFFFF]/g, ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
-            }
-        } else if (!isAsciiStr(out)) {
-            out = rt.utf8ToBytes(out);
-        }
-        return out;
-    }
-
-    function encodePhpJsonDirect(v, flags, escSlash, escUni) {
-        if (v !== null && typeof v === "object" && v.__php === 5) v = v.v;
         if (v === null || v === undefined) return "null";
-        if (typeof v === "boolean") return v ? "true" : "false";
-        if (typeof v === "bigint") return v.toString();
-        if (typeof v === "number") return Number.isFinite(v) ? String(v) : "0";
-        if (typeof v === "string") return jsonEncStr(v, escSlash, escUni);
         if (v.__php === 1) {
             const m = v.m;
-            const sz = m.size;
-            if (sz === 0) return (flags & 16) !== 0 ? "{}" : "[]";
-            let isList = (flags & 16) === 0;
-            if (isList && !(v._list && sz === Number(v.next))) {
-                let i = 0n;
-                for (const k of m.keys()) { if (k !== i) { isList = false; break; } i++; }
+            if (m.size === 0) return jsonNone((jFlags & 16) !== 0 ? "{}" : "[]");
+            if (v.hasRefs && jStack.indexOf(v) >= 0) return jsonFail(6, "null");
+            const list = (jFlags & 16) === 0 && jsonIsList(v);
+            const inner = ind === "" ? "" : ind + "    ", colon = ind === "" ? ":" : ": ";
+            jsonEnter(v);
+            let out = list ? "[" : "{", first = true;
+            for (const [k, val] of m) {
+                if (first) first = false; else out += ",";
+                out += inner;
+                if (!list) out += (typeof k === "string" ? jsonKey(k) : '"' + k + '"') + colon;
+                out += jsonEnc(val, inner);
             }
-            if (isList) {
-                let out = "[";
-                let first = true;
-                m.forEach(function (val) {
-                    if (!first) out += ",";
-                    first = false;
-                    out += encodePhpJsonDirect(val, flags, escSlash, escUni);
-                });
-                return out + "]";
-            }
-            let out = "{";
-            let first = true;
-            m.forEach(function (val, k) {
-                if (!first) out += ",";
-                first = false;
-                const ks = typeof k === "string" ? k : String(k);
-                out += jsonEncStr(ks, escSlash, escUni) + ":" + encodePhpJsonDirect(val, flags, escSlash, escUni);
-            });
-            return out + "}";
+            jsonLeave();
+            return out + ind + (list ? "]" : "}");
         }
-        if (v.__php === 2) {
-            if (v.enumVal !== undefined) return encodePhpJsonDirect(v.enumVal, flags, escSlash, escUni);
-            const js = rt.findMethod(v.cls, "jsonserialize");
-            if (js) return encodePhpJsonDirect(rt.invokeMethod(v, js, [], null, v.cls, v.cls, false), flags, escSlash, escUni);
-            let out = "{";
-            let first = true;
-            for (const k in v.props) {
-                if (k.charCodeAt(0) === 0) continue;
-                if (!first) out += ",";
-                first = false;
-                out += jsonEncStr(k, escSlash, escUni) + ":" + encodePhpJsonDirect(v.props[k], flags, escSlash, escUni);
-            }
-            return out + "}";
+        if (v.__php === 2) return jsonEncObj(v, ind, true);
+        if (v.__php === 3) return jsonNone("{}");
+        return jsonFail(8, "null");
+    }
+    function jsonKey(k) {
+        // JSON_NUMERIC_CHECK is for values only.
+        const f = jFlags;
+        jFlags = f & ~32;
+        const s = jsonEncStr(k);
+        jFlags = f;
+        return s === "null" ? '""' : s;
+    }
+    function jsonEnter(v) { jStack.push(v); if (++jDepth > jMax) jsonFail(1, ""); }
+    function jsonLeave() { jStack.pop(); jDepth--; }
+    // The text of an empty array or object, which is one level deep too.
+    function jsonNone(text) { return jDepth < jMax ? text : jsonFail(1, text); }
+    function jsonEncObj(v, ind, ask) {
+        if (v.cls.kind === "enum") return v.enumVal !== undefined ? jsonEnc(v.enumVal, ind) : jsonFail(11, "0");
+        if (jStack.indexOf(v) >= 0) return jsonFail(6, "null");
+        const js = ask ? rt.findMethod(v.cls, "jsonserialize") : null;
+        if (js) {
+            jStack.push(v);
+            const save = [jFlags, jErr, jDepth, jMax, jStack];
+            const r = rt.deref(rt.invokeMethod(v, js, [], null, v.cls, v.cls, false));
+            jFlags = save[0]; jErr = save[1]; jDepth = save[2]; jMax = save[3]; jStack = save[4];
+            let out;
+            if (r === v) { jStack.pop(); out = jsonEncObj(v, ind, false); jStack.push(v); }
+            else out = jsonEnc(r, ind);
+            jStack.pop();
+            return out;
         }
-        return "null";
+        const props = rt.shown(v, false), own = props === v.props;
+        const elems = !own && props.__php === 1 ? props.m : null;
+        const keys = own ? rt.visibleProps(v, null) : elems !== null ? Array.from(elems.keys()) : Object.keys(props);
+        if (keys.length === 0) return jsonNone("{}");
+        const inner = ind === "" ? "" : ind + "    ", colon = ind === "" ? ":" : ": ";
+        jsonEnter(v);
+        let out = "{";
+        for (let i = 0; i < keys.length; i++) {
+            if (i > 0) out += ",";
+            const val = own ? rt.readProp(v, keys[i]) : rt.deref(elems !== null ? elems.get(keys[i]) : props[keys[i]]);
+            out += inner + jsonKey(String(keys[i])) + colon + jsonEnc(val, inner);
+        }
+        jsonLeave();
+        return out + ind + "}";
     }
 
-    function jsonValToPhp(v, assoc, ascii) {
-        if (v === null || v === undefined || typeof v === "boolean") return v === undefined ? null : v;
-        if (typeof v === "number") return Number.isInteger(v) && v >= -9007199254740991 && v <= 9007199254740991 ? BigInt(v) : v;
-        if (typeof v === "string") return ascii ? v : rt.utf8ToBytes(v);
-        if (Array.isArray(v)) {
-            const m = new Map();
-            const n = v.length;
-            for (let i = 0; i < n; i++) m.set(BigInt(i), jsonValToPhp(v[i], assoc, ascii));
-            return { __php: 1, m: m, next: BigInt(n), shared: false, hasRefs: false, pos: 0, _list: true, _e: null };
+    // ---- Decoder. The text, the position in it and the options of the current call: ----
+    let jText = "", jPos = 0, jAssoc = false, jBig = false, jCheck = false;
+    function jsonBad(code) { jErr = code; throw JSON_STOP; }
+    function jsonSkip() {
+        let c = jText.charCodeAt(jPos);
+        while (c === 32 || c === 10 || c === 13 || c === 9) c = jText.charCodeAt(++jPos);
+        return c;
+    }
+    // The error for a character that cannot start or follow anything here.
+    function jsonUnexpected() {
+        const c = jText.charCodeAt(jPos);
+        jsonBad(c < 32 ? 3 : c >= 0x80 && jCheck ? 5 : 4);
+    }
+    const JSON_NUM = /-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/y;
+    const JSON_ODD = /[\\\x00-\x1f]/;
+    function jsonNumber() {
+        JSON_NUM.lastIndex = jPos;
+        const m = JSON_NUM.exec(jText);
+        if (m === null) jsonUnexpected();
+        const s = m[0];
+        jPos += s.length;
+        if (m[1] !== undefined || m[2] !== undefined) return Number(s);
+        if (s.length < 16) return BigInt(Number(s));
+        const v = BigInt(s);
+        if (v <= rt.I64_MAX && v >= rt.I64_MIN) return v;
+        return jBig ? s : Number(s);
+    }
+    // Reads a string; jPos is after the opening quote. Gives the UTF-8 bytes.
+    function jsonString() {
+        let q = jText.indexOf('"', jPos);
+        if (q >= 0) {
+            const s = jText.slice(jPos, q);
+            if (!JSON_ODD.test(s)) {
+                jPos = q + 1;
+                return jCheck ? jsonUtf8(s) : s;
+            }
         }
-        if (assoc) {
-            const m = new Map();
-            const a = { __php: 1, m: m, next: 0n, shared: false, hasRefs: false, pos: 0, _list: false, _e: null };
-            for (const k in v) {
-                const bk = ascii ? k : rt.utf8ToBytes(k);
-                const c0 = bk.length > 0 ? bk.charCodeAt(0) : 0;
-                if (bk.length === 0 || bk.length > 20 || c0 > 57 || (c0 < 48 && c0 !== 45)) {
-                    m.set(bk, jsonValToPhp(v[k], true, ascii));
-                } else {
-                    rt.arrSetInPlace(a, bk, jsonValToPhp(v[k], true, ascii));
+        let out = "", from = jPos;
+        for (;;) {
+            const c = jText.charCodeAt(jPos);
+            if (!(c >= 32)) jsonBad(jCheck && !rt.isUtf8(jText.slice(from, jPos)) ? 5 : 3);
+            if (c === 34) break;
+            if (c !== 92) { jPos++; continue; }
+            out += jText.slice(from, jPos);
+            const e = jText[jPos + 1];
+            jPos += 2;
+            switch (e) {
+                case '"': case "\\": case "/": out += e; break;
+                case "b": out += "\b"; break;
+                case "f": out += "\f"; break;
+                case "n": out += "\n"; break;
+                case "r": out += "\r"; break;
+                case "t": out += "\t"; break;
+                case "u": {
+                    const h = jText.slice(jPos, jPos + 4);
+                    if (!/^[0-9a-fA-F]{4}$/.test(h)) jsonBad(4);
+                    let cp = parseInt(h, 16);
+                    jPos += 4;
+                    if (cp >= 0xD800 && cp < 0xE000) {
+                        const lo = /^\\u([dD][c-fC-F][0-9a-fA-F]{2})/.exec(jText.slice(jPos, jPos + 6));
+                        if (cp >= 0xDC00 || lo === null) jsonBad(10);
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (parseInt(lo[1], 16) - 0xDC00);
+                        jPos += 6;
+                    }
+                    out += cp < 0x80 ? String.fromCharCode(cp) : rt.utf8ToBytes(String.fromCodePoint(cp));
+                    break;
+                }
+                default: jsonBad(e === undefined ? 3 : 4);
+            }
+            from = jPos;
+        }
+        out += jText.slice(from, jPos);
+        jPos++;
+        return jCheck ? jsonUtf8(out) : out;
+    }
+    function jsonUtf8(s) {
+        if (rt.isUtf8(s)) return s;
+        if ((jFlags & 0x300000) === 0) jsonBad(5);
+        const t = rt.bytesToUtf8(s);
+        return rt.utf8ToBytes((jFlags & 0x100000) !== 0 ? t.replaceAll("\ufffd", "") : t);
+    }
+    function jsonWord(w, v) {
+        if (jText.slice(jPos, jPos + w.length) !== w) jsonUnexpected();
+        jPos += w.length;
+        return v;
+    }
+    function jsonDec() {
+        const c = jsonSkip();
+        if (c === 34) { jPos++; return jsonString(); }
+        if (c === 45 || (c >= 48 && c <= 57)) return jsonNumber();
+        // Text nested as deep as the limit is an error already; json_encode allows that depth.
+        if (c === 91) {
+            if (++jDepth >= jMax) jsonBad(1);
+            jPos++;
+            const a = rt.makeArr(), m = a.m;
+            let i = 0n;
+            let e = jsonSkip();
+            if (e === 93) jPos++;
+            else {
+                for (;;) {
+                    if (i === 0n && e === 125) jsonBad(2);
+                    m.set(i++, jsonDec());
+                    e = jsonSkip();
+                    if (e === 44) { jPos++; continue; }
+                    if (e === 93) { jPos++; break; }
+                    if (e === 125) jsonBad(2);
+                    jsonUnexpected();
                 }
             }
+            a.next = i;
+            jDepth--;
             return a;
         }
-        const o = rt.allocInstance(rt.classes.get("stdclass"));
-        for (const k in v) o.props[ascii ? k : rt.utf8ToBytes(k)] = jsonValToPhp(v[k], false, ascii);
-        return o;
-    }
-    rt.jsonValToPhp = jsonValToPhp;
-
-    const _hasFastInit = typeof __zipp_php_fast_init === "function";
-    function setJsonErr(code, msg) {
-        lastJsonErr = code;
-        lastJsonMsg = msg;
-        if (_hasFastInit) __zipp_php_fast_init(1, Number(code));
-    }
-
-    reg("json_encode", function (val, flags) {
-        const fast = R.__nJsonEnc(val, flags);
-        if (fast !== undefined) return fast;
-        const f = flags === undefined ? 0 : Number(rt.toInt(flags));
-        try {
-            if ((f & 128) === 0) {
-                const s = encodePhpJsonDirect(val, f, (f & 64) === 0, (f & 256) === 0);
-                setJsonErr(0n, "No error");
-                return s;
-            }
-            const jsVal = phpToJsonVal(val, f);
-            let s = JSON.stringify(jsVal, null, 4);
-            if ((f & 64) === 0 && s.indexOf("/") >= 0) s = s.replaceAll("/", "\\/");
-            if (!isAsciiStr(s)) {
-                if ((f & 256) === 0) {
-                    s = s.replace(/[\u0080-\uFFFF]/g, ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
-                } else {
-                    s = rt.utf8ToBytes(s);
+        if (c === 123) {
+            if (++jDepth >= jMax) jsonBad(1);
+            jPos++;
+            const a = jAssoc ? rt.makeArr() : null;
+            const o = jAssoc ? null : rt.allocInstance(rt.classes.get("stdclass"));
+            let e = jsonSkip();
+            if (e === 125) jPos++;
+            else {
+                if (e === 93) jsonBad(2);
+                for (;;) {
+                    if (e !== 34) jsonUnexpected();
+                    jPos++;
+                    const k = jsonString();
+                    if (jsonSkip() !== 58) jsonUnexpected();
+                    jPos++;
+                    const v = jsonDec();
+                    if (a !== null) rt.arrSetInPlace(a, k, v);
+                    else {
+                        if (k.length > 0 && k.charCodeAt(0) === 0) jsonBad(9);
+                        o.props[k] = v;
+                    }
+                    e = jsonSkip();
+                    if (e === 44) { jPos++; e = jsonSkip(); continue; }
+                    if (e === 125) { jPos++; break; }
+                    if (e === 93) jsonBad(2);
+                    jsonUnexpected();
                 }
             }
-            setJsonErr(0n, "No error");
+            jDepth--;
+            return a !== null ? a : o;
+        }
+        if (c === 116) return jsonWord("true", true);
+        if (c === 102) return jsonWord("false", false);
+        if (c === 110) return jsonWord("null", null);
+        return jsonUnexpected();
+    }
+    // Decodes `s`. Returns undefined after an error, with its number in jErr.
+    function jsonParse(s, assoc, depth, flags) {
+        jText = s; jPos = 0; jErr = 0; jDepth = 0; jMax = depth; jFlags = flags;
+        jAssoc = assoc; jBig = (flags & 2) !== 0; jCheck = !rt.isUtf8(s);
+        try {
+            const v = jsonDec();
+            jsonSkip();
+            if (jPos < s.length) jsonUnexpected();
+            return v;
+        } catch (e) {
+            if (e !== JSON_STOP) throw e;
+            return undefined;
+        } finally { jText = ""; }
+    }
+    rt.jsonParse = function (s, assoc) { return jsonParse(s, assoc, 512, 0); };
+
+    function throwJson(code) {
+        const e = rt.newError("JsonException", JSON_MSG[code]);
+        e.props["code"] = BigInt(code);
+        throw e;
+    }
+    reg("json_encode", function (val, flags, depth) {
+        const fast = R.__nJsonEnc(val, flags, depth);
+        if (fast !== undefined) { lastJsonErr = 0; return fast; }
+        const f = flags === undefined ? 0 : Number(rt.toInt(flags));
+        jFlags = f; jErr = 0; jDepth = 0; jStack = [];
+        jMax = depth === undefined ? 512 : Number(rt.toInt(depth));
+        let s = false;
+        try { s = jsonEnc(val, (f & 128) !== 0 ? "\n" : ""); } catch (e) { if (e !== JSON_STOP) throw e; }
+        jStack = [];
+        if ((f & 4194304) !== 0 && (f & 512) === 0) {
+            if (jErr !== 0) throwJson(jErr);
             return s;
-        } catch (e) {
-            setJsonErr(4n, e.message || "Encoding error");
-            if ((f & 4194304) !== 0) rt.throwError("JsonException", lastJsonMsg);
-            return false;
         }
-    });
-    reg("json_decode", function (json, assoc, depth, flags) {
-        const fast = R.__nJsonDec(json, assoc, depth, flags);
-        if (fast !== undefined) return fast;
-        const f = flags === undefined ? 0 : Number(rt.toInt(flags));
-        const asArr = assoc !== undefined && rt.truthy(assoc);
-        try {
-            const raw = typeof json === "string" ? json : rt.toStr(json);
-            const ascii = isAsciiStr(raw);
-            const parsed = JSON.parse(ascii ? raw : rt.bytesToUtf8(raw));
-            setJsonErr(0n, "No error");
-            return jsonValToPhp(parsed, asArr, ascii);
-        } catch (e) {
-            setJsonErr(4n, "Syntax error");
-            if ((f & 4194304) !== 0) rt.throwError("JsonException", lastJsonMsg);
-            return null;
-        }
-    });
-    reg("json_last_error", function () {
-        return _hasFastInit ? __zipp_php_fast_init(0) : lastJsonErr;
-    });
-    reg("json_last_error_msg", function () {
-        if (_hasFastInit && __zipp_php_fast_init(0) === 0n) return "No error";
-        return lastJsonMsg;
-    });
-
-    // ---- PCRE (preg_match / preg_match_all / preg_replace / preg_replace_callback / preg_split / preg_quote) ----
-    const pcreCache0 = new Map();
-    const pcreCache = new Map();
-    function compilePcre(pattern, extraFlags) {
-        const p = typeof pattern === "string" ? pattern : rt.toStr(pattern);
-        let cached;
-        if (!extraFlags) {
-            cached = pcreCache0.get(p);
-        } else {
-            cached = pcreCache.get(p + "\0" + extraFlags);
-        }
-        if (cached !== undefined) {
-            cached.re.lastIndex = 0;
-            return cached;
-        }
-        const cacheKey = !extraFlags ? p : (p + "\0" + extraFlags);
-        if (p.length < 2) rt.throwError("ValueError", "Empty or invalid PCRE pattern");
-        const open = p[0];
-        const closeMap = { "(": ")", "[": "]", "{": "}", "<": ">" };
-        const close = closeMap[open] || open;
-        let end = -1;
-        for (let i = 1; i < p.length; i++) {
-            if (p[i] === "\\") { i++; continue; }
-            if (p[i] === close) { end = i; break; }
-        }
-        if (end < 0) rt.throwError("ValueError", "No ending delimiter '" + close + "' found");
-        let body = p.slice(1, end);
-        const modStr = p.slice(end + 1);
-        let jsFlags = extraFlags || "";
-        let isUnicode = false;
-        if (modStr.includes("i") && !jsFlags.includes("i")) jsFlags += "i";
-        if (modStr.includes("m") && !jsFlags.includes("m")) jsFlags += "m";
-        if (modStr.includes("s") && !jsFlags.includes("s")) jsFlags += "s";
-        if (modStr.includes("u")) { isUnicode = true; if (!jsFlags.includes("u")) jsFlags += "u"; }
-        if (modStr.includes("x")) {
-            let out = "", inClass = false;
-            for (let i = 0; i < body.length; i++) {
-                const c = body[i];
-                if (c === "\\" && i + 1 < body.length) { out += c + body[++i]; continue; }
-                if (c === "[") inClass = true;
-                else if (c === "]") inClass = false;
-                if (!inClass) {
-                    if (c === "#") { while (i < body.length && body[i] !== "\n") i++; continue; }
-                    if (c === " " || c === "\t" || c === "\r" || c === "\n") continue;
-                }
-                out += c;
-            }
-            body = out;
-        }
-        // Unescape non-JS regex delimiter (e.g. `\#`, `~`, `%`, `!`)
-        if (close !== "/" && close !== "\\" && !"^$.*+?()[]{}|".includes(close)) {
-            body = body.split("\\" + close).join(close);
-        }
-        // Handle PCRE-only syntax outside character classes:
-        // - `(?P<name>...)` -> `(?<name>...)`, `(?P=name)` -> `\k<name>`
-        // - `(?>...)` atomic groups -> `(?:...)`
-        // - inline flag switches `(?i)`, `(?s)`, `(?m)`, `(?J)`, `(?U)` (lift global flags / strip)
-        // - possessive quantifiers `++`, `*+`, `?+`, `{m,n}+` -> greedy `+`, `*`, `?`, `{m,n}` (required by Symfony RouteCompiler!)
-        // - `\A` -> `^`, `\z` / `\Z` -> `$`, `\K` -> strip
-        let norm = "", inCls = false;
-        for (let i = 0; i < body.length; i++) {
-            const c = body[i];
-            if (c === "\\" && i + 1 < body.length) {
-                const nx = body[i + 1];
-                if (!inCls && nx === "A") { norm += "^"; i++; continue; }
-                if (!inCls && (nx === "z" || nx === "Z")) { norm += "$"; i++; continue; }
-                if (!inCls && nx === "K") { i++; continue; }
-                // PCRE short Unicode property `\pL` / `\PL` -> JS `\p{L}` / `\P{L}` (+ `/u` flag)
-                if ((nx === "p" || nx === "P") && i + 2 < body.length) {
-                    const p2 = body[i + 2];
-                    if (p2 === "{") {
-                        if (!jsFlags.includes("u")) jsFlags += "u";
-                        if (body[i + 3] === "^") {
-                            norm += "\\" + (nx === "p" ? "P" : "p") + "{";
-                            i += 3; continue;
-                        }
-                    } else if ((p2 >= "A" && p2 <= "Z") || (p2 >= "a" && p2 <= "z")) {
-                        if (!jsFlags.includes("u")) jsFlags += "u";
-                        norm += "\\" + nx + "{" + p2 + "}";
-                        i += 2; continue;
-                    }
-                }
-                // In JS `/u` mode, identity escapes of non-syntax punctuation (e.g. `\:`, `\_`, `\'`, `\"`, `\#`, `\%`, `\~`, `\!`, `\,`, `\=`, `\@`) throw SyntaxError
-                if (isUnicode && ":_;'\"#%~!,=@`".includes(nx)) {
-                    norm += nx; i++; continue;
-                }
-                norm += c + nx; i++; continue;
-            }
-            if (c === "[" && !inCls) { inCls = true; norm += c; continue; }
-            if (c === "]" && inCls) { inCls = false; norm += c; continue; }
-            if (!inCls) {
-                if (c === "(" && body[i + 1] === "?") {
-                    if (body[i + 2] === "P" && body[i + 3] === "<") {
-                        norm += "(?<"; i += 3; continue;
-                    }
-                    if (body[i + 2] === "P" && body[i + 3] === "=") {
-                        const closeP = body.indexOf(")", i + 4);
-                        if (closeP > 0) { norm += "\\k<" + body.slice(i + 4, closeP) + ">"; i = closeP; continue; }
-                    }
-                    if (body[i + 2] === ">") {
-                        norm += "(?:"; i += 2; continue;
-                    }
-                    // Inline modifier `(?imsxUJ-...)`
-                    const modM = /^\(\?([imsxUJ\-]+)\)/.exec(body.slice(i));
-                    if (modM) {
-                        const fl = modM[1].split("-")[0];
-                        if (fl.includes("i") && !jsFlags.includes("i")) jsFlags += "i";
-                        if (fl.includes("m") && !jsFlags.includes("m")) jsFlags += "m";
-                        if (fl.includes("s") && !jsFlags.includes("s")) jsFlags += "s";
-                        i += modM[0].length - 1;
-                        continue;
-                    }
-                    // Scoped modifier `(?i:...)` -> `(?:...)`
-                    const scM = /^\(\?([imsxUJ\-]+):/.exec(body.slice(i));
-                    if (scM) {
-                        const fl = scM[1].split("-")[0];
-                        if (fl.includes("i") && !jsFlags.includes("i")) jsFlags += "i";
-                        if (fl.includes("m") && !jsFlags.includes("m")) jsFlags += "m";
-                        if (fl.includes("s") && !jsFlags.includes("s")) jsFlags += "s";
-                        norm += "(?:";
-                        i += scM[0].length - 1;
-                        continue;
-                    }
-                }
-                // Strip possessive `+` after `+`, `*`, `?`, `}`
-                if ((c === "+" || c === "*" || c === "?" || c === "}") && body[i + 1] === "+") {
-                    norm += c; i++; continue;
-                }
-            }
-            norm += c;
-        }
-        // Unroll PCRE subpattern recursion `(?-N)` / `(?R)` / `(?0)` to depth 4 (e.g. FastRoute balanced `{...}`).
-        // Inner unrolled copies convert capturing groups to `(?:...)` so capture indices remain exact.
-        function stripCaptures(s) {
-            let out = "", ic = false;
-            for (let i = 0; i < s.length; i++) {
-                const ch = s[i];
-                if (ch === "\\" && i + 1 < s.length) { out += ch + s[++i]; continue; }
-                if (ch === "[" && !ic) { ic = true; out += ch; continue; }
-                if (ch === "]" && ic) { ic = false; out += ch; continue; }
-                if (!ic && ch === "(") {
-                    if (s[i + 1] !== "?") { out += "(?:"; continue; }
-                    if (s[i + 2] === "<" && s[i + 3] !== "=" && s[i + 3] !== "!") {
-                        const gt = s.indexOf(">", i + 3);
-                        if (gt > 0) { out += "(?:"; i = gt; continue; }
-                    }
-                }
-                out += ch;
-            }
-            return out;
-        }
-        if (/\(\?(?:-\d+|R|0)\)/.test(norm)) {
-            let changed = true, guard = 0;
-            while (changed && guard++ < 8) {
-                changed = false;
-                const stack = [];
-                const caps = [];
-                let ic = false;
-                for (let i = 0; i < norm.length; i++) {
-                    const ch = norm[i];
-                    if (ch === "\\" && i + 1 < norm.length) { i++; continue; }
-                    if (ch === "[" && !ic) { ic = true; continue; }
-                    if (ch === "]" && ic) { ic = false; continue; }
-                    if (!ic && ch === "(") {
-                        let isCap = false, openLen = 1;
-                        if (norm[i + 1] !== "?") {
-                            isCap = true;
-                        } else if (norm[i + 2] === "<" && norm[i + 3] !== "=" && norm[i + 3] !== "!") {
-                            const gt = norm.indexOf(">", i + 3);
-                            if (gt > 0) { isCap = true; openLen = gt - i + 1; }
-                        }
-                        const rec = { start: i, end: -1, openLen: openLen, isCap: isCap };
-                        if (isCap) caps.push(rec);
-                        stack.push(rec);
-                    } else if (!ic && ch === ")") {
-                        if (stack.length > 0) stack.pop().end = i;
-                    }
-                }
-                for (let ci = 0; ci < caps.length; ci++) {
-                    const g = caps[ci];
-                    if (g.end < 0) continue;
-                    const inner = norm.slice(g.start + g.openLen, g.end);
-                    const rm = /\(\?-(\d+)\)/.exec(inner);
-                    if (rm && Number(rm[1]) === 1) {
-                        const tmpl = stripCaptures(inner);
-                        let unrolled = tmpl.split(rm[0]).join("(?!)");
-                        for (let d = 0; d < 3; d++) {
-                            unrolled = tmpl.split(rm[0]).join("(?:" + unrolled + ")");
-                        }
-                        norm = norm.slice(0, g.start + g.openLen) + unrolled + norm.slice(g.end);
-                        changed = true;
-                        break;
-                    }
-                }
-                if (!changed && /\(\?(?:R|0)\)/.test(norm)) {
-                    const tmpl = stripCaptures(norm);
-                    let unrolled = tmpl.replace(/\(\?(?:R|0)\)/g, "(?!)");
-                    for (let d = 0; d < 3; d++) {
-                        unrolled = tmpl.replace(/\(\?(?:R|0)\)/g, "(?:" + unrolled + ")");
-                    }
-                    norm = norm.replace(/\(\?(?:R|0)\)/g, "(?:" + unrolled + ")");
-                    changed = true;
-                }
-            }
-        }
-        // Handle PCRE `(?| ... )` branch reset groups (used by FastRoute GroupCountBased!)
-        let branchRemap = null;
-        if (norm.includes("(?|")) {
-            const remap = [];
-            let out = "";
-            let physIdx = 1, logIdx = 1;
-            let ic = false;
-            const scanBranchCaps = (str) => {
-                const list = [];
-                let bic = false;
-                for (let k = 0; k < str.length; k++) {
-                    const ch = str[k];
-                    if (ch === "\\" && k + 1 < str.length) { k++; continue; }
-                    if (ch === "[" && !bic) { bic = true; continue; }
-                    if (ch === "]" && bic) { bic = false; continue; }
-                    if (!bic && ch === "(") {
-                        if (str[k + 1] !== "?") {
-                            list.push(physIdx++);
-                        } else if (str[k + 2] === "<" && str[k + 3] !== "=" && str[k + 3] !== "!") {
-                            list.push(physIdx++);
-                        }
-                    }
-                }
-                return list;
-            };
-            for (let i = 0; i < norm.length; i++) {
-                const ch = norm[i];
-                if (ch === "\\" && i + 1 < norm.length) { out += ch + norm[++i]; continue; }
-                if (ch === "[" && !ic) { ic = true; out += ch; continue; }
-                if (ch === "]" && ic) { ic = false; out += ch; continue; }
-                if (!ic && ch === "(" && norm[i + 1] === "?" && norm[i + 2] === "|") {
-                    // Find matching ')' and split top-level '|' branches
-                    let depth = 1, j = i + 3, bic = false, cur = "";
-                    const brs = [];
-                    for (; j < norm.length; j++) {
-                        const c2 = norm[j];
-                        if (c2 === "\\" && j + 1 < norm.length) { cur += c2 + norm[++j]; continue; }
-                        if (c2 === "[" && !bic) { bic = true; cur += c2; continue; }
-                        if (c2 === "]" && bic) { bic = false; cur += c2; continue; }
-                        if (!bic) {
-                            if (c2 === "(") { depth++; cur += c2; continue; }
-                            if (c2 === ")") {
-                                depth--;
-                                if (depth === 0) { brs.push(cur); break; }
-                                cur += c2; continue;
-                            }
-                            if (c2 === "|" && depth === 1) { brs.push(cur); cur = ""; continue; }
-                        }
-                        cur += c2;
-                    }
-                    const brRec = { kind: "reset", baseLog: logIdx, branches: [] };
-                    let maxCaps = 0;
-                    out += "(?:";
-                    for (let bi = 0; bi < brs.length; bi++) {
-                        if (bi > 0) out += "|";
-                        const sent = physIdx++;
-                        const subCaps = scanBranchCaps(brs[bi]);
-                        if (subCaps.length > maxCaps) maxCaps = subCaps.length;
-                        brRec.branches.push({ sent: sent, caps: subCaps });
-                        out += "(" + brs[bi] + ")";
-                    }
-                    out += ")";
-                    logIdx += maxCaps;
-                    remap.push(brRec);
-                    i = j;
-                    continue;
-                }
-                if (!ic && ch === "(") {
-                    if (norm[i + 1] !== "?" || (norm[i + 2] === "<" && norm[i + 3] !== "=" && norm[i + 3] !== "!")) {
-                        remap.push({ kind: "cap", phys: physIdx++, log: logIdx++ });
-                    }
-                }
-                out += ch;
-            }
-            norm = out;
-            branchRemap = remap;
-        }
-        // Handle PCRE `(*SKIP)(*F)` / `(*SKIP)(*FAIL)` top-level skip branches
-        let hasSkip = false;
-        if (norm.includes("(*SKIP)")) {
-            const branches = [];
-            let cur = "", depth = 0, ic = false;
-            for (let i = 0; i < norm.length; i++) {
-                const ch = norm[i];
-                if (ch === "\\" && i + 1 < norm.length) { cur += ch + norm[++i]; continue; }
-                if (ch === "[" && !ic) { ic = true; cur += ch; continue; }
-                if (ch === "]" && ic) { ic = false; cur += ch; continue; }
-                if (!ic) {
-                    if (ch === "(") depth++;
-                    else if (ch === ")" && depth > 0) depth--;
-                    else if (ch === "|" && depth === 0) { branches.push(cur); cur = ""; continue; }
-                }
-                cur += ch;
-            }
-            branches.push(cur);
-            const skipParts = [], keepParts = [];
-            for (const br of branches) {
-                if (/\(\*SKIP\)\s*\(\*F(?:AIL)?\)/.test(br)) {
-                    skipParts.push(stripCaptures(br.replace(/\(\*SKIP\)\s*\(\*F(?:AIL)?\)/g, "")));
-                } else {
-                    keepParts.push(br);
-                }
-            }
-            if (skipParts.length > 0 && keepParts.length > 0) {
-                hasSkip = true;
-                norm = "(" + skipParts.join("|") + ")|" + keepParts.join("|");
-                if (!jsFlags.includes("g")) jsFlags += "g";
-            }
-        }
-        if (modStr.includes("A") && !norm.startsWith("^")) norm = "^(?:" + norm + ")";
-        // Count capturing groups & named groups so `preg_match_all` initializes every group even on 0 matches!
-        let groupCount = 0;
-        const groupNames = [];
-        let gInCls = false;
-        for (let i = 0; i < norm.length; i++) {
-            const ch = norm[i];
-            if (ch === "\\") { i++; continue; }
-            if (ch === "[" && !gInCls) { gInCls = true; continue; }
-            if (ch === "]" && gInCls) { gInCls = false; continue; }
-            if (!gInCls && ch === "(") {
-                if (norm[i + 1] === "?") {
-                    if (norm[i + 2] === "<" && norm[i + 3] !== "=" && norm[i + 3] !== "!") {
-                        const gt = norm.indexOf(">", i + 3);
-                        if (gt > 0) groupNames.push(norm.slice(i + 3, gt));
-                        groupCount++;
-                    }
-                } else {
-                    groupCount++;
-                }
-            }
-        }
-        if (hasSkip && groupCount > 0) groupCount--;
-        const entry = { re: new RegExp(norm, jsFlags), isUnicode: isUnicode, groupCount: groupCount, groupNames: groupNames, hasSkip: hasSkip, branchRemap: branchRemap };
-        if (!extraFlags) {
-            if (pcreCache0.size > 512) pcreCache0.clear();
-            pcreCache0.set(p, entry);
-        } else {
-            if (pcreCache.size > 512) pcreCache.clear();
-            pcreCache.set(cacheKey, entry);
-        }
-        return entry;
-    }
-
-    function shiftSkipMatch(m) {
-        const out = [m[0]];
-        for (let i = 2; i < m.length; i++) out.push(m[i]);
-        out.index = m.index;
-        out.groups = m.groups;
-        return out;
-    }
-
-    function remapBranchReset(m, remap) {
-        if (!remap) return m;
-        const out = [m[0]];
-        for (let i = 0; i < remap.length; i++) {
-            const step = remap[i];
-            if (step.kind === "cap") {
-                out[step.log] = m[step.phys];
-            } else {
-                for (let bi = 0; bi < step.branches.length; bi++) {
-                    const br = step.branches[bi];
-                    if (m[br.sent] !== undefined) {
-                        for (let ci = 0; ci < br.caps.length; ci++) {
-                            out[step.baseLog + ci] = m[br.caps[ci]];
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        out.index = m.index;
-        out.groups = m.groups;
-        return out;
-    }
-
-    // Shared CoW empty array singleton for zero-allocation `preg_match` misses!
-    const EMPTY_COW_ARR = rt.EMPTY_COW_ARR || { __php: 1, m: new Map(), next: 0n, shared: true, hasRefs: false, pos: 0, _list: true, _e: null };
-
-    function buildMatchArray(m, isUnicode, flags) {
-        if (flags === 0 && !isUnicode && !m.groups) {
-            let limit = m.length;
-            while (limit > 1 && m[limit - 1] === undefined) limit--;
-            const map = new Map();
-            for (let i = 0; i < limit; i++) {
-                const v = m[i];
-                map.set(BigInt(i), v === undefined ? "" : v);
-            }
-            return { __php: 1, m: map, next: BigInt(limit), shared: false, hasRefs: false, pos: 0, _list: true, _e: null };
-        }
-        const arr = rt.makeArr();
-        const capOff = (flags & 256) !== 0;
-        const unmNull = (flags & 512) !== 0;
-        let limit = m.length;
-        if (!unmNull) {
-            while (limit > 1 && m[limit - 1] === undefined) limit--;
-        }
-        for (let i = 0; i < limit; i++) {
-            const raw = m[i];
-            const val = raw === undefined ? (unmNull ? null : "") : (isUnicode ? rt.utf8ToBytes(raw) : raw);
-            if (capOff) {
-                const pair = rt.makeArr();
-                rt.arrPushInPlace(pair, val);
-                rt.arrPushInPlace(pair, BigInt(raw === undefined ? -1 : m.index));
-                rt.arrSetInPlace(arr, BigInt(i), pair);
-            } else {
-                rt.arrSetInPlace(arr, BigInt(i), val);
-            }
-        }
-        if (m.groups) {
-            for (const k in m.groups) {
-                const v = m.groups[k];
-                if (!unmNull && v === undefined) continue;
-                const val = v === undefined ? (unmNull ? null : "") : (isUnicode ? rt.utf8ToBytes(v) : v);
-                if (capOff) {
-                    const pair = rt.makeArr();
-                    rt.arrPushInPlace(pair, val);
-                    rt.arrPushInPlace(pair, BigInt(v === undefined ? -1 : m.index));
-                    rt.arrSetInPlace(arr, k, pair);
-                } else {
-                    rt.arrSetInPlace(arr, k, val);
-                }
-            }
-        }
-        return arr;
-    }
-
-    reg("preg_match", function (pat, subj, matchesRef, flags, offset) {
-        const fast = R.__nPregMatch(pat, subj, matchesRef, flags, offset);
-        if (fast !== undefined) return fast;
-        const c = compilePcre(pat, "");
-        let s = typeof subj === "string" ? subj : rt.toStr(subj);
-        const f = flags === undefined ? 0 : Number(rt.toInt(flags));
-        if (offset !== undefined) {
-            const off = Number(rt.toInt(offset));
-            if (off > 0) s = s.slice(off);
-        }
-        const text = c.isUnicode ? rt.bytesToUtf8(s) : s;
-        let m;
-        if (c.hasSkip) {
-            c.re.lastIndex = 0;
-            while ((m = c.re.exec(text)) !== null) {
-                if (m[1] === undefined) { m = shiftSkipMatch(m); break; }
-                if (m[0].length === 0) c.re.lastIndex++;
-            }
-        } else {
-            m = c.re.exec(text);
-        }
-        if (!m) {
-            if (matchesRef && matchesRef.__php === 5) matchesRef.v = EMPTY_COW_ARR;
-            return 0n;
-        }
-        if (c.branchRemap) m = remapBranchReset(m, c.branchRemap);
-        if (matchesRef && matchesRef.__php === 5) matchesRef.v = buildMatchArray(m, c.isUnicode, f);
-        return 1n;
-    }, 4);
-
-    reg("preg_match_all", function (pat, subj, matchesRef, flags, offset) {
-        const c = compilePcre(pat, "g");
-        const f = flags !== undefined ? Number(rt.toInt(flags)) : 1;
-        let s = rt.toStr(subj);
-        const off = offset !== undefined ? Number(rt.toInt(offset)) : 0;
-        if (off > 0) s = s.slice(off);
-        const text = c.isUnicode ? rt.bytesToUtf8(s) : s;
-        const all = [];
-        let m;
-        while ((m = c.re.exec(text)) !== null) {
-            if (c.hasSkip) {
-                if (m[1] === undefined) {
-                    let sm = shiftSkipMatch(m);
-                    if (c.branchRemap) sm = remapBranchReset(sm, c.branchRemap);
-                    all.push(sm);
-                }
-            } else {
-                all.push(c.branchRemap ? remapBranchReset(m, c.branchRemap) : m);
-            }
-            if (m[0].length === 0) c.re.lastIndex++;
-        }
-        if (matchesRef && rt.isRef(matchesRef)) {
-            const out = rt.makeArr();
-            if ((f & 2) !== 0) { // PREG_SET_ORDER
-                for (const item of all) rt.arrPushInPlace(out, buildMatchArray(item, c.isUnicode, f));
-            } else { // PREG_PATTERN_ORDER
-                const cols = all.length > 0 ? all[0].length : (c.groupCount + 1);
-                for (let g = 0; g < cols; g++) {
-                    const col = rt.makeArr();
-                    for (const item of all) {
-                        const v = item[g] === undefined ? "" : (c.isUnicode ? rt.utf8ToBytes(item[g]) : item[g]);
-                        rt.arrPushInPlace(col, v);
-                    }
-                    rt.arrSetInPlace(out, BigInt(g), col);
-                }
-                for (let gi = 0; gi < c.groupNames.length; gi++) {
-                    const gn = c.groupNames[gi];
-                    const col = rt.makeArr();
-                    for (const item of all) {
-                        const raw = item.groups ? item.groups[gn] : undefined;
-                        const v = raw === undefined ? "" : (c.isUnicode ? rt.utf8ToBytes(raw) : raw);
-                        rt.arrPushInPlace(col, v);
-                    }
-                    rt.arrSetInPlace(out, gn, col);
-                }
-            }
-            matchesRef.v = out;
-        }
-        return BigInt(all.length);
-    }, 4);
-
-    reg("preg_replace", function (pat, rep, subj, limit, countRef) {
-        const lim = limit !== undefined ? Number(rt.toInt(limit)) : -1;
-        const pats = pat && pat.__php === 1 ? Array.from(pat.m.values()) : [pat];
-        const reps = rep && rep.__php === 1 ? Array.from(rep.m.values()) : pats.map(() => rep);
-        let total = 0;
-        function runOne(s) {
-            let cur = rt.toStr(s);
-            for (let i = 0; i < pats.length; i++) {
-                const c = compilePcre(pats[i], "g");
-                const r = rt.toStr(reps[i] !== undefined ? reps[i] : "");
-                const text = c.isUnicode ? rt.bytesToUtf8(cur) : cur;
-                const repTxt = c.isUnicode ? rt.bytesToUtf8(r) : r;
-                let done = 0;
-                const replaced = text.replace(c.re, function () {
-                    if (c.hasSkip && arguments[1] !== undefined) return arguments[0];
-                    if (lim >= 0 && done >= lim) return arguments[0];
-                    done++; total++;
-                    const args = arguments;
-                    const shift = c.hasSkip ? 1 : 0;
-                    return repTxt.replace(/\\(\d+)|\$(\d+)|\$\{(\d+)\}/g, function (_, a, b, d) {
-                        const gi = Number(a || b || d);
-                        const idx = gi === 0 ? 0 : gi + shift;
-                        return args[idx] !== undefined ? args[idx] : "";
-                    });
-                });
-                cur = c.isUnicode ? rt.utf8ToBytes(replaced) : replaced;
-            }
-            return cur;
-        }
-        if (subj && subj.__php === 1) {
-            const out = rt.makeArr();
-            for (const [k, v] of subj.m) rt.arrSetInPlace(out, k, runOne(v));
-            if (countRef && rt.isRef(countRef)) countRef.v = BigInt(total);
-            return out;
-        }
-        const res = runOne(subj);
-        if (countRef && rt.isRef(countRef)) countRef.v = BigInt(total);
-        return res;
-    }, 16);
-
-    reg("preg_replace_callback", function (pat, cb, subj, limit, countRef) {
-        const lim = limit !== undefined ? Number(rt.toInt(limit)) : -1;
-        const c = compilePcre(pat, "g");
-        let total = 0;
-        const text = c.isUnicode ? rt.bytesToUtf8(rt.toStr(subj)) : rt.toStr(subj);
-        let done = 0;
-        const res = text.replace(c.re, function () {
-            if (c.hasSkip && arguments[1] !== undefined) return arguments[0];
-            if (lim >= 0 && done >= lim) return arguments[0];
-            done++; total++;
-            const mArr = rt.makeArr();
-            const argCount = arguments.length;
-            // arguments: (match, p1, p2, ..., offset, string, [groups])
-            const hasGroups = typeof arguments[argCount - 1] === "object" && arguments[argCount - 1] !== null;
-            const groupEnd = hasGroups ? argCount - 3 : argCount - 2;
-            let outIdx = 0;
-            for (let i = 0; i < groupEnd; i++) {
-                if (c.hasSkip && i === 1) continue;
-                const v = arguments[i] === undefined ? "" : (c.isUnicode ? rt.utf8ToBytes(arguments[i]) : arguments[i]);
-                rt.arrSetInPlace(mArr, BigInt(outIdx++), v);
-            }
-            if (hasGroups) {
-                for (const [k, v] of Object.entries(arguments[argCount - 1])) {
-                    rt.arrSetInPlace(mArr, k, v === undefined ? "" : (c.isUnicode ? rt.utf8ToBytes(v) : v));
-                }
-            }
-            const r = rt.toStr(rt.call(cb, [mArr], null, null, false));
-            return c.isUnicode ? rt.bytesToUtf8(r) : r;
-        });
-        if (countRef && rt.isRef(countRef)) countRef.v = BigInt(total);
-        return c.isUnicode ? rt.utf8ToBytes(res) : res;
-    }, 16);
-
-    reg("preg_split", function (pat, subj, limit, flags) {
-        const c = compilePcre(pat, "g");
-        const lim = limit !== undefined ? Number(rt.toInt(limit)) : -1;
-        const f = flags !== undefined ? Number(rt.toInt(flags)) : 0;
-        const noEmpty = (f & 1) !== 0;
-        const delimCap = (f & 2) !== 0;
-        const offCap = (f & 4) !== 0;
-        const s = c.isUnicode ? rt.bytesToUtf8(rt.toStr(subj)) : rt.toStr(subj);
-        const out = rt.makeArr();
-        const pushPart = (seg, off) => {
-            const p = c.isUnicode ? rt.utf8ToBytes(seg) : seg;
-            if (noEmpty && p.length === 0) return false;
-            if (offCap) {
-                const pair = rt.makeArr();
-                rt.arrPushInPlace(pair, p);
-                rt.arrPushInPlace(pair, BigInt(off));
-                rt.arrPushInPlace(out, pair);
-            } else {
-                rt.arrPushInPlace(out, p);
-            }
-            return true;
-        };
-        let lastPos = 0, added = 0, m;
-        c.re.lastIndex = 0;
-        while ((m = c.re.exec(s)) !== null) {
-            if (c.hasSkip && m[1] !== undefined) {
-                if (m[0].length === 0) c.re.lastIndex++;
-                continue;
-            }
-            if (lim > 0 && added === lim - 1) break;
-            if (pushPart(s.slice(lastPos, m.index), lastPos)) added++;
-            if (delimCap) {
-                const startG = c.hasSkip ? 2 : 1;
-                for (let g = startG; g < m.length; g++) {
-                    if (m[g] !== undefined) pushPart(m[g], m.index);
-                }
-            }
-            lastPos = m.index + m[0].length;
-            if (m[0].length === 0) {
-                c.re.lastIndex++;
-                if (c.re.lastIndex > s.length) break;
-            }
-        }
-        pushPart(s.slice(lastPos), lastPos);
-        return out;
-    });
-
-    reg("preg_quote", function (s, delim) {
-        s = rt.toStr(s).replace(/[.\\+*?\[\^\]$(){}=!<>|:\-#]/g, "\\$&");
-        if (delim !== undefined) {
-            const d = rt.toStr(delim)[0];
-            if (d) s = s.split(d).join("\\" + d);
-        }
+        setJsonErr(jErr);
         return s;
     });
+    function depthArg(depth, fn) {
+        if (depth === undefined) return 512;
+        const d = Number(rt.toInt(depth));
+        if (d <= 0) rt.throwError("ValueError", fn + "(): Argument #" + (fn === "json_decode" ? 3 : 2) + " ($depth) must be greater than 0");
+        return d;
+    }
+    reg("json_decode", function (json, assoc, depth, flags) {
+        const fast = R.__nJsonDec(json, assoc, depth, flags);
+        if (fast !== undefined) { lastJsonErr = 0; return fast; }
+        const f = flags === undefined ? 0 : Number(rt.toInt(flags));
+        const as = assoc === undefined || rt.deref(assoc) === null ? (f & 1) !== 0 : rt.truthy(assoc);
+        const v = jsonParse(rt.toStr(json), as, depthArg(depth, "json_decode"), f);
+        if ((f & 4194304) !== 0) {
+            if (jErr !== 0) throwJson(jErr);
+            return v;
+        }
+        setJsonErr(jErr);
+        return v === undefined ? null : v;
+    });
+    reg("json_validate", function (json, depth, flags) {
+        jsonParse(rt.toStr(json), true, depthArg(depth, "json_validate"), flags === undefined ? 0 : Number(rt.toInt(flags)));
+        setJsonErr(jErr);
+        return jErr === 0;
+    });
+    reg("json_last_error", function () {
+        return _hasFastInit ? __zipp_php_fast_init(0) : BigInt(lastJsonErr);
+    });
+    reg("json_last_error_msg", function () {
+        return JSON_MSG[_hasFastInit ? Number(__zipp_php_fast_init(0)) : lastJsonErr];
+    });
+
 
     // ---- Date / Time ----
     let defaultTz = "UTC";
@@ -2147,80 +2050,15 @@
         return Number(s) || 0;
     }
 
-    function parsePhpDateTime(str, tzName, baseSec, baseUs) {
-        const s = String(str).trim();
-        const effTz = tzName || defaultTz || "UTC";
-        if (s === "" || s.toLowerCase() === "now") {
-            const ms = baseSec !== undefined ? (baseSec * 1000 + (baseUs || 0) / 1000) : nowHighResMs();
-            const sec = Math.floor(ms / 1000);
-            const us = baseSec !== undefined ? (baseUs || 0) : Math.floor(((ms - sec * 1000) * 1000)) % 1000000;
-            return { ok: true, ts: sec, us: Math.max(0, Math.min(999999, us)), tz: effTz };
+    // The parser is in dates.js. Without a base the text is relative to now.
+    function parsePhpDateTime(str, tzName, baseSec, baseUs, modify) {
+        const zone = tzName || defaultTz || "UTC";
+        if (baseSec === undefined) {
+            const ms = nowHighResMs();
+            baseSec = Math.floor(ms / 1000);
+            baseUs = Math.floor((ms - baseSec * 1000) * 1000) % 1000000;
         }
-        // Unix timestamp `@1700000000` or `@1700000000.123456`
-        const atM = /^@([+-]?\d+)(?:\.(\d+))?$/.exec(s);
-        if (atM) {
-            return { ok: true, ts: Number(atM[1]), us: parseFracUs(atM[2]), tz: "+00:00" };
-        }
-        // Relative keywords
-        const lo = s.toLowerCase();
-        const bSec = baseSec !== undefined ? baseSec : Math.floor(nowHighResMs() / 1000);
-        const bUs = baseUs !== undefined ? baseUs : 0;
-        if (lo === "today" || lo === "midnight") {
-            const off = resolveTzOffsetSec(effTz, bSec);
-            const d = new Date((bSec + off) * 1000);
-            const mid = Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 1000) - off;
-            return { ok: true, ts: mid, us: 0, tz: effTz };
-        }
-        if (lo === "tomorrow" || lo === "yesterday") {
-            const off = resolveTzOffsetSec(effTz, bSec);
-            const d = new Date((bSec + off) * 1000);
-            const delta = lo === "tomorrow" ? 1 : -1;
-            const mid = Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + delta) / 1000) - off;
-            return { ok: true, ts: mid, us: 0, tz: effTz };
-        }
-        // Relative offsets like `+1 day`, `-30 minutes`, `+2 months`, `-1 year`
-        const rel = /^([+-]?\d+)\s*(second|sec|minute|min|hour|day|week|month|year)s?$/i.exec(s);
-        if (rel) {
-            const n = Number(rel[1]);
-            const unit = rel[2].toLowerCase();
-            if (unit === "month" || unit === "year") {
-                const off = resolveTzOffsetSec(effTz, bSec);
-                const d = new Date((bSec + off) * 1000);
-                const y = d.getUTCFullYear() + (unit === "year" ? n : 0);
-                const m = d.getUTCMonth() + (unit === "month" ? n : 0);
-                const sec = Math.floor(Date.UTC(y, m, d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()) / 1000);
-                const newOff = resolveTzOffsetSec(effTz, sec - off);
-                return { ok: true, ts: sec - newOff, us: bUs, tz: effTz };
-            }
-            const mult = { second: 1, sec: 1, minute: 60, min: 60, hour: 3600, day: 86400, week: 604800 }[unit];
-            return { ok: true, ts: bSec + n * mult, us: bUs, tz: effTz };
-        }
-        // ISO-8601 / SQL date-time with optional fractional seconds and timezone
-        const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?(?:\s*(Z|[+-]\d{2}:?\d{2}|UTC|GMT|[A-Za-z_]+\/[A-Za-z0-9_\/+-]+))?$/i.exec(s);
-        if (iso) {
-            const Y = Number(iso[1]), M = Number(iso[2]), D = Number(iso[3]);
-            const H = iso[4] !== undefined ? Number(iso[4]) : 0;
-            const I = iso[5] !== undefined ? Number(iso[5]) : 0;
-            const S = iso[6] !== undefined ? Number(iso[6]) : 0;
-            const us = parseFracUs(iso[7]);
-            let parsedTz = effTz;
-            if (iso[8]) {
-                parsedTz = iso[8] === "Z" || iso[8] === "z" ? "Z" : iso[8];
-            }
-            const wallUtc = Math.floor(Date.UTC(Y, M - 1, D, H, I, S) / 1000);
-            const off1 = resolveTzOffsetSec(parsedTz, wallUtc);
-            const off2 = resolveTzOffsetSec(parsedTz, wallUtc - off1);
-            return { ok: true, ts: wallUtc - off2, us: us, tz: parsedTz };
-        }
-        // Fallback: Date.parse (extracting fractional seconds if present)
-        let fracUs = 0;
-        const fm = /\.(\d{1,9})/.exec(s);
-        if (fm) fracUs = parseFracUs(fm[1]);
-        const ms = Date.parse(s);
-        if (!Number.isNaN(ms)) {
-            return { ok: true, ts: Math.floor(ms / 1000), us: fm ? fracUs : Math.floor(((ms % 1000) + 1000) % 1000) * 1000, tz: effTz };
-        }
-        return { ok: false, ts: 0, us: 0, tz: effTz };
+        return rt._parseDate(String(str), zone, baseSec, baseUs || 0, modify === true);
     }
     rt._parsePhpDateTime = parsePhpDateTime;
 
@@ -2410,6 +2248,12 @@
             if (!hasI) I = 0;
             if (!hasS) S = 0;
             if (!hasUs) us = 0;
+        } else if (hasH || hasI || hasS || hasUs) {
+            // With one part of the time given, the others are 0 instead of the current time's.
+            if (!hasH) H = 0;
+            if (!hasI) I = 0;
+            if (!hasS) S = 0;
+            if (!hasUs) us = 0;
         }
         if (ampm !== null) {
             if (ampm === "am" && H === 12) H = 0;
@@ -2478,7 +2322,12 @@
         const res = parsePhpDateTime(rt.toStr(s), defaultTz, b, 0);
         return res.ok ? BigInt(res.ts) : false;
     });
-    reg("date_default_timezone_set", function (tz) { defaultTz = rt.toStr(tz); return true; });
+    reg("date_default_timezone_set", function (tz) {
+        const name = rt.toStr(tz);
+        if (!rt._isZone(name)) return false;
+        defaultTz = name;
+        return true;
+    });
     reg("date_default_timezone_get", function () { return defaultTz; });
     reg("date_get_last_errors", function () { return rt._getDateLastErrors(); });
     reg("date_format", function (obj, fmt) {
@@ -2494,19 +2343,59 @@
         return R.newObj("DateTimeImmutable", arguments.length >= 2 ? [timeStr, tz] : (arguments.length === 1 ? [timeStr] : []), null, null, null, false);
     });
 
+    // How PHP shows a time zone: an offset, an abbreviation or an identifier.
+    function zoneProps(props, tz) {
+        props["timezone_type"] = /^[+-]/.test(tz) ? 1n : tz === "UTC" || tz.includes("/") ? 3n : 2n;
+        props["timezone"] = tz;
+        return props;
+    }
+    rt._zoneProps = zoneProps;
+    function dateView(obj) {
+        const tz = obj.__tz && obj.__tz.__name ? obj.__tz.__name : (obj.__tzName || defaultTz);
+        const props = Object.assign(Object.create(null), obj.props);
+        if (obj.__ts === undefined) return props;
+        props["date"] = formatPhpDate("Y-m-d H:i:s.u", obj.__ts, tz, obj.__us || 0);
+        return zoneProps(props, tz);
+    }
+    // Takes the time from the properties `dateView` gives.
+    function dateFromProps(obj) {
+        const date = rt.deref(obj.props["date"]), tz = rt.deref(obj.props["timezone"]);
+        const parsed = typeof date === "string" && typeof tz === "string" ? parsePhpDateTime(date, tz) : { ok: false };
+        if (!parsed.ok) rt.throwError("Error", "Invalid serialization data for " + obj.cls.name + " object");
+        for (const k of ["date", "timezone_type", "timezone"]) delete obj.props[k];
+        obj.__ts = parsed.ts;
+        obj.__us = parsed.us;
+        obj.__tzName = tz;
+        obj.__tz = null;
+    }
+    // Keeps an error of the parser ("at position N (c): why") for getLastErrors().
+    function noteParseError(error) {
+        const m = /^at position (\d+) \([^]*?\): (.*)$/.exec(error);
+        rt._lastDateErrors = { warnings: [], errors: [[Number(m[1]), m[2]]] };
+    }
     function makeDateTimeClass(name, immutable) {
         return R.defClass({
-            name: name, kind: "class",
+            name: name, kind: "class", view: dateView,
             methods: [
+                { name: "__wakeup", vis: 0, builtin: function () { dateFromProps(this); return null; } },
+                {
+                    name: "__set_state", vis: 0, isStatic: true,
+                    builtin: function (arr) {
+                        const obj = rt.allocInstance(rt.classes.get(name.toLowerCase()));
+                        for (const [k, v] of rt.toArray(arr).m) obj.props[k] = rt.deref(v);
+                        dateFromProps(obj);
+                        return obj;
+                    }
+                },
                 {
                     name: "__construct", vis: 0,
                     builtin: function (timeStr, tz) {
-                        const s = (timeStr === undefined || rt.deref(timeStr) === null) ? "now" : rt.toStr(timeStr);
+                        const s = (timeStr === undefined || rt.deref(timeStr) === null) ? "now" : rt.toStr(timeStr) || "now";
                         const tzName = extractTzName(tz) || defaultTz || "UTC";
                         const parsed = parsePhpDateTime(s, tzName);
                         if (!parsed.ok) {
-                            rt._lastDateErrors = { warnings: [], errors: [[0, "Failed to parse time string (" + s + ")"]] };
-                            rt.throwError("DateMalformedStringException", "Failed to parse time string (" + s + ") at position 0");
+                            noteParseError(parsed.error);
+                            rt.throwError("DateMalformedStringException", "Failed to parse time string (" + s + ") " + parsed.error);
                         }
                         rt._lastDateErrors = null;
                         this.__ts = parsed.ts;
@@ -2532,9 +2421,13 @@
                     name: "modify", vis: 0,
                     builtin: function (mod) {
                         const tz = this.__tz && this.__tz.__name ? this.__tz.__name : (this.__tzName || defaultTz);
-                        const res = parsePhpDateTime(rt.toStr(mod), tz, this.__ts, this.__us || 0);
-                        const ts = res.ok ? res.ts : this.__ts;
-                        const us = res.ok ? res.us : (this.__us || 0);
+                        const text = rt.toStr(mod);
+                        const res = parsePhpDateTime(text, tz, this.__ts, this.__us || 0, true);
+                        if (!res.ok) {
+                            noteParseError(res.error);
+                            rt.throwError("DateMalformedStringException", name + "::modify(): Failed to parse time string (" + text + ") " + res.error);
+                        }
+                        const ts = res.ts, us = res.us;
                         if (immutable) {
                             const copy = rt.allocInstance(this.cls);
                             copy.__ts = ts;
@@ -2720,27 +2613,9 @@
         return true;
     });
 
-    // ---- Filesystem & Streams (backed by Rust native `__zipp_php_fs` + `php://` wrappers) ----
-    let nextResId = 1;
-    function fsCall(op, a, b, c) {
-        if (typeof __zipp_php_fs === "function") return __zipp_php_fs(op, a, b, c);
-        return null;
-    }
-    rt.fsCall = fsCall;
+    // ---- Filesystem (Rust native `__zipp_php_fs`; contents and streams are in streams.js) ----
+    const fsCall = function (op, a, b, c) { return rt.fsCall(op, a, b, c); };
 
-    reg("file_get_contents", function (path) {
-        const p = rt.toStr(path);
-        if (p === "php://input") return rt.rawInput || "";
-        const res = fsCall("read", p, "", "");
-        return res === null || res === undefined ? false : res;
-    });
-    reg("file_put_contents", function (path, data, flags) {
-        const p = rt.toStr(path);
-        const s = rt.toStr(data);
-        const f = flags !== undefined ? Number(rt.toInt(flags)) : 0;
-        const ok = fsCall((f & 8) !== 0 ? "append" : "write", p, s, "");
-        return ok ? BigInt(s.length) : false;
-    });
     reg("file_exists", function (p) { return !!fsCall("exists", rt.toStr(p), "", ""); });
     reg("is_file", function (p) { return !!fsCall("is_file", rt.toStr(p), "", ""); });
     reg("is_dir", function (p) { return !!fsCall("is_dir", rt.toStr(p), "", ""); });
@@ -2756,13 +2631,6 @@
     reg("realpath", function (p) { const r = fsCall("realpath", rt.toStr(p), "", ""); return r === null ? false : r; });
     reg("getcwd", function () { return fsCall("cwd", "", "", "") || "/"; });
     reg("sys_get_temp_dir", function () { return fsCall("tmpdir", "", "", "") || "/tmp"; });
-    reg("scandir", function (p) {
-        const list = fsCall("scandir", rt.toStr(p), "", "");
-        if (!Array.isArray(list)) return false;
-        const out = rt.makeArr();
-        for (const item of list) rt.arrPushInPlace(out, item);
-        return out;
-    });
     defC("GLOB_ERR", 1n);
     defC("GLOB_MARK", 2n);
     defC("GLOB_NOSORT", 4n);
@@ -2831,127 +2699,9 @@
         return out;
     });
 
-    // Stream handles (`fopen`/`fread`/`fwrite`/`fgets`/`feof`/`fseek`/`ftell`/`fclose`/`fstat`)
     defC("SEEK_SET", 0n);
     defC("SEEK_CUR", 1n);
     defC("SEEK_END", 2n);
-    reg("fopen", function (path, mode) {
-        const p = rt.toStr(path), m = rt.toStr(mode);
-        if (p === "php://memory" || p === "php://temp" || p.startsWith("php://temp/")) {
-            return { __php: 4, id: nextResId++, kind: "stream", path: p, mode: m, data: "", pos: 0, closed: false, mem: true };
-        }
-        if (p === "php://input") {
-            return { __php: 4, id: nextResId++, kind: "stream", path: p, mode: m, data: rt.rawInput || "", pos: 0, closed: false, mem: true };
-        }
-        if (p === "php://output" || p === "php://stdout") {
-            return { __php: 4, id: nextResId++, kind: "stream", path: p, mode: m, data: "", pos: 0, closed: false, stdout: true };
-        }
-        let data = "";
-        if (m.startsWith("r")) {
-            const r = fsCall("read", p, "", "");
-            if (r === null || r === undefined) return false;
-            data = r;
-        } else if (m.startsWith("a")) {
-            const r = fsCall("read", p, "", "");
-            data = r || "";
-        }
-        return { __php: 4, id: nextResId++, kind: "stream", path: p, mode: m, data: data, pos: m.startsWith("a") ? data.length : 0, closed: false, dirty: m.startsWith("w") };
-    });
-    reg("fread", function (res, len) {
-        res = rt.deref(res);
-        if (!res || res.__php !== 4 || res.closed) return false;
-        const n = Number(rt.toInt(len));
-        const chunk = res.data.slice(res.pos, res.pos + n);
-        res.pos += chunk.length;
-        return chunk;
-    });
-    reg("fgets", function (res, len) {
-        res = rt.deref(res);
-        if (!res || res.__php !== 4 || res.closed || res.pos >= res.data.length) return false;
-        const nl = res.data.indexOf("\n", res.pos);
-        const end = nl >= 0 ? nl + 1 : res.data.length;
-        const maxEnd = len !== undefined ? Math.min(end, res.pos + Math.max(0, Number(rt.toInt(len)) - 1)) : end;
-        const line = res.data.slice(res.pos, maxEnd);
-        res.pos = maxEnd;
-        return line;
-    });
-    reg("fwrite", function (res, str, len) {
-        res = rt.deref(res);
-        if (!res || res.__php !== 4 || res.closed) return false;
-        let s = rt.toStr(str);
-        if (len !== undefined) s = s.slice(0, Number(rt.toInt(len)));
-        if (res.stdout) { rt.echoStr(s); return BigInt(s.length); }
-        res.data = res.data.slice(0, res.pos) + s + res.data.slice(res.pos + s.length);
-        res.pos += s.length;
-        res.dirty = true;
-        return BigInt(s.length);
-    });
-    reg("fputs", function (r, s, l) { return rt.funcs.get("fwrite").builtin(r, s, l); });
-    reg("feof", function (res) { res = rt.deref(res); return !res || res.closed || res.pos >= res.data.length; });
-    reg("ftell", function (res) { res = rt.deref(res); return !res || res.closed ? false : BigInt(res.pos); });
-    reg("rewind", function (res) { res = rt.deref(res); if (!res || res.closed) return false; res.pos = 0; return true; });
-    reg("fseek", function (res, off, whence) {
-        res = rt.deref(res);
-        if (!res || res.closed) return -1n;
-        const o = Number(rt.toInt(off));
-        const w = whence === undefined ? 0 : Number(rt.toInt(whence));
-        res.pos = Math.max(0, w === 1 ? res.pos + o : w === 2 ? res.data.length + o : o);
-        return 0n;
-    });
-    reg("fclose", function (res) {
-        res = rt.deref(res);
-        if (!res || res.__php !== 4 || res.closed) return false;
-        if (res.dirty && !res.mem && !res.stdout) fsCall("write", res.path, res.data, "");
-        res.closed = true;
-        return true;
-    });
-    reg("fpassthru", function (res) {
-        res = rt.deref(res);
-        if (!res || res.__php !== 4 || res.closed) return false;
-        const rem = res.data.slice(res.pos);
-        res.pos = res.data.length;
-        if (rem.length > 0) rt.echoStr(rem);
-        return BigInt(rem.length);
-    });
-    reg("pclose", function (res) {
-        res = rt.deref(res);
-        if (!res || res.__php !== 4 || res.closed) return -1n;
-        res.closed = true;
-        return 0n;
-    });
-    reg("fstat", function (res) {
-        res = rt.deref(res);
-        if (!res || res.__php !== 4 || res.closed) return false;
-        const sz = BigInt(res.data ? res.data.length : 0);
-        const now = BigInt(Math.floor(Date.now() / 1000));
-        const mode = 0o100644n;
-        const a = rt.makeArr();
-        const vals = [0n, 0n, mode, 1n, 0n, 0n, 0n, sz, now, now, now, -1n, -1n];
-        const keys = ["dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime", "ctime", "blksize", "blocks"];
-        for (let i = 0; i < vals.length; i++) rt.arrSetInPlace(a, BigInt(i), vals[i]);
-        for (let i = 0; i < keys.length; i++) rt.arrSetInPlace(a, keys[i], vals[i]);
-        return a;
-    });
-    reg("get_resource_type", function (res) {
-        res = rt.deref(res);
-        if (!res || res.__php !== 4) rt.throwError("TypeError", "get_resource_type(): Argument #1 ($resource) must be of type resource");
-        return res.closed ? "Unknown" : (res.kind || "stream");
-    });
-    reg("get_resource_id", function (res) {
-        res = rt.deref(res);
-        if (!res || res.__php !== 4) rt.throwError("TypeError", "get_resource_id(): Argument #1 ($resource) must be of type resource");
-        return BigInt(res.id || 0);
-    });
-    reg("stream_copy_to_stream", function (from, to, maxLen, offset) {
-        from = rt.deref(from); to = rt.deref(to);
-        if (!from || from.__php !== 4 || from.closed || !to || to.__php !== 4 || to.closed) return false;
-        if (offset !== undefined && Number(rt.toInt(offset)) >= 0) from.pos = Number(rt.toInt(offset));
-        const max = (maxLen === undefined || rt.deref(maxLen) === null || Number(rt.toInt(maxLen)) < 0)
-            ? from.data.length - from.pos : Number(rt.toInt(maxLen));
-        const chunk = from.data.slice(from.pos, from.pos + max);
-        from.pos += chunk.length;
-        return rt.funcs.get("fwrite").builtin(to, chunk);
-    });
 
     // ---- filter_var ----
     reg("filter_var", function (val, filter) {

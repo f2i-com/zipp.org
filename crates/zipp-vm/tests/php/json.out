@@ -1,0 +1,152 @@
+string(4) "c3a9"
+bool(true)
+string(5) "café"
+string(8) "f09f9880"
+int(9007199254740993)
+int(1234567890123456789)
+float(1)
+array(6) {
+  [0]=>
+  float(1)
+  [1]=>
+  int(1)
+  [2]=>
+  float(100)
+  [3]=>
+  int(0)
+  [4]=>
+  float(-0)
+  [5]=>
+  float(1.2345678901234567E+19)
+}
+bool(false)
+int(7)
+string(34) "Inf and NaN cannot be JSON encoded"
+bool(false)
+int(5)
+string(56) "Malformed UTF-8 characters, possibly incorrectly encoded"
+string(9) ""a\ufffd""
+int(0)
+string(8) "No error"
+string(4) ""ab""
+int(0)
+string(8) "No error"
+bool(false)
+int(1)
+string(28) "Maximum stack depth exceeded"
+string(13) "{"a":0,"b":1}"
+int(7)
+string(34) "Inf and NaN cannot be JSON encoded"
+string(18) ""\u2028\/<é>&'\"""
+int(0)
+string(8) "No error"
+string(45) ""\u2028/\u003C\u00e9\u003E\u0026\u0027\u0022""
+int(0)
+string(8) "No error"
+string(2) "[]"
+int(0)
+string(8) "No error"
+string(91) "{
+    "a": [],
+    "b": {},
+    "c": [
+        1,
+        [
+            2
+        ]
+    ]
+}"
+int(0)
+string(8) "No error"
+string(7) "{"1":1}"
+int(0)
+string(8) "No error"
+string(7) "{"0":1}"
+int(0)
+string(8) "No error"
+string(2) "12"
+int(0)
+string(8) "No error"
+NULL
+int(4)
+string(12) "Syntax error"
+NULL
+int(4)
+string(12) "Syntax error"
+NULL
+int(4)
+string(12) "Syntax error"
+NULL
+int(3)
+string(53) "Control character error, possibly incorrectly encoded"
+NULL
+int(10)
+string(50) "Single unpaired UTF-16 surrogate in unicode escape"
+NULL
+int(1)
+string(28) "Maximum stack depth exceeded"
+NULL
+int(4)
+string(12) "Syntax error"
+bool(true)
+int(0)
+string(8) "No error"
+NULL
+int(4)
+string(12) "Syntax error"
+NULL
+int(3)
+string(53) "Control character error, possibly incorrectly encoded"
+Syntax error4
+string(20) "12345678901234567890"
+array(2) {
+  [0]=>
+  int(1)
+  [""]=>
+  int(2)
+}
+object(stdClass)# (2) {
+  ["0"]=>
+  int(1)
+  [""]=>
+  int(2)
+}
+string(6) "{"":1}"
+int(5)
+string(56) "Malformed UTF-8 characters, possibly incorrectly encoded"
+bool(false)
+int(1)
+string(28) "Maximum stack depth exceeded"
+string(2) "[]"
+int(0)
+string(8) "No error"
+string(2) "[]"
+int(1)
+string(28) "Maximum stack depth exceeded"
+bool(false)
+int(1)
+string(28) "Maximum stack depth exceeded"
+bool(false)
+int(1)
+string(28) "Maximum stack depth exceeded"
+string(4) "[[]]"
+int(1)
+string(28) "Maximum stack depth exceeded"
+bool(false)
+int(1)
+string(28) "Maximum stack depth exceeded"
+string(2) "{}"
+int(0)
+string(8) "No error"
+string(2) "{}"
+int(1)
+string(28) "Maximum stack depth exceeded"
+bool(false)
+int(1)
+string(28) "Maximum stack depth exceeded"
+bool(false)
+int(1)
+string(28) "Maximum stack depth exceeded"
+string(8) "{"a":[]}"
+int(1)
+string(28) "Maximum stack depth exceeded"

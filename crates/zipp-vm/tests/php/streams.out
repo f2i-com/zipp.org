@@ -1,0 +1,95 @@
+int(14)
+int(14)
+bool(false)
+bool(true)
+string(4) "one
+"
+string(2) "tw"
+string(3) "o
+"
+string(5) "three"
+bool(true)
+bool(false)
+string(0) ""
+int(0)
+string(1) "t"
+int(0)
+string(5) "three"
+bool(true)
+int(0)
+bool(false)
+string(0) ""
+bool(true)
+int(-1)
+int(14)
+int(0)
+int(20)
+int(1)
+bool(true)
+string(42) "6f6e650a74776f0d0a746872656500000000000078"
+bool(true)
+bool(true)
+string(5) "one
+t"
+string(2) "ne"
+string(2) "
+t"
+int(5)
+bool(true)
+bool(false)
+string(17) "resource (closed)"
+fread(): supplied resource is not a valid stream resource
+fread(): Argument #1 ($stream) must be of type resource, string given
+int(34)
+int(13)
+a,"b c","d""e","f
+g",1.5,,1,"x,y"
+'1;2';'q''r'
+array(8) {
+  [0]=>
+  string(1) "a"
+  [1]=>
+  string(3) "b c"
+  [2]=>
+  string(3) "d"e"
+  [3]=>
+  string(3) "f
+g"
+  [4]=>
+  string(3) "1.5"
+  [5]=>
+  string(0) ""
+  [6]=>
+  string(1) "1"
+  [7]=>
+  string(3) "x,y"
+}
+array(2) {
+  [0]=>
+  string(3) "1;2"
+  [1]=>
+  string(3) "q'r"
+}
+bool(false)
+int(7)
+string(3) "w+b"
+bool(true)
+int(6)
+string(6) ","b c""
+string(3) ","b"
+string(2) "c""
+string(6) "stream"
+["a","b"]
+["a \"b\" c","d"]
+["x","",""]
+["a\"b","cd"]
+[" sp "," t"]
+string(5) "Hello"
+string(3) "a b"
+string(3) "xyz"
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+to output
+again

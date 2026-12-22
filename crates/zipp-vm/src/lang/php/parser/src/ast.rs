@@ -517,6 +517,8 @@ pub enum ExprKind {
     MethodCall {
         target: Box<Expr>,
         method: PropName,
+        /// Offset of the method's name, whose line PHP reports for the call.
+        method_at: u32,
         nullsafe: bool,
         args: CallArgs,
     },

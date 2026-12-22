@@ -1,0 +1,36 @@
+0 TypeError: array_map(): Argument #1 ($callback) must be a valid callback or null, function "nofn" not found or invalid function name
+1 TypeError: array_map(): Argument #1 ($callback) must be a valid callback or null, array callback must have exactly two members
+2 TypeError: array_map(): Argument #1 ($callback) must be a valid callback or null, class stdClass does not have a method "m"
+3 TypeError: array_map(): Argument #1 ($callback) must be a valid callback or null, class "Nope" not found
+4 TypeError: array_map(): Argument #1 ($callback) must be a valid callback or null, class stdClass does not have a method "m"
+5 [2,4]
+6 [2,4]
+7 TypeError: call_user_func(): Argument #1 ($callback) must be a valid callback, no array or string given
+8 TypeError: call_user_func(): Argument #1 ($callback) must be a valid callback, array callback must have exactly two members
+9 TypeError: array_filter(): Argument #2 ($callback) must be a valid callback or null, function "nofn" not found or invalid function name
+10 [1]
+11 TypeError: call_user_func_array(): Argument #1 ($callback) must be a valid callback, function "nofn" not found or invalid function name
+12 TypeError: preg_replace_callback(): Argument #2 ($callback) must be a valid callback, function "nofn" not found or invalid function name
+13 TypeError: array_reduce(): Argument #2 ($callback) must be a valid callback, function "nofn" not found or invalid function name
+14 TypeError: register_shutdown_function(): Argument #1 ($callback) must be a valid callback, function "nofn" not found or invalid function name
+15 TypeError: spl_autoload_register(): Argument #1 ($callback) must be a valid callback or null, function "nofn" not found or invalid function name
+16 TypeError: set_error_handler(): Argument #1 ($callback) must be a valid callback or null, function "nofn" not found or invalid function name
+17 TypeError: Failed to create closure from callable: function "nofn" not found or invalid function name
+18 TypeError: Failed to create closure from callable: class stdClass does not have a method "m"
+19 false
+20 TypeError: iterator_apply(): Argument #2 ($callback) must be a valid callback, function "nofn" not found or invalid function name
+21 TypeError: array_udiff(): Argument #3 must be a valid callback, function "nofn" not found or invalid function name
+usort(): Argument #2 ($callback) must be a valid callback, function "nofn" not found or invalid function name
+array_walk(): Argument #2 ($callback) must be a valid callback, function "nofn" not found or invalid function name
+Cannot assign int to property P::$s of type ?self
+Cannot assign string to property P::$u of type self|int
+Cannot assign int to property P::$z of type ?self
+Too few arguments to function dn(), 0 passed and at least 1 expected
+Too few arguments to function dn(), 0 passed and at least 1 expected
+Too few arguments to function d3(), 1 passed and exactly 2 expected
+dn(): Argument #1 ($a) not passed
+[1,2,[3]]
+[5,2,[]]
+[load Zz1]bool(false)
+1bool(true)
+bool(false)

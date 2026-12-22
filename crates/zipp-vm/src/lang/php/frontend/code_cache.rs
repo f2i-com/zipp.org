@@ -3,7 +3,8 @@
 //!    and re-compiling ~250 KB of runtime JS on every CLI startup.
 //! 2. Per-entry OPcache packs (`module-<key>.bin`) — stores all dynamically
 //!    `include`/`require`'d `.php` files for an entry script in a single binary
-//!    pack, validated per file by `(mtime_nanos, file_len)` and `source_stamp`.
+//!    pack, validated per file by `source_stamp` on its first use in a process: a file can be
+//!    replaced by another of the same size and keep its time (`cp -p`, `touch -r`).
 //!    Individual file blobs are decoded lazily on first `include`/`require` so
 //!    startup pays zero upfront `FuncProto` decode or cloning cost.
 

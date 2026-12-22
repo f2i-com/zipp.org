@@ -1,0 +1,263 @@
+if 2.5 float(2.5)
+if 3 float(3)
+if "2.5" float(2.5)
+if "3" int(3)
+if "1e2" float(100)
+if " 4" int(4)
+if "5 " int(5)
+if "a" {closure:4}(): Argument #1 ($c) must be of type int|float, string given
+if "" {closure:4}(): Argument #1 ($c) must be of type int|float, string given
+if 5 int(5)
+if true int(1)
+if false int(0)
+if null {closure:4}(): Argument #1 ($c) must be of type int|float, null given
+if 1.0e+20 float(1.0E+20)
+if [] {closure:4}(): Argument #1 ($c) must be of type int|float, array given
+if  float(NAN)
+is 2.5 int(2)
+is 3 int(3)
+is "2.5" string(3) "2.5"
+is "3" string(1) "3"
+is "1e2" string(3) "1e2"
+is " 4" string(2) " 4"
+is "5 " string(2) "5 "
+is "a" string(1) "a"
+is "" string(0) ""
+is 5 int(5)
+is true int(1)
+is false int(0)
+is null {closure:4}(): Argument #1 ($c) must be of type string|int, null given
+is 1.0e+20 string(7) "1.0E+20"
+is [] {closure:4}(): Argument #1 ($c) must be of type string|int, array given
+is  string(3) "NAN"
+fb 2.5 float(2.5)
+fb 3 float(3)
+fb "2.5" float(2.5)
+fb "3" float(3)
+fb "1e2" float(100)
+fb " 4" float(4)
+fb "5 " float(5)
+fb "a" bool(true)
+fb "" bool(false)
+fb 5 float(5)
+fb true bool(true)
+fb false bool(false)
+fb null {closure:4}(): Argument #1 ($c) must be of type float|bool, null given
+fb 1.0e+20 float(1.0E+20)
+fb [] {closure:4}(): Argument #1 ($c) must be of type float|bool, array given
+fb  float(NAN)
+ib 2.5 int(2)
+ib 3 int(3)
+ib "2.5" int(2)
+ib "3" int(3)
+ib "1e2" int(100)
+ib " 4" int(4)
+ib "5 " int(5)
+ib "a" bool(true)
+ib "" bool(false)
+ib 5 int(5)
+ib true bool(true)
+ib false bool(false)
+ib null {closure:4}(): Argument #1 ($c) must be of type int|bool, null given
+ib 1.0e+20 bool(true)
+ib [] {closure:4}(): Argument #1 ($c) must be of type int|bool, array given
+ib  bool(true)
+sb 2.5 string(3) "2.5"
+sb 3 string(1) "3"
+sb "2.5" string(3) "2.5"
+sb "3" string(1) "3"
+sb "1e2" string(3) "1e2"
+sb " 4" string(2) " 4"
+sb "5 " string(2) "5 "
+sb "a" string(1) "a"
+sb "" string(0) ""
+sb 5 string(1) "5"
+sb true bool(true)
+sb false bool(false)
+sb null {closure:4}(): Argument #1 ($c) must be of type string|bool, null given
+sb 1.0e+20 string(7) "1.0E+20"
+sb [] {closure:4}(): Argument #1 ($c) must be of type string|bool, array given
+sb  string(3) "NAN"
+i 2.5 int(2)
+i 3 int(3)
+i "2.5" int(2)
+i "3" int(3)
+i "1e2" int(100)
+i " 4" int(4)
+i "5 " int(5)
+i "a" {closure:4}(): Argument #1 ($c) must be of type int, string given
+i "" {closure:4}(): Argument #1 ($c) must be of type int, string given
+i 5 int(5)
+i true int(1)
+i false int(0)
+i null {closure:4}(): Argument #1 ($c) must be of type int, null given
+i 1.0e+20 {closure:4}(): Argument #1 ($c) must be of type int, float given
+i [] {closure:4}(): Argument #1 ($c) must be of type int, array given
+i  {closure:4}(): Argument #1 ($c) must be of type int, float given
+f 2.5 float(2.5)
+f 3 float(3)
+f "2.5" float(2.5)
+f "3" float(3)
+f "1e2" float(100)
+f " 4" float(4)
+f "5 " float(5)
+f "a" {closure:4}(): Argument #1 ($c) must be of type float, string given
+f "" {closure:4}(): Argument #1 ($c) must be of type float, string given
+f 5 float(5)
+f true float(1)
+f false float(0)
+f null {closure:4}(): Argument #1 ($c) must be of type float, null given
+f 1.0e+20 float(1.0E+20)
+f [] {closure:4}(): Argument #1 ($c) must be of type float, array given
+f  float(NAN)
+s 2.5 string(3) "2.5"
+s 3 string(1) "3"
+s "2.5" string(3) "2.5"
+s "3" string(1) "3"
+s "1e2" string(3) "1e2"
+s " 4" string(2) " 4"
+s "5 " string(2) "5 "
+s "a" string(1) "a"
+s "" string(0) ""
+s 5 string(1) "5"
+s true string(1) "1"
+s false string(0) ""
+s null {closure:4}(): Argument #1 ($c) must be of type string, null given
+s 1.0e+20 string(7) "1.0E+20"
+s [] {closure:4}(): Argument #1 ($c) must be of type string, array given
+s  string(3) "NAN"
+b 2.5 bool(true)
+b 3 bool(true)
+b "2.5" bool(true)
+b "3" bool(true)
+b "1e2" bool(true)
+b " 4" bool(true)
+b "5 " bool(true)
+b "a" bool(true)
+b "" bool(false)
+b 5 bool(true)
+b true bool(true)
+b false bool(false)
+b null {closure:4}(): Argument #1 ($c) must be of type bool, null given
+b 1.0e+20 bool(true)
+b [] {closure:4}(): Argument #1 ($c) must be of type bool, array given
+b  bool(true)
+ni 2.5 int(2)
+ni 3 int(3)
+ni "2.5" int(2)
+ni "3" int(3)
+ni "1e2" int(100)
+ni " 4" int(4)
+ni "5 " int(5)
+ni "a" {closure:4}(): Argument #1 ($c) must be of type ?int, string given
+ni "" {closure:4}(): Argument #1 ($c) must be of type ?int, string given
+ni 5 int(5)
+ni true int(1)
+ni false int(0)
+ni null NULL
+ni 1.0e+20 {closure:4}(): Argument #1 ($c) must be of type ?int, float given
+ni [] {closure:4}(): Argument #1 ($c) must be of type ?int, array given
+ni  {closure:4}(): Argument #1 ($c) must be of type ?int, float given
+fa 2.5 int(2)
+fa 3 int(3)
+fa "2.5" int(2)
+fa "3" int(3)
+fa "1e2" int(100)
+fa " 4" int(4)
+fa "5 " int(5)
+fa "a" {closure:4}(): Argument #1 ($c) must be of type int|false, string given
+fa "" {closure:4}(): Argument #1 ($c) must be of type int|false, string given
+fa 5 int(5)
+fa true int(1)
+fa false bool(false)
+fa null {closure:4}(): Argument #1 ($c) must be of type int|false, null given
+fa 1.0e+20 {closure:4}(): Argument #1 ($c) must be of type int|false, float given
+fa [] {closure:4}(): Argument #1 ($c) must be of type int|false, array given
+fa  {closure:4}(): Argument #1 ($c) must be of type int|false, float given
+nf 2.5 float(2.5)
+nf 3 float(3)
+nf "2.5" float(2.5)
+nf "3" float(3)
+nf "1e2" float(100)
+nf " 4" float(4)
+nf "5 " float(5)
+nf "a" {closure:4}(): Argument #1 ($c) must be of type ?float, string given
+nf "" {closure:4}(): Argument #1 ($c) must be of type ?float, string given
+nf 5 float(5)
+nf true float(1)
+nf false float(0)
+nf null NULL
+nf 1.0e+20 float(1.0E+20)
+nf [] {closure:4}(): Argument #1 ($c) must be of type ?float, array given
+nf  float(NAN)
+it 2.5 {closure:4}(): Argument #1 ($c) must be of type Traversable|array, float given
+it 3 {closure:4}(): Argument #1 ($c) must be of type Traversable|array, float given
+it "2.5" {closure:4}(): Argument #1 ($c) must be of type Traversable|array, string given
+it "3" {closure:4}(): Argument #1 ($c) must be of type Traversable|array, string given
+it "1e2" {closure:4}(): Argument #1 ($c) must be of type Traversable|array, string given
+it " 4" {closure:4}(): Argument #1 ($c) must be of type Traversable|array, string given
+it "5 " {closure:4}(): Argument #1 ($c) must be of type Traversable|array, string given
+it "a" {closure:4}(): Argument #1 ($c) must be of type Traversable|array, string given
+it "" {closure:4}(): Argument #1 ($c) must be of type Traversable|array, string given
+it 5 {closure:4}(): Argument #1 ($c) must be of type Traversable|array, int given
+it true {closure:4}(): Argument #1 ($c) must be of type Traversable|array, true given
+it false {closure:4}(): Argument #1 ($c) must be of type Traversable|array, false given
+it null {closure:4}(): Argument #1 ($c) must be of type Traversable|array, null given
+it 1.0e+20 {closure:4}(): Argument #1 ($c) must be of type Traversable|array, float given
+it [] array(0) {
+}
+it  {closure:4}(): Argument #1 ($c) must be of type Traversable|array, float given
+ca 2.5 {closure:4}(): Argument #1 ($c) must be of type callable, float given
+ca 3 {closure:4}(): Argument #1 ($c) must be of type callable, float given
+ca "2.5" {closure:4}(): Argument #1 ($c) must be of type callable, string given
+ca "3" {closure:4}(): Argument #1 ($c) must be of type callable, string given
+ca "1e2" {closure:4}(): Argument #1 ($c) must be of type callable, string given
+ca " 4" {closure:4}(): Argument #1 ($c) must be of type callable, string given
+ca "5 " {closure:4}(): Argument #1 ($c) must be of type callable, string given
+ca "a" {closure:4}(): Argument #1 ($c) must be of type callable, string given
+ca "" {closure:4}(): Argument #1 ($c) must be of type callable, string given
+ca 5 {closure:4}(): Argument #1 ($c) must be of type callable, int given
+ca true {closure:4}(): Argument #1 ($c) must be of type callable, true given
+ca false {closure:4}(): Argument #1 ($c) must be of type callable, false given
+ca null {closure:4}(): Argument #1 ($c) must be of type callable, null given
+ca 1.0e+20 {closure:4}(): Argument #1 ($c) must be of type callable, float given
+ca [] {closure:4}(): Argument #1 ($c) must be of type callable, array given
+ca  {closure:4}(): Argument #1 ($c) must be of type callable, float given
+ob 2.5 {closure:4}(): Argument #1 ($c) must be of type object, float given
+ob 3 {closure:4}(): Argument #1 ($c) must be of type object, float given
+ob "2.5" {closure:4}(): Argument #1 ($c) must be of type object, string given
+ob "3" {closure:4}(): Argument #1 ($c) must be of type object, string given
+ob "1e2" {closure:4}(): Argument #1 ($c) must be of type object, string given
+ob " 4" {closure:4}(): Argument #1 ($c) must be of type object, string given
+ob "5 " {closure:4}(): Argument #1 ($c) must be of type object, string given
+ob "a" {closure:4}(): Argument #1 ($c) must be of type object, string given
+ob "" {closure:4}(): Argument #1 ($c) must be of type object, string given
+ob 5 {closure:4}(): Argument #1 ($c) must be of type object, int given
+ob true {closure:4}(): Argument #1 ($c) must be of type object, true given
+ob false {closure:4}(): Argument #1 ($c) must be of type object, false given
+ob null {closure:4}(): Argument #1 ($c) must be of type object, null given
+ob 1.0e+20 {closure:4}(): Argument #1 ($c) must be of type object, float given
+ob [] {closure:4}(): Argument #1 ($c) must be of type object, array given
+ob  {closure:4}(): Argument #1 ($c) must be of type object, float given
+int(12)
+float(3)
+int(2)
+bool(true)
+Cannot assign string to property P1::$i of type int
+Cannot assign null to property P1::$i of type int
+int(1)
+Cannot assign string to property P1::$f of type ?float
+Cannot assign stdClass to property P1::$s of type ?self
+Cannot assign array to property P1::$u of type string|int
+int(7)
+string(1) "5"
+NULL
+nr(): Return value must be of type int, none returned
+int(6)
+va(): Argument #2 must be of type int, string given
+Too few arguments to function dn(), 0 passed in F on line 3 and at least 1 expected
+callable|object|bool callable object bool 
+Traversable|array|int|null Traversable array int null? 
+?string 
+Countable|array|string|float Countable array string float 
+?iterable 

@@ -17,6 +17,18 @@ pub(super) struct FnScopeInfo {
     pub is_generator: bool,
     /// True if the function body calls `func_get_args`, `func_num_args`, or `func_get_arg`.
     pub uses_func_args: bool,
+    /// The function is declared with `&`, so a generator yields the cells of its variables.
+    pub yields_ref: bool,
+}
+
+/// Whether a list pattern binds one of its items by reference (`[&$a, $b] = $list`).
+pub(super) fn list_has_refs(target: &Expr) -> bool {
+    match &target.kind {
+        ExprKind::Array(items) | ExprKind::List(items) => {
+            items.iter().any(|it| it.by_ref || list_has_refs(&it.value))
+        }
+        _ => false,
+    }
 }
 
 const SUPERGLOBALS: &[&str] = &[
@@ -316,12 +328,9 @@ pub(super) fn analyse_body(
     stmts: &[Stmt],
     params: &[Param],
     uses: &[ClosureUse],
-    force_scope_map: bool,
+    by_ref: bool,
 ) -> FnScopeInfo {
-    let mut info = FnScopeInfo {
-        use_scope_map: force_scope_map,
-        ..Default::default()
-    };
+    let mut info = FnScopeInfo { yields_ref: by_ref, ..Default::default() };
     for p in params {
         if !is_superglobal(&p.name) {
             info.locals.insert(p.name.clone());
@@ -627,7 +636,7 @@ fn scan_stmt(stmt: &Stmt, info: &mut FnScopeInfo) {
             value,
             body,
         } => {
-            if *by_ref {
+            if *by_ref || list_has_refs(value) {
                 mark_lvalue_root_ref(expr, info);
                 mark_lvalue_root_ref(value, info);
             }
@@ -698,6 +707,7 @@ pub fn known_ref_arg_mask(name: &str) -> u32 {
         "str_replace" | "str_ireplace" | "preg_replace_callback_array" => 8,
         "preg_replace" | "preg_replace_callback" | "preg_filter" => 16,
         "openssl_encrypt" => 32,
+        "array_multisort" => 0x7fff_ffff,
         _ => 0,
     }
 }
@@ -709,11 +719,11 @@ fn scan_call_args(args: &CallArgs, info: &mut FnScopeInfo, allow_by_ref: bool) {
 fn scan_call_args_ex(args: &CallArgs, info: &mut FnScopeInfo, allow_by_ref: bool, ref_mask: u32) {
     if let CallArgs::Normal(list) = args {
         for (i, a) in list.iter().enumerate() {
-            if ref_mask != 0 {
+            if ref_mask != 0 && a.name.is_none() {
                 if i < 32 && (ref_mask & (1u32 << i)) != 0 {
                     mark_lvalue_root_ref(&a.value, info);
                 }
-            } else if allow_by_ref {
+            } else if allow_by_ref || ref_mask != 0 {
                 // Any bare variable passed to an unknown call might be taken by-reference by the callee
                 // (e.g. `swap($a, $b)`).
                 if let ExprKind::Var(name) = &a.value.kind {
@@ -742,6 +752,9 @@ fn scan_expr(expr: &Expr, info: &mut FnScopeInfo) {
                 scan_expr(k, info);
             }
             if let Some(v) = value {
+                if info.yields_ref {
+                    mark_lvalue_root_ref(v, info);
+                }
                 scan_expr(v, info);
             }
         }
@@ -752,6 +765,8 @@ fn scan_expr(expr: &Expr, info: &mut FnScopeInfo) {
         ExprKind::Assign { op, target, value } => {
             if *op == AssignOp::AssignRef {
                 mark_lvalue_root_ref(target, info);
+                mark_lvalue_root_ref(value, info);
+            } else if list_has_refs(target) {
                 mark_lvalue_root_ref(value, info);
             }
             scan_expr(target, info);
@@ -877,19 +892,14 @@ fn scan_expr(expr: &Expr, info: &mut FnScopeInfo) {
             }
             scan_call_args(args, info, true);
         }
-        ExprKind::New { class, args } => {
-            if let ClassRef::Expr(e) = class {
+        ExprKind::New { args, .. } | ExprKind::AnonClass { args, .. } => {
+            if let ExprKind::New { class: ClassRef::Expr(e), .. } = &expr.kind {
                 scan_expr(e, info);
             }
             for a in args {
                 if let ExprKind::Var(v) = &a.value.kind {
                     mark_var(v, true, info);
                 }
-                scan_expr(&a.value, info);
-            }
-        }
-        ExprKind::AnonClass { args, .. } => {
-            for a in args {
                 scan_expr(&a.value, info);
             }
         }

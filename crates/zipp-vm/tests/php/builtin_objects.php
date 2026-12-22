@@ -1,0 +1,8 @@
+<?php
+error_reporting(0); ob_start(fn($s) => preg_replace('/#\d+ \(/', '# (', $s));
+$ao = new ArrayObject(['a' => 1, 5]); $c = clone $ao; $c['b'] = 2; echo count($ao), count($c), json_encode($ao), json_encode((array)$c), "\n"; var_dump($ao == clone $ao, isset($ao['a']), isset($ao['zz'])); var_dump(new ArrayObject([1])); print_r(new ArrayObject([1])); var_export(new ArrayObject([1])); echo "\n"; echo serialize(new ArrayObject([1])), "\n";
+$d = new DateTime('2024-01-31 10:00:00', new DateTimeZone('UTC')); $e = clone $d; $e->modify('+1 day'); echo $d->format('c'), $e->format('c'), "\n"; var_dump($d < $e, $d == clone $d, $d <=> $e); var_dump($d); echo json_encode($d), "\n"; var_dump($d->diff($e)->days); print_r(new DateInterval('P1DT2H')); var_export($d); echo serialize($d), "\n";
+$s = new SplObjectStorage; $o1 = new stdClass; $s[$o1] = 'x'; $t = clone $s; $t->attach(new stdClass); echo count($s), count($t), $s[$o1], "\n"; $it = new ArrayIterator([3, 1, 2]); $it->asort(); $jt = clone $it; echo json_encode($it->getArrayCopy()), json_encode($jt->getArrayCopy()), "\n";
+$f = function () { static $n = 0; return ++$n; }; $f(); $g = clone $f; echo $f(), $g(), $g(), "\n"; $h = $f->bindTo(null); echo $h(), $f(), "\n";
+function g() { yield 1; } try { $z = clone g(); } catch (Error $e) { echo $e->getMessage(), "\n"; } enum E { case A; } try { $z = clone E::A; } catch (Error $e) { echo $e->getMessage(), "\n"; }
+class SelfP { public ?self $s; function f(?self $x) {} static function r($v): self { return $v; } } try { (new SelfP)->f(5); } catch (TypeError $e) { echo preg_replace('/, called.*/', '', $e->getMessage()), "\n"; } try { SelfP::r(5); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }

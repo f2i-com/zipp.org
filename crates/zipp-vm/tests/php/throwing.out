@@ -1,0 +1,235 @@
+[1]|1 TypeError: Unsupported operand types: array | int
+[1]&1 TypeError: Unsupported operand types: array & int
+[1]^1 TypeError: Unsupported operand types: array ^ int
+[1]%1 TypeError: Unsupported operand types: array % int
+[1]<<1 TypeError: Unsupported operand types: array << int
+[1]>>1 TypeError: Unsupported operand types: array >> int
+[1]+1 TypeError: Unsupported operand types: array + int
+[1]-1 TypeError: Unsupported operand types: array - int
+[1]*1 TypeError: Unsupported operand types: array * int
+[1]/1 TypeError: Unsupported operand types: array / int
+[1]**1 TypeError: Unsupported operand types: array ** int
+[1].1 string(6) "Array1"
+[1]~1 TypeError: Cannot perform bitwise not on array
+[1]neg1 TypeError: Unsupported operand types: array * int
+"a"|1 TypeError: Unsupported operand types: string | int
+"a"&1 TypeError: Unsupported operand types: string & int
+"a"^1 TypeError: Unsupported operand types: string ^ int
+"a"%1 TypeError: Unsupported operand types: string % int
+"a"<<1 TypeError: Unsupported operand types: string << int
+"a">>1 TypeError: Unsupported operand types: string >> int
+"a"+1 TypeError: Unsupported operand types: string + int
+"a"-1 TypeError: Unsupported operand types: string - int
+"a"*1 TypeError: Unsupported operand types: string * int
+"a"/1 TypeError: Unsupported operand types: string / int
+"a"**1 TypeError: Unsupported operand types: string ** int
+"a".1 string(2) "a1"
+"a"~1 string(1) "ž"
+"a"neg1 TypeError: Unsupported operand types: string * int
+1|"a" TypeError: Unsupported operand types: int | string
+1&"a" TypeError: Unsupported operand types: int & string
+1^"a" TypeError: Unsupported operand types: int ^ string
+1%"a" TypeError: Unsupported operand types: int % string
+1<<"a" TypeError: Unsupported operand types: int << string
+1>>"a" TypeError: Unsupported operand types: int >> string
+1+"a" TypeError: Unsupported operand types: int + string
+1-"a" TypeError: Unsupported operand types: int - string
+1*"a" TypeError: Unsupported operand types: int * string
+1/"a" TypeError: Unsupported operand types: int / string
+1**"a" TypeError: Unsupported operand types: int ** string
+1."a" string(2) "1a"
+1~"a" int(-2)
+1neg"a" int(-1)
+{}|1 TypeError: Unsupported operand types: stdClass | int
+{}&1 TypeError: Unsupported operand types: stdClass & int
+{}^1 TypeError: Unsupported operand types: stdClass ^ int
+{}%1 TypeError: Unsupported operand types: stdClass % int
+{}<<1 TypeError: Unsupported operand types: stdClass << int
+{}>>1 TypeError: Unsupported operand types: stdClass >> int
+{}+1 TypeError: Unsupported operand types: stdClass + int
+{}-1 TypeError: Unsupported operand types: stdClass - int
+{}*1 TypeError: Unsupported operand types: stdClass * int
+{}/1 TypeError: Unsupported operand types: stdClass / int
+{}**1 TypeError: Unsupported operand types: stdClass ** int
+{}.1 Error: Object of class stdClass could not be converted to string
+{}~1 TypeError: Cannot perform bitwise not on stdClass
+{}neg1 TypeError: Unsupported operand types: stdClass * int
+1|0 int(1)
+1&0 int(0)
+1^0 int(1)
+1%0 DivisionByZeroError: Modulo by zero
+1<<0 int(1)
+1>>0 int(1)
+1+0 int(1)
+1-0 int(1)
+1*0 int(0)
+1/0 DivisionByZeroError: Division by zero
+1**0 int(1)
+1.0 string(2) "10"
+1~0 int(-2)
+1neg0 int(-1)
+1|-1 int(-1)
+1&-1 int(1)
+1^-1 int(-2)
+1%-1 int(0)
+1<<-1 ArithmeticError: Bit shift by negative number
+1>>-1 ArithmeticError: Bit shift by negative number
+1+-1 int(0)
+1--1 int(2)
+1*-1 int(-1)
+1/-1 int(-1)
+1**-1 float(1)
+1.-1 string(3) "1-1"
+1~-1 int(-2)
+1neg-1 int(-1)
+null|1 int(1)
+null&1 int(0)
+null^1 int(1)
+null%1 int(0)
+null<<1 int(0)
+null>>1 int(0)
+null+1 int(1)
+null-1 int(-1)
+null*1 int(0)
+null/1 int(0)
+null**1 int(0)
+null.1 string(1) "1"
+null~1 TypeError: Cannot perform bitwise not on null
+nullneg1 int(0)
+true|2 int(3)
+true&2 int(0)
+true^2 int(3)
+true%2 int(1)
+true<<2 int(4)
+true>>2 int(0)
+true+2 int(3)
+true-2 int(-1)
+true*2 int(2)
+true/2 float(0.5)
+true**2 int(1)
+true.2 string(2) "12"
+true~2 TypeError: Cannot perform bitwise not on true
+trueneg2 int(-1)
+"5"|"3" string(1) "7"
+"5"&"3" string(1) "1"
+"5"^"3" string(1) ""
+"5"%"3" int(2)
+"5"<<"3" int(40)
+"5">>"3" int(0)
+"5"+"3" int(8)
+"5"-"3" int(2)
+"5"*"3" int(15)
+"5"/"3" float(1.6666666666666667)
+"5"**"3" int(125)
+"5"."3" string(2) "53"
+"5"~"3" string(1) "Ê"
+"5"neg"3" int(-5)
+1.5|2 int(3)
+1.5&2 int(0)
+1.5^2 int(3)
+1.5%2 int(1)
+1.5<<2 int(4)
+1.5>>2 int(0)
+1.5+2 float(3.5)
+1.5-2 float(-0.5)
+1.5*2 float(3)
+1.5/2 float(0.75)
+1.5**2 float(2.25)
+1.5.2 string(4) "1.52"
+1.5~2 int(-2)
+1.5neg2 float(-1.5)
+"x"|"y" string(1) "y"
+"x"&"y" string(1) "x"
+"x"^"y" string(1) ""
+"x"%"y" TypeError: Unsupported operand types: string % string
+"x"<<"y" TypeError: Unsupported operand types: string << string
+"x">>"y" TypeError: Unsupported operand types: string >> string
+"x"+"y" TypeError: Unsupported operand types: string + string
+"x"-"y" TypeError: Unsupported operand types: string - string
+"x"*"y" TypeError: Unsupported operand types: string * string
+"x"/"y" TypeError: Unsupported operand types: string / string
+"x"**"y" TypeError: Unsupported operand types: string ** string
+"x"."y" string(2) "xy"
+"x"~"y" string(1) "‡"
+"x"neg"y" TypeError: Unsupported operand types: string * int
+"3x"|2 int(3)
+"3x"&2 int(2)
+"3x"^2 int(1)
+"3x"%2 int(1)
+"3x"<<2 int(12)
+"3x">>2 int(0)
+"3x"+2 int(5)
+"3x"-2 int(1)
+"3x"*2 int(6)
+"3x"/2 float(1.5)
+"3x"**2 int(9)
+"3x".2 string(3) "3x2"
+"3x"~2 string(2) "Ì‡"
+"3x"neg2 int(-3)
+[1]|[2] TypeError: Unsupported operand types: array | array
+[1]&[2] TypeError: Unsupported operand types: array & array
+[1]^[2] TypeError: Unsupported operand types: array ^ array
+[1]%[2] TypeError: Unsupported operand types: array % array
+[1]<<[2] TypeError: Unsupported operand types: array << array
+[1]>>[2] TypeError: Unsupported operand types: array >> array
+[1]+[2] array(1) {
+  [0]=>
+  int(1)
+}
+[1]-[2] TypeError: Unsupported operand types: array - array
+[1]*[2] TypeError: Unsupported operand types: array * array
+[1]/[2] TypeError: Unsupported operand types: array / array
+[1]**[2] TypeError: Unsupported operand types: array ** array
+[1].[2] string(10) "ArrayArray"
+[1]~[2] TypeError: Cannot perform bitwise not on array
+[1]neg[2] TypeError: Unsupported operand types: array * int
+0 TypeError: Cannot access offset of type string on string
+1 ""
+2 "c"
+3 "b"
+4 "b"
+5 ValueError: min(): Argument #1 ($value) must contain at least one element
+6 ValueError: max(): Argument #1 ($value) must contain at least one element
+7 TypeError: min(): Argument #1 ($value) must be of type array, int given
+8 DivisionByZeroError: Division by zero
+9 ArithmeticError: Division of PHP_INT_MIN by -1 is not an integer
+10 DivisionByZeroError: Modulo by zero
+11 ValueError: array_combine(): Argument #1 ($keys) and argument #2 ($values) must have the same number of elements
+12 ValueError: range(): Argument #3 ($step) cannot be 0
+13 ValueError: str_repeat(): Argument #2 ($times) must be greater than or equal to 0
+14 ValueError: array_fill(): Argument #2 ($count) must be greater than or equal to 0
+15 ValueError: random_int(): Argument #1 ($min) must be less than or equal to argument #2 ($max)
+16 DateMalformedStringException: Failed to parse time string (garbage) at position 0 (g): The timezone could not be found in the database
+17 ValueError: hash(): Argument #1 ($algo) must be a valid hashing algorithm
+18 ValueError: array_chunk(): Argument #2 ($length) must be greater than 0
+19 Error: Call to a member function foo() on null
+20 Error: Call to undefined function nofn()
+21 Error: Class "NoClass" not found
+22 Error: Call to undefined method stdClass::m()
+23 Error: Class "NoClass" not found
+24 Error: Undefined constant stdClass::X
+25 Error: Undefined constant "NOCONST"
+26 true
+27 Error: __clone method called on non-object
+28 Error: Value of type int is not callable
+29 Error: Class "a" not found
+30 ArgumentCountError: Too few arguments to function need(), 0 passed in F on line 6 and exactly 1 expected
+31 ReflectionException: Class "Zz" does not exist
+32 UnhandledMatchError: Unhandled match case 5
+33 ValueError: str_pad(): Argument #3 ($pad_string) must not be empty
+34 ValueError: explode(): Argument #1 ($separator) must not be empty
+35 ValueError: array_rand(): Argument #1 ($array) must not be empty
+36 Error: Class "A" not found
+37 TypeError: iterator_to_array(): Argument #1 ($iterator) must be of type Traversable|array, int given
+38 TypeError: array_map(): Argument #1 ($callback) must be a valid callback or null, function "nofn" not found or invalid function name
+39 TypeError: call_user_func(): Argument #1 ($callback) must be a valid callback, function "nofn" not found or invalid function name
+[] operator not supported for strings
+Cannot access offset of type string on string
+Cannot use string offset as an array
+Cannot assign an empty string to a string offset
+Cannot unset string offsets
+Cannot use a scalar value as an array
+Cannot use a scalar value as an array
+int(5)
+NULL
+string(3) "abc"

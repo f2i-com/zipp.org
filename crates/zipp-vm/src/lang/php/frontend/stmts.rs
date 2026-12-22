@@ -1,15 +1,37 @@
 //! PHP statement & declaration lowering to ZIPP register bytecode.
 
-use super::emitter::{LoopCtx, PhpEmitter, R, MAX_DEPTH, REG_CALLED, REG_FN, REG_SCOPE, REG_THIS};
+use super::emitter::{
+    LoopCtx, PhpEmitter, PropHold, R, MAX_DEPTH, REG_CALLED, REG_FN, REG_SCOPE, REG_THIS,
+};
 use super::exprs::{is_fresh_owned, TY_OBJECT};
-use super::symtable::{analyse_body, is_superglobal};
+use super::symtable::{analyse_body, is_superglobal, list_has_refs};
 use crate::bytecode::{Instr, Reg};
 use zipp_phpparse::ast::*;
+
+/// What a function's code depends on besides its parameters and body.
+#[derive(Clone, Copy)]
+pub(super) struct FnSig<'t> {
+    pub by_ref: bool,
+    pub return_type: Option<&'t TypeHint>,
+    /// Offset of its declaration.
+    pub at: u32,
+    /// It always runs with a `$this`.
+    pub has_this: bool,
+}
+
+impl<'t> FnSig<'t> {
+    pub fn closure(by_ref: bool, return_type: Option<&'t TypeHint>, at: u32) -> Self {
+        FnSig { by_ref, return_type, at, has_this: false }
+    }
+}
 
 impl<'a> PhpEmitter<'a> {
     /// Emit top-level statements: hoist unconditional functions first (with namespace/use tracking),
     /// then execute statements in source order.
     pub fn emit_top_level(&mut self, stmts: &[Stmt]) -> R<()> {
+        self.emit_unit()?;
+        // An included file runs in the class scope of the code that includes it.
+        self.r_scope_cls = Some(self.helper("fileScope", &[])?);
         // Pass 0: hoist top-level `declare(strict_types=1)` and top-level function decls
         let saved_ns = self.ns.clone();
         self.hoist_functions(stmts)?;
@@ -73,7 +95,7 @@ impl<'a> PhpEmitter<'a> {
                 continue;
             }
             let mark = self.mark();
-            self.emit_stmt(s, depth + 1, skip_hoisted_fns)?;
+            self.at_offset(s.span.start, |e| e.emit_stmt(s, depth + 1, skip_hoisted_fns))?;
             self.release(mark);
         }
         Ok(())
@@ -109,6 +131,7 @@ impl<'a> PhpEmitter<'a> {
             }
             StmtKind::Return(opt) => {
                 let val = match opt {
+                    Some(e) if self.returns_ref => self.emit_lvalue_ref(e, depth)?,
                     Some(e) => {
                         let v = self.emit_expr(e, depth)?;
                         if !is_fresh_owned(e) {
@@ -119,6 +142,7 @@ impl<'a> PhpEmitter<'a> {
                     }
                     None => self.null()?,
                 };
+                self.release_loop_refs()?;
                 self.emit(Instr::Return { src: val })?;
                 Ok(())
             }
@@ -333,12 +357,21 @@ impl<'a> PhpEmitter<'a> {
                         }
                     }
                 }
-                let iter_target = if *by_ref {
-                    self.emit_lvalue_ref(expr, depth)?
+                let by_ref = *by_ref || list_has_refs(value);
+                let outer_held = self.loop_held.len();
+                let iter_target = if by_ref {
+                    if let (ExprKind::Var(v), false) = (&value.kind, self.r_scope == Some(REG_SCOPE)) {
+                        self.loop_refs.insert(v.clone());
+                    }
+                    let held = std::mem::take(&mut self.held);
+                    let target = self.emit_held_ref(expr, PropHold::Bind, depth)?;
+                    let own = std::mem::replace(&mut self.held, held);
+                    self.loop_held.extend(own);
+                    target
                 } else {
                     self.emit_expr(expr, depth)?
                 };
-                if !*by_ref {
+                if !by_ref {
                     // Ultra-fast warm `v._e` snapshot path (ZERO `R.iterStart` call & ZERO allocs
                     // on repeated `foreach` over an unmodified `PhpArray`!), falling back seamlessly
                     // to `R.iterStart` on first iteration or non-array / `hasRefs` targets.
@@ -372,7 +405,8 @@ impl<'a> PhpEmitter<'a> {
                     self.patch(j_c1, cold_at)?;
                     self.patch(j_c2, cold_at)?;
                     let br = self.boolean(false)?;
-                    let it = self.helper("iterStart", &[iter_target, br])?;
+                    let sc = self.scope_cls_reg()?;
+                    let it = self.helper("iterStart", &[iter_target, br, sc])?;
                     self.emit(Instr::Move { dst: it_r, src: it })?;
                     let kind = self.prop(it_r, "kind")?;
                     let k4 = self.small_int(4)?;
@@ -457,7 +491,8 @@ impl<'a> PhpEmitter<'a> {
                     return Ok(());
                 }
                 let br = self.boolean(true)?;
-                let it = self.helper("iterStart", &[iter_target, br])?;
+                let sc = self.scope_cls_reg()?;
+                let it = self.helper("iterStart", &[iter_target, br, sc])?;
                 let head = self.here();
                 let has_next = self.helper("iterNext", &[it])?;
                 let exit = self.jump_if_false(has_next)?;
@@ -483,7 +518,8 @@ impl<'a> PhpEmitter<'a> {
                 for bj in ctx.breaks {
                     self.patch(bj, end)?;
                 }
-                Ok(())
+                let own = self.loop_held.split_off(outer_held);
+                self.emit_settle(&own)
             }
             StmtKind::Switch { cond, cases } => {
                 let subject = self.emit_expr(cond, depth)?;
@@ -492,7 +528,7 @@ impl<'a> PhpEmitter<'a> {
                 for (i, c) in cases.iter().enumerate() {
                     if let Some(ce) = &c.cond {
                         let cv = self.emit_expr(ce, depth)?;
-                        let eq = self.helper("eq", &[subject, cv])?;
+                        let eq = self.emit_loose_eq(BinOp::Eq, cond, subject, ce, cv)?;
                         let j = self.jump_if_true(eq)?;
                         case_jumps.push((j, i));
                     } else {
@@ -657,6 +693,9 @@ impl<'a> PhpEmitter<'a> {
 
             let catch_start = self.here();
             self.patch(push, catch_start)?;
+            // An error raised by the engine or a native becomes the PHP object of its class.
+            let caught = self.helper("caught", &[ereg])?;
+            self.emit(Instr::Move { dst: ereg, src: caught })?;
             let scope_cls = self.scope_cls_reg()?;
             for clause in catches {
                 let mut type_regs = Vec::with_capacity(clause.types.len());
@@ -705,7 +744,13 @@ impl<'a> PhpEmitter<'a> {
             for j in to_finally {
                 self.patch(j, fin_start)?;
             }
+            // exit() unwinds as an exception, but runs no finally block.
+            let normal = self.jump_if_false(kind_reg)?;
+            let exiting = self.helper("isExit", &[val_reg])?;
+            let skip = self.jump_if_true(exiting)?;
+            self.patch(normal, self.here())?;
             self.emit_stmts(fin_stmts, depth)?;
+            self.patch(skip, self.here())?;
             self.emit(Instr::EndFinally { kind_reg, val_reg })?;
         } else {
             let end = self.here();
@@ -728,8 +773,9 @@ impl<'a> PhpEmitter<'a> {
         trait_name: Option<String>,
         fn_name: String,
         promoted_props: &[(String, bool)],
+        sig: FnSig,
     ) -> R<(u32, bool, bool, bool)> {
-        let info = analyse_body(body, params, uses, false);
+        let info = analyse_body(body, params, uses, sig.by_ref);
         self.compile_php_function_with_info(
             display_name,
             params,
@@ -739,8 +785,25 @@ impl<'a> PhpEmitter<'a> {
             trait_name,
             fn_name,
             promoted_props,
+            sig,
             &info,
         )
+    }
+
+    /// PHP's name of a closure that starts at `at`: where it is, in the enclosing function or file.
+    pub fn closure_name(&self, at: u32) -> String {
+        let line = self.file.line_of(at);
+        let outer = if self.fn_name.is_empty() {
+            self.file.file.clone()
+        } else if self.fn_name.starts_with("{closure") {
+            self.fn_name.clone()
+        } else {
+            match self.class_name.as_ref().or(self.trait_name.as_ref()) {
+                Some(class) => format!("{class}::{}()", self.fn_name),
+                None => format!("{}()", self.fn_name),
+            }
+        };
+        format!("{{closure:{outer}:{line}}}")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -754,6 +817,7 @@ impl<'a> PhpEmitter<'a> {
         trait_name: Option<String>,
         fn_name: String,
         promoted_props: &[(String, bool)],
+        sig: FnSig,
         info: &super::symtable::FnScopeInfo,
     ) -> R<(u32, bool, bool, bool)> {
         let is_gen = info.is_generator;
@@ -782,22 +846,49 @@ impl<'a> PhpEmitter<'a> {
         )?;
         if child.class_name.is_some() && child.trait_name.is_none() {
             child.class_fast_props = self.class_fast_props.clone();
+            child.class_private_props = self.class_private_props.clone();
             child.class_private_methods = self.class_private_methods.clone();
         }
-        // Constructor property promotion: `$this->prop = $prop;`
-        if !promoted_props.is_empty() {
-            let scope_cls = child.scope_cls_reg()?;
-            for (pname, _) in promoted_props {
-                let mark = child.mark();
-                let pv = child.load_var(pname, true)?;
-                let pn = child.string(pname)?;
-                child.helper("propSet", &[REG_THIS, pn, pv, scope_cls])?;
-                child.release(mark);
-            }
+        if display_name == "{closure}" {
+            // The name in a stack trace, without the path: the frame knows its file.
+            let path = format!("{{closure:{}:", child.file.file);
+            child.proto.name = child.fn_name.replace(&path, "{closure@");
         }
-        child.emit_stmts(body, 0)?;
-        let ret = child.null()?;
-        child.emit(Instr::Return { src: ret })?;
+        child.has_this = sig.has_this;
+        child.returns_ref = sig.by_ref && !is_gen;
+        child.yields_ref = sig.by_ref && is_gen;
+        child.must_return = !is_gen
+            && sig.return_type.is_some_and(|t| {
+                !matches!(self.ns.format_type(t).as_str(), "void" | "never")
+            });
+        child.at_offset(sig.at, |child| {
+            // Constructor property promotion: `$this->prop = $prop;`
+            if !promoted_props.is_empty() {
+                let scope_cls = child.scope_cls_reg()?;
+                for p in params.iter().filter(|p| p.visibility.is_some() || p.readonly) {
+                    let mark = child.mark();
+                    if p.by_ref {
+                        let pn = child.string(&p.name)?;
+                        let cell = child.load_var_ref(&p.name)?;
+                        child.helper("propBind", &[REG_THIS, pn, cell, scope_cls])?;
+                    } else {
+                        let pv = child.load_var(&p.name, true)?;
+                        let this = Expr { kind: ExprKind::Var("this".to_owned()), span: p.span };
+                        let prop = ExprKind::Prop {
+                            target: Box::new(this),
+                            prop: PropName::Ident(p.name.clone()),
+                            nullsafe: false,
+                        };
+                        child.emit_assign_target(&Expr { kind: prop, span: p.span }, pv, 0)?;
+                    }
+                    child.release(mark);
+                }
+            }
+            child.emit_stmts(body, 0)?;
+            child.release_loop_refs()?;
+            let ret = if child.must_return { child.undefined()? } else { child.null()? };
+            child.emit(Instr::Return { src: ret })
+        })?;
         child.patch_gotos()?;
         let proto = child.finish();
         let func_id = self.sink.push(proto)?;
@@ -821,8 +912,10 @@ impl<'a> PhpEmitter<'a> {
             false,
             false,
         )?;
-        let v = child.emit_expr(expr, 0)?;
-        child.emit(Instr::Return { src: v })?;
+        child.at_offset(expr.span.start, |child| {
+            let v = child.emit_expr(expr, 0)?;
+            child.emit(Instr::Return { src: v })
+        })?;
         let fid = self.sink.push(child.finish())?;
         let dst = self.alloc()?;
         self.emit(Instr::MakeFunc { dst, func_id: fid })?;
@@ -848,7 +941,12 @@ impl<'a> PhpEmitter<'a> {
                 self.set_prop(obj, "promoted", pr)?;
             }
             if let Some(ty) = &p.ty {
-                let ts = self.ns.format_type(ty);
+                let null_default = matches!(&p.default, Some(d) if matches!(d.kind, ExprKind::Null));
+                let ts = if null_default {
+                    self.ns.format_nullable_type(ty)
+                } else {
+                    self.ns.format_type(ty)
+                };
                 let tr = self.string(&ts)?;
                 self.set_prop(obj, "ty", tr)?;
             }
@@ -917,7 +1015,7 @@ impl<'a> PhpEmitter<'a> {
 
     fn emit_function_decl(&mut self, decl: &FunctionDecl) -> R<()> {
         let fqn = self.ns.qualify_decl(&decl.name);
-        let info = analyse_body(&decl.body, &decl.params, &[], false);
+        let info = analyse_body(&decl.body, &decl.params, &[], decl.by_ref);
         let (fid, is_gen, has_func_args, is_direct) = self.compile_php_function_with_info(
             &fqn,
             &decl.params,
@@ -927,6 +1025,12 @@ impl<'a> PhpEmitter<'a> {
             None,
             fqn.clone(),
             &[],
+            FnSig {
+                by_ref: decl.by_ref,
+                return_type: decl.return_type.as_ref(),
+                at: decl.span.start,
+                has_this: false,
+            },
             &info,
         )?;
         let code = self.alloc()?;
@@ -989,7 +1093,10 @@ impl<'a> PhpEmitter<'a> {
             self.set_prop(meta, "fiBound", b_reg)?;
         }
         let fqn_r = self.string(&fqn)?;
-        self.helper("defFn", &[fqn_r, code, meta])?;
+        let path = self.file.file.clone();
+        let path = self.string(&path)?;
+        let line = self.small_int(self.file.line_of(decl.span.start) as i32)?;
+        self.helper("defFn", &[fqn_r, code, meta, path, line])?;
         Ok(())
     }
 
@@ -1011,7 +1118,8 @@ impl<'a> PhpEmitter<'a> {
     ) -> R<Reg> {
         let prev_class = self.class_name.replace(fqn.to_owned());
         let mut fast_props = std::collections::HashMap::new();
-        if kind == "class" && !is_readonly {
+        let mut private_props = std::collections::HashSet::new();
+        if kind == "class" {
             let map_simple_ty = |ty: &Option<TypeHint>| -> Option<Option<u8>> {
                 match ty {
                     None => Some(None),
@@ -1039,12 +1147,10 @@ impl<'a> PhpEmitter<'a> {
                         hooks,
                         ..
                     } => {
-                        if !*is_static
-                            && !*p_ro
-                            && *visibility != Visibility::Private
-                            && *set_visibility != Some(Visibility::Private)
-                            && hooks.is_empty()
-                        {
+                        if !*is_static && *visibility == Visibility::Private {
+                            private_props.extend(items.iter().map(|it| it.0.clone()));
+                        }
+                        if !*is_static && !*p_ro && set_visibility.is_none() && hooks.is_empty() {
                             if let Some(code) = map_simple_ty(ty) {
                                 for it in items {
                                     fast_props.insert(it.0.clone(), code);
@@ -1057,10 +1163,10 @@ impl<'a> PhpEmitter<'a> {
                     {
                         for p in params {
                             if let Some(vis) = p.visibility {
-                                if !p.readonly
-                                    && vis != Visibility::Private
-                                    && p.set_visibility != Some(Visibility::Private)
-                                {
+                                if vis == Visibility::Private {
+                                    private_props.insert(p.name.clone());
+                                }
+                                if !p.readonly && p.set_visibility.is_none() {
                                     if let Some(code) = map_simple_ty(&p.ty) {
                                         fast_props.insert(p.name.clone(), code);
                                     }
@@ -1084,6 +1190,7 @@ impl<'a> PhpEmitter<'a> {
             }
         }
         let prev_fast_props = std::mem::replace(&mut self.class_fast_props, fast_props);
+        let prev_priv_props = std::mem::replace(&mut self.class_private_props, private_props);
         let prev_priv_methods = std::mem::replace(&mut self.class_private_methods, private_methods);
         let res = self.emit_class_spec_body(
             kind,
@@ -1102,6 +1209,7 @@ impl<'a> PhpEmitter<'a> {
         );
         self.class_name = prev_class;
         self.class_fast_props = prev_fast_props;
+        self.class_private_props = prev_priv_props;
         self.class_private_methods = prev_priv_methods;
         res
     }
@@ -1261,12 +1369,17 @@ impl<'a> PhpEmitter<'a> {
                     trait_regs.push(tu);
                 }
                 ClassMember::Const {
-                    visibility, items, ..
+                    visibility, ty, items, ..
                 } => {
                     for (cname, val_expr) in items {
                         let co = self.new_js_obj()?;
                         let cn = self.string(cname)?;
                         self.set_prop(co, "name", cn)?;
+                        if let Some(t) = ty {
+                            let ts = self.ns.format_type(t);
+                            let tr = self.string(&ts)?;
+                            self.set_prop(co, "ty", tr)?;
+                        }
                         let vr = self.small_int(vis_code(*visibility))?;
                         self.set_prop(co, "vis", vr)?;
                         if is_simple_literal(val_expr) {
@@ -1344,9 +1457,12 @@ impl<'a> PhpEmitter<'a> {
                                         PropHookBody::Block(b) => b.clone(),
                                         PropHookBody::Abstract => continue,
                                     };
-                                    let disp = format!("{fqn}::${pname}::get");
+                                    let name = format!("${pname}::get");
+                                    let disp = format!("{fqn}->{name}");
+                                    let sig =
+                                        FnSig { by_ref: false, return_type: None, at: hook.span.start, has_this: true };
                                     let (fid, _, _, is_direct) = self.compile_php_function(
-                                        &disp, &[], &[], &stmts, cls_arg, tr_arg, disp.clone(), &[],
+                                        &disp, &[], &[], &stmts, cls_arg, tr_arg, name, &[], sig,
                                     )?;
                                     let code = self.alloc()?;
                                     self.emit(Instr::MakeFunc { dst: code, func_id: fid })?;
@@ -1380,9 +1496,12 @@ impl<'a> PhpEmitter<'a> {
                                         default: None,
                                         span: hook.span,
                                     });
-                                    let disp = format!("{fqn}::${pname}::set");
+                                    let name = format!("${pname}::set");
+                                    let disp = format!("{fqn}->{name}");
+                                    let sig =
+                                        FnSig { by_ref: false, return_type: None, at: hook.span.start, has_this: true };
                                     let (fid, _, _, is_direct) = self.compile_php_function(
-                                        &disp, &[set_param], &[], &stmts, cls_arg, tr_arg, disp.clone(), &[],
+                                        &disp, &[set_param], &[], &stmts, cls_arg, tr_arg, name, &[], sig,
                                     )?;
                                     let code = self.alloc()?;
                                     self.emit(Instr::MakeFunc { dst: code, func_id: fid })?;
@@ -1416,7 +1535,7 @@ impl<'a> PhpEmitter<'a> {
                     params,
                     return_type,
                     body,
-                    ..
+                    span,
                 } => {
                     // Constructor property promotion
                     let mut promoted = Vec::new();
@@ -1455,6 +1574,8 @@ impl<'a> PhpEmitter<'a> {
                     self.set_prop(mo, "name", mn)?;
                     let vr = self.small_int(vis_code(*visibility))?;
                     self.set_prop(mo, "vis", vr)?;
+                    let line = self.small_int(self.file.line_of(span.start) as i32)?;
+                    self.set_prop(mo, "line", line)?;
                     if *is_static {
                         let v = self.boolean(true)?;
                         self.set_prop(mo, "isStatic", v)?;
@@ -1483,7 +1604,8 @@ impl<'a> PhpEmitter<'a> {
                         self.set_prop(mo, "attrs", ar)?;
                     }
                     if let Some(mbody) = body {
-                        let disp = format!("{fqn}::{name}");
+                        // As a stack trace shows it.
+                        let disp = format!("{fqn}{}{name}", if *is_static { "::" } else { "->" });
                         let cls_arg = if kind == "trait" {
                             None
                         } else {
@@ -1494,7 +1616,7 @@ impl<'a> PhpEmitter<'a> {
                         } else {
                             None
                         };
-                        let minfo = analyse_body(mbody, params, &[], false);
+                        let minfo = analyse_body(mbody, params, &[], *by_ref);
                         let (fid, is_gen, has_func_args, is_direct) =
                             self.compile_php_function_with_info(
                                 &disp,
@@ -1505,6 +1627,12 @@ impl<'a> PhpEmitter<'a> {
                                 tr_arg,
                                 name.clone(),
                                 &promoted,
+                                FnSig {
+                                    by_ref: *by_ref,
+                                    return_type: return_type.as_ref(),
+                                    at: span.start,
+                                    has_this: !*is_static,
+                                },
                                 &minfo,
                             )?;
                         let code = self.alloc()?;
@@ -1570,9 +1698,16 @@ impl<'a> PhpEmitter<'a> {
                 let co = self.new_js_obj()?;
                 let cn = self.string(&ec.name)?;
                 self.set_prop(co, "name", cn)?;
-                if let Some(ve) = &ec.value {
-                    let v = self.emit_expr(ve, depth)?;
-                    self.set_prop(co, "val", v)?;
+                match &ec.value {
+                    Some(ve) if is_simple_literal(ve) => {
+                        let v = self.emit_expr(ve, depth)?;
+                        self.set_prop(co, "val", v)?;
+                    }
+                    Some(ve) => {
+                        let vf = self.emit_default_thunk(ve)?;
+                        self.set_prop(co, "valFn", vf)?;
+                    }
+                    None => {}
                 }
                 case_regs.push(co);
             }
@@ -1749,6 +1884,28 @@ impl<'a> PhpEmitter<'a> {
                     self.helper("gsetOwned", &[k0, updated])?;
                     return Ok(());
                 }
+                if keys.iter().any(Option::is_none) {
+                    return Err("PHP: cannot unset with empty index []".into());
+                }
+                match &root.kind {
+                    ExprKind::Prop { target: obj, prop, .. } => {
+                        let obj = self.emit_expr(obj, depth)?;
+                        let name = self.emit_prop_name(prop, depth)?;
+                        let path = self.emit_key_path(&keys, depth)?;
+                        let sc = self.scope_cls_reg()?;
+                        self.helper("propPathUnset", &[obj, name, path, sc])?;
+                        return Ok(());
+                    }
+                    ExprKind::StaticProp { class, prop } => {
+                        let cls = self.emit_class_ref(class, depth)?;
+                        let name = self.emit_prop_name(prop, depth)?;
+                        let path = self.emit_key_path(&keys, depth)?;
+                        let sc = self.scope_cls_reg()?;
+                        self.helper("staticPathUnset", &[cls, name, path, sc, REG_CALLED])?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 let root_val = self.emit_expr(root, depth)?;
                 let updated = if keys.len() == 1 {
                     let Some(ke) = keys[0] else {
@@ -1767,13 +1924,7 @@ impl<'a> PhpEmitter<'a> {
                     let karr = self.js_array(&kregs)?;
                     self.helper("idxUnsetPath", &[root_val, karr])?
                 };
-                if matches!(
-                    root.kind,
-                    ExprKind::Var(_)
-                        | ExprKind::DynamicVar(_)
-                        | ExprKind::Prop { .. }
-                        | ExprKind::StaticProp { .. }
-                ) {
+                if matches!(root.kind, ExprKind::Var(_) | ExprKind::DynamicVar(_)) {
                     self.emit_assign_target_owned(root, updated, depth)?;
                 }
                 Ok(())

@@ -10,7 +10,11 @@
  *   object with __php === 2 -> PhpObject (class/enum instance)
  *   object with __php === 3 -> PhpClosure / PhpFunc
  *   object with __php === 4 -> PhpResource
- *   object with __php === 5 -> PhpRef (reference cell { __php: 5, v })
+ *   object with __php === 5 -> PhpRef (reference cell { __php: 5, v, n })
+ *
+ * `n` counts what holds a cell: variables, array elements, properties, captures and running
+ * calls. A holder that goes away unnoticed leaves it too high, never too low, so a cell with
+ * `n === 1` in an array or a property is certain to be a plain value to PHP as well.
  */
 var __zipp_php = (function () {
     "use strict";
@@ -32,23 +36,32 @@ var __zipp_php = (function () {
     rt.PhpExit = PhpExit;
 
     // ---- Byte-string <-> UTF-8 helpers ----
-    // Pure ASCII strings (the common case) pass through in O(1) after a quick scan.
-    function bytesToUtf8(s) {
-        let ascii = true;
-        for (let i = 0; i < s.length; i++) {
-            if (s.charCodeAt(i) >= 0x80) { ascii = false; break; }
-        }
-        if (ascii) return s;
+    // Pure ASCII strings (the common case) pass through after a quick scan.
+    const NON_ASCII = /[^\x00-\x7f]/;
+    function isAscii(s) { return !NON_ASCII.test(s); }
+    rt.isAscii = isAscii;
+    function byteArray(s) {
         const bytes = new Uint8Array(s.length);
         for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i) & 0xFF;
-        return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+        return bytes;
     }
+    function bytesToUtf8(s) {
+        if (isAscii(s)) return s;
+        return new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(byteArray(s));
+    }
+    rt.isUtf8 = function (s) {
+        if (isAscii(s)) return true;
+        try {
+            new TextDecoder("utf-8", { fatal: true }).decode(byteArray(s));
+            return true;
+        } catch (e) { return false; }
+    };
+    // Lower case for ASCII letters only, as PHP does for byte strings.
+    rt.asciiLower = function (s) {
+        return isAscii(s) ? s.toLowerCase() : s.replace(/[A-Z]+/g, function (m) { return m.toLowerCase(); });
+    };
     function utf8ToBytes(s) {
-        let ascii = true;
-        for (let i = 0; i < s.length; i++) {
-            if (s.charCodeAt(i) >= 0x80) { ascii = false; break; }
-        }
-        if (ascii) return s;
+        if (isAscii(s)) return s;
         const bytes = new TextEncoder().encode(s);
         let out = "";
         for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
@@ -60,7 +73,7 @@ var __zipp_php = (function () {
     // ---- References & CoW sharing ----
     function isRef(v) { return v !== null && typeof v === "object" && v.__php === 5; }
     function deref(v) { return (v !== null && typeof v === "object" && v.__php === 5) ? v.v : v; }
-    function mkRef(v) { return { __php: 5, v: deref(v) }; }
+    function mkRef(v) { return { __php: 5, v: deref(v), n: 1 }; }
     function share(v) {
         if (v !== null && typeof v === "object") {
             if (v.__php === 5) v = v.v;
@@ -80,6 +93,25 @@ var __zipp_php = (function () {
         ref.v = v;
         return v;
     };
+    // Another place holds `ref` from now on.
+    function hold(ref) {
+        if (!isRef(ref)) return mkRef(ref);
+        ref.n++;
+        return ref;
+    }
+    rt.hold = hold;
+    R.hold = hold;
+    // A variable leaves the cell `old` for `ref` (`$a = &$b`, a step of `foreach (... as &$a)`).
+    R.rebind = function (old, ref) {
+        ref = hold(ref);
+        old.n--;
+        return ref;
+    };
+    // `unset($a)`: the variable gets a cell of its own.
+    R.unbind = function (old) {
+        old.n--;
+        return { __php: 5, v: null, n: 1 };
+    };
     rt.isRef = isRef;
     rt.deref = deref;
     rt.mkRef = mkRef;
@@ -94,20 +126,35 @@ var __zipp_php = (function () {
     const exceptionHandlerStack = [];
     const shutdownFns = [];
     rt.suppressDepth = function () { return suppressDepth; };
+    // Under `@` only the errors that end the program are reported.
     rt.errorReporting = function (v) {
-        const prev = errorReportingLevel;
-        if (v !== undefined) errorReportingLevel = toInt(v);
+        const prev = suppressDepth > 0 ? errorReportingLevel & 4437n : errorReportingLevel;
+        if (v !== undefined && deref(v) !== null) errorReportingLevel = toInt(v);
         return prev;
     };
-    rt.setErrorHandler = function (cb) {
+    // The handler as { cb, levels }, or null.
+    rt.setErrorHandler = function (cb, levels) {
+        cb = deref(cb);
         const prev = errorHandler;
         errorHandlerStack.push(prev);
-        errorHandler = cb;
-        return prev;
+        errorHandler = cb === null ? null : { cb: cb, levels: levels === undefined ? 32767n : toInt(levels) };
+        return prev === null ? null : prev.cb;
     };
     rt.restoreErrorHandler = function () {
         errorHandler = errorHandlerStack.length > 0 ? errorHandlerStack.pop() : null;
         return true;
+    };
+    // Calls the program's error handler, if it takes errors of `level`. Returns whether it dealt
+    // with this one. An error raised while the handler runs does not go to it again.
+    rt.handleError = function (level, message, file, line) {
+        const handler = errorHandler;
+        if (handler === null || (handler.levels & level) === 0n) return false;
+        errorHandler = null;
+        try {
+            return rt.call(handler.cb, [level, message, file, line], null, null, false) !== false;
+        } finally {
+            if (errorHandler === null) errorHandler = handler;
+        }
     };
     rt.setExceptionHandler = function (cb) {
         const prev = exceptionHandler;
@@ -237,7 +284,7 @@ var __zipp_php = (function () {
         val = share(val);
         let cell = globalScope.get(name);
         if (cell === undefined) {
-            cell = { __php: 5, v: val };
+            cell = { __php: 5, v: val, n: 1 };
             globalScope.set(name, cell);
         } else {
             cell.v = val;
@@ -248,20 +295,26 @@ var __zipp_php = (function () {
         const name = rt.toStr(key);
         let cell = globalScope.get(name);
         if (cell === undefined) {
-            cell = { __php: 5, v: val };
+            cell = { __php: 5, v: val, n: 1 };
             globalScope.set(name, cell);
         } else {
             cell.v = val;
         }
         return val;
     };
-    R.gbind = function (key, ref) {
-        const name = rt.toStr(key);
-        globalScope.set(name, isRef(ref) ? ref : mkRef(ref));
-    };
+    function bindName(scope, name, ref) {
+        const old = scope.get(name);
+        scope.set(name, hold(ref));
+        if (old !== undefined) old.n--;
+    }
+    function unsetName(scope, name) {
+        const old = scope.get(name);
+        if (old !== undefined) { old.n--; scope.delete(name); }
+    }
+    R.gbind = function (key, ref) { bindName(globalScope, rt.toStr(key), ref); };
     R.gunset = function (key) {
         const name = rt.toStr(key);
-        if (name !== "GLOBALS") globalScope.delete(name);
+        if (name !== "GLOBALS") unsetName(globalScope, name);
     };
     R.newScope = function () { return new Map(); };
 
@@ -272,7 +325,7 @@ var __zipp_php = (function () {
         for (const [k, cell] of globalScope) {
             if (k === "GLOBALS") continue;
             arr._list = false; arr._e = null;
-            arr.m.set(k, cell);
+            arr.m.set(k, hold(cell));
         }
         return arr;
     }
@@ -298,7 +351,7 @@ var __zipp_php = (function () {
         const target = superglobals.has(name) ? globalScope : scope;
         let cell = target.get(name);
         if (cell === undefined) {
-            cell = { __php: 5, v: val };
+            cell = { __php: 5, v: val, n: 1 };
             target.set(name, cell);
         } else {
             cell.v = val;
@@ -309,7 +362,7 @@ var __zipp_php = (function () {
         const target = superglobals.has(name) ? globalScope : scope;
         let cell = target.get(name);
         if (cell === undefined) {
-            cell = { __php: 5, v: val };
+            cell = { __php: 5, v: val, n: 1 };
             target.set(name, cell);
         } else {
             cell.v = val;
@@ -317,19 +370,17 @@ var __zipp_php = (function () {
         return val;
     };
     R.sbind = function (scope, name, ref) {
-        const target = superglobals.has(name) ? globalScope : scope;
-        target.set(name, isRef(ref) ? ref : mkRef(ref));
+        bindName(superglobals.has(name) ? globalScope : scope, name, ref);
     };
     R.sunset = function (scope, name) {
-        const target = superglobals.has(name) ? globalScope : scope;
-        target.delete(name);
+        unsetName(superglobals.has(name) ? globalScope : scope, name);
     };
     R.stref = function (fnObj, name, initFn) {
         if (!fnObj.statics) fnObj.statics = new Map();
         let cell = fnObj.statics.get(name);
         if (cell === undefined) {
             const val = initFn ? share(deref(initFn())) : null;
-            cell = { __php: 5, v: val };
+            cell = { __php: 5, v: val, n: 1 };
             fnObj.statics.set(name, cell);
         }
         return cell;
@@ -339,6 +390,10 @@ var __zipp_php = (function () {
     const funcs = new Map();       // canonical lowercase fqn -> PhpFunc/builtin
     const consts = new Map();      // fqn (case-sensitive in PHP 8) -> value
     const includedFiles = new Set();
+    // Lower-case names that some function or method with a by-reference parameter has.
+    const refNames = Object.create(null);
+    rt.refNames = refNames;
+    R.refNames = refNames;
     rt.funcs = funcs;
     rt.consts = consts;
     rt.includedFiles = includedFiles;
@@ -372,29 +427,44 @@ var __zipp_php = (function () {
         return true;
     }
 
+    // Returns null (not numeric) or { isInt, iv, fv, oflow }. `oflow` is the sign of an
+    // integer string that is outside int64 (`iv` is then saturated), otherwise 0.
     function parseNumericString(s) {
-        // Returns { kind: 0 (not numeric), 1 (int, val: bigint), 2 (float, val: number) }
         let i = 0, n = s.length;
+        if (n === 0) return null;
+        // Only whitespace, a sign, '.' or a digit can start a numeric string.
+        const c0 = s.charCodeAt(0);
+        if (c0 > 57 || (c0 < 48 && c0 !== 45 && c0 !== 43 && c0 !== 46 && c0 !== 32 && (c0 < 9 || c0 > 13))) return null;
         while (i < n && (s.charCodeAt(i) === 32 || s.charCodeAt(i) === 9 || s.charCodeAt(i) === 10 || s.charCodeAt(i) === 13 || s.charCodeAt(i) === 11 || s.charCodeAt(i) === 12)) i++;
         let j = n;
         while (j > i && (s.charCodeAt(j - 1) === 32 || s.charCodeAt(j - 1) === 9 || s.charCodeAt(j - 1) === 10 || s.charCodeAt(j - 1) === 13 || s.charCodeAt(j - 1) === 11 || s.charCodeAt(j - 1) === 12)) j--;
         if (i === j) return null;
         const t = s.slice(i, j);
-        if (/^[+-]?\d+$/.test(t)) {
-            try {
-                const bi = BigInt(t);
-                if (bi >= I64_MIN && bi <= I64_MAX) return { isInt: true, iv: bi, fv: Number(bi) };
-                return { isInt: false, iv: 0n, fv: Number(t) };
-            } catch (_) {
-                return { isInt: false, iv: 0n, fv: Number(t) };
-            }
-        }
-        if (/^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?$/.test(t)) {
-            return { isInt: false, iv: 0n, fv: Number(t) };
-        }
+        if (/^[+-]?\d+$/.test(t)) return intToken(t);
+        if (/^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?$/.test(t)) return floatToken(t);
         return null;
     }
     rt.parseNumericString = parseNumericString;
+
+    // Digits with an optional sign: an int64, or a float when out of range.
+    function intToken(t) {
+        if (t.length <= 15) {
+            const f = Number(t);
+            return { isInt: true, iv: BigInt(f), fv: f, oflow: 0 };
+        }
+        const bi = BigInt(t);
+        if (bi >= I64_MIN && bi <= I64_MAX) return { isInt: true, iv: bi, fv: Number(bi), oflow: 0 };
+        return { isInt: false, iv: bi < 0n ? I64_MIN : I64_MAX, fv: Number(t), oflow: bi < 0n ? -1 : 1 };
+    }
+    // PHP converts a float string to int by saturating, unlike a float value, which wraps.
+    function floatToken(t) {
+        const f = Number(t);
+        let iv;
+        if (f >= 9223372036854775808) iv = I64_MAX;
+        else if (f < -9223372036854775808) iv = I64_MIN;
+        else iv = floatToInt64(f);
+        return { isInt: false, iv: iv, fv: f, oflow: 0 };
+    }
 
     function parseLeadingNumeric(s) {
         // Used for `(int)` / `(float)` casts on strings (leading whitespace + sign + digits).
@@ -402,17 +472,12 @@ var __zipp_php = (function () {
         while (i < n && (s.charCodeAt(i) === 32 || s.charCodeAt(i) === 9 || s.charCodeAt(i) === 10 || s.charCodeAt(i) === 13 || s.charCodeAt(i) === 11 || s.charCodeAt(i) === 12)) i++;
         const rest = s.slice(i);
         const mf = /^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?/.exec(rest);
-        if (!mf) return { isInt: true, iv: 0n, fv: 0.0 };
+        if (!mf) return { isInt: true, iv: 0n, fv: 0.0, oflow: 0 };
         const tok = mf[0];
-        if (!tok.includes(".") && !tok.includes("e") && !tok.includes("E")) {
-            try {
-                const bi = BigInt(tok);
-                if (bi >= I64_MIN && bi <= I64_MAX) return { isInt: true, iv: bi, fv: Number(bi) };
-            } catch (_) {}
-        }
-        const fv = Number(tok);
-        return { isInt: false, iv: floatToInt64(fv), fv: fv };
+        if (!tok.includes(".") && !tok.includes("e") && !tok.includes("E")) return intToken(tok);
+        return floatToken(tok);
     }
+    rt.parseLeadingNumeric = parseLeadingNumeric;
 
     function floatToInt64(f) {
         if (!Number.isFinite(f)) return 0n;
@@ -432,10 +497,7 @@ var __zipp_php = (function () {
         if (typeof v === "number") return floatToInt64(v);
         if (v === true) return 1n;
         if (v === false || v === null || v === undefined) return 0n;
-        if (typeof v === "string") {
-            const p = parseLeadingNumeric(v);
-            return p.isInt ? p.iv : floatToInt64(p.fv);
-        }
+        if (typeof v === "string") return parseLeadingNumeric(v).iv;
         if (typeof v === "object") {
             if (v.__php === 1) return v.m.size > 0 ? 1n : 0n;
             if (v.__php === 4) return BigInt(v.id || 1);
@@ -458,17 +520,100 @@ var __zipp_php = (function () {
         return 0.0;
     }
 
-    function formatFloat(n) {
-        if (Number.isNaN(n)) return "NAN";
+    // ---- Float to text ----
+    // `[digits, decpt]` of a positive finite float: value = 0.digits * 10^decpt, trailing zeros removed.
+    function floatDigits(exp) {
+        const e = exp.indexOf("e");
+        let d = exp.charAt(0) + exp.slice(2, e);
+        let n = d.length;
+        while (n > 1 && d.charCodeAt(n - 1) === 48) n--;
+        if (n < d.length) d = d.slice(0, n);
+        return [d, Number(exp.slice(e + 1)) + 1];
+    }
+    // `x.toExponential(p - 1)` rounds an exact tie up; PHP rounds it to even.
+    function expHalfEven(x, p) {
+        const s = x.toExponential(p - 1);
+        const e = s.indexOf("e");
+        const last = s.charCodeAt(e - 1);
+        if ((last & 1) === 0) return s;
+        const k = p - 1 - Number(s.slice(e + 1));
+        return isTie(x, k) ? s.slice(0, e - 1) + String.fromCharCode(last - 1) + s.slice(e) : s;
+    }
+    // Is `x` (positive) exactly half way between two decimals with `k` digits after the point?
+    // x * 10^k = j + 1/2 needs x to be an odd multiple of 2^-(k+1).
+    function isTie(x, k) {
+        if (k >= 0) {
+            if (k > 1000) return false;
+            const y = x * Math.pow(2, k + 1);
+            return y < 9007199254740992 && y % 2 === 1;
+        }
+        const u = 10n ** BigInt(-k);
+        return Number.isInteger(x) && BigInt(x) % u === u / 2n;
+    }
+    // The layout of C's %G: an exponent below -4 or from `prec` digits on, otherwise plain.
+    function layoutG(neg, d, decpt, prec, expChar) {
+        const sign = neg ? "-" : "";
+        if (decpt < -3 || decpt > prec) {
+            const e = decpt - 1;
+            return sign + d.charAt(0) + "." + (d.length > 1 ? d.slice(1) : "0") + expChar + (e < 0 ? "-" : "+") + Math.abs(e);
+        }
+        if (decpt <= 0) return sign + "0." + "0".repeat(-decpt) + d;
+        if (d.length <= decpt) return sign + d + "0".repeat(decpt - d.length);
+        return sign + d.slice(0, decpt) + "." + d.slice(decpt);
+    }
+    // %.{prec}G as used by echo, string conversion and sprintf("%G").
+    function formatFloatG(n, prec, expChar) {
+        if (n !== n) return "NAN";
         if (n === Infinity) return "INF";
         if (n === -Infinity) return "-INF";
-        if (Object.is(n, -0)) return "-0";
-        if (n === 0) return "0";
-        // Match PHP's default precision=14 formatting closely
-        const s = Number(n.toPrecision(14)).toString();
-        return s.replace(/e([+-])(\d)$/, "E$10$2").replace("e", "E");
+        if (n === 0) return Object.is(n, -0) ? "-0" : "0";
+        const a = Math.abs(n);
+        const fd = floatDigits(expHalfEven(a, prec));
+        return layoutG(n < 0, fd[0], fd[1], prec, expChar);
+    }
+    // echo, print, string casts and interpolation (`precision = 14`).
+    function formatFloat(n) {
+        if (n < 100000000000000 && n > -100000000000000) {
+            const s = String(n);
+            // At most 14 significant digits and no exponent: the shortest form is the answer.
+            if (s.length <= 15 && (n >= 0.0001 || n <= -0.0001)) return s;
+        }
+        return formatFloatG(n, 14, "E");
+    }
+    // var_dump, var_export, serialize and json_encode (`serialize_precision = -1`):
+    // the shortest text that reads back as the same float.
+    function formatFloatRepr(n, expChar) {
+        if (n !== n) return "NAN";
+        if (n === Infinity) return "INF";
+        if (n === -Infinity) return "-INF";
+        if (n === 0) return Object.is(n, -0) ? "-0" : "0";
+        const a = Math.abs(n);
+        if (a >= 0.0001 && a < 100000000000000000) return String(n);
+        const fd = floatDigits(a.toExponential());
+        return layoutG(n < 0, fd[0], fd[1], 17, expChar || "E");
     }
     rt.formatFloat = formatFloat;
+    rt.formatFloatG = formatFloatG;
+    rt.formatFloatRepr = formatFloatRepr;
+    rt.expHalfEven = expHalfEven;
+    // `x.toFixed(d)` with exact ties rounded to even and all digits of large values (C's %.{d}f).
+    // The sign is kept, also for -0.
+    rt.fixedHalfEven = function (x, d) {
+        const neg = x < 0 || Object.is(x, -0);
+        const a = Math.abs(x);
+        let s;
+        if (a >= 1e21) {
+            s = BigInt(a).toString();
+            if (d > 0) s += "." + "0".repeat(d);
+        } else {
+            const dd = d > 100 ? 100 : d;
+            s = a.toFixed(dd);
+            const last = s.charCodeAt(s.length - 1);
+            if ((last & 1) === 1 && isTie(a, dd)) s = s.slice(0, -1) + String.fromCharCode(last - 1);
+            if (d > dd) s += "0".repeat(d - dd);
+        }
+        return neg ? "-" + s : s;
+    };
 
     function toStr(v) {
         v = deref(v);
@@ -498,20 +643,47 @@ var __zipp_php = (function () {
         return String(v);
     }
 
-    function toNumOperand(v) {
-        v = deref(v);
-        if (typeof v === "bigint") return v;
-        if (typeof v === "number") return v;
-        if (v === true) return 1n;
-        if (v === false || v === null || v === undefined) return 0n;
+    // An arithmetic operand as int (bigint) or float (number); undefined when PHP rejects the type.
+    function numOperand(v) {
+        if (typeof v === "bigint" || typeof v === "number") return v;
         if (typeof v === "string") {
             const p = parseNumericString(v);
             if (p !== null) return p.isInt ? p.iv : p.fv;
+            if (!/^[ \t\n\r\v\f]*[+-]?(\d|\.\d)/.test(v)) return undefined;
             const lead = parseLeadingNumeric(v);
-            if (/^\s*[+-]?(\d|\.\d)/.test(v)) return lead.isInt ? lead.iv : lead.fv;
-            rt.throwError("TypeError", "Unsupported operand types: string");
+            return lead.isInt ? lead.iv : lead.fv;
         }
-        rt.throwError("TypeError", "Unsupported operand types");
+        if (v === null || v === undefined || v === false) return 0n;
+        return v === true ? 1n : undefined;
+    }
+    // An operand of `%`, `|`, `&`, `^`, `<<`, `>>` as int; undefined when PHP rejects the type.
+    function intOperand(v) {
+        if (typeof v === "bigint") return v;
+        if (typeof v === "string") {
+            const p = parseNumericString(v);
+            if (p !== null) return p.iv;
+            return /^[ \t\n\r\v\f]*[+-]?(\d|\.\d)/.test(v) ? parseLeadingNumeric(v).iv : undefined;
+        }
+        const n = numOperand(v);
+        return typeof n === "number" ? floatToInt64(n) : n;
+    }
+    function operandType(v) {
+        if (v === null || v === undefined) return "null";
+        switch (typeof v) {
+            case "bigint": return "int";
+            case "number": return "float";
+            case "string": return "string";
+            case "boolean": return "bool";
+        }
+        if (v.__php === 1) return "array";
+        if (v.__php === 2) return v.cls.name;
+        return v.__php === 4 ? "resource" : "Closure";
+    }
+    // The type name in messages about one value: like `operandType`, but true and false by value.
+    function valueName(v) { return typeof v === "boolean" ? String(v) : operandType(v); }
+    rt.valueName = valueName;
+    function operandError(op, a, b) {
+        rt.throwError("TypeError", "Unsupported operand types: " + operandType(a) + " " + op + " " + operandType(b));
     }
 
     function clampInt64OrFloat(bi) {
@@ -519,6 +691,7 @@ var __zipp_php = (function () {
         return Number(bi);
     }
     rt.clampInt64OrFloat = clampInt64OrFloat;
+    rt.numOperand = numOperand;
 
     // ---- Arithmetic ----
     R.add = function (a, b) {
@@ -535,25 +708,42 @@ var __zipp_php = (function () {
             }
             return out;
         }
-        const na = toNumOperand(a), nb = toNumOperand(b);
-        if (typeof na === "bigint" && typeof nb === "bigint") return clampInt64OrFloat(na + nb);
+        const na = numOperand(a), nb = numOperand(b);
+        if (na === undefined || nb === undefined) operandError("+", a, b);
+        if (typeof na === "bigint" && typeof nb === "bigint") return addInt(na, nb);
         return Number(na) + Number(nb);
     };
+    // On overflow the result is the float operation on the operands, not the rounded exact result.
+    function addInt(a, b) {
+        const r = a + b;
+        return r >= I64_MIN && r <= I64_MAX ? r : Number(a) + Number(b);
+    }
+    function mulInt(a, b) {
+        const r = a * b;
+        return r >= I64_MIN && r <= I64_MAX ? r : Number(a) * Number(b);
+    }
     R.sub = function (a, b) {
-        const na = toNumOperand(a), nb = toNumOperand(b);
-        if (typeof na === "bigint" && typeof nb === "bigint") return clampInt64OrFloat(na - nb);
+        a = deref(a); b = deref(b);
+        const na = numOperand(a), nb = numOperand(b);
+        if (na === undefined || nb === undefined) operandError("-", a, b);
+        if (typeof na === "bigint" && typeof nb === "bigint") {
+            const r = na - nb;
+            return r >= I64_MIN && r <= I64_MAX ? r : Number(na) - Number(nb);
+        }
         return Number(na) - Number(nb);
     };
     R.mul = function (a, b) {
-        const na = toNumOperand(a), nb = toNumOperand(b);
-        if (typeof na === "bigint" && typeof nb === "bigint") return clampInt64OrFloat(na * nb);
+        a = deref(a); b = deref(b);
+        const na = numOperand(a), nb = numOperand(b);
+        if (na === undefined || nb === undefined) operandError("*", a, b);
+        if (typeof na === "bigint" && typeof nb === "bigint") return mulInt(na, nb);
         return Number(na) * Number(nb);
     };
     R.div = function (a, b) {
-        const na = toNumOperand(a), nb = toNumOperand(b);
-        if ((typeof nb === "bigint" && nb === 0n) || (typeof nb === "number" && nb === 0)) {
-            rt.throwError("DivisionByZeroError", "Division by zero");
-        }
+        a = deref(a); b = deref(b);
+        const na = numOperand(a), nb = numOperand(b);
+        if (na === undefined || nb === undefined) operandError("/", a, b);
+        if (nb === 0n || nb === 0) rt.throwError("DivisionByZeroError", "Division by zero");
         if (typeof na === "bigint" && typeof nb === "bigint") {
             if (na === I64_MIN && nb === -1n) return Number(na) / -1.0;
             if (na % nb === 0n) return na / nb;
@@ -562,32 +752,48 @@ var __zipp_php = (function () {
         return Number(na) / Number(nb);
     };
     R.mod = function (a, b) {
-        const ia = toInt(a), ib = toInt(b);
+        a = deref(a); b = deref(b);
+        const ia = intOperand(a), ib = intOperand(b);
+        if (ia === undefined || ib === undefined) operandError("%", a, b);
         if (ib === 0n) rt.throwError("DivisionByZeroError", "Modulo by zero");
-        if (ia === I64_MIN && ib === -1n) return 0n;
-        return ia % ib;
+        return ib === -1n ? 0n : ia % ib;
     };
     R.pow = function (a, b) {
-        const na = toNumOperand(a), nb = toNumOperand(b);
-        if (typeof na === "bigint" && typeof nb === "bigint" && nb >= 0n) {
-            if (nb === 0n) return 1n;
-            if (na === 0n) return 0n;
-            if (na === 1n) return 1n;
-            if (na === -1n) return (nb & 1n) === 0n ? 1n : -1n;
-            if (nb <= 63n) {
-                const r = na ** nb;
-                if (r >= I64_MIN && r <= I64_MAX) return r;
-            }
-            return Math.pow(Number(na), Number(nb));
-        }
+        a = deref(a); b = deref(b);
+        const na = numOperand(a), nb = numOperand(b);
+        if (na === undefined || nb === undefined) operandError("**", a, b);
+        if (typeof na === "bigint" && typeof nb === "bigint" && nb >= 0n) return powInt(na, nb);
         return Math.pow(Number(na), Number(nb));
     };
+    // Repeated squaring like PHP's, including where it changes to floats on overflow.
+    function powInt(base, i) {
+        if (i === 0n) return 1n;
+        if (base === 0n) return 0n;
+        let acc = 1n;
+        while (i >= 1n) {
+            if ((i & 1n) === 1n) {
+                i -= 1n;
+                const r = mulInt(acc, base);
+                if (typeof r === "number") return r * Math.pow(Number(base), Number(i));
+                acc = r;
+            } else {
+                i >>= 1n;
+                const r = mulInt(base, base);
+                if (typeof r === "number") return Number(acc) * Math.pow(r, Number(i));
+                base = r;
+            }
+        }
+        return acc;
+    }
+    rt.addInt = addInt;
+    rt.mulInt = mulInt;
     R.concat = function (a, b) { return toStr(a) + toStr(b); };
-    R.uplus = function (a) { return toNumOperand(a); };
+    // PHP compiles unary plus and minus to a multiplication by 1 or -1.
+    R.uplus = function (a) { return R.mul(a, 1n); };
     R.uneg = function (a) {
-        const na = toNumOperand(a);
-        if (typeof na === "bigint") return clampInt64OrFloat(-na);
-        return -na;
+        a = deref(a);
+        if (typeof a === "number") return -a;
+        return R.mul(a, -1n);
     };
 
     // ---- Bitwise (64-bit int, or byte-wise on two strings) ----
@@ -598,40 +804,53 @@ var __zipp_php = (function () {
             const x = a.charCodeAt(i), y = b.charCodeAt(i);
             out += String.fromCharCode(op === 0 ? (x & y) : op === 1 ? (x | y) : (x ^ y));
         }
-        return out;
+        // `|` keeps the tail of the longer string; `&` and `^` stop at the shorter one.
+        return op === 1 ? out + (a.length > n ? a : b).slice(n) : out;
     }
     R.band = function (a, b) {
         a = deref(a); b = deref(b);
         if (typeof a === "string" && typeof b === "string") return strBitOp(a, b, 0);
-        return BigInt.asIntN(64, toInt(a) & toInt(b));
+        const ia = intOperand(a), ib = intOperand(b);
+        if (ia === undefined || ib === undefined) operandError("&", a, b);
+        return ia & ib;
     };
     R.bor = function (a, b) {
         a = deref(a); b = deref(b);
         if (typeof a === "string" && typeof b === "string") return strBitOp(a, b, 1);
-        return BigInt.asIntN(64, toInt(a) | toInt(b));
+        const ia = intOperand(a), ib = intOperand(b);
+        if (ia === undefined || ib === undefined) operandError("|", a, b);
+        return ia | ib;
     };
     R.bxor = function (a, b) {
         a = deref(a); b = deref(b);
         if (typeof a === "string" && typeof b === "string") return strBitOp(a, b, 2);
-        return BigInt.asIntN(64, toInt(a) ^ toInt(b));
+        const ia = intOperand(a), ib = intOperand(b);
+        if (ia === undefined || ib === undefined) operandError("^", a, b);
+        return ia ^ ib;
     };
     R.bnot = function (a) {
         a = deref(a);
+        if (typeof a === "bigint") return ~a;
+        if (typeof a === "number") return ~floatToInt64(a);
         if (typeof a === "string") {
             let out = "";
             for (let i = 0; i < a.length; i++) out += String.fromCharCode((~a.charCodeAt(i)) & 0xFF);
             return out;
         }
-        return BigInt.asIntN(64, ~toInt(a));
+        rt.throwError("TypeError", "Cannot perform bitwise not on " + valueName(a));
     };
     R.shl = function (a, b) {
-        const ia = toInt(a), ib = toInt(b);
+        a = deref(a); b = deref(b);
+        const ia = intOperand(a), ib = intOperand(b);
+        if (ia === undefined || ib === undefined) operandError("<<", a, b);
         if (ib < 0n) rt.throwError("ArithmeticError", "Bit shift by negative number");
         if (ib >= 64n) return 0n;
         return BigInt.asIntN(64, (ia & U64_MASK) << ib);
     };
     R.shr = function (a, b) {
-        const ia = toInt(a), ib = toInt(b);
+        a = deref(a); b = deref(b);
+        const ia = intOperand(a), ib = intOperand(b);
+        if (ia === undefined || ib === undefined) operandError(">>", a, b);
         if (ib < 0n) rt.throwError("ArithmeticError", "Bit shift by negative number");
         if (ib >= 64n) return ia < 0n ? -1n : 0n;
         return BigInt.asIntN(64, ia >> ib);
@@ -667,18 +886,21 @@ var __zipp_php = (function () {
             }
             return chars.join("");
         }
-        return v;
+        rt.throwError("TypeError", "Cannot increment " + valueName(v));
     };
     R.dec = function (v) {
         v = deref(v);
         if (typeof v === "bigint") return clampInt64OrFloat(v - 1n);
         if (typeof v === "number") return v - 1.0;
-        if (v === null || v === undefined || typeof v === "boolean") return v;
+        if (v === null || v === undefined) return null;
+        if (typeof v === "boolean") return v;
         if (typeof v === "string") {
+            if (v === "") return -1n;
             const p = parseNumericString(v);
             if (p !== null) return p.isInt ? clampInt64OrFloat(p.iv - 1n) : p.fv - 1.0;
+            return v;
         }
-        return v;
+        rt.throwError("TypeError", "Cannot decrement " + valueName(v));
     };
 
     // ---- PHP 8.x Comparisons (==, ===, <=>, <, <=, >, >=) ----
@@ -699,53 +921,69 @@ var __zipp_php = (function () {
     }
 
     function cmpNum(a, b) {
-        // Exact comparison between bigint and bigint/number
         if (typeof a === "bigint" && typeof b === "bigint") {
             return a < b ? -1n : a > b ? 1n : 0n;
         }
-        if (typeof a === "number" && typeof b === "number") {
-            if (Number.isNaN(a) || Number.isNaN(b)) return NaN;
-            return a < b ? -1n : a > b ? 1n : 0n;
-        }
-        if (typeof a === "bigint") {
-            if (Number.isNaN(b)) return NaN;
-            if (!Number.isFinite(b)) return b > 0 ? -1n : 1n;
-            const t = Math.trunc(b);
-            if (t === b && t >= -9223372036854775808 && t < 9223372036854775808) {
-                const bb = BigInt(t);
-                return a < bb ? -1n : a > bb ? 1n : 0n;
-            }
-            const fa = Number(a);
-            return fa < b ? -1n : fa > b ? 1n : 0n;
-        }
-        const r = cmpNum(b, a);
-        return Number.isNaN(r) ? NaN : -r;
+        // PHP converts the int of a mixed pair to float before it compares.
+        if (typeof a === "bigint") a = Number(a);
+        else if (typeof b === "bigint") b = Number(b);
+        if (a !== a || b !== b) return NaN;
+        return a < b ? -1n : a > b ? 1n : 0n;
     }
+    // Two numeric strings. Integers beyond int64 on the same side compare as text when
+    // their floats are equal, so different ids do not become equal.
+    function cmpNumericStrings(a, pa, b, pb) {
+        if (pa.isInt && pb.isInt) return pa.iv < pb.iv ? -1n : pa.iv > pb.iv ? 1n : 0n;
+        if (pa.oflow !== 0 && pa.oflow === pb.oflow && pa.fv === pb.fv) return cmpText(a, b);
+        if (pa.isInt) {
+            if (pb.oflow !== 0) return pb.oflow > 0 ? -1n : 1n;
+        } else if (pb.isInt) {
+            if (pa.oflow !== 0) return pa.oflow > 0 ? 1n : -1n;
+        } else if (pa.fv === pb.fv && !Number.isFinite(pa.fv)) return cmpText(a, b);
+        return cmpNum(pa.fv, pb.fv);
+    }
+    function cmpText(a, b) { return a < b ? -1n : a > b ? 1n : 0n; }
 
+    // NaN stands for "no order": every operator is false and `<=>` gives 1.
+    // The order of two objects by the state they keep beside their properties: dates by their time,
+    // array objects by their elements. undefined when that does not decide it.
+    function cmpSlots(a, b) {
+        if (a.__ts !== undefined && b.__ts !== undefined) {
+            const x = a.__ts === b.__ts ? a.__us || 0 : a.__ts, y = a.__ts === b.__ts ? b.__us || 0 : b.__ts;
+            return x < y ? -1n : x > y ? 1n : 0n;
+        }
+        if (a.__arr !== undefined && b.__arr !== undefined && a.cls === b.cls) {
+            const c = phpCmp(a.__arr, b.__arr);
+            return c === 0n ? undefined : c;
+        }
+        return undefined;
+    }
+    function isEnumCase(v) { return v !== null && typeof v === "object" && v.__php === 2 && v.cls.kind === "enum"; }
     function phpCmp(a, b) {
         a = deref(a); b = deref(b);
         // Same scalar type fast paths
         if (typeof a === "bigint" && typeof b === "bigint") return a < b ? -1n : a > b ? 1n : 0n;
         if (typeof a === "number" && typeof b === "number") return cmpNum(a, b);
         if (typeof a === "string" && typeof b === "string") {
-            const pa = parseNumericString(a), pb = parseNumericString(b);
-            if (pa !== null && pb !== null) {
-                return cmpNum(pa.isInt ? pa.iv : pa.fv, pb.isInt ? pb.iv : pb.fv);
+            const pa = parseNumericString(a);
+            if (pa !== null) {
+                const pb = parseNumericString(b);
+                if (pb !== null) return cmpNumericStrings(a, pa, b, pb);
             }
             return a < b ? -1n : a > b ? 1n : 0n;
         }
         // Null or bool vs anything (except two arrays/objects handled below)
         if (typeof a === "boolean" || typeof b === "boolean") {
+            if (isEnumCase(a) || isEnumCase(b)) return NaN;
             const ba = truthy(a) ? 1n : 0n, bb = truthy(b) ? 1n : 0n;
             return ba < bb ? -1n : ba > bb ? 1n : 0n;
         }
         if (a === null || b === null) {
             if (a === null && b === null) return 0n;
             if (a === null) {
-                if (typeof b === "string") return "" < b ? -1n : "" > b ? 1n : 0n;
-                if (b && b.__php === 1) return b.m.size === 0 ? 0n : -1n;
-                if (b && b.__php === 2) return -1n;
-                return cmpNum(0n, toNumOperand(b));
+                if (typeof b === "string") return b === "" ? 0n : -1n;
+                // Every other type compares with null as a bool.
+                return truthy(b) ? -1n : 0n;
             }
             const r = phpCmp(b, a);
             return Number.isNaN(r) ? NaN : -r;
@@ -757,6 +995,7 @@ var __zipp_php = (function () {
         if (aIsNum && typeof b === "string") {
             const pb = parseNumericString(b);
             if (pb !== null) return cmpNum(a, pb.isInt ? pb.iv : pb.fv);
+            if (a !== a) return NaN;
             // PHP 8.0+: number vs non-numeric string compares as string!
             const sa = toStr(a);
             return sa < b ? -1n : sa > b ? 1n : 0n;
@@ -764,6 +1003,7 @@ var __zipp_php = (function () {
         if (typeof a === "string" && bIsNum) {
             const pa = parseNumericString(a);
             if (pa !== null) return cmpNum(pa.isInt ? pa.iv : pa.fv, b);
+            if (b !== b) return NaN;
             const sb = toStr(b);
             return a < sb ? -1n : a > sb ? 1n : 0n;
         }
@@ -780,22 +1020,41 @@ var __zipp_php = (function () {
         // Objects of same class: compare properties
         if (a && a.__php === 2 && b && b.__php === 2) {
             if (a === b) return 0n;
-            if (a.cls !== b.cls) return 1n;
+            const slots = cmpSlots(a, b);
+            if (slots !== undefined) return slots;
+            // Objects of different classes and enum cases have no order: only `<=>` gives 1.
+            if (a.cls !== b.cls || a.cls.kind === "enum") return NaN;
             const ka = Object.keys(a.props), kb = Object.keys(b.props);
             if (ka.length !== kb.length) return ka.length < kb.length ? -1n : 1n;
             for (let i = 0; i < ka.length; i++) {
                 const k = ka[i];
-                if (b.props[k] === undefined) return 1n;
+                if (b.props[k] === undefined) return NaN;
                 const c = phpCmp(a.props[k], b.props[k]);
                 if (c !== 0n) return c;
             }
             return 0n;
         }
-        if (a && a.__php === 1) return 1n;
-        if (b && b.__php === 1) return -1n;
-        if (a && a.__php === 2) return 1n;
-        if (b && b.__php === 2) return -1n;
-        return 0n;
+        if (isEnumCase(a) || isEnumCase(b)) return NaN;
+        // An object against a scalar: a string uses __toString(), a number compares with 1.
+        if (b && (b.__php === 2 || b.__php === 3) && !(a && a.__php)) {
+            const r = phpCmp(b, a);
+            return Number.isNaN(r) ? NaN : -r;
+        }
+        if (a && (a.__php === 2 || a.__php === 3) && !(b && b.__php)) {
+            if (typeof b !== "string") return cmpNum(1n, b);
+            if (a.__php === 2 && rt.findMethod(a.cls, "__tostring")) return phpCmp(toStr(a), b);
+            return 1n;
+        }
+        const ta = a ? a.__php : 0, tb = b ? b.__php : 0;
+        // A resource compares by its number, with the number a string starts with.
+        if (ta === 4 && tb !== 2 && tb !== 3) return tb === 1 ? -1n : phpCmp(toInt(a), typeof b === "string" ? toFloat(b) : b);
+        if (tb === 4 && ta !== 2 && ta !== 3) return ta === 1 ? 1n : phpCmp(typeof a === "string" ? toFloat(a) : a, toInt(b));
+        if (ta === 2 || ta === 3) {
+            if (a === b) return 0n;
+            return (tb === 2 || tb === 3) ? NaN : 1n;
+        }
+        if (tb === 2 || tb === 3) return -1n;
+        return ta === 1 ? 1n : -1n;
     }
 
     function looseEq(a, b) {
@@ -804,7 +1063,9 @@ var __zipp_php = (function () {
             return !(typeof a === "number" && Number.isNaN(a));
         }
         if (a && a.__php === 2 && b && b.__php === 2) {
-            if (a.cls !== b.cls) return false;
+            const slots = cmpSlots(a, b);
+            if (slots !== undefined) return slots === 0n;
+            if (a.cls !== b.cls || a.cls.kind === "enum") return false;
             const ka = Object.keys(a.props), kb = Object.keys(b.props);
             if (ka.length !== kb.length) return false;
             for (let i = 0; i < ka.length; i++) {

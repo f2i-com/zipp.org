@@ -189,11 +189,17 @@
 
     rt.registerLazyClass([
         "datetime", "datetimeimmutable", "datetimeinterface", "datetimezone",
-        "dateinterval", "dateexception", "datemalformedstringexception", "dateinvalidtimezoneexception"
+        "dateerror", "dateobjecterror", "daterangeerror", "dateexception", "dateinvalidoperationexception",
+        "dateinvalidtimezoneexception", "datemalformedintervalstringexception", "datemalformedperiodstringexception",
+        "datemalformedstringexception"
     ], function () {
+        defExc("DateError", "Error");
+        defExc("DateObjectError", "DateError");
+        defExc("DateRangeError", "DateError");
         defExc("DateException", "Exception");
-        defExc("DateMalformedStringException", "DateException");
-        defExc("DateInvalidTimeZoneException", "DateException");
+        for (const what of ["InvalidOperation", "InvalidTimeZone", "MalformedIntervalString", "MalformedPeriodString", "MalformedString"]) {
+            defExc("Date" + what + "Exception", "DateException");
+        }
         R.defInterface({ name: "DateTimeInterface", kind: "interface" });
         if (typeof rt._makeDateTimeClass === "function") {
             rt._makeDateTimeClass("DateTime", false);
@@ -300,6 +306,16 @@
                 copy.__tzName = tzName;
                 return copy;
             }
+            const zoneOf = function (dt) { return dt.__tz && dt.__tz.__name ? dt.__tz.__name : dt.__tzName || "UTC"; };
+            // `self` on another day at the same time of day.
+            const withDate = function (self, y, m, d) {
+                const tzName = zoneOf(self), w = rt._toWall(self.__ts, tzName);
+                w[0] = y; w[1] = m; w[2] = d;
+                const ts = rt._toStamp(w, tzName, self.__ts);
+                if (isImm) return cloneDt(self, ts, self.__us || 0, self.__tz || null, tzName);
+                self.__ts = ts;
+                return self;
+            };
             c.methods.set("settimestamp", {
                 name: "setTimestamp", vis: 0, owner: c,
                 builtin: function (ts) {
@@ -307,6 +323,30 @@
                     if (isImm) return cloneDt(this, t, 0, this.__tz || null, this.__tzName || "UTC");
                     this.__ts = t; this.__us = 0;
                     return this;
+                }
+            });
+            c.methods.set("getmicrosecond", {
+                name: "getMicrosecond", vis: 0, owner: c, builtin: function () { return BigInt(this.__us || 0); }
+            });
+            c.methods.set("setmicrosecond", {
+                name: "setMicrosecond", vis: 0, owner: c,
+                builtin: function (us) {
+                    const n = Number(rt.toInt(us));
+                    if (n < 0 || n > 999999) rt.throwError("DateRangeError", c.name + "::setMicrosecond(): Argument #1 ($microsecond) must be between 0 and 999999, " + n + " given");
+                    if (isImm) return cloneDt(this, this.__ts, n, this.__tz || null, zoneOf(this));
+                    this.__us = n;
+                    return this;
+                }
+            });
+            c.methods.set("createfromtimestamp", {
+                name: "createFromTimestamp", vis: 0, isStatic: true, owner: c,
+                builtin: function (at) {
+                    at = Number(rt.deref(at));
+                    const obj = rt.allocInstance(c);
+                    obj.__ts = Math.floor(at);
+                    obj.__us = Math.round((at - obj.__ts) * 1000000);
+                    obj.__tzName = "+00:00";
+                    return obj;
                 }
             });
             c.methods.set("settimezone", {
@@ -336,28 +376,25 @@
             c.methods.set("setdate", {
                 name: "setDate", vis: 0, owner: c,
                 builtin: function (y, m, d) {
-                    const tzName = (this.__tz && this.__tz.__name) ? this.__tz.__name : (this.__tzName || "UTC");
-                    const off = rt._resolveTzOffsetSec(tzName, this.__ts);
-                    const cur = new Date((this.__ts + off) * 1000);
-                    const wall = Math.floor(Date.UTC(Number(rt.toInt(y)), Number(rt.toInt(m)) - 1, Number(rt.toInt(d)), cur.getUTCHours(), cur.getUTCMinutes(), cur.getUTCSeconds()) / 1000);
-                    const newOff = rt._resolveTzOffsetSec(tzName, wall - off);
-                    const ts = wall - newOff;
-                    if (isImm) return cloneDt(this, ts, this.__us || 0, this.__tz || null, tzName);
-                    this.__ts = ts;
-                    return this;
+                    return withDate(this, Number(rt.toInt(y)), Number(rt.toInt(m)), Number(rt.toInt(d)));
+                }
+            });
+            c.methods.set("setisodate", {
+                name: "setISODate", vis: 0, owner: c,
+                builtin: function (year, week, day) {
+                    const y = Number(rt.toInt(year));
+                    return withDate(this, y, 1, rt._isoDate(y, Number(rt.toInt(week)), day === undefined ? 1 : Number(rt.toInt(day))));
                 }
             });
             c.methods.set("settime", {
                 name: "setTime", vis: 0, owner: c,
                 builtin: function (h, i, s, u) {
-                    const tzName = (this.__tz && this.__tz.__name) ? this.__tz.__name : (this.__tzName || "UTC");
-                    const off = rt._resolveTzOffsetSec(tzName, this.__ts);
-                    const cur = new Date((this.__ts + off) * 1000);
-                    const secVal = s !== undefined ? Number(rt.toInt(s)) : 0;
+                    const tzName = zoneOf(this), w = rt._toWall(this.__ts, tzName);
                     const usVal = u !== undefined ? Number(rt.toInt(u)) : 0;
-                    const wall = Math.floor(Date.UTC(cur.getUTCFullYear(), cur.getUTCMonth(), cur.getUTCDate(), Number(rt.toInt(h)), Number(rt.toInt(i)), secVal) / 1000);
-                    const newOff = rt._resolveTzOffsetSec(tzName, wall - off);
-                    const ts = wall - newOff;
+                    w[3] = Number(rt.toInt(h));
+                    w[4] = Number(rt.toInt(i));
+                    w[5] = s !== undefined ? Number(rt.toInt(s)) : 0;
+                    const ts = rt._toStamp(w, tzName, this.__ts);
                     if (isImm) return cloneDt(this, ts, usVal, this.__tz || null, tzName);
                     this.__ts = ts; this.__us = usVal;
                     return this;
@@ -365,27 +402,15 @@
             });
             function applyInterval(self, interval, sign) {
                 interval = rt.deref(interval);
-                const tzName = (self.__tz && self.__tz.__name) ? self.__tz.__name : (self.__tzName || "UTC");
-                const inv = (interval && interval.props && Number(interval.props["invert"] || 0)) ? -1 : 1;
-                const mul = sign * inv;
-                const y = Number((interval && interval.props && interval.props["y"]) || 0) * mul;
-                const mo = Number((interval && interval.props && interval.props["m"]) || 0) * mul;
-                const da = Number((interval && interval.props && interval.props["d"]) || 0) * mul;
-                const hr = Number((interval && interval.props && interval.props["h"]) || 0) * mul;
-                const mi = Number((interval && interval.props && interval.props["i"]) || 0) * mul;
-                const se = Number((interval && interval.props && interval.props["s"]) || 0) * mul;
-                let ts = self.__ts;
-                if (y !== 0 || mo !== 0) {
-                    const off = rt._resolveTzOffsetSec(tzName, ts);
-                    const cur = new Date((ts + off) * 1000);
-                    const wall = Math.floor(Date.UTC(cur.getUTCFullYear() + y, cur.getUTCMonth() + mo, cur.getUTCDate() + da, cur.getUTCHours() + hr, cur.getUTCMinutes() + mi, cur.getUTCSeconds() + se) / 1000);
-                    const newOff = rt._resolveTzOffsetSec(tzName, wall - off);
-                    ts = wall - newOff;
-                } else {
-                    ts += da * 86400 + hr * 3600 + mi * 60 + se;
+                if (!interval || interval.__php !== 2 || !R.instanceOf(interval, "DateInterval")) {
+                    rt.throwError("TypeError", c.name + "::" + (sign < 0 ? "sub" : "add") + "(): Argument #1 ($interval) must be of type DateInterval, "
+                        + rt.valueName(interval) + " given");
                 }
-                if (isImm) return cloneDt(self, ts, self.__us || 0, self.__tz || null, tzName);
-                self.__ts = ts;
+                const tzName = zoneOf(self);
+                const at = rt._addInterval(self.__ts, self.__us || 0, tzName, interval, sign);
+                if (isImm) return cloneDt(self, at[0], at[1], self.__tz || null, tzName);
+                self.__ts = at[0];
+                self.__us = at[1];
                 return self;
             }
             c.methods.set("add", { name: "add", vis: 0, owner: c, builtin: function (iv) { return applyInterval(this, iv, 1); } });
@@ -394,19 +419,12 @@
                 name: "diff", vis: 0, owner: c,
                 builtin: function (target, absolute) {
                     target = rt.deref(target);
-                    const t2 = (target && target.__ts !== undefined) ? target.__ts : 0;
-                    const rawDiff = t2 - this.__ts;
-                    const inv = rawDiff < 0 && !(absolute && rt.truthy(absolute)) ? 1 : 0;
-                    let rem = Math.abs(rawDiff);
-                    const days = Math.floor(rem / 86400);
-                    const h = Math.floor((rem % 86400) / 3600);
-                    const i = Math.floor((rem % 3600) / 60);
-                    const s = rem % 60;
-                    const iv = rt.allocInstance(rt.classes.get("dateinterval"));
-                    iv.props["y"] = 0n; iv.props["m"] = 0n; iv.props["d"] = BigInt(days);
-                    iv.props["h"] = BigInt(h); iv.props["i"] = BigInt(i); iv.props["s"] = BigInt(s);
-                    iv.props["invert"] = BigInt(inv); iv.props["days"] = BigInt(days);
-                    return iv;
+                    if (!target || target.__ts === undefined) {
+                        rt.throwError("TypeError", "DateTimeInterface::diff(): Argument #1 ($targetObject) must be of type DateTimeInterface, "
+                            + rt.valueName(target) + " given");
+                    }
+                    return rt._dateDiff(this.__ts, this.__us || 0, target.__ts, target.__us || 0, zoneOf(this), zoneOf(target),
+                        absolute !== undefined && rt.truthy(absolute));
                 }
             });
             c.methods.set("createfromformat", {
@@ -454,6 +472,7 @@
 
     R.defClass({
         name: "DateTimeZone", kind: "class",
+        view: function (obj) { return rt._zoneProps(Object.assign(Object.create(null), obj.props), obj.__name || "UTC"); },
         consts: [
             { name: "AFRICA", vis: 0, val: 1n },
             { name: "AMERICA", vis: 0, val: 2n },
@@ -506,44 +525,6 @@
             },
         ]
     });
-    R.defClass({
-        name: "DateInterval", kind: "class",
-        props: [
-            { name: "y", vis: 0, hasDefault: true, defaultVal: 0n },
-            { name: "m", vis: 0, hasDefault: true, defaultVal: 0n },
-            { name: "d", vis: 0, hasDefault: true, defaultVal: 0n },
-            { name: "h", vis: 0, hasDefault: true, defaultVal: 0n },
-            { name: "i", vis: 0, hasDefault: true, defaultVal: 0n },
-            { name: "s", vis: 0, hasDefault: true, defaultVal: 0n },
-            { name: "invert", vis: 0, hasDefault: true, defaultVal: 0n },
-            { name: "days", vis: 0, hasDefault: true, defaultVal: false },
-        ],
-        methods: [
-            {
-                name: "__construct", vis: 0,
-                builtin: function (spec) {
-                    const s = rt.toStr(spec);
-                    const m = /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(s);
-                    if (m) {
-                        this.props["y"] = BigInt(m[1] || 0);
-                        this.props["m"] = BigInt(m[2] || 0);
-                        this.props["d"] = BigInt((Number(m[3] || 0) * 7) + Number(m[4] || 0));
-                        this.props["h"] = BigInt(m[5] || 0);
-                        this.props["i"] = BigInt(m[6] || 0);
-                        this.props["s"] = BigInt(m[7] || 0);
-                    }
-                }
-            },
-            {
-                name: "createFromDateString", vis: 0, isStatic: true,
-                builtin: function (str) {
-                    const obj = rt.allocInstance(rt.classes.get("dateinterval"));
-                    obj.__dateStr = rt.toStr(str);
-                    return obj;
-                }
-            }
-        ]
-    });
     });
 
     // ---- Closure::bind and Closure::fromCallable ----
@@ -554,17 +535,7 @@
             builtin: function (closure, newThis, newScope) {
                 closure = rt.deref(closure);
                 if (!closure || closure.__php !== 3) rt.throwError("TypeError", "Closure::bind(): Argument #1 ($closure) must be of type Closure");
-                newThis = rt.deref(newThis);
-                let scopeCls = closure.scopeCls;
-                if (newScope !== undefined) {
-                    const ns = rt.deref(newScope);
-                    if (ns === null) scopeCls = null;
-                    else if (typeof ns === "string" && ns.toLowerCase() === "static") scopeCls = closure.scopeCls;
-                    else scopeCls = rt.resolveClass(ns, null, null, true);
-                } else if (newThis && newThis.__php === 2) {
-                    scopeCls = newThis.cls;
-                }
-                return Object.assign({}, closure, { boundThis: newThis || null, scopeCls: scopeCls });
+                return rt.bindClosure(closure, newThis, newScope);
             }
         });
         ClosureClass.methods.set("fromcallable", {
@@ -572,7 +543,8 @@
             builtin: function (cb) {
                 cb = rt.deref(cb);
                 if (cb && cb.__php === 3) return cb;
-                if (!rt.isCallable(cb)) rt.throwError("TypeError", "Failed to create closure from callable");
+                const why = rt.notCallable(cb);
+                if (why !== null) rt.throwError("TypeError", "Failed to create closure from callable: " + why);
                 return {
                     __php: 3,
                     name: "{closure}",
@@ -659,14 +631,15 @@
             return makeRefNamedType(s.slice(1), true);
         }
         if (s.includes("|")) {
-            const parts = s.split("|").map(p => p.trim()).filter(Boolean);
+            let parts = s.split("|").map(p => p.trim()).filter(Boolean);
             const hasNull = parts.some(p => p.toLowerCase() === "null");
             const nonNull = parts.filter(p => p.toLowerCase() !== "null");
             if (parts.length === 2 && hasNull && !nonNull[0].includes("&")) {
                 return makeRefNamedType(nonNull[0], true);
             }
             const o = rt.allocInstance(RefUnionTypeClass);
-            o.__raw = s;
+            o.__raw = rt.typeText(s);
+            parts = o.__raw.split("|");
             o.__nullable = hasNull;
             o.__types = parts.map(p => {
                 if (p.startsWith("(") && p.endsWith(")")) p = p.slice(1, -1);
@@ -728,7 +701,7 @@
                     if (!p.ty) return null;
                     let defNull = false;
                     if (p.hasDefault) {
-                        const dv = typeof p.defaultFn === "function" ? p.defaultFn() : p.defaultVal;
+                        const dv = typeof p.defaultFn === "function" ? p.defaultFn.call(null, [], null, this.__ownerCls, null) : p.defaultVal;
                         if (rt.deref(dv) === null) defNull = true;
                     }
                     return parseRefType(p.ty, defNull);
@@ -1211,11 +1184,11 @@
         addC("hasConstant", function (n) { return this.__meta.consts.has(rt.toStr(n)); });
         addC("getConstant", function (n) {
             const c = this.__meta.consts.get(rt.toStr(n));
-            return c ? c.val : false;
+            return c ? rt.constVal(c, rt.toStr(n)) : false;
         });
         addC("getConstants", function () {
             const out = rt.makeArr();
-            for (const [k, v] of this.__meta.consts) rt.arrSetInPlace(out, k, v.val);
+            for (const [k, v] of this.__meta.consts) rt.arrSetInPlace(out, k, rt.constVal(v, k));
             return out;
         });
         addC("getAttributes", function (n, f) { return wrapRefAttrs(this.__meta.attrs, n, f); });
@@ -1228,23 +1201,23 @@
         addC("getDefaultProperties", function () {
             const out = rt.makeArr();
             for (const pm of this.__meta.props.values()) {
-                rt.arrSetInPlace(out, pm.name, pm.hasDefault ? pm.defaultVal : null);
+                rt.arrSetInPlace(out, pm.name, pm.hasDefault ? rt.propDefault(pm) : null);
             }
             for (const [spn, sp] of this.__meta.staticProps) {
-                rt.arrSetInPlace(out, spn, sp.ref.v);
+                rt.arrSetInPlace(out, spn, sp.init ? rt.staticCell(sp).v : null);
             }
             return out;
         });
         addC("getStaticPropertyValue", function (n, def) {
             const sp = this.__meta.staticProps.get(rt.toStr(n));
-            if (sp) return sp.ref.v;
+            if (sp) return rt.staticCell(sp).v;
             if (arguments.length >= 2) return rt.deref(def);
             rt.throwError("ReflectionException", "Static property does not exist");
         });
         addC("setStaticPropertyValue", function (n, v) {
             const sp = this.__meta.staticProps.get(rt.toStr(n));
             if (!sp) rt.throwError("ReflectionException", "Static property does not exist");
-            sp.ref.v = rt.share(rt.deref(v));
+            rt.staticCell(sp).v = rt.share(rt.deref(v));
             return null;
         });
     }
@@ -1263,9 +1236,58 @@
     R.defInterface({ name: "OuterIterator", kind: "interface", extends: ["Iterator"] });
     R.defInterface({ name: "SeekableIterator", kind: "interface", extends: ["Iterator"] });
     R.defInterface({ name: "RecursiveIterator", kind: "interface", extends: ["Iterator"] });
+    // ArrayObject and ArrayIterator show the array they hold: whole in a dump, else its elements.
+    function storageView(name) {
+        return function (obj, dump) {
+            const arr = obj.__arr || rt.makeArr();
+            if (!dump) return arr;
+            const props = Object.assign(Object.create(null), obj.props);
+            props["\0" + name + "\0storage"] = arr;
+            return props;
+        };
+    }
+    const SAVE_ARRAY = [
+        {
+            name: "__serialize", vis: 0,
+            builtin: function () {
+                const own = rt.makeArr();
+                for (const k of Object.keys(this.props)) rt.arrSetInPlace(own, k, rt.deref(this.props[k]));
+                return rt.arrOf([BigInt(this.__flags || 0), rt.cloneArr(this.__arr || rt.makeArr()), own, null]);
+            }
+        },
+        {
+            name: "__unserialize", vis: 0,
+            builtin: function (data) {
+                const m = rt.deref(data).m;
+                const part = function (i) { return m.has(i) ? rt.deref(m.get(i)) : null; };
+                this.__flags = Number(rt.toInt(part(0n)));
+                this.__arr = rt.cloneArr(rt.toArray(part(1n)));
+                this.__keys = Array.from(this.__arr.m.keys());
+                this.__idx = 0;
+                for (const [k, v] of rt.toArray(part(2n)).m) this.props[rt.toStr(k)] = rt.deref(v);
+                return null;
+            }
+        },
+    ];
+    // The sort functions as methods. An iterator starts again in the new order.
+    const SORTS = ["asort", "ksort", "uasort", "uksort", "natsort", "natcasesort"].map(function (name) {
+        return {
+            name: name, vis: 0,
+            builtin: function (arg) {
+                const ref = { __php: 5, v: this.__arr, n: 1 };
+                rt.funcs.get(name).builtin(ref, arg);
+                this.__arr = ref.v;
+                if (this.__keys) { this.__keys = Array.from(this.__arr.m.keys()); this.__idx = 0; }
+                return true;
+            }
+        };
+    });
     const ArrayIteratorClass = R.defClass({
         name: "ArrayIterator", kind: "class", implements: ["SeekableIterator", "ArrayAccess", "Countable"],
+        view: storageView("ArrayIterator"),
         methods: [
+            ...SAVE_ARRAY,
+            ...SORTS,
             {
                 name: "__construct", vis: 0,
                 builtin: function (arr) {
@@ -1295,7 +1317,10 @@
             { name: "STD_PROP_LIST", vis: 0, val: 1n },
             { name: "ARRAY_AS_PROPS", vis: 0, val: 2n },
         ],
+        view: storageView("ArrayObject"),
         methods: [
+            ...SAVE_ARRAY,
+            ...SORTS,
             {
                 name: "__construct", vis: 0,
                 builtin: function (input, flags) {
@@ -1317,7 +1342,40 @@
 
     R.defClass({
         name: "SplObjectStorage", kind: "class", implements: ["Countable", "Iterator", "ArrayAccess"],
+        view: function (obj, dump) {
+            const props = Object.assign(Object.create(null), obj.props);
+            if (!dump) return props;
+            const list = rt.makeArr();
+            for (const [o, info] of obj.__map || []) {
+                const item = rt.makeArr();
+                rt.arrSetInPlace(item, "obj", o);
+                rt.arrSetInPlace(item, "inf", info);
+                rt.arrPushInPlace(list, item);
+            }
+            props["\0SplObjectStorage\0storage"] = list;
+            return props;
+        },
         methods: [
+            {
+                name: "__serialize", vis: 0,
+                builtin: function () {
+                    const flat = rt.makeArr(), own = rt.makeArr();
+                    for (const [o, info] of this.__map) { rt.arrPushInPlace(flat, o); rt.arrPushInPlace(flat, info); }
+                    for (const k of Object.keys(this.props)) rt.arrSetInPlace(own, k, rt.deref(this.props[k]));
+                    return rt.arrOf([flat, own]);
+                }
+            },
+            {
+                name: "__unserialize", vis: 0,
+                builtin: function (data) {
+                    const parts = Array.from(rt.deref(data).m.values(), rt.deref);
+                    const flat = Array.from(rt.toArray(parts[0]).m.values(), rt.deref);
+                    this.__map = new Map(); this.__keys = []; this.__idx = 0;
+                    for (let i = 0; i + 1 < flat.length; i += 2) this.__map.set(flat[i], flat[i + 1]);
+                    if (parts[1] !== undefined) for (const [k, v] of rt.toArray(parts[1]).m) this.props[rt.toStr(k)] = rt.deref(v);
+                    return null;
+                }
+            },
             { name: "__construct", vis: 0, builtin: function () { this.__map = new Map(); this.__keys = []; this.__idx = 0; } },
             { name: "attach", vis: 0, builtin: function (o, info) { this.__map.set(rt.deref(o), info === undefined ? null : rt.deref(info)); } },
             { name: "detach", vis: 0, builtin: function (o) { this.__map.delete(rt.deref(o)); } },
@@ -1825,14 +1883,25 @@
     reg("set_time_limit", function () { return true; });
     reg("ignore_user_abort", function () { return 0n; });
     reg("setlocale", function () { return "C.UTF-8"; });
-    reg("trigger_error", function (msg, level) {
-        const m = rt.toStr(msg);
-        const lv = level !== undefined ? Number(rt.toInt(level)) : 1024;
-        lastError = { type: BigInt(lv), message: m, file: "", line: 0n };
-        if (lv === 256) rt.throwError("ErrorException", m);
+    const USER_ERRORS = new Map([[256n, "Fatal error"], [512n, "Warning"], [1024n, "Notice"], [16384n, "Deprecated"]]);
+    function displaysErrors() {
+        const v = iniStore.get("display_errors").toLowerCase();
+        return v !== "" && v !== "0" && v !== "off" && v !== "no" && v !== "false" && v !== "stderr";
+    }
+    for (const fname of ["trigger_error", "user_error"]) reg(fname, function (msg, level) {
+        const text = rt.toStr(msg);
+        const lv = level === undefined ? 1024n : rt.toInt(level);
+        if (!USER_ERRORS.has(lv)) rt.throwError("ValueError", fname + "(): Argument #2 ($error_level) must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED");
+        const at = rt.callerFrame() || { file: "", line: 0 };
+        const line = BigInt(at.line);
+        if (rt.handleError(lv, text, at.file, line)) return true;
+        lastError = { type: lv, message: text, file: at.file, line: line };
+        if ((rt.errorReporting() & lv) !== 0n && displaysErrors()) {
+            rt.echoStr("\n" + USER_ERRORS.get(lv) + ": " + text + " in " + at.file + " on line " + at.line + "\n");
+        }
+        if (lv === 256n) throw new rt.PhpExit(255n);
         return true;
     });
-    reg("user_error", function (m, l) { return rt.funcs.get("trigger_error").builtin(m, l); });
     reg("error_get_last", function () {
         if (!lastError) return null;
         const a = rt.makeArr();
@@ -1843,7 +1912,14 @@
         return a;
     });
     reg("error_clear_last", function () { lastError = null; return null; });
-    reg("debug_backtrace", function () { return rt.makeArr(); });
+    reg("debug_backtrace", function (options, limit) {
+        return rt.traceArr(new Error(), limit === undefined ? 0 : Number(rt.toInt(limit)));
+    });
+    reg("debug_print_backtrace", function (options, limit) {
+        const text = rt.traceText(new Error(), limit === undefined ? 0 : Number(rt.toInt(limit)));
+        rt.echoStr(text.slice(0, text.lastIndexOf("#")));
+        return null;
+    });
     reg("class_alias", function (orig, alias, autoload) {
         const c = rt.resolveClass(orig, null, null, autoload === undefined ? true : rt.truthy(autoload));
         if (!c) return false;
@@ -1931,7 +2007,13 @@
         v = rt.deref(v);
         return !!(v && (v.__php === 1 || (v.__php === 2 && rt.isSubtype(v.cls, rt.classes.get("countable")))));
     });
+    function needIter(v, fn) {
+        v = rt.deref(v);
+        const ok = v !== null && (v.__php === 1 || (v.__php === 2 && rt.isSubtype(v.cls, rt.classes.get("traversable"))));
+        if (!ok) rt.badArg(fn, 1, "Traversable|array", v);
+    }
     reg("iterator_to_array", function (iter, preserveKeys) {
+        needIter(iter, "iterator_to_array");
         const pk = preserveKeys === undefined ? true : rt.truthy(preserveKeys);
         const it = R.iterStart(iter, false);
         const out = rt.makeArr();
@@ -1942,6 +2024,7 @@
         return out;
     });
     reg("iterator_count", function (iter) {
+        needIter(iter, "iterator_count");
         const it = R.iterStart(iter, false);
         let n = 0n;
         while (R.iterNext(it)) n++;
@@ -2188,19 +2271,6 @@
         for (let i = st; i < end; i++) { if (!mask.includes(s[i])) c++; else break; }
         return c;
     });
-    reg("lcfirst", function (s) { s = rt.toStr(s); return s ? s[0].toLowerCase() + s.slice(1) : ""; });
-    reg("ucfirst", function (s) { s = rt.toStr(s); return s ? s[0].toUpperCase() + s.slice(1) : ""; });
-    reg("ucwords", function (s, seps) {
-        s = rt.toStr(s);
-        const sepSet = seps !== undefined ? rt.toStr(seps) : " \t\r\n\f\v";
-        let out = "", cap = true;
-        for (let i = 0; i < s.length; i++) {
-            const c = s[i];
-            if (sepSet.includes(c)) { out += c; cap = true; }
-            else { out += cap ? c.toUpperCase() : c; cap = false; }
-        }
-        return out;
-    });
     reg("substr_replace", function (s, rep, off, len) {
         s = rt.toStr(s); rep = rt.toStr(rep);
         let st = Number(rt.toInt(off));
@@ -2234,38 +2304,6 @@
         const br = (xhtml === undefined || rt.truthy(xhtml)) ? "<br />" : "<br>";
         return rt.toStr(s).replace(/\r\n|\n\r|\r|\n/g, m => br + m);
     });
-    reg("strip_tags", function (s) { return rt.toStr(s).replace(/<[^>]*>/g, ""); });
-    reg("htmlentities", function (s, f) { return rt.funcs.get("htmlspecialchars").builtin(s, f); });
-    reg("html_entity_decode", function (s) {
-        return rt.toStr(s)
-            .replace(/&quot;/g, '"').replace(/&#039;|&apos;/g, "'")
-            .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-    });
-    reg("str_ireplace", function (search, replace, subject, countRef) {
-        const sArr = (search && search.__php === 1) ? Array.from(search.m.values()).map(rt.toStr) : [rt.toStr(search)];
-        const rArr = (replace && replace.__php === 1) ? Array.from(replace.m.values()).map(rt.toStr) : sArr.map(() => rt.toStr(replace));
-        let cnt = 0;
-        function one(str) {
-            let cur = rt.toStr(str);
-            for (let i = 0; i < sArr.length; i++) {
-                if (!sArr[i]) continue;
-                const esc = sArr[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-                const re = new RegExp(esc, "gi");
-                const rep = rArr[i] !== undefined ? rArr[i] : "";
-                cur = cur.replace(re, () => { cnt++; return rep; });
-            }
-            return cur;
-        }
-        if (subject && subject.__php === 1) {
-            const out = rt.makeArr();
-            for (const [k, v] of subject.m) rt.arrSetInPlace(out, k, one(v));
-            if (countRef && rt.isRef(countRef)) countRef.v = BigInt(cnt);
-            return out;
-        }
-        const res = one(subject);
-        if (countRef && rt.isRef(countRef)) countRef.v = BigInt(cnt);
-        return res;
-    }, 8);
     reg("chunk_split", function (s, len, end) {
         s = rt.toStr(s);
         const l = len === undefined ? 76 : Math.max(1, Number(rt.toInt(len)));
@@ -2274,77 +2312,73 @@
         for (let i = 0; i < s.length; i += l) out += s.slice(i, i + l) + e;
         return out;
     });
-    reg("strnatcmp", function (a, b) {
-        a = rt.toStr(a); b = rt.toStr(b);
-        return BigInt(a.localeCompare(b, undefined, { numeric: true, sensitivity: "variant" }));
-    });
-    reg("strnatcasecmp", function (a, b) {
-        a = rt.toStr(a).toLowerCase(); b = rt.toStr(b).toLowerCase();
-        return BigInt(a.localeCompare(b, undefined, { numeric: true }));
-    });
+    // Natural order as in PHP's strnatcmp.c: digit runs compare as numbers, runs with a
+    // leading zero digit by digit, everything else by byte. Returns -1, 0 or 1.
+    rt.strnatcmp = function (a, b) {
+        const n = a.length, m = b.length;
+        if (n === 0 || m === 0) return n === m ? 0 : n > m ? 1 : -1;
+        const digit = function (c) { return c >= 48 && c <= 57; };
+        const space = function (c) { return c === 32 || (c >= 9 && c <= 13); };
+        let i = 0, j = 0, leading = true;
+        while (true) {
+            let ca = a.charCodeAt(i), cb = b.charCodeAt(j);
+            // Leading zeros of the whole strings do not count.
+            while (leading && ca === 48 && i + 1 < n && digit(a.charCodeAt(i + 1))) ca = a.charCodeAt(++i);
+            while (leading && cb === 48 && j + 1 < m && digit(b.charCodeAt(j + 1))) cb = b.charCodeAt(++j);
+            leading = false;
+            while (space(ca)) ca = a.charCodeAt(++i);
+            while (space(cb)) cb = b.charCodeAt(++j);
+            if (digit(ca) && digit(cb)) {
+                let r = 0;
+                if (ca === 48 || cb === 48) {
+                    // Left-aligned: the first different digit decides.
+                    while (true) {
+                        const da = digit(a.charCodeAt(i)), db = digit(b.charCodeAt(j));
+                        if (!da && !db) break;
+                        if (!da) return -1;
+                        if (!db) return 1;
+                        const x = a.charCodeAt(i++), y = b.charCodeAt(j++);
+                        if (x !== y) return x < y ? -1 : 1;
+                    }
+                } else {
+                    // Right-aligned: the longer run wins, then the first different digit.
+                    while (true) {
+                        const da = digit(a.charCodeAt(i)), db = digit(b.charCodeAt(j));
+                        if (!da && !db) break;
+                        if (!da) return -1;
+                        if (!db) return 1;
+                        const x = a.charCodeAt(i++), y = b.charCodeAt(j++);
+                        if (r === 0 && x !== y) r = x < y ? -1 : 1;
+                    }
+                    if (r !== 0) return r;
+                }
+                if (i >= n && j >= m) return 0;
+                if (i >= n) return -1;
+                if (j >= m) return 1;
+                continue;
+            }
+            if (ca !== cb) return i >= n ? -1 : j >= m ? 1 : ca < cb ? -1 : 1;
+            i++; j++;
+            if (i >= n && j >= m) return 0;
+            if (i >= n) return -1;
+            if (j >= m) return 1;
+        }
+    };
+    reg("strnatcmp", function (a, b) { return BigInt(rt.strnatcmp(rt.toStr(a), rt.toStr(b))); });
+    reg("strnatcasecmp", function (a, b) { return BigInt(rt.strnatcmp(rt.asciiLower(rt.toStr(a)), rt.asciiLower(rt.toStr(b)))); });
     reg("quotemeta", function (s) { return rt.toStr(s).replace(/[.\\+*?\[\^\]$()]/g, "\\$&"); });
     reg("utf8_encode", function (s) { return rt.utf8ToBytes(rt.toStr(s)); });
     reg("utf8_decode", function (s) { return rt.bytesToUtf8(rt.toStr(s)); });
 
     // ---- Extended Array functions (PHP 8.1-8.4 + Laravel/Symfony staples) ----
-    function needArr(v, fn) {
-        v = rt.deref(v);
-        if (!v || v.__php !== 1) rt.throwError("TypeError", fn + "(): Argument must be of type array");
-        return v;
-    }
-    reg("array_is_list", function (a) {
-        a = needArr(a, "array_is_list");
-        let i = 0n;
-        for (const k of a.m.keys()) { if (k !== i) return false; i++; }
-        return true;
-    });
-    reg("array_key_first", function (a) {
-        a = needArr(a, "array_key_first");
-        for (const k of a.m.keys()) return k;
-        return null;
-    });
-    reg("array_key_last", function (a) {
-        a = needArr(a, "array_key_last");
-        let last = null;
-        for (const k of a.m.keys()) last = k;
-        return last;
-    });
-    reg("array_find", function (a, cb) {
-        a = needArr(a, "array_find");
-        for (const [k, v] of a.m) {
-            const dv = rt.deref(v);
-            if (rt.truthy(rt.call(cb, [dv, k], null, null, false))) return dv;
-        }
-        return null;
-    });
+    const needArr = rt.asArr;
     reg("array_find_key", function (a, cb) {
         a = needArr(a, "array_find_key");
+        rt.needCallable(cb, "array_find_key", 2);
         for (const [k, v] of a.m) {
             if (rt.truthy(rt.call(cb, [rt.deref(v), k], null, null, false))) return k;
         }
         return null;
-    });
-    reg("array_any", function (a, cb) {
-        a = needArr(a, "array_any");
-        for (const [k, v] of a.m) {
-            if (rt.truthy(rt.call(cb, [rt.deref(v), k], null, null, false))) return true;
-        }
-        return false;
-    });
-    reg("array_all", function (a, cb) {
-        a = needArr(a, "array_all");
-        for (const [k, v] of a.m) {
-            if (!rt.truthy(rt.call(cb, [rt.deref(v), k], null, null, false))) return false;
-        }
-        return true;
-    });
-    reg("array_replace", function () {
-        const out = rt.makeArr();
-        for (let i = 0; i < arguments.length; i++) {
-            const a = needArr(arguments[i], "array_replace");
-            for (const [k, v] of a.m) rt.arrSetInPlace(out, k, v);
-        }
-        return out;
     });
     reg("array_replace_recursive", function () {
         function mergeRec(base, add) {
@@ -2363,7 +2397,7 @@
             }
         }
         const out = rt.makeArr();
-        for (let i = 0; i < arguments.length; i++) mergeRec(out, needArr(arguments[i], "array_replace_recursive"));
+        for (let i = 0; i < arguments.length; i++) mergeRec(out, needArr(arguments[i], "array_replace_recursive", i + 1));
         return out;
     });
     reg("array_merge_recursive", function () {
@@ -2392,30 +2426,12 @@
             }
         }
         const out = rt.makeArr();
-        for (let i = 0; i < arguments.length; i++) mergeRec(out, needArr(arguments[i], "array_merge_recursive"));
-        return out;
-    });
-    reg("array_diff_key", function (base) {
-        base = needArr(base, "array_diff_key");
-        const others = Array.from(arguments).slice(1).map(a => needArr(a, "array_diff_key"));
-        const out = rt.makeArr();
-        for (const [k, v] of base.m) {
-            if (!others.some(o => o.m.has(k))) rt.arrSetInPlace(out, k, v);
-        }
-        return out;
-    });
-    reg("array_intersect_key", function (base) {
-        base = needArr(base, "array_intersect_key");
-        const others = Array.from(arguments).slice(1).map(a => needArr(a, "array_intersect_key"));
-        const out = rt.makeArr();
-        for (const [k, v] of base.m) {
-            if (others.every(o => o.m.has(k))) rt.arrSetInPlace(out, k, v);
-        }
+        for (let i = 0; i < arguments.length; i++) mergeRec(out, needArr(arguments[i], "array_merge_recursive", i + 1));
         return out;
     });
     reg("array_diff_assoc", function (base) {
         base = needArr(base, "array_diff_assoc");
-        const others = Array.from(arguments).slice(1).map(a => needArr(a, "array_diff_assoc"));
+        const others = Array.from(arguments).slice(1).map((a, i) => needArr(a, "array_diff_assoc", i + 2));
         const out = rt.makeArr();
         for (const [k, v] of base.m) {
             const sv = rt.toStr(v);
@@ -2425,7 +2441,7 @@
     });
     reg("array_intersect_assoc", function (base) {
         base = needArr(base, "array_intersect_assoc");
-        const others = Array.from(arguments).slice(1).map(a => needArr(a, "array_intersect_assoc"));
+        const others = Array.from(arguments).slice(1).map((a, i) => needArr(a, "array_intersect_assoc", i + 2));
         const out = rt.makeArr();
         for (const [k, v] of base.m) {
             const sv = rt.toStr(v);
@@ -2443,209 +2459,36 @@
         }
         return out;
     });
-    reg("array_fill", function (start, count, val) {
-        const st = rt.toInt(start), cnt = Number(rt.toInt(count));
-        const out = rt.makeArr();
-        for (let i = 0; i < cnt; i++) rt.arrSetInPlace(out, i === 0 ? st : (st < 0n ? BigInt(i - 1) : st + BigInt(i)), val);
-        return out;
-    });
-    reg("array_fill_keys", function (keys, val) {
-        keys = needArr(keys, "array_fill_keys");
-        const out = rt.makeArr();
-        for (const v of keys.m.values()) rt.arrSetInPlace(out, rt.deref(v), val);
-        return out;
-    });
-    reg("array_pad", function (a, size, val) {
-        a = needArr(a, "array_pad");
-        const sz = Number(rt.toInt(size));
-        const need = Math.abs(sz) - a.m.size;
-        const out = rt.makeArr();
-        if (need <= 0) return rt.cloneArr(a);
-        if (sz < 0) for (let i = 0; i < need; i++) rt.arrPushInPlace(out, val);
-        for (const [k, v] of a.m) {
-            if (typeof k === "string") rt.arrSetInPlace(out, k, v);
-            else rt.arrPushInPlace(out, v);
-        }
-        if (sz > 0) for (let i = 0; i < need; i++) rt.arrPushInPlace(out, val);
-        return out;
-    });
-    reg("array_chunk", function (a, len, preserve) {
-        a = needArr(a, "array_chunk");
-        const l = Math.max(1, Number(rt.toInt(len)));
-        const pk = preserve !== undefined && rt.truthy(preserve);
-        const out = rt.makeArr();
-        let cur = null, c = 0;
-        for (const [k, v] of a.m) {
-            if (cur === null || c >= l) { cur = rt.makeArr(); rt.arrPushInPlace(out, cur); c = 0; }
-            if (pk) rt.arrSetInPlace(cur, k, v); else rt.arrPushInPlace(cur, v);
-            c++;
-        }
-        return out;
-    });
-    reg("array_combine", function (keys, vals) {
-        keys = needArr(keys, "array_combine");
-        vals = needArr(vals, "array_combine");
-        if (keys.m.size !== vals.m.size) rt.throwError("ValueError", "array_combine(): Argument #1 ($keys) and argument #2 ($values) must have the same number of elements");
-        const out = rt.makeArr();
-        const ka = Array.from(keys.m.values()), va = Array.from(vals.m.values());
-        for (let i = 0; i < ka.length; i++) rt.arrSetInPlace(out, rt.toStr(ka[i]), va[i]);
-        return out;
-    });
-    reg("array_flip", function (a) {
-        a = needArr(a, "array_flip");
-        const out = rt.makeArr();
-        for (const [k, v] of a.m) rt.arrSetInPlace(out, rt.deref(v), k);
-        return out;
-    });
     reg("array_count_values", function (a) {
         a = needArr(a, "array_count_values");
         const out = rt.makeArr();
         for (const v of a.m.values()) {
             const k = rt.arrKey(rt.deref(v));
-            out._list = false; out._e = null;
-            out.m.set(k, (out.m.get(k) || 0n) + 1n);
+            rt.arrSetInPlace(out, k, (out.m.get(k) || 0n) + 1n);
         }
-        return out;
-    });
-    reg("array_sum", function (a) {
-        a = needArr(a, "array_sum");
-        let acc = 0n;
-        for (const v of a.m.values()) acc = R.add(acc, rt.deref(v));
-        return acc;
-    });
-    reg("array_product", function (a) {
-        a = needArr(a, "array_product");
-        let acc = 1n;
-        for (const v of a.m.values()) acc = R.mul(acc, rt.deref(v));
-        return acc;
-    });
-    reg("range", function (start, end, step) {
-        start = rt.deref(start); end = rt.deref(end);
-        const out = rt.makeArr();
-        if (typeof start === "string" && typeof end === "string" && start.length === 1 && end.length === 1 && !/^\d$/.test(start)) {
-            const a = start.charCodeAt(0), b = end.charCodeAt(0);
-            const st = step !== undefined ? Math.max(1, Math.abs(Number(rt.toInt(step)))) : 1;
-            if (a <= b) for (let c = a; c <= b; c += st) rt.arrPushInPlace(out, String.fromCharCode(c));
-            else for (let c = a; c >= b; c -= st) rt.arrPushInPlace(out, String.fromCharCode(c));
-            return out;
-        }
-        const isFloat = typeof start === "number" || typeof end === "number" || typeof step === "number";
-        if (isFloat) {
-            const a = rt.toFloat(start), b = rt.toFloat(end);
-            const st = step !== undefined ? Math.abs(rt.toFloat(step)) : 1.0;
-            if (a <= b) for (let x = a; x <= b + 1e-12; x += st) rt.arrPushInPlace(out, x);
-            else for (let x = a; x >= b - 1e-12; x -= st) rt.arrPushInPlace(out, x);
-            return out;
-        }
-        const a = rt.toInt(start), b = rt.toInt(end);
-        let st = step !== undefined ? rt.toInt(step) : 1n;
-        if (st < 0n) st = -st;
-        if (st === 0n) rt.throwError("ValueError", "range(): Argument #3 ($step) cannot be 0");
-        if (a <= b) for (let x = a; x <= b; x += st) rt.arrPushInPlace(out, x);
-        else for (let x = a; x >= b; x -= st) rt.arrPushInPlace(out, x);
-        return out;
-    });
-    reg("uasort", function (arrRef, cb) {
-        const a = rt.cow(needArr(arrRef, "uasort"));
-        const entries = Array.from(a.m.entries());
-        entries.sort((x, y) => Number(rt.toInt(rt.call(cb, [rt.deref(x[1]), rt.deref(y[1])], null, null, false))));
-        a.m = new Map(entries);
-        if (rt.isRef(arrRef)) arrRef.v = a;
-        return true;
-    }, 1);
-    reg("uksort", function (arrRef, cb) {
-        const a = rt.cow(needArr(arrRef, "uksort"));
-        const entries = Array.from(a.m.entries());
-        entries.sort((x, y) => Number(rt.toInt(rt.call(cb, [x[0], y[0]], null, null, false))));
-        a.m = new Map(entries);
-        if (rt.isRef(arrRef)) arrRef.v = a;
-        return true;
-    }, 1);
-    reg("natsort", function (arrRef) {
-        const a = rt.cow(needArr(arrRef, "natsort"));
-        const entries = Array.from(a.m.entries());
-        entries.sort((x, y) => rt.toStr(x[1]).localeCompare(rt.toStr(y[1]), undefined, { numeric: true }));
-        a.m = new Map(entries);
-        if (rt.isRef(arrRef)) arrRef.v = a;
-        return true;
-    }, 1);
-    reg("natcasesort", function (arrRef) {
-        const a = rt.cow(needArr(arrRef, "natcasesort"));
-        const entries = Array.from(a.m.entries());
-        entries.sort((x, y) => rt.toStr(x[1]).toLowerCase().localeCompare(rt.toStr(y[1]).toLowerCase(), undefined, { numeric: true }));
-        a.m = new Map(entries);
-        if (rt.isRef(arrRef)) arrRef.v = a;
-        return true;
-    }, 1);
-    reg("shuffle", function (arrRef) {
-        const a = rt.cow(needArr(arrRef, "shuffle"));
-        const vals = Array.from(a.m.values());
-        for (let i = vals.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
-            const tmp = vals[i]; vals[i] = vals[j]; vals[j] = tmp;
-        }
-        const out = rt.makeArr();
-        for (const v of vals) rt.arrPushInPlace(out, v);
-        if (rt.isRef(arrRef)) arrRef.v = out;
-        return true;
-    }, 1);
-    reg("array_rand", function (a, num) {
-        a = needArr(a, "array_rand");
-        const keys = Array.from(a.m.keys());
-        const n = num === undefined ? 1 : Number(rt.toInt(num));
-        if (n === 1) return keys[Math.floor(Math.random() * keys.length)];
-        const out = rt.makeArr();
-        const picked = new Set();
-        while (picked.size < Math.min(n, keys.length)) picked.add(Math.floor(Math.random() * keys.length));
-        for (const idx of picked) rt.arrPushInPlace(out, keys[idx]);
         return out;
     });
     reg("array_walk_recursive", function (arrRef, cb, arg) {
         function walk(arr) {
             for (const [k, v] of arr.m) {
                 const dv = rt.deref(v);
-                if (dv && dv.__php === 1) { walk(dv); continue; }
-                const cell = rt.isRef(v) ? v : rt.mkRef(dv);
-                arr.hasRefs = true;
-                arr._e = null;
-                arr.m.set(k, cell);
-                const callArgs = arg !== undefined ? [cell, k, arg] : [cell, k];
-                rt.call(cb, callArgs, null, null, false);
+                if (dv && dv.__php === 1) {
+                    const sub = rt.cow(dv);
+                    if (rt.isRef(v)) v.v = sub;
+                    else if (sub !== dv) { arr.m.set(k, sub); arr._e = null; arr._kv = null; }
+                    walk(sub);
+                    continue;
+                }
+                rt.walkItem(arr, k, v, function (cell) {
+                    rt.call(cb, arg !== undefined ? [cell, k, arg] : [cell, k], null, null, false);
+                });
             }
         }
         const a = rt.cow(needArr(arrRef, "array_walk_recursive"));
-        walk(a);
         if (rt.isRef(arrRef)) arrRef.v = a;
+        walk(a);
         return true;
     }, 1);
-
-    // ---- Extended PCRE ----
-    reg("preg_last_error", function () { return 0n; });
-    reg("preg_last_error_msg", function () { return "No error"; });
-    reg("preg_grep", function (pat, arr, flags) {
-        const a = needArr(arr, "preg_grep");
-        const inv = flags !== undefined && (Number(rt.toInt(flags)) & 1) !== 0;
-        const pm = rt.funcs.get("preg_match").builtin;
-        const out = rt.makeArr();
-        for (const [k, v] of a.m) {
-            const matched = pm(pat, v) === 1n;
-            if (matched !== inv) rt.arrSetInPlace(out, k, v);
-        }
-        return out;
-    });
-    reg("preg_replace_callback_array", function (map, subj, limit, countRef) {
-        const m = needArr(map, "preg_replace_callback_array");
-        const prc = rt.funcs.get("preg_replace_callback").builtin;
-        let cur = subj;
-        let total = 0n;
-        for (const [pat, cb] of m.m) {
-            const cRef = rt.mkRef(0n);
-            cur = prc(pat, cb, cur, limit, cRef);
-            total += rt.toInt(cRef.v);
-        }
-        if (countRef && rt.isRef(countRef)) countRef.v = total;
-        return cur;
-    }, 8);
 
     // ---- Extended Filesystem / Streams / HTTP helpers ----
     reg("clearstatcache", function () { return null; });
@@ -2676,43 +2519,10 @@
         rt.echoStr(data);
         return BigInt(data.length);
     });
-    reg("stream_get_contents", function (res, len, off) {
-        res = rt.deref(res);
-        if (!res || res.__php !== 4 || res.closed) return false;
-        if (off !== undefined && Number(rt.toInt(off)) >= 0) res.pos = Number(rt.toInt(off));
-        const max = (len === undefined || rt.deref(len) === null || Number(rt.toInt(len)) < 0)
-            ? res.data.length - res.pos : Number(rt.toInt(len));
-        const chunk = res.data.slice(res.pos, res.pos + max);
-        res.pos += chunk.length;
-        return chunk;
-    });
-    reg("stream_get_meta_data", function (res) {
-        res = rt.deref(res);
-        const out = rt.makeArr();
-        rt.arrSetInPlace(out, "uri", res ? (res.path || "") : "");
-        rt.arrSetInPlace(out, "mode", res ? (res.mode || "r") : "r");
-        rt.arrSetInPlace(out, "seekable", true);
-        rt.arrSetInPlace(out, "eof", !res || res.pos >= res.data.length);
-        return out;
-    });
-    reg("stream_set_blocking", function () { return true; });
     reg("stream_is_local", function () { return true; });
     reg("stream_resolve_include_path", function (p) {
         const s = rt.toStr(p);
         return rt.funcs.get("file_exists").builtin(s) ? (rt.funcs.get("realpath").builtin(s) || s) : false;
-    });
-    reg("fflush", function () { return true; });
-    reg("flock", function () { return true; });
-    reg("ftruncate", function (res, size) {
-        res = rt.deref(res);
-        if (!res || res.__php !== 4 || res.closed) return false;
-        res.data = res.data.slice(0, Math.max(0, Number(rt.toInt(size))));
-        res.dirty = true;
-        return true;
-    });
-    reg("touch", function (p) {
-        if (!rt.funcs.get("file_exists").builtin(p)) rt.funcs.get("file_put_contents").builtin(p, "");
-        return true;
     });
     reg("chmod", function () { return true; });
     reg("tempnam", function (dir, pfx) {

@@ -148,7 +148,7 @@ pub(crate) mod code_cache {
             return None;
         }
         let mut h = zipp_plugin_api::sha256::Sha256::new();
-        h.update(b"zipp-plugin-php-zbc-v2:");
+        h.update(b"zipp-plugin-php-zbc-v3:");
         h.update(&zipp_bytecode::codec::FORMAT.to_le_bytes());
         h.update(crate::PHP_RUNTIME_ZLZ1);
         for p in parts {
@@ -163,23 +163,34 @@ pub(crate) mod code_cache {
         let _ = std::fs::create_dir_all(dir);
     }
 
-    pub fn load(dir: &Path, name: &str, expected_key: u64) -> Option<Vec<u8>> {
-        let bytes = std::fs::read(dir.join(name)).ok()?;
-        if bytes.len() < 8 {
-            return None;
-        }
-        let stored = u64::from_le_bytes(bytes[..8].try_into().ok()?);
-        if stored != expected_key {
-            return None;
-        }
-        Some(bytes[8..].to_vec())
+    fn checksum(payload: &[u8]) -> [u8; 8] {
+        let mut h = zipp_plugin_api::sha256::Sha256::new();
+        h.update(payload);
+        h.finalize()[..8].try_into().unwrap()
     }
 
+    /// The payload of the entry `name`, if it is intact and was written for `expected_key`.
+    /// Damaged bytecode must not run.
+    pub fn load(dir: &Path, name: &str, expected_key: u64) -> Option<Vec<u8>> {
+        let mut bytes = std::fs::read(dir.join(name)).ok()?;
+        let payload = bytes.get(16..)?;
+        if bytes[..8] != expected_key.to_le_bytes() || bytes[8..16] != checksum(payload) {
+            return None;
+        }
+        bytes.drain(..16);
+        Some(bytes)
+    }
+
+    /// Writes the entry `name`, whole or not at all: another process may read it meanwhile.
     pub fn store(dir: &Path, name: &str, key_val: u64, payload: &[u8]) {
-        let mut out = Vec::with_capacity(8 + payload.len());
+        let mut out = Vec::with_capacity(16 + payload.len());
         out.extend_from_slice(&key_val.to_le_bytes());
+        out.extend_from_slice(&checksum(payload));
         out.extend_from_slice(payload);
-        let _ = std::fs::write(dir.join(name), &out);
+        let tmp = dir.join(format!("{name}.tmp{}", std::process::id()));
+        if std::fs::write(&tmp, &out).is_err() || std::fs::rename(&tmp, dir.join(name)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 

@@ -11,12 +11,10 @@ function __zipp_php_worker_request(reqJson) { return __zipp_php.__rt.dispatchWor
     rt.setExitStatus = function (code) { exitCode = code; };
 
     function formatUncaught(e) {
-        if (e && e.__php === 2) {
-            const msg = e.props["message"] || "";
-            const st = e.__stack ? ("\n" + e.__stack) : "";
-            return "Fatal error: Uncaught " + e.cls.name + (msg ? ": " + msg : "") + st;
-        }
-        return "Fatal error: " + String(e);
+        e = rt.toThrowable(e) || e;
+        if (!e || e.__php !== 2) return "Fatal error: " + String(e);
+        return "Fatal error: Uncaught " + rt.throwableText(e)
+            + "\n  thrown in " + rt.toStr(e.props["file"]) + " on line " + rt.toStr(e.props["line"]);
     }
 
     function finalizeRequest() {
@@ -24,6 +22,7 @@ function __zipp_php_worker_request(reqJson) { return __zipp_php.__rt.dispatchWor
         rt.runDestructors();
         rt.persistSession();
         rt.flushAllOb();
+        rt.flushStreams();
     }
 
     rt.runEntry = function (body) {

@@ -1,0 +1,69 @@
+TypeError: count(): Argument #1 ($value) must be of type Countable|array, int given
+TypeError: count(): Argument #1 ($value) must be of type Countable|array, null given
+TypeError: count(): Argument #1 ($value) must be of type Countable|array, string given
+TypeError: count(): Argument #1 ($value) must be of type Countable|array, stdClass given
+TypeError: sizeof(): Argument #1 ($value) must be of type Countable|array, float given
+6
+2
+3
+ValueError: count(): Argument #2 ($mode) must be either COUNT_NORMAL or COUNT_RECURSIVE
+TypeError: in_array(): Argument #2 ($haystack) must be of type array, int given
+TypeError: array_search(): Argument #2 ($haystack) must be of type array, null given
+TypeError: array_key_exists(): Argument #2 ($array) must be of type array, int given
+TypeError: key_exists(): Argument #2 ($array) must be of type array, string given
+TypeError: array_keys(): Argument #1 ($array) must be of type array, int given
+TypeError: array_values(): Argument #1 ($array) must be of type array, string given
+TypeError: array_merge(): Argument #2 must be of type array, int given
+TypeError: array_merge(): Argument #1 must be of type array, int given
+TypeError: array_map(): Argument #2 ($array) must be of type array, int given
+TypeError: array_map(): Argument #3 must be of type array, int given
+TypeError: array_filter(): Argument #1 ($array) must be of type array, int given
+TypeError: array_sum(): Argument #1 ($array) must be of type array, int given
+TypeError: array_product(): Argument #1 ($array) must be of type array, string given
+TypeError: array_combine(): Argument #1 ($keys) must be of type array, int given
+TypeError: array_combine(): Argument #2 ($values) must be of type array, int given
+TypeError: array_diff(): Argument #1 ($array) must be of type array, int given
+TypeError: array_diff(): Argument #2 must be of type array, int given
+TypeError: array_diff_key(): Argument #2 must be of type array, int given
+TypeError: array_intersect(): Argument #2 must be of type array, int given
+TypeError: array_intersect_key(): Argument #2 must be of type array, int given
+TypeError: array_flip(): Argument #1 ($array) must be of type array, int given
+TypeError: array_reverse(): Argument #1 ($array) must be of type array, int given
+TypeError: array_slice(): Argument #1 ($array) must be of type array, int given
+TypeError: array_replace(): Argument #2 must be of type array, int given
+TypeError: array_replace(): Argument #1 ($array) must be of type array, int given
+TypeError: array_unique(): Argument #1 ($array) must be of type array, int given
+TypeError: array_column(): Argument #1 ($array) must be of type array, int given
+TypeError: array_chunk(): Argument #1 ($array) must be of type array, int given
+TypeError: array_pad(): Argument #1 ($array) must be of type array, int given
+TypeError: array_reduce(): Argument #1 ($array) must be of type array, int given
+TypeError: array_is_list(): Argument #1 ($array) must be of type array, int given
+TypeError: array_key_first(): Argument #1 ($array) must be of type array, int given
+TypeError: array_fill_keys(): Argument #1 ($keys) must be of type array, int given
+TypeError: sort(): Argument #1 ($array) must be of type array, int given
+TypeError: array_pop(): Argument #1 ($array) must be of type array, int given
+TypeError: array_push(): Argument #1 ($array) must be of type array, int given
+TypeError: array_shift(): Argument #1 ($array) must be of type array, int given
+TypeError: array_unshift(): Argument #1 ($array) must be of type array, int given
+TypeError: array_splice(): Argument #1 ($array) must be of type array, int given
+TypeError: usort(): Argument #1 ($array) must be of type array, int given
+TypeError: ksort(): Argument #1 ($array) must be of type array, int given
+TypeError: array_walk(): Argument #1 ($array) must be of type array, int given
+TypeError: end(): Argument #1 ($array) must be of type array, int given
+TypeError: reset(): Argument #1 ($array) must be of type array, int given
+TypeError: next(): Argument #1 ($array) must be of type array, int given
+TypeError: shuffle(): Argument #1 ($array) must be of type array, int given
+TypeError: current(): Argument #1 ($array) must be of type array, int given
+TypeError: key(): Argument #1 ($array) must be of type array, int given
+TypeError: extract(): Argument #1 ($array) must be of type array, int given
+TypeError: implode(): Argument #2 ($array) must be of type ?array, int given
+TypeError: implode(): If argument #1 ($separator) is of type string, argument #2 ($array) must be of type array, null given
+"1,2"
+TypeError: array_rand(): Argument #1 ($array) must be of type array, int given
+ValueError: array_rand(): Argument #1 ($array) must not be empty
+TypeError: array_count_values(): Argument #1 ($array) must be of type array, int given
+TypeError: iterator_to_array(): Argument #1 ($iterator) must be of type Traversable|array, int given
+TypeError: max(): Argument #1 ($value) must be of type array, int given
+ValueError: max(): Argument #1 ($value) must contain at least one element
+1
+"abc"

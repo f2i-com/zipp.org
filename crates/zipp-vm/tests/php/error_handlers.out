@@ -1,0 +1,31 @@
+
+Notice: plain in F on line 3
+
+Warning: w in F on line 3
+
+Deprecated: d in F on line 3
+"quiet"512
+NULL
+NULL
+[1024|a|1|6]
+[512|b|1|6]
+[512|pass|1|6]
+
+Warning: pass in F on line 6
+[512|c|1|6]
+after
+string(4) "pass"
+bool(true)
+static x
+
+Notice: only-notice in F on line 9
+inst y
+y5129
+static back
+
+Notice: none in F on line 10
+trigger_error(): Argument #2 ($error_level) must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED
+H hidden2
+
+Warning: in F on line 12
+NULL

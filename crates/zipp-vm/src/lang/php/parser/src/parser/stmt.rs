@@ -207,7 +207,7 @@ impl<'a> Parser<'a> {
             }
             // Function declaration vs closure expression: `function foo(...)` vs `function (...)`
             TokenKind::KwFunction if self.is_named_function_decl() => {
-                let decl = self.parse_function_decl(Vec::new(), start)?;
+                let decl = self.parse_function_decl(Vec::new())?;
                 Ok(Stmt {
                     span: decl.span,
                     kind: StmtKind::Function(decl),
@@ -270,7 +270,7 @@ impl<'a> Parser<'a> {
     fn parse_attributed_stmt(&mut self, attrs: Vec<Attribute>, start: Span) -> Result<Stmt, ParseError> {
         match self.kind() {
             TokenKind::KwFunction if self.is_named_function_decl() => {
-                let decl = self.parse_function_decl(attrs, start)?;
+                let decl = self.parse_function_decl(attrs)?;
                 Ok(Stmt {
                     span: decl.span,
                     kind: StmtKind::Function(decl),

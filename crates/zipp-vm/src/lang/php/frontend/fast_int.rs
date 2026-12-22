@@ -2857,6 +2857,7 @@ impl FastIntBuilder {
                 method,
                 nullsafe,
                 args: CallArgs::Normal(list),
+                ..
             } => {
                 if self.use_i32_bound || *nullsafe || list.len() > 2 {
                     return Ok(None);
@@ -3339,6 +3340,7 @@ fn collect_local_obj_uses(
                 method,
                 nullsafe,
                 args: CallArgs::Normal(list),
+                ..
             } => {
                 if !*nullsafe {
                     if let (ExprKind::Var(vname), PropName::Ident(mname)) = (&target.kind, method) {

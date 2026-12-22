@@ -133,6 +133,19 @@ impl NsResolver {
         (self.qualify_decl(&joined), None)
     }
 
+    /// The type of a parameter whose default is `null`, which allows null without saying so.
+    pub fn format_nullable_type(&self, ty: &TypeHint) -> String {
+        let text = self.format_type(ty);
+        match ty {
+            TypeHint::Nullable(_) => text,
+            TypeHint::Simple(_) if matches!(text.as_str(), "mixed" | "null") => text,
+            TypeHint::Simple(_) => format!("?{text}"),
+            TypeHint::Union(_) if text.split('|').any(|t| t == "null") => text,
+            TypeHint::Union(_) => format!("{text}|null"),
+            TypeHint::Intersection(_) => format!("({text})|null"),
+        }
+    }
+
     /// Render a PHP 8 type hint into its canonical runtime string (`?int`, `int|string`, `App\User`).
     pub fn format_type(&self, ty: &TypeHint) -> String {
         match ty {
@@ -167,7 +180,10 @@ impl NsResolver {
             TypeHint::Nullable(inner) => format!("?{}", self.format_type(inner)),
             TypeHint::Union(list) => list
                 .iter()
-                .map(|t| self.format_type(t))
+                .map(|t| match t {
+                    TypeHint::Intersection(_) => format!("({})", self.format_type(t)),
+                    _ => self.format_type(t),
+                })
                 .collect::<Vec<_>>()
                 .join("|"),
             TypeHint::Intersection(list) => list

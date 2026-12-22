@@ -288,6 +288,13 @@ enum CachedPcre {
         regex: Arc<regress::Regex>,
         anchored_start: bool,
         anchored_prefix: Option<Vec<u8>>,
+        /// The names of the groups that have one, by group number.
+        names: Vec<(usize, String)>,
+        /// The pattern means something else for a subject that ends with a newline: PCRE's `$`
+        /// also matches before it.
+        ends: bool,
+        /// Likewise for a subject with a carriage return, which ends a line only in JavaScript.
+        lines: bool,
     },
 }
 
@@ -354,6 +361,8 @@ fn extract_anchored_prefix(norm: &str, icase: bool, multiline: bool) -> Option<V
     if prefix.is_empty() { None } else { Some(prefix) }
 }
 
+/// Compiles the patterns that mean the same in JavaScript, for subjects in ASCII. The runtime
+/// (runtime/preg.js) translates the others.
 fn compile_pcre_native(pattern: &str) -> CachedPcre {
     let bytes = pattern.as_bytes();
     if bytes.len() < 2 || !pattern.is_ascii() {
@@ -392,6 +401,7 @@ fn compile_pcre_native(pattern: &str) -> CachedPcre {
     let mut is_unicode = false;
     let mut extended = false;
     let mut anchored_a = false;
+    let mut dollar_end_only = false;
     for mb in mods.bytes() {
         match mb {
             b'i' => icase = true,
@@ -400,9 +410,13 @@ fn compile_pcre_native(pattern: &str) -> CachedPcre {
             b'u' => is_unicode = true,
             b'x' => extended = true,
             b'A' => anchored_a = true,
-            b'D' | b'S' => {}
+            b'D' => dollar_end_only = true,
+            b'S' => {}
             _ => return CachedPcre::Unsupported,
         }
+    }
+    if anchored_a && multiline {
+        return CachedPcre::Unsupported;
     }
 
     let body_owned: String;
@@ -449,6 +463,10 @@ fn compile_pcre_native(pattern: &str) -> CachedPcre {
     let bb = body.as_bytes();
     let mut k = 0usize;
     let mut in_cls = false;
+    let mut groups = 0usize;
+    let mut names = Vec::new();
+    let mut ends = false;
+    let mut lines = multiline;
     let unescape_delim = close != b'/'
         && close != b'\\'
         && !matches!(
@@ -464,22 +482,22 @@ fn compile_pcre_native(pattern: &str) -> CachedPcre {
                 k += 2;
                 continue;
             }
-            if !in_cls {
-                if nx == b'A' {
-                    norm.push('^');
-                    k += 2;
-                    continue;
-                }
-                if nx == b'z' || nx == b'Z' {
-                    norm.push('$');
-                    k += 2;
-                    continue;
-                }
-                if nx == b'K' || nx == b'p' || nx == b'P' {
+            if !in_cls && !multiline && matches!(nx, b'A' | b'z' | b'Z') {
+                norm.push(if nx == b'A' { '^' } else { '$' });
+                ends |= nx == b'Z';
+                k += 2;
+                continue;
+            }
+            if nx.is_ascii_alphanumeric() {
+                let same = match nx {
+                    b'd' | b'D' | b'w' | b'W' | b's' | b'S' | b'n' | b'r' | b't' | b'f' => true,
+                    b'b' | b'B' => !in_cls,
+                    b'x' => bb.len() > k + 3 && bb[k + 2].is_ascii_hexdigit() && bb[k + 3].is_ascii_hexdigit(),
+                    _ => false,
+                };
+                if !same {
                     return CachedPcre::Unsupported;
                 }
-            } else if nx == b'p' || nx == b'P' {
-                return CachedPcre::Unsupported;
             }
             if is_unicode
                 && matches!(
@@ -497,10 +515,18 @@ fn compile_pcre_native(pattern: &str) -> CachedPcre {
             continue;
         }
         if c == b'[' && !in_cls {
+            // A `]` that comes first is one of the characters.
+            let first = k + 1 + usize::from(bb.get(k + 1) == Some(&b'^'));
+            if bb.get(first) == Some(&b']') {
+                return CachedPcre::Unsupported;
+            }
             in_cls = true;
             norm.push('[');
             k += 1;
             continue;
+        }
+        if c == b'[' && matches!(bb.get(k + 1), Some(b':' | b'.' | b'=')) {
+            return CachedPcre::Unsupported;
         }
         if c == b']' && in_cls {
             in_cls = false;
@@ -514,30 +540,46 @@ fn compile_pcre_native(pattern: &str) -> CachedPcre {
                     return CachedPcre::Unsupported;
                 }
                 if bb[k + 1] == b'?' {
-                    let b2 = bb.get(k + 2).copied().unwrap_or(0);
-                    let b3 = bb.get(k + 3).copied().unwrap_or(0);
-                    if b2 == b'P' && b3 == b'<' {
+                    let rest = &bb[k + 2..];
+                    let skip = match rest {
+                        [b':' | b'=' | b'!', ..] => 0,
+                        [b'P', b'<', ..] => 2,
+                        [b'<', b2, ..] if !matches!(b2, b'=' | b'!') => 1,
+                        // Atomic groups, lookbehind, inline flags, conditions, recursion.
+                        _ => return CachedPcre::Unsupported,
+                    };
+                    if skip > 0 {
+                        let name: Vec<u8> = rest[skip..]
+                            .iter()
+                            .copied()
+                            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                            .collect();
+                        let Ok(name) = String::from_utf8(name) else {
+                            return CachedPcre::Unsupported;
+                        };
+                        if name.is_empty() || bb.get(k + 2 + skip + name.len()) != Some(&b'>') {
+                            return CachedPcre::Unsupported;
+                        }
+                        groups += 1;
                         norm.push_str("(?<");
-                        k += 4;
+                        norm.push_str(&name);
+                        norm.push('>');
+                        k += 3 + skip + name.len();
+                        names.push((groups, name));
                         continue;
-                    }
-                    if b2 == b'>' {
-                        norm.push_str("(?:");
-                        k += 3;
-                        continue;
-                    }
-                    if matches!(b2, b'|' | b'-' | b'R' | b'0' | b'P') {
-                        return CachedPcre::Unsupported;
-                    }
-                    if matches!(b2, b'i' | b'm' | b's' | b'x' | b'U' | b'J') {
-                        return CachedPcre::Unsupported;
                     }
                 }
             }
-            if matches!(c, b'+' | b'*' | b'?' | b'}') && bb.get(k + 1) == Some(&b'+') {
-                norm.push(c as char);
-                k += 2;
-                continue;
+            match c {
+                b'(' => groups += usize::from(bb.get(k + 1) != Some(&b'?')),
+                b'$' => ends |= !multiline && !dollar_end_only,
+                b'.' => lines |= !dotall,
+                // A possessive quantifier, and `{,n}`, which is literal text in JavaScript.
+                b'+' | b'*' | b'?' | b'}' if bb.get(k + 1) == Some(&b'+') => {
+                    return CachedPcre::Unsupported;
+                }
+                b'{' if bb.get(k + 1) == Some(&b',') => return CachedPcre::Unsupported,
+                _ => {}
             }
         }
         norm.push(c as char);
@@ -574,6 +616,9 @@ fn compile_pcre_native(pattern: &str) -> CachedPcre {
             regex: Arc::new(re),
             anchored_start,
             anchored_prefix,
+            names,
+            ends,
+            lines,
         },
         Err(_) => CachedPcre::Unsupported,
     }
@@ -581,8 +626,9 @@ fn compile_pcre_native(pattern: &str) -> CachedPcre {
 
 // ---- Direct PHP JSON encoder / decoder helpers ----
 
+/// Writes a string. False if it is not valid UTF-8, which is an error in PHP.
 #[inline]
-fn php_json_quote_bytes(out: &mut Vec<u8>, bytes: &[u8], ascii: bool, esc_slash: bool, esc_uni: bool) {
+fn php_json_quote_bytes(out: &mut Vec<u8>, bytes: &[u8], ascii: bool, esc_slash: bool, esc_uni: bool) -> bool {
     if ascii {
         let mut clean = true;
         for &b in bytes {
@@ -595,7 +641,7 @@ fn php_json_quote_bytes(out: &mut Vec<u8>, bytes: &[u8], ascii: bool, esc_slash:
             out.push(b'"');
             out.extend_from_slice(bytes);
             out.push(b'"');
-            return;
+            return true;
         }
     }
 
@@ -605,7 +651,10 @@ fn php_json_quote_bytes(out: &mut Vec<u8>, bytes: &[u8], ascii: bool, esc_slash:
     } else {
         let mut raw = Vec::with_capacity(bytes.len());
         php_aes::utf8_to_latin1_into(bytes, bytes.len(), &mut raw);
-        utf8_owned = String::from_utf8_lossy(&raw).into_owned();
+        let Ok(text) = String::from_utf8(raw) else {
+            return false;
+        };
+        utf8_owned = text;
         &utf8_owned
     };
 
@@ -626,7 +675,8 @@ fn php_json_quote_bytes(out: &mut Vec<u8>, bytes: &[u8], ascii: bool, esc_slash:
                 out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[((u >> 4) & 0xF) as usize], HEX[(u & 0xF) as usize]]);
             }
             c if (c as u32) >= 0x80 => {
-                if esc_uni {
+                // The line separators are escaped even with JSON_UNESCAPED_UNICODE.
+                if esc_uni || matches!(c, '\u{2028}' | '\u{2029}') {
                     let mut units = [0u16; 2];
                     for &u in c.encode_utf16(&mut units).iter() {
                         out.extend_from_slice(&[
@@ -654,6 +704,7 @@ fn php_json_quote_bytes(out: &mut Vec<u8>, bytes: &[u8], ascii: bool, esc_slash:
         }
     }
     out.push(b'"');
+    true
 }
 
 struct PhpJsonParser<'s> {
@@ -758,9 +809,7 @@ impl<'s> PhpJsonParser<'s> {
             }
             let tok = std::str::from_utf8(slice).ok()?;
             if let Ok(iv) = tok.parse::<i64>() {
-                if (-9_007_199_254_740_991i64..=9_007_199_254_740_991i64).contains(&iv) {
-                    return Some(vm.make_bigint(iv as i128));
-                }
+                return Some(vm.make_bigint(iv as i128));
             }
             return crate::num_parse::parse_f64(tok).map(Value::num);
         }
@@ -804,6 +853,8 @@ impl<'s> PhpJsonParser<'s> {
         if js_str.is_ascii() {
             return Some(Value::heap(vm.heap.alloc_js(js_str)));
         }
+        // Half of a surrogate pair is an error in PHP.
+        std::str::from_utf8(js_str.as_bytes()).ok()?;
         let php_str = php_bytes_to_jsstr(js_str.as_bytes());
         Some(Value::heap(vm.heap.alloc_js(php_str)))
     }
@@ -918,6 +969,10 @@ impl<'s> PhpJsonParser<'s> {
                 }
                 self.i += 1;
                 let v = self.value(vm, depth + 1)?;
+                // Each key is compared with all before it. The runtime reads large objects.
+                if keys.len() >= 512 {
+                    return None;
+                }
                 if let Some(p) = keys.iter().position(|&prev| vm.php_key_eq(prev, k)) {
                     vals[p] = v;
                 } else {
@@ -1576,18 +1631,11 @@ impl<'p> Vm<'p> {
         if !map_v.is_heap() {
             return Ok(Value::UNDEFINED);
         }
-        let count = match self.heap.get(map_v.heap_index()) {
-            HeapObj::Map { keys, .. } => {
-                let mut c = 0i64;
-                for k in keys {
-                    if !k.is_hole() {
-                        c += 1;
-                    }
-                }
-                c
-            }
-            _ => return Ok(Value::UNDEFINED),
-        };
+        let map_idx = map_v.heap_index();
+        if !matches!(self.heap.get(map_idx), HeapObj::Map { .. }) {
+            return Ok(Value::UNDEFINED);
+        }
+        let count = self.coll_live_len(map_idx) as i64;
         Ok(self.php_int_val(count))
     }
 
@@ -1923,7 +1971,14 @@ impl<'p> Vm<'p> {
         } else {
             return Ok(Value::UNDEFINED);
         };
-        if (flags & (1 | 2 | 4 | 8 | 32 | 128)) != 0 {
+        // A limit that values with fewer levels than `stack` can pass is left to the runtime.
+        let max_depth = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+        if !max_depth.is_undefined() && !self.php_opt_i64(max_depth).is_some_and(|d| d >= 32) {
+            return Ok(Value::UNDEFINED);
+        }
+        // JSON_FORCE_OBJECT, JSON_UNESCAPED_SLASHES, JSON_UNESCAPED_UNICODE and JSON_THROW_ON_ERROR.
+        const THROW: i64 = 4_194_304;
+        if (flags & !(16 | 64 | 256 | THROW)) != 0 {
             return Ok(Value::UNDEFINED);
         }
         let force_obj = (flags & 16) != 0;
@@ -1934,7 +1989,9 @@ impl<'p> Vm<'p> {
         if !self.php_json_encode_val(val, force_obj, esc_slash, esc_uni, 0, &mut stack, &mut out) {
             return Ok(Value::UNDEFINED);
         }
-        self.php_fast_state().last_json_err = 0;
+        if (flags & THROW) == 0 {
+            self.php_fast_state().last_json_err = 0;
+        }
         let js = if esc_uni || out.is_ascii() {
             JsStr::from_ascii(out)
         } else {
@@ -1976,8 +2033,10 @@ impl<'p> Vm<'p> {
             return true;
         }
         if v.is_number() {
+            // Beyond these magnitudes PHP writes an exponent where JavaScript does not, or in
+            // another form. It also keeps the sign of -0.0.
             let f = v.as_f64();
-            if !f.is_finite() {
+            if f != 0.0 && !(1e-4..1e15).contains(&f.abs()) || f == 0.0 && f.is_sign_negative() {
                 return false;
             }
             out.extend_from_slice(fmt_f64(f).as_bytes());
@@ -1987,19 +2046,11 @@ impl<'p> Vm<'p> {
             return false;
         }
         let idx = v.heap_index();
-        if matches!(self.heap.get(idx), HeapObj::Str(_)) {
-            if let HeapObj::Str(s) = self.heap.get(idx) {
-                php_json_quote_bytes(out, s.as_bytes(), s.is_ascii(), esc_slash, esc_uni);
-                return true;
-            }
-        }
         if self.heap.is_str_like(idx) {
             self.heap.flatten(idx);
-            if let HeapObj::Str(s) = self.heap.get(idx) {
-                php_json_quote_bytes(out, s.as_bytes(), s.is_ascii(), esc_slash, esc_uni);
-                return true;
-            }
-            return false;
+        }
+        if let HeapObj::Str(s) = self.heap.get(idx) {
+            return php_json_quote_bytes(out, s.as_bytes(), s.is_ascii(), esc_slash, esc_uni);
         }
         let (map_v, is_list_hint, next_v) = match self.heap.get(idx) {
             HeapObj::BigInt(n) => {
@@ -2123,7 +2174,9 @@ impl<'p> Vm<'p> {
                     let HeapObj::Str(ks) = self.heap.get(kidx) else {
                         return false;
                     };
-                    php_json_quote_bytes(out, ks.as_bytes(), ks.is_ascii(), esc_slash, esc_uni);
+                    if !php_json_quote_bytes(out, ks.as_bytes(), ks.is_ascii(), esc_slash, esc_uni) {
+                        return false;
+                    }
                 } else if k.is_heap() {
                     if let HeapObj::BigInt(n) = self.heap.get(k.heap_index()) {
                         out.push(b'"');
@@ -2155,6 +2208,13 @@ impl<'p> Vm<'p> {
         let assoc_v = self.php_deref_fast(args.get(1).copied().unwrap_or(Value::FALSE));
         if assoc_v != Value::TRUE && self.php_opt_i64(assoc_v).is_none_or(|n| n == 0) {
             return Ok(Value::UNDEFINED);
+        }
+        // Another depth than the default, or any flag, is left to the runtime.
+        for (i, default) in [(2, 512), (3, 0)] {
+            let given = self.php_deref_fast(args.get(i).copied().unwrap_or(Value::UNDEFINED));
+            if !given.is_undefined() && self.php_opt_i64(given) != Some(default) {
+                return Ok(Value::UNDEFINED);
+            }
         }
         let Some(jidx) = self.php_flatten_str_idx(json_v) else {
             return Ok(Value::UNDEFINED);
@@ -2634,16 +2694,10 @@ impl<'p> Vm<'p> {
         if !flags_v.is_undefined() && flags_v != Value::NULL && self.php_opt_i64(flags_v) != Some(0) {
             return Ok(Value::UNDEFINED);
         }
-        let off = if offset_v.is_undefined() || offset_v == Value::NULL {
-            0usize
-        } else if let Some(o) = self.php_opt_i64(offset_v) {
-            if o < 0 {
-                return Ok(Value::UNDEFINED);
-            }
-            o as usize
-        } else {
+        // From an offset, the pattern still sees what is before it.
+        if !offset_v.is_undefined() && self.php_opt_i64(offset_v) != Some(0) {
             return Ok(Value::UNDEFINED);
-        };
+        }
 
         let Some(pat_idx) = self.php_flatten_str_idx(pat_v) else {
             return Ok(Value::UNDEFINED);
@@ -2689,7 +2743,7 @@ impl<'p> Vm<'p> {
             Hit {
                 full: std::ops::Range<usize>,
                 caps: Vec<Option<std::ops::Range<usize>>>,
-                named: Vec<(String, Option<std::ops::Range<usize>>)>,
+                names: Vec<(usize, String)>,
             },
         }
 
@@ -2707,18 +2761,20 @@ impl<'p> Vm<'p> {
                     regex,
                     anchored_start,
                     anchored_prefix,
+                    names,
+                    ends,
+                    lines,
                 }) => {
-                    let full_bytes = ss.as_bytes();
-                    let sub_bytes = if off >= full_bytes.len() {
-                        &full_bytes[full_bytes.len()..]
-                    } else {
-                        &full_bytes[off..]
-                    };
+                    let sub_bytes = ss.as_bytes();
                     if anchored_prefix
                         .as_deref()
                         .is_some_and(|pfx| !sub_bytes.starts_with(pfx))
                     {
                         MatchOut::Miss
+                    } else if *ends && sub_bytes.last() == Some(&b'\n')
+                        || *lines && memchr::memchr(b'\r', sub_bytes).is_some()
+                    {
+                        MatchOut::Fallback
                     } else {
                         let sub_str = std::str::from_utf8(sub_bytes).unwrap_or("");
                         #[cfg(feature = "safe-sandbox")]
@@ -2745,15 +2801,10 @@ impl<'p> Vm<'p> {
                             None => MatchOut::Fallback,
                             Some(None) => MatchOut::Miss,
                             Some(Some(m)) => {
-                                let named = if m.named_groups().len() == 0 {
-                                    Vec::new()
-                                } else {
-                                    m.named_groups().map(|(n, r)| (n.to_owned(), r)).collect()
-                                };
                                 MatchOut::Hit {
                                     full: m.range(),
                                     caps: m.captures,
-                                    named,
+                                    names: names.clone(),
                                 }
                             }
                         }
@@ -2777,20 +2828,17 @@ impl<'p> Vm<'p> {
                 }
                 Ok(Value::small_bigint(0).unwrap())
             }
-            MatchOut::Hit { full, caps, named } => {
+            MatchOut::Hit { full, caps, names } => {
                 if !matches_ref.is_undefined() {
                     let mut cap_limit = caps.len();
                     while cap_limit > 0 && caps[cap_limit - 1].is_none() {
                         cap_limit -= 1;
                     }
-                    let mut keys = Vec::with_capacity(1 + cap_limit + named.len());
-                    let mut vals = Vec::with_capacity(1 + cap_limit + named.len());
+                    let mut keys = Vec::with_capacity(1 + cap_limit + names.len());
+                    let mut vals = Vec::with_capacity(1 + cap_limit + names.len());
                     // Build match strings directly via `JsStr::from_ascii_slice` (no `sub_bytes.to_vec()`!).
                     let full_js = match self.heap.get(subj_idx) {
-                        HeapObj::Str(ss) => {
-                            let b = &ss.as_bytes()[off..];
-                            JsStr::from_ascii_slice(&b[full])
-                        }
+                        HeapObj::Str(ss) => JsStr::from_ascii_slice(&ss.as_bytes()[full]),
                         _ => return Ok(Value::UNDEFINED),
                     };
                     keys.push(self.php_int_val(0));
@@ -2798,34 +2846,22 @@ impl<'p> Vm<'p> {
                     for (ci, r_opt) in caps.into_iter().take(cap_limit).enumerate() {
                         let cap_js = match r_opt {
                             Some(r) => match self.heap.get(subj_idx) {
-                                HeapObj::Str(ss) => {
-                                    let b = &ss.as_bytes()[off..];
-                                    JsStr::from_ascii_slice(&b[r])
-                                }
+                                HeapObj::Str(ss) => JsStr::from_ascii_slice(&ss.as_bytes()[r]),
                                 _ => return Ok(Value::UNDEFINED),
                             },
                             None => JsStr::from_ascii_slice(&[]),
                         };
+                        let val = Value::heap(self.heap.alloc_js(cap_js));
+                        // A named group is there under its name and then its number.
+                        if let Some((_, name)) = names.iter().find(|(g, _)| *g == ci + 1) {
+                            keys.push(self.php_intern_ascii(name.as_bytes()));
+                            vals.push(val);
+                        }
                         keys.push(self.php_int_val((ci + 1) as i64));
-                        vals.push(Value::heap(self.heap.alloc_js(cap_js)));
+                        vals.push(val);
                     }
                     let next_k = (1 + cap_limit) as i64;
-                    let is_list = named.is_empty();
-                    for (gn, r_opt) in named {
-                        let Some(r) = r_opt else {
-                            continue;
-                        };
-                        let gk = self.php_intern_ascii(gn.as_bytes());
-                        let gv_js = match self.heap.get(subj_idx) {
-                            HeapObj::Str(ss) => {
-                                let b = &ss.as_bytes()[off..];
-                                JsStr::from_ascii_slice(&b[r])
-                            }
-                            _ => return Ok(Value::UNDEFINED),
-                        };
-                        keys.push(gk);
-                        vals.push(Value::heap(self.heap.alloc_js(gv_js)));
-                    }
+                    let is_list = names.is_empty();
                     if let Some(arr) = self.php_alloc_array(keys, vals, next_k, is_list) {
                         self.php_set_ref(matches_ref, arr);
                     }

@@ -1,0 +1,35 @@
+["A.x","A","A",true]
+["A.x","A","B",true]
+["none","A","P",true]
+["P.x","P","P",true]
+["none","A","P",true]
+["B.x","B","B",true]
+["none","P","B",true]
+"A.x"
+"B.x"
+[false,"A","A"]
+null
+[false,"B","B"]
+[null,null]
+["A","A.p"]
+Error: Cannot access private property A::$x
+"A.x"
+"A.x"
+"A.x"
+"P.x"
+"B.x"
+Error: Cannot access private property A::$x
+"A.x"
+"P.x"
+Error: Using $this when not in object context
+"P"
+"priv"
+null
+"P.x"
+["B.x","B","B",true]
+["A.x1","A.x2"]
+"B"
+"ABC"
+["A.x","A","B",true]
+"sm:B"
+"sm:B"
