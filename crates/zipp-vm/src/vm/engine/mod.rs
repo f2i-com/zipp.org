@@ -87,6 +87,8 @@ mod jit_plans;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod lazy_install;
 mod method_inline;
+#[cfg(jit_native)]
+mod native_quick;
 #[cfg(not(feature = "wasm-no-fs-loader"))]
 mod modules;
 #[cfg(feature = "wasm-no-fs-loader")]
@@ -117,5 +119,5 @@ mod spread_args;
 pub(crate) use run::{CtorChainTarget, GLOBAL_OWN_INLINE_WORDS};
 #[cfg(jit_native)]
 pub(crate) use run::{
-    DerivedCtorChainEntry, CTOR_CHAIN_NEW_CLASS_OK, DERIVED_CTOR_CHAIN_SLOTS, WINDOWED_BAILED,
+    DerivedCtorChainEntry, CTOR_CHAIN_NEW_CLASS_OK, CTOR_CHAIN_PLAIN, DERIVED_CTOR_CHAIN_SLOTS, WINDOWED_BAILED,
 };

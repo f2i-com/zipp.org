@@ -1691,6 +1691,17 @@ const PROMISE_THEN_ID: u16 = const_proto_method_id(7, "then");
 const PROMISE_CATCH_ID: u16 = const_proto_method_id(7, "catch");
 const PROMISE_FINALLY_ID: u16 = const_proto_method_id(7, "finally");
 const ARRAY_VALUES_ID: u16 = const_proto_method_id(0, "values");
+/// The collection methods `Vm::native_quick` answers.
+#[cfg(jit_native)]
+pub const SET_ADD: u16 = const_proto_method_id(3, "add");
+#[cfg(jit_native)]
+pub const SET_HAS: u16 = const_proto_method_id(3, "has");
+#[cfg(jit_native)]
+pub const MAP_GET: u16 = const_proto_method_id(4, "get");
+#[cfg(jit_native)]
+pub const MAP_HAS: u16 = const_proto_method_id(4, "has");
+#[cfg(jit_native)]
+pub const MAP_SET: u16 = const_proto_method_id(4, "set");
 
 /// Native id of the two String prototype methods served by the guarded
 /// RegExp-string direct-call lane. Resolved at compile time from

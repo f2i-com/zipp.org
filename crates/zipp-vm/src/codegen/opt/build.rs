@@ -4792,7 +4792,7 @@ fn body_ok(p: &FuncProto) -> bool {
         || p.is_generator
         || p.is_async
         || !rest_ok
-        || p.arguments_reg.is_some()
+        || (p.arguments_reg.is_some() && !(p.args_count_only && super::super::args_count_entry_enabled()))
         || !p.eval_sites.is_empty()
         || (p.param_count as usize) >= nregs.max(1))
 }
@@ -6166,7 +6166,7 @@ fn build_with(
         let mut insts = Vec::new();
         let undef = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged);
         for (r, d) in defs.iter_mut().enumerate() {
-            *d = if r <= p.param_count as usize || Some(r as u16) == rest_apply_reg {
+            *d = if r <= p.param_count as usize || Some(r as u16) == rest_apply_reg || Some(r as u16) == p.arguments_reg {
                 let v = b.push(Op::Param(r as u16), Rep::Tagged, None);
                 insts.push(v);
                 v

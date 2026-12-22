@@ -1884,12 +1884,13 @@ pub(crate) extern "efiapi" fn jit_call_ic_cross(
             let func_id = (packed_fip >> 32) as u32;
             let caller_regs = u64::from(vm.func(func_id as usize).reg_count.max(1));
             let packed = u64::from(argc) | (caller_regs << 16);
+            let (callee_bits, this) = vm.jit_unbound_callee(*caller_base_ptr.add(callee_reg));
             let r = vm.jit_cross_call_impl::<false>(
                 caller_base_ptr,
                 caller_base_ptr.add(arg_base),
                 packed,
-                *caller_base_ptr.add(callee_reg),
-                None,
+                callee_bits,
+                this,
             );
             if r != crate::codegen::SELF_CALL_DEOPT {
                 return r;
@@ -4350,6 +4351,15 @@ pub(crate) extern "efiapi" fn jit_call_with_this_cross(
                 }
             }
         }
+        // A builtin with its receiver given (`add.call(set, v)`, a captured
+        // `push`): no recompile finds a lane for one, so it is not counted.
+        if callee.is_heap() {
+            if let HeapObj::Native(nid) = *vm.heap.get(callee.heap_index()) {
+                if let Some(r) = vm.jit_native_this_call(nid, this, caller_base_ptr, arg_base, argc as u16) {
+                    return r;
+                }
+            }
+        }
         // The site's planned lanes missed: past a threshold the body is
         // recompiled from the cache as it is now.
         vm.jit.note_call_fallback((packed_fip >> 32) as u32, packed_fip as u32);
@@ -4912,6 +4922,85 @@ fn jit_string_key_miss(vm: &Vm<'_>, idx: u32, map: &ObjMap, key: &str) -> Option
     vm.plain_string_key_miss(idx, map, key)
 }
 
+/// `obj[k]`, with the string `k` in heap slot `kidx`, by the memos that serve
+/// `obj.k`: for a name the receiver does not own and that a class, a
+/// prototype chain or a function answers. The second miss of a string gives
+/// it a key id (`Vm::keyed_id_memo`), which `<stub:keyed_get>` then probes
+/// for, so a table of handlers, a set made with `Object.create(other)` or a
+/// method picked by name reads as fast as a named property. An own property
+/// and an absence on a plain object without a chain are `keyed_slot_memo`'s.
+/// `None` leaves the read to the caller: what the memos do not take, and the
+/// names a computed key can spell and a named one cannot (`__proto__` among
+/// them, whose lookup is not a plain one).
+#[cfg(jit_native)]
+#[inline(never)]
+fn keyed_get_by_id(vm: &mut Vm, obj: Value, kidx: u32) -> Option<Value> {
+    if !crate::vm::keyed_by_id_enabled() || !vm.deferred_ns_state.is_empty() {
+        return None;
+    }
+    let HeapObj::Str(js) = vm.heap.get(kidx) else { return None };
+    if !js.is_wellformed() {
+        return None;
+    }
+    let k = js.as_str_wf();
+    if k.len() > 64
+        || k == "__proto__"
+        || !k.as_bytes().first().is_some_and(|b| !(b.is_ascii_digit() || matches!(b, b'-' | b'#' | b'@')))
+    {
+        return None;
+    }
+    let oidx = obj.heap_index();
+    match vm.heap.get(oidx) {
+        HeapObj::Object(m) => {
+            if (m.class.is_none() && !vm.proto_of.get_copied(oidx).is_some_and(|p| p.is_heap()))
+                || vm.own_pos(m, k).is_some()
+            {
+                return None;
+            }
+        }
+        HeapObj::Class(_) | HeapObj::Func(_) | HeapObj::Closure { .. } => {}
+        _ => return None,
+    }
+    if vm.keyed_id_memo.is_empty() {
+        let empty = crate::vm::KeyedIdMemo { key: u32::MAX, ver: 0, id: 0, declined: 0 };
+        vm.keyed_id_memo = vec![empty; crate::vm::KEYED_ID_MEMO_SLOTS];
+        vm.keyed_id_memo_raw = vm.keyed_id_memo.as_ptr() as u64;
+    }
+    let slot = kidx as usize & (crate::vm::KEYED_ID_MEMO_SLOTS - 1);
+    let ver = vm.heap.version_of(kidx);
+    let mut e = vm.keyed_id_memo[slot];
+    if e.key != kidx || e.ver != ver {
+        vm.keyed_id_memo[slot] = crate::vm::KeyedIdMemo { key: kidx, ver, id: 0, declined: 0 };
+        return None;
+    }
+    if e.id == 0 {
+        // SAFETY: naming a key touches no heap string.
+        let k: &str = unsafe { &*(k as *const str) };
+        if vm.prop_key_map.len() >= crate::vm::KEYED_ID_MAX_NAMES && !vm.prop_key_map.contains_key(k) {
+            return None;
+        }
+        e.id = vm.prop_key_id_str(k);
+        // From here the version proves the bytes.
+        vm.heap.freeze_shared_str(kidx);
+        vm.keyed_id_memo[slot] = e;
+    } else if e.declined >= 8 {
+        // Mostly an accessor's name: one try in 64 finds out if it still is.
+        vm.keyed_id_memo[slot].declined = if e.declined >= 71 { 7 } else { e.declined + 1 };
+        return None;
+    }
+    let HeapObj::Str(js) = vm.heap.get(kidx) else { return None };
+    // SAFETY: the walk writes the memos and mirrors only. The string is
+    // frozen, and nothing is allocated or freed in the heap while it runs.
+    let k: &str = unsafe { &*(js.as_str_wf() as *const str) };
+    let (bits, _) = mega_get_prop_by_key(vm, obj, e.id, k);
+    if bits == crate::codegen::SELF_CALL_DEOPT {
+        vm.keyed_id_memo[slot].declined = e.declined + 1;
+        return None;
+    }
+    vm.keyed_id_memo[slot].declined = 0;
+    Some(Value::from_bits(bits))
+}
+
 #[cfg(jit_native)]
 pub(crate) extern "efiapi" fn jit_get_index(
     vm: *mut core::ffi::c_void,
@@ -5186,6 +5275,20 @@ pub(crate) extern "efiapi" fn jit_get_index(
             }
             return crate::codegen::SELF_CALL_DEOPT;
         }
+        #[cfg(jit_native)]
+        if plain_receiver
+            && matches!(
+                vm.heap.get(oidx),
+                HeapObj::Object(_) | HeapObj::Class(_) | HeapObj::Func(_) | HeapObj::Closure { .. }
+            )
+        {
+            // SAFETY: exclusive view for this lookup only; it runs no
+            // JavaScript, and the shared view is derived again below.
+            if let Some(v) = keyed_get_by_id(unsafe { &mut *vm_raw }, arr, kidx) {
+                return v.bits();
+            }
+        }
+        let vm = unsafe { &*(vm_raw as *const Vm) };
         // ("@@…" is escaped as a key — `key_of` — so it takes the slow path.)
         if let HeapObj::Str(js) = vm.heap.get(kidx) {
             if js.is_wellformed() && !js.as_bytes().starts_with(b"@@") {
@@ -14079,8 +14182,20 @@ fn inline_mega_get_prop_inner(vm: &mut Vm, obj_bits: u64, packed: u64) -> (u64, 
     if is_private_key(key) {
         return (crate::codegen::SELF_CALL_DEOPT, false);
     }
-    let idx = obj.heap_index();
     let key_id = vm.prop_key_id(func_id, name_idx);
+    mega_get_prop_by_key(vm, obj, key_id, key)
+}
+
+/// `obj.key` as the walk (`Vm::ic_walk`) answers it, and the memos of
+/// `key_id` filled for the next one: own data, a class method, inherited data
+/// or a proved absence. `SELF_CALL_DEOPT` for everything else (an accessor,
+/// whose getter is remembered; an exotic receiver or link). The caller has
+/// excluded private names and deferred namespaces. No JavaScript runs and
+/// nothing is allocated in the VM's heap.
+#[cfg(jit_native)]
+#[inline(always)]
+fn mega_get_prop_by_key(vm: &mut Vm, obj: Value, key_id: u32, key: &str) -> (u64, bool) {
+    let idx = obj.heap_index();
     let recv_shape = match vm.heap.get(idx) {
         HeapObj::Object(m) => {
             if !vm.ic_obj_ok(idx) {
@@ -15226,6 +15341,9 @@ pub(crate) extern "efiapi" fn jit_get_prop_miss(
         if let HeapObj::RegExp(re) = vm.heap.get(idx) {
             return re.last_index.bits();
         }
+    }
+    if let Some(bits) = vm.jit_native_call_apply_read(obj, key, site_idx) {
+        return bits;
     }
     // An Array here missed the emitted read of its method
     // (`emit_inline_arr_proto_prop`) when its mirror entry was not settled:
@@ -17334,16 +17452,17 @@ const ADD_RUN_BARREN_CALLS: u32 = 32;
 const ADD_RUN_MAX_CALLS: u32 = 8192;
 
 /// One proof of a fused run of appends (`Op::AddRun`), or the note that it
-/// was not proved (`plan_bits` 0), for a site and a receiver's hot-mirror
-/// word (its shape before the run and its class). 64 bytes: the emitted
-/// probe reads these offsets.
+/// was not proved (`plan_bits` 0), for a site and a receiver's shape before
+/// the run and its owner: a class instance's class, else the object's own
+/// [[Prototype]]. 64 bytes: the emitted probe reads these offsets.
 #[cfg(jit_native)]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AddRunEntry {
     /// The `AddRunSite`'s address; 0 in an empty entry.
     pub(crate) site: u64,
-    /// The shape before the run, and the class's fid word above it.
+    /// The shape before the run, and the owner above it: the class's fid
+    /// word (bit 31 set), or the [[Prototype]]'s heap index (bit 31 clear).
     pub(crate) mirror: u64,
     /// The shape after the last store.
     pub(crate) after: u32,
@@ -17355,7 +17474,9 @@ pub(crate) struct AddRunEntry {
     /// The properties the receiver has before the run.
     pub(crate) n0: u32,
     /// Bit 0: some store's proof walked past the classes (`chain_epoch` is
-    /// checked). Set in a note, whose reason may lie anywhere.
+    /// checked). Set in a note, whose reason may lie anywhere. Bit 1
+    /// (`ADD_RUN_PLAIN`): the owner is a [[Prototype]], so only the chain
+    /// is checked; bit 0 is then set too.
     pub(crate) flags: u8,
     pub(crate) _pad: [u8; 19],
 }
@@ -17375,6 +17496,10 @@ const _: () = {
     assert!(ADD_RUN_SETS == 1 << 11);
 };
 
+/// `AddRunEntry::flags`: the owner is the object's [[Prototype]].
+#[cfg(jit_native)]
+pub(crate) const ADD_RUN_PLAIN: u8 = 2;
+
 /// A site's share of its set's hash.
 #[cfg(jit_native)]
 #[inline(always)]
@@ -17392,8 +17517,43 @@ fn add_run_set(site: u64, mirror: u64) -> usize {
     (h.wrapping_mul(0x27D4_EB2F) >> 21) as usize
 }
 
-/// What a fused run of appends to `idx`, an instance of `class` with shape
-/// `before`, leads to: the last shape, its key list's borrowed handle, and
+/// The chain of a plain object's append of `key`: the objects from its
+/// [[Prototype]] down to the one that holds a writable data property of that
+/// name, or to the end, in `hops`. `None` when a setter or a read-only
+/// property governs the store, when an object of the chain is not an
+/// ordinary one, or when there are more of them than `hops` takes: what
+/// `jit_set_prop_miss_cold` asks before it records an add way.
+#[cfg(jit_native)]
+fn plain_add_chain(vm: &Vm, idx: u32, key: &str, hops: &mut [u32]) -> Option<usize> {
+    let mut cur = idx;
+    let mut n = 0usize;
+    loop {
+        let next = match vm.proto_of.get(&cur) {
+            Some(p) if p.is_heap() => p.heap_index(),
+            Some(_) => return Some(n),
+            None if vm.obj_proto == 0 || cur == vm.obj_proto => return Some(n),
+            None => vm.obj_proto,
+        };
+        if n == hops.len() || !vm.ic_obj_ok(next) {
+            return None;
+        }
+        hops[n] = next;
+        n += 1;
+        match vm.heap.get(next) {
+            HeapObj::Object(m) if !m.is_ctor && m.class.is_none() => {
+                if let Some(i) = crate::vm::ic::own_pos_in(&vm.own_slot_cache, m, key) {
+                    return m.is_writable_data_at(i).then_some(n);
+                }
+            }
+            _ => return None,
+        }
+        cur = next;
+    }
+}
+
+/// What a fused run of appends to `idx`, an instance of `class` (or, with
+/// none, an object with a [[Prototype]] of its own) with shape `before`,
+/// leads to: the last shape, its key list's borrowed handle, and
 /// whether any store's proof walked past the classes. `None` when some
 /// store is not a plain append there.
 ///
@@ -17411,7 +17571,7 @@ fn add_run_set(site: u64, mirror: u64) -> usize {
 fn add_run_proof(
     vm: &mut Vm,
     idx: u32,
-    class: u32,
+    class: Option<u32>,
     before: u32,
     keys: &[crate::codegen::AddRunKey],
 ) -> Option<(u32, u64, bool)> {
@@ -17448,11 +17608,21 @@ fn add_run_proof(
         if held || seen.contains(&text) {
             return None;
         }
-        let mut hops = [(0u32, 0u32); ADD_WAY_HOPS];
-        let n = vm.class_add_chain(idx, class, &text, &mut hops)?;
-        for &(h, _) in &hops[..n] {
-            vm.heap.guard_version(h);
-        }
+        let n = if let Some(class) = class {
+            let mut hops = [(0u32, 0u32); ADD_WAY_HOPS];
+            let n = vm.class_add_chain(idx, class, &text, &mut hops)?;
+            for &(h, _) in &hops[..n] {
+                vm.heap.guard_version(h);
+            }
+            n
+        } else {
+            let mut hops = [0u32; ADD_WAY_HOPS];
+            let n = plain_add_chain(vm, idx, &text, &mut hops)?;
+            for &h in &hops[..n] {
+                vm.heap.guard_version(h);
+            }
+            n
+        };
         chain |= n != 0;
         let after = crate::shape::add(shape, &text, data);
         if after == crate::shape::DICT {
@@ -17501,26 +17671,49 @@ pub(crate) extern "efiapi" fn jit_add_run_prove(vm: *mut core::ffi::c_void, obj_
     }
     let idx = obj.heap_index();
     let (before, class) = match vm.heap.get(idx) {
-        HeapObj::Object(m) if m.extensible && !m.is_ctor && !m.class_proto => match m.class {
-            Some(c) if m.shape() != crate::shape::DICT => (m.shape(), c),
-            _ => return 0,
-        },
+        HeapObj::Object(m)
+            if m.extensible
+                && !m.is_ctor
+                && !m.class_proto
+                && m.shape() != crate::shape::DICT
+                && (m.class.is_some() || crate::codegen::add_run_plain_enabled()) =>
+        {
+            (m.shape(), m.class)
+        }
         _ => return 0,
     };
     if idx == vm.obj_proto
         || !vm.deferred_ns_state.is_empty()
         || !vm.ic_obj_ok(idx)
-        || vm.class_inst_has_proto(idx)
     {
         return 0;
     }
-    let fid = crate::heap::class_mirror_fid(class);
     let hot = vm.heap.hot_mirror_of(idx);
-    if fid == crate::heap::FID_MIRROR_NONE || hot.shape != before || hot.fid != fid {
+    if hot.shape != before {
         return 0;
     }
-    let mirror = u64::from(before) | (u64::from(fid) << 32);
-    let class_ver = vm.heap.version_of(class);
+    let (owner, class_ver, plain) = match class {
+        Some(class) => {
+            let fid = crate::heap::class_mirror_fid(class);
+            if fid == crate::heap::FID_MIRROR_NONE || hot.fid != fid || vm.class_inst_has_proto(idx) {
+                return 0;
+            }
+            (fid, vm.heap.version_of(class), 0)
+        }
+        None => {
+            // The object `new F()` made has `F.prototype`: one with none of
+            // its own in the table keeps its separate stores.
+            let proto = match vm.proto_of.get(&idx) {
+                Some(p) if p.is_heap() => p.heap_index(),
+                _ => return 0,
+            };
+            if hot.fid != crate::heap::FID_MIRROR_NONE || proto >> 31 != 0 {
+                return 0;
+            }
+            (proto, 0, ADD_RUN_PLAIN)
+        }
+    };
+    let mirror = u64::from(before) | (u64::from(owner) << 32);
     let epoch = vm.class_proto_epoch;
     let chain_epoch = vm.heap.chain_epoch;
     let n0 = crate::shape::len(before);
@@ -17552,7 +17745,8 @@ pub(crate) extern "efiapi" fn jit_add_run_prove(vm: *mut core::ffi::c_void, obj_
                 chain_epoch,
                 plan_bits,
                 n0,
-                flags: u8::from(chain),
+                // A plain object's chain has its [[Prototype]] at least.
+                flags: u8::from(chain || plain != 0) | plain,
                 _pad: [0; 19],
             };
             s.proved.store(s.proved.load(Relaxed).saturating_add(1), Relaxed);
@@ -17577,7 +17771,7 @@ pub(crate) extern "efiapi" fn jit_add_run_prove(vm: *mut core::ffi::c_void, obj_
                 chain_epoch,
                 plan_bits: 0,
                 n0,
-                flags: 1,
+                flags: 1 | plain,
                 _pad: [0; 19],
             };
             0
@@ -21447,7 +21641,7 @@ impl<'p> Vm<'p> {
         this_v: Value,
     ) -> bool {
         let (namespace, native_id) = static_fn_intrinsic(op);
-        // The Promise and Number statics' namespaces have slots of their own:
+        // The namespaces with slots of their own (`builtin_ns_index`):
         // resolved from the op, not by comparing the namespace's name, which
         // `Promise.resolve` in a loop paid on every call.
         use crate::bytecode::StaticFn as S;
@@ -21457,18 +21651,22 @@ impl<'p> Vm<'p> {
             | S::PromiseAll
             | S::PromiseAllSettled
             | S::PromiseRace
-            | S::PromiseAny => Some(5),
-            S::NumberIsInteger | S::NumberIsNaN | S::NumberIsFinite | S::NumberIsSafeInteger => Some(4),
-            S::PerformanceNow => Some(8),
-            _ => None,
+            | S::PromiseAny => 5,
+            S::NumberIsInteger | S::NumberIsNaN | S::NumberIsFinite | S::NumberIsSafeInteger => 4,
+            S::ObjectCreate
+            | S::ObjectAssign
+            | S::ObjectFromEntries
+            | S::ObjectDefineProperty
+            | S::ObjectDefineProperties
+            | S::ObjectGetOwnPropertyDescriptor
+            | S::ObjectGetOwnPropertyNames
+            | S::ObjectGetPrototypeOf => 2,
+            S::ArrayOf => 3,
+            S::StringFromCharCode | S::StringFromCodePoint => 7,
+            S::PerformanceNow => 8,
         };
-        match ns {
-            Some(i) => {
-                debug_assert_eq!(builtin_ns_index(namespace), Some(i));
-                self.native_on_intrinsic_receiver(self.builtin_ns_slots[i], native_id, callee, this_v)
-            }
-            None => self.static_builtin_is_intrinsic(namespace, native_id, callee, this_v),
-        }
+        debug_assert_eq!(builtin_ns_index(namespace), Some(ns));
+        self.native_on_intrinsic_receiver(self.builtin_ns_slots[ns], native_id, callee, this_v)
     }
 }
 

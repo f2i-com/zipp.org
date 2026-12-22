@@ -18340,11 +18340,12 @@ impl Em<'_> {
     ///
     /// The checks are those each store's own stub makes before it appends
     /// (`emit_mega_set_prop_stub`'s add way, `emit_keyed_memo_set_stub`'s),
-    /// made once: an instance of a class, with a shape, no [[Prototype]] of
-    /// its own and none of the realm's special objects; the proof the VM
-    /// holds for the site, the shape and the class (`Vm::add_run_memo`),
-    /// with the class and the chain as they were when it was made, asked
-    /// for when there is none (`jit_add_run_prove`); the map
+    /// made once: none of the realm's special objects, with a shape, and
+    /// either an instance of a class with no [[Prototype]] of its own or a
+    /// plain object with one; the proof the VM holds for the site, the shape
+    /// and that owner (`Vm::add_run_memo`), with the class and the chain as
+    /// they were when it was made, asked for when there is none
+    /// (`jit_add_run_prove`); the map
     /// in the representation an inline append needs, extensible, with the
     /// length the proof expects and room in its slab for every value; and
     /// young, so that no store needs a barrier. After the first value is
@@ -18395,6 +18396,49 @@ impl Em<'_> {
                 ; cmp edx, DWORD [rdi + JIT_OBJ_PROTO_IDX_OFFSET as i32]
                 ; je => lf
             );
+            let class_owner = self.ops.new_dynamic_label();
+            let chain = self.ops.new_dynamic_label();
+            dynasm!(self.ops
+                // The mirror word: the shape, and above it the fid word,
+                // which names the class of a class's instance.
+                ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                ; lea r11, [rdx + rdx]
+                ; mov rcx, [r10 + r11 * 8]
+                ; test ecx, ecx
+                ; jz => lf
+                ; mov rax, rcx
+                ; shr rax, 32
+                ; cmp eax, crate::heap::FID_MIRROR_NONE as i32
+                ; jne => class_owner
+            );
+            if super::super::add_run_plain_enabled() {
+                dynasm!(self.ops
+                    // No class's: the owner is the [[Prototype]] it was made
+                    // with (`rcx`: the shape below, its index above).
+                    ; cmp rdx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+                    ; jae => lf
+                    ; mov r11, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+                    ; mov r11, [r11 + rdx * 8]
+                    ; mov rax, r11
+                    ; shr rax, 48
+                    ; cmp eax, 0x7FFD
+                    ; jne => lf
+                    ; mov eax, r11d
+                    ; test eax, eax
+                    ; js => lf
+                    ; mov ecx, ecx
+                    ; shl r11, 32
+                    ; or rcx, r11
+                    ; jmp => proto_ok
+                );
+            } else {
+                dynasm!(self.ops ; jmp => lf);
+            }
+            dynasm!(self.ops
+                ; => class_owner
+                ; test eax, eax
+                ; jns => lf
+            );
             if crate::vm::class_reproto_latch_enabled() {
                 dynasm!(self.ops
                     ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CLASS_REPROTO as i8
@@ -18408,19 +18452,6 @@ impl Em<'_> {
                 ; cmp QWORD [r11 + rdx * 8], 0
                 ; jne => lf
                 ; => proto_ok
-                // The mirror word: the shape, and above it the fid word,
-                // which names the class of a class's instance.
-                ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-                ; lea r11, [rdx + rdx]
-                ; mov rcx, [r10 + r11 * 8]
-                ; test ecx, ecx
-                ; jz => lf
-                ; mov rax, rcx
-                ; shr rax, 32
-                ; test eax, eax
-                ; jns => lf
-                ; cmp eax, crate::heap::FID_MIRROR_NONE as i32
-                ; je => lf
                 // The proof's set (`helpers_misc::add_run_set`).
                 ; imul eax, eax, 0x85EB_CA77u32 as i32
                 ; imul r11d, ecx, 0x9E37_79B1u32 as i32
@@ -18445,7 +18476,10 @@ impl Em<'_> {
                 ; cmp [r11 + 8], rcx
                 ; jne => prove
                 ; => found
-                // The class and the chain as they were when it was made.
+                // The class and the chain as they were when it was made; a
+                // plain object has only the chain.
+                ; test BYTE [r11 + 44], crate::vm::ADD_RUN_PLAIN as i8
+                ; jnz => chain
                 ; mov eax, DWORD [rdi + JIT_CLASS_PROTO_EPOCH_OFFSET as i32]
                 ; cmp DWORD [r11 + 24], eax
                 ; jne => prove
@@ -18457,6 +18491,7 @@ impl Em<'_> {
                 ; jne => prove
                 ; test BYTE [r11 + 44], 1
                 ; jz BYTE => chain_ok
+                ; => chain
                 ; mov eax, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
                 ; cmp DWORD [r11 + 28], eax
                 ; jne => prove

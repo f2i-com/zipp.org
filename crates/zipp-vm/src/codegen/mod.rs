@@ -1195,6 +1195,14 @@ env_off_switch!(
 );
 
 env_off_switch!(
+    /// Fused constructor stores to an object that is no class's instance:
+    /// `function Node() { this.a = x; this.b = y; }`, proved for the
+    /// starting shape and the object's [[Prototype]]. Off, only a class
+    /// instance's stores are fused.
+    fn add_run_plain_enabled() = "ZIPP_NO_ADD_RUN_PLAIN"
+);
+
+env_off_switch!(
     /// Tier O builds no second check of a `this` it has already checked in
     /// the same register (`Instr::ThisCheck` after `super()` returned).
     /// Off, every check is built.
@@ -1668,6 +1676,10 @@ pub struct Cross3MethodPlan {
 /// its `fid` at the call site. The OK bit also guarantees a non-null native
 /// entry. Invalidation clears the entry and its flags together.
 pub(crate) const CROSS_DYN_OK: u32 = 1 << 0;
+/// The widest register window `<stub:cross3_dyn>` opens. A parser's one big
+/// `switch` has hundreds of registers (Domino's `in_body_mode` 683), and at
+/// 512 each of its tokens went by way of `jit_call_ic_cross`.
+pub(crate) const CROSS_DYN_MAX_REGS: u16 = 4096;
 pub(crate) const CROSS_DYN_ARROW: u32 = 1 << 1;
 pub(crate) const CROSS_DYN_STRICT: u32 = 1 << 2;
 /// A fully supplied call still needs a local fill or rest setup. Sloppy
@@ -1696,10 +1708,20 @@ pub(crate) const CROSS_DYN_REST_APPLY: u32 = 1 << 8;
 /// `CommitTailMut` tail-call jump (Step 39D). Cold D3-deopt taint sites skip
 /// blaming this dispatcher's closure when a tail-called switch arm deopts.
 pub(crate) const CROSS_DYN_D3_SWITCH: u32 = 1 << 9;
-pub(crate) const CROSS_DYN_ROUTE_SHIFT: u32 = 10;
+/// In place of `CROSS_DYN_OK`: as that, for a caller that also stores the
+/// number of arguments in the callee's register `Jit::cross_areg`.
+pub(crate) const CROSS_DYN_ARGC: u32 = 1 << 10;
+pub(crate) const CROSS_DYN_ROUTE_SHIFT: u32 = 11;
 pub(crate) const CROSS_DYN_MAX_EPOCH: u32 = (1 << (32 - CROSS_DYN_ROUTE_SHIFT)) - 1;
 pub(crate) const CROSS_DYN_ROUTE_BITS_MASK: u32 =
     CROSS_DYN_NO_GLOBALS | CROSS_DYN_EPOCH_OK | (CROSS_DYN_MAX_EPOCH << CROSS_DYN_ROUTE_SHIFT);
+
+env_off_switch!(
+    /// A function that uses `arguments` for its length alone is entered
+    /// natively by callers that store the count (`Jit::cross_areg`), and the
+    /// optimizing tier compiles it. Off, each call sets up a frame.
+    fn args_count_entry_enabled() = "ZIPP_NO_ARGS_COUNT_ENTRY"
+);
 
 pub(crate) fn proto_has_direct_globals(code: &[Instr]) -> bool {
     code.iter().any(|ins| {
@@ -4955,6 +4977,8 @@ impl Default for D3RanOut {
 pub(crate) struct JitHotTables {
     pub(crate) d3_table_raw: u64,
     pub(crate) cross_table_raw: u64,
+    /// `Jit::cross_areg`'s base.
+    pub(crate) cross_areg_raw: u64,
     pub(crate) d3_table_len: u32,
     pub(crate) cross_table_len: u32,
     pub(crate) call_depth: u32,
@@ -5315,6 +5339,13 @@ pub struct Jit {
     /// lanes and the generic helper see the entry (`cross_entry_lane`) and
     /// every other reader of `cross_entry` does not.
     cross_lazy_ff: Vec<bool>,
+    /// By function: the register that must hold the number of arguments when
+    /// its entry is used, 0 for none. The function uses `arguments` for its
+    /// length alone (`FuncProto::args_count_only`). Of the callers with an
+    /// entry in hand only `<stub:cross3_dyn>` (`CROSS_DYN_ARGC`) and
+    /// `jit_cross_call_impl` write it, so every other reader of an entry sees
+    /// none (`cross_entry`, `cross_entry_lane`, `CROSS_DYN_OK`).
+    cross_areg: Vec<u16>,
     /// Compiled fused `map` kernels, keyed by callback `func_id`. `None` =
     /// tried and ineligible (so we don't recompile every `map` call). Keyed by
     /// `func_id` alone: a given callback proto has fixed param_count/body.
@@ -6034,7 +6065,10 @@ impl Jit {
     )> {
         match self.cross_entries.get(func_id as usize) {
             Some(&(p, mask, json, markdown))
-                if !p.is_null() && !self.cross_needs_frame(func_id) && !self.cross_lazy_ff(func_id) =>
+                if !p.is_null()
+                    && !self.cross_needs_frame(func_id)
+                    && !self.cross_lazy_ff(func_id)
+                    && self.cross_areg(func_id) == 0 =>
             {
                 Some((p, mask, json, markdown))
             }
@@ -6056,11 +6090,20 @@ impl Jit {
         Option<MarkdownInlinePlan>,
     )> {
         match self.cross_entries.get(func_id as usize) {
-            Some(&(p, mask, json, markdown)) if !p.is_null() && !self.cross_needs_frame(func_id) => {
+            Some(&(p, mask, json, markdown))
+                if !p.is_null() && !self.cross_needs_frame(func_id) && self.cross_areg(func_id) == 0 =>
+            {
                 Some((p, mask, json, markdown))
             }
             _ => None,
         }
+    }
+
+    /// The register of `func_id` its caller stores the number of arguments
+    /// in, 0 for none (see the field).
+    #[inline]
+    pub fn cross_areg(&self, func_id: u32) -> u16 {
+        self.cross_areg.get(func_id as usize).copied().unwrap_or(0)
     }
 
     /// Whether `func_id`'s entry is a handler-op body that may run frame-free
@@ -6180,6 +6223,12 @@ impl Jit {
             self.cross_needs_frame.resize(i + 1, false);
         }
         self.cross_needs_frame[i] = needs_frame;
+        let areg = proto.arguments_reg.filter(|_| proto.args_count_only).unwrap_or(0);
+        if self.cross_areg.len() <= i {
+            self.cross_areg.resize(i + 1, 0);
+            self.hot.cross_areg_raw = self.cross_areg.as_ptr() as u64;
+        }
+        self.cross_areg[i] = areg;
         if self.cross_lazy_ff.len() <= i {
             self.cross_lazy_ff.resize(i + 1, false);
         }
@@ -6269,12 +6318,12 @@ impl Jit {
             && !proto.is_generator
             && !proto.is_async
             && (proto.rest_reg.is_none() || rest_apply)
-            && proto.arguments_reg.is_none()
+            && (proto.arguments_reg.is_none() || (areg != 0 && areg < reg_count && args_count_entry_enabled()))
             && proto.eval_sites.is_empty()
             && !has_py_ops(&proto.code)
             && json_walk.is_none()
             && markdown_inline.is_none()
-            && reg_count <= 512
+            && reg_count <= CROSS_DYN_MAX_REGS
             && proto.param_count <= if rest_apply { 61 } else { 62 }
             && (1 + proto.param_count as usize + usize::from(rest_apply)) <= reg_count as usize;
         let route_bits = if !has_direct_globals {
@@ -6286,7 +6335,7 @@ impl Jit {
         };
         self.cross_table[i].dyn_flags = route_bits
             | if dyn_ok {
-                CROSS_DYN_OK
+                (if areg == 0 { CROSS_DYN_OK } else { CROSS_DYN_ARGC })
                     | if wide_zero { CROSS_DYN_WIDE_ZERO } else { 0 }
                     | if rest_apply { CROSS_DYN_REST_APPLY } else { 0 }
                     | if wide_zero || dyn_uninit_mask != 0 || rest_apply {
@@ -7102,8 +7151,9 @@ impl Jit {
         // An `arguments` body (or a sloppy body reading legacy
         // `f.arguments`/`f.caller`, which walk `Vm::frames`) takes no
         // cross entry, framed or not: every call reaches it through a
-        // real frame setup and `try_run_jit`.
-        if proto.arguments_reg.is_some()
+        // real frame setup and `try_run_jit`. One that only counts its
+        // arguments needs no object, and its entry says so (`cross_areg`).
+        if (proto.arguments_reg.is_some() && !(proto.args_count_only && args_count_entry_enabled()))
             || proto.is_generator
             || self.needs_live_frame(proto)
             || proto_has_super_ctor(proto)

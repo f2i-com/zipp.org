@@ -165,6 +165,13 @@ env_off_switch! {
 
 #[cfg(jit_native)]
 env_off_switch! {
+    /// `ZIPP_NO_NATIVE_QUICK=1`: compiled code calls a builtin with a given
+    /// receiver or list through the general helper (`engine/native_quick.rs`).
+    fn native_quick_enabled() = "ZIPP_NO_NATIVE_QUICK"
+}
+
+#[cfg(jit_native)]
+env_off_switch! {
     /// `ZIPP_NO_FN_ABSENT_MEMO=1`: bypass the zero-FFI absent `Func`/`Closure`
     /// property probe in `<stub:mega_prop>` (same-binary A/B).
     fn fn_absent_memo_enabled() = "ZIPP_NO_FN_ABSENT_MEMO"
@@ -294,6 +301,47 @@ env_off_switch! {
     /// side-table probes in `Vm::trace_edges`, and redundant `arr_props.has`
     /// elimination in `jit_str_replace_direct_reg` (same-binary A/B).
     fn gc_trace_side_bloom_enabled() = "ZIPP_NO_GC_TRACE_SIDE_BLOOM"
+}
+
+#[cfg(jit_native)]
+env_off_switch! {
+    /// `new F(...)` of a plain function in the optimizing tier runs in
+    /// `<stub:new_class>` as a class's does (`CTOR_CHAIN_PLAIN`). Off, each
+    /// one is a `jit_new_ic` call.
+    fn new_plain_stub_enabled() = "ZIPP_NO_NEW_PLAIN_STUB"
+}
+
+#[cfg(jit_native)]
+env_off_switch! {
+    /// `o[k]` with a string key that `keyed_slot_memo` has no answer for goes
+    /// by the key's id (`Vm::keyed_id_memo`) to the memos that serve `o.k`:
+    /// class methods, inherited data and proved absence through a prototype
+    /// chain. Off, each one is a walk in `jit_get_index`.
+    fn keyed_by_id_enabled() = "ZIPP_NO_KEYED_BY_ID"
+}
+
+/// Slots of `Vm::keyed_id_memo`, direct-mapped by the string's heap index.
+#[cfg(jit_native)]
+pub(crate) const KEYED_ID_MEMO_SLOTS: usize = 1024;
+
+/// Property names a computed read may add to `Vm::prop_key_map`. Names past
+/// it are not entered: a program that computes keys without end reads them by
+/// the walk, and the map stays bounded.
+#[cfg(jit_native)]
+pub(crate) const KEYED_ID_MAX_NAMES: usize = 1 << 14;
+
+/// The property key id of the string in heap slot `key`, while the slot's
+/// version is `ver` (the string is frozen, so the version proves its bytes).
+/// `id == 0`: seen once, no id yet. `declined` counts the lookups in a row
+/// that the memos could not take (an accessor, an exotic link).
+#[cfg(jit_native)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct KeyedIdMemo {
+    pub(crate) key: u32,
+    pub(crate) ver: u32,
+    pub(crate) id: u32,
+    pub(crate) declined: u32,
 }
 
 env_off_switch! {
@@ -5646,6 +5694,13 @@ pub struct Vm<'p> {
     pub(crate) prop_key_map: rustc_hash::FxHashMap<Box<str>, u32>,
     #[cfg(jit_native)]
     pub(crate) prop_key_cache: Vec<Vec<u32>>,
+    /// `KEYED_ID_MEMO_SLOTS` entries once a computed read has missed
+    /// `keyed_slot_memo` (`Vm::keyed_get_by_id`), and the base compiled code
+    /// probes (0 while empty).
+    #[cfg(jit_native)]
+    pub(crate) keyed_id_memo: Vec<KeyedIdMemo>,
+    #[cfg(jit_native)]
+    pub(crate) keyed_id_memo_raw: u64,
     /// Cached raw base of `Vm::keyed_slot_memo` (0 while empty; fixed 4096-slot
     /// buffer once allocated) for direct x86-64 `keyed_memo_get_stub` probing.
     #[cfg(jit_native)]
@@ -6387,7 +6442,7 @@ pub(crate) use engine::{file_url, strip_verbatim, ModuleText};
 pub(crate) use base64::decode_base64;
 pub(crate) use engine::large_programs_run_jit;
 #[cfg(jit_native)]
-pub(crate) use engine::CTOR_CHAIN_NEW_CLASS_OK;
+pub(crate) use engine::{CTOR_CHAIN_NEW_CLASS_OK, CTOR_CHAIN_PLAIN};
 pub(crate) mod host_api;
 #[cfg(feature = "plugin-host")]
 pub mod plugin_host;
@@ -6573,7 +6628,7 @@ pub(crate) struct PureFactoryEntry {
 #[cfg(jit_native)]
 pub(crate) use helpers_misc::jit_shape_set_barrier;
 #[cfg(jit_native)]
-pub(crate) use helpers_misc::{add_run_salt, jit_add_run_prove};
+pub(crate) use helpers_misc::{add_run_salt, jit_add_run_prove, ADD_RUN_PLAIN};
 pub(crate) use proxy_regexp::{ITFB_GLOBAL, ITFB_INDICES, ITFB_STICKY, ITFB_UNICODE};
 pub(crate) use proxy_regexp::regexp_call_direct_enabled;
 #[cfg(jit_native)]

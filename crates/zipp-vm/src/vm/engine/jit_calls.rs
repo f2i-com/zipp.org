@@ -169,12 +169,46 @@ impl<'p> Vm<'p> {
         let native = match self.heap.get(cv.heap_index()) {
             HeapObj::Native(id) => Some(*id),
             HeapObj::Object(m) if m.is_ctor && jit_ctor_call_enabled() => None,
+            // `pushAll(a, list)`, `apply` bound to `push`.
+            HeapObj::Bound { target, this, args } if args.is_empty() => {
+                let (target, this) = (*target, *this);
+                return self.jit_bound_native_call(target, this, caller_base_ptr, packed_args as u16, argc);
+            }
             _ => return None,
         };
         if !native_plain_lane_enabled() || !jit_poly_call_fallback_enabled() {
             return None;
         }
         self.jit_plain_native_call_run(caller_base_ptr, packed_fip, packed_args, argc, cv, native)
+    }
+
+    /// What a plain call of `callee` enters: the target of a function bound
+    /// with no arguments, called with what it is bound to (plainly when that
+    /// is nothing and the function sloppy), or `callee` itself.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn jit_unbound_callee(&self, callee: u64) -> (u64, Option<Value>) {
+        let cv = Value::from_bits(callee);
+        if cv.is_heap() && self.native_quick_ok() {
+            if let HeapObj::Bound { target, this, args } = self.heap.get(cv.heap_index()) {
+                if args.is_empty() && target.is_heap() {
+                    let fid = match self.heap.get(target.heap_index()) {
+                        HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. } => *fid,
+                        _ => return (callee, None),
+                    };
+                    if self.func(fid as usize).is_strict {
+                        return (target.bits(), Some(*this));
+                    }
+                    if this.is_nullish() {
+                        return (target.bits(), None);
+                    }
+                    if this.is_heap() && matches!(self.heap.get(this.heap_index()), HeapObj::Object(_) | HeapObj::Array(_)) {
+                        return (target.bits(), Some(*this));
+                    }
+                }
+            }
+        }
+        (callee, None)
     }
 
     /// [`Vm::jit_plain_native_call`] once the callee is known to be one it
@@ -941,6 +975,13 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             };
             let arr = self.heap.alloc_array_settled(extra);
             self.regs[new_base + rreg as usize] = Value::heap(arr);
+        }
+        // A callee that uses `arguments` for its length alone.
+        if !SAME_PROTO_ARROW2 {
+            let areg = self.jit.cross_areg(fid) as usize;
+            if areg != 0 && areg < reg_count {
+                self.regs[new_base + areg] = Value::int(argc as i32);
+            }
         }
         // B272: a handler-op body runs FRAME-BACKED. Its `push_finally` /
         // `pop_finally` helpers write the ACTIVE frame's handler stack, so the
@@ -2091,6 +2132,17 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         // Most of these allocate: the safe point precedes the operand reads
         // (the window's Values are roots).
         self.maybe_gc();
+        // `Object.create(null)`, the empty dictionary: nothing to check and
+        // no code to run (`Vm::object_create`).
+        if argc == 1
+            && matches!(op, crate::bytecode::StaticFn::ObjectCreate)
+            && self.get(base, arg_base) == Value::NULL
+            && self.static_fn_is_intrinsic(op, callee, this_v)
+        {
+            if let Ok(v) = self.object_create(Value::NULL, Value::UNDEFINED) {
+                return v.bits();
+            }
+        }
         let mut small = [Value::UNDEFINED; 8];
         let spill: Vec<Value>;
         let args: &[Value] = if (argc as usize) <= small.len() {
@@ -2151,6 +2203,18 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 }
             }
             if argc == 1 && self.get(base, arg_base).is_number() {
+                // A short one from the recycled arrays, as a literal's.
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                    const HOLES: [Value; crate::heap::READY_ARRAY_CAP] = [Value::HOLE; crate::heap::READY_ARRAY_CAP];
+                    let len = self.get(base, arg_base).as_f64();
+                    let n = len as usize;
+                    if n as f64 == len && n <= HOLES.len() {
+                        if let Some(idx) = self.heap.alloc_array_ready(&HOLES[..n]) {
+                            return Ok(Value::heap(idx));
+                        }
+                    }
+                }
                 return self.alloc_array_by_length(self.get(base, arg_base).as_f64());
             }
             let items = (0..argc).map(|i| self.get(base, arg_base + i)).collect();
@@ -3779,6 +3843,8 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 proto = Value::heap(rp);
             }
         }
+        // `proto` is this version's: replacing `F.prototype` moves it.
+        let ver = self.heap.version_of(cv.heap_index());
         // A body that only stores its arguments: the finished instance.
         if let Some(v) = self.ctor_store_new(fid, u32::MAX, proto, base, arg_base, argc) {
             return Some(v.bits());
@@ -3804,6 +3870,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 return Some(match r {
                     Ok(ret) => {
                         self.learn_ctor_field_hint(fid, obj);
+                        self.promote_plain_ctor(cv, ver, fid, closure, proto);
                         if self.is_object_value(ret) {
                             ret.bits()
                         } else {
@@ -4013,6 +4080,15 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                                     argc,
                                 ) {
                                     return bits;
+                                }
+                            } else if native && matches!(key, "call" | "apply") && self.native_quick_ok() {
+                                self.refresh_ci_pristine();
+                                let apply = key == "apply";
+                                let id = if apply { self.fn_apply_native_target(recv) } else { self.fn_call_native_target(recv) };
+                                if let Some(id) = id {
+                                    if let Some(bits) = self.jit_native_call_apply(id, apply, base, arg_base, argc) {
+                                        return bits;
+                                    }
                                 }
                             } else if native && key == "call" {
                                 self.refresh_ci_pristine();

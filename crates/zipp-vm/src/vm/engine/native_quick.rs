@@ -1,0 +1,277 @@
+//! Builtins that compiled code calls with a receiver or a list given:
+//! `push.apply(a, list)`, `add.call(set, v)`, `String.fromCharCode.apply(null,
+//! codes)`, and the same through a variable that holds `call` or `apply` bound
+//! to the builtin (`const pushAll = Function.prototype.apply.bind(push)`).
+//!
+//! Each such call went through the general helper's receiver kinds, the root
+//! stack and the dispatcher over every builtin, 55 to 150 ns around a step of
+//! a few. `native_quick` answers the builtins that code of this kind repeats;
+//! any other is called as before, without the detour that found it.
+use super::*;
+use crate::vm::native;
+
+/// The longest list a call keeps the scratch buffer of.
+const SCRATCH_KEEP: usize = 1024;
+
+impl<'p> Vm<'p> {
+    /// Builtin `callee_id` called with `this` and the arguments at `arg_base`,
+    /// from compiled code. `None`, with nothing done but a collection, leaves
+    /// the call to the general helper.
+    pub(crate) fn jit_native_this_call(
+        &mut self,
+        callee_id: u16,
+        this: Value,
+        caller_base_ptr: *const u64,
+        arg_base: u16,
+        argc: u16,
+    ) -> Option<u64> {
+        let through = matches!(callee_id, native::FN_CALL | native::FN_APPLY);
+        let id = if through { self.native_id(this)? } else { callee_id };
+        if !(through || argc <= 2 && native_quick_has(id)) || !self.native_quick_ok() {
+            return None;
+        }
+        if self.at_call_cap() {
+            self.osr_deopt_exempt = true;
+            return Some(crate::codegen::SELF_CALL_DEOPT);
+        }
+        self.maybe_gc();
+        // SAFETY: caller_base_ptr lies within self.regs' pinned buffer.
+        let base = unsafe { caller_base_ptr.offset_from(self.regs.as_ptr() as *const u64) } as usize;
+        if through {
+            return self.jit_native_call_apply(id, callee_id == native::FN_APPLY, base, arg_base, argc);
+        }
+        let mut args = [Value::UNDEFINED; 2];
+        for (i, a) in args[..argc as usize].iter_mut().enumerate() {
+            *a = self.get(base, arg_base + i as u16);
+        }
+        let r = self.native_quick(id, this, &args[..argc as usize])?;
+        Some(self.jit_native_result(r))
+    }
+
+    /// `f(...args)` where `f` is `target` bound to `this` and nothing else:
+    /// the call, when `target` is `call` or `apply` and `this` a builtin.
+    /// `None`, as above, for any other.
+    pub(crate) fn jit_bound_native_call(
+        &mut self,
+        target: Value,
+        this: Value,
+        caller_base_ptr: *const u64,
+        arg_base: u16,
+        argc: u16,
+    ) -> Option<u64> {
+        match self.native_id(target)? {
+            id @ (native::FN_CALL | native::FN_APPLY) => {
+                self.jit_native_this_call(id, this, caller_base_ptr, arg_base, argc)
+            }
+            _ => None,
+        }
+    }
+
+    /// `f.call(this, ...args)`, or with `apply` `f.apply(this, list)`, of
+    /// builtin `id`, the arguments as written being at `arg_base`. `None`,
+    /// with nothing done, for a list that only the general path can read.
+    pub(crate) fn jit_native_call_apply(
+        &mut self,
+        id: u16,
+        apply: bool,
+        base: usize,
+        arg_base: u16,
+        argc: u16,
+    ) -> Option<u64> {
+        if matches!(id, native::FN_CALL | native::FN_APPLY) {
+            return None;
+        }
+        let this = if argc == 0 { Value::UNDEFINED } else { self.get(base, arg_base) };
+        if !apply {
+            if let Some(it) = self.interp_array_values_call(id, this) {
+                return Some(it.bits());
+            }
+            let r = self.with_argv(base, arg_base + 1, argc.saturating_sub(1), |vm, argv| {
+                match vm.native_quick(id, this, argv) {
+                    Some(r) => r,
+                    None => vm.call_native(id, this, argv),
+                }
+            });
+            return Some(self.jit_native_result(r));
+        }
+        let list = if argc < 2 { Value::UNDEFINED } else { self.get(base, arg_base + 1) };
+        let mut args = std::mem::take(&mut self.apply_scratch);
+        let r = if self.interp_apply_list_into(list, &mut args) || self.typed_apply_list_into(list, &mut args) {
+            Some(match self.native_quick(id, this, &args) {
+                Some(r) => r,
+                None => self.call_native_held(id, this, &args),
+            })
+        } else {
+            None
+        };
+        if args.capacity() <= SCRATCH_KEEP {
+            args.clear();
+            self.apply_scratch = args;
+        }
+        r.map(|r| self.jit_native_result(r))
+    }
+
+    /// `f.call` or `f.apply` as compiled code reads it, of a builtin `f`, at a
+    /// site that keeps no cache of its own: the one on `Function.prototype`,
+    /// when a Get finds it as it was made. The tables such sites share hold no
+    /// builtin as a receiver, so each read was looked up.
+    pub(crate) fn jit_native_call_apply_read(&mut self, f: Value, key: &str, site: u32) -> Option<u64> {
+        let call = match key {
+            "call" => true,
+            "apply" => false,
+            _ => return None,
+        };
+        self.native_id(f)?;
+        if !self.jit.direct_miss_active(site) || !self.native_quick_ok() || self.active_realm.is_some() {
+            return None;
+        }
+        self.refresh_ci_pristine();
+        let bits = if call { self.ci_pristine.call_bits } else { self.ci_pristine.apply_bits };
+        (bits != 0 && self.fn_call_apply_pristine(f, key)).then_some(bits)
+    }
+
+    fn jit_native_result(&mut self, r: Result<Value, Thrown>) -> u64 {
+        match r {
+            Ok(v) => v.bits(),
+            Err(t) => self.jit_thrown_to_sentinel(t),
+        }
+    }
+
+    /// Whether these calls are taken: with one realm a builtin is called as
+    /// itself, and a metered run keeps the route it is charged for.
+    #[inline]
+    pub(crate) fn native_quick_ok(&self) -> bool {
+        #[cfg(feature = "instrument")]
+        if self.jit.metered() {
+            return false;
+        }
+        crate::vm::native_quick_enabled() && self.realm_global_objs.is_empty() && self.realm_fns.is_empty()
+    }
+
+    #[inline]
+    fn native_id(&self, f: Value) -> Option<u16> {
+        if !f.is_heap() {
+            return None;
+        }
+        match self.heap.get(f.heap_index()) {
+            HeapObj::Native(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The elements of a typed array of numbers as an argument list, when its
+    /// `length` is the built-in one: false for anything else, and for a list
+    /// longer than a call of this kind has.
+    fn typed_apply_list_into(&mut self, list: Value, out: &mut Vec<Value>) -> bool {
+        const MOST: usize = 1 << 14;
+        out.clear();
+        if !list.is_heap() || !matches!(self.heap.get(list.heap_index()), HeapObj::TypedArray { .. }) {
+            return false;
+        }
+        let idx = list.heap_index();
+        let Some(n) = self.ta_length_fast(idx).filter(|&n| n <= MOST) else {
+            return false;
+        };
+        for i in 0..n {
+            let v = self.ta_element_get(idx, i);
+            if !v.is_number() {
+                return false;
+            }
+            out.push(v);
+        }
+        true
+    }
+
+    /// Builtin `id` for `this` and `args`, where it is one of a few whose
+    /// steps are short and run no code of the program. `None`, with nothing
+    /// done, for any other builtin and for what these do not cover.
+    #[inline]
+    fn native_quick(&mut self, id: u16, this: Value, args: &[Value]) -> Option<Result<Value, Thrown>> {
+        match id {
+            native::STR_FROM_CHAR_CODE => self.ascii_of_codes(args).map(Ok),
+            native::ARR_PUSH => self.push_plain(this, args),
+            native::SET_ADD | native::SET_HAS => {
+                let idx = this.is_heap().then(|| this.heap_index())?;
+                if !matches!(self.heap.get(idx), HeapObj::Set(_)) {
+                    return None;
+                }
+                let name = if id == native::SET_ADD { "add" } else { "has" };
+                self.set_method(idx, name, args).transpose()
+            }
+            native::MAP_GET | native::MAP_HAS | native::MAP_SET => {
+                let idx = this.is_heap().then(|| this.heap_index())?;
+                if !matches!(self.heap.get(idx), HeapObj::Map { .. }) {
+                    return None;
+                }
+                let name = match id {
+                    native::MAP_GET => "get",
+                    native::MAP_HAS => "has",
+                    _ => "set",
+                };
+                self.map_method(idx, name, args).transpose()
+            }
+            _ => None,
+        }
+    }
+
+    /// `String.fromCharCode(...codes)` for a few ASCII codes.
+    fn ascii_of_codes(&mut self, codes: &[Value]) -> Option<Value> {
+        let mut text = [0u8; 23];
+        let text = text.get_mut(..codes.len()).filter(|t| !t.is_empty())?;
+        for (t, c) in text.iter_mut().zip(codes) {
+            if !c.is_int() || c.as_int() as u32 >= 128 {
+                return None;
+            }
+            *t = c.as_int() as u8;
+        }
+        if let [one] = text {
+            return Some(Value::heap(u32::from(*one)));
+        }
+        Some(Value::heap(self.heap.alloc_js(crate::heap::JsStr::from_ascii_slice(text))))
+    }
+
+    /// `push` on an ordinary extensible array with nothing beside its dense
+    /// store: no setter, frozen length or descriptor can see it.
+    fn push_plain(&mut self, this: Value, args: &[Value]) -> Option<Result<Value, Thrown>> {
+        let idx = this.is_heap().then(|| this.heap_index())?;
+        let HeapObj::Array(items) = self.heap.get(idx) else {
+            return None;
+        };
+        i32::try_from(items.len() + args.len()).ok()?;
+        if self.array_proto_has_index
+            || self.proto_of.has(idx)
+            || self.arr_props.contains_key(&idx)
+            || self.array_js_len.has(idx)
+            || self.array_length_nonwritable.contains(&idx)
+            || self.arguments_objs.contains_key(&idx)
+        {
+            return None;
+        }
+        if args.len() > 1 {
+            if let Err(t) = self.reserve_array_store(idx, args.len()) {
+                return Some(Err(t));
+            }
+        }
+        for &a in args {
+            self.heap.write_barrier_val(idx, a);
+        }
+        let n = self.heap.array_push_slice(idx, args)?;
+        self.heap.repair_arr_mirror(idx);
+        Some(Ok(Value::int(n as i32)))
+    }
+}
+
+/// Whether [`Vm::native_quick`] knows builtin `id`.
+#[inline]
+fn native_quick_has(id: u16) -> bool {
+    matches!(
+        id,
+        native::STR_FROM_CHAR_CODE
+            | native::ARR_PUSH
+            | native::SET_ADD
+            | native::SET_HAS
+            | native::MAP_GET
+            | native::MAP_HAS
+            | native::MAP_SET
+    )
+}

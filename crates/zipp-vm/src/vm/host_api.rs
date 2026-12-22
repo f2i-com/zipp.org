@@ -592,6 +592,10 @@ pub(crate) const JIT_CROSS_TABLE_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'s
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, cross_table_raw);
 #[cfg(jit_native)]
+pub(crate) const JIT_CROSS_AREG_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, cross_areg_raw);
+#[cfg(jit_native)]
 pub(crate) const JIT_CROSS_TABLE_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, cross_table_len);
@@ -740,6 +744,9 @@ pub(crate) const JIT_GLOBAL_THIS_IDX_OFFSET: usize =
 #[cfg(jit_native)]
 pub(crate) const JIT_KEYED_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, keyed_slot_memo_raw);
+#[cfg(jit_native)]
+pub(crate) const JIT_KEYED_ID_MEMO_RAW_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, keyed_id_memo_raw);
 #[cfg(jit_native)]
 pub(crate) const JIT_SHAPE_PROP_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, shape_prop_memo_raw);

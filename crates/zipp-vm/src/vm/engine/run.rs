@@ -64,6 +64,12 @@ pub(crate) const CTOR_CHAIN_PRIV: u8 = 1 << 0;
 pub(crate) const CTOR_CHAIN_THUNK: u8 = 1 << 1;
 #[cfg(jit_native)]
 pub(crate) const CTOR_CHAIN_NEW_CLASS_OK: u8 = 1 << 2;
+/// `DerivedCtorChainEntry::kind` of a plain constructor function: `target_val`
+/// is the function's `prototype`, which the instance gets as its own, and
+/// `start_ver` the version that replacing it bumps. Only `<stub:new_class>`
+/// reads it; to a class's chain it is no entry.
+#[cfg(jit_native)]
+pub(crate) const CTOR_CHAIN_PLAIN: u8 = 4;
 
 /// Cached O(1) entry for `Vm::resolve_ctor_chain_cached`: avoids re-walking
 /// deep ctor-less subclass chains (`HTMLDivElement -> HTMLElement -> Element
@@ -81,7 +87,8 @@ pub(crate) struct DerivedCtorChainEntry {
     pub(crate) closure: u32,
     pub(crate) cached_jit_epoch: u32,
     pub(crate) cached_global_epoch: u32,
-    /// `0` = EmptyBase, `1` = ExplicitBase, `2` = ExplicitDerived, `3` = ArraySub.
+    /// `0` = EmptyBase, `1` = ExplicitBase, `2` = ExplicitDerived, `3` = ArraySub,
+    /// `4` = a plain function (`CTOR_CHAIN_PLAIN`).
     pub(crate) kind: u8,
     /// Cached `ctor_derived_ff(ctor_fid)` result (`0` = uncached, `1`/`2`/`3`).
     pub(crate) derived_ff_mode: u8,
@@ -1609,7 +1616,7 @@ impl<'p> Vm<'p> {
             && e.start_ver == self.heap.version_of(start_ci)
             && e.chain_epoch == self.heap.chain_epoch
         {
-            return Some((slot, e));
+            return (e.kind != CTOR_CHAIN_PLAIN).then_some((slot, e));
         }
         self.resolve_ctor_chain_cached_slow(start_ci, slot)
             .map(|entry| (slot, entry))
@@ -1823,6 +1830,47 @@ impl<'p> Vm<'p> {
         #[cfg(feature = "safe-sandbox")]
         {
             let _ = (slot, ci, ctor_fid);
+        }
+    }
+
+    /// Lets `<stub:new_class>` make the next instances of the plain function
+    /// `cv`: called after a construction ran its body `fid` frame-free with
+    /// the [[Prototype]] `proto`, while the function was at version `ver`
+    /// (moved when its `prototype` is replaced, by the body among others).
+    #[cfg(jit_native)]
+    pub(crate) fn promote_plain_ctor(&mut self, cv: Value, ver: u32, fid: u32, closure: u32, proto: Value) {
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            let ci = cv.heap_index();
+            if !crate::vm::new_plain_stub_enabled() || !proto.is_heap() || self.heap.version_of(ci) != ver {
+                return;
+            }
+            let p = self.func(fid as usize);
+            if p.rest_reg.is_some() || p.arguments_reg.is_some() {
+                return;
+            }
+            let hint = self.ctor_field_hint.get(fid as usize).copied().unwrap_or(0) as usize;
+            let Some(slab_class) = crate::heap::val_slab_class(hint.max(1)) else {
+                return;
+            };
+            let slot = (ci.wrapping_mul(0x9E37_79B1) >> 24) as usize & (DERIVED_CTOR_CHAIN_SLOTS - 1);
+            self.derived_ctor_chain_cache[slot] = DerivedCtorChainEntry {
+                start_ci: ci,
+                start_ver: ver,
+                chain_epoch: self.heap.chain_epoch,
+                ctor_fid: fid,
+                closure,
+                kind: CTOR_CHAIN_PLAIN,
+                slab_class,
+                flags: CTOR_CHAIN_NEW_CLASS_OK,
+                target_val: proto,
+                ctor_fn: cv,
+                ..DerivedCtorChainEntry::EMPTY
+            };
+        }
+        #[cfg(feature = "safe-sandbox")]
+        {
+            let _ = (cv, ver, fid, closure, proto);
         }
     }
 

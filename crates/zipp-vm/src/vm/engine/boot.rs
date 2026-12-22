@@ -1053,6 +1053,10 @@ impl<'p> Vm<'p> {
             #[cfg(jit_native)]
             prop_key_cache: Vec::new(),
             #[cfg(jit_native)]
+            keyed_id_memo: Vec::new(),
+            #[cfg(jit_native)]
+            keyed_id_memo_raw: 0,
+            #[cfg(jit_native)]
             keyed_slot_memo_raw: 0,
             #[cfg(jit_native)]
             keyed_get_ic: rustc_hash::FxHashMap::default(),
