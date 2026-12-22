@@ -4506,6 +4506,9 @@ pub struct Vm<'p> {
     /// single compare against zero, so the common path pays one `cmp`. See
     /// `Vm::jit_globals_still_routable`.
     global_route_epoch: u32,
+    /// `Vm::jit_proto_slots`' last answer.
+    #[cfg(jit_native)]
+    jit_proto_slots: std::cell::RefCell<Option<std::rc::Rc<crate::codegen::ProtoSlots>>>,
     /// Monotonic epoch bumped whenever any `ArrayBuffer` is detached or a GC
     /// collects (so a non-resizable, non-shared fixed-length `TypedArray`'s
     /// raw data pointer and length cached in `ta_read_cache` remain valid while

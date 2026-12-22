@@ -4454,7 +4454,7 @@ impl<'p> Vm<'p> {
     #[cold]
     #[inline(never)]
     pub(crate) fn jit_compile_on_entry(&mut self, func_id: u32, base: usize) {
-        if self.jit.opt_settle(func_id) {
+        if self.jit.body_coming(func_id) || self.jit.get(func_id).is_some() {
             return;
         }
         // Long `eval` / `new Function` code compiles after more calls.
@@ -4645,6 +4645,7 @@ impl<'p> Vm<'p> {
                     heap_helper_addrs,
                     plans,
                     self.global_route_epoch,
+                    true,
                 );
             }
         }
@@ -4714,6 +4715,11 @@ impl<'p> Vm<'p> {
         ip: usize,
         base: usize,
     ) -> Option<usize> {
+        // The function's own body is on its way.
+        if self.jit.body_coming(func_id) {
+            self.jit.region_defer(func_id, t as u32);
+            return None;
+        }
         let region_end = {
             let proto = self.func(func_id as usize);
             let last = proto.code.len() - 1;

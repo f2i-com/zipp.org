@@ -319,6 +319,10 @@ impl<'p> Vm<'p> {
                         "RangeError: cannot compute a difference between date-times in different calendars",
                     ));
                 }
+                // All that is needed of `oz`, a fresh object no root holds:
+                // reading the options runs user code, which may collect it.
+                let ns2 = self.zdt_epoch_ns(oz.heap_index()).unwrap_or(0);
+                let zone2 = self.tz_canon(oz.heap_index());
                 let opts = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 // GetOptionsObject: a defined non-object options bag is a TypeError
                 // (a primitive must not be read for properties / silently ignored).
@@ -406,7 +410,6 @@ impl<'p> Vm<'p> {
                     mode.clone()
                 };
                 let ns1 = self.zdt_epoch_ns(idx).unwrap_or(0);
-                let ns2 = self.zdt_epoch_ns(oz.heap_index()).unwrap_or(0);
                 let mut out = if rank(&largest) > rank("day") {
                     // A time largestUnit is DifferenceInstant: exact elapsed
                     // nanoseconds, so the two operands may sit in different zones.
@@ -420,7 +423,7 @@ impl<'p> Vm<'p> {
                     // across zones is a RangeError, and Asia/Calcutta vs
                     // Asia/Kolkata is the SAME zone (TimeZoneEquals compares
                     // primary identifiers).
-                    if self.tz_canon(idx) != self.tz_canon(oz.heap_index()) {
+                    if self.tz_canon(idx) != zone2 {
                         return Err(Thrown::from_static(
                             "RangeError: cannot compute a calendar difference between ZonedDateTimes in different time zones",
                         ));

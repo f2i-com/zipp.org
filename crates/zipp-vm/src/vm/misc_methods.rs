@@ -585,6 +585,7 @@ impl<'p> Vm<'p> {
                 heap_helper_addrs,
                 plans,
                 self.global_route_epoch,
+                false,
             );
         }
         let jit_epoch = self.jit.state_epoch();

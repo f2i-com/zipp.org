@@ -3578,6 +3578,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         #[cfg(jit_native)]
         {
             self.jit.hot.route_dirty = 1;
+            self.jit.opt_routes_changed();
         }
     }
 

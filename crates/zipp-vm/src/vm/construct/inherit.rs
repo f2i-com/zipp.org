@@ -1362,6 +1362,8 @@ impl<'p> Vm<'p> {
                             accessor: false,
                             setter: Value::UNDEFINED,
                         };
+                        // Guest code has run since the instance was made.
+                        self.heap.write_barrier(obj.heap_index());
                         if let HeapObj::Object(map) = self.heap.get_mut(obj.heap_index()) {
                             if let Some(mv) = msg_val {
                                 map.define("message", mv, attr);

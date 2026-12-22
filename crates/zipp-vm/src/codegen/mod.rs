@@ -98,6 +98,21 @@ env_off_switch! {
     fn jit_complete_enabled() = "ZIPP_NO_JIT_COMPLETE"
 }
 
+/// What installing a Tier C body needs besides its code.
+#[cfg(jit_native)]
+struct MemInstall {
+    proto: *const FuncProto,
+    /// The job's number.
+    body_gen: u32,
+    slow_global_loads: FxHashSet<u32>,
+    route_epoch: u32,
+    int_body: Option<JitFn>,
+    json_walk: Option<JsonWalkPlan>,
+    has_method_plan: bool,
+    /// For the log: leaf inlines, accessor arms, sites, direct misses.
+    counts: [usize; 4],
+}
+
 /// Number of interpreter calls before a function is offered to the JIT.
 pub const JIT_THRESHOLD: u32 = 8;
 
@@ -2377,6 +2392,18 @@ pub struct ArrayIterWitnessSnap {
     pub iter_bits: u64,
     pub next_slot: u64,
     pub next_bits: u64,
+}
+
+/// The builtin prototypes' versions and the addresses of their methods'
+/// slots, valid while those versions stand (`Vm::jit_proto_slots`).
+#[cfg(jit_native)]
+pub(crate) struct ProtoSlots {
+    pub(crate) str_proto_ver: u32,
+    pub(crate) str_proto_slot_ptrs: [u64; STR_PROTO_FAST_COUNT],
+    pub(crate) arr_proto_ver: u32,
+    pub(crate) arr_proto_slot_ptrs: [u64; ARR_PROTO_FAST_COUNT],
+    pub(crate) kind_proto_vers: [u32; KIND_PROTO_KIND_COUNT],
+    pub(crate) kind_proto_slot_ptrs: [[u64; KIND_PROTO_FAST_COUNT]; KIND_PROTO_KIND_COUNT],
 }
 
 #[derive(Clone, Copy)]
@@ -5213,8 +5240,11 @@ pub struct Jit {
     /// Tier C bodies out of use until their function's next entry, the
     /// functions whose Tier O body the helper thread is making, and that
     /// thread (`Jit::opt_hand_over`).
-    opt_parked: FxHashMap<u32, opt::ParkedTierC>,
+    opt_parked: FxHashMap<u32, opt::ParkedBody>,
     opt_pending: FxHashMap<u32, opt::OptInstall>,
+    /// Functions whose first body the helper thread is making.
+    #[cfg(jit_native)]
+    mem_pending: FxHashMap<u32, MemInstall>,
     pub(crate) opt_worker: opt::worker::Worker,
     /// The reads each installed Tier O body built knowing nothing of their
     /// receivers (`opt::compile`): the only ones a replan may build better.
@@ -5979,6 +6009,9 @@ impl Jit {
         }
         let c = self.counts[i].wrapping_add(1);
         self.counts[i] = c;
+        // Interpreted entries are what a body from the helper thread saves.
+        #[cfg(jit_native)]
+        self.opt_poll();
         c == self.fn_threshold_for(func_id)
     }
 
@@ -6415,6 +6448,15 @@ impl Jit {
             self.clear_region_count(key.0, key.1);
         }
         // One being made is planned again, as it would be once installed.
+        #[cfg(jit_native)]
+        if self.mem_pending.contains_key(&fid) {
+            let n = self.tierc_cross_retries.entry(fid).or_insert(0);
+            if *n < TIERC_CROSS_RETRIES {
+                *n += 1;
+                self.mem_forget(fid);
+            }
+            return;
+        }
         if self.opt_pending.contains_key(&fid) {
             let n = self.opt_cross_retries.entry(fid).or_insert(0);
             if *n < OPT_CROSS_RETRIES {
@@ -6442,19 +6484,13 @@ impl Jit {
             }
             *n += 1;
         }
-        if let Some(f) = self.compiled.remove(&fid) {
-            self.set_fn_entry(fid, 0);
+        #[cfg(jit_native)]
+        if self.compiled.contains_key(&fid) {
             if crate::jitlog_enabled() {
                 eprintln!("[cross] Tier C fn{fid} evicted for cross-entry retry");
             }
-            self.retired_fns.push(f);
-            self.clear_count(fid);
-            self.set_fn_state(fid, FN_COLD);
-            self.clear_cross_entry(fid);
+            self.replace_body(fid);
             self.cross_parked.insert(fid);
-            if self.self_cache.is_some_and(|(id, _)| id == fid) {
-                self.self_cache = None;
-            }
         }
     }
 
@@ -6674,6 +6710,9 @@ impl Jit {
         // The `Vm::global_route_epoch` at which this function's direct global
         // accesses were validated.
         route_epoch: u32,
+        // Its first body may be made on the helper thread, the function
+        // running interpreted meanwhile.
+        defer: bool,
     ) {
         if self.compiled.contains_key(&func_id) || self.blacklist.contains(&func_id) {
             return;
@@ -6682,18 +6721,9 @@ impl Jit {
             const_strs,
             leaf_plan,
             method_plan,
-            cross_plan,
             yield_heads,
-            random_fuse,
-            callable_make,
-            prop_shape,
-            class_read,
-            opt_callees,
-            prop_key_ids,
-            enum_switches,
             slow_global_loads,
-            atoms,
-            lit_shapes,
+            ..
         } = &*plans;
         if !self.fn_body_eligible(&proto.code) {
             self.blacklist.insert(func_id);
@@ -6828,7 +6858,7 @@ impl Jit {
                     route_epoch,
                     int_body: tier_a_fallback.take(),
                 };
-                if self.opt_can_hand_over(func_id) {
+                if self.opt_can_hand_over(func_id, defer) {
                     self.opt_hand_over(func_id, install, opt::Job::new(env, plans));
                     return;
                 }
@@ -6843,7 +6873,6 @@ impl Jit {
                 self.opt_non_d3.insert(func_id);
             }
         }
-        self.retire_parked(func_id);
         if proto.rest_reg.is_some()
             || proto.arguments_reg.is_some()
             || proto.is_generator
@@ -6912,231 +6941,283 @@ impl Jit {
             let arith_fb_base = self.arith_table(func_id, proto.code.len());
             let arith_fb = self.arith_feedback(func_id).map(<[u8]>::to_vec);
             let direct_yield = self.direct_yield_targets(func_id, yield_heads);
+            let body_gen = self.opt_next_gen();
+            let install = MemInstall {
+                proto,
+                body_gen,
+                slow_global_loads: slow_global_loads.clone(),
+                route_epoch,
+                int_body: tier_a_fallback.take(),
+                json_walk: meter.is_none().then(|| json_walk_plan(proto, const_strs)).flatten(),
+                has_method_plan: !method_plan.is_empty(),
+                counts: [
+                    leaf_plan.len(),
+                    acc_emit.iter().filter(|s| s.acc).count(),
+                    acc_emit.len(),
+                    acc_emit.iter().filter(|s| s.direct_miss).count(),
+                ],
+            };
+            let env = proto_mem::MemEnv {
+                proto,
+                func_id,
+                globals_base_helper,
+                heap: helpers,
+                ic_emit: acc_emit,
+                meter,
+                yield_heads: yield_heads.to_vec(),
+                direct_yield,
+                arith_fb,
+                arith_fb_base,
+            };
             #[cfg(feature = "python")]
             let py_attr_plan = take_py_attr_plan(self as *const Self as usize, func_id);
             let stubs = &mut self.shared_stubs[helpers.inline_store_lane_ok as usize];
-            let compiled_proto = {
-                #[cfg(feature = "python")]
-                {
-                    with_py_attr_plan(py_attr_plan, || {
-                        compile_proto_mem(
-                            proto,
-                            func_id,
-                            globals_base_helper,
-                            helpers,
-                            stubs,
-                            const_strs,
-                            leaf_plan,
-                            method_plan,
-                            cross_plan,
-                            &acc_emit,
-                            meter,
-                            yield_heads,
-                            &direct_yield,
-                            random_fuse,
-                            callable_make,
-                            arith_fb.as_deref(),
-                            arith_fb_base,
-                            prop_shape,
-                            class_read,
-                            atoms,
-                            lit_shapes,
-                            (
-                                &opt_callees.class_values,
-                                &opt_callees.super_parents,
-                                opt_callees.class_epoch,
-                            ),
-                            prop_key_ids,
-                            enum_switches,
-                            slow_global_loads,
-                        )
-                    })
+            // A body that enters regions holds their addresses, a Python one
+            // takes plans kept for this thread, and a metered program must
+            // switch tiers at the same step every time.
+            if defer
+                && opt::mem_thread_enabled()
+                && meter.is_none()
+                && env.yield_heads.is_empty()
+                && !has_py_ops(&proto.code)
+            {
+                if let Some(addrs) = proto_mem::SharedStubs::ensure(stubs, &helpers) {
+                    let job = opt::worker::MemJob::new(env, addrs, plans);
+                    self.opt_worker.submit(func_id, body_gen, opt::worker::Work::Mem(job));
+                    self.mem_pending.insert(func_id, install);
+                    self.opt_restore(func_id);
+                    return;
                 }
-                #[cfg(not(feature = "python"))]
-                {
-                    compile_proto_mem(
-                        proto,
-                        func_id,
-                        globals_base_helper,
-                        helpers,
-                        stubs,
-                        const_strs,
-                        leaf_plan,
-                        method_plan,
-                        cross_plan,
-                        &acc_emit,
-                        meter,
-                        yield_heads,
-                        &direct_yield,
-                        random_fuse,
-                        callable_make,
-                        arith_fb.as_deref(),
-                        arith_fb_base,
-                        prop_shape,
-                        class_read,
-                        atoms,
-                        lit_shapes,
-                        (
-                            &opt_callees.class_values,
-                            &opt_callees.super_parents,
-                            opt_callees.class_epoch,
-                        ),
-                        prop_key_ids,
-                        enum_switches,
-                        slow_global_loads,
-                    )
-                }
+            }
+            self.retire_parked(func_id);
+            let mut stubs = proto_mem::StubSource::Slot(&mut self.shared_stubs[helpers.inline_store_lane_ok as usize]);
+            #[cfg(feature = "python")]
+            let code = with_py_attr_plan(py_attr_plan, || proto_mem::make(&env, &plans, &mut stubs));
+            #[cfg(not(feature = "python"))]
+            let code = proto_mem::make(&env, &plans, &mut stubs);
+            self.install_mem(func_id, install, code);
+            return;
+        }
+        self.retire_parked(func_id);
+        self.install_no_mem(func_id, proto, tier_a_fallback);
+    }
+
+    /// Give `func_id` the Tier C body `code`, or what is left without one.
+    #[cfg(jit_native)]
+    fn install_mem(&mut self, func_id: u32, install: MemInstall, code: Option<proto_mem::MemCode>) {
+        let MemInstall {
+            proto,
+            body_gen: _,
+            slow_global_loads,
+            route_epoch,
+            int_body,
+            json_walk,
+            has_method_plan,
+            counts,
+        } = install;
+        // SAFETY: a function's bytecode outlives the VM.
+        let proto = unsafe { &*proto };
+        let meter = self.meter;
+        let Some(f) = code.and_then(|code| code.publish(func_id, proto)) else {
+            // Any body it has is as good as it gets.
+            if !self.compiled.contains_key(&func_id) {
+                self.install_no_mem(func_id, proto, int_body);
+            }
+            return;
+        };
+        self.retire_body(func_id);
+        if crate::jitlog_enabled() {
+            eprintln!(
+                "[jit] Tier C fn{func_id} compiled (whole-function mem path, leaf_inlines={}, acc_arms={}/{}, direct_miss={})",
+                counts[0],
+                counts[1],
+                counts[2],
+                counts[3]
+            );
+        }
+        // Cross-call entry (B83): a Tier C body never bakes a
+        // self-binding assumption and Tier C rejects generators/async;
+        // a rest body's array is built by the generic cross call, and
+        // an `arguments` body takes no cross entry (below), so the
+        // entry is safe to dispatch to from another compiled
+        // function's Call site.
+        debug_assert!(f.self_binding().is_none());
+        let entry = f.entry();
+        // W7 window-fill mask: which registers a cross call must zero
+        // when reusing an already-initialized window. Computed ONCE per
+        // compile; >64-register callees store owned words separately.
+        // `ZIPP_NO_CROSSCALL2` disables both forms, while
+        // `ZIPP_NO_CROSSCALL_WIDE_MASK` disables only the wide form.
+        let (uninit_mask, wide_uninit_mask) = if crosscall2_enabled() {
+            let small = cross_uninit_mask(proto);
+            let wide = if small == u64::MAX && crosscall_wide_mask_enabled() {
+                cross_uninit_wide_mask(proto)
+            } else {
+                None
             };
-            if let Some(f) = compiled_proto {
-                if crate::jitlog_enabled() {
-                    eprintln!(
-                        "[jit] Tier C fn{func_id} compiled (whole-function mem path, leaf_inlines={}, acc_arms={}/{}, direct_miss={})",
-                        leaf_plan.len(),
-                        acc_emit.iter().filter(|s| s.acc).count(),
-                        acc_emit.len(),
-                        acc_emit.iter().filter(|s| s.direct_miss).count()
-                    );
-                }
-                // Cross-call entry (B83): a Tier C body never bakes a
-                // self-binding assumption and Tier C rejects generators/async;
-                // a rest body's array is built by the generic cross call, and
-                // an `arguments` body takes no cross entry (below), so the
-                // entry is safe to dispatch to from another compiled
-                // function's Call site.
-                debug_assert!(f.self_binding().is_none());
-                let entry = f.entry();
-                // W7 window-fill mask: which registers a cross call must zero
-                // when reusing an already-initialized window. Computed ONCE per
-                // compile; >64-register callees store owned words separately.
-                // `ZIPP_NO_CROSSCALL2` disables both forms, while
-                // `ZIPP_NO_CROSSCALL_WIDE_MASK` disables only the wide form.
-                let (uninit_mask, wide_uninit_mask) = if crosscall2_enabled() {
-                    let small = cross_uninit_mask(proto);
-                    let wide = if small == u64::MAX && crosscall_wide_mask_enabled() {
-                        cross_uninit_wide_mask(proto)
-                    } else {
-                        None
-                    };
-                    (small, wide)
-                } else {
-                    (u64::MAX, None)
-                };
-                if let Some(mask) = &wide_uninit_mask {
-                    if crate::jitlog_enabled() {
-                        let marked: u32 = mask.iter().map(|word| word.count_ones()).sum();
-                        eprintln!(
-                            "[jit] fn{func_id} wide cross-uninit mask regs={} words={} marked={marked}",
-                            proto.reg_count,
-                            mask.len()
-                        );
-                    }
-                }
-                {
-                    let (a, n) = f.code_span();
-                    crate::vm::prof::pc::register(a, n, || {
-                        Self::perf_map_label(func_id, &proto.name, "whole-fn")
-                    });
-                }
-                let f_entry = if !proto.is_generator && !proto.is_async {
-                    f.entry() as usize
-                } else {
-                    0
-                };
-                self.compiled.insert(func_id, f);
-                if has_slow_globals {
-                    self.slow_global_loads.insert(func_id, slow_global_loads.clone());
-                } else {
-                    self.slow_global_loads.remove(&func_id);
-                }
-                self.set_fn_entry(func_id, f_entry);
-                self.set_fn_state(func_id, FN_COMPILED);
-                if let Some(a) = tier_a_fallback.take() {
-                    let (at, n) = a.code_span();
-                    crate::vm::prof::pc::register(at, n, || {
-                        Self::perf_map_label(func_id, &proto.name, "int-body")
-                    });
-                    self.int_bodies.insert(func_id, a);
-                }
-                // An `arguments` body (or a sloppy body reading legacy
-                // `f.arguments`/`f.caller`, which walk `Vm::frames`) takes no
-                // cross entry, framed or not: every call reaches it through a
-                // real frame setup and `try_run_jit`.
-                if proto.arguments_reg.is_some()
-                    || proto.is_generator
-                    || self.needs_live_frame(proto)
-                    || proto_has_super_ctor(proto)
-                    || proto_has_new_target(proto)
-                {
-                    self.clear_cross_entry(func_id);
-                    return;
-                }
-                let json_walk = meter
-                    .is_none()
-                    .then(|| json_walk_plan(proto, const_strs))
-                    .flatten();
-                let markdown_inline = meter
-                    .is_none()
-                    .then(|| markdown_inline_plan(proto))
-                    .flatten();
-                if markdown_inline.is_some() {
-                    self.set_fn_entry(func_id, 0);
-                }
-                // A body containing handler ops mutates the ACTIVE FRAME's
-                // handler stack; a frame-free cross-call has no frame to hold
-                // them, so such functions never receive a cross entry and every
-                // invocation goes through the ordinary framed call path.
-                // B272: such a body still receives an entry, flagged so only
-                // the generic helper (which pushes the frame first) enters it.
-                // A Python body (see `codegen::py`) is always entered
-                // frame-backed. Every Python function already carries the
-                // traceback handler's `PushHandler`; the second test states
-                // the requirement rather than relying on that emitter habit.
-                // A body whose brackets are all lazy holds no handler while
-                // it runs (`lazy_frame_free`), so it runs frame-free too: its
-                // exit stubs defer their pushes for the frame a bail or a
-                // throw materializes (`cross_lazy_ff`).
-                let has_handlers = proto_has_handler_ops(proto) || has_py_ops(&proto.code);
-                let lazy_ff = has_handlers && meter.is_none() && lazy_frame_free(proto);
-                let needs_frame = has_handlers && !lazy_ff;
-                if has_handlers && !cross_framed_entry_enabled() {
-                    self.clear_cross_entry(func_id);
-                    return;
-                }
-                // A frame-backed handler-op body takes the FULL zero-fill, as
-                // the interpreter's window. The may-read-before-write pass
-                // gives a handler's entry the state at its push (a throw from
-                // its block reaches it with the block's defs possibly
-                // unexecuted), so a frame-free one keeps its mask.
-                let (uninit_mask, wide_uninit_mask) = if needs_frame {
-                    (u64::MAX, None)
-                } else {
-                    (uninit_mask, wide_uninit_mask)
-                };
-                let has_globals =
-                    proto_has_direct_globals(&proto.code) || !method_plan.is_empty();
-                if method_plan.is_empty() {
-                    self.cross_no_refresh.remove(&func_id);
-                } else {
-                    self.cross_no_refresh.insert(func_id);
-                }
-                self.set_cross_entry(
-                    func_id,
-                    proto,
-                    entry,
-                    uninit_mask,
-                    wide_uninit_mask,
-                    json_walk,
-                    markdown_inline,
-                    needs_frame,
-                    lazy_ff,
-                    route_epoch,
-                    has_globals,
-                    false,
+            (small, wide)
+        } else {
+            (u64::MAX, None)
+        };
+        if let Some(mask) = &wide_uninit_mask {
+            if crate::jitlog_enabled() {
+                let marked: u32 = mask.iter().map(|word| word.count_ones()).sum();
+                eprintln!(
+                    "[jit] fn{func_id} wide cross-uninit mask regs={} words={} marked={marked}",
+                    proto.reg_count,
+                    mask.len()
                 );
-                return;
             }
         }
-        if let Some(f) = tier_a_fallback {
+        {
+            let (a, n) = f.code_span();
+            crate::vm::prof::pc::register(a, n, || {
+                Self::perf_map_label(func_id, &proto.name, "whole-fn")
+            });
+        }
+        let f_entry = if !proto.is_generator && !proto.is_async {
+            f.entry() as usize
+        } else {
+            0
+        };
+        self.compiled.insert(func_id, f);
+        if slow_global_loads.is_empty() {
+            self.slow_global_loads.remove(&func_id);
+        } else {
+            self.slow_global_loads.insert(func_id, slow_global_loads);
+        }
+        self.set_fn_entry(func_id, f_entry);
+        self.set_fn_state(func_id, FN_COMPILED);
+        if let Some(a) = int_body {
+            let (at, n) = a.code_span();
+            crate::vm::prof::pc::register(at, n, || {
+                Self::perf_map_label(func_id, &proto.name, "int-body")
+            });
+            self.int_bodies.insert(func_id, a);
+        }
+        // An `arguments` body (or a sloppy body reading legacy
+        // `f.arguments`/`f.caller`, which walk `Vm::frames`) takes no
+        // cross entry, framed or not: every call reaches it through a
+        // real frame setup and `try_run_jit`.
+        if proto.arguments_reg.is_some()
+            || proto.is_generator
+            || self.needs_live_frame(proto)
+            || proto_has_super_ctor(proto)
+            || proto_has_new_target(proto)
+        {
+            self.clear_cross_entry(func_id);
+            return;
+        }
+        let markdown_inline = meter
+            .is_none()
+            .then(|| markdown_inline_plan(proto))
+            .flatten();
+        if markdown_inline.is_some() {
+            self.set_fn_entry(func_id, 0);
+        }
+        // A body containing handler ops mutates the ACTIVE FRAME's
+        // handler stack; a frame-free cross-call has no frame to hold
+        // them, so such functions never receive a cross entry and every
+        // invocation goes through the ordinary framed call path.
+        // B272: such a body still receives an entry, flagged so only
+        // the generic helper (which pushes the frame first) enters it.
+        // A Python body (see `codegen::py`) is always entered
+        // frame-backed. Every Python function already carries the
+        // traceback handler's `PushHandler`; the second test states
+        // the requirement rather than relying on that emitter habit.
+        // A body whose brackets are all lazy holds no handler while
+        // it runs (`lazy_frame_free`), so it runs frame-free too: its
+        // exit stubs defer their pushes for the frame a bail or a
+        // throw materializes (`cross_lazy_ff`).
+        let has_handlers = proto_has_handler_ops(proto) || has_py_ops(&proto.code);
+        let lazy_ff = has_handlers && meter.is_none() && lazy_frame_free(proto);
+        let needs_frame = has_handlers && !lazy_ff;
+        if has_handlers && !cross_framed_entry_enabled() {
+            self.clear_cross_entry(func_id);
+            return;
+        }
+        // A frame-backed handler-op body takes the FULL zero-fill, as
+        // the interpreter's window. The may-read-before-write pass
+        // gives a handler's entry the state at its push (a throw from
+        // its block reaches it with the block's defs possibly
+        // unexecuted), so a frame-free one keeps its mask.
+        let (uninit_mask, wide_uninit_mask) = if needs_frame {
+            (u64::MAX, None)
+        } else {
+            (uninit_mask, wide_uninit_mask)
+        };
+        let has_globals =
+            proto_has_direct_globals(&proto.code) || has_method_plan;
+        if has_method_plan {
+            self.cross_no_refresh.insert(func_id);
+        } else {
+            self.cross_no_refresh.remove(&func_id);
+        }
+        self.set_cross_entry(
+            func_id,
+            proto,
+            entry,
+            uninit_mask,
+            wide_uninit_mask,
+            json_walk,
+            markdown_inline,
+            needs_frame,
+            lazy_ff,
+            route_epoch,
+            has_globals,
+            false,
+        );
+    }
+
+    /// `func_id`'s Tier C code from the helper thread, unless it was given up
+    /// on meanwhile (`mem_forget`).
+    #[cfg(jit_native)]
+    fn mem_install_made(&mut self, func_id: u32, body_gen: u32, code: Option<proto_mem::MemCode>) {
+        if self.mem_pending.get(&func_id).is_some_and(|p| p.body_gen == body_gen) {
+            let install = self.mem_pending.remove(&func_id).expect("just looked up");
+            self.install_mem(func_id, install, code);
+        }
+    }
+
+    /// Give up on the Tier C body being made of `func_id`, planned from what
+    /// is no longer so; its next entry plans it again.
+    #[cfg(jit_native)]
+    fn mem_forget(&mut self, func_id: u32) {
+        if let Some(p) = self.mem_pending.remove(&func_id) {
+            self.opt_worker.cancel(p.body_gen);
+            if self.compiled.contains_key(&func_id) {
+                self.replace_body(func_id);
+            } else {
+                self.replan_at_entry(func_id);
+            }
+        }
+    }
+
+    /// Have `func_id`'s next entry compile it again, for a body that could be
+    /// better; the one it has runs on while the new one is made.
+    #[cfg(jit_native)]
+    fn replace_body(&mut self, func_id: u32) {
+        if self.opt_gen.contains_key(&func_id) {
+            self.replace_opt(func_id);
+            return;
+        }
+        let entry = self.fn_entries.get(func_id as usize).copied().unwrap_or(0);
+        let Some(f) = self.take_tier_c_body(func_id) else {
+            return;
+        };
+        self.park_body(func_id, f, entry);
+        self.replan_at_entry(func_id);
+        self.set_fn_state(func_id, FN_COLD);
+        self.clear_cross_entry(func_id);
+        if self.self_cache.is_some_and(|(id, _)| id == func_id) {
+            self.self_cache = None;
+        }
+    }
+
+    /// `func_id` has no Tier C body: it runs its integer body, if it has one,
+    /// or stays interpreted.
+    fn install_no_mem(&mut self, func_id: u32, proto: &FuncProto, int_body: Option<JitFn>) {
+        if let Some(f) = int_body {
             if crate::jitlog_enabled() {
                 eprintln!(
                     "[jit] Tier A fn{func_id} compiled (Tier C declined; {} ops)",
@@ -8427,28 +8508,24 @@ impl Jit {
         if m.acc_emitted {
             return AccWayGate::Fill;
         }
+        // The body with the arms is being made, or a better tier's.
+        #[cfg(jit_native)]
+        if m.region_entry == u32::MAX && self.body_pending(m.func_id) {
+            self.acc_sites.insert((m.func_id, m.op_ip));
+            return AccWayGate::Slow;
+        }
         self.acc_sites.insert((m.func_id, m.op_ip));
         if m.region_entry == u32::MAX {
             // Tier C whole-function body: park + reset to cold so the call
             // counter re-offers it (the blacklist is untouched).
-            if let Some(f) = self.take_tier_c_body(m.func_id) {
+            if !self.opt_bodies.contains(&m.func_id) && self.compiled.contains_key(&m.func_id) {
                 if crate::jitlog_enabled() {
                     eprintln!(
                         "[jit] Tier C fn{} EVICTED (accessor site gate, ip {})",
                         m.func_id, m.op_ip
                     );
                 }
-                self.retired_fns.push(f);
-                // Re-arm one short of `fn_threshold` (matching `evict_tier_c`)
-                // so a proven-hot function recompiles on its next call instead
-                // of suffering another full `fn_threshold` interpreted calls.
-                let rearm = self.fn_threshold_for(m.func_id).saturating_sub(1);
-                self.set_count(m.func_id, rearm);
-                self.set_fn_state(m.func_id, FN_COLD);
-                self.clear_cross_entry(m.func_id);
-                if self.self_cache.is_some_and(|(id, _)| id == m.func_id) {
-                    self.self_cache = None;
-                }
+                self.replace_body(m.func_id);
             }
         } else {
             // OSR loop region: park + reset the back-edge counter (the
@@ -8582,24 +8659,14 @@ impl Jit {
         *self.direct_miss_recompiles.entry(owner).or_insert(0) += 1;
 
         if m.region_entry == u32::MAX {
-            if let Some(f) = self.take_tier_c_body(m.func_id) {
+            if !self.opt_bodies.contains(&m.func_id) && self.compiled.contains_key(&m.func_id) {
                 if crate::jitlog_enabled() {
                     eprintln!(
                         "[jit] Tier C fn{} EVICTED (direct-miss site gate, ip {}, batched {})",
                         m.func_id, m.op_ip, marked
                     );
                 }
-                self.retired_fns.push(f);
-                // Re-arm one short of `fn_threshold` (matching `evict_tier_c`)
-                // so a proven-hot function recompiles on its next call instead
-                // of suffering another full `fn_threshold` interpreted calls.
-                let rearm = self.fn_threshold_for(m.func_id).saturating_sub(1);
-                self.set_count(m.func_id, rearm);
-                self.set_fn_state(m.func_id, FN_COLD);
-                self.clear_cross_entry(m.func_id);
-                if self.self_cache.is_some_and(|(id, _)| id == m.func_id) {
-                    self.self_cache = None;
-                }
+                self.replace_body(m.func_id);
             }
         } else {
             let key = (m.func_id, m.region_entry);
@@ -8702,25 +8769,17 @@ impl Jit {
         if parks >= DIRECT_MISS_RECOMPILE_CAP {
             return;
         }
-        let Some(f) = self.take_tier_c_body(func_id) else {
+        if self.opt_bodies.contains(&func_id) || !self.compiled.contains_key(&func_id) || self.body_pending(func_id) {
             return;
-        };
+        }
         if crate::jitlog_enabled() {
             eprintln!("[jit] Tier C fn{func_id} EVICTED ({why})");
         }
         *self.direct_miss_recompiles.entry(owner).or_insert(0) += 1;
-        self.retired_fns.push(f);
-        // Re-armed one short of the threshold, so the very next entry
-        // recompiles: a body entered a handful of times (records.ts's
-        // `makeOrders`, once a round) would otherwise run interpreted, or in
-        // an OSR region, for the rest of the program.
-        let rearm = self.fn_threshold_for(func_id).saturating_sub(1);
-        self.set_count(func_id, rearm);
-        self.set_fn_state(func_id, FN_COLD);
-        self.clear_cross_entry(func_id);
-        if self.self_cache.is_some_and(|(id, _)| id == func_id) {
-            self.self_cache = None;
-        }
+        // The very next entry recompiles: a body entered a handful of times
+        // (records.ts's `makeOrders`, once a round) would otherwise run
+        // interpreted, or in an OSR region, for the rest of the program.
+        self.replace_body(func_id);
     }
 
     /// Whether this compile omitted the identity probes at `site`. Miss helpers

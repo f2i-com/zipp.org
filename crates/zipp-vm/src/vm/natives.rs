@@ -5705,6 +5705,8 @@ impl<'p> Vm<'p> {
                         this,
                         args: vec![],
                     }));
+                    // The instance is often older than its first `format`.
+                    self.heap.write_barrier_val(resolved, b);
                     if let HeapObj::Object(m) = self.heap.get_mut(resolved) {
                         m.set("@@boundfn", b);
                     }

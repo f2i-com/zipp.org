@@ -264,6 +264,7 @@ impl<'p> Vm<'p> {
             let absent = matches!(self.heap.get(self.global_this), HeapObj::Object(m) if m.pos(key).is_none());
             if absent {
                 if let Some((v, a)) = self.global_slot_binding_descriptor(key) {
+                    self.heap.write_barrier_val(self.global_this, v);
                     if let HeapObj::Object(m) = self.heap.get_mut(self.global_this) {
                         m.define(key, v, a);
                     }

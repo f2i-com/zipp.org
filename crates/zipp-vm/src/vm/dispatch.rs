@@ -4579,9 +4579,32 @@ impl<'p> Vm<'p> {
             })
     }
 
+    /// Where the builtin prototypes keep their methods, looked up again only
+    /// once one of them has changed.
     #[cfg(jit_native)]
-    pub(crate) fn jit_heap_helper_addrs(&self) -> crate::codegen::HeapHelperAddrs {
-        let math_imul_guard = self.jit_math_imul_guard();
+    fn jit_proto_slots(&self) -> std::rc::Rc<crate::codegen::ProtoSlots> {
+        let ver = |proto: u32| match proto {
+            0 => u32::MAX,
+            p if matches!(self.heap.get(p), HeapObj::Object(_)) => self.heap.guard_version(p),
+            _ => u32::MAX,
+        };
+        let vers = (
+            ver(self.str_proto),
+            ver(self.arr_proto),
+            [self.map_proto, self.set_proto, self.weakmap_proto, self.weakset_proto, self.regexp_proto].map(ver),
+        );
+        if let Some(slots) = &*self.jit_proto_slots.borrow() {
+            if (slots.str_proto_ver, slots.arr_proto_ver, slots.kind_proto_vers) == vers {
+                return slots.clone();
+            }
+        }
+        let slots = std::rc::Rc::new(self.jit_proto_slots_now());
+        *self.jit_proto_slots.borrow_mut() = Some(slots.clone());
+        slots
+    }
+
+    #[cfg(jit_native)]
+    fn jit_proto_slots_now(&self) -> crate::codegen::ProtoSlots {
         let (str_proto_ver, str_proto_slot_ptrs) = {
             let mut ptrs = [0u64; crate::codegen::STR_PROTO_FAST_COUNT];
             let ver = if self.str_proto != 0 {
@@ -4660,6 +4683,27 @@ impl<'p> Vm<'p> {
             }
             (vers, ptrs)
         };
+        crate::codegen::ProtoSlots {
+            str_proto_ver,
+            str_proto_slot_ptrs,
+            arr_proto_ver,
+            arr_proto_slot_ptrs,
+            kind_proto_vers,
+            kind_proto_slot_ptrs,
+        }
+    }
+
+    #[cfg(jit_native)]
+    pub(crate) fn jit_heap_helper_addrs(&self) -> crate::codegen::HeapHelperAddrs {
+        let math_imul_guard = self.jit_math_imul_guard();
+        let crate::codegen::ProtoSlots {
+            str_proto_ver,
+            str_proto_slot_ptrs,
+            arr_proto_ver,
+            arr_proto_slot_ptrs,
+            kind_proto_vers,
+            kind_proto_slot_ptrs,
+        } = *self.jit_proto_slots();
         crate::codegen::HeapHelperAddrs {
             get_prop_miss: jit_get_prop_miss as *const () as usize,
             set_prop_miss: jit_set_prop_miss as *const () as usize,
@@ -5016,6 +5060,10 @@ impl<'p> Vm<'p> {
                         && self.jit.runtime_fn_wait_pending(func_id);
                     if self.jit.get(func_id).is_none() {
                         self.jit_compile_on_entry(func_id, base);
+                    }
+                    if self.jit.body_coming(func_id) {
+                        self.jit.tierc_osr_reset_count(func_id);
+                        return None;
                     }
                     if !has_head(self) {
                         if was_waiting && self.jit.get(func_id).is_none() {

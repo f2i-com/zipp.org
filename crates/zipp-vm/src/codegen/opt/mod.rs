@@ -1382,21 +1382,25 @@ unsafe impl Send for Job {}
 
 impl Job {
     pub(crate) fn new(env: Env, plans: Box<super::CompilePlans<'_>>) -> Job {
-        // SAFETY: only the lifetime of the bytecode the plans borrow, which
-        // `worker::Guard` keeps the thread within.
-        let plans = unsafe {
-            std::mem::transmute::<Box<super::CompilePlans<'_>>, Box<super::CompilePlans<'static>>>(plans)
-        };
         Job {
             env,
             call_cap: crate::vm::native_call_cap(),
-            plans,
+            plans: outlive_vm(plans),
         }
     }
 
     fn run(&self) -> Option<Made> {
         crate::vm::set_native_call_cap(self.call_cap);
         make(&self.env, &self.plans)
+    }
+}
+
+/// `plans` for a job.
+fn outlive_vm(plans: Box<super::CompilePlans<'_>>) -> Box<super::CompilePlans<'static>> {
+    // SAFETY: only the lifetime of the bytecode the plans borrow, which
+    // `worker::Guard` keeps the thread within.
+    unsafe {
+        std::mem::transmute::<Box<super::CompilePlans<'_>>, Box<super::CompilePlans<'static>>>(plans)
     }
 }
 
@@ -1674,9 +1678,10 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
 /// replace it.
 const POLL_ENTRIES: u32 = 32;
 
-/// A Tier C body out of use between `Jit::opt_tier_up` and the function's next
-/// entry, and what `clear_cross_entry` dropped with it.
-pub(crate) struct ParkedTierC {
+/// A body taken out of use so that its function's next entry compiles it
+/// again, and what taking it out dropped with it. It comes back while the
+/// helper thread makes the new one (`Jit::opt_restore`).
+pub(crate) struct ParkedBody {
     body: JitFn,
     entry: usize,
     rec: Option<super::CrossEntryRec>,
@@ -1684,6 +1689,17 @@ pub(crate) struct ParkedTierC {
     wide_uninit: Option<Box<[u64]>>,
     needs_frame: bool,
     lazy_ff: bool,
+    /// Of a Tier O body.
+    opt: Option<ParkedOpt>,
+}
+
+struct ParkedOpt {
+    body_gen: u32,
+    inlined_callees: Option<Vec<u32>>,
+    d3_entry: u64,
+    #[cfg(not(feature = "safe-sandbox"))]
+    d3_arg_mask: u8,
+    non_d3: bool,
 }
 
 /// What installing a Tier O body needs besides its code.
@@ -1693,6 +1709,13 @@ pub(crate) struct OptInstall {
     pub(super) slow_global_loads: rustc_hash::FxHashSet<u32>,
     pub(super) route_epoch: u32,
     pub(super) int_body: Option<JitFn>,
+}
+
+/// Whether Tier C's code is made there too, the function running interpreted
+/// meanwhile.
+pub(crate) fn mem_thread_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_thread_enabled() && crate::env_var_os("ZIPP_NO_MEM_THREAD").is_none())
 }
 
 /// Whether Tier O's code is made on a helper thread while the Tier C body
@@ -1795,6 +1818,12 @@ impl super::Jit {
                 return;
             }
         }
+        // Another Tier C body is being made to replace this one: asked for
+        // now, Tier O would be forgotten when it is installed.
+        if self.mem_pending.contains_key(&func_id) {
+            self.opt_poll_after(func_id);
+            return;
+        }
         if let Some(c) = self.opt_counters.get_mut(&func_id) {
             // Clamp high so a still-running Tier C loop back-edge does not
             // re-enter `jit_opt_tier_up` on every subsequent iteration.
@@ -1810,21 +1839,7 @@ impl super::Jit {
         if crate::jitlog_enabled() {
             eprintln!("[jit] Tier C fn{func_id} tiers up");
         }
-        if opt_thread_enabled() {
-            let i = func_id as usize;
-            let parked = ParkedTierC {
-                body: f,
-                entry,
-                rec: self.cross_table.get(i).copied(),
-                cross: self.cross_entries.get_mut(i).map(|e| (e.0, e.1, e.2.take(), e.3.take())),
-                wide_uninit: self.cross_wide_uninit.get_mut(i).and_then(Option::take),
-                needs_frame: self.cross_needs_frame.get(i).copied().unwrap_or(false),
-                lazy_ff: self.cross_lazy_ff.get(i).copied().unwrap_or(false),
-            };
-            self.opt_parked.insert(func_id, parked);
-        } else {
-            self.retired_fns.push(f);
-        }
+        self.park_body(func_id, f, entry);
         let rearm = self.fn_threshold().saturating_sub(1);
         self.set_count(func_id, rearm);
         self.set_fn_state(func_id, super::FN_COLD);
@@ -1908,7 +1923,8 @@ impl super::Jit {
     /// Arm a cold function whose `MEM` OSR region has warmed its ICs to compile
     /// directly to Tier O on its next entry.
     pub(crate) fn opt_tier_up_osr(&mut self, func_id: u32) {
-        if !self.opt_ready.insert(func_id) {
+        // A Tier C body on its way asks for itself.
+        if self.mem_pending.contains_key(&func_id) || !self.opt_ready.insert(func_id) {
             return;
         }
         if crate::jitlog_enabled() {
@@ -1919,23 +1935,58 @@ impl super::Jit {
     }
 
     /// Whether the helper thread should make `func_id`'s Tier O body: it has
-    /// a Tier C body to run meanwhile (`opt_hand_over`).
-    pub(super) fn opt_can_hand_over(&self, func_id: u32) -> bool {
-        self.opt_parked.contains_key(&func_id)
+    /// a body to run meanwhile, or its caller can do without (`defer`).
+    pub(super) fn opt_can_hand_over(&self, func_id: u32, defer: bool) -> bool {
+        self.opt_parked.contains_key(&func_id) || (defer && opt_thread_enabled())
     }
 
-    /// Give `job` to the helper thread, and `func_id` its Tier C body back
+    /// Give `job` to the helper thread, and `func_id` its last body back
     /// until the code is ready.
     pub(super) fn opt_hand_over(&mut self, func_id: u32, install: OptInstall, job: Job) {
-        let parked = self.opt_parked.remove(&func_id).expect("opt_can_hand_over");
-        self.opt_worker.submit(func_id, install.body_gen, job);
+        self.opt_worker.submit(func_id, install.body_gen, worker::Work::Opt(job));
         self.opt_pending.insert(func_id, install);
-        self.restore_tier_c(func_id, parked);
+        self.opt_restore(func_id);
         self.opt_poll_after(func_id);
     }
 
-    /// Undo `opt_tier_up`'s parking: `clear_cross_entry` in reverse.
-    fn restore_tier_c(&mut self, func_id: u32, p: ParkedTierC) {
+    /// Put `body`, just taken out of `compiled`, aside for `opt_restore`,
+    /// before `clear_cross_entry` forgets how it is entered. Without the
+    /// helper thread nothing runs meanwhile, and it is only kept from being
+    /// freed under itself.
+    pub(super) fn park_body(&mut self, func_id: u32, body: JitFn, entry: usize) {
+        if !opt_thread_enabled() {
+            self.retired_fns.push(body);
+            return;
+        }
+        self.retire_parked(func_id);
+        let i = func_id as usize;
+        let opt = self.opt_gen.get(&func_id).copied().map(|body_gen| ParkedOpt {
+            body_gen,
+            inlined_callees: self.opt_inlined_callees.remove(&func_id),
+            d3_entry: self.d3_table.get(i).copied().unwrap_or(0),
+            #[cfg(not(feature = "safe-sandbox"))]
+            d3_arg_mask: self.d3_arg_mask.get(i).copied().unwrap_or(0b111),
+            non_d3: self.opt_non_d3.contains(&func_id),
+        });
+        let parked = ParkedBody {
+            body,
+            entry,
+            rec: self.cross_table.get(i).copied(),
+            cross: self.cross_entries.get_mut(i).map(|e| (e.0, e.1, e.2.take(), e.3.take())),
+            wide_uninit: self.cross_wide_uninit.get_mut(i).and_then(Option::take),
+            needs_frame: self.cross_needs_frame.get(i).copied().unwrap_or(false),
+            lazy_ff: self.cross_lazy_ff.get(i).copied().unwrap_or(false),
+            opt,
+        };
+        self.opt_parked.insert(func_id, parked);
+    }
+
+    /// Undo `park_body`, if `func_id` has a parked body: `clear_cross_entry`
+    /// in reverse.
+    pub(super) fn opt_restore(&mut self, func_id: u32) {
+        let Some(p) = self.opt_parked.remove(&func_id) else {
+            return;
+        };
         let i = func_id as usize;
         self.compiled.insert(func_id, p.body);
         self.set_fn_entry(func_id, p.entry);
@@ -1957,6 +2008,23 @@ impl super::Jit {
         }
         if let Some(to) = self.cross_lazy_ff.get_mut(i) {
             *to = p.lazy_ff;
+        }
+        if let Some(o) = p.opt {
+            self.opt_bodies.insert(func_id);
+            self.opt_gen.insert(func_id, o.body_gen);
+            if let Some(inlined) = o.inlined_callees {
+                self.opt_inlined_callees.insert(func_id, inlined);
+            }
+            if o.non_d3 {
+                self.opt_non_d3.insert(func_id);
+            } else {
+                self.opt_non_d3.remove(&func_id);
+            }
+            if o.d3_entry != 0 {
+                self.set_d3_entry(func_id, o.d3_entry);
+                #[cfg(not(feature = "safe-sandbox"))]
+                self.set_d3_arg_mask(func_id, o.d3_arg_mask);
+            }
         }
         self.cross_code_epoch = self.cross_code_epoch.wrapping_add(1);
         self.cross_parked.remove(&func_id);
@@ -1991,7 +2059,14 @@ impl super::Jit {
 
     #[cold]
     fn opt_install_made(&mut self) {
-        for (func_id, body_gen, made) in self.opt_worker.take() {
+        for (func_id, body_gen, code) in self.opt_worker.take() {
+            let made = match code {
+                worker::Code::Opt(made) => made,
+                worker::Code::Mem(code) => {
+                    self.mem_install_made(func_id, body_gen, code);
+                    continue;
+                }
+            };
             // A compile given up on meanwhile (`opt_forget`).
             if self.opt_pending.get(&func_id).is_none_or(|p| p.body_gen != body_gen) {
                 continue;
@@ -1999,8 +2074,12 @@ impl super::Jit {
             let install = self.opt_pending.remove(&func_id).expect("just looked up");
             let installed = made.is_some_and(|made| self.install_opt(func_id, install, made).is_ok());
             if !installed {
-                // It keeps its Tier C body, or gets one at its next entry.
                 self.opt_non_d3.insert(func_id);
+                // It keeps the body it has, or gets Tier C's at its next entry.
+                if !self.compiled.contains_key(&func_id) {
+                    self.opt_blacklist.insert(func_id);
+                    self.replan_at_entry(func_id);
+                }
             }
             if let Some(c) = self.opt_counters.get_mut(&func_id) {
                 **c = i32::MAX as u32;
@@ -2009,18 +2088,37 @@ impl super::Jit {
     }
 
     /// Called before `func_id` is planned: whether it has a body after all,
-    /// from the helper thread. One that lost its Tier C body while its
-    /// Tier O code was being made waits for that code.
+    /// from the helper thread. One being made is waited for.
     pub(crate) fn opt_settle(&mut self, func_id: u32) -> bool {
         self.opt_poll();
-        if let Some(p) = self.opt_pending.get(&func_id) {
-            if !self.compiled.contains_key(&func_id) {
-                let body_gen = p.body_gen;
+        if !self.compiled.contains_key(&func_id) {
+            let opt = self.opt_pending.get(&func_id).map(|p| p.body_gen);
+            if let Some(body_gen) = opt.or(self.mem_pending.get(&func_id).map(|p| p.body_gen)) {
                 self.opt_worker.wait(body_gen);
                 self.opt_install_made();
             }
         }
         self.compiled.contains_key(&func_id)
+    }
+
+    /// Whether `func_id` runs interpreted while its body is made. Its entries
+    /// look for finished code (`record_and_should_compile`).
+    pub(crate) fn body_coming(&mut self, func_id: u32) -> bool {
+        self.opt_poll();
+        (self.mem_pending.contains_key(&func_id) || self.opt_pending.contains_key(&func_id))
+            && !self.compiled.contains_key(&func_id)
+    }
+
+    /// Whether a new body of `func_id` is being made, so that what its present
+    /// one asks for has been or will be heard.
+    pub(super) fn body_pending(&self, func_id: u32) -> bool {
+        self.mem_pending.contains_key(&func_id) || self.opt_pending.contains_key(&func_id)
+    }
+
+    /// `func_id`, with no body, is planned at its next entry.
+    pub(super) fn replan_at_entry(&mut self, func_id: u32) {
+        let count = self.fn_threshold_for(func_id).saturating_sub(1);
+        self.set_count(func_id, count);
     }
 
     /// Give up on the Tier O body being made of `func_id`, planned from what
@@ -2030,21 +2128,69 @@ impl super::Jit {
             return false;
         };
         self.opt_worker.cancel(p.body_gen);
-        if self.compiled.contains_key(&func_id) {
+        if self.opt_gen.contains_key(&func_id) {
+            self.replace_opt(func_id);
+        } else if self.compiled.contains_key(&func_id) {
             self.opt_ready.remove(&func_id);
             self.opt_tier_up(func_id);
+        } else {
+            self.replan_at_entry(func_id);
         }
         true
+    }
+
+    /// A global slot no longer matches what the bodies being made assume of
+    /// it: plan them again. An installed body is checked at its next entry
+    /// (`Vm::jit_globals_still_routable`), but that answer is kept by function,
+    /// and would be taken for a body that came later.
+    #[inline]
+    pub(crate) fn opt_routes_changed(&mut self) {
+        if !self.opt_pending.is_empty() || !self.mem_pending.is_empty() {
+            self.opt_forget_routes();
+        }
+    }
+
+    #[cold]
+    fn opt_forget_routes(&mut self) {
+        let opt: Vec<u32> = self.opt_pending.keys().copied().collect();
+        for func_id in opt {
+            self.opt_forget(func_id);
+        }
+        let mem: Vec<u32> = self.mem_pending.keys().copied().collect();
+        for func_id in mem {
+            self.mem_forget(func_id);
+        }
     }
 
     /// Give up on every body being made, and on every Tier C body parked to
     /// come back.
     pub(super) fn opt_forget_all(&mut self) {
-        for (_, p) in std::mem::take(&mut self.opt_pending) {
+        for (func_id, p) in std::mem::take(&mut self.opt_pending) {
             self.opt_worker.cancel(p.body_gen);
+            if !self.compiled.contains_key(&func_id) {
+                self.replan_at_entry(func_id);
+            }
         }
         for (_, p) in std::mem::take(&mut self.opt_parked) {
             self.retired_fns.push(p.body);
+        }
+        let mem: Vec<u32> = self.mem_pending.keys().copied().collect();
+        for func_id in mem {
+            self.mem_forget(func_id);
+        }
+    }
+
+    /// `func_id` is getting another body: forget how the installed one, if
+    /// any, is entered. It may be running.
+    pub(super) fn retire_body(&mut self, func_id: u32) {
+        if let Some(old) = self.compiled.remove(&func_id) {
+            self.retired_fns.push(old);
+        }
+        if self.opt_gen.remove(&func_id).is_some() {
+            self.opt_bodies.remove(&func_id);
+            self.opt_inlined_callees.remove(&func_id);
+            self.set_fn_entry(func_id, 0);
+            self.clear_cross_entry(func_id);
         }
     }
 
@@ -2080,9 +2226,7 @@ impl super::Jit {
         }
         // The body it replaces may be running.
         self.retire_parked(func_id);
-        if let Some(old) = self.compiled.remove(&func_id) {
-            self.retired_fns.push(old);
-        }
+        self.retire_body(func_id);
         let entry = f.entry();
         {
             let (a, n) = f.code_span();
@@ -2271,7 +2415,7 @@ impl super::Jit {
         if crate::jitlog_enabled() && self.compiled.contains_key(&func_id) {
             eprintln!("[jit] Tier O fn{func_id} EVICTED (replan: read at ip {ip} now has shapes)");
         }
-        self.evict_opt(func_id);
+        self.replace_opt(func_id);
     }
 
     /// Recompile `func_id`'s Tier O body after cold `<stub:mega_prop>` hits
@@ -2280,21 +2424,42 @@ impl super::Jit {
         if crate::jitlog_enabled() && self.compiled.contains_key(&func_id) {
             eprintln!("[jit] Tier O fn{func_id} EVICTED (poly-harvest replan)");
         }
-        self.evict_opt(func_id);
+        self.replace_opt(func_id);
     }
 
-    /// Park `func_id`'s Tier O body (never freed under itself) and re-arm
-    /// its counter so its next call compiles it again.
+    /// Take `func_id`'s Tier O body out of use (it is never freed under
+    /// itself) and re-arm its counter so its next call compiles it again.
     pub(super) fn evict_opt(&mut self, func_id: u32) {
+        self.take_opt(func_id, false);
+    }
+
+    /// As `evict_opt`, for a body that is right but could be better: it runs
+    /// on while the new one is made.
+    pub(super) fn replace_opt(&mut self, func_id: u32) {
+        if !self.opt_pending.contains_key(&func_id) {
+            self.take_opt(func_id, true);
+        }
+    }
+
+    fn take_opt(&mut self, func_id: u32, keep: bool) {
         // A parked body still running may ask after another tier's took over.
         if !self.opt_bodies.contains(&func_id) {
             return;
         }
+        let entry = self.fn_entries.get(func_id as usize).copied().unwrap_or(0);
         let Some(f) = self.compiled.remove(&func_id) else {
             return;
         };
+        if keep {
+            self.park_body(func_id, f, entry);
+        } else {
+            self.retired_fns.push(f);
+            // One being made was planned without what this one taught.
+            if let Some(p) = self.opt_pending.remove(&func_id) {
+                self.opt_worker.cancel(p.body_gen);
+            }
+        }
         self.set_fn_entry(func_id, 0);
-        self.retired_fns.push(f);
         self.opt_gen.remove(&func_id);
         self.opt_inlined_callees.remove(&func_id);
         self.opt_non_d3.remove(&func_id);

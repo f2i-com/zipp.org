@@ -3889,7 +3889,7 @@ pub(crate) fn compile_proto_mem(
     func_id: u32,
     globals_base_helper: usize,
     heap: HeapHelpers,
-    shared: &mut Option<SharedStubs>,
+    shared: &mut StubSource<'_>,
     const_strs: &FxHashMap<u32, u64>,
     leaf_plan: &FxHashMap<usize, LeafInlinePlan>,
     // Tier-C transactional own-method/global plans. Kept distinct from the
@@ -3932,7 +3932,7 @@ pub(crate) fn compile_proto_mem(
     enum_switches: &FxHashMap<usize, crate::codegen::EnumSwitchPlan>,
     // Global slots not directly routable at compile time, routed via pure helpers.
     slow_global_loads: &FxHashSet<u32>,
-) -> Option<JitFn> {
+) -> Option<MemCode> {
     if !mem_can_compile(proto, const_strs) {
         return None;
     }
@@ -11260,7 +11260,7 @@ pub(crate) fn compile_proto_mem(
     // return address intact. Only allocate the shared code on first use.
     let mut link = |label: Option<dynasmrt::DynamicLabel>, addr: fn(&SharedStubAddrs) -> usize| {
         if let Some(label) = label {
-            let target = addr(&SharedStubs::ensure(shared, &heap)?);
+            let target = addr(&shared.get(&heap)?);
             dynasm!(ops ; =>label ; jmp QWORD [rip + 0] ; .u64 target as u64);
         }
         Some(())
@@ -11335,18 +11335,97 @@ pub(crate) fn compile_proto_mem(
         Vec::new()
     };
     deferred_bails.flush(&mut ops);
-    let buf = crate::codegen::finalize_code(ops)?;
-    let entry_ptr = buf.ptr(dynasmrt::AssemblyOffset(0));
-    if !op_offsets.is_empty() {
-        write_op_offsets(func_id, entry_ptr as u64, &proto.code, &op_offsets);
-    }
-    Some(JitFn {
-        _buf: buf,
-        entry: entry_ptr,
-        self_binding: None,
-        int_tier: false,
+    Some(MemCode {
+        bytes: crate::codegen::take_code(ops)?,
         osr_heads: osr_heads.into_boxed_slice(),
+        op_offsets,
     })
+}
+
+/// A finished Tier C body, not yet in executable memory.
+#[cfg(jit_native)]
+pub(crate) struct MemCode {
+    bytes: Vec<u8>,
+    osr_heads: Box<[u32]>,
+    op_offsets: Vec<(usize, usize)>,
+}
+
+#[cfg(jit_native)]
+impl MemCode {
+    /// Copy the body to executable memory, on the VM's thread.
+    pub(crate) fn publish(mut self, func_id: u32, proto: &FuncProto) -> Option<JitFn> {
+        let buf = crate::codegen::CodeBuf::from_bytes(&mut self.bytes, &|bytes, _| bytes.len())?;
+        let entry = buf.ptr(dynasmrt::AssemblyOffset(0));
+        if !self.op_offsets.is_empty() {
+            write_op_offsets(func_id, entry as u64, &proto.code, &self.op_offsets);
+        }
+        Some(JitFn {
+            _buf: buf,
+            entry,
+            self_binding: None,
+            int_tier: false,
+            osr_heads: self.osr_heads,
+        })
+    }
+}
+
+/// What a Tier C compile knows of the running VM besides the function's plans
+/// (`CompilePlans`) and the shared stubs. With those it is all a compile
+/// reads, so it may be made on another thread (`opt::worker`).
+#[cfg(jit_native)]
+pub(crate) struct MemEnv {
+    pub(crate) proto: *const FuncProto,
+    pub(crate) func_id: u32,
+    pub(crate) globals_base_helper: usize,
+    pub(crate) heap: HeapHelpers,
+    pub(crate) ic_emit: Vec<IcSiteEmit>,
+    pub(crate) meter: Option<crate::codegen::meter::Meter>,
+    /// The plans' `yield_heads`, where the body may use them.
+    pub(crate) yield_heads: Vec<u32>,
+    pub(crate) direct_yield: FxHashMap<usize, crate::codegen::DirectYieldTarget>,
+    pub(crate) arith_fb: Option<Vec<u8>>,
+    pub(crate) arith_fb_base: u64,
+}
+
+/// Tier C's code for `env.proto`.
+#[cfg(jit_native)]
+pub(crate) fn make(
+    env: &MemEnv,
+    plans: &crate::codegen::CompilePlans,
+    shared: &mut StubSource,
+) -> Option<MemCode> {
+    compile_proto_mem(
+        // SAFETY: a function's bytecode outlives the VM.
+        unsafe { &*env.proto },
+        env.func_id,
+        env.globals_base_helper,
+        env.heap,
+        shared,
+        &plans.const_strs,
+        &plans.leaf_plan,
+        &plans.method_plan,
+        &plans.cross_plan,
+        &env.ic_emit,
+        env.meter,
+        &env.yield_heads,
+        &env.direct_yield,
+        &plans.random_fuse,
+        &plans.callable_make,
+        env.arith_fb.as_deref(),
+        env.arith_fb_base,
+        &plans.prop_shape,
+        &plans.class_read,
+        &plans.atoms,
+        &plans.lit_shapes,
+        (
+            &plans.opt_callees.class_values,
+            &plans.opt_callees.super_parents,
+            plans.opt_callees.class_epoch,
+        ),
+        &plans.prop_key_ids,
+        &plans.enum_switches,
+        &plans.slow_global_loads,
+    )
 }
 
 /// Tier C's double-operand cache: which VM registers' numeric values the
@@ -15668,7 +15747,7 @@ env_off_switch! {
 /// tail jump preserves the return address and the caller's Win64 shadow slots.
 pub(crate) fn emit_mem_property_stubs(
     ops: &mut X64Asm,
-    shared: &mut Option<SharedStubs>,
+    shared: &mut StubSource<'_>,
     heap: &HeapHelpers,
     get: Option<dynasmrt::DynamicLabel>,
     set: Option<dynasmrt::DynamicLabel>,
@@ -15680,7 +15759,7 @@ pub(crate) fn emit_mem_property_stubs(
         return Some(());
     }
     if share {
-        let a = SharedStubs::ensure(shared, heap)?;
+        let a = shared.get(heap)?;
         let mut link = |label, target: usize| {
             dynasm!(ops ; =>label ; jmp QWORD [rip + 0] ; .u64 target as u64);
         };
@@ -15718,7 +15797,7 @@ pub(crate) fn emit_mem_property_stubs(
 pub(crate) fn emit_mem_cross3_dyn(
     ops: &mut X64Asm,
     label: dynasmrt::DynamicLabel,
-    shared: &mut Option<SharedStubs>,
+    shared: &mut StubSource<'_>,
     heap: &HeapHelpers,
     proto: &FuncProto,
     refetch: Option<(usize, usize)>,
@@ -15734,7 +15813,7 @@ pub(crate) fn emit_mem_cross3_dyn(
         emit_cross3_dyn_stub(ops, label, regs, heap, refetch, rest_slice);
         return Some(());
     }
-    let addrs = SharedStubs::ensure(shared, heap)?;
+    let addrs = shared.get(heap)?;
     let target = if refetch.is_some() {
         addrs.cross3_pinned?
     } else {
@@ -15797,6 +15876,22 @@ pub(crate) struct SharedStubAddrs {
 pub(crate) struct SharedStubs {
     _buf: crate::codegen::CodeBuf,
     pub(crate) addrs: SharedStubAddrs,
+}
+
+/// Where a compile finds the shared stubs: made on first use by the VM's
+/// thread, already made for a compile on another.
+pub(crate) enum StubSource<'a> {
+    Slot(&'a mut Option<SharedStubs>),
+    Made(SharedStubAddrs),
+}
+
+impl StubSource<'_> {
+    fn get(&mut self, heap: &HeapHelpers) -> Option<SharedStubAddrs> {
+        match self {
+            StubSource::Slot(slot) => SharedStubs::ensure(slot, heap),
+            StubSource::Made(addrs) => Some(*addrs),
+        }
+    }
 }
 
 impl SharedStubs {

@@ -6142,13 +6142,14 @@ pub(crate) fn compile_region_mem(
         ; pop rbx
         ; ret
     );
+    let mut shared = proto_mem::StubSource::Slot(shared);
     proto_mem::emit_mem_property_stubs(
-        &mut ops, shared, &heap, keyed_get_stub, keyed_set_stub, mega_prop_stubs, mega_set_stubs,
+        &mut ops, &mut shared, &heap, keyed_get_stub, keyed_set_stub, mega_prop_stubs, mega_set_stubs,
         proto_mem::shared_mem_stubs_enabled(),
     )?;
     if let Some(lbl) = cross3_dyn_stub {
         proto_mem::emit_mem_cross3_dyn(
-            &mut ops, lbl, shared, &heap, proto,
+            &mut ops, lbl, &mut shared, &heap, proto,
             refetch_pinned.then_some((heap.versions_base, heap.ic_base)),
         )?;
     }

@@ -710,6 +710,8 @@ impl<'p> Vm<'p> {
             fn_name_override: crate::slot_table::SlotTable::default(),
             deleted_globals: rustc_hash::FxHashSet::default(),
             global_route_epoch: 0,
+            #[cfg(jit_native)]
+            jit_proto_slots: Default::default(),
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             ab_detach_epoch: 1,
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]

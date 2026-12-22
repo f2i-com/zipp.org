@@ -202,6 +202,7 @@ impl<'p> Vm<'p> {
             self.bump_global_gen(slot as u32);
         }
         if self.global_this != 0 {
+            self.heap.write_barrier_val(self.global_this, val);
             if let HeapObj::Object(m) = self.heap.get_mut(self.global_this) {
                 m.set(name, val);
             }
