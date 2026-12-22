@@ -16,11 +16,6 @@ use zipp_vm::safe_native_limits::{
 /// exceeds the budget by a comfortable margin for the pairwise loops below.
 const QUADRATIC_OVER: u64 = isqrt(WORK) + 64;
 
-/// The comparator TypedArray sort is charged `n * (n - 1) / 2` up front
-/// (`builtins::typed_array_sort_work_bound`); this element count exceeds it.
-const SORT_OVER: u64 = isqrt(2 * WORK) + 64;
-
-
 const fn isqrt(n: u64) -> u64 {
     let mut lo = 0u64;
     let mut hi = 1u64 << 32;
@@ -36,14 +31,16 @@ const fn isqrt(n: u64) -> u64 {
 }
 
 /// The timer queue charges `n * (log2(n) + 2)` for its `n`th entry
-/// (`natives::timer_queue_work_bound`); this is the first count past the
-/// budget. A runtime search: at 2^26 the walk is millions of steps, too many
-/// for constant evaluation.
-fn first_timer_count_over_budget() -> u64 {
+/// (`natives::timer_queue_work_bound`), and a comparator TypedArray sort
+/// `n * log2(n)` up front (`builtins::typed_array_sort_work_bound`); this is
+/// the first count past the budget at `extra` over the logarithm. A runtime
+/// search: at 2^26 the walk is millions of steps, too many for constant
+/// evaluation.
+fn first_count_over_budget(extra: u64) -> u64 {
     let mut n = 1u64;
     loop {
         let levels = (u64::BITS - (n - 1).leading_zeros()) as u64;
-        if n.saturating_mul(levels + 2) > WORK {
+        if n.saturating_mul(levels + extra) > WORK {
             return n;
         }
         n += 1;
@@ -67,8 +64,8 @@ fn sized(template: &str) -> String {
         .replace("@OVER_WORK@", &(WORK + 1).to_string())
         .replace("@OVER_WORK_PLUS_1@", &(WORK + 2).to_string())
         .replace("@QUADRATIC_OVER@", &QUADRATIC_OVER.to_string())
-        .replace("@SORT_OVER@", &SORT_OVER.to_string())
-        .replace("@TIMERS_OVER@", &first_timer_count_over_budget().to_string())
+        .replace("@SORT_OVER@", &first_count_over_budget(0).to_string())
+        .replace("@TIMERS_OVER@", &first_count_over_budget(2).to_string())
         .replace("@OVER_CALENDAR_STEPS@", &(CALENDAR_STEPS + 1).to_string())
 }
 
@@ -93,8 +90,8 @@ fn oversized_typed_array_native_scans_fail_closed() {
     assert_catchable_range_error("new Uint8Array(@OVER_WORK@).reverse()");
     assert_catchable_range_error("new Uint8Array(@OVER_WORK@).sort()");
 
-    // The callback sort uses insertion sort so its adversarial work is
-    // quadratic; a much smaller element count can already exceed the same budget.
+    // A comparator sort is charged its comparisons, so a smaller element count
+    // already exceeds the same budget.
     assert_catchable_range_error("new Uint8Array(@SORT_OVER@).sort(Number)");
 }
 

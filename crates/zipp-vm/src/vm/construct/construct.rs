@@ -87,7 +87,7 @@ impl<'p> Vm<'p> {
     /// done, for any other class or value.
     /// Make the ordinary function `f`'s `prototype` non-writable, keeping
     /// its current value (recorded in `fn_proto_override`, which every read
-    /// consults first and which roots `f`).
+    /// consults first).
     pub(crate) fn make_fn_proto_readonly(&mut self, f: Value) {
         if !f.is_heap() || !self.callable_has_prototype(f) {
             return;
@@ -1473,28 +1473,8 @@ impl<'p> Vm<'p> {
             // threading its PRODUCED `this` (a base ctor's object-return becomes the
             // instance), then this class's field initializers on it.
             let mut inst = obj;
-            // `class C extends null {}` with no own ctor: the implicit
-            // super(...args) calls a null parent — TypeError per spec.
-            if extends_null {
-                return Err(Thrown::from_static(
-                    "TypeError: Super constructor null of anonymous class is not a constructor",
-                ));
-            }
-            if let Some(pidx) = parent {
-                // A default derived constructor is
-                // `constructor(...args){ super(...args) }`, whose `super` resolves
-                // through GetSuperConstructor() — the class object's LIVE
-                // [[GetPrototypeOf]]. Using the `parent` recorded at class-
-                // definition time made `Object.setPrototypeOf(D, Other)` a no-op
-                // for a ctor-less class, while the explicit-ctor bytecodes already
-                // retargeted
-                // (staging/sm/class/superCallProperBase.js).
-                let live = self.object_get_prototype_of(cv);
-                let sup = if live.is_heap() {
-                    live
-                } else {
-                    Value::heap(pidx)
-                };
+            if parent.is_some() || extends_null {
+                let sup = self.implicit_super_ctor(cv)?;
                 let r = self.run_class_ctor(sup, inst, args, new_target);
                 // An explicit DERIVED parent in the chain may have left a this-TDZ
                 // mark (it threw pre-super) or a banked return-override (it
@@ -1655,7 +1635,7 @@ impl<'p> Vm<'p> {
         if self.ta_ctors.contains(&ci) {
             let tv = self.construct(cval, args)?;
             let tvi = tv.heap_index();
-            let cloned = clone_builtin_instance(self.heap.get(tvi));
+            let cloned = clone_builtin_instance(self.heap.get(tvi))?;
             self.heap.replace(oidx, cloned);
             // Carry over the length-tracking flag (a `new T(rab[, offset])` view with
             // no explicit length follows the resizable buffer): it lives in a side
@@ -1709,7 +1689,7 @@ impl<'p> Vm<'p> {
         {
             let decoder = ci == self.text_decoder_ctor;
             let tv = self.text_codec_construct(decoder, args, Value::UNDEFINED, cval)?;
-            let cloned = clone_builtin_instance(self.heap.get(tv.heap_index()));
+            let cloned = clone_builtin_instance(self.heap.get(tv.heap_index()))?;
             self.heap.replace(oidx, cloned);
             if sub_proto.is_heap() {
                 self.proto_of.insert(oidx, sub_proto);
@@ -1768,7 +1748,7 @@ impl<'p> Vm<'p> {
                 let locales = args.first().copied().unwrap_or(Value::UNDEFINED);
                 let options = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let tv = self.make_intl(kind as u8, locales, options)?;
-                let cloned = clone_builtin_instance(self.heap.get(tv.heap_index()));
+                let cloned = clone_builtin_instance(self.heap.get(tv.heap_index()))?;
                 self.heap.replace(oidx, cloned);
                 if sub_proto.is_heap() {
                     self.proto_of.insert(oidx, sub_proto);
@@ -1911,7 +1891,7 @@ impl<'p> Vm<'p> {
             if is_temporal_ctor {
                 let tv = self.construct(cval, args)?;
                 let tvi = tv.heap_index();
-                let cloned = clone_builtin_instance(self.heap.get(tvi));
+                let cloned = clone_builtin_instance(self.heap.get(tvi))?;
                 self.heap.replace(oidx, cloned);
                 if sub_proto.is_heap() {
                     self.proto_of.insert(oidx, sub_proto);
@@ -1930,8 +1910,11 @@ impl<'p> Vm<'p> {
 /// Calling HeapObj::clone here retained cloning machinery for every VM payload,
 /// including suspended activations and compiler-owned class metadata: it was
 /// that derive's one caller, 13 KB of a full module.
-fn clone_builtin_instance(obj: &HeapObj) -> HeapObj {
-    match obj {
+///
+/// Anything else is an engine defect, reported as an exception: a guest must
+/// not be able to abort its host with one.
+fn clone_builtin_instance(obj: &HeapObj) -> Result<HeapObj, Thrown> {
+    Ok(match obj {
         HeapObj::TextCodec(c) => HeapObj::TextCodec(*c),
         HeapObj::TypedArray { buffer, kind, byte_offset, length } => HeapObj::TypedArray {
             buffer: *buffer, kind: *kind, byte_offset: *byte_offset, length: *length,
@@ -1942,6 +1925,11 @@ fn clone_builtin_instance(obj: &HeapObj) -> HeapObj {
         HeapObj::Temporal { kind, fields } => HeapObj::Temporal { kind: *kind, fields: fields.clone() },
         #[cfg(not(feature = "wasm-lite"))]
         HeapObj::Intl { kind, resolved } => HeapObj::Intl { kind: *kind, resolved: *resolved },
-        _ => unreachable!("intrinsic subclass constructor returned an unexpected representation"),
-    }
+        _ => {
+            debug_assert!(false, "intrinsic subclass constructor returned an unexpected representation");
+            return Err(Thrown::from_static(
+                "TypeError: the built-in constructor returned an unexpected representation",
+            ));
+        }
+    })
 }

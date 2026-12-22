@@ -145,8 +145,7 @@ impl<'p> Vm<'p> {
 
     /// `%Intl%.[[FallbackSymbol]]` — one per realm, described
     /// "IntlLegacyConstructedSymbol" (ECMA-402 "The Intl Object"). Created
-    /// lazily; `make_symbol` registers it in `symbol_keys`, which the collector
-    /// already roots, so no extra root is needed.
+    /// lazily, and rooted through `intl_fallback_syms`.
     ///
     /// Per-REALM because intl402/FallbackSymbol/per-realm.js asserts a
     /// `$262.createRealm()` child's fallback symbol is a different symbol from

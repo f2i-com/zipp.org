@@ -686,11 +686,11 @@ impl<'p> Vm<'p> {
         self.array_proto_has_index = true;
     }
 
-    /// True when `obj_idx` is one of the two prototypes that sit in EVERY plain
-    /// array's chain, so a mutation to it is protector-relevant.
+    /// True when `obj_idx` is one of the prototypes that sit in EVERY plain
+    /// array's or string's chain, so a mutation to it is protector-relevant.
     #[inline]
     pub(crate) fn is_indexed_proto_anchor(&self, obj_idx: u32) -> bool {
-        obj_idx == self.arr_proto || obj_idx == self.obj_proto
+        obj_idx == self.arr_proto || obj_idx == self.obj_proto || obj_idx == self.str_proto
     }
 
     pub(crate) fn note_array_proto_index(&mut self, obj_idx: u32, key: &str) {

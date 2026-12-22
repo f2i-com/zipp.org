@@ -590,9 +590,9 @@ impl<'p> Vm<'p> {
     }
 
     pub(crate) fn dispose_async_drive(&mut self, cap: u32) {
-        // Locals (the popped disposer, error values) cross allocating calls —
-        // hold GC for the synchronous stretch (dropped at each suspension).
-        let _gc = self.gc_lock_guard();
+        // `cap` and the rest of the list stay in the state table, which the
+        // collector traces, while a disposer runs. The error and the result it
+        // leaves are stored before anything else can run.
         loop {
             let Some(pos) = self.dispose_async_state.iter().position(|&(k, _)| k == cap) else {
                 return;

@@ -1354,31 +1354,11 @@ impl<'p> Vm<'p> {
             HeapObj::BigIntBig(b) => return Ok(b.to_string()),
             _ => {}
         }
-        // ToString(object) is ToPrimitive(input, "string") then a string coercion;
-        // honour a `@@toPrimitive` hook before falling back to toString/valueOf.
-        if let Some(p) = self.symbol_to_primitive(v, "string")? {
-            return self.to_js_string(p);
-        }
-        for name in ["toString", "valueOf"] {
-            let f = self.get_prop(v, name)?;
-            // `is_callable` (not `as_callable`) so native methods count — notably
-            // `Function.prototype.toString`, which yields the real source text.
-            if self.is_callable(f) {
-                let r = self.call_value(f, v, &[])?;
-                // ANY primitive result completes OrdinaryToPrimitive — recurse so a
-                // BigInt stringifies (via BigInt.prototype.toString) and a Symbol
-                // throws (ToString of a Symbol is a TypeError), not just strings /
-                // numbers. An object result means this method didn't yield a
-                // primitive, so fall through to the next.
-                if !self.is_object_value(r) {
-                    return self.to_js_string(r);
-                }
-            }
-        }
-        // OrdinaryToPrimitive exhausted both methods without a primitive (each
-        // returned an object, or neither was callable on a null-prototype object):
-        // ToPrimitive throws rather than silently producing "[object Object]".
-        Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"))
+        // ToString(object) is ToPrimitive(input, "string") then a string coercion.
+        // ANY primitive result completes it, so a BigInt stringifies and a
+        // Symbol throws, not just strings / numbers.
+        let p = self.to_primitive_string(v)?;
+        self.to_js_string(p)
     }
 
     /// `ToPrimitive(v, hint String)` returning the primitive Value — which may be a
@@ -1389,19 +1369,50 @@ impl<'p> Vm<'p> {
         if !self.is_object_value(v) {
             return Ok(v); // already a primitive (string / number / Symbol / …)
         }
-        if let Some(p) = self.symbol_to_primitive(v, "string")? {
-            return Ok(p);
-        }
-        for name in ["toString", "valueOf"] {
-            let f = self.get_prop(v, name)?;
-            if self.is_callable(f) {
-                let r = self.call_value(f, v, &[])?;
-                if !self.is_object_value(r) {
-                    return Ok(r);
-                }
+        self.object_to_primitive(v, "string", ["toString", "valueOf"])
+    }
+
+    /// ToPrimitive of an object: the `@@toPrimitive` hook with `hint`, else
+    /// OrdinaryToPrimitive over `order` (the first method to return a primitive
+    /// wins; neither doing so, or neither being callable on a null-prototype
+    /// object, is a TypeError).
+    ///
+    /// The object stays rooted throughout: the caller may have it from another
+    /// native step alone, and each lookup and call can collect.
+    #[inline(never)]
+    fn object_to_primitive(
+        &mut self,
+        v: Value,
+        hint: &str,
+        order: [&str; 2],
+    ) -> Result<Value, Thrown> {
+        self.with_host_roots(&[v], |vm| {
+            if let Some(p) = vm.symbol_to_primitive(v, hint)? {
+                return Ok(p);
             }
+            vm.ordinary_to_primitive(v, order)
+        })
+    }
+
+    /// Two operands coerced by `coerce` in evaluation order. The first result
+    /// (often a string made just now) is held only here while the second
+    /// coercion runs program code, so both operands and it stay rooted.
+    /// Primitive operands pass through with no scope at all.
+    #[inline]
+    pub(crate) fn coerce_pair(
+        &mut self,
+        first: Value,
+        second: Value,
+        coerce: fn(&mut Self, Value) -> Result<Value, Thrown>,
+    ) -> Result<(Value, Value), Thrown> {
+        if !self.is_object_value(first) && !self.is_object_value(second) {
+            return Ok((first, second));
         }
-        Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"))
+        self.with_host_roots(&[first, second], |vm| {
+            let a = coerce(vm, first)?;
+            vm.push_host_root(a);
+            Ok((a, coerce(vm, second)?))
+        })
     }
 
     /// Whether `v` has a `[[Construct]]` slot — i.e. `new v` / `Reflect.construct`
@@ -1536,11 +1547,11 @@ impl<'p> Vm<'p> {
         // never ToPrimitive'd (handled by the nullish check below).
         let (a_obj, b_obj) = (self.is_eq_object(a), self.is_eq_object(b));
         if a_obj && !b_obj && !b.is_nullish() {
-            let pa = self.to_primitive_default(a)?;
+            let pa = self.with_host_roots(&[b], |vm| vm.to_primitive_default(a))?;
             return self.loose_eq(pa, b);
         }
         if b_obj && !a_obj && !a.is_nullish() {
-            let pb = self.to_primitive_default(b)?;
+            let pb = self.with_host_roots(&[a], |vm| vm.to_primitive_default(b))?;
             return self.loose_eq(a, pb);
         }
         // BigInt loose equality compares mathematical values across types
@@ -1772,11 +1783,7 @@ impl<'p> Vm<'p> {
         // boxed wrappers like `Object(1n)` / `new Number(5)`) run the
         // observable valueOf/toString/@@toPrimitive protocol; primitives pass
         // through unchanged.
-        // GC INVARIANT: `pa` (possibly a fresh primitive from va's valueOf) is
-        // held in a Rust local — unrooted — while vb's coercion runs user code.
-        let _gc = self.gc_lock_guard();
-        let pa = self.to_primitive_default(va)?;
-        let pb = self.to_primitive_default(vb)?;
+        let (pa, pb) = self.coerce_pair(va, vb, Self::to_primitive_default)?;
         let pa_str = pa.is_heap() && self.heap.is_str_like(pa.heap_index());
         let pb_str = pb.is_heap() && self.heap.is_str_like(pb.heap_index());
         if pa_str || pb_str {
@@ -2519,26 +2526,6 @@ impl<'p> Vm<'p> {
         self.to_primitive_number(v)
     }
 
-    /// Both operands of a relational operator as primitives, the source left
-    /// one coerced first. The first one's primitive may be a string or BigInt
-    /// nothing else holds, and the second's coercion may run a collection.
-    #[inline]
-    fn to_primitive_rel_pair(
-        &mut self,
-        va: Value,
-        vb: Value,
-        left_first: bool,
-    ) -> Result<(Value, Value), Thrown> {
-        let (first, second) = if left_first { (va, vb) } else { (vb, va) };
-        let coerced = self.to_primitive_rel(first)?;
-        let second = if coerced == first || !coerced.is_heap() {
-            self.to_primitive_rel(second)?
-        } else {
-            self.with_host_roots(&[coerced], |vm| vm.to_primitive_rel(second))?
-        };
-        Ok(if left_first { (coerced, second) } else { (second, coerced) })
-    }
-
     /// `a < b` on two registers. Two Numbers compare here, in the caller,
     /// for the reason `add` gives: every loop bound is one of these, and the
     /// call into `cmp_lt_values` was 5% of an integer loop on WebAssembly.
@@ -2583,7 +2570,12 @@ impl<'p> Vm<'p> {
         // left operand must be coerced first: `<` passes (a,b) with left_first=true;
         // `>` passes the registers SWAPPED (b,a) with left_first=false, so the
         // original left operand `b` is ToPrimitive'd before `a` (spec LeftFirst).
-        let (va, vb) = self.to_primitive_rel_pair(va, vb, left_first)?;
+        let (va, vb) = if left_first {
+            self.coerce_pair(va, vb, Self::to_primitive_rel)?
+        } else {
+            let (pb, pa) = self.coerce_pair(vb, va, Self::to_primitive_rel)?;
+            (pa, pb)
+        };
         if let Some(o) = self.str_relational(va, vb) {
             return Ok(o.is_lt());
         }
@@ -2624,7 +2616,12 @@ impl<'p> Vm<'p> {
         }
         // ToPrimitive the SOURCE left operand first (see cmp_lt). `>=` swaps the
         // registers (b,a) with left_first=false so `b` coerces before `a`.
-        let (va, vb) = self.to_primitive_rel_pair(va, vb, left_first)?;
+        let (va, vb) = if left_first {
+            self.coerce_pair(va, vb, Self::to_primitive_rel)?
+        } else {
+            let (pb, pa) = self.coerce_pair(vb, va, Self::to_primitive_rel)?;
+            (pa, pb)
+        };
         if let Some(o) = self.str_relational(va, vb) {
             return Ok(o.is_le());
         }
@@ -3162,28 +3159,7 @@ impl<'p> Vm<'p> {
         // any object: a PLAIN wrapper's built-in valueOf returns its [[xData]], but an
         // OVERRIDDEN valueOf/toString/@@toPrimitive must be honoured (`+new Number(1)`
         // with a custom valueOf).
-        if let Some(p) = self.symbol_to_primitive(v, "number")? {
-            return Ok(p);
-        }
-        for name in ["valueOf", "toString"] {
-            let f = self.get_prop(v, name)?;
-            if self.is_callable(f) {
-                let r = self.call_value(f, v, &[])?;
-                let is_primitive = !r.is_heap()
-                    || matches!(
-                        self.heap.get(r.heap_index()),
-                        HeapObj::Str(_)
-                            | HeapObj::Cons { .. }
-                            | HeapObj::BigInt(_)
-                            | HeapObj::BigIntBig(_)
-                            | HeapObj::Symbol { .. }
-                    );
-                if is_primitive {
-                    return Ok(r);
-                }
-            }
-        }
-        Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"))
+        self.object_to_primitive(v, "number", ["valueOf", "toString"])
     }
 
     /// ToPrimitive(v) with the DEFAULT hint (used by binary `+` and `==`): an
@@ -3208,65 +3184,40 @@ impl<'p> Vm<'p> {
         // plain wrapper's built-in valueOf returns its [[xData]], but an overridden
         // valueOf/toString/@@toPrimitive is honoured (`new Number(1) + 0` with a
         // custom valueOf, `==` on a wrapper, …).
-        if let Some(p) = self.symbol_to_primitive(v, "default")? {
-            return Ok(p);
-        }
+        //
         // OrdinaryToPrimitive(O, "default") IS OrdinaryToPrimitive(O, "number") —
         // there is no Date branch in 7.1.1. What makes `"" + new Date` stringify is
-        // `Date.prototype[@@toPrimitive]` (21.4.4.45), which the hook lookup above
-        // already found. A `["toString", "valueOf"]` order for Dates HERE is
+        // `Date.prototype[@@toPrimitive]` (21.4.4.45), which the hook lookup
+        // already finds. A `["toString", "valueOf"]` order for Dates HERE is
         // therefore dead code while the hook is installed, and wrong once it is
         // not: `delete Date.prototype[Symbol.toPrimitive]; 0 + d` must be a NUMBER
         // (staging/sm/object/toPrimitive.js).
-        for name in ["valueOf", "toString"] {
-            let f = self.get_prop(v, name)?;
-            if self.is_callable(f) {
-                let r = self.call_value(f, v, &[])?;
-                let is_primitive = !r.is_heap()
-                    || matches!(
-                        self.heap.get(r.heap_index()),
-                        HeapObj::Str(_)
-                            | HeapObj::Cons { .. }
-                            | HeapObj::BigInt(_)
-                            | HeapObj::BigIntBig(_)
-                            | HeapObj::Symbol { .. }
-                    );
-                if is_primitive {
-                    return Ok(r);
-                }
-            }
-        }
-        Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"))
+        self.object_to_primitive(v, "default", ["valueOf", "toString"])
     }
 
     /// OrdinaryToPrimitive(O, methodNames) (ES 7.1.1.1): try each method name in
     /// `order` — `["valueOf","toString"]` for hint "number", `["toString","valueOf"]`
     /// for hint "string" — and return the first primitive result; TypeError if none.
-    /// Used by `Date.prototype[Symbol.toPrimitive]`.
     pub(crate) fn ordinary_to_primitive(
         &mut self,
         v: Value,
         order: [&str; 2],
     ) -> Result<Value, Thrown> {
-        for name in order {
-            let f = self.get_prop(v, name)?;
-            if self.is_callable(f) {
-                let r = self.call_value(f, v, &[])?;
-                let is_primitive = !r.is_heap()
-                    || matches!(
-                        self.heap.get(r.heap_index()),
-                        HeapObj::Str(_)
-                            | HeapObj::Cons { .. }
-                            | HeapObj::BigInt(_)
-                            | HeapObj::BigIntBig(_)
-                            | HeapObj::Symbol { .. }
-                    );
-                if is_primitive {
-                    return Ok(r);
+        // Rooted for the reason `object_to_primitive` gives.
+        self.with_host_roots(&[v], |vm| {
+            for name in order {
+                let f = vm.get_prop(v, name)?;
+                // `is_callable` (not `as_callable`) so native methods count — notably
+                // `Function.prototype.toString`, which yields the real source text.
+                if vm.is_callable(f) {
+                    let r = vm.call_value(f, v, &[])?;
+                    if !vm.is_object_value(r) {
+                        return Ok(r);
+                    }
                 }
             }
-        }
-        Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"))
+            Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"))
+        })
     }
 
     /// String COERCION (`String(v)`, `'' + v`, property keys). Arrays join with

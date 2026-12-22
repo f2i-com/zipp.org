@@ -43,6 +43,17 @@ log("fn-accessors", fn.getOnly, strict(function () { "use strict"; fn.getOnly = 
 var child = Object.create(fn);
 child.both = 4;
 log("inherited-setter", setLog.join(), Object.hasOwn(child, "both"));
+// A sloppy function's own `caller` and `arguments`, restated by a define: freezing a Proxy over it does that.
+var viaProxy = new Proxy(function () {}, {}), closed = Object.preventExtensions(function () {});
+log("legacy-own", Object.isFrozen(Object.freeze(viaProxy)), Object.isSealed(Object.seal(new Proxy(function () {}, {}))),
+  catchName(function () { return typeof Object.defineProperty(closed, "arguments", { writable: false, configurable: false }); }),
+  catchName(function () { return typeof Object.defineProperty(closed, "caller", { value: null }); }),
+  catchName(function () { Object.defineProperty(closed, "caller", { value: 1 }); }),
+  catchName(function () { Object.defineProperty(function () {}, "arguments", { configurable: true }); }),
+  catchName(function () { Object.defineProperty(closed, "other", { value: 1 }); }), d(closed, "arguments"));
+var half = function () {};
+Object.defineProperty(half, "caller", { writable: false });
+log("legacy-keys", Object.getOwnPropertyNames(closed), Object.getOwnPropertyNames(half), Reflect.ownKeys(function () {}).length);
 console.log(out.join("\n"));
 "##;
 
@@ -66,4 +77,23 @@ fn class_fn_integrity_matches_node() {
     assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
     let lines: Vec<String> = out.output.join("\n").lines().map(str::to_owned).collect();
     assert_eq!(lines, node_output(SOURCE));
+}
+
+/// A `caller` or `arguments` that a define restated keeps its value from then
+/// on, as a property reported neither writable nor configurable must. (Node's
+/// goes on following the running call.)
+#[test]
+fn a_restated_legacy_property_is_constant() {
+    let out = zipp_vm::run(
+        r##"
+function read(k) { return Object.getOwnPropertyDescriptor(read, k).value; }
+function call(k) { return read(k); }
+const live = [call("caller") === call, call("arguments")[0]];
+Object.freeze(new Proxy(read, {}));
+console.log(live, call("caller"), call("arguments"), read.caller, read.arguments);
+"##,
+    )
+    .expect("source compiles");
+    assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
+    assert_eq!(out.output, ["[ true, 'arguments' ] null null null null"]);
 }

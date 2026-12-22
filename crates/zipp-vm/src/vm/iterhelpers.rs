@@ -70,46 +70,6 @@ impl<'p> Vm<'p> {
             )
     }
 
-    /// Walk a prototype chain (`proto_of` links) from `start`, returning `key`'s
-    /// value and invoking an accessor getter with `receiver`. Used for iterators
-    /// (which inherit the helpers from the intermediate %Iterator.prototype%).
-    pub(crate) fn proto_chain_get(
-        &mut self,
-        start: u32,
-        key: &str,
-        receiver: Value,
-    ) -> Result<Value, Thrown> {
-        let mut cur = start;
-        for _ in 0..64 {
-            if cur == 0 {
-                break;
-            }
-            // A PROXY link in the chain carries a `get` trap that `own_member`
-            // (ordinary storage only) cannot see — delegate the rest of the walk
-            // to the ordinary member path so the trap runs with `receiver`.
-            if matches!(self.heap.get(cur), HeapObj::Proxy { .. }) {
-                return self.with_native_recursion_guard(|vm| {
-                    vm.get_member(Value::heap(cur), key, receiver)
-                });
-            }
-            if let Some((attr, raw)) = self.own_member(cur, key) {
-                if attr.accessor {
-                    return if raw == Value::UNDEFINED {
-                        Ok(Value::UNDEFINED)
-                    } else {
-                        self.call_value(raw, receiver, &[])
-                    };
-                }
-                return Ok(raw);
-            }
-            cur = match self.proto_of.get_copied(cur) {
-                Some(p) if p.is_heap() => p.heap_index(),
-                _ => 0,
-            };
-        }
-        Ok(Value::UNDEFINED)
-    }
-
     /// Pull one value from an iterator (calling its `.next()`), `Ok(None)` at end.
     pub(crate) fn iterator_step(&mut self, iter: Value) -> Result<Option<Value>, Thrown> {
         if iter.is_heap()
@@ -133,8 +93,10 @@ impl<'p> Vm<'p> {
             }
             return Ok(val);
         }
-        let next = self.get_prop(iter, "next")?;
-        self.iterator_step_with(iter, next)
+        self.with_host_roots(&[iter], |vm| {
+            let next = vm.get_prop(iter, "next")?;
+            vm.iterator_step_with(iter, next)
+        })
     }
 
     /// Every native step through an iterator counts toward a heap-ceiling
@@ -150,23 +112,26 @@ impl<'p> Vm<'p> {
     }
 
     /// IteratorStep using a PRE-FETCHED `next` method (GetIteratorDirect cached it), so
-    /// `iter.next` is not re-read each step. `Ok(None)` at end.
+    /// `iter.next` is not re-read each step. `Ok(None)` at end. The iterator and
+    /// its method stay alive across the step; the value is the caller's to root.
     pub(crate) fn iterator_step_with(
         &mut self,
         iter: Value,
         next: Value,
     ) -> Result<Option<Value>, Thrown> {
-        let res = self.call_value(next, iter, &[])?;
-        if !self.is_object_value(res) {
-            return Err(Thrown::from_static(
-                "TypeError: iterator.next() returned a non-object",
-            ));
-        }
-        let val = self.iter_step_value(res)?;
-        if val.is_some() {
-            self.note_iterator_drain_step()?;
-        }
-        Ok(val)
+        self.with_host_roots(&[iter, next], |vm| {
+            let res = vm.call_value(next, iter, &[])?;
+            if !vm.is_object_value(res) {
+                return Err(Thrown::from_static(
+                    "TypeError: iterator.next() returned a non-object",
+                ));
+            }
+            let val = vm.iter_step_value(res)?;
+            if val.is_some() {
+                vm.note_iterator_drain_step()?;
+            }
+            Ok(val)
+        })
     }
 
     /// `v[key]` for an object the caller reads again and nothing else may
@@ -212,7 +177,19 @@ impl<'p> Vm<'p> {
     /// GeneratorYield(innerResult) — IteratorValue is read ONLY once done, so a
     /// `value` getter is untouched while delegation is ongoing and the inner
     /// result's identity/shape reaches the outer caller unchanged).
+    ///
+    /// The inner result object is held here alone while its `done` and `value`
+    /// are read, so it is rooted with the iterator.
     pub(crate) fn iter_delegate_step(
+        &mut self,
+        iter: Value,
+        mode: i32,
+        sent: Value,
+    ) -> Result<(Value, bool, bool), Thrown> {
+        self.with_host_roots(&[iter, sent], |vm| vm.iter_delegate_step_inner(iter, mode, sent))
+    }
+
+    fn iter_delegate_step_inner(
         &mut self,
         iter: Value,
         mode: i32,
@@ -309,22 +286,24 @@ impl<'p> Vm<'p> {
         }
         // GetMethod(@@iterator): undefined/null ⇒ the object IS the iterator record;
         // present-but-non-callable ⇒ TypeError; a returned iterator must be an Object.
-        let m = self.get_prop_held(v, "@@iterator")?;
-        if m.is_nullish() {
-            return Ok(v);
-        }
-        if !self.is_callable(m) {
-            return Err(Thrown::from_static(
-                "TypeError: [Symbol.iterator] is not a function",
-            ));
-        }
-        let it = self.call_value(m, v, &[])?;
-        if !self.is_object_value(it) {
-            return Err(Thrown::from_static(
-                "TypeError: [Symbol.iterator]() returned a non-object",
-            ));
-        }
-        Ok(it)
+        self.with_host_roots(&[v], |vm| {
+            let m = vm.get_prop(v, "@@iterator")?;
+            if m.is_nullish() {
+                return Ok(v);
+            }
+            if !vm.is_callable(m) {
+                return Err(Thrown::from_static(
+                    "TypeError: [Symbol.iterator] is not a function",
+                ));
+            }
+            let it = vm.call_value(m, v, &[])?;
+            if !vm.is_object_value(it) {
+                return Err(Thrown::from_static(
+                    "TypeError: [Symbol.iterator]() returned a non-object",
+                ));
+            }
+            Ok(it)
+        })
     }
 
     /// GetIteratorFlattenable + GetIteratorDirect's observable `Get(iter, "next")`:

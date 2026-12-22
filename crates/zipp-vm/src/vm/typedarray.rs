@@ -3670,70 +3670,130 @@ impl<'p> Vm<'p> {
         // primitive (Symbol/BigInt/string/number) is a LENGTH argument →
         // ToIndex (a Symbol/BigInt throws TypeError) below.
         if self.is_object_value(a0) && !a0.is_uninitialized() {
-            let src: Vec<Value> = if let Some(src_ta) = self.as_typed_array(a0) {
-                let src_kind = match self.heap.get(src_ta) {
-                    HeapObj::TypedArray { kind, .. } => *kind,
-                    _ => 0,
-                };
-                // A BigInt<->Number content-type mismatch is a TypeError, and the
-                // source length is its EFFECTIVE length (a detached/out-of-bounds
-                // view rejects; a length-tracking view follows its buffer).
-                if native::TA_KINDS[src_kind as usize].2 != native::TA_KINDS[kind as usize].2 {
-                    return Err(Thrown::from_static(
-                        "TypeError: Cannot construct a TypedArray from a source of a different content type",
-                    ));
-                }
-                let len = self.ta_effective_len(src_ta).ok_or_else(|| {
-                    Thrown::from_static(
-                        "TypeError: Cannot construct a TypedArray from an out-of-bounds or detached source",
-                    )
-                })?;
-                self.preflight_native_iteration_work(len as u64)?;
-                (0..len).map(|i| self.ta_element_get(src_ta, i)).collect()
+            if let Some(src) = self.as_typed_array(a0) {
+                return self.typed_array_from_view(kind, src);
+            }
+            return self.with_host_roots(&[a0], |vm| vm.typed_array_from_object(kind, a0));
+        }
+        self.typed_array_with_length(kind, a0)
+    }
+
+    /// `new <TA>(typedArray)` (InitializeTypedArrayFromTypedArray). A source
+    /// whose elements have the bits the target would store is copied as bytes,
+    /// as the specification clones the buffer of a same-type source: through
+    /// an f64 `Value` a NaN lost its payload. Any other pair converts each
+    /// Number once. No user code runs here.
+    fn typed_array_from_view(&mut self, kind: u8, src: u32) -> Result<Value, Thrown> {
+        let (src_buf, src_kind, src_off) = match self.heap.get(src) {
+            HeapObj::TypedArray { buffer, kind, byte_offset, .. } => (*buffer, *kind, *byte_offset),
+            _ => return Ok(Value::UNDEFINED),
+        };
+        // A BigInt<->Number content-type mismatch is a TypeError, and the
+        // source length is its EFFECTIVE length (a detached/out-of-bounds
+        // view rejects; a length-tracking view follows its buffer).
+        if native::TA_KINDS[src_kind as usize].2 != native::TA_KINDS[kind as usize].2 {
+            return Err(Thrown::from_static(
+                "TypeError: Cannot construct a TypedArray from a source of a different content type",
+            ));
+        }
+        let len = self.ta_effective_len(src).ok_or_else(|| {
+            Thrown::from_static(
+                "TypeError: Cannot construct a TypedArray from an out-of-bounds or detached source",
+            )
+        })?;
+        self.preflight_native_iteration_work(len as u64)?;
+        let size = native::TA_KINDS[kind as usize].1;
+        // The integer conversions wrap, so between two kinds of one width they
+        // keep the bits — but a negative Int8 clamps to 0 in a Uint8Clamped.
+        let same_bits = src_kind == kind
+            || matches!(
+                (src_kind, kind),
+                (0..=2, 0 | 1) | (1, 2) | (3 | 4, 3 | 4) | (5 | 6, 5 | 6) | (9 | 10, 9 | 10)
+            );
+        if same_bits {
+            let buf = self.copy_local_array_buffer(src_buf, src_off, len * size)?;
+            return Ok(self.alloc_typed_array(buf, kind, 0, len));
+        }
+        let buf = self.alloc_array_buffer(len * size)?;
+        let ta = self.alloc_typed_array(buf, kind, 0, len);
+        let numbers = self.ta_read_numbers(src);
+        self.ta_store_numbers(ta.heap_index(), 0, numbers.into_iter());
+        Ok(ta)
+    }
+
+    /// `new <TA>(iterable | array-like)`. Element getters and conversions run
+    /// guest code that can collect, so the new view and the values not stored
+    /// yet stay on the host-root stack; the caller's [`Vm::with_host_roots`]
+    /// scope releases them.
+    fn typed_array_from_object(&mut self, kind: u8, source: Value) -> Result<Value, Thrown> {
+        let size = native::TA_KINDS[kind as usize].1;
+        // A built-in iterable whose iteration is unobservable is read as it
+        // stands. Otherwise `@@iterator` is read ONCE: a callable one is
+        // iterated, a defined non-callable one is a TypeError, and without one
+        // the source is ARRAY-LIKE (InitializeTypedArrayFromArrayLike: read
+        // ToLength(`length`), then indices 0..length).
+        let listed = if self.builtin_iter_fast(source, true) {
+            Some(self.iterate_to_vec(source)?)
+        } else {
+            let method = self.get_prop(source, "@@iterator")?;
+            if method.is_nullish() {
+                None
+            } else if self.is_callable(method) {
+                self.push_host_root(method);
+                Some(self.iterate_with_method(source, method)?)
             } else {
-                // A custom iterable (callable `@@iterator`) is iterated; anything
-                // else is treated as ARRAY-LIKE per InitializeTypedArrayFromArrayLike
-                // (read ToLength(`length`), then indices 0..length). The length read
-                // and each element read propagate abrupt completions.
-                let it = self.get_prop(a0, "@@iterator")?;
-                // GetMethod: a defined non-callable @@iterator is a TypeError;
-                // undefined/null take the array-like path.
-                if it != Value::UNDEFINED && it != Value::NULL && !self.is_callable(it) {
-                    return Err(Thrown::from_static(
-                        "TypeError: object is not iterable ([Symbol.iterator] is not a function)",
-                    ));
+                return Err(Thrown::from_static(
+                    "TypeError: object is not iterable ([Symbol.iterator] is not a function)",
+                ));
+            }
+        };
+        if let Some(values) = listed {
+            let len = values.len();
+            let numbers = !native::TA_KINDS[kind as usize].2 && values.iter().all(|v| v.is_number());
+            if !numbers {
+                self.reserve_host_roots(values.len() + 1)?;
+                for &v in &values {
+                    self.push_host_root(v);
                 }
-                if self.is_callable(it) {
-                    self.iterate_to_vec(a0)?
-                } else {
-                    let lenv = self.get_prop(a0, "length")?;
-                    let nf = self.to_number_strict(lenv)?;
-                    let n = if nf.is_nan() || nf <= 0.0 {
-                        0
-                    } else if nf > (MAX_ARRAY_BUFFER_LEN / size as i64) as f64 {
-                        return Err(Thrown::from_static(
-                            "RangeError: typed array length exceeds the maximum",
-                        ));
-                    } else {
-                        nf as usize
-                    };
-                    self.preflight_native_iteration_work(n as u64)?;
-                    let mut v = Vec::with_capacity(n);
-                    for i in 0..n {
-                        v.push(self.get_index(a0, Value::int(i as i32))?);
-                    }
-                    v
-                }
-            };
-            let len = src.len();
+            }
             let buf = self.alloc_array_buffer(len * size)?;
             let ta = self.alloc_typed_array(buf, kind, 0, len);
-            for (i, v) in src.into_iter().enumerate() {
+            if numbers {
+                self.ta_store_numbers(
+                    ta.heap_index(),
+                    0,
+                    values.into_iter().map(|v| v.as_number_f64()),
+                );
+                return Ok(ta);
+            }
+            self.push_host_root(ta);
+            for (i, v) in values.into_iter().enumerate() {
                 self.ta_element_set(ta.heap_index(), i, v)?;
             }
             return Ok(ta);
         }
-        self.typed_array_with_length(kind, a0)
+        let lenv = self.get_prop(source, "length")?;
+        let nf = self.to_number_strict(lenv)?;
+        let n = if nf.is_nan() || nf <= 0.0 {
+            0
+        } else if nf > (MAX_ARRAY_BUFFER_LEN / size as i64) as f64 {
+            return Err(Thrown::from_static(
+                "RangeError: typed array length exceeds the maximum",
+            ));
+        } else {
+            nf as usize
+        };
+        self.preflight_native_iteration_work(n as u64)?;
+        // The view exists before the first element is read, and each element
+        // is converted before the next is read.
+        let buf = self.alloc_array_buffer(n * size)?;
+        let ta = self.alloc_typed_array(buf, kind, 0, n);
+        self.push_host_root(ta);
+        for i in 0..n {
+            let v = self.get_index(source, Value::int(i as i32))?;
+            self.ta_element_set(ta.heap_index(), i, v)?;
+        }
+        Ok(ta)
     }
 
     /// Primitive length form: validate the element count before multiplication

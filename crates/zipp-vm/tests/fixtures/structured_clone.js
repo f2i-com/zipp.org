@@ -1,0 +1,117 @@
+// What structuredClone copies, refuses, transfers and preserves.
+const out = [];
+const show = (v, d = 0) => {
+  if (typeof v !== "object" || v === null) return typeof v === "bigint" ? v + "n" : typeof v === "string" ? JSON.stringify(v) : Object.is(v, -0) ? "-0" : String(v);
+  if (d > 4) return "...";
+  const tag = Object.prototype.toString.call(v).slice(8, -1);
+  const p = Object.getPrototypeOf(v);
+  const c = p === null ? "null" : p.constructor && p.constructor.name;
+  let s = tag + "<" + c + ">";
+  if (v instanceof Map) s += "[" + [...v].map(([a, b]) => show(a, d + 1) + "=>" + show(b, d + 1)) + "]";
+  else if (v instanceof Set) s += "[" + [...v].map((a) => show(a, d + 1)) + "]";
+  else if (v instanceof Date) s += +v;
+  else if (v instanceof RegExp) s += v + "@" + v.lastIndex;
+  else if (v instanceof ArrayBuffer) s += v.byteLength + (v.resizable ? "r" + v.maxByteLength : "") + (v.detached ? "D" : "") + (v.detached ? "" : ":" + new Uint8Array(v));
+  else if (ArrayBuffer.isView(v)) { let l; try { l = v.length ?? v.byteLength; } catch (e) { l = e.name; } s += l + "@" + (tag === "DataView" ? "" : v.byteOffset) + show(v.buffer, d + 1); }
+  else if (["Number", "String", "Boolean", "BigInt"].includes(tag)) try { s += show(v.valueOf(), d + 1); } catch (e) { s += e.name; }
+  if (v instanceof Error) s += "!" + v.name + ":" + v.message + ":" + Object.getOwnPropertyNames(v).sort();
+  for (const k of Object.keys(v)) if (!ArrayBuffer.isView(v)) s += "|" + k + "=" + show(v[k], d + 1);
+  if (Array.isArray(v)) s += "#" + v.length;
+  return s;
+};
+const t = (l, f) => { try { out.push(l + " -> " + show(f())); } catch (e) { out.push(l + " threw " + e.name + (e instanceof DOMException ? " " + e.code : "") + " " + e.message); } };
+const buf = (...a) => new Uint8Array(a).buffer;
+// options and transfer lists
+for (const [n, o] of [["num", 5], ["str", "x"], ["null", null], ["fn", () => 1], ["empty", {}], ["tundef", { transfer: undefined }], ["tnull", { transfer: null }], ["t5", { transfer: 5 }], ["tstr", { transfer: "ab" }], ["t[]", { transfer: [] }], ["t[5]", { transfer: [5] }], ["t[{}]", { transfer: [{}] }], ["t[null]", { transfer: [null] }], ["t[u8]", { transfer: [new Uint8Array(2)] }], ["tobj", { transfer: {} }], ["tarr-like", { transfer: { length: 0 } }], ["t sab", { transfer: [new SharedArrayBuffer(2)] }], ["t proxy", { transfer: [new Proxy(buf(1), {})] }]]) t("opt " + n, () => structuredClone(1, o));
+t("dup", () => { const b = buf(1); return structuredClone(1, { transfer: [b, b] }); });
+t("set transfer", () => { const b = buf(1, 2); const r = structuredClone(b, { transfer: new Set([b]) }); return [r, b]; });
+t("moved", () => { const b = buf(1, 2, 3); const u = new Uint8Array(b, 1); const r = structuredClone({ b, u }, { transfer: [b] }); return { r, same: r.b === r.u.buffer, b, u }; });
+t("moved unused", () => { const b = buf(1, 2, 3); const r = structuredClone(7, { transfer: [b] }); return [r, b]; });
+t("moved resizable", () => { const b = new ArrayBuffer(2, { maxByteLength: 8 }); const r = structuredClone(b, { transfer: [b] }); return [r, b]; });
+t("detached in list", () => { const b = buf(1); b.transfer(); return structuredClone(1, { transfer: [b] }); });
+t("detached value", () => { const b = buf(1); b.transfer(); return structuredClone(b); });
+t("view of detached", () => { const b = buf(1); const u = new Uint8Array(b); b.transfer(); return structuredClone(u); });
+t("clone error leaves buffer", () => { const b = buf(1); try { structuredClone([b, () => 1], { transfer: [b] }); } catch (e) { return [e.name, b]; } });
+t("dup leaves buffer", () => { const b = buf(1), c = buf(2); try { structuredClone(b, { transfer: [c, b, b] }); } catch (e) { return [e.name, b, c]; } });
+t("getter order", () => { const log = []; const b = buf(1); structuredClone({ get a() { log.push("a"); return b; } }, { get transfer() { log.push("t"); return [b]; } }); return log; });
+t("getter detaches", () => { const b = buf(1); return structuredClone({ get a() { b.transfer(); return 1; }, b }, { transfer: [b] }); });
+// buffers
+t("resizable", () => structuredClone(new ArrayBuffer(2, { maxByteLength: 8 })));
+t("length tracking", () => structuredClone(new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 }), 1)));
+t("length tracking dv", () => structuredClone(new DataView(new ArrayBuffer(4, { maxByteLength: 8 }), 1)));
+t("oob", () => { const b = new ArrayBuffer(4, { maxByteLength: 8 }); const u = new Uint8Array(b, 2, 2); b.resize(1); return structuredClone(u); });
+t("shared view buffer", () => { const b = buf(1, 2, 3, 4); const r = structuredClone([new Uint8Array(b, 1, 2), new Uint16Array(b), new DataView(b, 2)]); return [r[0].buffer === r[1].buffer, r]; });
+t("sab", () => { const s = new SharedArrayBuffer(4); const u = new Uint8Array(s); u[0] = 9; const c = structuredClone(u); u[1] = 7; return [c[0], c[1], Object.prototype.toString.call(c.buffer)]; });
+t("bigint ta", () => structuredClone(new BigInt64Array([5n, -1n])));
+t("float16", () => structuredClone(new Float16Array([1.5])));
+// tags and prototypes
+t("proxy", () => structuredClone(new Proxy({ a: 1 }, {})));
+t("proxy arr", () => structuredClone([new Proxy([], {})]));
+t("tag Map", () => structuredClone({ [Symbol.toStringTag]: "Map", a: 1 }));
+t("tag Foo", () => structuredClone({ [Symbol.toStringTag]: "Foo", a: 1 }));
+t("tag Error", () => structuredClone({ [Symbol.toStringTag]: "Error", a: 1 }));
+t("tag Promise", () => structuredClone({ [Symbol.toStringTag]: "Promise", a: 1 }));
+t("tagged map", () => { const m = new Map([[1, 2]]); m[Symbol.toStringTag] = "Zed"; m.x = 5; return structuredClone(m); });
+t("tagged ta", () => { const m = new Uint8Array([1, 2]); m.x = 5; return structuredClone(m); });
+t("class inst", () => { class A { constructor() { this.q = 1; } get z() { return 1; } } return structuredClone(new A()); });
+t("null proto", () => structuredClone(Object.assign(Object.create(null), { a: 1 })));
+t("map subclass", () => { class M extends Map {} return structuredClone(new M([[1, { a: 1 }]])); });
+t("arr subclass", () => { class M extends Array {} const m = new M(); m.push(1); m.k = 2; return structuredClone(m); });
+t("date sub", () => { class D extends Date {} return structuredClone(new D(5)); });
+t("invalid date", () => structuredClone(new Date(NaN)));
+t("regexp", () => { const r = /a\/b/giu; r.lastIndex = 3; r.x = 1; return structuredClone(r); });
+t("fake regexp src", () => { const r = /ab/g; Object.defineProperty(r, "source", { value: "zz" }); return structuredClone(r); });
+t("args", () => (function () { return structuredClone(arguments); })(1, 2));
+t("holes", () => { const a = [1, , 3]; a.x = 1; const c = structuredClone(a); return [1 in c, c]; });
+t("sparse", () => { const a = []; a[1e6] = 1; const c = structuredClone(a); return [c.length, Object.keys(c).join()]; });
+t("arr len getter", () => { const a = [1, 2, 3]; Object.defineProperty(a, 0, { get() { a.length = 1; return 9; }, enumerable: true }); return structuredClone(a); });
+t("getter deletes", () => { const o = { get a() { delete o.b; return 1; }, b: 2, c: 3 }; return structuredClone(o); });
+t("getter adds", () => { const o = { get a() { o.d = 4; return 1; }, b: 2 }; return structuredClone(o); });
+t("map mutated", () => { const m = new Map(); const k = { get a() { m.set("late", 1); return 1; } }; m.set(k, 1); m.set("b", 2); return structuredClone(m); });
+t("set mutated", () => { const m = new Set(); const k = { get a() { m.delete("b"); return 1; } }; m.add(k); m.add("b"); return structuredClone(m); });
+t("nonenum/sym", () => { const o = { [Symbol("s")]: 1, a: 1 }; Object.defineProperty(o, "h", { value: 1 }); return structuredClone(o); });
+t("__proto__ key", () => { const o = JSON.parse('{"__proto__":{"x":1},"a":1}'); const c = structuredClone(o); return [Object.keys(c).join(), c]; });
+t("setter on proto", () => { let n = 0; Object.defineProperty(Object.prototype, "zq", { set() { n++; }, configurable: true }); const o = {}; Object.defineProperty(o, "zq", { value: 5, enumerable: true }); const c = structuredClone(o); const r = [n, Object.hasOwn(c, "zq")]; delete Object.prototype.zq; return r; });
+// boxed and odd
+t("boxed", () => structuredClone([new Number(-0), new String("ab"), new Boolean(false), Object(5n)]));
+t("boxed sym", () => structuredClone(Object(Symbol("q"))));
+t("boxed w/ props", () => { const n = new Number(1); n.x = 1; return structuredClone(n); });
+t("symbol", () => structuredClone(Symbol("q")));
+t("in obj symbol", () => structuredClone({ a: Symbol() }));
+t("fn", () => structuredClone(function foo() {}));
+t("class", () => structuredClone(class Q {}));
+t("promise", () => structuredClone(Promise.resolve(1)));
+t("weakmap", () => structuredClone(new WeakMap()));
+t("weakref", () => structuredClone(new WeakRef({})));
+t("generator", () => structuredClone((function* g() {})()));
+t("array iter", () => structuredClone([][Symbol.iterator]()));
+t("map iter", () => structuredClone(new Map().entries()));
+t("math", () => structuredClone(Math));
+t("json", () => structuredClone(JSON));
+t("finreg", () => structuredClone(new FinalizationRegistry(() => 1)));
+t("intl", () => structuredClone(new Intl.NumberFormat("en")));
+t("globalThis.Reflect", () => structuredClone(Reflect));
+// errors
+t("error", () => structuredClone(new TypeError("m", { cause: { a: 1 } })));
+t("error custom name", () => { const e = new Error("x"); e.name = "Mine"; e.extra = 1; return structuredClone(e); });
+t("error named RangeError", () => { const e = new Error("x"); e.name = "RangeError"; return structuredClone(e); });
+t("error no msg", () => structuredClone(new Error()));
+t("error msg obj", () => { const e = new Error("a"); e.message = { toString() { return "zz"; } }; return structuredClone(e); });
+t("error msg accessor", () => { const e = new Error("a"); Object.defineProperty(e, "message", { get() { return "acc"; } }); return structuredClone(e); });
+t("agg error", () => { const c = structuredClone(new AggregateError([1], "m")); return [c.name, c.message, "errors" in c]; });
+t("error sub", () => { class E extends RangeError {} return structuredClone(new E("s")); });
+t("error stack str", () => { const e = new Error("a"); e.stack = "S"; return structuredClone(e).stack; });
+t("error cycle", () => { const e = new Error("a"); e.cause = e; const c = structuredClone(e); return c.cause === c; });
+t("domexception", () => { const c = structuredClone(new DOMException("m", "AbortError")); return [c.name, c.message, c.code, c instanceof DOMException]; });
+// identity and cycles
+t("cycle", () => { const a = [], o = { a }; a.push(o, a); const c = structuredClone(a); return [c[0].a === c, c[1] === c]; });
+t("shared", () => { const d = new Date(1); const c = structuredClone([d, d, new Map([[d, d]])]); return [c[0] === c[1], c[2].get(c[0]) === c[0]]; });
+t("map deletions", () => { const m = new Map(); for (let i = 0; i < 40; i++) m.set("k" + i, { i }); for (let i = 0; i < 40; i += 3) m.delete("k" + i); m.set("k0", { i: "again" }); const c = structuredClone(m); m.get("k1").i = -1; return [c.size, c.get("k1").i, c.has("k3"), [...c.keys()].join(), c.get("k0").i, c.delete("k1"), c.size, m.size]; });
+t("set deletions", () => { const s = new Set([NaN, 0, "a", 10n, undefined, null, true]); s.delete("a"); for (let i = 1; i < 30; i++) s.add(i); const c = structuredClone(s); c.add(NaN); c.add(-0); return [c.size, c.has("a"), c.has(10n), c.has(29), c.has(undefined), [...c].length]; });
+t("map cycle", () => { const m = new Map(), k = { m }; m.set(k, m); m.set("s", new Set([m, k])); const c = structuredClone(m); const [ck, cs] = [[...c.keys()][0], c.get("s")]; return [c !== m, c.get(ck) === c, ck.m === c, ck !== k, cs.has(c), cs.has(ck), cs.has(m), cs.size]; });
+t("map of the uncloneable", () => structuredClone([new Map([["ok", 1]]), new Map([["f", () => 1]])]));
+t("undefined", () => structuredClone(undefined));
+t("lone surrogate", () => structuredClone("\ud800x"));
+t("this", () => structuredClone.call(5, 1));
+out.push(structuredClone.name + structuredClone.length + JSON.stringify(Object.getOwnPropertyDescriptor(globalThis, "structuredClone")));
+console.log(out.join("\n"));

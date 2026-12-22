@@ -627,6 +627,19 @@ impl<'p> Vm<'p> {
         Some(result)
     }
 
+    /// [`Vm::with_array_stringify_guard`] with the receiver rooted: an
+    /// element's `toString` can drop the last other reference to the array.
+    fn with_rooted_stringify_guard<F>(
+        &mut self,
+        idx: u32,
+        stringify: F,
+    ) -> Result<Option<Value>, Thrown>
+    where
+        F: FnOnce(&mut Self) -> Result<Option<Value>, Thrown>,
+    {
+        self.with_host_roots(&[Value::heap(idx)], |vm| vm.with_array_stringify_guard(idx, stringify))
+    }
+
     /// Run an Array join/toString/toLocaleString operation with a shared active
     /// path. Self/mutual recursion contributes an empty element (the established
     /// Array join behaviour), while a deep acyclic graph fails before exhausting
@@ -2443,7 +2456,8 @@ impl<'p> Vm<'p> {
     /// source length for map, the element count for slice/splice). The common
     /// ordinary-array case takes the fast dense path unchanged; only a custom species
     /// constructs a target and receives each element via CreateDataPropertyOrThrow.
-    /// GC is suspended for the scope so `out`'s values survive the species ctor call.
+    /// `out` becomes a held list for a custom species, whose constructor and
+    /// setters are user code.
     ///
     /// `set_length`: slice/splice end with Set(A,'length',n,true) per spec;
     /// map/filter only define elements.
@@ -2454,25 +2468,29 @@ impl<'p> Vm<'p> {
         species_len: usize,
         set_length: bool,
     ) -> Result<Value, Thrown> {
-        let _gc = self.gc_lock_guard();
-        match self.array_species_create(original, species_len as u64)? {
-            // ArrayCreate in the CURRENT realm — see alloc_array_current_realm.
-            None => Ok(self.alloc_array_current_realm(out)),
-            Some(target) => {
-                let n = out.len();
-                for (i, v) in out.into_iter().enumerate() {
-                    // A HOLE marks an ABSENT source index: it is skipped (not
-                    // defined as undefined) — the result keeps the gap.
-                    if !v.is_hole() {
-                        self.create_data_property_or_throw(target, i as u64, v)?;
-                    }
+        self.with_host_roots(&[original], |vm| {
+            let held = vm.held_list(out);
+            let target = vm.array_species_create(original, species_len as u64)?;
+            let out = vm.held_take(held);
+            let Some(target) = target else {
+                // ArrayCreate in the CURRENT realm — see alloc_array_current_realm.
+                return Ok(vm.alloc_array_current_realm(out));
+            };
+            vm.push_host_root(target);
+            let n = out.len();
+            vm.held_list(out.clone());
+            for (i, v) in out.into_iter().enumerate() {
+                // A HOLE marks an ABSENT source index: it is skipped (not
+                // defined as undefined) — the result keeps the gap.
+                if !v.is_hole() {
+                    vm.create_data_property_or_throw(target, i as u64, v)?;
                 }
-                if set_length {
-                    self.set_prop(target, "length", Value::num(n as f64), true)?;
-                }
-                Ok(target)
             }
-        }
+            if set_length {
+                vm.set_prop(target, "length", Value::num(n as f64), true)?;
+            }
+            Ok(target)
+        })
     }
 
     /// FlattenIntoArray (23.1.3.13.1): walk `source` per index with the spec
@@ -2482,7 +2500,7 @@ impl<'p> Vm<'p> {
     /// hole and nothing is appended for it).
     fn flatten_into_array(
         &mut self,
-        out: &mut Vec<Value>,
+        out: u32,
         source: Value,
         source_len: u64,
         depth: i64,
@@ -2505,17 +2523,14 @@ impl<'p> Vm<'p> {
     /// The receiver may be a Rust-owned apply argument and a species `target` a
     /// fresh constructor result, so both stay on the host-root stack throughout.
     ///
-    /// The walk itself collects into a Rust `Vec` — not a GC root — while
-    /// element getters, Proxy traps and the mapper run, so it holds the GC lock
-    /// instead of rooting each value: rooting them would hold every element
-    /// TWICE, and `[bigArray, bigArray, …].flat()` then needs twice the
-    /// memory, which trapped the WASM instance at its linear-memory wall
-    /// before the heap ceiling could refuse it (the accounting in
-    /// `reserve_array_result` sizes one copy). A species target receives the
-    /// elements only afterwards, through CreateDataPropertyOrThrow — a setter
-    /// or a defineProperty trap, which must be able to collect — so the
-    /// collected block becomes a real array first and is handed over from
-    /// there, reachable the whole time.
+    /// The walk collects into a held list, so what the element getters, Proxy
+    /// traps and the mapper leave behind is reclaimed as it goes. The list
+    /// holds the elements ONCE (`[bigArray, bigArray, …].flat()` must not need
+    /// twice the memory: that trapped the WASM instance at its linear-memory
+    /// wall before the heap ceiling could refuse it), and its block becomes
+    /// the result array's. A species target receives the elements only
+    /// afterwards, through CreateDataPropertyOrThrow — a setter or a
+    /// defineProperty trap — read from the list, reachable the whole time.
     fn flatten_into_array_result(
         &mut self,
         source: Value,
@@ -2526,30 +2541,58 @@ impl<'p> Vm<'p> {
     ) -> Result<Value, Thrown> {
         let target_root = target.unwrap_or(Value::UNDEFINED);
         self.with_host_roots(&[source, target_root], |vm| {
-            // The lock spans the allocation too: until the block is inside a
-            // heap object, a collection there would see no reference to it.
-            let built = {
-                let _gc = vm.gc_lock_guard();
-                let mut out = Vec::new();
-                vm.flatten_into_array(&mut out, source, source_len, depth, mapper)?;
-                vm.alloc_array_current_realm(out)
+            let out = vm.held_list(Vec::new());
+            vm.flatten_into_array(out, source, source_len, depth, mapper)?;
+            let Some(a) = target else {
+                let items = vm.held_take(out);
+                return Ok(vm.alloc_array_current_realm(items));
             };
-            let Some(a) = target else { return Ok(built) };
-            vm.with_host_roots(&[built], |vm| {
-                let n = match vm.heap.get(built.heap_index()) {
-                    HeapObj::Array(items) => items.len(),
-                    _ => 0,
+            let n = match vm.heap.get(out) {
+                HeapObj::Array(items) => items.len(),
+                _ => 0,
+            };
+            for i in 0..n {
+                let v = match vm.heap.get(out) {
+                    HeapObj::Array(items) => items[i],
+                    _ => Value::UNDEFINED,
                 };
-                for i in 0..n {
-                    let v = match vm.heap.get(built.heap_index()) {
-                        HeapObj::Array(items) => items[i],
-                        _ => Value::UNDEFINED,
-                    };
-                    vm.create_data_property_or_throw(a, i as u64, v)?;
-                }
-                Ok(a)
-            })
+                vm.create_data_property_or_throw(a, i as u64, v)?;
+            }
+            Ok(a)
         })
+    }
+
+    /// [`Vm::reserve_array_result`] for `extra` more elements of a held list.
+    fn reserve_held_result(&mut self, out: u32, extra: usize) -> Result<(), Thrown> {
+        let mut items = self.held_take(out);
+        let r = self.reserve_array_result(&mut items, extra, false);
+        // The same values it held: no barrier.
+        if let HeapObj::Array(slot) = self.heap.get_mut(out) {
+            *slot = items;
+        }
+        r
+    }
+
+    /// Append the elements of `source` to the held list `out` as one block when
+    /// that is all its walk would do: a [`Vm::flatten_dense`] array, `source_len`
+    /// long with every index present, flattened no further. No user code runs.
+    fn flatten_append_block(&mut self, out: u32, source: u32, source_len: u64) -> Result<bool, Thrown> {
+        let clean = matches!(self.heap.get(source), HeapObj::Array(items)
+                if items.len() as u64 == source_len && !Value::any_hole(items));
+        if !clean {
+            return Ok(false);
+        }
+        let mut result = self.held_take(out);
+        // (`clean` proved it the length of a Vec, so it fits.)
+        self.reserve_array_result(&mut result, source_len as usize, false)?;
+        if let HeapObj::Array(items) = self.heap.get(source) {
+            result.extend_from_slice(items);
+        }
+        if let HeapObj::Array(slot) = self.heap.get_mut(out) {
+            *slot = result;
+        }
+        self.heap.write_barrier(out);
+        Ok(true)
     }
 
     /// Is every `HasProperty`+`Get` the flatten walk does on `v` exactly "the
@@ -2573,7 +2616,7 @@ impl<'p> Vm<'p> {
     #[allow(clippy::too_many_arguments)]
     fn flatten_into_array_at(
         &mut self,
-        out: &mut Vec<Value>,
+        out: u32,
         source: Value,
         source_len: u64,
         depth: i64,
@@ -2594,17 +2637,8 @@ impl<'p> Vm<'p> {
         // A plain array flattened no further, with every index present: its
         // elements go in as one block. (Every Get and HasProperty the walk
         // below would do is unobservable here.)
-        if depth <= 0 && mapper.is_none() && dense {
-            let clean = matches!(self.heap.get(sidx), HeapObj::Array(items)
-                    if items.len() as u64 == source_len && !Value::any_hole(&items));
-            if clean {
-                // (`clean` proved it the length of a Vec, so it fits.)
-                self.reserve_array_result(out, source_len as usize, false)?;
-                if let HeapObj::Array(items) = self.heap.get(sidx) {
-                    out.extend_from_slice(items);
-                }
-                return Ok(());
-            }
+        if depth <= 0 && mapper.is_none() && dense && self.flatten_append_block(out, sidx, source_len)? {
+            return Ok(());
         }
         for k in 0..source_len {
             let got = if dense {
@@ -2622,6 +2656,7 @@ impl<'p> Vm<'p> {
             let Some(got) = got else {
                 continue;
             };
+            // (Without a mapper, a plain element goes straight to the list.)
             let v = match mapper {
                 Some((cb, ta)) => {
                     let r = self.run_cb_elem(native, win, cb, &[got, Value::num(k as f64), source], ta)?;
@@ -2630,11 +2665,23 @@ impl<'p> Vm<'p> {
                 }
                 None => got,
             };
+            // The common nested element, a plain array at the last level, goes in
+            // as one block and needs no root.
+            if depth == 1 && active_depth < 64 && self.flatten_dense(v) {
+                let n = self.js_array_len(v.heap_index()) as u64;
+                let total = work.saturating_add(n);
+                self.preflight_native_iteration_work(total)?;
+                if self.flatten_append_block(out, v.heap_index(), n)? {
+                    *work = total;
+                    continue;
+                }
+            }
             // `is_heap` first: IsArray is a chain walk, and the elements of a
             // numeric array are never spreadable.
             if depth > 0 && v.is_heap() && self.value_is_array_throwing(v)? {
                 // A mapper-made nested array is only a Rust local while its
                 // own length/element Gets run.
+                let roots = self.host_result_roots.len();
                 self.push_host_root(v);
                 // A plain Array's `length` is an own non-configurable data
                 // property no overlay redefines, so `js_array_len` IS its Get.
@@ -2660,14 +2707,21 @@ impl<'p> Vm<'p> {
                     ));
                 }
                 self.flatten_into_array_at(out, v, n, depth - 1, None, next_depth, work, &None, win)?;
+                self.host_result_roots.truncate(roots);
                 // The nested walk's Gets can be Proxy traps or accessors.
                 dense = self.flatten_dense(source);
             } else {
                 // Admit the result's growth before the store reallocates: its
                 // size is the sum of the elements visited, which for an array
                 // of N references to one big array is N times that array.
-                self.reserve_array_result(out, 1, false)?;
-                out.push(v);
+                let full = match self.heap.get(out) {
+                    HeapObj::Array(items) => items.len() == items.capacity(),
+                    _ => false,
+                };
+                if full {
+                    self.reserve_held_result(out, 1)?;
+                }
+                self.held_push(out, v);
             }
         }
         Ok(())
@@ -2809,12 +2863,24 @@ impl<'p> Vm<'p> {
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, Thrown> {
-        let _gc = self.gc_lock_guard();
         // O = ToObject(this value): a primitive receiver (e.g. a string passed via
         // `Array.prototype.forEach.call("abc", …)`) is boxed, so iteration reads the
         // wrapper's indexed properties AND the callback's 3rd argument is the object
         // (`obj instanceof String`), per every method's step 1.
         let this = self.to_object(this)?;
+        self.with_host_roots(&[this], |vm| {
+            vm.with_host_roots(args, |vm| vm.array_like_iterate_object(this, name, args))
+        })
+    }
+
+    /// [`Vm::array_like_iterate`] on the receiver object, which the caller
+    /// roots with the arguments.
+    fn array_like_iterate_object(
+        &mut self,
+        this: Value,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, Thrown> {
         let lv = self.get_prop(this, "length")?;
         let lenf = self.to_number_strict(lv)?;
         // ToLength. The ascending probe loops MUST use the full length: this is
@@ -2852,6 +2918,8 @@ impl<'p> Vm<'p> {
 
     /// [`Vm::array_like_iterate`]'s visit, each callback through
     /// [`Vm::run_cb_elem`] over the window the caller opened (and closes).
+    /// A species target, the results so far and an element used again after
+    /// its callback are rooted here, in the caller's scope.
     #[allow(clippy::too_many_arguments)]
     fn array_like_iterate_each(
         &mut self,
@@ -2866,6 +2934,7 @@ impl<'p> Vm<'p> {
         win: usize,
     ) -> Result<Option<Value>, Thrown> {
         let idxv = |k: u64| Value::num(k as f64);
+        let slot = self.host_root_slot(Value::UNDEFINED);
         match name {
             "forEach" => {
                 for k in 0..len {
@@ -2909,45 +2978,52 @@ impl<'p> Vm<'p> {
                 // A HOLE placeholder keeps an ABSENT source index absent in the
                 // result (`1 in [1,,3].map(f)` is false); an UNDEFINED one made
                 // the result dense. (`len` is within the eager bound here.)
-                let mut out = if target.is_some() || len == 0 {
+                self.host_result_roots[slot] = target.unwrap_or(Value::UNDEFINED);
+                let out = if target.is_some() || len == 0 {
                     Vec::new()
                 } else {
                     let mut v = self.heap.take_arr_buf(len as usize);
                     v.resize(len as usize, Value::HOLE);
                     v
                 };
+                let out = self.held_list(out);
                 for k in 0..len {
                     if let Some(val) = self.array_iter_get_u64(this, k)? {
                         let r = self.run_cb_elem(native, win, cb, &[val, idxv(k), this], this_arg)?;
                         match target {
                             Some(a) => self.create_data_property_or_throw(a, k, r)?,
-                            None => out[k as usize] = r,
+                            None => {
+                                if let HeapObj::Array(items) = self.heap.get_mut(out) {
+                                    items[k as usize] = r;
+                                }
+                                self.heap.write_barrier_val(out, r);
+                            }
                         }
                     }
                 }
                 Ok(Some(match target {
                     Some(a) => a,
-                    None => Value::heap(self.heap.alloc_array_settled(out)),
+                    None => {
+                        let out = self.held_take(out);
+                        Value::heap(self.heap.alloc_array_settled(out))
+                    }
                 }))
             }
             "filter" => {
                 // Step 5: ArraySpeciesCreate(O, 0) precedes the first callback,
                 // and each kept element is defined as it is selected.
                 let target = self.array_species_create(this, 0)?;
-                let mut out = Vec::new();
+                self.push_host_root(target.unwrap_or(Value::UNDEFINED));
+                let out = self.held_list(Vec::new());
                 let mut n = 0u64;
                 for k in 0..len {
                     if let Some(val) = self.array_iter_get_u64(this, k)? {
+                        self.host_result_roots[slot] = val;
                         let r = self.run_cb_elem(native, win, cb, &[val, idxv(k), this], this_arg)?;
                         if self.truthy(r) {
                             match target {
                                 Some(a) => self.create_data_property_or_throw(a, n, val)?,
-                                None => {
-                                    if out.capacity() == 0 {
-                                        out = self.heap.take_arr_buf((len as usize).min(4));
-                                    }
-                                    out.push(val);
-                                }
+                                None => self.held_push(out, val),
                             }
                             n += 1;
                         }
@@ -2955,7 +3031,10 @@ impl<'p> Vm<'p> {
                 }
                 Ok(Some(match target {
                     Some(a) => a,
-                    None => Value::heap(self.heap.alloc_array_settled(out)),
+                    None => {
+                        let out = self.held_take(out);
+                        Value::heap(self.heap.alloc_array_settled(out))
+                    }
                 }))
             }
             "some" => {
@@ -2989,6 +3068,7 @@ impl<'p> Vm<'p> {
                 while i < len {
                     let k = if backward { len - 1 - i } else { i };
                     let val = self.array_iter_get_u64(this, k)?.unwrap_or(Value::UNDEFINED);
+                    self.host_result_roots[slot] = val;
                     let r = self.run_cb_elem(native, win, cb, &[val, idxv(k), this], this_arg)?;
                     if self.truthy(r) {
                         return Ok(Some(match name {
@@ -3034,6 +3114,7 @@ impl<'p> Vm<'p> {
                         } else {
                             acc = self.run_cb_elem(native, win, cb, &[acc, val, kv, this], Value::UNDEFINED)?;
                         }
+                        self.host_result_roots[slot] = acc;
                     }
                     if !started {
                         return Err(Thrown::from_static(
@@ -3058,6 +3139,7 @@ impl<'p> Vm<'p> {
                     } else {
                         acc = self.run_cb_elem(native, win, cb, &[acc, val, idxv(k), this], Value::UNDEFINED)?;
                     }
+                    self.host_result_roots[slot] = acc;
                 }
                 if !started {
                     return Err(Thrown::from_static(
@@ -4217,11 +4299,17 @@ impl<'p> Vm<'p> {
         // arms never reach a GC safe point, so the lock is free for them.
         // The arms that release it around each callback (`Vm::gc_unlock`)
         // root that working set instead.
-        let gc = self.gc_lock_guard();
         let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
         if matches!(name, "indexOf" | "lastIndexOf" | "includes") {
-            return self.array_search(idx, name, args);
+            // A dense search runs no user code. One that can (an array-like's
+            // getters, a `fromIndex` with a `valueOf`) holds only the receiver.
+            if matches!(self.heap.get(idx), HeapObj::Array(_)) && args.get(1).is_none_or(|a| a.is_number()) {
+                return self.array_search(idx, name, args);
+            }
+            return self
+                .with_host_roots(&[Value::heap(idx), arg0], |vm| vm.array_search(idx, name, args));
         }
+        let gc = self.gc_lock_guard();
         // `new Array(n).fill(x)` past the dense cap: the one idiom that turns a
         // VIRTUAL array (see MAX_DENSE_ARRAY_LEN) into a fully populated one.
         // Writing it through the generic Set protocol would put every element
@@ -4264,6 +4352,7 @@ impl<'p> Vm<'p> {
                 name,
                 "map" | "filter" | "forEach" | "every" | "some" | "reduce" | "reduceRight"
             ) {
+                drop(gc);
                 return self.array_like_iterate(Value::heap(idx), name, args);
             }
             // copyWithin mutates an array-like in place via the generic protocol
@@ -4290,6 +4379,7 @@ impl<'p> Vm<'p> {
             // accessor getters invoked, a throwing getter propagated) rather than
             // materialising a dense snapshot that swallows those side effects.
             if matches!(name, "find" | "findIndex" | "findLast" | "findLastIndex") {
+                drop(gc);
                 return self.array_like_iterate(Value::heap(idx), name, args);
             }
             // Read-only methods that treat a hole as undefined snapshot to a dense
@@ -4393,6 +4483,7 @@ impl<'p> Vm<'p> {
                 // Get walk (absent indices skipped; the mapper never runs on
                 // a hole).
                 if matches!(name, "flat" | "flatMap") {
+                    drop(gc);
                     let lv = self.get_prop(Value::heap(idx), "length")?;
                     let lf = self.to_number_strict(lv)?;
                     // The full ToLength (the walk preflights its own work); a
@@ -4428,8 +4519,11 @@ impl<'p> Vm<'p> {
                 // separator coerces, then ONE Get per index — a separator
                 // toString or an element toLocaleString that resizes the
                 // receiver (resizable-buffer TA) is observed per element.
+                // Each element is converted before the next is read, and its
+                // own ToString roots it: only the receiver is held here.
                 if matches!(name, "join" | "toString" | "toLocaleString") {
-                    return self.with_array_stringify_guard(idx, |vm| {
+                    drop(gc);
+                    return self.with_rooted_stringify_guard(idx, |vm| {
                         let lv = vm.get_prop(Value::heap(idx), "length")?;
                         let lenf = vm.to_number_strict(lv)?;
                         // The full ToLength: a clamp here joined only the first
@@ -4680,6 +4774,7 @@ impl<'p> Vm<'p> {
             || ((name == "reduceRight" || cfg!(feature = "safe-sandbox"))
                 && self.array_has_holes(idx)))
         {
+            drop(gc);
             return self.array_like_iterate(Value::heap(idx), name, args);
         }
         // The find family reads every index with Get, and an element that
@@ -4693,6 +4788,7 @@ impl<'p> Vm<'p> {
         if matches!(name, "find" | "findIndex" | "findLast" | "findLastIndex")
             && self.array_elements_overlaid(idx)
         {
+            drop(gc);
             return self.array_like_iterate(Value::heap(idx), name, args);
         }
         // push/pop/shift/unshift/splice end with Set(O,"length",…,true); on a FROZEN
@@ -4856,7 +4952,9 @@ impl<'p> Vm<'p> {
             }
             // `Array.prototype.toString()` is `join()` with the default "," sep.
             "join" | "toString" => {
-                self.with_array_stringify_guard(idx, |vm| {
+                // As for the array-like join above.
+                drop(gc);
+                self.with_rooted_stringify_guard(idx, |vm| {
                     // A TypedArray receiver (TypedArray.prototype.toString IS
                     // Array.prototype.toString) goes through this.join. Validate
                     // it before any element reads.
@@ -5298,10 +5396,22 @@ impl<'p> Vm<'p> {
                 };
                 let start = norm_index(s0.clamp(i32::MIN as i64, i32::MAX as i64) as i32, len);
                 let end = norm_index(e0.clamp(i32::MIN as i64, i32::MAX as i64) as i32, len);
+                // A `valueOf` may have shrunk or frozen the array: each index is
+                // then Set as the assignment would, up to the length read first.
+                if args.iter().skip(1).any(|&a| self.is_object_value(a)) {
+                    let array = Value::heap(idx);
+                    drop(gc);
+                    return self.with_host_roots(&[array, val], |vm| {
+                        for i in start..end {
+                            vm.set_index(array, Value::int(i), val, true)?;
+                        }
+                        Ok(Some(array))
+                    });
+                }
                 // Nursery barrier: one value, any number of slots.
                 self.heap.write_barrier_val(idx, val);
                 if let HeapObj::Array(items) = self.heap.get_mut(idx) {
-                    let n = items.len() as i32; // re-clamp (a coercion valueOf may have resized)
+                    let n = items.len() as i32;
                     for i in start..end.min(n) {
                         items[i as usize] = val;
                     }
@@ -5433,6 +5543,9 @@ impl<'p> Vm<'p> {
                     ));
                 }
                 let receiver = Value::heap(idx);
+                // The elements are rooted wherever a comparator or a `toString`
+                // runs (`sort_values_held`).
+                drop(gc);
                 // Fast path: a plain dense array (no side table, no holes) — every
                 // index 0..len is an own present element, so the raw backing slice is
                 // observably identical to the [[Get]]/[[Set]] protocol. Keeps the hot
@@ -5451,7 +5564,10 @@ impl<'p> Vm<'p> {
                         _ => Vec::new(),
                     };
                     let n = snapshot.len();
-                    self.sort_values(&mut snapshot, cmp)?;
+                    self.sort_values_held(receiver, &mut snapshot, cmp)?;
+                    // The comparator may have taken elements out of the array,
+                    // and a collection since may have made it old.
+                    self.heap.write_barrier(idx);
                     if let HeapObj::Array(items) = self.heap.get_mut(idx) {
                         if items.len() > n {
                             // A comparator that appended to the array: the sort
@@ -5490,27 +5606,33 @@ impl<'p> Vm<'p> {
                     None
                 };
                 let sparse = virtual_present.is_some();
-                let mut gathered = Vec::new();
-                match virtual_present {
-                    Some(present) => {
-                        for i in present {
-                            gathered.push(self.get_index(receiver, Value::num(i as f64))?);
+                let item_count = self.with_host_roots(&[receiver], |vm| {
+                    let gathered = vm.held_list(Vec::new());
+                    match virtual_present {
+                        Some(present) => {
+                            for i in present {
+                                let v = vm.get_index(receiver, Value::num(i as f64))?;
+                                vm.held_push(gathered, v);
+                            }
                         }
-                    }
-                    None => {
-                        for i in 0..len {
-                            // array_iter_get = ? HasProperty(O,i) ? ? Get(O,i) : skip.
-                            if let Some(v) = self.array_iter_get(receiver, i)? {
-                                gathered.push(v);
+                        None => {
+                            for i in 0..len {
+                                // array_iter_get = ? HasProperty(O,i) ? ? Get(O,i) : skip.
+                                if let Some(v) = vm.array_iter_get(receiver, i)? {
+                                    vm.held_push(gathered, v);
+                                }
                             }
                         }
                     }
-                }
-                let item_count = gathered.len();
-                self.sort_values(&mut gathered, cmp)?;
-                for (j, v) in gathered.into_iter().enumerate() {
-                    self.set_index(receiver, Value::num(j as f64), v, true)?;
-                }
+                    // (The list keeps the values rooted, in gathering order.)
+                    let mut sorted = vm.array_snapshot(gathered);
+                    vm.sort_values(&mut sorted, cmp)?;
+                    let count = sorted.len();
+                    for (j, v) in sorted.into_iter().enumerate() {
+                        vm.set_index(receiver, Value::num(j as f64), v, true)?;
+                    }
+                    Ok::<usize, Thrown>(count)
+                })?;
                 // Deleting an index the array does not hold is a no-op, so a
                 // sparse array deletes only the ones it holds NOW (a comparator
                 // may have added some), in the same ascending order.
@@ -5555,6 +5677,10 @@ impl<'p> Vm<'p> {
                     ));
                 };
                 let receiver = Value::heap(idx);
+                // The accumulator is held by nothing else between two callbacks.
+                drop(gc);
+                let roots = self.host_result_roots.len();
+                let slot = self.host_root_slot(acc);
                 let (native, win) = self.open_cb_window(cb, Value::UNDEFINED);
                 let mut err: Option<Thrown> = None;
                 while i > 0 {
@@ -5571,7 +5697,10 @@ impl<'p> Vm<'p> {
                     };
                     let call_args = [acc, v, Value::int(i as i32), receiver];
                     match self.run_cb_elem(&native, win, cb, &call_args, Value::UNDEFINED) {
-                        Ok(r) => acc = r,
+                        Ok(r) => {
+                            acc = r;
+                            self.host_result_roots[slot] = acc;
+                        }
                         Err(e) => {
                             err = Some(e);
                             break;
@@ -5579,6 +5708,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 self.regs.truncate(win);
+                self.host_result_roots.truncate(roots);
                 if let Some(e) = err {
                     return Err(e);
                 }
@@ -5591,6 +5721,7 @@ impl<'p> Vm<'p> {
                 // a mapper that shrinks the array — `a.flatMap(e => { a.length
                 // = 3; return e; })` — must stop visiting the removed indices.
                 let receiver = Value::heap(idx);
+                drop(gc);
                 // LengthOfArrayLike precedes the IsCallable check (step 2, then 3).
                 let lv = self.get_prop(receiver, "length")?;
                 let lf = self.to_number_strict(lv)?;
@@ -5624,6 +5755,11 @@ impl<'p> Vm<'p> {
                     HeapObj::Array(items) => items.len(),
                     _ => 0,
                 };
+                // The element is the answer after its predicate ran, which may
+                // have taken it out of the array.
+                drop(gc);
+                let roots = self.host_result_roots.len();
+                let slot = self.host_root_slot(Value::UNDEFINED);
                 let (native, win) = self.open_cb_window(cb, this_arg);
                 let mut found: Result<Option<Value>, Thrown> = Ok(None);
                 for i in (0..len).rev() {
@@ -5634,6 +5770,7 @@ impl<'p> Vm<'p> {
                             break;
                         }
                     };
+                    self.host_result_roots[slot] = v;
                     let call_args = [v, Value::int(i as i32), receiver];
                     let r = match self.run_cb_elem(&native, win, cb, &call_args, this_arg) {
                         Ok(r) => r,
@@ -5652,6 +5789,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 self.regs.truncate(win);
+                self.host_result_roots.truncate(roots);
                 Ok(Some(match found? {
                     Some(v) => v,
                     None => if name == "findLast" {
@@ -5670,7 +5808,8 @@ impl<'p> Vm<'p> {
                     ));
                 }
                 let mut snapshot = self.array_snapshot_get(idx)?;
-                self.sort_values(&mut snapshot, cmp)?;
+                drop(gc);
+                self.sort_values_held(Value::heap(idx), &mut snapshot, cmp)?;
                 Ok(Some(self.alloc_array_current_realm(snapshot)))
             }
             "toReversed" => {
@@ -5933,7 +6072,32 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// SortIndexedProperties over the gathered values. Both callers have
+    /// [`Vm::sort_values`] for values the caller has in a Rust list alone: they
+    /// stay rooted while a comparator, or an object's ToString, runs. (Sorting
+    /// only moves them, so one copy taken here covers every step.)
+    pub(crate) fn sort_values_held(
+        &mut self,
+        receiver: Value,
+        items: &mut Vec<Value>,
+        cmp: Value,
+    ) -> Result<(), Thrown> {
+        let runs_code = |vm: &Self, v: Value| {
+            if cmp == Value::UNDEFINED {
+                vm.is_object_value(v)
+            } else {
+                v.is_heap()
+            }
+        };
+        if !items.iter().any(|&v| runs_code(self, v)) {
+            return self.sort_values(items, cmp);
+        }
+        self.with_host_roots(&[receiver, cmp], |vm| {
+            vm.held_list(items.clone());
+            vm.sort_values(items, cmp)
+        })
+    }
+
+    /// SortIndexedProperties over the gathered values. The callers have
     /// validated the comparator. Undefined sorts last without a comparison.
     fn sort_values(&mut self, items: &mut Vec<Value>, cmp: Value) -> Result<(), Thrown> {
         let len = items.len();

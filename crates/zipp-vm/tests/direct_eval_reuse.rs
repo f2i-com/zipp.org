@@ -94,6 +94,37 @@ log("templates", t1 === t2, t1[0], t2.raw[1]);
 function siteA(z) { return eval("z + 1"); }
 function siteB(z) { var w = 100; return eval("z + 1") + eval("w"); }
 log("sites", siteA(1), siteB(1), siteA(10), siteB(10));
+
+// A program that declares, run again by the activation that ran it and by
+// others: each activation has its own binding, an initialiser may be skipped,
+// a closure keeps its activation's, and a deleted one is declared again.
+function own(n) { eval("var ow; if (n) ow = n; var other = [ow]"); return ow + "/" + other[0] + "/" + typeof ow; }
+log("own", own(1), own(0), own(2), typeof ow);
+function twice() { var r = []; for (var k = 0; k < 3; k++) { eval("var tw; if (k === 0) tw = 1; r.push(tw); tw = (tw || 0) + 1"); } r.push(tw); return r.join(","); }
+log("twice", twice(), twice());
+function fnDecl(v) { eval("function made() { return v; } var x1 = made"); return x1; }
+var m1 = fnDecl(1), m2 = fnDecl(2);
+log("function declarations", m1(), m2(), m1 === m2);
+function again() { var r = []; for (var k = 0; k < 3; k++) { eval("var gone = k; r.push(gone)"); r.push(delete gone, typeof gone); } return r.join(","); }
+log("deleted", again(), again());
+function overParam(a) { eval("var a = a + 1; function b() { return a; }"); return [a, b(), arguments[0]].join(","); }
+log("parameter", overParam(1), overParam(5));
+function clash(on) { let c = 1; try { eval("var c = 2"); return "declared"; } catch (e) { return e.constructor.name + c; } }
+log("clash", clash(), clash());
+function nested(d) { return eval("var ne = d; d > 0 ? nested(d - 1) + ne : 'end' + ne"); }
+log("nested", nested(4), nested(2));
+function stops(n) { try { eval("var st = n; if (n % 2) throw new RangeError('odd' + st); st = 'even'"); } catch (e) { return e.message; } return st; }
+log("stops", stops(1), stops(2), stops(3));
+function* steps() { for (var k = 0; k < 2; k++) { eval("var sp = (typeof sp === 'undefined' ? 0 : sp) + 1"); yield sp; } }
+log("generator", Array.from(steps()).join(), Array.from(steps()).join());
+
+// Indirect eval declares on the global object each time.
+var indirect = eval;
+for (var k = 0; k < 3; k++) { indirect("var ind" + "; ind = (ind || 0) + 1; function indf() { return ind; }"); row.push(indf()); delete globalThis.indf; }
+log("indirect", row.join(), ind, delete globalThis.ind, typeof ind, typeof indf);
+indirect("var ind; ind = (ind || 0) + 1; function indf() { return ind; }");
+log("indirect again", ind, indf());
+log("completion", [1, 2, 3].map(function (n) { return indirect("var cv; if (typeof cv === 'undefined') cv = 0; cv += 1; cv * 10"); }).join());
 console.log(out.join("\n"));
 "##;
 

@@ -2024,6 +2024,44 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Reserve a root slot holding `value`, for a temporary a native loop
+    /// replaces at every step (`self.host_result_roots[slot] = next`). The
+    /// enclosing [`Vm::with_host_roots`] scope releases it.
+    #[inline]
+    pub(crate) fn host_root_slot(&mut self, value: Value) -> usize {
+        self.host_result_roots.push(value);
+        self.host_result_roots.len() - 1
+    }
+
+    /// A list a native accumulates guest Values in while user code runs: an
+    /// Array no program can see, rooted by the enclosing
+    /// [`Vm::with_host_roots`] scope. Unlike one root slot per Value it costs
+    /// a nursery collection nothing once it is old, and unlike the GC lock it
+    /// lets everything else the callbacks drop be collected.
+    pub(crate) fn held_list(&mut self, items: Vec<Value>) -> u32 {
+        let list = self.heap.alloc(HeapObj::Array(items));
+        self.host_result_roots.push(Value::heap(list));
+        list
+    }
+
+    /// Append to a [`Vm::held_list`].
+    #[inline]
+    pub(crate) fn held_push(&mut self, list: u32, value: Value) {
+        if let HeapObj::Array(items) = self.heap.get_mut(list) {
+            items.push(value);
+        }
+        self.heap.write_barrier_val(list, value);
+    }
+
+    /// The Values of a [`Vm::held_list`], which is left empty. They are
+    /// unrooted from here on.
+    pub(crate) fn held_take(&mut self, list: u32) -> Vec<Value> {
+        match self.heap.get_mut(list) {
+            HeapObj::Array(items) => std::mem::take(items),
+            _ => Vec::new(),
+        }
+    }
+
     /// Host-created arguments are Rust locals until the target's frame is
     /// pushed. An exotic callee can run an allocating getter before then, so
     /// root both the callee and its arguments across the entire invocation.
@@ -2124,8 +2162,9 @@ impl<'p> Vm<'p> {
     /// rich-value counterpart of the JSON projection the WASM
     /// `evalInContext` performs, with the same cycle, depth, opaque and
     /// budget rules as a slot read. Microtasks are drained afterwards, as
-    /// [`Self::host_call_slot`] drains them. Each call compiles and retains a
-    /// program; it is for one-off queries, never a per-frame path. `origin`
+    /// [`Self::host_call_slot`] drains them. Every new source compiles and
+    /// retains a program, as does each call with a long one or an `origin`;
+    /// it is for one-off queries, never a per-frame path. `origin`
     /// places an expression the host wrapped (`eval_wrapped_in_context_rich`).
     pub(crate) fn host_eval_rich(
         &mut self,

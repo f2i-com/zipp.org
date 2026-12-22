@@ -133,6 +133,7 @@ impl<'p> Vm<'p> {
         // module that does keeps its scope by name, and an eval program that
         // does passes the scope it was given on to its functions.
         let link_scope = std::mem::take(&mut self.eval_link_scope).filter(|_| !module);
+        let cache_entry = self.eval_cache_entry.take().filter(|_| !module);
         let func_count = eval_prog.functions.len() as u32;
         let cjs_module = std::mem::take(&mut self.eval_cjs_module);
         // Runtime base ids: eval functions and classes are appended past the
@@ -453,11 +454,73 @@ impl<'p> Vm<'p> {
             let end = self.funcs.len() as u32;
             self.push_module_func_range(base_func, end, u32::MAX);
         }
+        let live = |slots: &[u32]| slots.iter().map(|&s| gmap[s as usize]).collect::<Vec<u32>>();
+        let decls = crate::vm::EvalDecls {
+            vars: live(&eval_prog.hoisted_globals),
+            lexicals: live(&eval_prog.lexical_globals),
+            consts: live(&eval_prog.const_globals),
+            names: eval_prog.eval_dynamic_names.clone(),
+            start: base_func as usize - self.main_func_count,
+            count: self.eval_funcs.len(),
+        };
+        self.declare_eval(&decls, var_env_global, script_gdi, eval_scope_idx)?;
+        if module && holds_eval {
+            let id = self.module_scopes.len() as u32;
+            self.module_scopes.push(module_scope());
+            self.module_scope_ranges.push((base_func, base_func + func_count, id));
+        } else if let (Some(id), true) = (link_scope, holds_eval) {
+            self.module_scope_ranges.push((base_func, base_func + func_count, id));
+        }
+        if let Some(mut entry) = cache_entry {
+            entry.base_func = base_func;
+            entry.decls = (!decls.is_empty(&self.eval_funcs)).then(|| std::sync::Arc::new(decls));
+            self.push_direct_eval_entry(*entry);
+        }
+        Ok((gmap, base_func, candidates))
+    }
+
+    /// Remember an installed eval program (`direct_eval_cache`).
+    fn push_direct_eval_entry(&mut self, mut entry: crate::vm::DirectEvalEntry) {
+        let hash = entry.key().hash();
+        let idx = self.direct_eval_entries.len() as u32;
+        entry.next = self.direct_eval_cache.insert(hash, idx).unwrap_or(u32::MAX);
+        self.direct_eval_entries.push(entry);
+    }
+
+    /// The program an earlier eval with `key` installed: its base function and
+    /// what it declares. With none, the `do_eval` that follows remembers its
+    /// own, if `cacheable_eval_program` allows it.
+    pub(crate) fn cached_direct_eval(
+        &mut self,
+        key: &crate::vm::DirectEvalKey,
+    ) -> Option<(u32, Option<std::sync::Arc<crate::vm::EvalDecls>>)> {
+        let mut cur = self.direct_eval_cache.get(&key.hash()).copied().unwrap_or(u32::MAX);
+        while let Some(e) = self.direct_eval_entries.get(cur as usize) {
+            if e.key() == *key {
+                return Some((e.base_func, e.decls.clone()));
+            }
+            cur = e.next;
+        }
+        self.direct_eval_want = (self.direct_eval_entries.len()
+            < crate::vm::DIRECT_EVAL_CACHE_MAX_ENTRIES)
+            .then(|| Box::new(crate::vm::DirectEvalEntry::new(key)));
+        None
+    }
+
+    /// EvalDeclarationInstantiation (or a script's, GlobalDeclaration-
+    /// Instantiation) for an installed program: once when it is installed,
+    /// and again for every later run of the same installation.
+    pub(crate) fn declare_eval(
+        &mut self,
+        decls: &crate::vm::EvalDecls,
+        var_env_global: bool,
+        script_gdi: bool,
+        eval_scope_idx: Option<u32>,
+    ) -> Result<(), Thrown> {
+        let (start, count) = (decls.start, decls.count);
         // EvalDeclarationInstantiation step 5.a: a sloppy eval may not
         // var/function-declare a name that is a GLOBAL lexical (let/const) —
         // SyntaxError BEFORE any binding is created.
-        let count = self.eval_funcs.len();
-        let start = (base_func as usize) - self.main_func_count;
         if var_env_global {
             // SCRIPT GDI steps 3-4: every lexically-declared name of THIS
             // script must collide with NEITHER an existing var/function
@@ -465,8 +528,7 @@ impl<'p> Vm<'p> {
             // global-object property — SyntaxError BEFORE any binding
             // (including this script's own vars) is created.
             if script_gdi {
-                for &slot in &eval_prog.lexical_globals {
-                    let rs = gmap[slot as usize];
+                for &rs in &decls.lexicals {
                     let name = self.global_slot_name(rs).unwrap_or_default();
                     let has_var = self.program.hoisted_globals.contains(&rs)
                         || self.program.decl_globals.contains(&rs)
@@ -485,8 +547,7 @@ impl<'p> Vm<'p> {
                 }
             }
             let mut lex_clash: Option<String> = None;
-            for &slot in &eval_prog.hoisted_globals {
-                let rs = gmap[slot as usize];
+            for &rs in &decls.vars {
                 if self.program.lexical_globals.contains(&rs)
                     || self.eval_lexical_globals.contains(&rs)
                 {
@@ -515,8 +576,7 @@ impl<'p> Vm<'p> {
             let global_extensible = self.global_this == 0
                 || matches!(self.heap.get(self.global_this), HeapObj::Object(m) if m.extensible);
             if !global_extensible {
-                for &slot in &eval_prog.hoisted_globals {
-                    let rs = gmap[slot as usize];
+                for &rs in &decls.vars {
                     if self.globals[rs as usize].bits() != Value::UNINITIALIZED.bits() {
                         continue;
                     }
@@ -592,8 +652,7 @@ impl<'p> Vm<'p> {
         // lexical invisibility to global-object property reflection.
         if script_gdi && var_env_global {
             let mut route_changed = false;
-            for &slot in &eval_prog.lexical_globals {
-                let rs = gmap[slot as usize];
+            for &rs in &decls.lexicals {
                 // A configurable global-object PROPERTY may live in this slot
                 // (an eval `var` or function, an implicit or published global):
                 // the collision checks above let a script declare a lexical of
@@ -629,11 +688,11 @@ impl<'p> Vm<'p> {
                 }
                 route_changed |= self.eval_lexical_globals.insert(rs);
             }
-            for &slot in &eval_prog.const_globals {
-                route_changed |= self.eval_const_globals.insert(gmap[slot as usize]);
+            for &rs in &decls.consts {
+                route_changed |= self.eval_const_globals.insert(rs);
             }
-            for &slot in &eval_prog.hoisted_globals {
-                self.eval_var_globals.insert(gmap[slot as usize]);
+            for &rs in &decls.vars {
+                self.eval_var_globals.insert(rs);
             }
             for local in start..count {
                 if let Some(slot) = self.eval_funcs[local].name_global {
@@ -669,15 +728,14 @@ impl<'p> Vm<'p> {
         // FUNCTION-context dynamic names: CreateMutableBinding(undefined) in
         // the caller's EvalScope (functions get their values in step 6).
         if let Some(sc) = eval_scope_idx {
-            let names: Vec<String> = eval_prog.eval_dynamic_names.clone();
             if let HeapObj::EvalScope(m) = self.heap.get_mut(sc) {
-                for n in names {
-                    m.entry(n).or_insert(Value::UNDEFINED);
+                for n in &decls.names {
+                    m.entry(n.clone()).or_insert(Value::UNDEFINED);
                 }
             }
         }
-        for &slot in &eval_prog.hoisted_globals {
-            let rs = gmap[slot as usize] as usize;
+        for &rs in &decls.vars {
+            let rs = rs as usize;
             if self.globals[rs].bits() == Value::UNINITIALIZED.bits() {
                 let mut own_backed = false;
                 // A prelude keeps its bindings in SLOTS (see `eval_prelude_mode`):
@@ -750,7 +808,7 @@ impl<'p> Vm<'p> {
                 // stamp the scope on the value so its body resolves siblings.
                 if let Some(sc) = eval_scope_idx {
                     if let Some(name) = self.global_slot_name(slot as u32) {
-                        if eval_prog.eval_dynamic_names.iter().any(|n| *n == name) {
+                        if decls.names.contains(&name) {
                             self.heap.clear_leaf(v.heap_index());
                             self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, v.heap_index(), sc);
                             // Nursery barrier: a fresh (young) function bound
@@ -820,14 +878,7 @@ impl<'p> Vm<'p> {
                 self.bump_global_gen(slot);
             }
         }
-        if module && holds_eval {
-            let id = self.module_scopes.len() as u32;
-            self.module_scopes.push(module_scope());
-            self.module_scope_ranges.push((base_func, base_func + func_count, id));
-        } else if let (Some(id), true) = (link_scope, holds_eval) {
-            self.module_scope_ranges.push((base_func, base_func + func_count, id));
-        }
-        Ok((gmap, base_func, candidates))
+        Ok(())
     }
 
     /// Phase 6: run a prepared eval/module top-level function (`base_func`) to

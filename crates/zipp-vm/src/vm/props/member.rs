@@ -124,17 +124,6 @@ fn regexp_intrinsic_accessor(key: &str) -> Option<u16> {
     })
 }
 
-/// Where `Get(re, key)` lands for one of those ten names when the instance has
-/// no own override.
-enum RegExpAccessor {
-    /// The chain still holds the intrinsic getter — answer from the slots.
-    Intrinsic,
-    /// Something shadows it (a subclass getter, a redefined prototype slot).
-    Override(Value, PropAttr),
-    /// No such property anywhere on the chain — Get is `undefined`.
-    Absent,
-}
-
 /// Where a class INSTANCE's own-miss lookup of `key` lands on its class
 /// chain's member tables (`Vm::class_member_lookup`).
 #[derive(Clone, Copy)]
@@ -208,7 +197,9 @@ impl<'p> Vm<'p> {
     /// accessor names, reporting whether the intrinsic getter is still what a
     /// spec `Get` would reach. The common instance sits directly on
     /// %RegExp.prototype% with the slot untouched, so this is one map lookup.
-    fn regexp_accessor_source(&self, obj_idx: u32, key: &str, getter_id: u16) -> RegExpAccessor {
+    /// `false` (shadowed, deleted, or past a prototype that is not an ordinary
+    /// object) leaves the answer to the full walk.
+    fn regexp_accessor_is_intrinsic(&self, obj_idx: u32, key: &str, getter_id: u16) -> bool {
         let mut p = self
             .proto_of
             .get(&obj_idx)
@@ -223,23 +214,18 @@ impl<'p> Vm<'p> {
                 break;
             }
             let pi = p.heap_index();
-            let entry = match self.heap.get(pi) {
-                HeapObj::Object(m) => m.pos(key).map(|i| (m.val_at(i), m.attr_at(i))),
-                _ => None,
+            let HeapObj::Object(m) = self.heap.get(pi) else {
+                return false;
             };
-            if let Some((raw, attr)) = entry {
-                let intrinsic = raw.is_heap()
+            if let Some(i) = m.pos(key) {
+                let raw = m.val_at(i);
+                return raw.is_heap()
                     && matches!(self.heap.get(raw.heap_index()),
                         HeapObj::Native(id) if *id == getter_id);
-                return if intrinsic {
-                    RegExpAccessor::Intrinsic
-                } else {
-                    RegExpAccessor::Override(raw, attr)
-                };
             }
             p = self.proto_of.get_copied(pi).unwrap_or(Value::NULL);
         }
-        RegExpAccessor::Absent
+        false
     }
 
     /// `key` along the chain of ordinary prototype objects that starts AT
@@ -460,10 +446,12 @@ impl<'p> Vm<'p> {
             // (`a.push` read as undefined, test262
             // Array/prototype/copyWithin/coerced-values-start-change-start), a
             // CLASS's statics and a function's own properties skipped
-            // (`Reflect.setPrototypeOf(fn, C); fn.s`). Hand the rest of the chain
-            // to the general member path, which knows each kind's storage and
-            // keeps the original receiver.
-            if !matches!(self.heap.get(cur), HeapObj::Object(_)) {
+            // (`Reflect.setPrototypeOf(fn, C); fn.s`), and a CLASS INSTANCE's or
+            // a built-in constructor's prototype, which `proto_of` need not
+            // record, too (`Object.setPrototypeOf([], new A()).m`). Hand the
+            // rest of the chain to the general member path, which knows each
+            // kind's storage and keeps the original receiver.
+            if !matches!(self.heap.get(cur), HeapObj::Object(m) if m.class.is_none() && !m.is_ctor) {
                 return self.with_native_recursion_guard(|vm| {
                     vm.get_member(Value::heap(cur), key, receiver)
                 });
@@ -481,7 +469,9 @@ impl<'p> Vm<'p> {
             }
             match self.proto_of.get_copied(cur) {
                 Some(p) if p.is_heap() => cur = p.heap_index(),
-                _ => break,
+                // An explicit null link ends the chain.
+                Some(_) => return Ok(Value::UNDEFINED),
+                None => break,
             }
         }
         if self.obj_proto != 0 && proto != self.obj_proto {
@@ -524,7 +514,8 @@ impl<'p> Vm<'p> {
                 {
                     cur = self.arr_proto
                 }
-                _ => break,
+                Some(_) => return Value::UNDEFINED,
+                None => break,
             }
         }
         // Type prototypes that don't explicitly record `proto_of` -> Object.prototype
@@ -1214,6 +1205,8 @@ impl<'p> Vm<'p> {
             cur = match self.proto_of.get_copied(cur) {
                 Some(p) if p.is_heap() => p.heap_index(),
                 Some(_) => return Some(Value::UNDEFINED),
+                // (A built-in constructor inherits from Function's.)
+                None if m.is_ctor => return None,
                 None if self.obj_proto != 0 && cur != self.obj_proto => self.obj_proto,
                 None => return Some(Value::UNDEFINED),
             };
@@ -1642,21 +1635,9 @@ impl<'p> Vm<'p> {
             }
             match c.parent {
                 Some(par) if matches!(self.heap.get(par), HeapObj::Class(_)) => cur = par,
-                // A built-in or plain-function parent: its prototype object.
-                Some(par) => {
-                    if let Some(&v) = self.fn_proto_override.get(&par) {
-                        return if v.is_heap() { v } else { Value::NULL };
-                    }
-                    if let Some(&p) = self.prototypes.get(&par) {
-                        return Value::heap(p);
-                    }
-                    if let HeapObj::Object(m) = self.heap.get(par) {
-                        if let Some(p) = m.get("prototype").filter(|_| m.is_ctor) {
-                            return p;
-                        }
-                    }
-                    break;
-                }
+                // A built-in or plain-function parent: the prototype object it
+                // had when this class was defined.
+                Some(_) => return c.proto_parent,
                 None => break,
             }
         }
@@ -2287,35 +2268,22 @@ impl<'p> Vm<'p> {
             // `delete RegExp.prototype.flags` (it must be `undefined` — that is
             // what turns `"a".split(/a/)` into the spec's SyntaxError).
             if let Some(getter_id) = regexp_intrinsic_accessor(key) {
-                match self.regexp_accessor_source(obj.heap_index(), key, getter_id) {
-                    RegExpAccessor::Absent => return Ok(Value::UNDEFINED),
-                    RegExpAccessor::Override(raw, attr) => {
-                        return if attr.accessor {
-                            if raw == Value::UNDEFINED {
-                                Ok(Value::UNDEFINED)
-                            } else {
-                                self.call_value(raw, receiver, &[])
-                            }
-                        } else {
-                            Ok(raw)
-                        };
-                    }
-                    // Intrinsic: the slot-backed answers below are what the
-                    // getter computes FOR THIS RegExp — valid only when it is
-                    // the receiver. A Proxy over it, an object inheriting from
-                    // it, or a foreign Reflect.get receiver has no
-                    // [[OriginalFlags]]/[[OriginalSource]]: run the intrinsic
-                    // getter against that receiver (it throws, or answers for
-                    // %RegExp.prototype% itself).
-                    RegExpAccessor::Intrinsic if receiver != obj => {
-                        let eff = self
-                            .proto_of
-                            .get(&obj.heap_index())
-                            .and_then(|p| p.is_heap().then(|| p.heap_index()))
-                            .unwrap_or(self.regexp_proto);
-                        return self.proto_member_get(eff, key, receiver);
-                    }
-                    RegExpAccessor::Intrinsic => {}
+                // Intrinsic: the slot-backed answers below are what the
+                // getter computes FOR THIS RegExp — valid only when it is
+                // the receiver. A Proxy over it, an object inheriting from
+                // it, or a foreign Reflect.get receiver has no
+                // [[OriginalFlags]]/[[OriginalSource]]: run the intrinsic
+                // getter against that receiver (it throws, or answers for
+                // %RegExp.prototype% itself).
+                if receiver != obj
+                    || !self.regexp_accessor_is_intrinsic(obj.heap_index(), key, getter_id)
+                {
+                    let eff = match self.proto_of.get(&obj.heap_index()) {
+                        None => self.regexp_proto,
+                        Some(p) if p.is_heap() => p.heap_index(),
+                        Some(_) => return Ok(Value::UNDEFINED), // explicit null prototype
+                    };
+                    return self.proto_member_get(eff, key, receiver);
                 }
             }
             // `get RegExp.prototype.flags` (intrinsic): build the string by
@@ -2553,16 +2521,15 @@ impl<'p> Vm<'p> {
                 // the TA instance as receiver (SpeciesConstructor's this.constructor).
                 // Consult the instance's REAL [[Prototype]] (a custom proto from
                 // Reflect.construct's newTarget / Object.setPrototypeOf), falling
-                // back to the intrinsic %TypedArray.prototype% when unset.
+                // back to the intrinsic %TypedArray.prototype% when unset; a null
+                // one inherits nothing.
                 _ => {
-                    let proto = self
-                        .proto_of
-                        .get(&obj.heap_index())
-                        .copied()
-                        .filter(|p| p.is_heap())
-                        .map(|p| p.heap_index())
-                        .unwrap_or(self.ta_protos[kind as usize]);
-                    return self.proto_member_get(proto, key, obj);
+                    let proto = match self.proto_of.get_copied(obj.heap_index()) {
+                        Some(p) if p.is_heap() => p.heap_index(),
+                        Some(_) => return Ok(Value::UNDEFINED),
+                        None => self.ta_protos[kind as usize],
+                    };
+                    return self.proto_member_get(proto, key, receiver);
                 }
             });
         }
@@ -2634,8 +2601,8 @@ impl<'p> Vm<'p> {
                     };
                     // Accessor-aware (mirrors the TypedArray arm): an inherited
                     // getter like Object.prototype.__proto__ is INVOKED with the
-                    // buffer as receiver, not returned as a raw function value.
-                    return self.proto_member_get(proto, key, obj);
+                    // receiver, not returned as a raw function value.
+                    return self.proto_member_get(proto, key, receiver);
                 }
             });
         }
@@ -2682,13 +2649,11 @@ impl<'p> Vm<'p> {
                 "byteOffset" => Value::num(byte_offset as f64),
                 "buffer" => Value::heap(buffer),
                 _ => {
-                    let proto = self
-                        .proto_of
-                        .get(&obj.heap_index())
-                        .copied()
-                        .filter(|p| p.is_heap())
-                        .map(|p| p.heap_index())
-                        .unwrap_or(self.dataview_proto);
+                    let proto = match self.proto_of.get_copied(obj.heap_index()) {
+                        Some(p) if p.is_heap() => p.heap_index(),
+                        Some(_) => return Ok(Value::UNDEFINED),
+                        None => self.dataview_proto,
+                    };
                     // The pristine interpreter leaf deliberately declines on
                     // accessor mutation. Preserve OrdinaryGet semantics here:
                     // invoke the inherited getter with the original receiver,
@@ -2911,7 +2876,8 @@ impl<'p> Vm<'p> {
             // the service prototype); otherwise start at the service prototype.
             let start = match self.proto_of.get_copied(obj.heap_index()) {
                 Some(p) if p.is_heap() => p.heap_index(),
-                _ => proto,
+                Some(_) => return Ok(Value::UNDEFINED),
+                None => proto,
             };
             return self.proto_member_get(start, key, receiver);
         }
@@ -2980,20 +2946,21 @@ impl<'p> Vm<'p> {
                             Ok(Value::UNDEFINED)
                         }
                     }
-                } else if key == "raw" {
+                } else if let Some(raw) = (key == "raw")
+                    .then(|| self.template_raws.get(&obj.heap_index()).copied())
+                    .flatten()
+                {
                     // A tagged-template strings array's `.raw` (side table).
-                    Ok(self
-                        .template_raws
-                        .get(&obj.heap_index())
-                        .copied()
-                        .unwrap_or(Value::UNDEFINED))
+                    Ok(raw)
                 } else {
                     // A method as a VALUE (`arr.map`, `arr.slice`, …) → Array.prototype,
                     // or the subclass prototype for a `class extends Array` instance.
                     // Accessor-AWARE: a defineProperty'd getter on Array.prototype
                     // is invoked with the array as receiver (15.2.3.6-4-579).
-                    let eff = self.array_eff_proto(obj.heap_index());
-                    self.proto_member_get(eff, key, receiver)
+                    match self.array_eff_proto(obj.heap_index()) {
+                        0 => Ok(Value::UNDEFINED),
+                        eff => self.proto_member_get(eff, key, receiver),
+                    }
                 }
             }
             HeapObj::Str(s) => {
@@ -3203,7 +3170,7 @@ impl<'p> Vm<'p> {
                     Some(_) => return Ok(Value::UNDEFINED), // null proto: no chain
                     None => self.gen_proto,
                 };
-                self.proto_chain_get(p, key, obj)
+                self.proto_member_get(p, key, receiver)
             }
             HeapObj::AsyncGenerator(_) => {
                 let p = match self.proto_of.get_copied(obj.heap_index()) {
@@ -3211,7 +3178,7 @@ impl<'p> Vm<'p> {
                     Some(_) => return Ok(Value::UNDEFINED),
                     None => self.asyncgen_proto,
                 };
-                self.proto_chain_get(p, key, obj)
+                self.proto_member_get(p, key, receiver)
             }
             // A boxed primitive: `length` (String box) reads the wrapped string;
             // everything else resolves through the wrapped type's prototype.

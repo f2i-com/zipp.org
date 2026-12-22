@@ -357,10 +357,8 @@ impl<'p> Vm<'p> {
                     // proto resolution.
                     let proto = if let Some(p) = self.proto_of.get_copied(idx) {
                         p.is_heap().then_some(p)
-                    } else if self.obj_proto != 0 && idx != self.obj_proto {
-                        Some(Value::heap(self.obj_proto))
                     } else {
-                        None
+                        self.default_object_proto(idx, map.is_ctor)
                     };
                     match proto {
                         Some(p) => {
@@ -496,9 +494,11 @@ impl<'p> Vm<'p> {
                         None => return false,
                     }
                 }
-                // Static members (data + `static get`/`set` accessors) are own
-                // properties of the class value and are inherited up the chain.
-                HeapObj::Class(_) => {
+                // A class value: its own statics (data + `static get`/`set`),
+                // `name`, `length` and `prototype`, then its live [[Prototype]] —
+                // the parent class or function, else %Function.prototype%. A
+                // private static is found by its class chain alone.
+                HeapObj::Class(c) => {
                     let kbuf;
                     let k: &str = if crate::vm::zero_alloc_intrinsic_has_enabled() {
                         match flat_k {
@@ -509,9 +509,21 @@ impl<'p> Vm<'p> {
                         kbuf = self.key_of(key);
                         &kbuf
                     };
-                    // A class always owns `prototype`.
-                    if k == "prototype" && self.callable_has_prototype(obj) {
-                        return true;
+                    if !is_private_key(k) {
+                        if self.has_own_property(obj, k) {
+                            return true;
+                        }
+                        let proto = match (self.proto_of.get_copied(idx), c.parent) {
+                            (Some(p), _) => p,
+                            (None, Some(p)) => Value::heap(p),
+                            (None, None) if self.fn_proto != 0 => Value::heap(self.fn_proto),
+                            (None, None) => Value::NULL,
+                        };
+                        if !proto.is_heap() {
+                            return false;
+                        }
+                        obj = proto;
+                        continue 'prototype_chain;
                     }
                     let mut cur = Some(idx);
                     while let Some(cidx) = cur {
@@ -577,9 +589,13 @@ impl<'p> Vm<'p> {
                     {
                         return true;
                     }
-                    // A function's synthesized `prototype` own property (ordinary
-                    // functions + generators; not arrows/methods/async/bound/native).
-                    if k == "prototype" && self.callable_has_prototype(obj) {
+                    // A function's synthesized own properties: `prototype` (ordinary
+                    // functions + generators; not arrows/methods/async/bound/native),
+                    // `name` and `length`, a legacy sloppy one's `caller`.
+                    if (k == "prototype" && self.callable_has_prototype(obj))
+                        || self.callable_has_intrinsic(obj, k)
+                        || self.fn_has_legacy_caller_prop(idx, k)
+                    {
                         return true;
                     }
                     // A boxed String wrapper exposes the wrapped string's chars +
@@ -620,9 +636,11 @@ impl<'p> Vm<'p> {
                         p.is_heap().then_some(p)
                     } else {
                         let bp = match self.heap.get(idx) {
-                            HeapObj::Func(_)
-                            | HeapObj::Closure { .. }
-                            | HeapObj::Bound { .. }
+                            HeapObj::Func(_) | HeapObj::Closure { .. } => {
+                                self.callable_dynfn_proto(idx).unwrap_or(self.fn_proto)
+                            }
+                            HeapObj::Bound { .. }
+                            | HeapObj::Wrapped { .. }
                             | HeapObj::Native(_)
                             | HeapObj::NativeClosure { .. }
                             | HeapObj::BoundResolver { .. }
@@ -2151,6 +2169,8 @@ impl<'p> Vm<'p> {
                         PlainHas::Absent
                     });
                 }
+                // A built-in constructor's chain runs through functions.
+                None if m.is_ctor => return None,
                 None if self.obj_proto != 0 && cur != self.obj_proto => self.obj_proto,
                 None => {
                     return Some(if saw_class {
@@ -2532,10 +2552,9 @@ impl<'p> Vm<'p> {
                 next.is_heap().then_some(next)
             } else if let Some(p) = self.proto_of.get_copied(idx) {
                 p.is_heap().then_some(p)
-            } else if self.obj_proto != 0 && idx != self.obj_proto {
-                Some(Value::heap(self.obj_proto))
             } else {
-                None
+                let is_ctor = matches!(self.heap.get(idx), HeapObj::Object(m) if m.is_ctor);
+                self.default_object_proto(idx, is_ctor)
             };
             return match proto {
                 Some(p) => self.with_native_recursion_guard(|vm| vm.has_property_dyn(p, key)),
@@ -2656,9 +2675,34 @@ impl<'p> Vm<'p> {
                 None => Ok(false),
             };
         }
-        // Other heap kinds (Array / Str / …) carry no Proxy in their
-        // built-in prototype chain, so the exact immutable walk suffices.
+        // Another kind of object (a class, a function, a Map, …) carries no
+        // Proxy in its built-in prototype chain, but one it was given can.
+        let given = self.proto_of.get_copied(idx).or(match self.heap.get(idx) {
+            HeapObj::Class(c) => c.parent.map(Value::heap),
+            _ => None,
+        });
+        if let Some(p) = given {
+            let k = self.key_of(key);
+            if self.has_own_property(obj, &k) {
+                return Ok(true);
+            }
+            return match p.is_heap() {
+                true => self.with_native_recursion_guard(|vm| vm.has_property_dyn(p, key)),
+                false => Ok(false),
+            };
+        }
+        // Otherwise the exact immutable walk suffices.
         Ok(self.has_property(obj, key))
+    }
+
+    /// The [[Prototype]] of the object `idx` that has none recorded and is no
+    /// class instance: %Function.prototype% for a built-in constructor (a
+    /// callable object, `is_ctor`), else %Object.prototype%, whose own is null.
+    fn default_object_proto(&self, idx: u32, is_ctor: bool) -> Option<Value> {
+        if is_ctor && self.fn_proto != 0 && idx != self.fn_proto {
+            return Some(Value::heap(self.fn_proto));
+        }
+        (self.obj_proto != 0 && idx != self.obj_proto).then(|| Value::heap(self.obj_proto))
     }
 
     /// READ-ONLY, infallible `in` for the JIT region helper (`jit_has_property`).
@@ -2815,13 +2859,15 @@ impl<'p> Vm<'p> {
                 }
             } else {
                 match self.heap.get(cur) {
-                    HeapObj::Object(_) => {
-                        if self.obj_proto != 0 && cur != self.obj_proto {
-                            self.obj_proto
-                        } else {
-                            0
-                        }
-                    }
+                    HeapObj::Object(m) => match m.class {
+                        // Another walk's link: the class's prototype object.
+                        Some(class) => match self.class_instance_live_proto(cur, class) {
+                            p if p.is_heap() => p.heap_index(),
+                            _ => 0,
+                        },
+                        None => self.default_object_proto(cur, m.is_ctor).map_or(0, |p| p.heap_index()),
+                    },
+                    HeapObj::Class(c) => c.parent.unwrap_or(self.fn_proto),
                     HeapObj::Array(_) | HeapObj::Cons { .. } => self.arr_proto,
                     HeapObj::TypedArray { .. } => 0, // no intrinsic in proto_of → end
                     HeapObj::Func(_)
@@ -3207,15 +3253,17 @@ impl<'p> Vm<'p> {
 
     /// Allocate a fresh unique `Symbol` with description `desc` (a string Value or
     /// UNDEFINED) and a unique internal prop_key (`@@sym:N`). Recorded in
-    /// `symbol_keys` so the symbol can be reflected from an own property key.
+    /// `symbol_keys` so the symbol can be reflected from an own property key;
+    /// the collector drops the entry with a symbol that never was one.
     pub(crate) fn make_symbol(&mut self, desc: Value) -> Value {
         self.symbol_counter += 1;
         let prop_key = format!("@@sym:{}", self.symbol_counter);
         let v = Value::heap(self.heap.alloc(HeapObj::Symbol {
             desc,
-            prop_key: prop_key.clone(),
+            prop_key: crate::heap::SymbolKey::new(prop_key.clone()),
         }));
         self.symbol_keys.insert(prop_key, v);
+        self.symbols_fresh.push(v.heap_index());
         v
     }
 
@@ -3224,9 +3272,10 @@ impl<'p> Vm<'p> {
     pub(crate) fn make_named_symbol(&mut self, desc: Value, prop_key: &str) -> Value {
         let v = Value::heap(self.heap.alloc(HeapObj::Symbol {
             desc,
-            prop_key: prop_key.to_string(),
+            prop_key: crate::heap::SymbolKey::named(prop_key),
         }));
         self.symbol_keys.insert(prop_key.to_string(), v);
+        self.symbols_fresh.push(v.heap_index());
         v
     }
 
@@ -3235,7 +3284,7 @@ impl<'p> Vm<'p> {
     pub(crate) fn key_of(&self, key: Value) -> String {
         if key.is_heap() {
             if let HeapObj::Symbol { prop_key, .. } = self.heap.get(key.heap_index()) {
-                return prop_key.clone();
+                return prop_key.to_string();
             }
         }
         // A string spelled like a symbol key ("@@…") is escaped out of that
@@ -3257,7 +3306,7 @@ impl<'p> Vm<'p> {
         let prim = self.to_primitive_string(key)?;
         if prim.is_heap() {
             if let HeapObj::Symbol { prop_key, .. } = self.heap.get(prim.heap_index()) {
-                return Ok(prop_key.clone());
+                return Ok(prop_key.to_string());
             }
         }
         self.to_js_string(prim).map(escape_guest_key)

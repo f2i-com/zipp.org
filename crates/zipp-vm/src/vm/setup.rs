@@ -71,9 +71,9 @@ impl<'p> Vm<'p> {
         // through the chain). Member resolution uses the class `extends` chain's
         // tables only while they still describe these objects
         // (`ClassData::proto_dirty`), and this chain otherwise.
-        let parent: Option<u32> = match self.heap.get(idx) {
-            HeapObj::Class(c) => c.parent,
-            _ => None,
+        let proto_parent = match self.heap.get(idx) {
+            HeapObj::Class(c) => c.proto_parent,
+            _ => Value::UNDEFINED,
         };
         // Methods and the constructor back-reference are NON-enumerable
         // (writable + configurable), matching ES `class`/function semantics that
@@ -169,12 +169,11 @@ impl<'p> Vm<'p> {
         self.prototypes_fresh.push(p);
         if is_class {
             self.class_proto_owner.insert(p, idx);
-            // A lookup on this class or a descendant may have cached an
-            // ancestor as the nearest materialized prototype. The new level
-            // can shadow it without touching any previously guarded object.
-            if parent.is_some_and(|par| matches!(self.heap.get(par), HeapObj::Class(_))) {
-                self.note_class_member_change(idx);
-            }
+            // A lookup on this class or a descendant may have cached what the
+            // chain past the unmaterialized levels answers: an ancestor as the
+            // nearest prototype object, or the key's absence. The new level can
+            // gain that key without touching any object such an entry guards.
+            self.note_class_member_change(idx);
         }
         // A function born in a $262.createRealm child gets a `.prototype` whose
         // [[Prototype]] is the CHILD's %Object.prototype% (OrdinaryFunctionCreate
@@ -234,29 +233,11 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        // Link the prototype chain to the parent's prototype (a parent class's
-        // own prototype, or a built-in parent ctor's `.prototype`).
-        if let Some(par) = parent {
-            let pp = match self.prototype_of(Value::heap(par)) {
-                Some(pp) => Some(pp),
-                // `class C extends someProxy`: ClassDefinitionEvaluation's
-                // protoParent is `Get(superclass, "prototype")`, which for a Proxy
-                // means its `get` trap (or the trap-less forward to the target).
-                // `prototype_of` only understands Func/Closure/Class/is_ctor
-                // objects, so the link was silently dropped and C.prototype chained
-                // to %Object.prototype% — instances inherited nothing from the
-                // proxied base, and `super.x` in a method resolved against the
-                // wrong object (staging/sm/class/superPropProxies.js line 23).
-                None if self.proxy_parts(par).is_some() => {
-                    self.get_prop(Value::heap(par), "prototype").ok()
-                }
-                None => None,
-            };
-            if let Some(pp) = pp {
-                if pp.is_heap() {
-                    self.proto_of.insert(p, pp);
-                }
-            }
+        // Link the prototype chain to the protoParent the class definition read
+        // off its superclass, not to what the superclass's `prototype` is now: a
+        // function's can be reassigned, and a Proxy's `get` trap ran then.
+        if proto_parent != Value::UNDEFINED {
+            self.proto_of.insert(p, proto_parent);
         }
         Some(Value::heap(p))
     }

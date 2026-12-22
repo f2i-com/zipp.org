@@ -34,11 +34,6 @@ pub(crate) enum ColdFlow {
     Done(Value),
 }
 
-/// The longest direct-eval source `Vm::direct_eval_cache` keeps, and how
-/// many sources it keeps.
-const DIRECT_EVAL_CACHE_MAX_SOURCE: usize = 1024;
-const DIRECT_EVAL_CACHE_MAX_ENTRIES: usize = 4096;
-
 impl<'p> Vm<'p> {
     /// `ObjectRest`'s value (`let {a, ...rest} = src`) over the window at
     /// `base`: the interpreter's arm, and Tier C's (`jit_cold_op_ic`).
@@ -99,7 +94,6 @@ impl<'p> Vm<'p> {
         this_v: u16,
         args: u16,
     ) -> Result<Value, Thrown> {
-        use crate::bytecode::MathFn as M;
         let av = self.get(base, args);
         let elems = self.array_snapshot(av.heap_index());
         let callee = self.get(base, callee);
@@ -108,13 +102,23 @@ impl<'p> Vm<'p> {
         if !self.static_builtin_is_intrinsic("Math", native_id, callee, this_v) {
             return self.call_value(callee, this_v, &elems);
         }
+        // An operand's `valueOf` may empty the array the operands came from.
+        if elems.iter().any(|&v| self.is_object_value(v)) {
+            return self.with_host_roots(&elems, |vm| vm.math_reduce(op, &elems));
+        }
+        self.math_reduce(op, &elems)
+    }
+
+    /// `Math.<op>` over a spread's operands.
+    fn math_reduce(&mut self, op: crate::bytecode::MathFn, elems: &[Value]) -> Result<Value, Thrown> {
+        use crate::bytecode::MathFn as M;
         // The variadic ops reduce exactly like a direct call (`eval_math_args`:
         // -0 < +0 ordering, a ±Infinity hypot argument beating NaN);
         // f64::max/min leave the sign of a zero tie unspecified.
         let r = match op {
             // `eval_math_args` is the ONE reduction: Hypot goes through
             // `hypot_scaled` there, as every other tier computes it.
-            M::Max | M::Min | M::Hypot => self.eval_math_args(op, &elems)?,
+            M::Max | M::Min | M::Hypot => self.eval_math_args(op, elems)?,
             // A non-variadic Math fn spread is unusual; apply to elem 0.
             _ => {
                 let nums: Vec<f64> = elems.iter().map(|&v| self.to_number_strict(v)).collect::<Result<_, _>>()?;
@@ -164,15 +168,18 @@ impl<'p> Vm<'p> {
         }
         let (val, done) = match self.iter_result_unwrap(res) {
             Some((val, done)) => (if self.truthy(done) { Value::UNDEFINED } else { val }, done),
-            None => {
-                let done = self.get_prop_held(res, "done")?;
-                let val = if self.truthy(done) {
+            // `done` can be a getter whose code collects, and nothing else
+            // holds the result object. `done` itself may be any object.
+            None => self.with_host_roots(&[res], |vm| {
+                let done = vm.get_prop(res, "done")?;
+                let val = if vm.truthy(done) {
                     Value::UNDEFINED
                 } else {
-                    self.get_prop(res, "value")?
+                    vm.push_host_root(done);
+                    vm.get_prop(res, "value")?
                 };
-                (val, done)
-            }
+                Ok((val, done))
+            })?,
         };
         self.set(base, value_dst, val);
         self.set(base, done_dst, done);
@@ -288,10 +295,17 @@ impl<'p> Vm<'p> {
                 return self.iter_step_result(base, res, value_dst, done_dst);
             }
         }
-        // Array/Set element, string char, or Map [k,v] at the cursor.
-        let mut cursor = array_index(self.get(base, idx)).unwrap_or(0);
-        // A Set's / Map's tombstoned (deleted) slots are skipped.
-        cursor = self.coll_cursor_past_dead(it, cursor);
+        // The next Set element or Map [k,v], deleted entries skipped.
+        if let Some(step) = self.coll_loop_step(it, self.get(base, idx)) {
+            if let Some((val, cursor)) = step {
+                self.set(base, value_dst, val);
+                self.set(base, idx, cursor);
+            }
+            self.set(base, done_dst, Value::bool(step.is_none()));
+            return Ok(());
+        }
+        // Array element or string char at the cursor.
+        let cursor = array_index(self.get(base, idx)).unwrap_or(0);
         // A STRING iterates by CODE POINT (one step per scalar; an
         // astral char is ONE step) while the cursor advances in
         // UTF-16 units (matching `.length`). Flatten a rope first
@@ -315,22 +329,18 @@ impl<'p> Vm<'p> {
             }
             return Ok(());
         }
-        // `coll`: a Map/Set step reads its entry positionally
-        // (`collection_entry_at`); everything else is an ordinary index.
-        let (len, coll) = match self.heap.get(it.heap_index()) {
+        let len = match self.heap.get(it.heap_index()) {
             // The JS length: past the dense store for a
             // virtual array (the fast path above declined it).
-            HeapObj::Array(_) => (self.js_array_len(it.heap_index()), false),
-            HeapObj::Set(items) => (items.len(), true),
-            HeapObj::Str(s) => (s.units(), false),
-            HeapObj::Cons { len, .. } => (*len, false),
-            HeapObj::Map { keys, .. } => (keys.len(), true),
+            HeapObj::Array(_) => self.js_array_len(it.heap_index()),
+            HeapObj::Str(s) => s.units(),
+            HeapObj::Cons { len, .. } => *len,
             // The LIVE length each step: a tracking view follows its
             // resizable buffer (shrink ends early, grow yields more);
             // a detached/out-of-bounds view mid-iteration throws.
             HeapObj::TypedArray { .. } => {
                 match self.ta_effective_len(it.heap_index()) {
-                    Some(n) => (n, false),
+                    Some(n) => n,
                     None => {
                         return Err(Thrown::from_static("TypeError: TypedArray iterator: the viewed buffer is detached or out of bounds"))
                     }
@@ -341,11 +351,7 @@ impl<'p> Vm<'p> {
             }
         };
         if cursor < len {
-            let val = if coll {
-                self.collection_entry_at(it, cursor)
-            } else {
-                self.get_index(it, Value::int(cursor as i32))?
-            };
+            let val = self.get_index(it, Value::int(cursor as i32))?;
             self.set(base, value_dst, val);
             self.set(base, done_dst, Value::bool(false));
             self.set(base, idx, len_value(cursor + 1));
@@ -381,15 +387,13 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// Whether nothing outside a direct eval's own site could change what it
-    /// compiles to: no realm, `$262.evalScript` or prelude compile in
-    /// progress, and no private names in the running class body.
-    fn direct_eval_cacheable_now(&self) -> bool {
+    /// Whether no realm, `$262.evalScript` or prelude compile in progress
+    /// could change what an eval compiles to.
+    pub(crate) fn eval_reuse_allowed(&self) -> bool {
         self.active_realm.is_none()
             && self.realm_global_objs.is_empty()
             && !self.eval_script_gdi
             && !self.eval_prelude_mode
-            && self.current_private_brands().is_none()
     }
 
     /// Run one cold instruction for `dispatch_body` (see the module docs).
@@ -723,6 +727,7 @@ impl<'p> Vm<'p> {
                 // object, a number, â€¦) is a TypeError per ClassDefinition-
                 // Evaluation, thrown here at class creation.
                 let mut extends_null = false;
+                let mut proto_parent = Value::UNDEFINED;
                 let parent_idx = match parent {
                     Some(p) => {
                         let pv = self.get(base, p);
@@ -746,7 +751,7 @@ impl<'p> Vm<'p> {
                             // function's absent prototype, a getter returning a
                             // primitive, a setter-only `prototype`) is a
                             // TypeError per ClassDefinitionEvaluation.
-                            let proto_parent = self.get_prop(pv, "prototype")?;
+                            proto_parent = self.get_prop(pv, "prototype")?;
                             if proto_parent != Value::NULL
                                 && !self.is_object_value(proto_parent)
                             {
@@ -936,6 +941,7 @@ impl<'p> Vm<'p> {
                     static_getters,
                     static_setters,
                     parent: parent_idx,
+                    proto_parent,
                     extends_null,
                     computed_field_keys: Vec::new(),
                     source: cd.source,
@@ -2161,7 +2167,7 @@ impl<'p> Vm<'p> {
                     } else {
                         None
                     };
-                    // A declaration-free eval this site has run before, with
+                    // An eval this site has run before, with
                     // the same caller bindings live, re-runs the program it
                     // installed then (`direct_eval_cache`). Not for a caller
                     // with a home class or object, private names or a realm
@@ -2178,9 +2184,10 @@ impl<'p> Vm<'p> {
                         && inherit.is_none()
                         && caller_home.is_none()
                         && exact.is_none()
-                        && code.len() <= DIRECT_EVAL_CACHE_MAX_SOURCE
+                        && code.len() <= crate::vm::DIRECT_EVAL_CACHE_MAX_SOURCE
                         && !code.contains('`')
-                        && self.direct_eval_cacheable_now();
+                        && self.eval_reuse_allowed()
+                        && self.current_private_brands().is_none();
                     let live_cells = if cacheable {
                         let map = &self.func(func_id as usize).eval_sites[site as usize].0;
                         (map.len() <= 64).then(|| {
@@ -2198,58 +2205,30 @@ impl<'p> Vm<'p> {
                     } else {
                         None
                     };
-                    let source_hash = {
-                        use std::hash::{Hash, Hasher};
-                        let mut h = rustc_hash::FxHasher::default();
-                        code.hash(&mut h);
-                        h.finish()
-                    };
-                    if let Some((mask, cells)) = live_cells.as_ref() {
-                        let key_hash = {
-                            use std::hash::{Hash, Hasher};
-                            let mut h = rustc_hash::FxHasher::default();
-                            (func_id, site, *mask, flags, source_hash).hash(&mut h);
-                            h.finish()
-                        };
-                        let mut hit = None;
-                        if let Some(&head) = self.direct_eval_cache.get(&key_hash) {
-                            let mut cur = head;
-                            while cur != u32::MAX {
-                                let e = &self.direct_eval_entries[cur as usize];
-                                if e.source_hash == source_hash
-                                    && e.func_id == func_id
-                                    && e.site == site
-                                    && e.mask == *mask
-                                    && e.flags == flags
-                                    && *e.src == *code
-                                {
-                                    hit = Some(e.base_func);
-                                    break;
-                                }
-                                cur = e.next;
-                            }
-                        }
-                        if let Some(base_func) = hit {
+                    if let Some((mask, cells)) = live_cells {
+                        let key = crate::vm::DirectEvalKey { func_id, site, flags, mask, src: &code };
+                        if let Some((base_func, decls)) = self.cached_direct_eval(&key) {
                             // What `do_eval` charges every runtime compile.
                             self.require_external_code_enabled()?;
                             #[cfg(feature = "instrument")]
                             self.instrument_dynamic_code_attempt(code.len())
                                 .map_err(|message| Thrown(message.into()))?;
+                            if let Some(d) = decls {
+                                self.declare_eval(&d, var_env_is_global, false, eval_scope_idx)?;
+                            }
                             let r = self.execute_eval_program(
                                 base_func,
                                 Some(caller_this),
                                 None,
                                 caller_nt,
                                 None,
-                                Some(cells.clone()),
+                                Some(cells),
                                 eval_scope_idx,
                             )?;
                             self.set(base, dst, r);
                             ip += 1;
                             return Ok(ColdFlow::Next(ip));
                         }
-                        self.direct_eval_want = true;
-                        self.direct_eval_installed = None;
                     }
                     // In a module's code, or code an eval there installed,
                     // the eval'd program's free names are that module's
@@ -2257,7 +2236,7 @@ impl<'p> Vm<'p> {
                     if !self.module_scope_ranges.is_empty() {
                         self.eval_caller_scope = self.module_scope_of(func_id);
                     }
-                    let evaled = self.do_eval(
+                    self.do_eval(
                         &code,
                         strict_caller,
                         new_target_ok,
@@ -2318,42 +2297,7 @@ impl<'p> Vm<'p> {
                         eval_scope_idx,
                         exact.as_deref(),
                         None,
-                    );
-                    // `direct_eval_installed` is set only by the `do_eval` this
-                    // arm asked, and taken here even when that eval threw: a
-                    // nested eval's arm clears it before its own `do_eval`, so
-                    // a stale report never names another eval's program.
-                    let installed = self.direct_eval_installed.take();
-                    let r = evaled?;
-                    if let (Some((mask, _)), Some(base_func)) = (live_cells, installed) {
-                        if self.direct_eval_cache_len
-                            < DIRECT_EVAL_CACHE_MAX_ENTRIES
-                        {
-                            let key_hash = {
-                                use std::hash::{Hash, Hasher};
-                                let mut h = rustc_hash::FxHasher::default();
-                                (func_id, site, mask, flags, source_hash).hash(&mut h);
-                                h.finish()
-                            };
-                            let new_idx = self.direct_eval_entries.len() as u32;
-                            let prev = self
-                                .direct_eval_cache
-                                .insert(key_hash, new_idx)
-                                .unwrap_or(u32::MAX);
-                            self.direct_eval_entries.push(crate::vm::DirectEvalEntry {
-                                func_id,
-                                site,
-                                flags,
-                                mask,
-                                source_hash,
-                                src: code.as_str().into(),
-                                base_func,
-                                next: prev,
-                            });
-                            self.direct_eval_cache_len += 1;
-                        }
-                    }
-                    r
+                    )?
                 } else {
                     a0
                 };
@@ -2543,9 +2487,8 @@ impl<'p> Vm<'p> {
                         }
                     }
                     _ => {
-                        let mut cursor = array_index(self.get(base, idx)).unwrap_or(0);
-                        // A Set's / Map's tombstoned (deleted) slots are skipped.
-                        cursor = self.coll_cursor_past_dead(it, cursor);
+                        let coll_step = self.coll_loop_step(it, self.get(base, idx));
+                        let cursor = array_index(self.get(base, idx)).unwrap_or(0);
                         // A STRING iterates by CODE POINT (one step per
                         // scalar) while the cursor advances in UTF-16
                         // units; flatten a rope first (no-op otherwise).
@@ -2554,7 +2497,17 @@ impl<'p> Vm<'p> {
                             HeapObj::Str(s) => Some(s.cp_step(cursor)),
                             _ => None,
                         };
-                        if let Some(step) = str_step {
+                        if let Some(step) = coll_step {
+                            // The next Set element or Map [k,v], deleted
+                            // entries skipped.
+                            match step {
+                                Some((val, cursor)) => {
+                                    self.set(base, idx, cursor);
+                                    self.iter_result(val, false)
+                                }
+                                None => self.iter_result(Value::UNDEFINED, true),
+                            }
+                        } else if let Some(step) = str_step {
                             match step {
                                 Some((cp, next)) => {
                                     // `cp` may be a lone surrogate — a real
@@ -2566,22 +2519,14 @@ impl<'p> Vm<'p> {
                                 None => self.iter_result(Value::UNDEFINED, true),
                             }
                         } else {
-                            // `coll`: a Map/Set step reads its entry positionally
-                            // (`collection_entry_at`); an Array is an ordinary index.
-                            let (len, coll) = match self.heap.get(it.heap_index()) {
-                                HeapObj::Array(items) => (items.len(), false),
-                                HeapObj::Set(items) => (items.len(), true),
-                                HeapObj::Map { keys, .. } => (keys.len(), true),
+                            let len = match self.heap.get(it.heap_index()) {
+                                HeapObj::Array(items) => items.len(),
                                 _ => {
                                     return Err(Thrown::join3("TypeError: ", &self.display(it), " is not iterable"));
                                 }
                             };
                             if cursor < len {
-                                let val = if coll {
-                                    self.collection_entry_at(it, cursor)
-                                } else {
-                                    self.get_index(it, Value::int(cursor as i32))?
-                                };
+                                let val = self.get_index(it, Value::int(cursor as i32))?;
                                 self.set(base, idx, Value::int((cursor + 1) as i32));
                                 self.iter_result(val, false)
                             } else {
@@ -2673,7 +2618,8 @@ impl<'p> Vm<'p> {
                 // `cap` is not published to `dst` until every observable
                 // done/value/constructor getter below has completed. Keep
                 // it alive while those getters may re-enter and collect;
-                // all labelled exits converge on the matching pop below.
+                // all labelled exits converge on the truncation below.
+                let resolution_base = self.promise_resolution_roots.len();
                 self.promise_resolution_roots.push(cap);
                 let abrupt = |vm: &mut Self, cap: u32, msg: &str| {
                     let reason = vm
@@ -2698,6 +2644,11 @@ impl<'p> Vm<'p> {
                             break 'cont;
                         }
                     };
+                    // Read by a getter, the value is in no register: the
+                    // `constructor` getter below must not lose it.
+                    if value.is_heap() {
+                        self.promise_resolution_roots.push(value.heap_index());
+                    }
                     let wrapper = if value.is_heap()
                         && matches!(
                             self.heap.get(value.heap_index()),
@@ -2721,9 +2672,7 @@ impl<'p> Vm<'p> {
                                 // valueWrapper) — quiet, the original
                                 // error rejects the capability.
                                 if !done {
-                                    let original = self.pending_throw.take();
-                                    let _ = self.iterator_close(it);
-                                    self.pending_throw = original;
+                                    self.iterator_close_quiet(it);
                                 }
                                 abrupt(self, cap, &msg);
                                 break 'cont;
@@ -2759,8 +2708,8 @@ impl<'p> Vm<'p> {
                     self.then_internal(wrapper, unwrap, on_reject, Some(cap));
                 }
                 self.set(base, dst, Value::heap(cap));
-                let popped = self.promise_resolution_roots.pop();
-                debug_assert_eq!(popped, Some(cap));
+                debug_assert!(self.promise_resolution_roots.get(resolution_base) == Some(&cap));
+                self.promise_resolution_roots.truncate(resolution_base);
                 ip += 1;
             }
             Instr::ForAwaitNext { dst, iter, idx } => {
@@ -2800,9 +2749,8 @@ impl<'p> Vm<'p> {
                     // Array/Set element, string char, Map [k,v] â€” positional,
                     // wrapped in a {value, done} the loop awaits (a tick).
                     _ => {
-                        let mut cursor = array_index(self.get(base, idx)).unwrap_or(0);
-                        // A Set's / Map's tombstoned (deleted) slots are skipped.
-                        cursor = self.coll_cursor_past_dead(it, cursor);
+                        let coll_step = self.coll_loop_step(it, self.get(base, idx));
+                        let cursor = array_index(self.get(base, idx)).unwrap_or(0);
                         // A STRING iterates by CODE POINT (one step per
                         // scalar) while the cursor advances in UTF-16
                         // units; flatten a rope first (no-op otherwise).
@@ -2811,7 +2759,17 @@ impl<'p> Vm<'p> {
                             HeapObj::Str(s) => Some(s.cp_step(cursor)),
                             _ => None,
                         };
-                        if let Some(step) = str_step {
+                        if let Some(step) = coll_step {
+                            // The next Set element or Map [k,v], deleted
+                            // entries skipped.
+                            match step {
+                                Some((val, cursor)) => {
+                                    self.set(base, idx, cursor);
+                                    self.iter_result(val, false)
+                                }
+                                None => self.iter_result(Value::UNDEFINED, true),
+                            }
+                        } else if let Some(step) = str_step {
                             match step {
                                 Some((cp, next)) => {
                                     // `cp` may be a lone surrogate — a real
@@ -2823,22 +2781,14 @@ impl<'p> Vm<'p> {
                                 None => self.iter_result(Value::UNDEFINED, true),
                             }
                         } else {
-                            // `coll`: a Map/Set step reads its entry positionally
-                            // (`collection_entry_at`); an Array is an ordinary index.
-                            let (len, coll) = match self.heap.get(it.heap_index()) {
-                                HeapObj::Array(items) => (items.len(), false),
-                                HeapObj::Set(items) => (items.len(), true),
-                                HeapObj::Map { keys, .. } => (keys.len(), true),
+                            let len = match self.heap.get(it.heap_index()) {
+                                HeapObj::Array(items) => items.len(),
                                 _ => {
                                     return Err(Thrown::join3("TypeError: ", &self.display(it), " is not iterable"));
                                 }
                             };
                             if cursor < len {
-                                let val = if coll {
-                                    self.collection_entry_at(it, cursor)
-                                } else {
-                                    self.get_index(it, Value::int(cursor as i32))?
-                                };
+                                let val = self.get_index(it, Value::int(cursor as i32))?;
                                 self.set(base, idx, Value::int((cursor + 1) as i32));
                                 self.iter_result(val, false)
                             } else {
@@ -4922,7 +4872,6 @@ impl<'p> Vm<'p> {
         }
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::JsonStringify);
         let indent = self.json_indent(space_v);
-        let _gc = self.gc_lock_guard();
         let plain = self.json_plain_stringify(v, &indent);
         Ok(match plain {
             Some(s) => self.alloc_str(s),
@@ -5500,7 +5449,7 @@ impl<'p> Vm<'p> {
                                     self.get(base, arg_base + 1)
                                 };
                                 if let Some(args) = self.interp_apply_list(list) {
-                                    let r = self.call_native(tid, t, &args)?;
+                                    let r = self.call_native_held(tid, t, &args)?;
                                     self.set(base, dst, r);
                                     return Ok(ColdFlow::Next(ip + 1));
                                 }
@@ -5852,7 +5801,7 @@ impl<'p> Vm<'p> {
                     self.get(base, arg_base + 1)
                 };
                 if let Some(args) = self.interp_apply_list(list) {
-                    let r = self.call_native(id, this_v, &args)?;
+                    let r = self.call_native_held(id, this_v, &args)?;
                     self.set(base, dst, r);
                     return Ok(ColdFlow::Next(ip + 1));
                 }

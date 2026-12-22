@@ -1634,22 +1634,24 @@ impl<'p> Vm<'p> {
                 0,
             )?;
         }
-        if self.json_value_into_with_budget(
-            holder,
-            key,
-            v,
-            indent,
-            depth,
-            visited,
-            replacer,
-            allowlist,
-            &mut out,
-            &snapshot_budget,
-        )? {
-            Ok(Some(out))
-        } else {
-            Ok(None)
-        }
+        // `toJSON`, the replacer and getters run inside the walk, which keeps
+        // each object it is inside rooted: they can empty the holder it came
+        // from. An error leaves those roots to this scope.
+        let wrote = self.with_host_roots(&[holder, replacer], |vm| {
+            vm.json_value_into_with_budget(
+                holder,
+                key,
+                v,
+                indent,
+                depth,
+                visited,
+                replacer,
+                allowlist,
+                &mut out,
+                &snapshot_budget,
+            )
+        })?;
+        Ok(wrote.then_some(out))
     }
 
     /// Does either default prototype (Object.prototype / Array.prototype) carry a
@@ -1903,7 +1905,8 @@ impl<'p> Vm<'p> {
                 // `String.prototype.toJSON` / `Symbol.prototype.toJSON`.
                 v
             } else {
-                let tj = self.get_prop(v, "toJSON")?;
+                // (A getter or a Proxy trap can take `v` out of its holder.)
+                let tj = self.with_host_roots(&[v], |vm| vm.get_prop(v, "toJSON"))?;
                 if self.is_callable(tj) {
                     let kv = self.alloc_key_str(key.to_string());
                     self.call_value(tj, v, &[kv])?
@@ -2056,6 +2059,8 @@ impl<'p> Vm<'p> {
             ));
         }
         visited.push(idx);
+        let roots = self.host_result_roots.len();
+        self.host_result_roots.push(v);
         let pad = if indent.is_empty() {
             String::new()
         } else {
@@ -2311,6 +2316,7 @@ impl<'p> Vm<'p> {
                     }
                     self.json_push_char_output(out, '}')?;
                     visited.pop();
+                    self.host_result_roots.truncate(roots);
                     return Ok(true);
                 }
                 // EnumerableOwnPropertyNames(val) — or the PropertyList, when given.
@@ -2420,10 +2426,12 @@ impl<'p> Vm<'p> {
                 }
                 self.json_push_char_output(out, '}')?;
                 visited.pop();
+                self.host_result_roots.truncate(roots);
                 Ok(true)
             })();
         }
         visited.pop();
+        self.host_result_roots.truncate(roots);
         Ok(true)
     }
 
@@ -2801,6 +2809,23 @@ impl<'p> Vm<'p> {
         self.internalize_json_at(holder, key, reviver, src, 0, &mut active)
     }
 
+    /// `JSON.parse(text, reviver)`.
+    pub(crate) fn json_parse_revived(&mut self, text: &[u8], reviver: Value) -> Result<Value, Thrown> {
+        let (parsed, src) = self.json_parse_with_src(text)?;
+        let mut m = crate::heap::ObjMap::new();
+        m.set("", parsed);
+        let wrapper = self.alloc_object_current_realm(m);
+        // The source tree is compared with the live values by identity, so
+        // everything it names stays alive for the walk, replaced or not:
+        // another object in a freed one's place would pass for it.
+        let mut snapshots = Vec::new();
+        src.collect_snapshots(&mut snapshots);
+        self.with_host_roots(&[wrapper, reviver], |vm| {
+            vm.held_list(snapshots);
+            vm.internalize_json(wrapper, "", reviver, Some(&src))
+        })
+    }
+
     fn internalize_json_at(
         &mut self,
         holder: Value,
@@ -2847,6 +2872,10 @@ impl<'p> Vm<'p> {
             // Keep this active-path entry across child getters, Proxy traps, and
             // child reviver calls. A prior child may replace a later child with
             // an ancestor, even though the originally parsed tree was acyclic.
+            // (`val` stays rooted for as long: a reviver can drop it from the
+            // holder. On an error the caller's scope releases it.)
+            let roots = self.host_result_roots.len();
+            self.host_result_roots.push(val);
             let walk = (|| -> Result<(), Thrown> {
                 if self.value_is_array(val) {
                     // 2.b.ii  len = ? ToLength(? Get(val, "length"))
@@ -2912,6 +2941,7 @@ impl<'p> Vm<'p> {
             #[cfg(feature = "safe-sandbox")]
             active.pop();
             walk?;
+            self.host_result_roots.truncate(roots);
         }
         let context = self.make_json_context(src);
         let kv = match self.cached_key_str_front(key) {
@@ -3188,7 +3218,7 @@ impl JsonObjectPairs {
 /// SameValue correspondence check: a holder entry the reviver forward-modified
 /// no longer matches its parse node, so its `context` loses `source` and its
 /// children stop corresponding. Snapshot `Value`s are held across reviver
-/// callbacks — safe because the whole walk runs under a `gc_lock_guard`.
+/// callbacks, rooted by `json_parse_revived`.
 pub(crate) enum JsonSrc<'s> {
     /// The caller owns the original WTF-8 input throughout the reviver walk.
     Prim(&'s [u8], Value),
@@ -3201,6 +3231,19 @@ impl JsonSrc<'_> {
     pub(crate) fn snapshot(&self) -> Value {
         match self {
             JsonSrc::Prim(_, v) | JsonSrc::Arr(_, v) | JsonSrc::Obj(_, v) => *v,
+        }
+    }
+
+    /// Every heap value [`JsonSrc::snapshot`] returns, over the whole tree.
+    fn collect_snapshots(&self, out: &mut Vec<Value>) {
+        let v = self.snapshot();
+        if v.is_heap() {
+            out.push(v);
+        }
+        match self {
+            JsonSrc::Prim(..) => {}
+            JsonSrc::Arr(items, _) => items.iter().for_each(|s| s.collect_snapshots(out)),
+            JsonSrc::Obj(pairs, _) => pairs.values().for_each(|s| s.collect_snapshots(out)),
         }
     }
 }

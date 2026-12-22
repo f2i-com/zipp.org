@@ -89,3 +89,18 @@ fn super_property_grammar_does_not_allow_private_identifiers() {
     parses("class C extends Object { #x; method() { super.x; super['#x']; this.#x; } }");
     parses("class C { #x; method(other) { return other?.#x; } }");
 }
+
+#[test]
+fn a_function_declaration_has_a_name() {
+    for function in ["function () {}", "async function () {}", "function* () {}", "async function* () {}"] {
+        for body in ["@", "{ @ }", "if (1) { @ }", "switch (1) { case 1: @ }", "function outer() { @ }", "class C { static { @ } }"] {
+            syntax_error(&body.replace('@', function));
+        }
+        parses(&format!("({function}); var f = {function};"));
+        zipp_vm::parse_to_text(&format!("export default {function}"), true)
+            .unwrap_or_else(|error| panic!("export default {function}: {error}"));
+    }
+    syntax_error("if (1) function () {}");
+    syntax_error("label: function () {}");
+    parses("if (1) function f() {}");
+}

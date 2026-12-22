@@ -40,6 +40,11 @@ var cases = [
   function () { var a = Object.preventExtensions(['l', 'm']); return attempt(function () { return a.unshift('U'); }) + ' ' + show(a); },
   function () { var a = fixed(['l', 'm']); return attempt(function () { return a.reverse(); }) + ' ' + show(a); },
   function () { var a = fixed(['l', 'm']); return attempt(function () { return a.fill('F'); }) + ' ' + show(a); },
+  // A `valueOf` that changes the array: `fill` sets each index up to the length it read first.
+  function () { var a = [1, 2, 3, 4]; return attempt(function () { return a.fill('F', { valueOf: function () { a.length = 1; return 0; } }); }) + ' ' + show(a); },
+  function () { var a = [1, 2, 3, 4]; return attempt(function () { return a.fill('F', 2, { valueOf: function () { a.length = 0; return 3; } }); }) + ' ' + show(a); },
+  function () { var a = [1, 2, 3]; return attempt(function () { return a.fill('F', { valueOf: function () { Object.freeze(a); return 1; } }); }) + ' ' + show(a); },
+  function () { var a = [1, 2]; return attempt(function () { return a.fill('F', { valueOf: function () { a.push(3); return 1; } }); }) + ' ' + show(a); },
 ];
 for (var r = 0; r < 3; r++) var out = cases.map(function (c) { return c(); });
 console.log(out.join('\n'));
@@ -75,6 +80,10 @@ fn array_fixed_length_mutators_answers_as_node() {
         r##"throws TypeError ["l","m"] 2"##,
         r##"m,l ["m","l"] 2"##,
         r##"F,F ["F","F"] 2"##,
+        r##"F,F,F,F ["F","F","F","F"] 4"##,
+        r##",,F [<hole>,<hole>,"F"] 3"##,
+        r##"throws TypeError [1,2,3] 3"##,
+        r##"1,F,3 [1,"F",3] 3"##,
     ];
     let got = run_ok(PROGRAM);
     for (i, want) in expected.iter().enumerate() {

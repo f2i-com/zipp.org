@@ -220,7 +220,7 @@ impl<'a> FnCompiler<'a> {
     }
 
     pub(crate) fn while_stmt(&mut self, test: &ast::Expr, body: &ast::Stmt) -> R<()> {
-        let top = self.here();
+        let top = self.loop_head();
         let jfs = self.emit_test_jumps(test)?;
         self.loop_ctx.push(LoopCtx::loop_frame(
             self.pending_label.take(),
@@ -330,6 +330,7 @@ impl<'a> FnCompiler<'a> {
         };
         // init
         if let Some(init) = init {
+            let (from, shape) = (self.next_reg, self.scope_shape());
             match init {
                 ast::ForInit::Var(d) => {
                     // While compiling the `using` init, route its RegisterDisposable
@@ -348,6 +349,9 @@ impl<'a> FnCompiler<'a> {
                 ast::ForInit::Expr(e) => {
                     self.expr(e)?;
                 }
+            }
+            if self.inline_returns.is_empty() {
+                self.note_dead_temps(from, shape);
             }
         }
         // A `typeof` alias recorded by the init must not reach the test, body
@@ -368,7 +372,7 @@ impl<'a> FnCompiler<'a> {
         // the test/body/update (operating on the first iteration's copy) never
         // mutate.
         self.emit_freshen_cells(&fresh_regs);
-        let top = self.here();
+        let top = self.loop_head();
         let jfs = match test {
             Some(t) => Some(self.emit_test_jumps(t)?),
             None => None,
@@ -1047,7 +1051,7 @@ impl<'a> FnCompiler<'a> {
     }
 
     pub(crate) fn do_while_statement(&mut self, body: &ast::Stmt, test: &ast::Expr) -> R<()> {
-        let top = self.here();
+        let top = self.loop_head();
         self.loop_ctx.push(LoopCtx::loop_frame(
             self.pending_label.take(),
             self.handler_depth,
@@ -1413,7 +1417,7 @@ impl<'a> FnCompiler<'a> {
             )
         });
 
-        let top = self.here();
+        let top = self.loop_head();
         let save = self.next_reg;
         let done = self.alloc_reg();
         // Write the element straight into a plain-local loop var; use a temp for a
@@ -1856,7 +1860,7 @@ impl<'a> FnCompiler<'a> {
             }
         };
 
-        let top = self.here();
+        let top = self.loop_head();
         // The `idx < len` guard over the key snapshot: both operands are ints
         // the compiler owns, so the fused form is the unfused pair minus the
         // boolean temp.

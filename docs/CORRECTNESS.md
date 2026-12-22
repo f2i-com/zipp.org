@@ -129,6 +129,11 @@ ES2015–ES2025 is essentially complete, including:
   WASM host SDK structured-clones data across its Worker boundary; guest code
   has no `structuredClone` global).
 
+Code made by `eval` and `Function` is kept until its VM is dropped. A repeat of
+the same `eval` runs the code already made, up to 4,096 sources of 1 KB each; a
+program that evaluates an endless series of different sources grows by about
+1 KB for each.
+
 DateTimeFormat ships CLDR 48 data for `en`/`en-US`, `de`/`de-DE`, `ja`/`ja-JP`,
 `zh`/`zh-CN` and `ar-EG`. Other Intl services
 currently ship English locale data only. The detailed support notes and durable

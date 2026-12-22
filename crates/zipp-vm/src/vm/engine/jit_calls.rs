@@ -4056,7 +4056,7 @@ impl<'p> Vm<'p> {
                                         self.get(base, arg_base + 1)
                                     };
                                     if let Some(args) = self.interp_apply_list(list) {
-                                        return match self.call_native(id, this_v, &args) {
+                                        return match self.call_native_held(id, this_v, &args) {
                                             Ok(v) => v.bits(),
                                             Err(t) => self.jit_thrown_to_sentinel(t),
                                         };

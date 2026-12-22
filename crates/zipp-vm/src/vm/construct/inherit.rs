@@ -1248,6 +1248,27 @@ impl<'p> Vm<'p> {
         Ok(())
     }
 
+    /// GetSuperConstructor() and the IsConstructor check of the `super(...args)`
+    /// in the default constructor of the derived class `cv`. The super
+    /// constructor is the class object's LIVE [[GetPrototypeOf]]: using the
+    /// parent recorded at class-definition time made `Object.setPrototypeOf(D,
+    /// Other)` a no-op for a class with no explicit constructor, while the
+    /// explicit-ctor bytecodes already retargeted
+    /// (staging/sm/class/superCallProperBase.js).
+    pub(crate) fn implicit_super_ctor(&mut self, cv: Value) -> Result<Value, Thrown> {
+        let sup = self.object_get_prototype_of(cv);
+        if self.is_constructor(sup) {
+            return Ok(sup);
+        }
+        Err(Thrown::from_static(
+            if matches!(self.heap.get(cv.heap_index()), HeapObj::Class(c) if c.extends_null) {
+                "TypeError: Super constructor null of anonymous class is not a constructor"
+            } else {
+                "TypeError: superclass is not a constructor"
+            },
+        ))
+    }
+
     pub(crate) fn run_class_ctor(
         &mut self,
         cval: Value,
@@ -1523,23 +1544,10 @@ impl<'p> Vm<'p> {
         } else {
             // Implicit ctor: run the parent chain (threading its produced `this`),
             // then this class's field initializers on it.
-            //
-            // A default derived constructor is `constructor(...args){ super(...args) }`,
-            // and its `super` resolves through GetSuperConstructor() — the class
-            // object's LIVE [[GetPrototypeOf]]. Using the `parent` recorded at
-            // class-definition time made `Object.setPrototypeOf(D, Other)` a no-op
-            // for a class with no explicit ctor, while the explicit-ctor bytecodes
-            // already retargeted
-            // (staging/sm/class/superCallProperBase.js).
             let mut eff = obj;
-            if parent.is_some() {
-                let live = self.object_get_prototype_of(cval);
-                let target = if live.is_heap() {
-                    live
-                } else {
-                    Value::heap(parent.unwrap())
-                };
-                eff = self.run_class_ctor(target, eff, args, new_target)?;
+            if parent.is_some() || extends_null {
+                let sup = self.implicit_super_ctor(cval)?;
+                eff = self.run_class_ctor(sup, eff, args, new_target)?;
             }
             // PrivateBrandAdd before this class's field initializers run.
             self.brand_instance(eff, cval);

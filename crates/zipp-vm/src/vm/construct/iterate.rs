@@ -1241,7 +1241,7 @@ impl<'p> Vm<'p> {
         let mut len = 0usize;
         for depth in 0..=chain.len() {
             match self.heap.get(cur) {
-                HeapObj::Object(m) if m.class.is_none() => {
+                HeapObj::Object(m) if m.class.is_none() && !m.is_ctor => {
                     if m.pos("return").is_some() {
                         return false;
                     }
@@ -1742,15 +1742,17 @@ impl<'p> Vm<'p> {
         {
             return Ok(v);
         }
-        let m = self.get_prop(v, "@@iterator")?;
-        if !self.is_callable(m) {
-            return Err(Thrown::join3("TypeError: ", &self.display(v), " is not iterable"));
-        }
-        let it = self.call_value(m, v, &[])?;
-        if !self.is_object_value(it) {
-            return Err(Thrown::from_static("TypeError: iterator is not an object"));
-        }
-        Ok(it)
+        self.with_host_roots(&[v], |vm| {
+            let m = vm.get_prop(v, "@@iterator")?;
+            if !vm.is_callable(m) {
+                return Err(Thrown::join3("TypeError: ", &vm.display(v), " is not iterable"));
+            }
+            let it = vm.call_value(m, v, &[])?;
+            if !vm.is_object_value(it) {
+                return Err(Thrown::from_static("TypeError: iterator is not an object"));
+            }
+            Ok(it)
+        })
     }
 
     /// GetIterator(obj, sync): `method = GetMethod(obj, @@iterator)`, then
@@ -2024,9 +2026,6 @@ impl<'p> Vm<'p> {
                 }
             }
         };
-        // Hold the captured method, returned iterator, and not-yet-rooted
-        // drained values across the user re-entries below.
-        let _gc = self.gc_lock_guard();
         let iter = match drain {
             DestructureIter::Positional => return Ok(v),
             // The [key, value] pairs of a Map or the values of a Set, in
@@ -2070,19 +2069,28 @@ impl<'p> Vm<'p> {
                 iter
             }
         };
+        self.with_host_roots(&[iter], |vm| vm.drain_pattern_iterator(iter, max as usize))
+    }
+
+    /// The first `lim` values of a binding pattern's iterator (which the
+    /// caller roots) as a fresh Array, closing it when it is not exhausted.
+    /// The values are collected in the result Array itself, a held list, so
+    /// the garbage a step makes is reclaimed as the drain goes.
+    fn drain_pattern_iterator(&mut self, iter: Value, lim: usize) -> Result<Value, Thrown> {
         let is_gen = matches!(self.heap.get(iter.heap_index()), HeapObj::Generator(_))
             && self.gen_method_pristine(iter.heap_index(), "next");
-        let lim = max as usize;
-        let mut out = Vec::new();
+        let out = self.held_list(Vec::new());
+        let mut n = 0usize;
         let mut iter_done = false;
-        while out.len() < lim {
+        while n < lim {
             let res = if is_gen {
                 // The step as a value, without the result object (see
                 // `drain_iterator_steps`).
                 match self.generator_next_step(iter.heap_index())? {
                     Some(crate::vm::async_runtime::GenStep::Yield(v)) => {
-                        out.push(v);
-                        self.instrument_drain_heap_check(out.len())?;
+                        self.held_push(out, v);
+                        n += 1;
+                        self.instrument_drain_heap_check(n)?;
                         continue;
                     }
                     Some(crate::vm::async_runtime::GenStep::Done(_)) => {
@@ -2108,25 +2116,24 @@ impl<'p> Vm<'p> {
             if !self.is_object_value(res) {
                 return Err(Thrown::from_static("TypeError: iterator result is not an object"));
             }
-            let done = self.get_prop(res, "done")?;
-            if self.truthy(done) {
+            let Some(value) = self.iter_step_value(res)? else {
                 iter_done = true;
                 break;
-            }
-            out.push(self.get_prop(res, "value")?);
-            self.instrument_drain_heap_check(out.len())?;
+            };
+            self.held_push(out, value);
+            n += 1;
+            self.instrument_drain_heap_check(n)?;
         }
         // IteratorClose (normal completion): destructuring took the fixed number of
         // elements it needed; if the iterator isn't exhausted, close it. With a
         // `...rest` present `max` is unbounded so the loop ran to `done` and we skip.
-        let _ = is_gen;
         if !iter_done {
             // Lenient close: the eager drain runs before the pattern's per-element
             // defaults/targets, so a non-callable `return` must not pre-empt a
             // later default-expression throw (which is the value the spec keeps).
             self.iterator_close_inner(iter, false)?;
         }
-        Ok(Value::heap(self.heap.alloc(HeapObj::Array(out))))
+        Ok(Value::heap(out))
     }
 
     /// IteratorClose(iterator, normal): call the iterator's `return()` once if it
@@ -2137,11 +2144,13 @@ impl<'p> Vm<'p> {
     /// `get_iterator`'s array fast-path, which can't be stepped by iterator_step).
     /// Used by the Map/Set constructors' AddEntriesFromIterable.
     pub(crate) fn get_iterator_object(&mut self, iterable: Value) -> Result<Value, Thrown> {
-        let m = self.get_prop(iterable, "@@iterator")?;
-        if !self.is_callable(m) {
-            return Err(Thrown::join3("TypeError: ", &self.display(iterable), " is not iterable"));
-        }
-        self.call_value(m, iterable, &[])
+        self.with_host_roots(&[iterable], |vm| {
+            let m = vm.get_prop(iterable, "@@iterator")?;
+            if !vm.is_callable(m) {
+                return Err(Thrown::join3("TypeError: ", &vm.display(iterable), " is not iterable"));
+            }
+            vm.call_value(m, iterable, &[])
+        })
     }
 
     pub(crate) fn iterator_close(&mut self, iter: Value) -> Result<(), Thrown> {
@@ -2168,10 +2177,19 @@ impl<'p> Vm<'p> {
     /// (keeping the original thrown value), per IfAbruptCloseIterator.
     pub(crate) fn object_from_entries(&mut self, src: Value) -> Result<Value, Thrown> {
         self.require_object_coercible(src)?;
-        let _gc = self.gc_lock_guard();
         // get_iterator_object (not get_iterator) so an array yields a real, steppable
         // iterator object rather than the dense fast-path value.
         let iter = self.get_iterator_object(src)?;
+        self.with_host_roots(&[iter], |vm| vm.object_from_entries_steps(iter))
+    }
+
+    /// The steps of [`Self::object_from_entries`]. The property values live in
+    /// a held list until the object that will own them exists; the entry and
+    /// its key have a root slot each while the next read runs.
+    fn object_from_entries_steps(&mut self, iter: Value) -> Result<Value, Thrown> {
+        let values = self.held_list(Vec::new());
+        let slot = self.host_root_slot(Value::UNDEFINED);
+        let key_slot = self.host_root_slot(Value::UNDEFINED);
         let mut map = ObjMap::new();
         macro_rules! close_and_throw {
             ($e:expr) => {{
@@ -2197,14 +2215,19 @@ impl<'p> Vm<'p> {
                     "TypeError: Iterator value is not an entry object"
                 ));
             }
+            self.host_result_roots[slot] = entry;
             let k = match self.get_index(entry, Value::int(0)) {
                 Ok(k) => k,
                 Err(e) => close_and_throw!(e),
             };
+            self.host_result_roots[key_slot] = k;
             let v = match self.get_index(entry, Value::int(1)) {
                 Ok(v) => v,
                 Err(e) => close_and_throw!(e),
             };
+            if v.is_heap() {
+                self.held_push(values, v);
+            }
             let pk = match self.to_property_key(k) {
                 Ok(pk) => pk,
                 Err(e) => close_and_throw!(e),
@@ -2411,12 +2434,30 @@ impl<'p> Vm<'p> {
         let adder_name = if pair { "set" } else { "add" };
         // Held from here: a getter can answer for the adder, and a caller's
         // new collection has no other root yet.
-        let _gc = self.gc_lock_guard();
-        let adder = self.get_member(coll, adder_name, coll)?;
-        if !self.is_callable(adder) {
-            return Err(Thrown::join3("TypeError: ", &*adder_name, " is not a function"));
-        }
-        let iter = self.get_iterator_object(iterable)?;
+        self.with_host_roots(&[coll, iterable], |vm| {
+            let adder = vm.get_member(coll, adder_name, coll)?;
+            if !vm.is_callable(adder) {
+                return Err(Thrown::join3("TypeError: ", &*adder_name, " is not a function"));
+            }
+            vm.push_host_root(adder);
+            let iter = vm.get_iterator_object(iterable)?;
+            vm.push_host_root(iter);
+            vm.add_entries_steps(coll, adder, iter, pair)
+        })
+    }
+
+    /// The steps of [`Self::add_entries_via_adder`]; the caller roots the
+    /// collection, its adder and the iterator, and each step's entry and key
+    /// have a root slot while the entry's next property is read.
+    fn add_entries_steps(
+        &mut self,
+        coll: Value,
+        adder: Value,
+        iter: Value,
+        pair: bool,
+    ) -> Result<(), Thrown> {
+        let slot = self.host_root_slot(Value::UNDEFINED);
+        let key_slot = self.host_root_slot(Value::UNDEFINED);
         macro_rules! close_and_throw {
             ($e:expr) => {{
                 self.iterator_close_quiet(iter);
@@ -2442,10 +2483,12 @@ impl<'p> Vm<'p> {
                         "TypeError: Iterator value is not an entry object"
                     ));
                 }
+                self.host_result_roots[slot] = entry;
                 let k = match self.get_index(entry, Value::int(0)) {
                     Ok(k) => k,
                     Err(e) => close_and_throw!(e),
                 };
+                self.host_result_roots[key_slot] = k;
                 let v = match self.get_index(entry, Value::int(1)) {
                     Ok(v) => v,
                     Err(e) => close_and_throw!(e),
@@ -2504,19 +2547,24 @@ impl<'p> Vm<'p> {
             }
             _ => {}
         }
-        let ret = self.get_prop_held(iter, "return")?;
-        if ret.is_nullish() {
-            return Ok(());
-        }
-        if !self.is_callable(ret) {
-            if strict {
-                return Err(Thrown::from_static(
-                    "TypeError: iterator return() is not callable",
-                ));
+        let r = self.with_host_roots(&[iter], |vm| {
+            let ret = vm.get_prop(iter, "return")?;
+            if ret.is_nullish() {
+                return Ok(None);
             }
+            if !vm.is_callable(ret) {
+                if strict {
+                    return Err(Thrown::from_static(
+                        "TypeError: iterator return() is not callable",
+                    ));
+                }
+                return Ok(None);
+            }
+            vm.call_value(ret, iter, &[]).map(Some)
+        })?;
+        let Some(r) = r else {
             return Ok(());
-        }
-        let r = self.call_value(ret, iter, &[])?;
+        };
         if !self.is_object_value(r) {
             return Err(Thrown::from_static(
                 "TypeError: iterator return() result is not an object",
@@ -2548,34 +2596,16 @@ impl<'p> Vm<'p> {
         if self.array_is_virtual(arr_idx) {
             let len = self.js_array_len(arr_idx);
             self.preflight_materialized_array(len)?;
-            let _gc = self.gc_lock_guard();
-            let arr = Value::heap(arr_idx);
-            let mut out = Vec::with_capacity(len.min(4096));
-            for i in 0..len {
-                out.push(self.get_index(arr, Value::num(i as f64))?);
-            }
-            return Ok(out);
+            return self.array_elements_by_get(arr_idx, len, |_, i| i < len);
         }
         // An index redefined in the side table (an accessor above all)
         // overrides its dense slot, which still holds the old value: every
         // index by Get, against the length as each step of the iterator reads
         // it (a getter may grow or shrink the array).
         if self.arr_props.get(&arr_idx).is_some_and(|m| m.has_element_key()) {
-            let mut admitted = self.js_array_len(arr_idx);
-            self.preflight_materialized_array(admitted)?;
-            let _gc = self.gc_lock_guard();
-            let arr = Value::heap(arr_idx);
-            let mut out = Vec::with_capacity(admitted.min(4096));
-            let mut i = 0;
-            while i < self.js_array_len(arr_idx) {
-                if i >= admitted {
-                    admitted = admitted.saturating_mul(2).max(i + 1);
-                    self.preflight_materialized_array(admitted)?;
-                }
-                out.push(self.get_index(arr, Value::num(i as f64))?);
-                i += 1;
-            }
-            return Ok(out);
+            let len = self.js_array_len(arr_idx);
+            self.preflight_materialized_array(len)?;
+            return self.array_elements_by_get(arr_idx, len, |vm, i| i < vm.js_array_len(arr_idx));
         }
         if crate::vm::spread_arr_pool_enabled() {
             let dense_len = match self.heap.get(arr_idx) {
@@ -2596,27 +2626,54 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        let items = match self.heap.get(arr_idx) {
+        let mut items = match self.heap.get(arr_idx) {
             HeapObj::Array(items) => items.clone(),
             _ => return Ok(Vec::new()),
         };
         if !Value::any_hole(&items) {
             return Ok(items);
         }
-        // Resolving a hole can run a getter installed on `Array.prototype`, i.e.
-        // user code that re-enters the VM while `out` holds values no root can
-        // reach yet.
-        let _gc = self.gc_lock_guard();
-        let arr = Value::heap(arr_idx);
-        let mut out = Vec::with_capacity(items.len());
-        for (i, x) in items.iter().enumerate() {
-            out.push(if x.is_hole() {
-                self.get_index(arr, Value::num(i as f64))?
-            } else {
-                *x
-            });
+        // Nothing in the chain has an index: a hole reads as `undefined`.
+        if !self.array_proto_has_index
+            && !self.proto_of.contains_key(&arr_idx)
+            && self.realm_global_objs.is_empty()
+        {
+            for v in items.iter_mut().filter(|v| v.is_hole()) {
+                *v = Value::UNDEFINED;
+            }
+            return Ok(items);
         }
-        Ok(out)
+        // An inherited getter can change the array, so its later elements are
+        // read after it ran, as above.
+        self.array_elements_by_get(arr_idx, items.len(), |vm, i| i < vm.js_array_len(arr_idx))
+    }
+
+    /// An array's elements read by Get, index by index while `more` says
+    /// there is one: `len` is what the caller admitted, and a longer walk (a
+    /// getter grew the array) is admitted as it goes. A getter runs user code
+    /// between two elements, so they collect in a held list.
+    fn array_elements_by_get(
+        &mut self,
+        arr_idx: u32,
+        len: usize,
+        more: impl Fn(&Self, usize) -> bool,
+    ) -> Result<Vec<Value>, Thrown> {
+        let arr = Value::heap(arr_idx);
+        self.with_host_roots(&[arr], |vm| {
+            let mut admitted = len;
+            let out = vm.held_list(Vec::with_capacity(len.min(4096)));
+            let mut i = 0;
+            while more(vm, i) {
+                if i >= admitted {
+                    admitted = admitted.saturating_mul(2).max(i + 1);
+                    vm.preflight_materialized_array(admitted)?;
+                }
+                let v = vm.get_index(arr, Value::num(i as f64))?;
+                vm.held_push(out, v);
+                i += 1;
+            }
+            Ok(vm.held_take(out))
+        })
     }
 
     /// Drain an iterator with collection RUNNING: the values collected so far
@@ -2709,8 +2766,7 @@ impl<'p> Vm<'p> {
     }
 
     pub(crate) fn iterate_to_vec(&mut self, v: Value) -> Result<Vec<Value>, Thrown> {
-        // No GC lock here: the drains root their working set, and the
-        // positional plans take the lock for the span of their Rust Vec.
+        // No GC lock here: the drains root their working set.
         // GetIterator hands back the value itself only for a built-in iterable
         // whose iteration is unobservable; everything else is an iterator.
         let it = self.get_iterator(v)?;
@@ -2721,7 +2777,6 @@ impl<'p> Vm<'p> {
     /// spread site reads it once to choose between its inline built-in paths
     /// and this protocol drain, and GetIterator must not read it again.
     pub(crate) fn iterate_with_method(&mut self, v: Value, m: Value) -> Result<Vec<Value>, Thrown> {
-        let gc = self.gc_lock_guard();
         if !self.is_callable(m) {
             return Err(Thrown::join3("TypeError: ", &self.display(v), " is not iterable"));
         }
@@ -2734,13 +2789,10 @@ impl<'p> Vm<'p> {
         }
         // A method's result is always stepped through its `next` — even one
         // that happens to be an array or another built-in iterable.
-        let next = self.get_prop(it, "next")?;
+        let next = self.with_host_roots(&[it], |vm| vm.get_prop(it, "next"))?;
         if !self.is_callable(next) {
             return Err(Thrown::from_static("TypeError: iterator.next is not a function"));
         }
-        // The drain roots its working set instead of holding the lock (a
-        // 2^20-element drain kept every step result alive with GC suspended).
-        drop(gc);
         self.drain_via_next(it, next)
     }
 
@@ -2752,8 +2804,8 @@ impl<'p> Vm<'p> {
     }
 
     /// Drain `v` — an iterator, or a built-in iterable GetIterator left as
-    /// itself — into a Vec. The `next()` drains root their accumulator; the
-    /// positional walk takes the GC lock for the span of its Rust Vec.
+    /// itself — into a Vec. The `next()` drains root their accumulator, and
+    /// so does the one positional walk that can run user code.
     fn iterator_to_vec(&mut self, v: Value) -> Result<Vec<Value>, Thrown> {
         // A generator is drained eagerly via repeated next() (spread / Array.from
         // produce a buffer; an infinite generator hangs here, matching V8).
@@ -2781,13 +2833,11 @@ impl<'p> Vm<'p> {
                     | HeapObj::Generator(_)
             )
         {
-            let next = self.get_prop(v, "next")?;
+            let next = self.with_host_roots(&[v], |vm| vm.get_prop(v, "next"))?;
             if self.is_callable(next) {
                 return self.drain_via_next(v, next);
             }
         }
-        // The positional plans hold values in Rust Vecs that are not GC roots.
-        let _gc = self.gc_lock_guard();
         self.builtin_positional_elements(v)
     }
 
@@ -2817,13 +2867,12 @@ impl<'p> Vm<'p> {
     /// (which a getter would see). A detached or out-of-bounds TypedArray view
     /// still raises the TypeError its iterator would.
     pub(crate) fn positional_iteration_elements(&mut self, v: Value) -> Result<Vec<Value>, Thrown> {
-        // A hole's inherited value can be a getter: keep the partial list alive.
-        let _gc = self.gc_lock_guard();
         self.builtin_positional_elements(v)
     }
 
     /// The elements a built-in iterable yields through its pristine iterator,
-    /// read positionally. Runs under the caller's GC lock.
+    /// read positionally. Only an Array's walk can run user code (a hole's
+    /// inherited getter); `spread_array_elements` roots what it has read.
     fn builtin_positional_elements(&mut self, v: Value) -> Result<Vec<Value>, Thrown> {
         // A string splits by CODE POINT, exactly — a lone surrogate is its own
         // one-unit string, as the String iterator yields it, not the U+FFFD
@@ -2900,10 +2949,6 @@ impl<'p> Vm<'p> {
         mapfn: Value,
         this_arg: Value,
     ) -> Result<Value, Thrown> {
-        // The array-like path holds un-rooted Values while the mapfn and
-        // getters re-enter the interpreter — suspend GC for it. The iterator
-        // path releases the lock and roots its working set instead.
-        let gc = self.gc_lock_guard();
         // A given (non-undefined) mapfn must be callable; null/undefined source is
         // not coercible to an object (ToObject throws).
         if mapfn != Value::UNDEFINED && !self.is_callable(mapfn) {
@@ -3006,22 +3051,24 @@ impl<'p> Vm<'p> {
             // BEFORE the iterator is obtained; then drive next() manually with
             // mapfn interleaved per element (its mutations of the source are
             // observed) and IteratorClose on an abrupt mapfn/define.
-            let dest = if custom_ctor {
-                Some(self.construct(this_ctor, &[])?)
-            } else {
-                None
-            };
-            if dest.is_none() && self.array_from_steps_itself(src, using_iter) {
-                drop(gc);
+            if !custom_ctor && self.array_from_steps_itself(src, using_iter) {
                 return self.array_from_dense(src.heap_index(), mapfn, this_arg);
             }
-            let iter = self.call_value(using_iter, src, &[])?;
-            if !self.is_object_value(iter) {
-                return Err(Thrown::from_static("TypeError: iterator is not an object"));
-            }
-            let next_fn = self.get_prop(iter, "next")?;
-            drop(gc);
-            return self.array_from_iterator(dest, iter, next_fn, mapfn, this_arg);
+            return self.with_host_roots(&[src, using_iter], |vm| {
+                let dest = if custom_ctor {
+                    Some(vm.construct(this_ctor, &[])?)
+                } else {
+                    None
+                };
+                vm.push_host_root(dest.unwrap_or(Value::UNDEFINED));
+                let iter = vm.call_value(using_iter, src, &[])?;
+                if !vm.is_object_value(iter) {
+                    return Err(Thrown::from_static("TypeError: iterator is not an object"));
+                }
+                vm.push_host_root(iter);
+                let next_fn = vm.get_prop(iter, "next")?;
+                vm.array_from_iterator(dest, iter, next_fn, mapfn, this_arg)
+            });
         }
         // NOTE: reaching here means GetMethod(items, @@iterator) was UNDEFINED, so
         // the array-like path below is the only one the spec allows — even for a
@@ -3040,6 +3087,21 @@ impl<'p> Vm<'p> {
         // (CreateDataPropertyOrThrow — a non-extensible receiver or a
         // non-configurable index throws; a writable:false one is redefined).
         let obj = self.to_object(src)?;
+        let ctor = custom_ctor.then_some(this_ctor);
+        self.with_host_roots(&[obj], |vm| vm.array_from_array_like(ctor, obj, mapfn, this_arg))
+    }
+
+    /// `Array.from`'s array-like path: `obj`'s `length` and indices read by
+    /// Get, mapped, and defined on `new ctor(length)` or on a fresh Array. The
+    /// caller roots `obj`; the elements so far live in a held list.
+    fn array_from_array_like(
+        &mut self,
+        ctor: Option<Value>,
+        obj: Value,
+        mapfn: Value,
+        this_arg: Value,
+    ) -> Result<Value, Thrown> {
+        let mapping = mapfn != Value::UNDEFINED;
         let len_v = self.get_prop(obj, "length")?;
         let n_i = self.to_integer_or_zero(len_v)?;
         let n = if n_i > 0 {
@@ -3056,8 +3118,9 @@ impl<'p> Vm<'p> {
         self.preflight_native_iteration_work(n)?;
         let n = usize::try_from(n)
             .map_err(|_| Thrown::from_static("RangeError: array-like length exceeds the engine limit"))?;
-        if custom_ctor {
-            let a = self.construct(this_ctor, &[Value::num(n as f64)])?;
+        if let Some(ctor) = ctor {
+            let a = self.construct(ctor, &[Value::num(n as f64)])?;
+            self.push_host_root(a);
             for i in 0..n {
                 let v = self.get_index(obj, Value::num(i as f64))?;
                 let mapped = if mapping {
@@ -3071,7 +3134,7 @@ impl<'p> Vm<'p> {
             return Ok(a);
         }
         self.preflight_materialized_array(n)?;
-        let mut out = Vec::with_capacity(n.min(4096));
+        let out = self.held_list(Vec::with_capacity(n.min(4096)));
         // A compiled mapping function runs over one reused window, as an
         // array builtin's callback does (`Array.from({ length: n }, f)`).
         let (native, win) = if mapping {
@@ -3089,7 +3152,7 @@ impl<'p> Vm<'p> {
                 }
             });
             match step {
-                Ok(mapped) => out.push(mapped),
+                Ok(mapped) => self.held_push(out, mapped),
                 Err(e) => {
                     failed = Some(e);
                     break;
@@ -3099,7 +3162,10 @@ impl<'p> Vm<'p> {
         self.regs.truncate(win);
         match failed {
             Some(e) => Err(e),
-            None => Ok(self.alloc_array_current_realm(out)),
+            None => {
+                let out = self.held_take(out);
+                Ok(self.alloc_array_current_realm(out))
+            }
         }
     }
 

@@ -2318,15 +2318,16 @@ impl<'p> Vm<'p> {
             }));
             (tf, cf)
         };
-        // Hold the un-rooted wrapper Values across the `then` getter / invocation.
-        let _gc = self.gc_lock_guard();
         if plain {
             // Wrapper allocation cannot execute guest code, so the entry proof
             // still holds. The wrappers themselves re-check later effects.
             return Ok(self.perform_plain_promise_then(this.heap_index(), then_finally, catch_finally));
         }
-        let then = self.get_prop(this, "then")?;
-        self.call_value(then, this, &[then_finally, catch_finally])
+        // The wrappers are held by nothing else while a `then` getter runs.
+        self.with_host_roots(&[this, then_finally, catch_finally], |vm| {
+            let then = vm.get_prop(this, "then")?;
+            vm.call_value(then, this, &[then_finally, catch_finally])
+        })
     }
 
     // ── async functions ──
@@ -2742,28 +2743,27 @@ impl<'p> Vm<'p> {
         }
         let is_promise =
             arg.is_heap() && matches!(self.heap.get(arg.heap_index()), HeapObj::Promise { .. });
-        let p = if is_promise {
-            match self.get_prop(arg, "constructor") {
-                Ok(c) => {
-                    let intrinsic = self.global_by_name("Promise").unwrap_or(Value::UNDEFINED);
-                    if c == intrinsic {
-                        arg.heap_index()
-                    } else {
-                        let p = self.alloc_promise();
-                        self.resolve_fresh_promise(p, arg);
-                        p
-                    }
-                }
-                Err(Thrown(msg)) => {
-                    let e = self.take_thrown(&msg);
-                    self.drive_async_gen(idx, Resume::Throw(e));
-                    return;
-                }
+        if !is_promise {
+            return self.await_operand(arg, idx);
+        }
+        // (Rooted across the user code, as in `await_operand`.)
+        let p = self.with_promise_resolution_root(idx, |vm| {
+            let c = vm.get_prop(arg, "constructor")?;
+            let intrinsic = vm.global_by_name("Promise").unwrap_or(Value::UNDEFINED);
+            if c == intrinsic {
+                return Ok(arg.heap_index());
             }
-        } else {
-            self.to_promise(arg)
-        };
-        self.settle_subscribe(p, idx);
+            let p = vm.alloc_promise();
+            vm.resolve_fresh_promise(p, arg);
+            Ok::<u32, Thrown>(p)
+        });
+        match p {
+            Ok(p) => self.settle_subscribe(p, idx),
+            Err(Thrown(msg)) => {
+                let e = self.take_thrown(&msg);
+                self.drive_async_gen(idx, Resume::Throw(e));
+            }
+        }
     }
 
     /// Advance an async generator: run its body until the next `yield` (resolve
@@ -3000,8 +3000,7 @@ impl<'p> Vm<'p> {
                 g.regs = back;
                 g.handlers = handlers;
             }
-            let p = self.to_promise(awaited);
-            self.settle_subscribe(p, idx);
+            self.await_operand(awaited, idx);
             return;
         }
         // Returned / fell off the end, or threw.
@@ -3126,6 +3125,18 @@ impl<'p> Vm<'p> {
             }
             _ => None,
         }
+    }
+
+    /// Park the suspended `activation` on `v`, the operand of its `await`.
+    fn await_operand(&mut self, v: Value, activation: u32) {
+        let p = if self.is_object_value(v) {
+            // Nothing refers to the activation until it is subscribed, and a
+            // thenable's `then` getter runs before that.
+            self.with_promise_resolution_root(activation, |vm| vm.to_promise(v))
+        } else {
+            self.to_promise(v)
+        };
+        self.settle_subscribe(p, activation);
     }
 
     /// Subscribe a suspended async `activation` to promise `p`: when `p` settles,
@@ -4376,8 +4387,7 @@ impl<'p> Vm<'p> {
                 self.microtasks.push_back(Microtask::AsyncResume { activation: idx, input });
                 return;
             }
-            let p = self.to_promise(awaited);
-            self.settle_subscribe(p, idx);
+            self.await_operand(awaited, idx);
             return;
         };
         if let HeapObj::AsyncState(a) = self.heap.get_mut(idx) {

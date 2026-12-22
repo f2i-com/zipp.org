@@ -938,6 +938,25 @@ impl<'p> Vm<'p> {
                 ));
             }
         }
+        // A legacy sloppy function's own `caller`/`arguments` are read-only and
+        // not configurable: a define may only restate them (freezing a Proxy over
+        // the function sends one). The value was the running activation's until
+        // now; it is stored, for a property reported as constant must stay so.
+        if existing.is_none() && target == 2 && self.fn_has_legacy_caller_prop(idx, key) {
+            let v = if key == "caller" {
+                self.legacy_fn_caller(idx)
+            } else {
+                self.legacy_fn_arguments(idx)
+            };
+            let own = PropAttr {
+                writable: false,
+                enumerable: false,
+                configurable: false,
+                accessor: false,
+                setter: Value::UNDEFINED,
+            };
+            existing = Some((own, v));
+        }
         let extensible = if target == 3 {
             // Exotic objects (TypedArray / Map / Set / Date / RegExp / … whose named
             // own props live in the arr_props side table) keep their extensible flag

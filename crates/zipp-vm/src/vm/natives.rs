@@ -1,4 +1,5 @@
 #![allow(unused_imports)]
+use super::access::ProtoSet;
 use super::*;
 use crate::bytecode::{Instr, Program, UpvalSource};
 use crate::heap::{
@@ -108,36 +109,38 @@ impl<'p> Vm<'p> {
         if !self.is_object_value(iter) {
             return Err(Thrown::from_static("TypeError: iterator is not an object"));
         }
-        let next = self.get_prop(iter, "next")?;
-        let mut out = Vec::new();
-        loop {
-            let res = self.call_value(next, iter, &[])?;
-            if !self.is_object_value(res) {
-                return Err(Thrown::from_static("TypeError: iterator result is not an object"));
+        // The values so far, the iterator and its method are held by nothing
+        // else while a step runs user code.
+        self.with_host_roots(&[iter], |vm| {
+            let next = vm.get_prop(iter, "next")?;
+            vm.push_host_root(next);
+            let out = vm.held_list(Vec::new());
+            let slot = vm.host_root_slot(Value::UNDEFINED);
+            let mut count = 0usize;
+            loop {
+                let res = vm.call_value(next, iter, &[])?;
+                if !vm.is_object_value(res) {
+                    return Err(Thrown::from_static("TypeError: iterator result is not an object"));
+                }
+                vm.host_result_roots[slot] = res;
+                let done = vm.get_prop(res, "done")?;
+                if vm.truthy(done) {
+                    break;
+                }
+                count += 1;
+                if let Err(error) = vm.preflight_native_iteration_work(count as u64) {
+                    vm.iterator_close_quiet(iter);
+                    return Err(error);
+                }
+                let value = vm.get_prop(res, "value")?;
+                vm.held_push(out, value);
+                if let Err(error) = vm.instrument_drain_heap_check(count) {
+                    vm.iterator_close_quiet(iter);
+                    return Err(error);
+                }
             }
-            let done = self.get_prop(res, "done")?;
-            if self.truthy(done) {
-                break;
-            }
-            let next_count = out.len().saturating_add(1);
-            if let Err(error) = self.preflight_native_iteration_work(next_count as u64) {
-                self.iterator_close_quiet(iter);
-                return Err(error);
-            }
-            let value = self.get_prop(res, "value")?;
-            if out.try_reserve(1).is_err() {
-                self.iterator_close_quiet(iter);
-                return Err(Thrown::from_static(
-                    "RangeError: iterator result allocation failed",
-                ));
-            }
-            out.push(value);
-            if let Err(error) = self.instrument_drain_heap_check(out.len()) {
-                self.iterator_close_quiet(iter);
-                return Err(error);
-            }
-        }
-        Ok(out)
+            Ok(vm.held_take(out))
+        })
     }
 
     /// `Math.sumPrecise`'s numbers. Iterate STEP-BY-STEP (the iterable may be
@@ -181,6 +184,11 @@ impl<'p> Vm<'p> {
             return Err(Thrown::from_static(
                 "TypeError: TypedArray.from source is null or undefined",
             ));
+        }
+        // A built-in iterable whose iteration is unobservable, as it stands.
+        if self.builtin_iter_fast(src, true) {
+            let list = self.iterate_to_vec(src)?;
+            return Ok((list.len(), Some(list)));
         }
         let method = self.get_prop(src, "@@iterator")?;
         if method != Value::UNDEFINED && method != Value::NULL && !self.is_callable(method) {
@@ -294,6 +302,17 @@ impl<'p> Vm<'p> {
         if let Some(done) = self.reflect_set_present_fast(a0, kv, value, receiver) {
             return Ok(done);
         }
+        // An element an array has, written through the array itself.
+        if a0 == receiver && kv.is_int() && kv.as_int() >= 0 {
+            let (oi, i) = (a0.heap_index(), kv.as_int() as usize);
+            if matches!(self.heap.get(oi), HeapObj::Array(items) if i < items.len() && !items[i].is_hole())
+                && !self.arr_props.contains_key(&oi)
+                && !self.arguments_objs.contains_key(&oi)
+            {
+                self.set_index(a0, kv, value, false)?;
+                return Ok(true);
+            }
+        }
         let key = self.key_of(kv);
         // Module Namespace exotic [[Set]]: always false.
         if self.module_namespaces.contains_key(&a0.heap_index()) {
@@ -356,247 +375,36 @@ impl<'p> Vm<'p> {
         if key == "length"
             && matches!(self.heap.get(a0.heap_index()), HeapObj::Array(_))
             && self.same_value(a0, receiver)
+            // (An arguments object's `length` is an ordinary data property.)
+            && !self.arguments_objs.contains_key(&a0.heap_index())
         {
             return self.array_write_length(a0.heap_index(), value);
         }
-        // OrdinarySet([[Set]](P,V,Receiver)): find the governing descriptor
-        // (target's own, then up the prototype chain). Only ordinary Object
-        // links carry inline descriptors here; an exotic link falls back to
-        // the simpler target-write below. A class instance's inherited members
-        // are real properties of its (materialized) prototype objects, which
-        // `object_get_prototype_of` walks into like any other chain.
-        let mut governing: Option<(bool, bool, Value)> = None; // (accessor, writable, setter)
-        let mut fell_back = false;
-        let mut ta_chain_node: Option<u32> = None;
-        let mut proxy_chain_node: Option<Value> = None;
-        let mut cur = a0;
-        loop {
-            match self.heap.get(cur.heap_index()) {
-                HeapObj::Object(m) => {
-                    if let Some(i) = m.pos(&key) {
-                        governing = Some((
-                            m.attr_at(i).accessor,
-                            m.attr_at(i).writable,
-                            m.attr_at(i).setter,
-                        ));
-                        break;
-                    }
-                    // The global object's slot-backed bindings are own data
-                    // properties its map does not hold: one governs here, and
-                    // the global's prototype chain is never consulted.
-                    if self.global_this != 0 && cur.heap_index() == self.global_this {
-                        if let Some((_, a)) = self.global_slot_binding_descriptor(&key) {
-                            governing = Some((false, a.writable, Value::UNDEFINED));
-                            break;
-                        }
-                    }
-                    // A private name is never a prototype property: keep the
-                    // class-aware target write for it.
-                    if m.class.is_some() && key.starts_with('#') {
-                        fell_back = true;
-                        break;
-                    }
-                }
-                // A TypedArray on the prototype chain ABSORBS canonical
-                // numeric keys (its [[Set]] governs); handled below.
-                HeapObj::TypedArray { .. } if self.is_canonical_numeric_index(&key) => {
-                    ta_chain_node = Some(cur.heap_index());
-                    break;
-                }
-                // A PROXY on the prototype chain GOVERNS the write: OrdinarySet
-                // recurses as parent.[[Set]](P, V, Receiver), so the `set` trap
-                // runs with the ORIGINAL receiver. Falling through to the generic
-                // arm below skipped the trap entirely, which is what
-                // `super.prop = v` reaching a proxied prototype hit
-                // (staging/sm/class/superPropProxies.js line 23).
-                HeapObj::Proxy { .. } => {
-                    proxy_chain_node = Some(cur);
-                    break;
-                }
-                _ => {
-                    fell_back = true;
-                    break;
-                }
+        // OrdinarySet([[Set]](P,V,Receiver)): the target's own property governs
+        // the write, else the first of that name on its prototype chain, whatever
+        // kind of object holds it.
+        match self.proto_chain_set_from(a0, &key, value, receiver)? {
+            ProtoSet::Setter(setter) => {
+                self.call_value(setter, receiver, &[value])?;
+                Ok(true)
             }
-            let p = self.object_get_prototype_of(cur);
-            if !p.is_heap() {
-                break;
+            ProtoSet::GetterOnly | ProtoSet::NonWritable => Ok(false),
+            ProtoSet::Absorbed => Ok(true),
+            ProtoSet::Proxy(ok) => Ok(ok),
+            // A writable data property, or a new one, belongs on the RECEIVER
+            // and leaves the target alone: `Reflect.set([1,2,3], "length", 0, {})`
+            // gives the plain object a `length` and keeps the array's. An exotic
+            // target that is its own receiver takes the assignment's own-write
+            // paths, which report a rejection (a frozen element, a new property
+            // on a non-extensible object) as this must.
+            ProtoSet::DataWrite
+                if a0 == receiver
+                    && !matches!(self.heap.get(a0.heap_index()), HeapObj::Object(_)) =>
+            {
+                self.set_prop(a0, &key, value, false)
             }
-            cur = p;
+            ProtoSet::DataWrite => self.reflect_set_on_receiver(receiver, kv, value),
         }
-        if let Some(p) = proxy_chain_node {
-            // Same two steps the `a0`-is-a-Proxy case above takes: the trap's
-            // boolean, or (no trap) a receiver-aware forward to the target.
-            if let Some(b) = self.proxy_set_bool(p, &key, value, receiver)? {
-                return Ok(b);
-            }
-            if let Some((t, _, _)) = self.proxy_parts(p.heap_index()) {
-                return self.ordinary_set_with_proxy_receiver(t, receiver, &key, value, false);
-            }
-        }
-        if let Some(c) = ta_chain_node {
-            // parent.[[Set]](P, V, Receiver) reached the TypedArray: same
-            // TA [[Set]] step 1 as above, with the ORIGINAL receiver.
-            if self.ta_view_immutable(c) {
-                return Ok(false);
-            }
-            if self.same_value(Value::heap(c), receiver) {
-                match self.ta_valid_index(c, &key) {
-                    Some(i) => self.ta_element_set(c, i, value)?,
-                    None => self.ta_coerce_for_set(c, value)?,
-                }
-                return Ok(true);
-            }
-            if self.ta_valid_index(c, &key).is_none() {
-                return Ok(true);
-            }
-            let b = self.reflect_set_on_receiver(receiver, kv, value)?;
-            return Ok(b);
-        }
-        // A String exotic object's `length` and in-range char indices are
-        // NON-WRITABLE own data properties, so [[Set]] rejects them. They
-        // live in neither the ObjMap nor `arr_props`, so the fell-back
-        // descriptor probe below saw "absent + extensible" and reported TRUE
-        // for `Reflect.set(new String("hello"), "0", "y")` — the write
-        // no-opped, but the boolean was wrong (sm/Reflect/set.js).
-        if let Some((_, len)) = self.string_exotic_chars(a0) {
-            if key == "length" || canonical_index_str(&key).is_some_and(|i| i < len) {
-                return Ok(false);
-            }
-        }
-        // Does the target's OWN descriptor for `key` (the one the fell-back
-        // arm consults) name an accessor? An accessor's setter runs against
-        // the target here; anything else is a data/absent case whose write
-        // belongs on the RECEIVER when the two differ.
-        let target_own_accessor = match self.heap.get(a0.heap_index()) {
-            HeapObj::Object(m) => m.pos(&key).is_some_and(|i| m.attr_at(i).accessor),
-            _ => {
-                let h = a0.heap_index();
-                let side = match self.heap.get(h) {
-                    HeapObj::Func(_)
-                    | HeapObj::Closure { .. }
-                    | HeapObj::Bound { .. }
-                    | HeapObj::Native(_)
-                    | HeapObj::NativeClosure { .. }
-                    | HeapObj::BoundResolver { .. }
-                    | HeapObj::CombinatorResolver { .. } => self.fn_props.get(&h),
-                    _ => self.arr_props.get(&h),
-                };
-                side.and_then(|m| m.pos(&key).map(|i| m.attr_at(i).accessor))
-                    .unwrap_or(false)
-            }
-        };
-        // A class constructor's static properties (and any accessor defined on
-        // it, which lives among them) are resolved by the static-accessor walk:
-        // its setter runs with the receiver, a getter-only accessor or a
-        // non-writable static rejects, anything else is an ordinary write.
-        if fell_back && matches!(self.heap.get(a0.heap_index()), HeapObj::Class(_)) {
-            return match self.lookup_static_accessor(Some(a0.heap_index()), &key) {
-                Some(Some(setter)) => {
-                    self.call_value(setter, receiver, &[value])?;
-                    Ok(true)
-                }
-                Some(None) => Ok(false),
-                None if self.same_value(a0, receiver) => self.set_prop(a0, &key, value, false),
-                None => self.reflect_set_on_receiver(receiver, kv, value),
-            };
-        }
-        let result = if fell_back {
-            let ok = match self.heap.get(a0.heap_index()) {
-                HeapObj::Object(m) => match m.pos(&key) {
-                    Some(i) => {
-                        if m.attr_at(i).accessor {
-                            m.attr_at(i).setter != Value::UNDEFINED
-                        } else {
-                            m.attr_at(i).writable
-                        }
-                    }
-                    None => m.extensible,
-                },
-                // Exotic/callable targets keep defineProperty'd descriptors
-                // in the arr_props/fn_props side tables — honour them:
-                // accessor-without-setter and non-writable data reject, a
-                // NEW named prop on a non-extensible target rejects.
-                _ => {
-                    let h = a0.heap_index();
-                    let side = match self.heap.get(h) {
-                        HeapObj::Func(_)
-                        | HeapObj::Closure { .. }
-                        | HeapObj::Bound { .. }
-                        | HeapObj::Native(_)
-                        | HeapObj::NativeClosure { .. }
-                        | HeapObj::BoundResolver { .. }
-                        | HeapObj::CombinatorResolver { .. } => self.fn_props.get(&h),
-                        _ => self.arr_props.get(&h),
-                    };
-                    match side.and_then(|m| {
-                        m.pos(&key).map(|i| {
-                            (
-                                m.attr_at(i).accessor,
-                                m.attr_at(i).writable,
-                                m.attr_at(i).setter,
-                            )
-                        })
-                    }) {
-                        Some((true, _, setter)) => setter != Value::UNDEFINED,
-                        Some((_, w, _)) => w,
-                        // A dense array element has no attributes of its own, so
-                        // its writability is the array's integrity level — the
-                        // same predicate the assignment path uses. Reporting a
-                        // flat `true` made `Reflect.set` on a frozen element, a
-                        // sealed hole or a non-extensible new index answer `true`
-                        // for a write it then dropped.
-                        None => match canonical_index_str(&key) {
-                            Some(i) => !self.array_index_write_rejected(h, i),
-                            None => side.map_or(true, |m| m.extensible),
-                        },
-                    }
-                }
-            };
-            if ok {
-                // OrdinarySetWithOwnDescriptor: only an ACCESSOR ownDesc
-                // writes through the target. A data (or absent) ownDesc with
-                // a DIFFERENT Receiver defines on the receiver and leaves the
-                // target untouched — `Reflect.set([1,2,3], "length", 0, {})`
-                // must give the plain object a `length` of 0 and keep the
-                // array at 3, which is the [[GetOwnProperty]]/
-                // [[DefineOwnProperty]] pair `Array.prototype.pop`'s
-                // `Set(O,"length",…)` shows on a proxy receiver
-                // (sm/Array/{pop,shift}-no-has-trap.js).
-                if target_own_accessor || self.same_value(a0, receiver) {
-                    self.set_index(a0, kv, value, false)?;
-                } else {
-                    return self.reflect_set_on_receiver(receiver, kv, value);
-                }
-            }
-            ok
-        } else {
-            match governing {
-                // Accessor: invoke its setter with the RECEIVER as `this`.
-                Some((true, _, setter)) => {
-                    if setter == Value::UNDEFINED {
-                        false
-                    } else {
-                        self.call_value(setter, receiver, &[value])?;
-                        true
-                    }
-                }
-                // Non-writable data property: rejected.
-                Some((false, false, _)) => false,
-                // Writable data property, or a new property: write to the
-                // RECEIVER (CreateDataProperty / overwrite its data prop),
-                // rejecting a non-object receiver or a conflicting own prop.
-                // Receiver.[[GetOwnProperty]] → reject an own accessor or
-                // non-writable data prop, else DefineOwnProperty. (Inlining
-                // only the plain-Object case here reported TRUE for every
-                // rejected write on an exotic receiver — a frozen array's
-                // element, a frozen function's new prop — and for a NEW prop
-                // on ANY non-extensible receiver, where CreateDataProperty
-                // returns false.)
-                _ => self.reflect_set_on_receiver(receiver, kv, value)?,
-            }
-        };
-        Ok(result)
     }
 
     pub(crate) fn reflect_set_on_receiver(
@@ -2118,49 +1926,18 @@ impl<'p> Vm<'p> {
         let out = if let Some((coll, kind)) = live {
             let mut result = (Value::UNDEFINED, true);
             if index != usize::MAX {
-                let mut scanned = 0u64;
-                loop {
-                    // Copy out the (key, value) at `index` (or stop), releasing
-                    // the heap borrow before any allocation below.
-                    let pair: Option<(Value, Value)> = match self.heap.get(coll) {
-                        HeapObj::Set(items) => {
-                            if index >= items.len() {
-                                break;
-                            }
-                            let v = items[index];
-                            (!v.is_hole()).then_some((v, v))
+                if let Some((k, v)) = self.coll_next(coll, &mut index) {
+                    let yielded = match kind {
+                        0 => k,
+                        1 => v,
+                        _ => {
+                            let mut pair = self.heap.take_arr_buf(2);
+                            pair.push(k);
+                            pair.push(v);
+                            self.alloc_array_current_realm(pair)
                         }
-                        HeapObj::Map { keys, vals } => {
-                            if index >= keys.len() {
-                                break;
-                            }
-                            let k = keys[index];
-                            (!k.is_hole()).then_some((k, vals[index]))
-                        }
-                        _ => break, // collection gone
                     };
-                    scanned = scanned.saturating_add(1);
-                    self.preflight_native_iteration_work(scanned)?;
-                    index += 1;
-                    if pair.is_none() && scanned == 1 {
-                        // The step began on a tombstone: past the dead prefix
-                        // in one move (`m.keys().next()` on a queue).
-                        index = index.max(self.coll_dead_prefix(coll));
-                    }
-                    if let Some((k, v)) = pair {
-                        let yielded = match kind {
-                            0 => k,
-                            1 => v,
-                            _ => {
-                                let mut pair = self.heap.take_arr_buf(2);
-                                pair.push(k);
-                                pair.push(v);
-                                self.alloc_array_current_realm(pair)
-                            }
-                        };
-                        result = (yielded, false);
-                        break;
-                    }
+                    result = (yielded, false);
                 }
             }
             // Persist the cursor; on exhaustion latch permanent-done.
@@ -2401,23 +2178,27 @@ impl<'p> Vm<'p> {
                 let on_finally = args.first().copied().unwrap_or(Value::UNDEFINED);
                 let ctor = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let carried = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-                // Hold un-rooted Values across the onFinally / then re-entry.
-                let _gc = self.gc_lock_guard();
-                let result = self.call_value(on_finally, Value::UNDEFINED, &[])?;
-                let promise = self.call_native(PROMISE_RESOLVE, ctor, &[result])?;
-                let thunk_id = if id == FINALLY_THEN {
-                    FINALLY_VALUE_THUNK
-                } else {
-                    FINALLY_THROWER
-                };
-                let thunk_fn = Value::heap(self.heap.alloc(HeapObj::Native(thunk_id)));
-                let thunk = Value::heap(self.heap.alloc(HeapObj::Bound {
-                    target: thunk_fn,
-                    this: Value::UNDEFINED,
-                    args: vec![carried],
-                }));
-                let then_fn = self.get_prop(promise, "then")?;
-                self.call_value(then_fn, promise, &[thunk])?
+                // onFinally, a species constructor and a `then` getter are user code.
+                self.with_host_roots(&[on_finally, ctor, carried], |vm| {
+                    let result = vm.call_value(on_finally, Value::UNDEFINED, &[])?;
+                    vm.push_host_root(result);
+                    let promise = vm.call_native(PROMISE_RESOLVE, ctor, &[result])?;
+                    vm.push_host_root(promise);
+                    let thunk_id = if id == FINALLY_THEN {
+                        FINALLY_VALUE_THUNK
+                    } else {
+                        FINALLY_THROWER
+                    };
+                    let thunk_fn = Value::heap(vm.heap.alloc(HeapObj::Native(thunk_id)));
+                    let thunk = Value::heap(vm.heap.alloc(HeapObj::Bound {
+                        target: thunk_fn,
+                        this: Value::UNDEFINED,
+                        args: vec![carried],
+                    }));
+                    vm.push_host_root(thunk);
+                    let then_fn = vm.get_prop(promise, "then")?;
+                    vm.call_value(then_fn, promise, &[thunk])
+                })?
             }
             FINALLY_VALUE_THUNK => {
                 // `() => value`: ignores its call argument, returns the bound value.
@@ -3100,13 +2881,15 @@ impl<'p> Vm<'p> {
                 if use_default {
                     self.alloc_array_current_realm(items)
                 } else {
-                    let _gc = self.gc_lock_guard();
-                    let target = self.construct(this, &[Value::num(n as f64)])?;
-                    for (i, v) in items.into_iter().enumerate() {
-                        self.create_data_property_or_throw(target, i as u64, v)?;
-                    }
-                    self.set_prop(target, "length", Value::num(n as f64), true)?;
-                    target
+                    self.with_host_roots(args, |vm| {
+                        let target = vm.construct(this, &[Value::num(n as f64)])?;
+                        vm.push_host_root(target);
+                        for (i, v) in items.into_iter().enumerate() {
+                            vm.create_data_property_or_throw(target, i as u64, v)?;
+                        }
+                        vm.set_prop(target, "length", Value::num(n as f64), true)?;
+                        Ok::<Value, Thrown>(target)
+                    })?
                 }
             }
             // `%TypedArray%.from(src, mapFn?)` / `.of(...items)` — `this` is the
@@ -3414,6 +3197,10 @@ impl<'p> Vm<'p> {
                     return Err(Thrown::from_static(
                         "TypeError: Object prototype may only be an Object or null",
                     ));
+                }
+                // A primitive has no prototype to change: it is returned as it is.
+                if !self.is_object_value(o) {
+                    return Ok(o);
                 }
                 // Object.setPrototypeOf returns O, but throws if [[SetPrototypeOf]]
                 // rejects the change (non-extensible / cycle / immutable prototype /
@@ -3787,12 +3574,7 @@ impl<'p> Vm<'p> {
                 };
                 let reviver = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 if self.is_callable(reviver) {
-                    let _gc = self.gc_lock_guard();
-                    let (parsed, srctree) = self.json_parse_with_src(&s)?;
-                    let mut m = crate::heap::ObjMap::new();
-                    m.set("", parsed);
-                    let wrapper = self.alloc_object_current_realm(m);
-                    self.internalize_json(wrapper, "", reviver, Some(&srctree))?
+                    self.json_parse_revived(&s, reviver)?
                 } else {
                     self.json_parse(&s)?
                 }
@@ -3809,8 +3591,6 @@ impl<'p> Vm<'p> {
                 let indent = self.json_indent(space);
                 let replacer = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let (replacer_fn, allowlist) = self.json_resolve_replacer(replacer)?;
-                // Hold un-rooted Values across toJSON/replacer re-entry; suspend GC.
-                let _gc = self.gc_lock_guard();
                 if replacer_fn.is_undefined() && allowlist.is_none() {
                     if let Some(s) = self.json_plain_stringify(a0, &indent) {
                         return Ok(self.alloc_str(s));
@@ -3967,7 +3747,7 @@ impl<'p> Vm<'p> {
             TE_ENCODE | TE_ENCODE_INTO | TE_ENCODING_GET | TD_DECODE | TD_ENCODING_GET
             | TD_FATAL_GET | TD_IGNORE_BOM_GET => self.text_codec_native(id, this, args)?,
             #[cfg(feature = "node")]
-            NODE_HOST_WRITE..=NODE_HOST_TIMER | NODE_HOST_CLONE_FAST => {
+            NODE_HOST_WRITE..=NODE_HOST_TIMER | NODE_HOST_CLONE_FAST | NODE_HOST_CLONE_OP => {
                 self.node_host_native(id, args)?
             }
             #[cfg(feature = "php")]
@@ -4314,15 +4094,16 @@ impl<'p> Vm<'p> {
                 let cap_reject = args.get(2).copied().unwrap_or(Value::UNDEFINED);
                 let is_reject = args.get(3).copied().unwrap_or(Value::FALSE) == Value::TRUE;
                 let arg = args.get(4).copied().unwrap_or(Value::UNDEFINED);
-                // Un-rooted capability functions held across the JS re-entries.
-                let _gc = self.gc_lock_guard();
                 if !self.is_callable(handler) {
                     // Identity → capResolve(arg); Thrower → capReject(reason).
                     let f = if is_reject { cap_reject } else { cap_resolve };
                     self.call_value(f, Value::UNDEFINED, &[arg])?;
                     return Ok(Value::UNDEFINED);
                 }
-                match self.call_value(handler, Value::UNDEFINED, &[arg]) {
+                // The capability functions are used after the handler ran.
+                match self.with_host_roots(&[cap_resolve, cap_reject], |vm| {
+                    vm.call_value(handler, Value::UNDEFINED, &[arg])
+                }) {
                     Ok(v) => self.call_value(cap_resolve, Value::UNDEFINED, &[v])?,
                     Err(Thrown(msg)) => {
                         let e = match self.pending_throw.take() {
@@ -6365,91 +6146,29 @@ impl<'p> Vm<'p> {
             .ta_ctors
             .iter()
             .position(|&c| this.is_heap() && c == this.heap_index());
-        let kind = match kind {
-            Some(k) => k as u8,
-            None => {
-                if this.is_heap()
-                    && self.ta_base_ctor != 0
-                    && this.heap_index() == self.ta_base_ctor
-                {
-                    if id == TA_FROM {
-                        self.array_from(
-                            Value::UNDEFINED,
-                            a0,
-                            a1,
-                            args.get(2).copied().unwrap_or(Value::UNDEFINED),
-                        )?;
-                    }
-                    return Err(Thrown::from_static(
-                        "TypeError: Abstract class TypedArray not directly constructable",
-                    ));
+        if kind.is_none() {
+            if this.is_heap()
+                && self.ta_base_ctor != 0
+                && this.heap_index() == self.ta_base_ctor
+            {
+                if id == TA_FROM {
+                    self.array_from(
+                        Value::UNDEFINED,
+                        a0,
+                        a1,
+                        args.get(2).copied().unwrap_or(Value::UNDEFINED),
+                    )?;
                 }
-                if self.is_constructor(this) {
-                    let _gc = self.gc_lock_guard();
-                    let mapfn = if id == TA_FROM { a1 } else { Value::UNDEFINED };
-                    if mapfn != Value::UNDEFINED && !self.is_callable(mapfn) {
-                        return Err(Thrown::from_static(
-                            "TypeError: TypedArray.from mapfn is not a function",
-                        ));
-                    }
-                    let this_arg = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-                    let (n, list): (usize, Option<Vec<Value>>) = if id == TA_FROM {
-                        self.ta_from_source(a0)?
-                    } else {
-                        self.preflight_native_iteration_work(args.len() as u64)?;
-                        let mut list = Vec::new();
-                        list.try_reserve_exact(args.len()).map_err(|_| {
-                            Thrown::from_static("RangeError: typed array source allocation failed")
-                        })?;
-                        list.extend_from_slice(args);
-                        (args.len(), Some(list))
-                    };
-                    self.preflight_native_iteration_work(n as u64)?;
-                    let target = self.construct(this, &[Value::num(n as f64)])?;
-                    let tidx = match target
-                        .is_heap()
-                        .then(|| self.heap.get(target.heap_index()))
-                    {
-                        Some(HeapObj::TypedArray { buffer, .. }) => {
-                            let b = *buffer;
-                            if self.immutable_buffers.contains(&b) {
-                                return Err(Thrown::from_static(
-                                    "TypeError: TypedArray.from/of constructor returned a TypedArray backed by an immutable ArrayBuffer",
-                                ));
-                            }
-                            target.heap_index()
-                        }
-                        _ => {
-                            return Err(Thrown::from_static(
-                                "TypeError: TypedArray.from/of constructor did not return a TypedArray",
-                            ))
-                        }
-                    };
-                    if self.ta_effective_len(tidx).unwrap_or(0) < n {
-                        return Err(Thrown::from_static(
-                            "TypeError: TypedArray.from/of constructor returned a TypedArray shorter than the requested length",
-                        ));
-                    }
-                    for i in 0..n {
-                        let v = match &list {
-                            Some(l) => l[i],
-                            None => self.get_index(a0, Value::int(i as i32))?,
-                        };
-                        let mv = if mapfn != Value::UNDEFINED {
-                            self.call_value(mapfn, this_arg, &[v, Value::num(i as f64)])?
-                        } else {
-                            v
-                        };
-                        self.ta_element_set(tidx, i, mv)?;
-                    }
-                    return Ok(target);
-                }
+                return Err(Thrown::from_static(
+                    "TypeError: Abstract class TypedArray not directly constructable",
+                ));
+            }
+            if !self.is_constructor(this) {
                 return Err(Thrown::from_static(
                     "TypeError: this is not a TypedArray constructor",
                 ));
             }
-        };
-        let _gc = self.gc_lock_guard();
+        }
         let mapfn = if id == TA_FROM { a1 } else { Value::UNDEFINED };
         if mapfn != Value::UNDEFINED && !self.is_callable(mapfn) {
             return Err(Thrown::from_static(
@@ -6457,33 +6176,86 @@ impl<'p> Vm<'p> {
             ));
         }
         let this_arg = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-        let (n, list): (usize, Option<Vec<Value>>) = if id == TA_FROM {
-            self.ta_from_source(a0)?
-        } else {
-            self.preflight_native_iteration_work(args.len() as u64)?;
-            let mut list = Vec::new();
-            list.try_reserve_exact(args.len()).map_err(|_| {
-                Thrown::from_static("RangeError: typed array source allocation failed")
-            })?;
-            list.extend_from_slice(args);
-            (args.len(), Some(list))
-        };
-        self.preflight_native_iteration_work(n as u64)?;
-        let size = native::TA_KINDS[kind as usize].1;
-        let buf = self.alloc_array_buffer(n * size)?;
-        let target = self.alloc_typed_array(buf, kind, 0, n);
-        let tidx = target.heap_index();
-        for i in 0..n {
-            let v = match &list {
-                Some(l) => l[i],
-                None => self.get_index(a0, Value::int(i as i32))?,
-            };
-            let mv = if mapfn != Value::UNDEFINED {
-                self.call_value(mapfn, this_arg, &[v, Value::num(i as f64)])?
+        // A custom constructor, the mapper and the element coercions are user
+        // code; the values and the result are rooted across them.
+        self.with_host_roots(&[this, a0, mapfn, this_arg], |vm| {
+            let (n, list): (usize, Option<Vec<Value>>) = if id == TA_FROM {
+                vm.ta_from_source(a0)?
             } else {
-                v
+                vm.preflight_native_iteration_work(args.len() as u64)?;
+                let mut list = Vec::new();
+                list.try_reserve_exact(args.len()).map_err(|_| {
+                    Thrown::from_static("RangeError: typed array source allocation failed")
+                })?;
+                list.extend_from_slice(args);
+                (args.len(), Some(list))
             };
-            self.ta_element_set(tidx, i, mv)?;
+            vm.preflight_native_iteration_work(n as u64)?;
+            // Numbers going into a built-in view run no user code.
+            if let (Some(kind), Some(values)) = (kind, &list) {
+                if mapfn == Value::UNDEFINED
+                    && !native::TA_KINDS[kind].2
+                    && values.iter().all(|v| v.is_number())
+                {
+                    let buf = vm.alloc_array_buffer(n * native::TA_KINDS[kind].1)?;
+                    let target = vm.alloc_typed_array(buf, kind as u8, 0, n);
+                    vm.ta_store_numbers(target.heap_index(), 0, values.iter().map(|v| v.as_number_f64()));
+                    return Ok(target);
+                }
+            }
+            let list = list.map(|l| vm.held_list(l));
+            let target = match kind {
+                Some(kind) => {
+                    let buf = vm.alloc_array_buffer(n * native::TA_KINDS[kind].1)?;
+                    vm.alloc_typed_array(buf, kind as u8, 0, n)
+                }
+                None => vm.ta_from_custom_target(this, n)?,
+            };
+            vm.push_host_root(target);
+            let tidx = target.heap_index();
+            for i in 0..n {
+                let v = match list {
+                    Some(l) => match vm.heap.get(l) {
+                        HeapObj::Array(items) => items[i],
+                        _ => Value::UNDEFINED,
+                    },
+                    None => vm.get_index(a0, Value::int(i as i32))?,
+                };
+                let mv = if mapfn != Value::UNDEFINED {
+                    vm.call_value(mapfn, this_arg, &[v, Value::num(i as f64)])?
+                } else {
+                    v
+                };
+                vm.ta_element_set(tidx, i, mv)?;
+            }
+            Ok(target)
+        })
+    }
+
+    /// TypedArrayCreateFromCtor(`ctor`, « `n` ») for `from` / `of`: the view a
+    /// constructor other than this realm's own made, once it is known to be a
+    /// writable one of at least `n` elements.
+    fn ta_from_custom_target(&mut self, ctor: Value, n: usize) -> Result<Value, Thrown> {
+        let target = self.construct(ctor, &[Value::num(n as f64)])?;
+        match target.is_heap().then(|| self.heap.get(target.heap_index())) {
+            Some(HeapObj::TypedArray { buffer, .. }) => {
+                let b = *buffer;
+                if self.immutable_buffers.contains(&b) {
+                    return Err(Thrown::from_static(
+                        "TypeError: TypedArray.from/of constructor returned a TypedArray backed by an immutable ArrayBuffer",
+                    ));
+                }
+            }
+            _ => {
+                return Err(Thrown::from_static(
+                    "TypeError: TypedArray.from/of constructor did not return a TypedArray",
+                ))
+            }
+        }
+        if self.ta_effective_len(target.heap_index()).unwrap_or(0) < n {
+            return Err(Thrown::from_static(
+                "TypeError: TypedArray.from/of constructor returned a TypedArray shorter than the requested length",
+            ));
         }
         Ok(target)
     }
@@ -6749,10 +6521,9 @@ impl<'p> Vm<'p> {
     #[inline(never)]
     fn native_group_by(&mut self, id: u16, args: &[Value]) -> Result<Value, Thrown> {
         use native::*;
-        let _gc = self.gc_lock_guard();
         let src = args.first().copied().unwrap_or(Value::UNDEFINED);
         let cb = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-        if !(cb.is_heap() && self.heap.as_callable(cb.heap_index()).is_some()) {
+        if !self.is_callable(cb) {
             return Err(Thrown::from_static(
                 "TypeError: groupBy callback is not callable",
             ));
@@ -6762,14 +6533,31 @@ impl<'p> Vm<'p> {
                 "TypeError: groupBy items is not iterable",
             ));
         }
-        let mut walker = GroupByWalk::new(self, src)?;
-        if id == OBJ_GROUP_BY {
+        let walker = GroupByWalk::new(self, src)?;
+        self.with_host_roots(&[walker.iter], |vm| vm.group_by_steps(id == OBJ_GROUP_BY, cb, walker))
+    }
+
+    /// The steps of `Object.groupBy` / `Map.groupBy`, whose groups and keys
+    /// live in held lists, and each step's item and key in root slots, until
+    /// the result object owns them.
+    fn group_by_steps(
+        &mut self,
+        by_property: bool,
+        cb: Value,
+        mut walker: GroupByWalk,
+    ) -> Result<Value, Thrown> {
+        let groups = self.held_list(Vec::new());
+        let item_slot = self.host_root_slot(Value::UNDEFINED);
+        let key_slot = self.host_root_slot(Value::UNDEFINED);
+        if by_property {
             let mut map = ObjMap::new();
             let mut i = 0usize;
             while let Some(item) = walker.step(self, i)? {
+                self.host_result_roots[item_slot] = item;
                 let key = walker.close_on_err(self, |vm| {
                     vm.call_value(cb, Value::UNDEFINED, &[item, Value::num(i as f64)])
                 })?;
+                self.host_result_roots[key_slot] = key;
                 i += 1;
                 let ks = walker.close_on_err(self, |vm| vm.to_property_key(key))?;
                 match map.get(&ks) {
@@ -6781,6 +6569,7 @@ impl<'p> Vm<'p> {
                     }
                     None => {
                         let arr = self.alloc_array_current_realm(vec![item]);
+                        self.held_push(groups, arr);
                         map.set(&ks, arr);
                     }
                 }
@@ -6789,11 +6578,13 @@ impl<'p> Vm<'p> {
             self.proto_of.insert(result, Value::NULL);
             Ok(Value::heap(result))
         } else {
+            let held_keys = self.held_list(Vec::new());
             let mut keys: Vec<Value> = Vec::new();
             let mut vals: Vec<Value> = Vec::new();
             let mut finder = super::collections::LocalFinder::new();
             let mut i = 0usize;
             while let Some(item) = walker.step(self, i)? {
+                self.host_result_roots[item_slot] = item;
                 let mut key = walker.close_on_err(self, |vm| {
                     vm.call_value(cb, Value::UNDEFINED, &[item, Value::num(i as f64)])
                 })?;
@@ -6814,7 +6605,10 @@ impl<'p> Vm<'p> {
                     None => {
                         finder.record_push(&self.heap, &keys, key);
                         keys.push(key);
-                        vals.push(self.alloc_array_current_realm(vec![item]));
+                        self.held_push(held_keys, key);
+                        let group = self.alloc_array_current_realm(vec![item]);
+                        vals.push(group);
+                        self.held_push(groups, group);
                     }
                 }
             }

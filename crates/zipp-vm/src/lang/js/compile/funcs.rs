@@ -2192,14 +2192,22 @@ impl<'a> FnCompiler<'a> {
     }
 
     /// Whether compiling a nested function/arrow in `self` could involve any
-    /// direct-value capture (`copy_boxed`, `late_val_candidates`, or a direct-
-    /// value upvalue of `self` / its immediate enclosing snapshot).
+    /// direct-value capture: `copy_boxed`, `late_val_candidates`, or a direct-
+    /// value local or upvalue of `self` or of any function around it. The
+    /// value may be bound several functions out, with none between that has
+    /// captured it yet.
     #[inline]
     fn may_have_val_captures(&self) -> bool {
+        let has_val_upvals = |ups: &UpvalList| {
+            ups.borrow().first().is_some_and(|(_, s, _)| s.is_val())
+        };
         !self.copy_boxed.is_empty()
             || !self.late_val_candidates.is_empty()
-            || self.upvalues.borrow().first().is_some_and(|(_, s, _)| s.is_val())
-            || self.enclosing.last().is_some_and(|e| e.cell_locals.has_val)
+            || has_val_upvals(&self.upvalues)
+            || self
+                .enclosing
+                .iter()
+                .any(|e| e.cell_locals.has_val || has_val_upvals(&e.upvalues))
     }
 
     /// Whether `name` is capturable by a direct child of `self` (either a local

@@ -454,6 +454,53 @@ impl CollIndex {
         }
     }
 
+    /// Follow a compaction (`Vm::coll_index_moved`): each indexed slot `s`
+    /// becomes `moved[s]`. No key is read or hashed. `false` when the index
+    /// has to be built again from the keys instead.
+    fn move_slots(&mut self, moved: &[u32], live: usize) -> bool {
+        self.head = 0;
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            if self.identity {
+                return false;
+            }
+            // Room to add as many entries again as there are now.
+            let cap = (live * 4 + 1).next_power_of_two().clamp(128, self.table.len().max(128));
+            let old = std::mem::replace(&mut self.table, vec![(0, META_EMPTY); cap]);
+            self.mask = cap - 1;
+            self.used = 0;
+            for (tag, slot) in old {
+                if slot != META_EMPTY && slot != META_TOMB {
+                    self.insert_raw(tag, moved[slot as usize]);
+                }
+            }
+            true
+        }
+        #[cfg(feature = "safe-sandbox")]
+        {
+            let _ = live;
+            if let Some(old) = self.chains.take() {
+                let mut chains = Chains::with_buckets((live * 2 + 1).next_power_of_two().max(16));
+                let mut linked = 0;
+                for entry in old.entries.iter().filter(|entry| entry.slot != NO_ENTRY) {
+                    if !chains.insert(entry.repr, entry.key, moved[entry.slot as usize], linked) {
+                        return false;
+                    }
+                    linked += 1;
+                }
+                self.chains = Some(chains);
+                return true;
+            }
+            for slots in self.tree.values_mut() {
+                match slots {
+                    CollSlots::One(slot) => *slot = moved[*slot as usize],
+                    CollSlots::Many(slots) => slots.iter_mut().for_each(|slot| *slot = moved[*slot as usize]),
+                }
+            }
+            true
+        }
+    }
+
     /// Index every LIVE (non-tombstoned) slot of `keys`.
     fn build(heap: &Heap, keys: &[Value]) -> CollIndex {
         let mut ix = CollIndex::with_capacity(keys.len());
@@ -1840,7 +1887,8 @@ impl<'p> Vm<'p> {
 
     /// Drop `key`'s entry (slot `pos`, just tombstoned) from `idx`'s index.
     /// Tombstoning shifts no positions, so the rest of the index stays valid.
-    pub(crate) fn coll_index_remove(&mut self, idx: u32, key: Value, pos: usize) {
+    /// Answers the live entries left, `None` for a collection with no index.
+    pub(crate) fn coll_index_remove(&mut self, idx: u32, key: Value, pos: usize) -> Option<usize> {
         if key.is_heap() {
             let kidx = key.heap_index();
             #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
@@ -1859,25 +1907,51 @@ impl<'p> Vm<'p> {
             collection_index,
             ..
         } = self;
-        if let Some(ix) = collection_index.get_mut(&idx) {
-            ix.remove(heap, key, pos as u32);
-            // A tombstone at the front edge: the dead prefix grows over it
-            // and over the tombstones behind it. The edge only moves forward,
-            // so each slot is passed once in the collection's life.
-            if pos == ix.head {
-                let keys: &[Value] = match heap.get(idx) {
-                    HeapObj::Map { keys, .. } => keys,
-                    HeapObj::Set(items) => items,
-                    _ => &[],
-                };
-                if keys.get(pos).is_some_and(|k| k.is_hole()) {
-                    let mut h = pos + 1;
-                    while h < keys.len() && keys[h].is_hole() {
-                        h += 1;
-                    }
-                    ix.head = h;
+        let ix = collection_index.get_mut(&idx)?;
+        ix.remove(heap, key, pos as u32);
+        // A tombstone at the front edge: the dead prefix grows over it
+        // and over the tombstones behind it. The edge only moves forward,
+        // so each slot is passed once between two compactions.
+        if pos == ix.head {
+            let keys: &[Value] = match heap.get(idx) {
+                HeapObj::Map { keys, .. } => keys,
+                HeapObj::Set(items) => items,
+                _ => &[],
+            };
+            if keys.get(pos).is_some_and(|k| k.is_hole()) {
+                let mut h = pos + 1;
+                while h < keys.len() && keys[h].is_hole() {
+                    h += 1;
                 }
+                ix.head = h;
             }
+        }
+        Some(ix.live)
+    }
+
+    /// The live entries of Map or Set `idx` moved together: slot `s` is now
+    /// `moved[s]`, and there are `live` of them. Every slot is live, so the
+    /// index has no dead prefix, and its storage is sized to what is left.
+    pub(crate) fn coll_index_moved(&mut self, idx: u32, moved: &[u32], live: usize) {
+        if live == 0 {
+            self.coll_index_clear(idx, 0);
+            return;
+        }
+        let Vm {
+            heap,
+            collection_index,
+            ..
+        } = self;
+        let Some(ix) = collection_index.get_mut(&idx) else {
+            return;
+        };
+        if !ix.move_slots(moved, live) {
+            let keys: &[Value] = match heap.get(idx) {
+                HeapObj::Map { keys, .. } => keys,
+                HeapObj::Set(items) => items,
+                _ => &[],
+            };
+            *ix = CollIndex::build(heap, keys);
         }
     }
 
@@ -1889,29 +1963,6 @@ impl<'p> Vm<'p> {
     #[inline]
     pub(crate) fn coll_dead_prefix(&self, idx: u32) -> usize {
         self.collection_index.get(&idx).map_or(0, |ix| ix.head)
-    }
-
-    /// A loop's position `cursor` in the Set or Map `it`, moved past the
-    /// tombstones it stands on: the dead prefix in one move, the rest one at
-    /// a time. Anything else, or a live entry: `cursor` as given.
-    #[inline]
-    pub(crate) fn coll_cursor_past_dead(&self, it: Value, mut cursor: usize) -> usize {
-        if !it.is_heap() {
-            return cursor;
-        }
-        let idx = it.heap_index();
-        let keys: &[Value] = match self.heap.get(idx) {
-            HeapObj::Set(items) => items,
-            HeapObj::Map { keys, .. } => keys,
-            _ => return cursor,
-        };
-        if cursor < keys.len() && keys[cursor].is_hole() {
-            cursor = cursor.max(self.coll_dead_prefix(idx));
-            while cursor < keys.len() && keys[cursor].is_hole() {
-                cursor += 1;
-            }
-        }
-        cursor
     }
 
     /// Reset a Map/Set index after `clear()`. The backing slots stay as
@@ -1934,11 +1985,13 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// Drop collection `idx`'s index entirely. The correct-by-default escape
-    /// hatch for a mutation that replaces a collection instance slot. Absent =
-    /// linear; the index rebuilds lazily on the next indexed lookup.
+    /// Drop collection `idx`'s index and entry numbers entirely. The
+    /// correct-by-default escape hatch for a mutation that replaces a
+    /// collection instance slot. Absent = linear; the index rebuilds lazily on
+    /// the next indexed lookup.
     pub(crate) fn coll_index_invalidate(&mut self, idx: u32) {
         self.collection_index.remove(&idx);
+        self.coll_numbers.remove(&idx);
     }
 
     /// Delete the entry at `pos` (its key `key`) of the WeakMap/WeakSet `idx`.

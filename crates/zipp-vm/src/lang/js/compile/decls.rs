@@ -143,6 +143,15 @@ impl<'a> FnCompiler<'a> {
                 self.recv_regs = save.2;
             }
         }
+        // (What a loop leaves in them its next round overwrites.)
+        if r.is_ok()
+            && self.next_reg > save.0
+            && self.inline_returns.is_empty()
+            && !self.loop_ctx.iter().any(|l| l.is_loop)
+            && (matches!(s, ast::Stmt::VarDecl(_)) || self.scope_shape() == shape)
+        {
+            self.note_dead_temps(save.0, shape);
+        }
         r
     }
 
@@ -200,7 +209,7 @@ impl<'a> FnCompiler<'a> {
     /// declarations) and the function's (`scopes[0]`, where hoists go). Any
     /// scope the statement opens is closed again before it returns. Constant
     /// time, so a body of many statements and many bindings stays linear.
-    fn scope_shape(&self) -> (usize, usize, usize) {
+    pub(crate) fn scope_shape(&self) -> (usize, usize, usize) {
         (
             self.scopes.len(),
             self.scopes.last().map_or(0, |s| s.len()),

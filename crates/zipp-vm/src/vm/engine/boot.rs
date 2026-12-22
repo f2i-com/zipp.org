@@ -523,9 +523,8 @@ impl<'p> Vm<'p> {
             fn_ctor_cache: rustc_hash::FxHashMap::default(),
             direct_eval_cache: rustc_hash::FxHashMap::default(),
             direct_eval_entries: Vec::new(),
-            direct_eval_cache_len: 0,
-            direct_eval_want: false,
-            direct_eval_installed: None,
+            direct_eval_want: None,
+            eval_cache_entry: None,
             external_code_disabled: false,
             pending_yield: None,
             pending_yield_handlers: Vec::new(),
@@ -664,6 +663,7 @@ impl<'p> Vm<'p> {
             lazy_handlers: Vec::new(),
             regex_program_audit_scratch: std::cell::RefCell::new(Vec::new()),
             collection_index: crate::slot_table::SlotTable::default(),
+            coll_numbers: crate::slot_table::SlotTable::default(),
             next_private_brand: 1,
             method_brand: crate::slot_table::SlotTable::default(),
             func_needs_brands: Vec::new(),
@@ -1112,6 +1112,7 @@ impl<'p> Vm<'p> {
             symbol_counter: 0,
             symbol_registry: rustc_hash::FxHashMap::default(),
             symbol_keys: rustc_hash::FxHashMap::default(),
+            symbols_fresh: Vec::new(),
             iterator_proto_root: 0,
             iterator_helper_proto: 0,
             gen_proto: 0,
@@ -1487,11 +1488,16 @@ impl<'p> Vm<'p> {
 
     /// Reserved allocations in the lazy Map/Set SameValueZero indexes.  The
     /// backing keys/values remain charged on their heap objects; this covers
-    /// only the VM-owned hash directory and each index's flat bucket Vec.
+    /// only the VM-owned hash directory and each index's flat bucket Vec, and
+    /// the entry numbers of the compacted ones.
     fn collection_index_resident_bytes(&self) -> usize {
-        self.collection_index.values().fold(
+        let index = self.collection_index.values().fold(
             self.collection_index.resident_bytes(),
             |n, index| n.saturating_add(index.resident_bytes()),
+        );
+        self.coll_numbers.values().fold(
+            index.saturating_add(self.coll_numbers.resident_bytes()),
+            |n, numbers| n.saturating_add(numbers.resident_bytes()),
         )
     }
 

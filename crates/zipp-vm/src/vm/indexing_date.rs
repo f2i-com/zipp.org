@@ -2047,15 +2047,19 @@ impl<'p> Vm<'p> {
                     // multi-byte string decodes the UTF-16 unit at `i` (O(i)) —
                     // a surrogate half is a REAL 1-unit lone-surrogate string.
                     if s.is_ascii() {
-                        return Ok(match s.as_bytes().get(i) {
-                            Some(&b) => Value::heap(b as u32),
-                            None => Value::UNDEFINED,
-                        });
+                        if let Some(&b) = s.as_bytes().get(i) {
+                            return Ok(Value::heap(b as u32));
+                        }
+                    } else if let Some(u) = s.unit_at(i) {
+                        return Ok(self.str_from_unit(u));
                     }
-                    match s.unit_at(i) {
-                        Some(u) => return Ok(self.str_from_unit(u)),
-                        None => return Ok(Value::UNDEFINED),
+                    // Past the end: `String.prototype` answers, which can hold an
+                    // index only once the protector has seen one defined.
+                    if !self.array_proto_has_index {
+                        return Ok(Value::UNDEFINED);
                     }
+                    let k = self.key_of(key);
+                    return self.get_prop(obj, &k);
                 }
                 // Non-index key: `s["length"]`, else resolve via String.prototype
                 // (a computed method name / `@@iterator`), mirroring dot access.
@@ -2067,32 +2071,13 @@ impl<'p> Vm<'p> {
                 self.get_prop(obj, &k)
             }
             // Map and Set are ordinary objects: `map[0]` is an ordinary [[Get]]
-            // of the key "0" (own, then prototype), never the 0th entry. The
-            // positional read the for-of opcodes need is `collection_entry_at`.
+            // of the key "0" (own, then prototype), never the 0th entry (the
+            // for-of opcodes step through `coll_loop_step`).
             HeapObj::Map { .. } | HeapObj::Set(_) => {
                 let k = self.key_of(key);
                 self.get_prop(obj, &k)
             }
             _ => Ok(Value::UNDEFINED),
-        }
-    }
-
-    /// The for-of / spread / destructuring positional step over a Map or Set:
-    /// the `i`-th [key, value] entry of a Map (a fresh pair) or the `i`-th value
-    /// of a Set, in insertion order. Internal only — guest `coll[i]` is
-    /// `get_index`, an ordinary [[Get]]. The callers have already skipped
-    /// tombstones and bounds-checked `i`; anything else reads `undefined`.
-    pub(crate) fn collection_entry_at(&mut self, it: Value, i: usize) -> Value {
-        if !it.is_heap() {
-            return Value::UNDEFINED;
-        }
-        match self.heap.get(it.heap_index()) {
-            HeapObj::Map { keys, vals } => match (keys.get(i), vals.get(i)) {
-                (Some(&k), Some(&v)) => Value::heap(self.heap.alloc(HeapObj::Array(vec![k, v]))),
-                _ => Value::UNDEFINED,
-            },
-            HeapObj::Set(items) => items.get(i).copied().unwrap_or(Value::UNDEFINED),
-            _ => Value::UNDEFINED,
         }
     }
 

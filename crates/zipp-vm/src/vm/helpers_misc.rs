@@ -4988,6 +4988,8 @@ pub(crate) extern "win64" fn jit_get_index(
                             }
                             bits
                         }
+                        // (An index on `String.prototype` is the interpreter's.)
+                        None if vm.array_proto_has_index => crate::codegen::SELF_CALL_DEOPT,
                         None => Value::UNDEFINED.bits(),
                     };
                 }
@@ -5317,6 +5319,8 @@ pub(crate) extern "win64" fn jit_get_index(
             Some(i) => {
                 let bits = match s.as_bytes().get(i) {
                     Some(&b) => Value::heap(b as u32).bits(),
+                    // (An index on `String.prototype` is the interpreter's.)
+                    None if vm.array_proto_has_index => return crate::codegen::SELF_CALL_DEOPT,
                     None => Value::UNDEFINED.bits(),
                 };
                 // SAFETY: `s` and `vm` borrows end before taking `&mut *vm_raw`;
@@ -17127,7 +17131,7 @@ fn add_run_proof(
                 name.to_string()
             }
             AddRunKey::Symbol(kidx) => match vm.heap.get(*kidx) {
-                HeapObj::Symbol { prop_key, .. } => prop_key.clone(),
+                HeapObj::Symbol { prop_key, .. } => prop_key.to_string(),
                 _ => return None,
             },
         };
@@ -17463,7 +17467,7 @@ pub(crate) fn sym_add_memo_hit(vm: &mut Vm, oidx: u32, kidx: u32, val_bits: u64)
         }
     } else {
         let key = match vm.heap.get(kidx) {
-            HeapObj::Symbol { prop_key, .. } => prop_key.clone(),
+            HeapObj::Symbol { prop_key, .. } => prop_key.to_string(),
             _ => return false,
         };
         match vm.heap.get_mut(oidx) {
@@ -17477,7 +17481,7 @@ pub(crate) fn sym_add_memo_hit(vm: &mut Vm, oidx: u32, kidx: u32, val_bits: u64)
     #[cfg(feature = "safe-sandbox")]
     let slot = {
         let key = match vm.heap.get(kidx) {
-            HeapObj::Symbol { prop_key, .. } => prop_key.clone(),
+            HeapObj::Symbol { prop_key, .. } => prop_key.to_string(),
             _ => return false,
         };
         match vm.heap.get_mut(oidx) {
@@ -17527,7 +17531,7 @@ impl Vm<'_> {
                     if let Some(class) = m.class {
                         let mut hops = [(0u32, 0u32); ADD_WAY_HOPS];
                         if let Some(n) = self.class_add_chain(oidx, class, k, &mut hops) {
-                            add_info = Some((prop_key.clone(), m.shape(), class, n, hops));
+                            add_info = Some((prop_key.to_string(), m.shape(), class, n, hops));
                         }
                     }
                 }
@@ -20452,67 +20456,17 @@ pub(crate) extern "win64" fn jit_iter_next(
             None => {}
         }
     }
-    // ── plain Set positional walk ── skips tombstones (`Value::HOLE`) without
-    // leaving native code or requiring a frame.
-    if let HeapObj::Set(items) = vm.heap.get(it_heap_idx) {
-        let idx_reg = idx_reg as usize;
-        let mut cur = crate::vm::helpers_numeric::array_index(Value::from_bits(unsafe {
-            *regs.add(idx_reg)
-        }))
-        .unwrap_or(0);
-        if cur < items.len() && items[cur].is_hole() {
-            cur = cur.max(vm.coll_dead_prefix(it_heap_idx));
-        }
-        while cur < items.len() && items[cur].is_hole() {
-            cur += 1;
-        }
-        if cur < items.len() {
-            let v = items[cur];
-            unsafe {
+    // ── plain Set or Map positional walk ── skips tombstones (`Value::HOLE`)
+    // without leaving native code or requiring a frame.
+    // A Map's `[k, v]` comes from the pooled array allocator.
+    let cursor = Value::from_bits(unsafe { *regs.add(idx_reg as usize) });
+    if let Some(step) = vm.coll_loop_step(it, cursor) {
+        unsafe {
+            if let Some((v, cursor)) = step {
                 *regs.add(value_dst) = v.bits();
-                *regs.add(done_dst) = Value::bool(false).bits();
-                *regs.add(idx_reg) = Value::int((cur + 1) as i32).bits();
+                *regs.add(idx_reg as usize) = cursor.bits();
             }
-        } else {
-            unsafe {
-                *regs.add(done_dst) = Value::bool(true).bits();
-                *regs.add(idx_reg) = Value::int(cur as i32).bits();
-            }
-        }
-        iterstats::native_step();
-        return 0;
-    }
-    // ── plain Map positional walk ── skips tombstones (`Value::HOLE`) and builds
-    // `[k, v]` via the pooled array allocator without requiring a frame.
-    if let HeapObj::Map { keys, vals } = vm.heap.get(it_heap_idx) {
-        let idx_reg = idx_reg as usize;
-        let mut cur = crate::vm::helpers_numeric::array_index(Value::from_bits(unsafe {
-            *regs.add(idx_reg)
-        }))
-        .unwrap_or(0);
-        if cur < keys.len() && keys[cur].is_hole() {
-            cur = cur.max(vm.coll_dead_prefix(it_heap_idx));
-        }
-        while cur < keys.len() && keys[cur].is_hole() {
-            cur += 1;
-        }
-        if cur < keys.len() {
-            let k = keys[cur];
-            let v = vals[cur];
-            let mut pair = vm.heap.take_arr_buf(2);
-            pair.push(k);
-            pair.push(v);
-            let arr = Value::heap(vm.heap.alloc_array_settled(pair));
-            unsafe {
-                *regs.add(value_dst) = arr.bits();
-                *regs.add(done_dst) = Value::bool(false).bits();
-                *regs.add(idx_reg) = Value::int((cur + 1) as i32).bits();
-            }
-        } else {
-            unsafe {
-                *regs.add(done_dst) = Value::bool(true).bits();
-                *regs.add(idx_reg) = Value::int(cur as i32).bits();
-            }
+            *regs.add(done_dst) = Value::bool(step.is_none()).bits();
         }
         iterstats::native_step();
         return 0;

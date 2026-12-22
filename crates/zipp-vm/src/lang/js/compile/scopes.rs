@@ -232,6 +232,9 @@ impl<'a> FnCompiler<'a> {
             catch_param_regs: HashSet::default(),
             chain_bails: Vec::new(),
             loop_ctx: Vec::new(),
+            dead_temps: Vec::new(),
+            stale_regs: Vec::new(),
+            stale_scanned: 0,
             handler_depth: 0,
             using_scope_reg: None,
             self_name: None,
@@ -654,6 +657,38 @@ impl<'a> FnCompiler<'a> {
     pub(crate) fn set_next_reg(&mut self, r: Reg) {
         if r < BOOL_BASE {
             self.next_reg = r;
+            // The registers from `r` up are for the next to ask.
+            while self.dead_temps.last().is_some_and(|d| d.1 > r) {
+                let d = self.dead_temps.pop().unwrap();
+                if d.0 < r {
+                    self.dead_temps.push((d.0, r));
+                }
+            }
+        }
+    }
+
+    /// Record in `dead_temps` the registers a statement that is over took from
+    /// `from` up, less those of the names it left bound: the entries its
+    /// scopes gained since `before` (`scope_shape`).
+    pub(crate) fn note_dead_temps(&mut self, from: Reg, before: (usize, usize, usize)) {
+        while self.dead_temps.last().is_some_and(|d| d.0 >= from) {
+            self.dead_temps.pop();
+        }
+        let mut bound: Vec<Reg> = Vec::new();
+        for (scope, before) in [(self.scopes.last(), before.1), (self.scopes.first(), before.2)] {
+            let gained = scope.and_then(|s| s.get(before..)).unwrap_or_default();
+            bound.extend(gained.iter().filter_map(|(_, slot)| slot.reg()));
+        }
+        bound.sort_unstable();
+        let mut at = from;
+        for end in bound.into_iter().chain([self.next_reg]) {
+            if at < end {
+                match self.dead_temps.last_mut() {
+                    Some(d) if d.1 == at => d.1 = end,
+                    _ => self.dead_temps.push((at, end)),
+                }
+            }
+            at = at.max(end.saturating_add(1));
         }
     }
 
@@ -711,6 +746,37 @@ impl<'a> FnCompiler<'a> {
     }
     pub(crate) fn here(&self) -> u32 {
         self.code.len() as u32
+    }
+
+    /// `here`, for the first instruction of a loop. Ahead of a loop that is in
+    /// no other loop, clear the registers earlier statements may have left an
+    /// object in and no name is bound to: the collector takes every register
+    /// of a frame for a root, so such an object lived as long as the loop ran,
+    /// and with the first node of a list the loop appends to, the whole list.
+    /// (An inner loop's leftovers are overwritten as the outer loop goes
+    /// round.)
+    pub(crate) fn loop_head(&mut self) -> u32 {
+        if !self.loop_ctx.iter().any(|l| l.is_loop) {
+            let written = self.code[self.stale_scanned..].iter().filter_map(object_dst);
+            self.stale_regs.extend(written.filter(|&r| r < BOOL_BASE));
+            self.stale_regs.sort_unstable();
+            self.stale_regs.dedup();
+            let (live, mut dead) = (self.next_reg, self.dead_temps.iter().peekable());
+            let mut clear = Vec::new();
+            self.stale_regs.retain(|&r| {
+                while dead.next_if(|d| d.1 <= r).is_some() {}
+                let unused = r >= live || dead.peek().is_some_and(|d| d.0 <= r);
+                if unused {
+                    clear.push(r);
+                }
+                !unused
+            });
+            for dst in clear {
+                self.emit(Instr::LoadUndefined { dst });
+            }
+            self.stale_scanned = self.code.len();
+        }
+        self.here()
     }
 
     pub(crate) fn push_scope(&mut self) {
@@ -1198,6 +1264,51 @@ impl<'a> FnCompiler<'a> {
     }
 }
 
+/// The register `i` may leave an object in that is the program's own (not a
+/// number, a boolean or one of the engine's hidden values): what `loop_head`
+/// clears.
+fn object_dst(i: &Instr) -> Option<Reg> {
+    match *i {
+        Instr::Move { dst, .. }
+        | Instr::NewObject { dst, .. }
+        | Instr::NewPlannedObject { dst, .. }
+        | Instr::FinalizeObject { dst, .. }
+        | Instr::FinalizeObjectKeyed { dst, .. }
+        | Instr::NewArray { dst, .. }
+        | Instr::ArrayCtor { dst, .. }
+        | Instr::ArrayFrom { dst, .. }
+        | Instr::ArrayRest { dst, .. }
+        | Instr::ObjectRest { dst, .. }
+        | Instr::NewMap { dst, .. }
+        | Instr::NewSet { dst, .. }
+        | Instr::New { dst, .. }
+        | Instr::NewSpread { dst, .. }
+        | Instr::MakeFunc { dst, .. }
+        | Instr::MakeClosure { dst, .. }
+        | Instr::MakeArrow { dst, .. }
+        | Instr::JsonParse { dst, .. }
+        | Instr::LoadGlobal { dst, .. }
+        | Instr::LoadGlobalDyn { dst, .. }
+        | Instr::CellGet { dst, .. }
+        | Instr::UpvalGet { dst, .. }
+        | Instr::GetProp { dst, .. }
+        | Instr::GetIndex { dst, .. }
+        | Instr::Call { dst, .. }
+        | Instr::CallWithThis { dst, .. }
+        | Instr::CallMethod { dst, .. }
+        | Instr::CallMethodComputed { dst, .. }
+        | Instr::CallSpread { dst, .. }
+        | Instr::CallWithThisSpread { dst, .. }
+        | Instr::CallMethodSpread { dst, .. }
+        | Instr::CallMethodComputedSpread { dst, .. }
+        | Instr::StaticFn { dst, .. }
+        | Instr::DirectEval { dst, .. }
+        | Instr::Await { dst, .. }
+        | Instr::Yield { dst, .. } => Some(dst),
+        _ => None,
+    }
+}
+
 /// `reg_kinds` bits (see `FnCompiler::note_reg_kind`).
 pub(crate) const KIND_BOOL: u8 = 1;
 pub(crate) const KIND_NUM: u8 = 2;
@@ -1410,5 +1521,49 @@ mod reg_classes_tests {
             .max()
             .unwrap_or(0);
         assert!(recv.iter().all(|&r| r > ordinary_top), "receivers {recv:?} below ordinary top {ordinary_top}");
+    }
+
+    /// The registers written with an object ahead of the first loop of `run`
+    /// and with nothing else before it.
+    fn objects_into_the_loop(source: &str) -> Vec<Reg> {
+        let program = compile(source);
+        let f = named(&program, "run");
+        let end = f
+            .code
+            .iter()
+            .enumerate()
+            .find_map(|(ip, i)| match *i {
+                Instr::Jump { target } if (target as usize) < ip => Some(target as usize),
+                Instr::JumpIfFalse { target, .. } | Instr::JumpIfTrue { target, .. }
+                    if (target as usize) < ip =>
+                {
+                    Some(target as usize)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no loop:\n{:#?}", f.code));
+        let mut held = std::collections::BTreeSet::new();
+        for i in &f.code[..end] {
+            if let Some(dst) = object_dst(i) {
+                held.insert(dst);
+            } else if let Instr::LoadUndefined { dst } | Instr::LoadInt { dst, .. } = *i {
+                held.remove(&dst);
+            }
+        }
+        held.into_iter().collect()
+    }
+
+    #[test]
+    fn a_loop_starts_without_the_objects_of_the_statements_before_it() {
+        for (source, named_objects) in [
+            ("function run(n) { const q = { h: null, t: null }; q.h = q.t = { v: 0, n: null }; let s = 0;
+              for (let i = 0; i < n; i++) { q.t.n = { v: i, n: null }; q.t = q.t.n; s += q.h.v; q.h = q.h.n; } return s; } run(9);", 1),
+            ("function run(n) { const q = { h: null }; q.h = q.t = { v: 0 }; let i = 0; while (i < n) { i++; q.h = q.h.n; } } run(9);", 1),
+            ("function run(n) { let t = make(n).first.next, s = 0; if (n) { t.a.b = make(1).c; const { x } = make(2); while (s < n) s += x; } } run(9);", 2),
+        ] {
+            let held = objects_into_the_loop(source);
+            let program = compile(source);
+            assert_eq!(held.len(), named_objects, "registers {held:?} hold an object:\n{:#?}", named(&program, "run").code);
+        }
     }
 }

@@ -273,21 +273,17 @@ console.log("module-rec:" + sum);
 const FN_CTOR_CACHE_MAX_SOURCE: usize = 64 * 1024;
 const FN_CTOR_CACHE_MAX_ENTRIES: usize = 4096;
 
-/// Whether an eval program creates no binding when it is installed: no
-/// `var`, function, `let`/`const` or class declaration, at its top level or
-/// into the caller's EvalScope. Everything such a program does on a run
-/// happens in `execute_eval_program`.
-fn eval_program_declares_nothing(p: &crate::bytecode::Program) -> bool {
-    p.eval_dynamic_names.is_empty()
-        && p.hoisted_globals.is_empty()
-        && p.decl_globals.is_empty()
+/// Whether an eval program, installed once, can be run again for a repeat of
+/// the same eval: everything a run does happens in `declare_eval` and
+/// `execute_eval_program`. (Not one with a class in it: the class's private
+/// names belong to the installed class definition.)
+fn cacheable_eval_program(p: &crate::bytecode::Program) -> bool {
+    p.classes.is_empty()
         && p.lexical_globals.is_empty()
         && p.const_globals.is_empty()
-        && p.classes.is_empty()
         && p.module_decl_globals.is_empty()
         && p.module_imports.is_empty()
         && p.module_exports.is_empty()
-        && p.functions.iter().all(|f| f.name_global.is_none())
 }
 
 impl<'p> Vm<'p> {
@@ -751,12 +747,32 @@ impl<'p> Vm<'p> {
                     if self.realm_global_objs.is_empty() && self.realm_fns.is_empty() =>
                 {
                     let id = *id;
-                    return self.call_native(id, this, args);
+                    return self.call_native_held(id, this, args);
                 }
                 _ => {}
             }
         }
-        self.call_value_exotic(callee, this, args)
+        self.with_host_roots(&[callee, this], |vm| {
+            vm.with_host_roots(args, |vm| vm.call_value_exotic(callee, this, args))
+        })
+    }
+
+    /// [`Vm::call_native`] with the receiver and the arguments kept alive for
+    /// the whole call. A built-in reads them from Rust locals after running
+    /// user code (a `valueOf`, a getter, a callback), and here nothing else
+    /// need hold them: the caller may be another built-in passing a Value it
+    /// just made, or a spread's arguments, copied out of an array that the
+    /// user code can empty. (A call the dispatch loop makes itself has them in
+    /// the caller's registers.)
+    #[inline]
+    pub(crate) fn call_native_held(&mut self, id: u16, this: Value, args: &[Value]) -> Result<Value, Thrown> {
+        if !this.is_heap() && !args.iter().any(|a| a.is_heap()) {
+            return self.call_native(id, this, args);
+        }
+        self.with_host_roots(args, |vm| {
+            vm.push_host_root(this);
+            vm.call_native(id, this, args)
+        })
     }
 
     /// A loose for-of loop's step, `_step = _iterator()` with `_iterator`
@@ -922,10 +938,9 @@ impl<'p> Vm<'p> {
         if callee.is_heap() {
             if let HeapObj::Wrapped { target, .. } = self.heap.get(callee.heap_index()) {
                 let t = *target;
-                let _gc = self.gc_lock_guard(); // wargs held across allocating calls
-                                                // The wrapper's CALLER realm: a wrapper built by a createRealm
-                                                // child's `evaluate` re-wraps callable results (and throws its
-                                                // boundary TypeErrors) with the CHILD's identities.
+                // The wrapper's CALLER realm: a wrapper built by a createRealm
+                // child's `evaluate` re-wraps callable results (and throws its
+                // boundary TypeErrors) with the CHILD's identities.
                 let wr = self.get_function_realm(callee);
                 let prev_ncr = self.native_callee_realm;
                 let adopt = |vm: &mut Self, msg: &str| {
@@ -942,7 +957,12 @@ impl<'p> Vm<'p> {
                 let mut wargs = Vec::with_capacity(args.len());
                 for &a in args {
                     match self.wrap_realm_value(a) {
-                        Ok(w) => wargs.push(w),
+                        Ok(w) => {
+                            // (`call_value`'s scope for an exotic callee
+                            // releases it.)
+                            self.push_host_root(w);
+                            wargs.push(w)
+                        }
                         Err(t) => {
                             self.native_callee_realm = prev_ncr;
                             if self.pending_throw.is_none() {
@@ -3706,9 +3726,9 @@ impl<'p> Vm<'p> {
         // assembled source before standalone parameter parsing/allocation, so
         // the marker also suppresses exactly this matching second charge.
         let fn_ctor = std::mem::take(&mut self.pending_fn_ctor_eval);
-        // Likewise one-shot: the DirectEval arm asking which program this
-        // compile installs (see `direct_eval_cache`).
-        let report_install = std::mem::take(&mut self.direct_eval_want);
+        // Likewise one-shot: the DirectEval arm asking to remember the program
+        // this compile installs (see `direct_eval_cache`).
+        let mut cache_entry = self.direct_eval_want.take();
         // One-shot too: the module scope the DirectEval arm found for its
         // caller (`Vm::module_scope_of`). Only a direct eval is given one.
         let module_scope = std::mem::take(&mut self.eval_caller_scope).filter(|_| direct);
@@ -3760,6 +3780,33 @@ impl<'p> Vm<'p> {
                     None,
                 );
             }
+        }
+        // An indirect eval, or a host's evaluation, of a source run before: the
+        // same reuse, under the DirectEval arm's conditions.
+        if !direct
+            && !fn_ctor
+            && var_env_global
+            && this_override.is_none()
+            && exact_src.is_none()
+            && origin.is_none()
+            && code.len() <= crate::vm::DIRECT_EVAL_CACHE_MAX_SOURCE
+            && !code.contains('`')
+            && self.eval_reuse_allowed()
+        {
+            let key = crate::vm::DirectEvalKey {
+                func_id: u32::MAX,
+                site: u16::MAX,
+                flags: (force_strict as u8) | (force_new_target_ok as u8) << 1 | (ban_arguments as u8) << 2,
+                mask: 0,
+                src: code,
+            };
+            if let Some((base_func, decls)) = self.cached_direct_eval(&key) {
+                if let Some(d) = decls {
+                    self.declare_eval(&d, true, false, None)?;
+                }
+                return self.execute_eval_program(base_func, None, None, caller_new_target, None, None, None);
+            }
+            cache_entry = self.direct_eval_want.take();
         }
         // 1. Parse: the true Script goal plus what only the call site knows
         // (caller strictness, new.target / super validity). `import`/`export`
@@ -3950,13 +3997,7 @@ impl<'p> Vm<'p> {
                 None,
             );
         }
-        // A program that declares nothing does all its per-run work in
-        // `execute_eval_program`; installing it again would install the same
-        // code. Report where it lands (the base `prepare_eval_program`
-        // assigns) so the caller can re-run it.
-        if report_install && eval_program_declares_nothing(&eval_prog) {
-            self.direct_eval_installed = Some((self.main_func_count + self.eval_funcs.len()) as u32);
-        }
+        self.eval_cache_entry = cache_entry.filter(|_| cacheable_eval_program(&eval_prog));
         self.eval_link_scope = module_scope;
         self.run_eval_program(
             eval_prog,
@@ -4196,7 +4237,7 @@ impl<'p> Vm<'p> {
         let sym = |vm: &mut Self, key: &str| {
             Value::heap(vm.heap.alloc(HeapObj::Symbol {
                 desc: Value::UNDEFINED,
-                prop_key: key.to_string(),
+                prop_key: crate::heap::SymbolKey::named(key),
             }))
         };
         let async_iterator = sym(self, "@@asyncIterator");

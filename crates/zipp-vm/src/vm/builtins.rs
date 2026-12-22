@@ -322,14 +322,11 @@ pub(super) fn promise_pristine_enabled() -> bool {
     }
 }
 
-/// Conservative comparison bound for the two TypedArray sort implementations.
-/// The callback path is insertion sort (quadratic in the adversarial case); the
-/// intrinsic comparator delegates to Rust's comparison sort (O(n log n)).
-fn typed_array_sort_work_bound(len: usize, callback: bool) -> u64 {
+/// Conservative comparison bound for the two TypedArray sort implementations:
+/// the merge sort a comparator drives and Rust's sort of the encoded keys.
+fn typed_array_sort_work_bound(len: usize) -> u64 {
     let n = len as u64;
-    if callback {
-        n.saturating_mul(n.saturating_sub(1)) / 2
-    } else if n <= 1 {
+    if n <= 1 {
         0
     } else {
         let levels = u64::BITS - (n - 1).leading_zeros();
@@ -350,7 +347,7 @@ impl<'p> Vm<'p> {
                 "TypeError: the comparator argument must be a function or undefined",
             ));
         }
-        self.preflight_native_iteration_work(typed_array_sort_work_bound(len, callback))?;
+        self.preflight_native_iteration_work(typed_array_sort_work_bound(len))?;
         if !callback {
             // No guest code can resize the validated view during the sort.
             // Encode both domains as unsigned keys. Equal keys represent
@@ -409,26 +406,11 @@ impl<'p> Vm<'p> {
             return Ok(result);
         }
 
-        // The comparator can allocate and re-enter the VM. Keep the snapshot
-        // (including any heap BigInts) alive until all stores have finished.
-        let _gc = self.gc_lock_guard();
+        // Array.prototype.sort's merge sort: the elements are Numbers or
+        // BigInts, never undefined, and a heap BigInt is rooted there. Nothing
+        // below runs guest code.
         let mut snap = self.ta_snapshot(idx);
-        let n = snap.len();
-        for i in 1..n {
-            let mut j = i;
-            while j > 0 {
-                let r =
-                    self.call_value(cmp, Value::UNDEFINED, &[snap[j - 1], snap[j]])?;
-                // ToNumber on the comparator result (observable on
-                // objects; abrupt propagates; NaN acts as +0).
-                if self.to_number_strict(r)? > 0.0 {
-                    snap.swap(j - 1, j);
-                    j -= 1;
-                } else {
-                    break;
-                }
-            }
-        }
+        self.sort_values_held(Value::heap(idx), &mut snap, cmp)?;
         if copy {
             return self.ta_build_from(kind, &snap);
         }
@@ -1731,6 +1713,8 @@ impl<'p> Vm<'p> {
                     match self.proto_of.get_copied(cur) {
                         Some(p) if p.is_heap() => cur = p.heap_index(),
                         Some(_) => return None,
+                        // (A built-in constructor inherits from Function's.)
+                        None if m.is_ctor => return None,
                         None => {
                             if self.obj_proto != 0 && cur != self.obj_proto {
                                 cur = self.obj_proto;
@@ -4288,16 +4272,17 @@ impl<'p> Vm<'p> {
                 // detach buffers), then each element is re-Get, mapped, and Set
                 // into the destination (per-element [[Set]] semantics: coercion
                 // throws propagate; an out-of-bounds destination write no-ops).
-                // The destination is held across user callbacks: guard the GC.
-                let _gc = self.gc_lock_guard();
+                // The destination is rooted across the user callbacks.
                 let dest = self.ta_species_create(idx, len)?;
-                for i in 0..len {
-                    let e = self.ta_element_get(idx, i);
-                    // A leaf callback runs without a frame (`run_cb_elem`).
-                    let r = self.run_cb_elem(&None, 0, a0, &[e, Value::num(i as f64), recv], a1)?;
-                    self.ta_element_set(dest.heap_index(), i, r)?;
-                }
-                Ok(Some(dest))
+                self.with_host_roots(&[dest], |vm| {
+                    for i in 0..len {
+                        let e = vm.ta_element_get(idx, i);
+                        // A leaf callback runs without a frame (`run_cb_elem`).
+                        let r = vm.run_cb_elem(&None, 0, a0, &[e, Value::num(i as f64), recv], a1)?;
+                        vm.ta_element_set(dest.heap_index(), i, r)?;
+                    }
+                    Ok(Some(dest))
+                })
             }
             "forEach" | "filter" | "find" | "findIndex" | "findLast" | "findLastIndex"
             | "every" | "some" => {
@@ -4305,71 +4290,69 @@ impl<'p> Vm<'p> {
                     return Err(Thrown::join3("TypeError: ", &*name, " callback is not a function"));
                 }
                 self.preflight_native_iteration_work(len as u64)?;
-                // `mapped` holds Values across user callbacks: guard the GC.
-                let _gc = self.gc_lock_guard();
+                let backward = matches!(name, "findLast" | "findLastIndex");
                 let mut mapped: Vec<Value> = Vec::new();
-                let order: Vec<usize> = if name == "findLast" || name == "findLastIndex" {
-                    (0..len).rev().collect()
-                } else {
-                    (0..len).collect()
-                };
-                for &i in &order {
-                    // Read each element fresh (the spec re-Gets per iteration, so a
-                    // callback that mutates the TypedArray is observed — values are
-                    // not cached before iteration).
-                    let e = self.ta_element_get(idx, i);
-                    let r = self.run_cb_elem(&None, 0, a0, &[e, Value::num(i as f64), recv], a1)?;
-                    match name {
-                        "forEach" => {}
+                self.with_host_roots(&[], |vm| {
+                    // Numbers need no roots across the callbacks. A BigInt can
+                    // be a heap value: the element in hand and the kept ones
+                    // are then held by the root stack.
+                    let slot = vm.host_root_slot(Value::UNDEFINED);
+                    for step in 0..len {
+                        let i = if backward { len - 1 - step } else { step };
+                        // Read each element fresh (the spec re-Gets per iteration, so a
+                        // callback that mutates the TypedArray is observed — values are
+                        // not cached before iteration).
+                        let e = vm.ta_element_get(idx, i);
+                        vm.host_result_roots[slot] = e;
+                        let r = vm.run_cb_elem(&None, 0, a0, &[e, Value::num(i as f64), recv], a1)?;
+                        match name {
+                            "forEach" => {}
+                            "filter" => {
+                                if vm.truthy(r) {
+                                    mapped.push(e);
+                                    vm.push_host_root(e);
+                                }
+                            }
+                            "find" | "findLast" => {
+                                if vm.truthy(r) {
+                                    return Ok(Some(e));
+                                }
+                            }
+                            "findIndex" | "findLastIndex" => {
+                                if vm.truthy(r) {
+                                    return Ok(Some(Value::num(i as f64)));
+                                }
+                            }
+                            "every" => {
+                                if !vm.truthy(r) {
+                                    return Ok(Some(Value::bool(false)));
+                                }
+                            }
+                            "some" => {
+                                if vm.truthy(r) {
+                                    return Ok(Some(Value::bool(true)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Some(match name {
                         "filter" => {
-                            if self.truthy(r) {
-                                mapped.push(e);
+                            // Result via TypedArraySpeciesCreate (constructor[@@species]),
+                            // AFTER the callbacks (filter captures the kept count first).
+                            let dest = vm.ta_species_create(idx, mapped.len())?;
+                            for (i, v) in mapped.iter().enumerate() {
+                                vm.ta_element_set(dest.heap_index(), i, *v)?;
                             }
+                            dest
                         }
-                        "find" => {
-                            if self.truthy(r) {
-                                return Ok(Some(e));
-                            }
-                        }
-                        "findLast" => {
-                            if self.truthy(r) {
-                                return Ok(Some(e));
-                            }
-                        }
-                        "findIndex" | "findLastIndex" => {
-                            if self.truthy(r) {
-                                return Ok(Some(Value::num(i as f64)));
-                            }
-                        }
-                        "every" => {
-                            if !self.truthy(r) {
-                                return Ok(Some(Value::bool(false)));
-                            }
-                        }
-                        "some" => {
-                            if self.truthy(r) {
-                                return Ok(Some(Value::bool(true)));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(Some(match name {
-                    "filter" => {
-                        // Result via TypedArraySpeciesCreate (constructor[@@species]),
-                        // AFTER the callbacks (filter captures the kept count first).
-                        let dest = self.ta_species_create(idx, mapped.len())?;
-                        for (i, v) in mapped.iter().enumerate() {
-                            self.ta_element_set(dest.heap_index(), i, *v)?;
-                        }
-                        dest
-                    }
-                    "find" | "findLast" => Value::UNDEFINED,
-                    "findIndex" | "findLastIndex" => Value::num(-1.0),
-                    "every" => Value::bool(true),
-                    "some" => Value::bool(false),
-                    _ => Value::UNDEFINED, // forEach
-                }))
+                        "find" | "findLast" => Value::UNDEFINED,
+                        "findIndex" | "findLastIndex" => Value::num(-1.0),
+                        "every" => Value::bool(true),
+                        "some" => Value::bool(false),
+                        _ => Value::UNDEFINED, // forEach
+                    }))
+                })
             }
             "reduce" | "reduceRight" => {
                 if !self.is_callable(a0) {
@@ -5473,42 +5456,11 @@ impl<'p> Vm<'p> {
                 }
                 Ok(Some(val))
             }
-            "delete" => {
-                if let Some(i) = self.coll_find(idx, a0) {
-                    if let HeapObj::Map { keys, vals } = self.heap.get_mut(idx) {
-                        // Tombstone (don't shift): a live forEach / iterator holds an index
-                        // cursor. A tombstoned key (HOLE) is filtered out everywhere the
-                        // entries are enumerated.
-                        keys[i] = Value::HOLE;
-                        vals[i] = Value::UNDEFINED;
-                    }
-                    self.heap.version_step(idx);
-                    // Positions don't shift, so only the dead key leaves the index.
-                    self.coll_index_remove(idx, a0, i);
-                    return Ok(Some(Value::bool(true)));
-                }
-                Ok(Some(Value::bool(false)))
-            }
+            // A tombstoned key (HOLE) is filtered out everywhere the entries
+            // are enumerated; see `vm/coll_compact.rs`.
+            "delete" => Ok(Some(Value::bool(self.coll_delete(idx, a0)))),
             "clear" => {
-                // The slots below the dead prefix are tombstones already: a
-                // Map emptied and refilled over and over filled every slot it
-                // had ever had, each time.
-                let dead = self.coll_dead_prefix(idx);
-                let backing_len = if let HeapObj::Map { keys, vals } = self.heap.get_mut(idx) {
-                    // Preserve positions for active iterators / forEach cursors.
-                    // A later set appends after these empty records and must be seen.
-                    let from = dead.min(keys.len());
-                    keys[from..].fill(Value::HOLE);
-                    vals[from..].fill(Value::UNDEFINED);
-                    keys.len()
-                } else {
-                    0
-                };
-                self.heap.version_step(idx);
-                // Reset to an empty index once the tombstoned backing is large;
-                // rebuilding it after every clear/add cycle would repeatedly scan
-                // dead slots and make that pattern quadratic.
-                self.coll_index_clear(idx, backing_len);
+                self.coll_clear(idx);
                 Ok(Some(Value::UNDEFINED))
             }
             "forEach" => {
@@ -5522,25 +5474,16 @@ impl<'p> Vm<'p> {
                 // A compiled callback runs over one reused window, as the
                 // array builtins run theirs (`native_cb_entry`).
                 let (native, win) = self.open_cb_window(cb, this_arg);
-                // Walk the LIVE entries by index so a key the callback `set`s during
+                // Walk the LIVE entries so a key the callback `set`s during
                 // iteration is visited (sec-map.prototype.foreach).
-                let mut i = 0;
+                let mut cursor = 0;
+                let mut steps = 0u64;
                 let mut outcome = Ok(Some(Value::UNDEFINED));
-                loop {
-                    let (k, v) = match self.heap.get(idx) {
-                        HeapObj::Map { keys, vals } if i < keys.len() => (keys[i], vals[i]),
-                        _ => break,
-                    };
-                    i += 1;
-                    if let Err(e) = self.preflight_native_iteration_work(i as u64) {
+                while let Some((k, v)) = self.coll_next(idx, &mut cursor) {
+                    steps += 1;
+                    if let Err(e) = self.preflight_native_iteration_work(steps) {
                         outcome = Err(e);
                         break;
-                    }
-                    // A tombstoned (deleted) entry is skipped, and the dead
-                    // prefix with it.
-                    if k.is_hole() {
-                        i = i.max(self.coll_dead_prefix(idx));
-                        continue;
                     }
                     // callback(value, key, map)
                     if let Err(e) = self.run_cb_elem(&native, win, cb, &[v, k, recv], this_arg) {
@@ -5913,37 +5856,10 @@ impl<'p> Vm<'p> {
                 }
                 Ok(Some(recv)) // chainable
             }
-            "delete" => {
-                if let Some(i) = self.coll_find(idx, a0) {
-                    if let HeapObj::Set(items) = self.heap.get_mut(idx) {
-                        // Tombstone (don't shift): a live forEach / iterator holds an index
-                        // cursor, so removing the slot would skip the next element. The
-                        // slot is filtered out by size / has / iteration / set algebra.
-                        items[i] = Value::HOLE;
-                    }
-                    self.heap.version_step(idx);
-                    // Positions don't shift, so only the dead value leaves the index.
-                    self.coll_index_remove(idx, a0, i);
-                    return Ok(Some(Value::bool(true)));
-                }
-                Ok(Some(Value::bool(false)))
-            }
+            // The slot is filtered out by size / has / iteration / set algebra.
+            "delete" => Ok(Some(Value::bool(self.coll_delete(idx, a0)))),
             "clear" => {
-                // As `Map.prototype.clear`: the dead prefix is not filled again.
-                let dead = self.coll_dead_prefix(idx);
-                let backing_len = if let HeapObj::Set(items) = self.heap.get_mut(idx) {
-                    // Preserve positions for active iterators / forEach cursors.
-                    // A later add appends after these empty records and must be seen.
-                    let from = dead.min(items.len());
-                    items[from..].fill(Value::HOLE);
-                    items.len()
-                } else {
-                    0
-                };
-                self.heap.version_step(idx);
-                // Keep later lookups on the empty index instead of repeatedly
-                // rescanning all old tombstones after clear/add cycles.
-                self.coll_index_clear(idx, backing_len);
+                self.coll_clear(idx);
                 Ok(Some(Value::UNDEFINED))
             }
             "forEach" => {
@@ -5957,26 +5873,17 @@ impl<'p> Vm<'p> {
                 // A compiled callback runs over one reused window, as the
                 // array builtins run theirs (`native_cb_entry`).
                 let (native, win) = self.open_cb_window(cb, this_arg);
-                // Iterate the LIVE backing store by index (not a frozen clone) so a
+                // Iterate the LIVE backing store (not a frozen clone) so a
                 // value the callback `add`s during iteration is still visited
                 // (sec-set.prototype.foreach walks the live entries list).
-                let mut i = 0;
+                let mut cursor = 0;
+                let mut steps = 0u64;
                 let mut outcome = Ok(Some(Value::UNDEFINED));
-                loop {
-                    let v = match self.heap.get(idx) {
-                        HeapObj::Set(items) if i < items.len() => items[i],
-                        _ => break,
-                    };
-                    i += 1;
-                    if let Err(e) = self.preflight_native_iteration_work(i as u64) {
+                while let Some((v, _)) = self.coll_next(idx, &mut cursor) {
+                    steps += 1;
+                    if let Err(e) = self.preflight_native_iteration_work(steps) {
                         outcome = Err(e);
                         break;
-                    }
-                    // A tombstoned (deleted) slot is skipped, and the dead
-                    // prefix with it.
-                    if v.is_hole() {
-                        i = i.max(self.coll_dead_prefix(idx));
-                        continue;
                     }
                     // callback(value, value, set) — value passed twice, mirroring Map.
                     if let Err(e) = self.run_cb_elem(&native, win, cb, &[v, v, recv], this_arg) {
@@ -6006,391 +5913,403 @@ impl<'p> Vm<'p> {
             | "isSubsetOf"
             | "isSupersetOf"
             | "isDisjointFrom" => {
-                // Calls user has()/keys() (Set-like arg), so suspend GC for the scope.
-                let _gc = self.gc_lock_guard();
-                // GetSetRecord (read size / has / keys in spec order) WITHOUT yet
-                // calling keys(): a real Set uses its elements directly; a Set-like
-                // ({size, has, keys}) keeps its has/keys methods so the size-favoured
-                // branches use has() rather than iterating its keys.
-                let (other_real, other_size, other_has, other_keys): (
-                    Option<Vec<Value>>,
-                    i64,
-                    Value,
-                    Value,
-                ) = match a0.is_heap().then(|| self.heap.get(a0.heap_index())) {
-                    Some(HeapObj::Set(items)) => {
-                        // Skip tombstoned (deleted) slots, the dead prefix in
-                        // one move.
-                        let items = &items[self.coll_dead_prefix(a0.heap_index()).min(items.len())..];
-                        self.preflight_native_iteration_work(items.len() as u64)?;
-                        let items: Vec<Value> =
-                            items.iter().copied().filter(|v| !v.is_hole()).collect();
-                        let n = items.len() as i64;
-                        (Some(items), n, Value::UNDEFINED, Value::UNDEFINED)
-                    }
-                    _ => {
-                        if !self.is_object_value(a0) {
-                            return Err(Thrown::from_static(
-                                "TypeError: Set.prototype set method called with a non-object",
-                            ));
-                        }
-                        let raw_size = self.get_prop(a0, "size")?;
-                        if self.is_bigint_prim(raw_size)
-                        {
-                            return Err(Thrown::from_static(
-                                "TypeError: Set-like 'size' cannot be a BigInt",
-                            ));
-                        }
-                        let num_size = self.to_number_strict(raw_size)?;
-                        if num_size.is_nan() {
-                            return Err(Thrown::from_static("TypeError: Set-like 'size' is NaN"));
-                        }
-                        let int_size = if num_size.is_infinite() {
-                            i64::MAX
-                        } else {
-                            num_size.trunc() as i64
-                        };
-                        if int_size < 0 {
-                            return Err(Thrown::from_static("RangeError: Set-like 'size' is negative"));
-                        }
-                        let has = self.get_prop(a0, "has")?;
-                        if !self.is_callable(has) {
-                            return Err(Thrown::from_static("TypeError: Set-like 'has' is not callable"));
-                        }
-                        let keys = self.get_prop(a0, "keys")?;
-                        if !self.is_callable(keys) {
-                            return Err(Thrown::from_static(
-                                "TypeError: Set-like 'keys' is not callable",
-                            ));
-                        }
-                        (None, int_size, has, keys)
-                    }
+                // A Set-like argument's size, has() and keys() are user code.
+                self.with_host_roots(&[recv, a0], |vm| vm.set_algebra(idx, name, a0)).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The ES2025 set operations of the Set at `idx` with `a0`, both rooted by
+    /// the caller. What a Set-like argument's methods could make unreachable
+    /// between two calls (its method functions, the elements copied out of
+    /// `idx`, the keys it yields) is rooted here as it is read.
+    fn set_algebra(&mut self, idx: u32, name: &str, a0: Value) -> Result<Value, Thrown> {
+        // GetSetRecord (read size / has / keys in spec order) WITHOUT yet
+        // calling keys(): a real Set uses its elements directly; a Set-like
+        // ({size, has, keys}) keeps its has/keys methods so the size-favoured
+        // branches use has() rather than iterating its keys.
+        let (other_real, other_size, other_has, other_keys): (
+            Option<Vec<Value>>,
+            i64,
+            Value,
+            Value,
+        ) = match a0.is_heap().then(|| self.heap.get(a0.heap_index())) {
+            Some(HeapObj::Set(items)) => {
+                // Skip tombstoned (deleted) slots, the dead prefix in
+                // one move.
+                let items = &items[self.coll_dead_prefix(a0.heap_index()).min(items.len())..];
+                self.preflight_native_iteration_work(items.len() as u64)?;
+                let items: Vec<Value> =
+                    items.iter().copied().filter(|v| !v.is_hole()).collect();
+                let n = items.len() as i64;
+                (Some(items), n, Value::UNDEFINED, Value::UNDEFINED)
+            }
+            _ => {
+                if !self.is_object_value(a0) {
+                    return Err(Thrown::from_static(
+                        "TypeError: Set.prototype set method called with a non-object",
+                    ));
+                }
+                let raw_size = self.get_prop(a0, "size")?;
+                if self.is_bigint_prim(raw_size)
+                {
+                    return Err(Thrown::from_static(
+                        "TypeError: Set-like 'size' cannot be a BigInt",
+                    ));
+                }
+                let num_size = self.to_number_strict(raw_size)?;
+                if num_size.is_nan() {
+                    return Err(Thrown::from_static("TypeError: Set-like 'size' is NaN"));
+                }
+                let int_size = if num_size.is_infinite() {
+                    i64::MAX
+                } else {
+                    num_size.trunc() as i64
                 };
-                // Snapshot `this`'s elements AFTER GetSetRecord: the `size`/`has`/`keys`
-                // getters of a Set-like argument may have mutated this Set (the spec
-                // copies O.[[SetData]] at this point, so any element added by the getters
-                // is included — see union/difference/symmetricDifference mutation tests).
-                let this_items: Vec<Value> = match self.heap.get(idx) {
+                if int_size < 0 {
+                    return Err(Thrown::from_static("RangeError: Set-like 'size' is negative"));
+                }
+                let has = self.get_prop(a0, "has")?;
+                self.push_host_root(has);
+                if !self.is_callable(has) {
+                    return Err(Thrown::from_static("TypeError: Set-like 'has' is not callable"));
+                }
+                let keys = self.get_prop(a0, "keys")?;
+                self.push_host_root(keys);
+                if !self.is_callable(keys) {
+                    return Err(Thrown::from_static(
+                        "TypeError: Set-like 'keys' is not callable",
+                    ));
+                }
+                (None, int_size, has, keys)
+            }
+        };
+        // Snapshot `this`'s elements AFTER GetSetRecord: the `size`/`has`/`keys`
+        // getters of a Set-like argument may have mutated this Set (the spec
+        // copies O.[[SetData]] at this point, so any element added by the getters
+        // is included — see union/difference/symmetricDifference mutation tests).
+        let this_items: Vec<Value> = match self.heap.get(idx) {
+            HeapObj::Set(items) => {
+                let items = &items[self.coll_dead_prefix(idx).min(items.len())..];
+                self.preflight_native_iteration_work(items.len() as u64)?;
+                items.iter().copied().filter(|v| !v.is_hole()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let mem = |hay: &[Value], v: Value, vm: &Self| {
+            hay.iter().any(|x| vm.same_value_zero(*x, v))
+        };
+        let this_size = this_items.len() as i64;
+        // The elements the operation holds in Rust while it calls a Set-like's
+        // methods; two real Sets run no user code.
+        let held = if other_real.is_none() {
+            Some(self.held_list(this_items.clone()))
+        } else {
+            None
+        };
+        let result = match name {
+            // union / symmetricDifference always iterate the other set.
+            "union" => {
+                // The copy of O.[[SetData]] is step 5, AFTER
+                // GetKeysIterator (step 4) — so a `next` GETTER that
+                // mutates the receiver still shapes the result.
+                let it = self.set_rec_keys_iter(&other_real, other_keys, a0)?;
+                let mut r: Vec<Value> = match self.heap.get(idx) {
                     HeapObj::Set(items) => {
                         let items = &items[self.coll_dead_prefix(idx).min(items.len())..];
-                        self.preflight_native_iteration_work(items.len() as u64)?;
                         items.iter().copied().filter(|v| !v.is_hole()).collect()
                     }
                     _ => Vec::new(),
                 };
-                let mem = |hay: &[Value], v: Value, vm: &Self| {
-                    hay.iter().any(|x| vm.same_value_zero(*x, v))
-                };
-                let this_size = this_items.len() as i64;
-                let result = match name {
-                    // union / symmetricDifference always iterate the other set.
-                    "union" => {
-                        // The copy of O.[[SetData]] is step 5, AFTER
-                        // GetKeysIterator (step 4) — so a `next` GETTER that
-                        // mutates the receiver still shapes the result.
-                        let it = self.set_rec_keys_iter(&other_real, other_keys, a0)?;
-                        let mut r: Vec<Value> = match self.heap.get(idx) {
-                            HeapObj::Set(items) => {
-                                let items = &items[self.coll_dead_prefix(idx).min(items.len())..];
-                                items.iter().copied().filter(|v| !v.is_hole()).collect()
-                            }
-                            _ => Vec::new(),
-                        };
-                        let mut finder = crate::vm::collections::LocalFinder::new();
-                        for v in self.set_rec_drain(&other_real, it)? {
-                            if finder.find(&self.heap, &r, v).is_none() {
-                                finder.record_push(&self.heap, &r, v);
-                                r.push(v);
-                            }
-                        }
-                        Value::heap(self.heap.alloc(HeapObj::Set(r)))
+                if held.is_some() {
+                    self.held_list(r.clone());
+                }
+                let mut finder = crate::vm::collections::LocalFinder::new();
+                for v in self.set_rec_drain(&other_real, it)? {
+                    if finder.find(&self.heap, &r, v).is_none() {
+                        finder.record_push(&self.heap, &r, v);
+                        r.push(v);
                     }
-                    "symmetricDifference" => {
-                        // resultSetData = copy of O (after GetSetRecord). For each key
-                        // the spec decides remove-vs-keep by SetDataHas(O.[[SetData]], key)
-                        // — the LIVE receiver, which the keys() iterator may have mutated —
-                        // not by the result. (See symmetricDifference set-like-class-mutation.)
-                        // Same step order as union: GetKeysIterator, THEN copy
-                        // O.[[SetData]] into the result.
-                        let it = self.set_rec_keys_iter(&other_real, other_keys, a0)?;
-                        let mut r: Vec<Value> = match self.heap.get(idx) {
-                            HeapObj::Set(items) => {
-                                let items = &items[self.coll_dead_prefix(idx).min(items.len())..];
-                                items.iter().copied().filter(|v| !v.is_hole()).collect()
-                            }
-                            _ => Vec::new(),
-                        };
-                        // LAZY, for the same reason as intersection's else arm:
-                        // the live test must run between two steps.
-                        let mut real_pos = 0usize;
-                        let mut native_work = 0u64;
-                        loop {
-                            let v = match it {
-                                None => {
-                                    let items = other_real.as_deref().unwrap_or(&[]);
-                                    if real_pos >= items.len() {
-                                        break;
-                                    }
-                                    real_pos += 1;
-                                    items[real_pos - 1]
-                                }
-                                Some((kiter, next)) => match self.set_rec_step(kiter, next)? {
-                                    Some(v) => v,
-                                    None => break,
-                                },
-                            };
-                            native_work = native_work.saturating_add(r.len().max(1) as u64);
-                            self.preflight_native_iteration_work(native_work)?;
-                            if self.set_has_live(idx, v) {
-                                // In O → remove it from the result if present.
-                                r.retain(|&x| !self.same_value_zero(x, v));
-                            } else if !mem(&r, v, self) {
-                                // Not in O → add it to the result if absent.
-                                r.push(v);
-                            }
-                        }
-                        Value::heap(self.heap.alloc(HeapObj::Set(r)))
-                    }
-                    // intersection / difference / isDisjointFrom use has() when this
-                    // is the smaller side (and must NOT iterate the other's keys).
-                    "intersection" => {
-                        let mut r: Vec<Value> = Vec::new();
-                        let mut finder = crate::vm::collections::LocalFinder::new();
-                        if this_size <= other_size {
-                            if let Some(items) = &other_real {
-                                self.preflight_native_iteration_work(
-                                    (this_size as u64).saturating_mul(items.len() as u64),
-                                )?;
-                            }
-                            // Walk O.[[SetData]] LIVE by index, re-reading its
-                            // length each step. `other`'s has() may delete an
-                            // element and re-add it, which moves it to the END
-                            // of the list — so the SAME element is visited
-                            // twice, which the spec calls out in a NOTE.
-                            let mut index = 0usize;
-                            loop {
-                                let e = match self.heap.get(idx) {
-                                    HeapObj::Set(items) if index < items.len() => items[index],
-                                    _ => break,
-                                };
-                                index += 1;
-                                if e.is_hole() {
-                                    continue; // tombstoned (deleted) slot
-                                }
-                                if self.set_rec_has(&other_real, other_has, a0, e)?
-                                    && finder.find(&self.heap, &r, e).is_none()
-                                {
-                                    finder.record_push(&self.heap, &r, e);
-                                    r.push(e);
-                                }
-                            }
-                        } else {
-                            // LAZY: `SetDataHas(O.[[SetData]], next)` runs
-                            // between two `IteratorStepValue` calls, so a
-                            // generator `keys()` that mutates the receiver
-                            // after yielding must not affect the keys it
-                            // already yielded.
-                            let it = self.set_rec_keys_iter(&other_real, other_keys, a0)?;
-                            match it {
-                                None => {
-                                    for v in other_real.clone().unwrap_or_default() {
-                                        if self.set_has_live(idx, v)
-                                            && finder.find(&self.heap, &r, v).is_none()
-                                        {
-                                            finder.record_push(&self.heap, &r, v);
-                                            r.push(v);
-                                        }
-                                    }
-                                }
-                                Some((kiter, next)) => {
-                                    let mut native_work = 0u64;
-                                    while let Some(v) = self.set_rec_step(kiter, next)? {
-                                        native_work = native_work.saturating_add(1);
-                                        if let Err(e) =
-                                            self.preflight_native_iteration_work(native_work)
-                                        {
-                                            self.iterator_close_quiet(kiter);
-                                            return Err(e);
-                                        }
-                                        if self.set_has_live(idx, v)
-                                            && finder.find(&self.heap, &r, v).is_none()
-                                        {
-                                            finder.record_push(&self.heap, &r, v);
-                                            r.push(v);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Value::heap(self.heap.alloc(HeapObj::Set(r)))
-                    }
-                    "difference" => {
-                        let mut r = this_items.clone();
-                        if this_size <= other_size {
-                            if let Some(items) = &other_real {
-                                self.preflight_native_iteration_work(
-                                    (this_size as u64).saturating_mul(items.len() as u64),
-                                )?;
-                            }
-                            let mut keep: Vec<Value> = Vec::new();
-                            for &e in &r {
-                                if !self.set_rec_has(&other_real, other_has, a0, e)? {
-                                    keep.push(e);
-                                }
-                            }
-                            r = keep;
-                        } else {
-                            let mut native_work = 0u64;
-                            for v in self.set_rec_keys(&other_real, other_keys, a0)? {
-                                native_work = native_work.saturating_add(r.len().max(1) as u64);
-                                self.preflight_native_iteration_work(native_work)?;
-                                r.retain(|&x| !self.same_value_zero(x, v));
-                            }
-                        }
-                        Value::heap(self.heap.alloc(HeapObj::Set(r)))
-                    }
-                    "isSubsetOf" => {
-                        if this_size > other_size {
-                            Value::bool(false)
-                        } else {
-                            if let Some(items) = &other_real {
-                                self.preflight_native_iteration_work(
-                                    (this_size as u64).saturating_mul(items.len() as u64),
-                                )?;
-                            }
-                            // Iterate `this` LIVE: the argument's has() may delete a
-                            // not-yet-visited element, so re-read the Set's length and
-                            // current element each step (the spec re-reads thisSize and
-                            // skips emptied slots — see isSubsetOf set-like-class-mutation).
-                            let mut ok = true;
-                            let mut index = 0usize;
-                            loop {
-                                let e = match self.heap.get(idx) {
-                                    HeapObj::Set(items) if index < items.len() => items[index],
-                                    _ => break,
-                                };
-                                index += 1;
-                                if e.is_hole() {
-                                    continue; // tombstoned (deleted) slot
-                                }
-                                if !self.set_rec_has(&other_real, other_has, a0, e)? {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            Value::bool(ok)
-                        }
-                    }
-                    "isSupersetOf" => {
-                        if this_size < other_size {
-                            Value::bool(false)
-                        } else if let Some(items) = &other_real {
-                            let items = items.clone();
-                            let mut ok = true;
-                            for v in items {
-                                // `SetDataHas(O.[[SetData]], next)` — the LIVE
-                                // receiver: the keys iterator's `value` getter
-                                // may add the very element about to be tested.
-                                if !self.set_has_live(idx, v) {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            Value::bool(ok)
-                        } else {
-                            // Set-like: step keys() LAZILY and IteratorClose on an early
-                            // break, so the iterator's return() is invoked exactly once
-                            // when we stop short (see isSupersetOf set-like-iter-return /
-                            // set-like-class-order).
-                            let kiter = self.call_value(other_keys, a0, &[])?;
-                            if !self.is_object_value(kiter) {
-                                return Err(Thrown::from_static(
-                                    "TypeError: Set-like keys() did not return an object",
-                                ));
-                            }
-                            let next = self.get_prop(kiter, "next")?;
-                            let mut ok = true;
-                            let mut native_work = 0u64;
-                            while let Some(v) = self.iterator_step_with(kiter, next)? {
-                                native_work = native_work.saturating_add(1);
-                                if let Err(e) = self.preflight_native_iteration_work(native_work) {
-                                    self.iterator_close_quiet(kiter);
-                                    return Err(e);
-                                }
-                                if !self.set_has_live(idx, v) {
-                                    ok = false;
-                                    self.iterator_close(kiter)?;
-                                    break;
-                                }
-                            }
-                            Value::bool(ok)
-                        }
-                    }
-                    _ => {
-                        // isDisjointFrom
-                        let mut disjoint = true;
-                        if this_size <= other_size {
-                            if let Some(items) = &other_real {
-                                self.preflight_native_iteration_work(
-                                    (this_size as u64).saturating_mul(items.len() as u64),
-                                )?;
-                            }
-                            // Iterate `this` LIVE (has() may delete not-yet-visited
-                            // elements — see isDisjointFrom set-like-class-mutation).
-                            let mut index = 0usize;
-                            loop {
-                                let e = match self.heap.get(idx) {
-                                    HeapObj::Set(items) if index < items.len() => items[index],
-                                    _ => break,
-                                };
-                                index += 1;
-                                if e.is_hole() {
-                                    continue; // tombstoned (deleted) slot
-                                }
-                                if self.set_rec_has(&other_real, other_has, a0, e)? {
-                                    disjoint = false;
-                                    break;
-                                }
-                            }
-                        } else if let Some(items) = &other_real {
-                            let items = items.clone();
-                            for v in items {
-                                // `SetDataHas(O.[[SetData]], nextValue)`: live.
-                                if self.set_has_live(idx, v) {
-                                    disjoint = false;
-                                    break;
-                                }
-                            }
-                        } else {
-                            // Set-like: step keys() lazily, IteratorClose on early break.
-                            let kiter = self.call_value(other_keys, a0, &[])?;
-                            if !self.is_object_value(kiter) {
-                                return Err(Thrown::from_static(
-                                    "TypeError: Set-like keys() did not return an object",
-                                ));
-                            }
-                            let next = self.get_prop(kiter, "next")?;
-                            let mut native_work = 0u64;
-                            while let Some(v) = self.iterator_step_with(kiter, next)? {
-                                native_work = native_work.saturating_add(1);
-                                if let Err(e) = self.preflight_native_iteration_work(native_work) {
-                                    self.iterator_close_quiet(kiter);
-                                    return Err(e);
-                                }
-                                if self.set_has_live(idx, v) {
-                                    disjoint = false;
-                                    self.iterator_close(kiter)?;
-                                    break;
-                                }
-                            }
-                        }
-                        Value::bool(disjoint)
-                    }
-                };
-                Ok(Some(result))
+                }
+                Value::heap(self.heap.alloc(HeapObj::Set(r)))
             }
-            _ => Ok(None),
-        }
+            "symmetricDifference" => {
+                // resultSetData = copy of O (after GetSetRecord). For each key
+                // the spec decides remove-vs-keep by SetDataHas(O.[[SetData]], key)
+                // — the LIVE receiver, which the keys() iterator may have mutated —
+                // not by the result. (See symmetricDifference set-like-class-mutation.)
+                // Same step order as union: GetKeysIterator, THEN copy
+                // O.[[SetData]] into the result.
+                let it = self.set_rec_keys_iter(&other_real, other_keys, a0)?;
+                let mut r: Vec<Value> = match self.heap.get(idx) {
+                    HeapObj::Set(items) => {
+                        let items = &items[self.coll_dead_prefix(idx).min(items.len())..];
+                        items.iter().copied().filter(|v| !v.is_hole()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                if held.is_some() {
+                    self.held_list(r.clone());
+                }
+                // LAZY, for the same reason as intersection's else arm:
+                // the live test must run between two steps.
+                let mut real_pos = 0usize;
+                let mut native_work = 0u64;
+                loop {
+                    let v = match it {
+                        None => {
+                            let items = other_real.as_deref().unwrap_or(&[]);
+                            if real_pos >= items.len() {
+                                break;
+                            }
+                            real_pos += 1;
+                            items[real_pos - 1]
+                        }
+                        Some((kiter, next)) => match self.set_rec_step(kiter, next)? {
+                            Some(v) => v,
+                            None => break,
+                        },
+                    };
+                    native_work = native_work.saturating_add(r.len().max(1) as u64);
+                    self.preflight_native_iteration_work(native_work)?;
+                    if self.set_has_live(idx, v) {
+                        // In O → remove it from the result if present.
+                        r.retain(|&x| !self.same_value_zero(x, v));
+                    } else if !mem(&r, v, self) {
+                        // Not in O → add it to the result if absent.
+                        r.push(v);
+                        if let Some(held) = held {
+                            self.held_push(held, v);
+                        }
+                    }
+                }
+                Value::heap(self.heap.alloc(HeapObj::Set(r)))
+            }
+            // intersection / difference / isDisjointFrom use has() when this
+            // is the smaller side (and must NOT iterate the other's keys).
+            "intersection" => {
+                let mut r: Vec<Value> = Vec::new();
+                let mut finder = crate::vm::collections::LocalFinder::new();
+                if this_size <= other_size {
+                    if let Some(items) = &other_real {
+                        self.preflight_native_iteration_work(
+                            (this_size as u64).saturating_mul(items.len() as u64),
+                        )?;
+                    }
+                    // Walk O.[[SetData]] LIVE, re-reading it each
+                    // step. `other`'s has() may delete an
+                    // element and re-add it, which moves it to the END
+                    // of the list — so the SAME element is visited
+                    // twice, which the spec calls out in a NOTE.
+                    let mut cursor = 0usize;
+                    while let Some((e, _)) = self.coll_next(idx, &mut cursor) {
+                        // has() may delete `e` from the receiver, its only holder.
+                        if let Some(held) = held {
+                            self.held_push(held, e);
+                        }
+                        if self.set_rec_has(&other_real, other_has, a0, e)?
+                            && finder.find(&self.heap, &r, e).is_none()
+                        {
+                            finder.record_push(&self.heap, &r, e);
+                            r.push(e);
+                        }
+                    }
+                } else {
+                    // LAZY: `SetDataHas(O.[[SetData]], next)` runs
+                    // between two `IteratorStepValue` calls, so a
+                    // generator `keys()` that mutates the receiver
+                    // after yielding must not affect the keys it
+                    // already yielded.
+                    let it = self.set_rec_keys_iter(&other_real, other_keys, a0)?;
+                    match it {
+                        None => {
+                            for v in other_real.clone().unwrap_or_default() {
+                                if self.set_has_live(idx, v)
+                                    && finder.find(&self.heap, &r, v).is_none()
+                                {
+                                    finder.record_push(&self.heap, &r, v);
+                                    r.push(v);
+                                }
+                            }
+                        }
+                        Some((kiter, next)) => {
+                            let mut native_work = 0u64;
+                            while let Some(v) = self.set_rec_step(kiter, next)? {
+                                native_work = native_work.saturating_add(1);
+                                if let Err(e) =
+                                    self.preflight_native_iteration_work(native_work)
+                                {
+                                    self.iterator_close_quiet(kiter);
+                                    return Err(e);
+                                }
+                                if self.set_has_live(idx, v)
+                                    && finder.find(&self.heap, &r, v).is_none()
+                                {
+                                    finder.record_push(&self.heap, &r, v);
+                                    r.push(v);
+                                    if let Some(held) = held {
+                                        self.held_push(held, v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Value::heap(self.heap.alloc(HeapObj::Set(r)))
+            }
+            "difference" => {
+                let mut r = this_items.clone();
+                if this_size <= other_size {
+                    if let Some(items) = &other_real {
+                        self.preflight_native_iteration_work(
+                            (this_size as u64).saturating_mul(items.len() as u64),
+                        )?;
+                    }
+                    let mut keep: Vec<Value> = Vec::new();
+                    for &e in &r {
+                        if !self.set_rec_has(&other_real, other_has, a0, e)? {
+                            keep.push(e);
+                        }
+                    }
+                    r = keep;
+                } else {
+                    let mut native_work = 0u64;
+                    for v in self.set_rec_keys(&other_real, other_keys, a0)? {
+                        native_work = native_work.saturating_add(r.len().max(1) as u64);
+                        self.preflight_native_iteration_work(native_work)?;
+                        r.retain(|&x| !self.same_value_zero(x, v));
+                    }
+                }
+                Value::heap(self.heap.alloc(HeapObj::Set(r)))
+            }
+            "isSubsetOf" => {
+                if this_size > other_size {
+                    Value::bool(false)
+                } else {
+                    if let Some(items) = &other_real {
+                        self.preflight_native_iteration_work(
+                            (this_size as u64).saturating_mul(items.len() as u64),
+                        )?;
+                    }
+                    // Iterate `this` LIVE: the argument's has() may delete a
+                    // not-yet-visited element, so re-read the Set's length and
+                    // current element each step (the spec re-reads thisSize and
+                    // skips emptied slots — see isSubsetOf set-like-class-mutation).
+                    let mut ok = true;
+                    let mut cursor = 0usize;
+                    while let Some((e, _)) = self.coll_next(idx, &mut cursor) {
+                        if !self.set_rec_has(&other_real, other_has, a0, e)? {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Value::bool(ok)
+                }
+            }
+            "isSupersetOf" => {
+                if this_size < other_size {
+                    Value::bool(false)
+                } else if let Some(items) = &other_real {
+                    let items = items.clone();
+                    let mut ok = true;
+                    for v in items {
+                        // `SetDataHas(O.[[SetData]], next)` — the LIVE
+                        // receiver: the keys iterator's `value` getter
+                        // may add the very element about to be tested.
+                        if !self.set_has_live(idx, v) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Value::bool(ok)
+                } else {
+                    // Set-like: step keys() LAZILY and IteratorClose on an early
+                    // break, so the iterator's return() is invoked exactly once
+                    // when we stop short (see isSupersetOf set-like-iter-return /
+                    // set-like-class-order).
+                    let kiter = self.call_value(other_keys, a0, &[])?;
+                    if !self.is_object_value(kiter) {
+                        return Err(Thrown::from_static(
+                            "TypeError: Set-like keys() did not return an object",
+                        ));
+                    }
+                    self.push_host_root(kiter);
+                    let next = self.get_prop(kiter, "next")?;
+                    self.push_host_root(next);
+                    let mut ok = true;
+                    let mut native_work = 0u64;
+                    while let Some(v) = self.iterator_step_with(kiter, next)? {
+                        native_work = native_work.saturating_add(1);
+                        if let Err(e) = self.preflight_native_iteration_work(native_work) {
+                            self.iterator_close_quiet(kiter);
+                            return Err(e);
+                        }
+                        if !self.set_has_live(idx, v) {
+                            ok = false;
+                            self.iterator_close(kiter)?;
+                            break;
+                        }
+                    }
+                    Value::bool(ok)
+                }
+            }
+            _ => {
+                // isDisjointFrom
+                let mut disjoint = true;
+                if this_size <= other_size {
+                    if let Some(items) = &other_real {
+                        self.preflight_native_iteration_work(
+                            (this_size as u64).saturating_mul(items.len() as u64),
+                        )?;
+                    }
+                    // Iterate `this` LIVE (has() may delete not-yet-visited
+                    // elements — see isDisjointFrom set-like-class-mutation).
+                    let mut cursor = 0usize;
+                    while let Some((e, _)) = self.coll_next(idx, &mut cursor) {
+                        if self.set_rec_has(&other_real, other_has, a0, e)? {
+                            disjoint = false;
+                            break;
+                        }
+                    }
+                } else if let Some(items) = &other_real {
+                    let items = items.clone();
+                    for v in items {
+                        // `SetDataHas(O.[[SetData]], nextValue)`: live.
+                        if self.set_has_live(idx, v) {
+                            disjoint = false;
+                            break;
+                        }
+                    }
+                } else {
+                    // Set-like: step keys() lazily, IteratorClose on early break.
+                    let kiter = self.call_value(other_keys, a0, &[])?;
+                    if !self.is_object_value(kiter) {
+                        return Err(Thrown::from_static(
+                            "TypeError: Set-like keys() did not return an object",
+                        ));
+                    }
+                    self.push_host_root(kiter);
+                    let next = self.get_prop(kiter, "next")?;
+                    self.push_host_root(next);
+                    let mut native_work = 0u64;
+                    while let Some(v) = self.iterator_step_with(kiter, next)? {
+                        native_work = native_work.saturating_add(1);
+                        if let Err(e) = self.preflight_native_iteration_work(native_work) {
+                            self.iterator_close_quiet(kiter);
+                            return Err(e);
+                        }
+                        if self.set_has_live(idx, v) {
+                            disjoint = false;
+                            self.iterator_close(kiter)?;
+                            break;
+                        }
+                    }
+                }
+                Value::bool(disjoint)
+            }
+        };
+        Ok(result)
     }
 
     /// Set-operation membership test against the OTHER set: a real Set checks its
@@ -6440,7 +6359,8 @@ impl<'p> Vm<'p> {
     ///
     /// Split from the drain below because `union` and `symmetricDifference` copy
     /// `O.[[SetData]]` *between* the two — a `next` getter that clears the
-    /// receiver and adds a new element must be reflected in the result.
+    /// receiver and adds a new element must be reflected in the result. Both
+    /// are rooted in the caller's scope (`set_algebra`'s).
     fn set_rec_keys_iter(
         &mut self,
         real: &Option<Vec<Value>>,
@@ -6451,6 +6371,7 @@ impl<'p> Vm<'p> {
             return Ok(None);
         }
         let kiter = self.call_value(keys_fn, obj, &[])?;
+        self.push_host_root(kiter);
         // GetSetRecord treats the `keys()` result as an ALREADY-OBTAINED Iterator
         // Record: `Get(keysIter, "next")` once, then repeated Call. Draining it
         // with the general iterable helper additionally read
@@ -6462,6 +6383,7 @@ impl<'p> Vm<'p> {
                 "TypeError: set-like keys() iterator has no next method",
             ));
         }
+        self.push_host_root(next);
         Ok(Some((kiter, next)))
     }
 
@@ -6471,11 +6393,9 @@ impl<'p> Vm<'p> {
         if !self.is_object_value(res) {
             return Err(Thrown::from_static("TypeError: iterator result is not an object"));
         }
-        let done = self.get_prop(res, "done")?;
-        if self.truthy(done) {
+        let Some(v) = self.iter_step_value(res)? else {
             return Ok(None);
-        }
-        let v = self.get_prop(res, "value")?;
+        };
         // -0 normalises to +0 for SameValueZero membership.
         Ok(Some(if v.is_number() && v.as_f64() == 0.0 {
             Value::int(0)
@@ -6497,7 +6417,7 @@ impl<'p> Vm<'p> {
         let Some((kiter, next)) = it else {
             return Ok(real.clone().unwrap_or_default());
         };
-        let mut out = Vec::new();
+        let out = self.held_list(Vec::new());
         let mut native_work = 0u64;
         while let Some(v) = self.set_rec_step(kiter, next)? {
             native_work = native_work.saturating_add(1);
@@ -6505,13 +6425,9 @@ impl<'p> Vm<'p> {
                 self.iterator_close_quiet(kiter);
                 return Err(e);
             }
-            out.try_reserve(1).map_err(|_| {
-                self.iterator_close_quiet(kiter);
-                Thrown::from_static("RangeError: set-like iterator allocation failed")
-            })?;
-            out.push(v);
+            self.held_push(out, v);
         }
-        Ok(out)
+        Ok(self.held_take(out))
     }
 }
 

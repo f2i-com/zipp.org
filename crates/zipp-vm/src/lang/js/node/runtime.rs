@@ -323,6 +323,7 @@ impl<'p> Vm<'p> {
             ("readStdin", NODE_HOST_READ_STDIN),
             ("timer", NODE_HOST_TIMER),
             ("cloneFast", NODE_HOST_CLONE_FAST),
+            ("cloneOp", NODE_HOST_CLONE_OP),
         ] {
             let f = Value::heap(self.heap.alloc(HeapObj::Native(id)));
             m.define(name, f, attr);
@@ -620,14 +621,101 @@ impl<'p> Vm<'p> {
                 // value so `clone.js` handles spec-exact fallbacks and DataCloneError.
                 self.node_structured_clone_fast(arg(0), arg(1))
             }
+            NODE_HOST_CLONE_OP => {
+                let op = self.to_js_string(arg(0))?;
+                self.node_clone_op(&op, arg(1))
+            }
             _ => Value::UNDEFINED,
         })
     }
 
+    /// What `clone.js` cannot ask in JavaScript of an object `v`, whose tag and
+    /// prototype a program can change:
+    ///
+    /// - `kind`: what it is, by its internal slots; "" for what has no clone;
+    /// - `unbox`: the primitive a wrapper object holds;
+    /// - `extent`: whether a view's length is "fixed", "tracking" its buffer's,
+    ///   or "out" of the buffer's bounds;
+    /// - `transferable`: whether an ArrayBuffer can be detached;
+    /// - `share`: a new SharedArrayBuffer over the same memory.
+    fn node_clone_op(&mut self, op: &str, v: Value) -> Value {
+        if !v.is_heap() {
+            return Value::UNDEFINED;
+        }
+        let idx = v.heap_index();
+        let answer: &str = match op {
+            "kind" => match self.heap.get(idx) {
+                HeapObj::Object(_) if self.error_stacks.contains_key(&idx) => "Error",
+                HeapObj::Object(_) if self.module_namespaces.contains_key(&idx) => "",
+                HeapObj::Object(_) => "Object",
+                HeapObj::Array(_) if self.arguments_objs.contains_key(&idx) => "Arguments",
+                HeapObj::Array(_) => "Array",
+                HeapObj::Boxed { .. } => "Boxed",
+                HeapObj::Date(_) => "Date",
+                HeapObj::RegExp(_) => "RegExp",
+                HeapObj::Map { .. } => "Map",
+                HeapObj::Set(_) => "Set",
+                HeapObj::ArrayBuffer { .. } if self.shared_buffers.contains(&idx) => "SharedArrayBuffer",
+                HeapObj::ArrayBuffer { .. } => "ArrayBuffer",
+                HeapObj::DataView { .. } => "DataView",
+                HeapObj::TypedArray { kind, .. } => crate::vm::native::TA_KINDS[*kind as usize].0,
+                HeapObj::Proxy { .. } => "Proxy",
+                _ => "",
+            },
+            "unbox" => {
+                return match self.heap.get(idx) {
+                    HeapObj::Boxed { value, .. } => *value,
+                    _ => Value::UNDEFINED,
+                }
+            }
+            "extent" => {
+                let (len, tracking) = match self.heap.get(idx) {
+                    HeapObj::DataView { buffer, byte_offset, byte_length, .. } => {
+                        let bytes = match self.heap.get(*buffer) {
+                            HeapObj::ArrayBuffer { data, detached: false } => Some(data.len()),
+                            _ => None,
+                        };
+                        let len = bytes.and_then(|n| {
+                            self.dv_effective_len_at(idx, *byte_offset, *byte_length, n)
+                        });
+                        (len, self.dv_tracking.contains(&idx))
+                    }
+                    _ => (self.ta_effective_len(idx), self.ta_tracking.contains(&idx)),
+                };
+                match len {
+                    None => "out",
+                    Some(_) if tracking => "tracking",
+                    Some(_) => "fixed",
+                }
+            }
+            "transferable" => {
+                return Value::bool(match self.heap.get(idx) {
+                    #[cfg(feature = "webassembly")]
+                    HeapObj::ArrayBuffer { data: crate::heap::AbData::External(_), .. } => false,
+                    HeapObj::ArrayBuffer { detached, .. } => {
+                        !detached && !self.immutable_buffers.contains(&idx)
+                    }
+                    _ => false,
+                })
+            }
+            "share" => {
+                #[cfg(not(feature = "wasm-single-agent"))]
+                if let HeapObj::ArrayBuffer { data: crate::heap::AbData::Shared(mem), .. } = self.heap.get(idx) {
+                    let mem = std::sync::Arc::clone(mem);
+                    return Value::heap(self.adopt_shared_buffer(mem));
+                }
+                return v;
+            }
+            _ => "",
+        };
+        self.alloc_str(answer.to_string())
+    }
+
     /// Native Rust fast path for `structuredClone(value)` (no `options` / transfer
     /// list). Clones plain objects (preserving `StaticKeyPlan` & shape via
-    /// `ready_take`/`ValSlab`), dense arrays, dates, strings, bigints, and
-    /// primitives with cycle preservation; returns `fallback` on anything else.
+    /// `ready_take`/`ValSlab`), dense arrays, Maps, Sets, dates, strings,
+    /// bigints, and primitives with cycle preservation; returns `fallback` on
+    /// anything else.
     fn node_structured_clone_fast(&mut self, val: Value, fallback: Value) -> Value {
         if !val.is_heap() {
             return val;
@@ -690,6 +778,34 @@ impl<'p> Vm<'p> {
                 let dst = Value::heap(self.heap.alloc(HeapObj::Date(ms)));
                 seen.insert(idx, dst);
                 Some(dst)
+            }
+            // No two entries of the clone have the same key, so they are laid
+            // down as they are cloned; a lookup makes the index when it needs
+            // one. (No user code runs, so none sees the clone before that.)
+            HeapObj::Map { .. } | HeapObj::Set(_) => {
+                let is_map = matches!(self.heap.get(idx), HeapObj::Map { .. });
+                let empty = if is_map {
+                    HeapObj::Map { keys: Vec::new(), vals: Vec::new() }
+                } else {
+                    HeapObj::Set(Vec::new())
+                };
+                let dst_idx = self.heap.alloc(empty);
+                seen.insert(idx, Value::heap(dst_idx));
+                let (mut keys, mut vals) = (Vec::new(), Vec::new());
+                let mut cursor = 0;
+                while let Some((k, v)) = self.coll_next(idx, &mut cursor) {
+                    keys.push(self.node_clone_fast_rec(k, seen, depth + 1)?);
+                    if is_map {
+                        vals.push(self.node_clone_fast_rec(v, seen, depth + 1)?);
+                    }
+                }
+                self.heap.clear_leaf(dst_idx);
+                match self.heap.get_mut(dst_idx) {
+                    HeapObj::Map { keys: k, vals: v } => (*k, *v) = (keys, vals),
+                    HeapObj::Set(items) => *items = keys,
+                    _ => {}
+                }
+                Some(Value::heap(dst_idx))
             }
             HeapObj::Array(items) => {
                 if (!self.arr_props.is_empty() && self.arr_props.has(idx))

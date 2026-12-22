@@ -6225,7 +6225,9 @@ impl<'p> Vm<'p> {
         // construction is normally young, but a spread arm can
         // run user code (an iterator), whose safe points can
         // promote it mid-build — every later append is then an
-        // old→young store. Old holder ⇒ one card per epoch.
+        // old→young store. Old holder ⇒ one card per epoch. An arm that
+        // ran user code itself ends in `array_literal_extend`, which asks
+        // again: the literal may have been promoted since this line.
         self.heap.write_barrier(aidx);
         if spread {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -6281,13 +6283,7 @@ impl<'p> Vm<'p> {
             {
                 if let Some(res) = self.regexp_string_iter_drain_to_vec(vv) {
                     let elems = res?;
-                    if let HeapObj::Array(dst_items) = self.heap.get_mut(aidx) {
-                        if dst_items.is_empty() {
-                            *dst_items = elems;
-                        } else {
-                            dst_items.extend(elems);
-                        }
-                    }
+                    self.array_literal_extend(aidx, elems);
                     return Ok(());
                 }
             }
@@ -6295,13 +6291,7 @@ impl<'p> Vm<'p> {
                 let m = self.get_prop(vv, "@@iterator")?;
                 if !self.builtin_iter_pristine(vv, m, false) {
                     let elems = self.iterate_with_method(vv, m)?;
-                    if let HeapObj::Array(dst_items) = self.heap.get_mut(aidx) {
-                        if dst_items.is_empty() {
-                            *dst_items = elems;
-                        } else {
-                            dst_items.extend(elems);
-                        }
-                    }
+                    self.array_literal_extend(aidx, elems);
                     return Ok(());
                 }
             }
@@ -6309,13 +6299,7 @@ impl<'p> Vm<'p> {
             // surrogate is its own one-unit string (the lossy
             // `char` view made it U+FFFD).
             if let Some(elems) = self.string_iter_values(vv, usize::MAX) {
-                if let HeapObj::Array(dst_items) = self.heap.get_mut(aidx) {
-                    if dst_items.is_empty() {
-                        *dst_items = elems;
-                    } else {
-                        dst_items.extend(elems);
-                    }
-                }
+                self.array_literal_extend(aidx, elems);
                 return Ok(());
             }
             // A TypedArray has no inline arm below: its element
@@ -6328,13 +6312,7 @@ impl<'p> Vm<'p> {
                 && matches!(self.heap.get(vv.heap_index()), HeapObj::TypedArray { .. })
             {
                 let elems = self.positional_iteration_elements(vv)?;
-                if let HeapObj::Array(dst_items) = self.heap.get_mut(aidx) {
-                    if dst_items.is_empty() {
-                        *dst_items = elems;
-                    } else {
-                        dst_items.extend(elems);
-                    }
-                }
+                self.array_literal_extend(aidx, elems);
                 return Ok(());
             }
             // Materialize the spread source's elements (array/set â†’
@@ -6370,13 +6348,7 @@ impl<'p> Vm<'p> {
                                 .copied()
                                 .filter(|v| !v.is_hole())
                                 .collect();
-                            if let HeapObj::Array(d) = self.heap.get_mut(aidx) {
-                                if d.is_empty() {
-                                    *d = elems;
-                                } else {
-                                    d.extend(elems);
-                                }
-                            }
+                            self.array_literal_extend(aidx, elems);
                         }
                     }
                     HeapObj::Map { keys, vals } => {
@@ -6401,13 +6373,7 @@ impl<'p> Vm<'p> {
             }
             if let Some(src_idx) = array_src {
                 let elems = self.spread_array_elements(src_idx)?;
-                if let HeapObj::Array(dst_items) = self.heap.get_mut(aidx) {
-                    if dst_items.is_empty() {
-                        *dst_items = elems;
-                    } else {
-                        dst_items.extend(elems);
-                    }
-                }
+                self.array_literal_extend(aidx, elems);
             }
             if let Some(pairs) = map_pairs {
                 let elems: Vec<Value> = pairs
@@ -6416,18 +6382,26 @@ impl<'p> Vm<'p> {
                         Value::heap(self.heap.alloc(HeapObj::Array(vec![k, v])))
                     })
                     .collect();
-                if let HeapObj::Array(dst_items) = self.heap.get_mut(aidx) {
-                    if dst_items.is_empty() {
-                        *dst_items = elems;
-                    } else {
-                        dst_items.extend(elems);
-                    }
-                }
+                self.array_literal_extend(aidx, elems);
             }
         } else {
             self.heap.array_push_val(aidx, vv);
         }
         Ok(())
+    }
+
+    /// Append the elements a spread drained to the array literal `aidx`.
+    /// Draining them may have run user code and its collections, so the
+    /// literal can be old by now while the elements are young.
+    fn array_literal_extend(&mut self, aidx: u32, elems: Vec<Value>) {
+        self.heap.write_barrier(aidx);
+        if let HeapObj::Array(items) = self.heap.get_mut(aidx) {
+            if items.is_empty() {
+                *items = elems;
+            } else {
+                items.extend(elems);
+            }
+        }
     }
 
     /// The cell heap-index captured at upvalue slot `idx` of the closure heap

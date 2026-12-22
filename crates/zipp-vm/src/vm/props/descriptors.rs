@@ -756,8 +756,10 @@ impl<'p> Vm<'p> {
                     }
                     // A legacy sloppy function's own `arguments`/`caller` are
                     // created with the function, right after `name` and before
-                    // `prototype` — the order engines report.
-                    if self.fn_has_legacy_caller_prop(idx, "arguments") && !fp_has("arguments") {
+                    // `prototype` — the order engines report. A define may have
+                    // moved either into fn_props.
+                    let legacy = self.fn_has_legacy_caller_prop(idx, "arguments");
+                    if legacy {
                         keys.push("arguments".to_string());
                         keys.push("caller".to_string());
                     }
@@ -775,6 +777,7 @@ impl<'p> Vm<'p> {
                                     match k.as_str() {
                                         // Always emitted early on a callable.
                                         "length" | "name" => false,
+                                        "arguments" | "caller" => !legacy,
                                         // Early only for real functions; an arrow's
                                         // assigned `prototype` stays chronological.
                                         "prototype" => !has_proto_early,

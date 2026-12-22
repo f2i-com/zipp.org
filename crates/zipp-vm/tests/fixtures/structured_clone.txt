@@ -1,0 +1,104 @@
+opt num threw TypeError Failed to execute 'structuredClone': Options cannot be converted to a dictionary
+opt str threw TypeError Failed to execute 'structuredClone': Options cannot be converted to a dictionary
+opt null -> 1
+opt fn -> 1
+opt empty -> 1
+opt tundef -> 1
+opt tnull threw TypeError Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+opt t5 threw TypeError Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+opt tstr threw TypeError Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+opt t[] -> 1
+opt t[5] threw TypeError Failed to execute 'structuredClone': transfer in Options[0] is not an object.
+opt t[{}] threw DataCloneError 25 Found invalid value in transferList.
+opt t[null] threw TypeError Failed to execute 'structuredClone': transfer in Options[0] is not an object.
+opt t[u8] threw DataCloneError 25 Found invalid value in transferList.
+opt tobj threw TypeError Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+opt tarr-like threw TypeError Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+opt t sab threw DataCloneError 25 Found invalid value in transferList.
+opt t proxy threw DataCloneError 25 Found invalid value in transferList.
+dup threw DataCloneError 25 Transfer list contains duplicate ArrayBuffer
+set transfer -> Array<Array>|0=ArrayBuffer<ArrayBuffer>2:1,2|1=ArrayBuffer<ArrayBuffer>0D#2
+moved -> Object<Object>|r=Object<Object>|b=ArrayBuffer<ArrayBuffer>3:1,2,3|u=Uint8Array<Uint8Array>2@1ArrayBuffer<ArrayBuffer>3:1,2,3|same=true|b=ArrayBuffer<ArrayBuffer>0D|u=Uint8Array<Uint8Array>0@0ArrayBuffer<ArrayBuffer>0D
+moved unused -> Array<Array>|0=7|1=ArrayBuffer<ArrayBuffer>0D#2
+moved resizable -> Array<Array>|0=ArrayBuffer<ArrayBuffer>2r8:0,0|1=ArrayBuffer<ArrayBuffer>0r0D#2
+detached in list threw DataCloneError 25 Cannot transfer object of unsupported type.
+detached value threw DataCloneError 25 An ArrayBuffer is detached and could not be cloned.
+view of detached threw DataCloneError 25 An ArrayBuffer is detached and could not be cloned.
+clone error leaves buffer -> Array<Array>|0="DataCloneError"|1=ArrayBuffer<ArrayBuffer>1:1#2
+dup leaves buffer -> Array<Array>|0="DataCloneError"|1=ArrayBuffer<ArrayBuffer>1:1|2=ArrayBuffer<ArrayBuffer>1:2#3
+getter order -> Array<Array>|0="t"|1="a"#2
+getter detaches -> Object<Object>|a=1|b=ArrayBuffer<ArrayBuffer>0:
+resizable -> ArrayBuffer<ArrayBuffer>2r8:0,0
+length tracking -> Uint8Array<Uint8Array>3@1ArrayBuffer<ArrayBuffer>4r8:0,0,0,0
+length tracking dv -> DataView<DataView>3@ArrayBuffer<ArrayBuffer>4r8:0,0,0,0
+oob threw DataCloneError 25 [object Object] could not be cloned.
+shared view buffer -> Array<Array>|0=true|1=Array<Array>|0=Uint8Array<Uint8Array>2@1ArrayBuffer<ArrayBuffer>4:1,2,3,4|1=Uint16Array<Uint16Array>2@0ArrayBuffer<ArrayBuffer>4:1,2,3,4|2=DataView<DataView>2@ArrayBuffer<ArrayBuffer>4:1,2,3,4#3#2
+sab -> Array<Array>|0=9|1=7|2="[object SharedArrayBuffer]"#3
+bigint ta -> BigInt64Array<BigInt64Array>2@0ArrayBuffer<ArrayBuffer>16:5,0,0,0,0,0,0,0,255,255,255,255,255,255,255,255
+float16 -> Float16Array<Float16Array>1@0ArrayBuffer<ArrayBuffer>2:0,62
+proxy threw DataCloneError 25 #<Object> could not be cloned.
+proxy arr threw DataCloneError 25 [object Array] could not be cloned.
+tag Map -> Object<Object>|a=1
+tag Foo -> Object<Object>|a=1
+tag Error -> Object<Object>|a=1
+tag Promise -> Object<Object>|a=1
+tagged map -> Map<Map>[1=>2]
+tagged ta -> Uint8Array<Uint8Array>2@0ArrayBuffer<ArrayBuffer>2:1,2
+class inst -> Object<Object>|q=1
+null proto -> Object<Object>|a=1
+map subclass -> Map<Map>[1=>Object<Object>|a=1]
+arr subclass -> Array<Array>|0=1|k=2#1
+date sub -> Date<Date>5
+invalid date -> Date<Date>NaN
+regexp -> RegExp<RegExp>/a\/b/giu@0
+fake regexp src -> RegExp<RegExp>/ab/g@0
+args threw DataCloneError 25 #<Object> could not be cloned.
+holes -> Array<Array>|0=false|1=Array<Array>|0=1|2=3|x=1#3#2
+sparse -> Array<Array>|0=1000001|1="1000000"#2
+arr len getter -> Array<Array>|0=9#3
+getter deletes -> Object<Object>|a=1|c=3
+getter adds -> Object<Object>|a=1|b=2
+map mutated -> Map<Map>[Object<Object>|a=1=>1,"b"=>2]
+set mutated -> Set<Set>[Object<Object>|a=1,"b"]
+nonenum/sym -> Object<Object>|a=1
+__proto__ key -> Array<Array>|0="__proto__,a"|1=Object<Object>|__proto__=Object<Object>|x=1|a=1#2
+setter on proto -> Array<Array>|0=0|1=true#2
+boxed -> Array<Array>|0=Number<Number>-0|1=String<String>"ab"|0="a"|1="b"|2=Boolean<Boolean>false|3=BigInt<BigInt>5n#4
+boxed sym threw DataCloneError 25 [object Symbol] could not be cloned.
+boxed w/ props -> Number<Number>1
+symbol threw DataCloneError 25 Symbol(q) could not be cloned.
+in obj symbol threw DataCloneError 25 Symbol() could not be cloned.
+fn threw DataCloneError 25 function foo() {} could not be cloned.
+class threw DataCloneError 25 class Q {} could not be cloned.
+promise threw DataCloneError 25 #<Promise> could not be cloned.
+weakmap threw DataCloneError 25 #<WeakMap> could not be cloned.
+weakref threw DataCloneError 25 #<WeakRef> could not be cloned.
+generator threw DataCloneError 25 [object Generator] could not be cloned.
+array iter threw DataCloneError 25 [object Array Iterator] could not be cloned.
+map iter threw DataCloneError 25 [object Map Iterator] could not be cloned.
+math -> Object<Object>
+json -> Object<Object>
+finreg threw DataCloneError 25 #<FinalizationRegistry> could not be cloned.
+intl threw DataCloneError 25 #<NumberFormat> could not be cloned.
+globalThis.Reflect -> Object<Object>
+error -> Error<TypeError>!TypeError:m:cause,message,stack
+error custom name -> Error<Error>!Error:x:message,stack
+error named RangeError -> Error<RangeError>!RangeError:x:message,stack
+error no msg -> Error<Error>!Error::stack
+error msg obj -> Error<Error>!Error:zz:message,stack
+error msg accessor -> Error<Error>!Error::stack
+agg error -> Array<Array>|0="Error"|1="m"|2=false#3
+error sub -> Error<RangeError>!RangeError:s:message,stack
+error stack str -> "S"
+error cycle -> true
+domexception -> Array<Array>|0="AbortError"|1="m"|2=20|3=true#4
+cycle -> Array<Array>|0=true|1=true#2
+shared -> Array<Array>|0=true|1=true#2
+map deletions -> Array<Array>|0=27|1=1|2=false|3="k1,k2,k4,k5,k7,k8,k10,k11,k13,k14,k16,k17,k19,k20,k22,k23,k25,k26,k28,k29,k31,k32,k34,k35,k37,k38,k0"|4="again"|5=true|6=26|7=27#8
+set deletions -> Array<Array>|0=35|1=false|2=true|3=true|4=true|5=35#6
+map cycle -> Array<Array>|0=true|1=true|2=true|3=true|4=true|5=true|6=false|7=2#8
+map of the uncloneable threw DataCloneError 25 () => 1 could not be cloned.
+undefined -> undefined
+lone surrogate -> "\ud800x"
+this -> 1
+structuredClone2{"writable":true,"enumerable":true,"configurable":true}

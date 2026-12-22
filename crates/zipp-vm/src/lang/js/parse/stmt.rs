@@ -651,6 +651,18 @@ impl<'s> Parser<'s> {
         self.with_syntax_recursion(|p| p.parse_stmt_list_item_guarded())
     }
 
+    /// Bind the name of the function DECLARATION `f`, which it must have (only
+    /// `export default` declares one without).
+    fn declare_function(&mut self, f: &Function, kind: BindKind, start: u32) -> PResult<()> {
+        match &f.name {
+            Some(name) => self.declare(name, kind, start),
+            None => Err(SyntaxError::new(
+                "SyntaxError: Function statements require a function name",
+                start,
+            )),
+        }
+    }
+
     fn parse_stmt_list_item_guarded(&mut self) -> PResult<Stmt> {
         let s = self.parse_stmt_list_item_inner()?;
         // The token after a StatementListItem opens a new statement, so a `/`
@@ -709,10 +721,7 @@ impl<'s> Parser<'s> {
             if self.ts() && std::mem::take(&mut self.ts_state.bodiless) {
                 return Ok(Stmt::Empty);
             }
-            if let Some(n) = &f.name {
-                let bk = fn_bind_kind(&f);
-                self.declare(&n.clone(), bk, start)?;
-            }
+            self.declare_function(&f, fn_bind_kind(&f), start)?;
             return Ok(Stmt::FnDecl(Box::new(f)));
         }
         if self.at_kw(Keyword::Async) {
@@ -726,9 +735,7 @@ impl<'s> Parser<'s> {
                 if self.ts() && std::mem::take(&mut self.ts_state.bodiless) {
                     return Ok(Stmt::Empty);
                 }
-                if let Some(n) = &f.name {
-                    self.declare(&n.clone(), BindKind::GenFunction, start)?;
-                }
+                self.declare_function(&f, BindKind::GenFunction, start)?;
                 return Ok(Stmt::FnDecl(Box::new(f)));
             }
             self.restore(save);
@@ -1115,9 +1122,7 @@ impl<'s> Parser<'s> {
                             start,
                         ));
                     }
-                    if let Some(n) = &f.name {
-                        self.declare(&n.clone(), BindKind::Function, start)?;
-                    }
+                    self.declare_function(&f, BindKind::Function, start)?;
                     Ok(Stmt::FnDecl(Box::new(f)))
                 }
                 // A declaration is NOT a Statement, so it is an error here even

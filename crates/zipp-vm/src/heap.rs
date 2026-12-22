@@ -8904,6 +8904,10 @@ pub struct ClassData {
     /// Heap index of the superclass value (`class C extends P`), for
     /// inherited method/getter lookup and `instanceof` up the chain.
     pub parent: Option<u32>,
+    /// The superclass's `prototype` when the class was defined, an object or
+    /// `null`: what `C.prototype` inherits from, whatever the superclass's
+    /// `prototype` is later set to. `UNDEFINED` without a superclass.
+    pub proto_parent: crate::value::Value,
     /// `class C extends null {}`: derived-class semantics (super required in
     /// an explicit ctor; implicit super throws) with a null prototype parent.
     pub extends_null: bool,
@@ -9046,6 +9050,64 @@ impl DecState {
             gen: 0,
             replacement: Value::UNDEFINED,
         }
+    }
+}
+
+/// The text a [`HeapObj::Symbol`] is stored under as a property key, which
+/// remembers whether anything ever read it. What stores a key keeps this text
+/// and not the symbol, so the collector must keep a symbol whose text was
+/// read, to be able to reflect the key back; and it may free any other.
+/// Every way to the text goes through `Deref` for that reason.
+#[derive(Clone, Debug)]
+pub struct SymbolKey {
+    text: String,
+    used: std::cell::Cell<bool>,
+}
+
+impl SymbolKey {
+    pub fn new(text: String) -> Self {
+        Self { text, used: std::cell::Cell::new(false) }
+    }
+
+    /// The key of a well-known or registered symbol, which is in use from the
+    /// start: compiled code names it by its text.
+    pub fn named(text: &str) -> Self {
+        Self { text: text.to_string(), used: std::cell::Cell::new(true) }
+    }
+
+    pub fn is_used(&self) -> bool {
+        self.used.get()
+    }
+
+    /// The text, for the collector's own table: not a use.
+    pub(crate) fn peek(&self) -> &str {
+        &self.text
+    }
+
+    /// The text's heap bytes. Not a use.
+    pub(crate) fn capacity(&self) -> usize {
+        self.text.capacity()
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.used.set(true);
+        &self.text
+    }
+}
+
+impl std::ops::Deref for SymbolKey {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<str> for SymbolKey {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
     }
 }
 
@@ -13991,7 +14053,7 @@ pub enum HeapObj {
     /// stored as an object property — `"@@iterator"` etc. for the well-known
     /// symbols (matching the engine's existing iterator-key convention) and
     /// `"@@sym:N"` for user symbols. `typeof` is "symbol".
-    Symbol { desc: Value, prop_key: String },
+    Symbol { desc: Value, prop_key: SymbolKey },
     /// A built-in iterator (Array/Map/Set `entries()`/`keys()`/`values()` and the
     /// default `@@iterator`). A snapshot of the values to yield plus a cursor;
     /// `proto` is its prototype heap index (%ArrayIteratorPrototype% etc., distinct
@@ -28999,7 +29061,7 @@ mod birth_payload_tests {
             HeapObj::Map { keys: Vec::with_capacity(3), vals: Vec::with_capacity(4) },
             HeapObj::Object(Box::new(ObjMap::new())),
             HeapObj::Temporal { kind: 1, fields: vec![1, 2, 3] },
-            HeapObj::Symbol { desc: Value::UNDEFINED, prop_key: String::from("@@sym") },
+            HeapObj::Symbol { desc: Value::UNDEFINED, prop_key: SymbolKey::new(String::from("@@sym")) },
         ];
         let mut o = ObjMap::new();
         o.set("a", Value::int(1));

@@ -1,0 +1,22 @@
+arrow [0,4]
+fn [0,4]
+method [[0,4],[1,4],[2,4]]
+class [[0,4],[1,4],[2,4],[3,4],[4,4],[5,4]]
+gen [0,4]
+async 1
+deep [0,4,5]
+mid [0,4,5]
+order [4,0]
+decl [0,4]
+eval [0,4,5]
+param default [0,4]
+loop [[0,4],[1,4],[2,4]]
+catch [0,4,7]
+siblings [0,4,4]
+object init [0,4]
+tagged [1,4]
+dec [1,1,2,1]
+5
+5
+true
+true

@@ -203,6 +203,8 @@ pub const NODE_HOST_READ_STDIN: u16 = 2119;
 pub const NODE_HOST_TIMER: u16 = 2120;
 #[cfg(feature = "node")]
 pub const NODE_HOST_CLONE_FAST: u16 = 2125;
+#[cfg(feature = "node")]
+pub const NODE_HOST_CLONE_OP: u16 = 2126;
 /// `WebAssembly`'s runtime (vm/webassembly): the layer's one native,
 /// `op(name, ...args)`.
 #[cfg(feature = "webassembly")]
@@ -2175,6 +2177,8 @@ const STATIC_NAMES: &[(u16, &str, u8)] = &[
     (WASM_HOST_OP, "op", 1),
     #[cfg(feature = "node")]
     (NODE_HOST_CLONE_FAST, "cloneFast", 2),
+    #[cfg(feature = "node")]
+    (NODE_HOST_CLONE_OP, "cloneOp", 2),
     #[cfg(feature = "php")]
     (PHP_OUTPUT, "", 1),
     #[cfg(feature = "php")]

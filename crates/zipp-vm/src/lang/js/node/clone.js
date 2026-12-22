@@ -1,133 +1,265 @@
-// `structuredClone` (see mod.rs): the HTML structured clone of plain data,
-// with cycles, as Node's.
+// `structuredClone` (see mod.rs): the HTML structured clone, with cycles and
+// the transfer of ArrayBuffers, as Node's.
 (function (host) {
   "use strict";
   const G = globalThis;
-  const defineProperty = Object.defineProperty;
-  const ObjectCreate = Object.create;
-  const ObjectKeys = Object.keys;
-  const getPrototypeOf = Object.getPrototypeOf;
-  const PromiseResolve = Promise.resolve.bind(Promise);
-  const then = Promise.prototype.then;
+  const { defineProperty, getPrototypeOf, getOwnPropertyDescriptor, hasOwn, keys: ObjectKeys } = Object;
   const call = Function.prototype.call.bind(Function.prototype.call);
-  const apply = Function.prototype.call.bind(Function.prototype.apply);
-  const MapCtor = Map;
-  const mapGet = Map.prototype.get;
-  const mapSet = Map.prototype.set;
-  const mapHas = Map.prototype.has;
-  const mapDelete = Map.prototype.delete;
-  const SetCtor = Set;
-  const ArrayIsArray = Array.isArray;
-  const SymbolToPrimitive = Symbol.toPrimitive;
-  // ---- structuredClone ------------------------------------------------------
-  // A DOMException, the web_events part's (the global's own).
-  const webEvents = () => host.part("web_events");
-  function DataCloneError(what) {
-    return new (webEvents().DOMException)(String(what) + " could not be cloned.", "DataCloneError");
-  }
-  const errorNames = new SetCtor(["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"]);
-  const errorCtors = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
-  const typedArrayProto = getPrototypeOf(Uint8Array.prototype);
-  const taTag = Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get;
+  const functionToString = Function.prototype.toString;
   const objToString = Object.prototype.toString;
+  const ObjectPrototype = Object.prototype, ErrorPrototype = Error.prototype;
+  const ObjectCtor = Object, ArrayCtor = Array, DateCtor = Date, RegExpCtor = RegExp;
+  const MapCtor = Map, SetCtor = Set, BufferCtor = ArrayBuffer, DataViewCtor = DataView;
+  const mapGet = Map.prototype.get, mapSet = Map.prototype.set, mapHas = Map.prototype.has;
+  const mapForEach = Map.prototype.forEach, setForEach = Set.prototype.forEach, setAdd = Set.prototype.add;
+  const dateGetTime = Date.prototype.getTime;
+  const ArrayIsArray = Array.isArray;
+  const SymbolIterator = Symbol.iterator, SymbolToStringTag = Symbol.toStringTag;
+  const getter = (proto, name) => getOwnPropertyDescriptor(proto, name).get;
+  const bytesProto = getPrototypeOf(Uint8Array.prototype);
+  const viewBuffer = getter(bytesProto, "buffer"), viewOffset = getter(bytesProto, "byteOffset");
+  const viewLength = getter(bytesProto, "length"), bytesSet = bytesProto.set;
+  const dvBuffer = getter(DataView.prototype, "buffer"), dvOffset = getter(DataView.prototype, "byteOffset");
+  const dvLength = getter(DataView.prototype, "byteLength");
+  const bufferLength = getter(ArrayBuffer.prototype, "byteLength");
+  const bufferMax = getter(ArrayBuffer.prototype, "maxByteLength");
+  const bufferResizable = getter(ArrayBuffer.prototype, "resizable");
+  const bufferDetached = getter(ArrayBuffer.prototype, "detached");
+  const bufferTransfer = ArrayBuffer.prototype.transfer;
+  const regexpSource = getter(RegExp.prototype, "source");
+  const regexpFlags = [
+    ["d", "hasIndices"], ["g", "global"], ["i", "ignoreCase"], ["m", "multiline"],
+    ["s", "dotAll"], ["u", "unicode"], ["v", "unicodeSets"], ["y", "sticky"],
+  ];
+  for (let i = 0; i < regexpFlags.length; i++) regexpFlags[i][1] = getter(RegExp.prototype, regexpFlags[i][1]);
+  const errorCtors = { __proto__: null, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+  const views = {
+    __proto__: null, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
+    Uint32Array, Float16Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array,
+  };
+  const { cloneFast, cloneOp } = host;
   const CLONE_FALLBACK = {};
-  const cloneFast = host.cloneFast;
+  const isObject = (v) => (typeof v === "object" && v !== null) || typeof v === "function";
+  // DOMException, the web_events part's (the global's own).
+  const webEvents = () => host.part("web_events");
+  const isException = (v) => {
+    const proto = getPrototypeOf(v);
+    return proto !== ObjectPrototype && proto !== null && proto !== ErrorPrototype
+      && v[SymbolToStringTag] === "DOMException" && webEvents().isDOMException(v);
+  };
+  const cloneError = (message) => new (webEvents().DOMException)(message, "DataCloneError");
+  const notCloneable = (what) => cloneError(what + " could not be cloned.");
+  const badArgument = (what) => new TypeError("Failed to execute 'structuredClone': " + what);
+
+  // The buffers of `options.transfer`, each mapped to its clone once it has
+  // one; undefined for none.
+  function transferList(options) {
+    if (options === undefined || options === null) return undefined;
+    if (!isObject(options)) throw badArgument("Options cannot be converted to a dictionary");
+    const transfer = options.transfer;
+    if (transfer === undefined) return undefined;
+    const iterate = isObject(transfer) ? transfer[SymbolIterator] : undefined;
+    if (typeof iterate !== "function") throw badArgument("transfer in Options cannot be converted to sequence.");
+    const iterator = call(iterate, transfer);
+    if (!isObject(iterator)) throw badArgument("transfer in Options cannot be converted to sequence.");
+    const next = iterator.next;
+    const items = [];
+    for (let n = 0; ; n++) {
+      const step = call(next, iterator);
+      if (!isObject(step)) throw badArgument("transfer in Options cannot be converted to sequence.");
+      if (step.done) break;
+      const item = step.value;
+      if (!isObject(item)) throw badArgument("transfer in Options[" + n + "] is not an object.");
+      put(items, n, item);
+    }
+    if (items.length === 0) return undefined;
+    const moved = new MapCtor();
+    for (let i = 0; i < items.length; i++) {
+      const buffer = items[i];
+      if (cloneOp("kind", buffer) !== "ArrayBuffer") throw cloneError("Found invalid value in transferList.");
+      if (call(mapHas, moved, buffer)) throw cloneError("Transfer list contains duplicate ArrayBuffer");
+      if (!cloneOp("transferable", buffer)) throw cloneError("Cannot transfer object of unsupported type.");
+      call(mapSet, moved, buffer, undefined);
+    }
+    return moved;
+  }
+
+  // CreateDataProperty, by assignment when nothing inherited can intervene.
+  function put(object, key, value) {
+    if (key in object) {
+      defineProperty(object, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+    } else {
+      object[key] = value;
+    }
+  }
+  function hidden(object, key, value) {
+    defineProperty(object, key, { __proto__: null, value, writable: true, enumerable: false, configurable: true });
+  }
+
+  function emptyBufferLike(buffer) {
+    return call(bufferResizable, buffer)
+      ? new BufferCtor(call(bufferLength, buffer), { maxByteLength: call(bufferMax, buffer) })
+      : new BufferCtor(call(bufferLength, buffer));
+  }
+  function copyBytes(to, from) {
+    const length = call(bufferLength, from);
+    if (length !== 0 && length <= call(bufferLength, to)) {
+      call(bytesSet, new views.Uint8Array(to), new views.Uint8Array(from));
+    }
+  }
+
+  // What V8 calls an object it cannot clone.
+  function describe(v, kind) {
+    if (kind === "Proxy") {
+      try {
+        if (ArrayIsArray(v)) return "[object Array]";
+      } catch { /* revoked */ }
+      return "#<Object>";
+    }
+    if (kind === "Arguments") return "#<Object>";
+    const tag = call(objToString, v).slice(8, -1);
+    const name = tag.slice(tag.lastIndexOf(".") + 1);
+    return name !== tag || typeof G[name] === "function" ? "#<" + name + ">" : "[object " + tag + "]";
+  }
+
   function structuredClone(value, options) {
     if (arguments.length === 0) {
       throw new TypeError('The "value" argument must be specified');
     }
-    if (options === undefined && cloneFast) {
+    const moved = transferList(options);
+    if (moved === undefined) {
       const fast = cloneFast(value, CLONE_FALLBACK);
       if (fast !== CLONE_FALLBACK) return fast;
     }
     const memory = new MapCtor();
+
+    // The enumerable own string-keyed properties, less any that a getter of an
+    // earlier one deleted.
+    function properties(v, out) {
+      const keys = ObjectKeys(v);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (i !== 0 && !hasOwn(v, key)) continue;
+        put(out, key, clone(v[key]));
+      }
+      return out;
+    }
+
     function clone(v) {
       const t = typeof v;
-      if (t === "symbol") throw DataCloneError(String(v));
-      if (t === "function") throw DataCloneError(call(Function.prototype.toString, v));
+      if (t === "symbol") throw notCloneable(String(v));
+      if (t === "function") throw notCloneable(call(functionToString, v));
       if (t !== "object" || v === null) return v;
-      if (call(mapHas, memory, v)) return call(mapGet, memory, v);
-      const tag = call(objToString, v);
+      const seen = call(mapGet, memory, v);
+      if (seen !== undefined) return seen;
+      const kind = cloneOp("kind", v);
       let out;
-      switch (tag) {
-        case "[object Boolean]": out = Object(call(Boolean.prototype.valueOf, v)); break;
-        case "[object Number]": out = Object(call(Number.prototype.valueOf, v)); break;
-        case "[object String]": out = Object(call(String.prototype.valueOf, v)); break;
-        case "[object BigInt]": out = Object(call(BigInt.prototype.valueOf, v)); break;
-        case "[object Date]": out = new Date(call(Date.prototype.getTime, v)); break;
-        case "[object RegExp]": out = new RegExp(v.source, v.flags); break;
-        case "[object ArrayBuffer]": out = call(ArrayBuffer.prototype.slice, v, 0); break;
-        case "[object DataView]": {
-          const buf = clone(v.buffer);
-          out = new DataView(buf, v.byteOffset, v.byteLength);
-          break;
-        }
-        case "[object Map]": {
-          out = new MapCtor();
-          call(mapSet, memory, v, out);
-          for (const [k, val] of call(Map.prototype.entries, v)) call(mapSet, out, clone(k), clone(val));
-          return out;
-        }
-        case "[object Set]": {
-          out = new SetCtor();
-          call(mapSet, memory, v, out);
-          for (const val of call(Set.prototype.values, v)) call(Set.prototype.add, out, clone(val));
-          return out;
-        }
-        case "[object Error]": {
-          const name = errorNames.has(v.name) ? v.name : "Error";
-          out = new errorCtors[name](v.message);
-          call(mapSet, memory, v, out);
-          if ("stack" in v) defineProperty(out, "stack", { value: v.stack, writable: true, configurable: true, enumerable: false });
-          if ("cause" in v) defineProperty(out, "cause", { value: clone(v.cause), writable: true, configurable: true, enumerable: false });
-          return out;
-        }
-        case "[object Array]": {
-          out = new Array(v.length);
-          call(mapSet, memory, v, out);
-          const keys = ObjectKeys(v);
-          for (let i = 0, n = keys.length; i < n; i++) { const k = keys[i]; out[k] = clone(v[k]); }
-          return out;
-        }
-        case "[object Object]":
-        case "[object Arguments]": {
-          if (call(taTag, v) !== undefined) break;
+      if ((kind === "Object" || kind === "Error") && isException(v)) {
+        out = new (webEvents().DOMException)(v.message, v.name);
+        hidden(out, "stack", v.stack);
+        call(mapSet, memory, v, out);
+        return out;
+      }
+      switch (kind) {
+        case "Object":
           out = {};
           call(mapSet, memory, v, out);
-          const keys = ObjectKeys(v);
-          for (let i = 0, n = keys.length; i < n; i++) { const k = keys[i]; out[k] = clone(v[k]); }
+          return properties(v, out);
+        case "Array":
+          out = new ArrayCtor(v.length);
+          call(mapSet, memory, v, out);
+          return properties(v, out);
+        case "Boxed": {
+          const inner = cloneOp("unbox", v);
+          if (typeof inner === "symbol") throw notCloneable("[object Symbol]");
+          out = ObjectCtor(inner);
+          break;
+        }
+        case "Date": out = new DateCtor(call(dateGetTime, v)); break;
+        case "RegExp": {
+          let flags = "";
+          for (let i = 0; i < regexpFlags.length; i++) if (call(regexpFlags[i][1], v)) flags += regexpFlags[i][0];
+          out = new RegExpCtor(call(regexpSource, v), flags);
+          break;
+        }
+        case "Map": {
+          const entries = [];
+          let n = 0;
+          call(mapForEach, v, (value, key) => { put(entries, n++, key); put(entries, n++, value); });
+          out = new MapCtor();
+          call(mapSet, memory, v, out);
+          for (let i = 0; i < n; i += 2) {
+            const key = clone(entries[i]);
+            call(mapSet, out, key, clone(entries[i + 1]));
+          }
+          return out;
+        }
+        case "Set": {
+          const items = [];
+          let n = 0;
+          call(setForEach, v, (item) => put(items, n++, item));
+          out = new SetCtor();
+          call(mapSet, memory, v, out);
+          for (let i = 0; i < n; i++) call(setAdd, out, clone(items[i]));
+          return out;
+        }
+        case "ArrayBuffer":
+          if (moved !== undefined && call(mapHas, moved, v)) {
+            // Its bytes follow when everything has been read.
+            out = emptyBufferLike(v);
+            call(mapSet, moved, v, out);
+          } else {
+            if (call(bufferDetached, v)) throw notCloneable("An ArrayBuffer is detached and");
+            out = emptyBufferLike(v);
+            copyBytes(out, v);
+          }
+          break;
+        case "SharedArrayBuffer": out = cloneOp("share", v); break;
+        case "DataView": {
+          const buffer = clone(call(dvBuffer, v));
+          const extent = cloneOp("extent", v);
+          if (extent === "out") throw notCloneable("[object Object]");
+          out = extent === "tracking"
+            ? new DataViewCtor(buffer, call(dvOffset, v))
+            : new DataViewCtor(buffer, call(dvOffset, v), call(dvLength, v));
+          break;
+        }
+        case "Error": {
+          const name = v.name;
+          const message = getOwnPropertyDescriptor(v, "message");
+          const cause = getOwnPropertyDescriptor(v, "cause");
+          out = new (errorCtors[isObject(name) ? String(name) : name] || Error)();
+          call(mapSet, memory, v, out);
+          if (message !== undefined && hasOwn(message, "value")) hidden(out, "message", String(message.value));
+          if (cause !== undefined && hasOwn(cause, "value")) hidden(out, "cause", clone(cause.value));
+          const stack = v.stack;
+          hidden(out, "stack", typeof stack === "string" ? stack : undefined);
           return out;
         }
         default: {
-          const kind = call(taTag, v);
-          if (kind !== undefined) {
-            const buf = clone(v.buffer);
-            out = new G[kind](buf, v.byteOffset, v.length);
-            break;
-          }
-          if (tag === "[object DOMException]" && webEvents().isDOMException(v)) {
-            out = new (webEvents().DOMException)(v.message, v.name);
-            defineProperty(out, "stack", { value: v.stack, writable: true, configurable: true, enumerable: false });
-            break;
-          }
-          if (typeof v === "object" && !ArrayIsArray(v)) {
-            // A Promise, a WeakMap, a Proxy of a function…: not cloneable.
-            if (tag !== "[object Object]") {
-              throw DataCloneError(/^\[object (Promise|WeakMap|WeakSet|WeakRef)\]$/.test(tag) ? "#<" + tag.slice(8, -1) + ">" : tag);
-            }
-          }
-          out = {};
-          call(mapSet, memory, v, out);
-          const keys = ObjectKeys(v);
-          for (let i = 0, n = keys.length; i < n; i++) { const k = keys[i]; out[k] = clone(v[k]); }
-          return out;
+          const View = views[kind];
+          if (View === undefined) throw notCloneable(describe(v, kind));
+          const buffer = clone(call(viewBuffer, v));
+          const extent = cloneOp("extent", v);
+          if (extent === "out") throw notCloneable("[object Object]");
+          out = extent === "tracking"
+            ? new View(buffer, call(viewOffset, v))
+            : new View(buffer, call(viewOffset, v), call(viewLength, v));
         }
       }
       call(mapSet, memory, v, out);
       return out;
     }
-    void options;
-    return clone(value);
+
+    const result = clone(value);
+    if (moved !== undefined) {
+      call(mapForEach, moved, (out, buffer) => {
+        if (call(bufferDetached, buffer)) return;
+        if (out !== undefined) copyBytes(out, buffer);
+        call(bufferTransfer, buffer, 0);
+      });
+    }
+    return result;
   }
   return { structuredClone };
 })

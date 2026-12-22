@@ -1110,7 +1110,12 @@ impl Vm<'_> {
         for &promise in &self.unhandled_rejections {
             root_idx!(promise);
         }
-        // Not `notified_rejections`: weak, pruned after the mark.
+        // Not `notified_rejections`: weak, pruned after the mark. One that has
+        // gained a handler would be dropped at the checkpoint: drop it now, or
+        // a long run of jobs keeps every rejection it handled.
+        let heap = &self.heap;
+        self.pending_rejections
+            .retain(|&p| !matches!(heap.get(p), HeapObj::Promise { handled: true, .. }));
         for &promise in &self.pending_rejections {
             root_idx!(promise);
         }
@@ -1172,11 +1177,8 @@ impl Vm<'_> {
         for &t in self.realm_throw_type_errors.values() {
             root_idx!(t);
         }
-        // Explicit `fn.prototype = obj` overrides keep the assigned object alive.
-        for (&k, &v) in &self.fn_proto_override {
-            root_idx!(k);
-            root_val!(v);
-        }
+        // Not `fn_proto_override`: keyed by its function, which reaches the
+        // assigned object through `prototypes`.
         // Error / TypedArray constructor + prototype tables (mostly < floor, but
         // root them unconditionally to be safe).
         for &i in self.error_protos.iter().chain(self.error_ctors.iter()) {
@@ -1398,16 +1400,32 @@ impl Vm<'_> {
         for v in self.symbol_registry.values() {
             root_val!(*v);
         }
-        for v in self.symbol_keys.values() {
+        #[cfg(not(feature = "wasm-lite"))]
+        for v in self.intl_fallback_syms.values() {
             root_val!(*v);
         }
-        // Suspended async activations are pending event-loop JOBS: an async
-        // function's `AsyncState` is referenced only by the await-reaction it
-        // registered (a cycle the program can't otherwise reach), so the event
-        // loop conceptually keeps it alive until it resumes. Pin every
-        // non-completed async activation; tracing it then keeps its awaited
-        // promises / saved registers alive. A completed activation is unrooted
-        // here and reclaimed normally.
+        // A symbol whose key text was ever read stays: objects, shapes and
+        // class tables hold that text alone, and reflect it back through this
+        // table. The others are pruned with the objects that held them. (A
+        // minor need only look at the symbols made since the last collection.)
+        if minor {
+            for &i in &self.symbols_fresh {
+                if matches!(self.heap.get(i), HeapObj::Symbol { prop_key, .. } if prop_key.is_used()) {
+                    root_idx!(i);
+                }
+            }
+        } else {
+            for v in self.symbol_keys.values() {
+                if matches!(self.heap.get(v.heap_index()), HeapObj::Symbol { prop_key, .. } if prop_key.is_used()) {
+                    root_val!(*v);
+                }
+            }
+        }
+        // A RUNNING async activation is held by nothing but the interpreter's
+        // own frame. A suspended one is held by whatever will resume it: the
+        // queued job, the awaited promise's reaction, or, for an async
+        // generator, the program's reference to it. Left with none of those it
+        // can never run again, and is garbage.
         // Walk the REGISTRY, not the heap. This used to be a linear scan of
         // every slot on every collection — ~2.8 ns/slot paid by every program,
         // including those with no async code at all (measured at 1.9% of the
@@ -1415,21 +1433,22 @@ impl Vm<'_> {
         // The same pass prunes: an entry whose slot is no longer a suspended
         // activation (completed, or the slot was reclaimed and reused) is
         // dropped, so none of the 11 sites that finish an activation has to
-        // deregister. Sorting/deduping keeps a reused slot from being held
+        // deregister. Sorting/deduping keeps a reused slot from being listed
         // twice after its predecessor was collected.
         if !self.async_activations.is_empty() {
             let mut acts = std::mem::take(&mut self.async_activations);
             acts.sort_unstable();
             acts.dedup();
             acts.retain(|&i| {
-                let live = matches!(self.heap.get(i),
-                    HeapObj::AsyncState(s) if !matches!(s.state, GenState::Completed))
-                    || matches!(self.heap.get(i),
-                        HeapObj::AsyncGenerator(s) if !matches!(s.state, GenState::Completed));
-                if live {
+                let state = match self.heap.get(i) {
+                    HeapObj::AsyncState(s) => &s.state,
+                    HeapObj::AsyncGenerator(s) => &s.state,
+                    _ => return false,
+                };
+                if matches!(state, GenState::Running) {
                     root_idx!(i as usize);
                 }
-                live
+                !matches!(state, GenState::Completed)
             });
             self.async_activations = acts;
         }
@@ -1487,6 +1506,8 @@ impl Vm<'_> {
         self.gc_mark_stack = stack;
         let t_trace = gcstats::now(stats);
         self.process_weak_references(&marks, n);
+        self.symbol_keys.retain(|_, v| marks[v.heap_index() as usize]);
+        self.symbols_fresh.clear();
 
         // --- Sweep + prune -------------------------------------------------
         // B196a: the major's dead walk restocks the recycle pool too (the
@@ -1579,6 +1600,8 @@ impl Vm<'_> {
         self.ctor_initial_name.retain_marked(&marks);
         self.fn_props.retain_marked(&marks);
         self.fn_name_override.retain_marked(&marks);
+        self.fn_proto_override.retain_marked(&marks);
+        self.fn_proto_readonly.retain_marked(&marks);
         self.arr_props.retain_marked(&marks);
         self.regexp_result_props.retain_marked(&marks);
         #[cfg(not(feature = "wasm-lite"))]
@@ -1656,6 +1679,7 @@ impl Vm<'_> {
         // Collection hash index (u32 hash tags -> u32 slots, no Values): drop
         // a dead Map/Set's index so a recycled slot can't inherit a stale one.
         self.collection_index.retain(|&k, _| marks[k as usize]);
+        self.coll_numbers.retain(|&k, _| marks[k as usize]);
         self.async_stacks.retain_marked(&marks);
         self.shadow_realms.retain_marked(&marks);
         self.realm_globals.retain(|&(k, _)| marks[k as usize]);
@@ -1821,6 +1845,14 @@ impl Vm<'_> {
             self.verify_minor_marks(&marks, n);
         }
         self.process_weak_references_minor(&marks, n);
+        // Before the sweep: the dead symbols still have their key text.
+        for i in std::mem::take(&mut self.symbols_fresh) {
+            if !marks[i as usize] {
+                if let HeapObj::Symbol { prop_key, .. } = self.heap.get(i) {
+                    self.symbol_keys.remove(prop_key.peek());
+                }
+            }
+        }
         let log_len = self.heap.young_log().len();
         let allocated = self.heap.young_allocated();
         // `free_slot` appends every reclaimed young slot to `Heap::free`.
@@ -2041,6 +2073,8 @@ impl Vm<'_> {
         prune_both!(self.ctor_initial_name);
         prune_both!(self.fn_props);
         prune_both!(self.fn_name_override);
+        prune_both!(self.fn_proto_override);
+        prune_both!(self.fn_proto_readonly);
         let method_brand_entries = self.method_brand.len();
         prune_both!(self.method_brand);
         if !self.ctor_owner.is_empty()
@@ -2106,6 +2140,7 @@ impl Vm<'_> {
         prune_freed_only!(self.module_namespaces);
         prune_freed_only!(self.regexp_exact_source);
         prune_freed_only!(self.collection_index);
+        prune_freed_only!(self.coll_numbers);
         prune_freed_only!(self.shadow_realms);
         if !self.realm_globals.is_empty() {
             self.realm_globals.retain(|&(k, _)| live_bits[k as usize]);
@@ -2917,6 +2952,7 @@ impl Vm<'_> {
                 if let Some(p) = c.parent {
                     m_idx!(p);
                 }
+                m_val!(c.proto_parent);
             }
         }
 

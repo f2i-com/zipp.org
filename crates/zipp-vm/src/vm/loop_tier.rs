@@ -6617,17 +6617,7 @@ impl<'p> Vm<'p> {
                         }
                         "delete" => {
                             super::builtins::builtin_stats_count(self, this_val, "delete");
-                            let removed = if let Some(i) = self.coll_find(idx, a0) {
-                                if let HeapObj::Set(items) = self.heap.get_mut(idx) {
-                                    items[i] = Value::HOLE;
-                                }
-                                self.heap.version_step(idx);
-                                self.coll_index_remove(idx, a0, i);
-                                true
-                            } else {
-                                false
-                            };
-                            return Ok(LoopNativeRes::Pure(Value::bool(removed)));
+                            return Ok(LoopNativeRes::Pure(Value::bool(self.coll_delete(idx, a0))));
                         }
                         _ => {
                             return self
@@ -6663,18 +6653,7 @@ impl<'p> Vm<'p> {
                         }
                         "delete" => {
                             super::builtins::builtin_stats_count(self, this_val, "delete");
-                            let removed = if let Some(i) = self.coll_find(idx, a0) {
-                                if let HeapObj::Map { keys, vals } = self.heap.get_mut(idx) {
-                                    keys[i] = Value::HOLE;
-                                    vals[i] = Value::UNDEFINED;
-                                }
-                                self.heap.version_step(idx);
-                                self.coll_index_remove(idx, a0, i);
-                                true
-                            } else {
-                                false
-                            };
-                            return Ok(LoopNativeRes::Pure(Value::bool(removed)));
+                            return Ok(LoopNativeRes::Pure(Value::bool(self.coll_delete(idx, a0))));
                         }
                         _ => {
                             return self

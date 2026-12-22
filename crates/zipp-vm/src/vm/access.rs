@@ -68,7 +68,7 @@ pub(crate) fn htmldda_membership_stats() -> (u64, u64) {
 
 /// Outcome of walking the prototype chain for an OrdinarySet `[[Set]]` whose
 /// receiver has no own data property for the key.
-enum ProtoSet {
+pub(crate) enum ProtoSet {
     /// An inherited accessor with a setter — invoke it with the receiver.
     Setter(Value),
     /// An inherited getter-only accessor — assignment is a no-op (sloppy) / throw.
@@ -1153,6 +1153,9 @@ impl<'p> Vm<'p> {
                     if m.class.is_some() {
                         return None; // accessors resolve via ClassData
                     }
+                    if m.is_ctor && !self.proto_of.has(pi) {
+                        return None; // a built-in constructor inherits from Function's
+                    }
                     if let Some(i) = m.pos(key) {
                         return Some(m.attr_at(i).accessor || !m.attr_at(i).writable);
                     }
@@ -2198,7 +2201,12 @@ impl<'p> Vm<'p> {
             | HeapObj::Promise { .. }
             | HeapObj::Boxed { .. }
             | HeapObj::ArrayBuffer { .. }
-            | HeapObj::DataView { .. } => true,
+            | HeapObj::DataView { .. }
+            | HeapObj::Generator(_)
+            | HeapObj::AsyncGenerator(_)
+            | HeapObj::Iterator { .. }
+            | HeapObj::IterHelper(_)
+            | HeapObj::Intl { .. } => true,
             // A TypedArray's `length`/`byteLength`/`byteOffset`/`buffer`/
             // @@toStringTag are getter-only accessors on %TypedArray%.prototype,
             // so the same rule applies — but ONLY for a non-index key: a
@@ -2389,16 +2397,33 @@ impl<'p> Vm<'p> {
             }
             return Ok(true);
         }
-        // A `static set name(v)` (or getter-only accessor) on the class chain
-        // intercepts the write before it becomes a static data property.
-        if matches!(self.heap.get(idx), HeapObj::Class(_)) {
-            match self.lookup_static_accessor(Some(idx), key) {
-                Some(Some(setter)) => {
+        // A class value writing a key it does not own as a writable static:
+        // OrdinarySet over the class itself (its static accessors) and then its
+        // live prototype chain, which can hold a parent class, a plain function,
+        // a built-in constructor or a proxy.
+        if let HeapObj::Class(c) = self.heap.get(idx) {
+            let own = c.statics.pos(key).map(|i| c.statics.attr_at(i));
+            let verdict = if own.is_some_and(|a| !a.accessor && a.writable) {
+                ProtoSet::DataWrite
+            } else if is_private_key(key) {
+                match self.lookup_static_accessor(Some(idx), key) {
+                    Some(Some(setter)) => ProtoSet::Setter(setter),
+                    Some(None) => ProtoSet::GetterOnly,
+                    None => ProtoSet::DataWrite,
+                }
+            } else {
+                self.proto_chain_set_from(obj, key, val, obj)?
+            };
+            match verdict {
+                ProtoSet::Setter(setter) => {
                     self.call_value(setter, obj, &[val])?;
                     return Ok(true);
                 }
-                Some(None) => return self.reject_write(key, strict), // getter-only
-                None => {
+                ProtoSet::GetterOnly | ProtoSet::NonWritable | ProtoSet::Proxy(false) => {
+                    return self.reject_write(key, strict);
+                }
+                ProtoSet::Proxy(true) | ProtoSet::Absorbed => return Ok(true),
+                ProtoSet::DataWrite => {
                     // Restricted properties: with no OWN static accessor of that
                     // name (a class may legitimately declare `static set caller`),
                     // assignment to caller/arguments hits the inherited
@@ -2835,7 +2860,7 @@ impl<'p> Vm<'p> {
     /// `proto_chain_set` starting AT `cur` itself (inclusive) — the entry point
     /// for a PRIMITIVE-base [[Set]], whose walk begins at the primitive's
     /// wrapper prototype (the conceptual ToObject(base)'s [[Prototype]]).
-    fn proto_chain_set_from(
+    pub(crate) fn proto_chain_set_from(
         &mut self,
         mut cur: Value,
         key: &str,
@@ -2871,9 +2896,22 @@ impl<'p> Vm<'p> {
             // write, no coercion, prototype beyond it never consulted — while a
             // VALID index is a writable data prop, so OrdinarySet continues with
             // an own write on the receiver.
+            // An immutable buffer's view refuses the key before any of that, and
+            // a view that is itself the receiver (`Reflect.set(Object.create(ta),
+            // 0, v, ta)`) stores the element.
             if matches!(self.heap.get(cidx), HeapObj::TypedArray { .. })
                 && self.is_canonical_numeric_index(key)
             {
+                if self.ta_view_immutable(cidx) {
+                    return Ok(ProtoSet::NonWritable);
+                }
+                if cur == receiver {
+                    match self.ta_valid_index(cidx, key) {
+                        Some(i) => self.ta_element_set(cidx, i, val)?,
+                        None => self.ta_coerce_for_set(cidx, val)?,
+                    }
+                    return Ok(ProtoSet::Absorbed);
+                }
                 return Ok(if self.ta_valid_index(cidx, key).is_some() {
                     ProtoSet::DataWrite
                 } else {
@@ -2909,8 +2947,19 @@ impl<'p> Vm<'p> {
                     return Ok(ProtoSet::DataWrite);
                 }
             }
+            // A Module Namespace's [[Set]] refuses every key.
+            if !self.module_namespaces.is_empty() && self.module_namespaces.contains_key(&cidx) {
+                return Ok(ProtoSet::NonWritable);
+            }
             let own = match self.heap.get(cidx) {
-                HeapObj::Object(m) => m.pos(key).map(|i| m.attr_at(i)),
+                HeapObj::Object(m) => m.pos(key).map(|i| m.attr_at(i)).or_else(|| {
+                    // The global object's slot-backed bindings are own data
+                    // properties its map does not hold.
+                    if cidx != self.global_this {
+                        return None;
+                    }
+                    self.global_slot_binding_descriptor(key).map(|(_, a)| a)
+                }),
                 // A function, class, array or other exotic chain node keeps its
                 // own properties in a side table or synthesizes them: its
                 // accessors and non-writable data properties govern the write

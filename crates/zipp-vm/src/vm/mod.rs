@@ -1377,17 +1377,94 @@ pub(crate) enum PoolSlotName {
 /// function rather than a closure. Real heap indices are always `< u32::MAX`.
 const NO_CLOSURE: u32 = u32::MAX;
 
-/// One cached declaration-free direct `eval` entry inside `Vm::direct_eval_entries`,
-/// linked in an intrusive singly-linked bucket chain headed by `Vm::direct_eval_cache`.
-pub(crate) struct DirectEvalEntry {
+/// The longest eval source `Vm::direct_eval_cache` keeps, and how many
+/// sources it keeps.
+pub(crate) const DIRECT_EVAL_CACHE_MAX_SOURCE: usize = 1024;
+pub(crate) const DIRECT_EVAL_CACHE_MAX_ENTRIES: usize = 4096;
+
+/// What decides what an eval compiles to, beyond the conditions its caller
+/// checks: see `Vm::direct_eval_cache`. An indirect eval has no function or
+/// site (`u32::MAX`, `u16::MAX`).
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) struct DirectEvalKey<'a> {
     pub(crate) func_id: u32,
     pub(crate) site: u16,
     pub(crate) flags: u8,
     pub(crate) mask: u64,
-    pub(crate) source_hash: u64,
+    pub(crate) src: &'a str,
+}
+
+impl DirectEvalKey<'_> {
+    pub(crate) fn hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        Hash::hash(self, &mut h);
+        h.finish()
+    }
+}
+
+/// One cached `eval` program inside `Vm::direct_eval_entries`, linked in an
+/// intrusive singly-linked bucket chain headed by `Vm::direct_eval_cache`.
+pub(crate) struct DirectEvalEntry {
+    func_id: u32,
+    site: u16,
+    flags: u8,
+    mask: u64,
     pub(crate) src: Box<str>,
     pub(crate) base_func: u32,
     pub(crate) next: u32,
+    /// What each run declares first; `None` for nothing.
+    pub(crate) decls: Option<std::sync::Arc<EvalDecls>>,
+}
+
+impl DirectEvalEntry {
+    pub(crate) fn new(key: &DirectEvalKey) -> Self {
+        Self {
+            func_id: key.func_id,
+            site: key.site,
+            flags: key.flags,
+            mask: key.mask,
+            src: key.src.into(),
+            base_func: 0,
+            next: u32::MAX,
+            decls: None,
+        }
+    }
+
+    pub(crate) fn key(&self) -> DirectEvalKey<'_> {
+        DirectEvalKey {
+            func_id: self.func_id,
+            site: self.site,
+            flags: self.flags,
+            mask: self.mask,
+            src: &self.src,
+        }
+    }
+}
+
+/// The declarations of an installed eval program (`Vm::declare_eval`).
+pub(crate) struct EvalDecls {
+    /// Live global slots: the `var`s; then a script's `let`s, classes and
+    /// `const`s, and which of those are `const`s.
+    pub(crate) vars: Vec<u32>,
+    pub(crate) lexicals: Vec<u32>,
+    pub(crate) consts: Vec<u32>,
+    /// Names bound in the caller's EvalScope.
+    pub(crate) names: Vec<String>,
+    /// The program's functions, `start..count` in `eval_funcs`: a declared
+    /// one names its global.
+    pub(crate) start: usize,
+    pub(crate) count: usize,
+}
+
+impl EvalDecls {
+    pub(crate) fn is_empty(&self, eval_funcs: &[&crate::bytecode::FuncProto]) -> bool {
+        self.vars.is_empty()
+            && self.lexicals.is_empty()
+            && self.consts.is_empty()
+            && self.names.is_empty()
+            && eval_funcs[self.start..self.count].iter().all(|f| f.name_global.is_none())
+    }
 }
 
 #[inline(always)]
@@ -3676,20 +3753,19 @@ pub struct Vm<'p> {
     /// `new Function` & kin, by the exact source they assembled: the installed
     /// eval program's base function, re-run on a repeat (see `do_eval`).
     fn_ctor_cache: rustc_hash::FxHashMap<Box<[u8]>, u32>,
-    /// Declaration-free direct evals, by (caller function, eval site, which of
-    /// the site's caller bindings were live, compile flags, source hash), each
-    /// with its exact sources and the installed program's base function: a
-    /// repeat re-runs that program over the caller's cells instead of
-    /// parsing, compiling and installing the same code again (see the
-    /// `DirectEval` arm of `dispatch_cold`).
+    /// Evals, by the hash of (caller function, eval site, which of the site's
+    /// caller bindings were live, compile flags, source): a repeat re-runs the
+    /// installed program, over the caller's cells, instead of parsing,
+    /// compiling and installing the same code again (see the `DirectEval` arm
+    /// of `dispatch_cold`, and `do_eval` for an indirect one).
     direct_eval_cache: rustc_hash::FxHashMap<u64, u32>,
     direct_eval_entries: Vec<DirectEvalEntry>,
-    direct_eval_cache_len: usize,
-    /// One-shot request from that arm to `do_eval`: report in
-    /// `direct_eval_installed` the base function of the program it installs,
-    /// if the program declares nothing.
-    direct_eval_want: bool,
-    direct_eval_installed: Option<u32>,
+    /// One-shot, from `cached_direct_eval` to the `do_eval` after its miss:
+    /// the entry to fill in.
+    direct_eval_want: Option<Box<DirectEvalEntry>>,
+    /// One-shot, from `do_eval` to the `prepare_eval_program` it runs next:
+    /// that entry, for a program that can be run again.
+    eval_cache_entry: Option<Box<DirectEvalEntry>>,
     /// Host policy for a VM that may execute its already-compiled main program
     /// but must not compile or load any additional source. This is independent
     /// of instrumentation and leaves every JIT tier enabled. All runtime source
@@ -4185,6 +4261,10 @@ pub struct Vm<'p> {
     /// (u32 hash tags -> u32 slot positions): GC only needs the sweep-time
     /// hygiene retain in gc.rs.
     collection_index: crate::slot_table::SlotTable<collections::CollIndex>,
+    /// The entry numbers of each Map and Set that has been compacted, by heap
+    /// index: what a walk of one keeps instead of a slot (`vm/coll_compact.rs`).
+    /// Holds no `Value`s; swept like `collection_index`.
+    coll_numbers: crate::slot_table::SlotTable<coll_compact::CollNumbers>,
     /// Monotone counter minting a fresh private brand per class evaluation (1 = first;
     /// 0 = unbranded).
     next_private_brand: u64,
@@ -4475,6 +4555,7 @@ pub struct Vm<'p> {
     /// go through [`Vm::invalidate_indexed_proto_protector`]:
     ///
     /// 1. an integer-like own property DEFINED on `Array.prototype`/`Object.prototype`
+    ///    or, for a string read past its end, `String.prototype`
     ///    (`note_array_proto_index`);
     /// 2. RE-PROTOTYPING one of them — `Object.setPrototypeOf(Array.prototype, x)`
     ///    splices a whole new chain in, and `x` may supply the index now or gain one
@@ -5550,7 +5631,7 @@ pub struct Vm<'p> {
     /// Ordinary functions whose `prototype` was made non-writable
     /// (`Object.defineProperty(f, "prototype", {writable: false})`,
     /// `Object.freeze(f)`). Each also has a `fn_proto_override` entry (its
-    /// value), which roots the function, so no entry outlives it.
+    /// value). Both collectors prune the two with the function.
     fn_proto_readonly: rustc_hash::FxHashSet<u32>,
     /// `object_proto_native_resolves`'s memo for `hasOwnProperty`,
     /// `propertyIsEnumerable` and `isPrototypeOf`: (receiver shape,
@@ -5616,9 +5697,7 @@ pub struct Vm<'p> {
     intl_ns: u32,
     intl_ctors: [u32; native::INTL_KINDS],
     intl_protos: [u32; native::INTL_KINDS],
-    /// realm id (0 = main) → that realm's `%Intl%.[[FallbackSymbol]]`. Rooted
-    /// indirectly: every entry is also in `symbol_keys`.
-    #[cfg(not(feature = "wasm-lite"))]
+    /// realm id (0 = main) → that realm's `%Intl%.[[FallbackSymbol]]`.
     #[cfg(not(feature = "wasm-lite"))]
     intl_fallback_syms: rustc_hash::FxHashMap<u32, Value>,
     /// Monotonic counter giving each `Symbol()` a unique internal property key
@@ -5628,8 +5707,11 @@ pub struct Vm<'p> {
     symbol_registry: rustc_hash::FxHashMap<String, Value>,
     /// Internal prop_key (`@@iterator`, `@@sym:N`, …) → the Symbol value, so a
     /// symbol-keyed own property can be reflected back to its Symbol by
-    /// `Object.getOwnPropertySymbols`.
+    /// `Object.getOwnPropertySymbols`. Weak for a symbol whose key was never
+    /// read (`heap::SymbolKey`).
     symbol_keys: rustc_hash::FxHashMap<String, Value>,
+    /// The symbols made since the last collection, which a minor one looks at.
+    symbols_fresh: Vec<u32>,
     /// `%Iterator.prototype%` (the shared root of all iterator prototypes; holds
     /// the ES2025 helper methods), `%IteratorHelperPrototype%` (next/return for
     /// lazy helpers, chains to the root), and the `Iterator` constructor.
@@ -6165,6 +6247,7 @@ mod cldr_zh;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 mod closure_make_jit;
 mod coerce;
+mod coll_compact;
 mod collections;
 mod const_cache;
 mod construct;

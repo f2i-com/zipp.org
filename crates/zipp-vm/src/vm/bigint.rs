@@ -509,23 +509,29 @@ impl<'p> Vm<'p> {
         if let Some(v) = self.bigint_big_op(op, va, vb) {
             return Ok(v);
         }
-        // GC INVARIANT: `pa` (possibly a fresh primitive from va's valueOf) is
-        // held in a Rust local — unrooted — while vb's coercion runs user code.
-        let _gc = self.gc_lock_guard();
-        let pa = self.numeric_prim(va)?;
         // ToNumeric(lval) COMPLETES (a Symbol is a TypeError) before rval's
         // observable coercion runs, per evaluation order.
-        if pa.is_heap() && matches!(self.heap.get(pa.heap_index()), HeapObj::Symbol { .. }) {
-            return Err(Thrown::from_static(
-                "TypeError: Cannot convert a Symbol value to a number",
-            ));
-        }
-        let pb = self.numeric_prim(vb)?;
+        let (pa, pb) = self.coerce_pair(va, vb, |vm, v| {
+            let p = vm.numeric_prim(v)?;
+            if p.is_heap() && matches!(vm.heap.get(p.heap_index()), HeapObj::Symbol { .. }) {
+                return Err(Thrown::from_static(
+                    "TypeError: Cannot convert a Symbol value to a number",
+                ));
+            }
+            Ok(p)
+        })?;
         let ab = self.bigint_val(pa);
         let bb = self.bigint_val(pb);
         match (ab, bb) {
             (Some(a), Some(b)) => self.bigint_op(op, a, b),
             (None, None) => self.number_binop(op, pa, pb),
+            // ToNumeric rejects a Symbol before the kinds are compared.
+            _ if [pa, pb].iter().any(|v| {
+                v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Symbol { .. })
+            }) =>
+            {
+                Err(Thrown::from_static("TypeError: Cannot convert a Symbol value to a number"))
+            }
             _ => Err(Thrown::from_static(BIGINT_MIX_ERR)),
         }
     }

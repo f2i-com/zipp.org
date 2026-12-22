@@ -934,6 +934,13 @@ struct FnCompiler<'a> {
     /// collects the jump ips to patch to the loop's end (break) and continue
     /// point (continue).
     loop_ctx: Vec<LoopCtx>,
+    /// Registers below `next_reg` that a finished statement evaluated into and
+    /// no name is bound to, as ascending ranges (`note_dead_temps`).
+    dead_temps: Vec<(Reg, Reg)>,
+    /// The registers `code[..stale_scanned]` may have left an object in, less
+    /// those cleared since (`loop_head`).
+    stale_regs: Vec<Reg>,
+    stale_scanned: usize,
     /// Count of `try` handlers (catch and finally) statically active at the
     /// current compilation point — mirrors the runtime handler-stack depth here.
     /// A `break`/`continue` whose target loop has a SMALLER handler depth must

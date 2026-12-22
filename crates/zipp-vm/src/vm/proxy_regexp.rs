@@ -3053,17 +3053,28 @@ impl<'p> Vm<'p> {
         string: Value,
         replace_value: Value,
     ) -> Result<Value, Thrown> {
+        // A user `exec`, the result's getters and the replacer all run inside.
+        self.with_host_roots(&[rx, string, replace_value], |vm| {
+            vm.regexp_symbol_replace_steps(rx, string, replace_value)
+        })
+    }
+
+    /// [`Vm::regexp_symbol_replace`] in the scope that roots its operands.
+    fn regexp_symbol_replace_steps(
+        &mut self,
+        rx: Value,
+        string: Value,
+        replace_value: Value,
+    ) -> Result<Value, Thrown> {
         // ToString(string) — IDENTITY for a string value (exact WTF-8).
         let s_val = self.to_str_value(string)?;
+        self.push_host_root(s_val);
         // Encode ONCE; every position below indexes this unit buffer.
         #[cfg(feature = "safe-sandbox")]
         let (u16s, _subject_units_reservation) = regex_subject_units(self, s_val)?;
         #[cfg(not(feature = "safe-sandbox"))]
         let u16s: Vec<u16> = self.value_units(s_val);
         let length_s = u16s.len();
-        // `s_val` and `results` live in Rust locals across exec/replacer
-        // re-entries — hold GC off for the whole protocol.
-        let _gc = self.gc_lock_guard();
         let functional = self.is_callable(replace_value);
         #[cfg(feature = "safe-sandbox")]
         let mut replace_str_reservation = self
@@ -3110,7 +3121,9 @@ impl<'p> Vm<'p> {
         if global {
             self.set_prop(rx, "lastIndex", Value::int(0), true)?;
         }
-        // Collect all exec results through the exec protocol (honouring user `exec`).
+        // Collect all exec results through the exec protocol (honouring user
+        // `exec`), `held` keeping them alive.
+        let held = self.held_list(Vec::new());
         let mut results: Vec<Value> = Vec::new();
         #[cfg(feature = "safe-sandbox")]
         let mut results_reservation = self
@@ -3152,6 +3165,7 @@ impl<'p> Vm<'p> {
                 ));
             }
             results.push(result);
+            self.held_push(held, result);
             if !global {
                 break;
             }
@@ -3180,7 +3194,10 @@ impl<'p> Vm<'p> {
             .instrument_reserve_regex_transient(0)
             .map_err(|message| Thrown(message.into()))?;
         let mut next_pos: usize = 0;
+        let roots = self.host_result_roots.len();
         for result in results {
+            // (What the previous match's step rooted is finished with.)
+            self.host_result_roots.truncate(roots);
             native_work = native_work.saturating_add(1);
             self.preflight_native_iteration_work(native_work)?;
             let len_v = self.get_prop(result, "length")?;
@@ -3193,6 +3210,7 @@ impl<'p> Vm<'p> {
             // ToString(Get(result,"0")) — IDENTITY for a string value; its UNIT
             // length determines how far this match consumes the subject.
             let matched_val = self.to_str_value(matched_v)?;
+            self.push_host_root(matched_val);
             let match_len = self.heap.str_units(matched_val.heap_index()).unwrap_or(0);
             let pos_v = self.get_prop(result, "index")?;
             let position = self.to_integer_or_zero(pos_v)?.clamp(0, length_s as i64) as usize;
@@ -3227,7 +3245,7 @@ impl<'p> Vm<'p> {
                     };
                     #[cfg(not(feature = "safe-sandbox"))]
                     let cap_v = self.get_prop(result, &n.to_string())?;
-                    argv.push(if cap_v == Value::UNDEFINED {
+                    let cap = if cap_v == Value::UNDEFINED {
                         Value::UNDEFINED
                     } else {
                         // Retain the one heap string produced by ToString. This
@@ -3241,7 +3259,9 @@ impl<'p> Vm<'p> {
                         {
                             self.to_str_value(cap_v)?
                         }
-                    });
+                    };
+                    self.push_host_root(cap);
+                    argv.push(cap);
                 }
                 let named_v = self.get_prop(result, "groups")?;
                 let named_defined = named_v != Value::UNDEFINED;
@@ -3318,6 +3338,7 @@ impl<'p> Vm<'p> {
                     // Object(null) would return {}, but this is the internal op).
                     self.require_object_coercible(named_v)?;
                     let obj = self.to_object(named_v)?;
+                    self.push_host_root(obj);
                     // GetSubstitution reads EXACTLY the template's `$<name>`
                     // groups via Get — through the PROTOTYPE chain, so an
                     // inherited group property resolves (groups-object-subclass)
@@ -3594,13 +3615,24 @@ impl<'p> Vm<'p> {
         let full_unicode = flags.contains('u') || flags.contains('v');
         // ToString(string) — IDENTITY for a string value (exact WTF-8).
         let s_val = self.to_str_value(input)?;
+        self.with_host_roots(&[rx, s_val], |vm| vm.regexp_match_all_steps(re, s_val, full_unicode))
+    }
+
+    /// `@@match`'s loop for a global regex over the string `s_val`; the caller
+    /// roots both across the user `exec` and the getters it runs.
+    fn regexp_match_all_steps(
+        &mut self,
+        re: u32,
+        s_val: Value,
+        full_unicode: bool,
+    ) -> Result<Value, Thrown> {
+        let rx = Value::heap(re);
         // Unit buffer for the empty-match AdvanceStringIndex step.
         #[cfg(feature = "safe-sandbox")]
         let (u16s, _subject_units_reservation) = regex_subject_units(self, s_val)?;
         #[cfg(not(feature = "safe-sandbox"))]
         let u16s: Vec<u16> = self.value_units(s_val);
-        // `s_val`/`elems` live in Rust locals across exec re-entries.
-        let _gc = self.gc_lock_guard();
+        let held = self.held_list(Vec::new());
         // Step 6.c: Set(rx, "lastIndex", +0, true) — a non-writable lastIndex
         // on a generic receiver throws rather than being skipped.
         self.set_prop(rx, "lastIndex", Value::int(0), true)?;
@@ -3628,6 +3660,7 @@ impl<'p> Vm<'p> {
                 })?;
                 elems.push(m0_val);
             }
+            self.held_push(held, m0_val);
             if is_empty {
                 let li_v = self.get_prop(rx, "lastIndex")?;
                 // ToLength: clamp to 2^53-1 BEFORE the advance.
@@ -4486,16 +4519,29 @@ impl<'p> Vm<'p> {
         if let Some(v) = self.regexp_split_scan(re, input, limit)? {
             return Ok(v);
         }
+        // The species constructor and its `exec` run inside.
+        self.with_host_roots(&[Value::heap(re), input, limit], |vm| {
+            vm.regexp_split_steps(re, input, limit)
+        })
+    }
+
+    /// [`Vm::regexp_split_impl`]'s generic protocol, in the scope that roots
+    /// its operands.
+    fn regexp_split_steps(
+        &mut self,
+        re: u32,
+        input: Value,
+        limit: Value,
+    ) -> Result<Value, Thrown> {
         let rx = Value::heap(re);
         // ToString(string) — IDENTITY for a string value (exact WTF-8).
         let s_val = self.to_str_value(input)?;
+        self.push_host_root(s_val);
         #[cfg(feature = "safe-sandbox")]
         let (u16s, _subject_units_reservation) = regex_subject_units(self, s_val)?;
         #[cfg(not(feature = "safe-sandbox"))]
         let u16s: Vec<u16> = self.value_units(s_val);
         let size = u16s.len();
-        // `s_val`/`a` live in Rust locals across construct/exec re-entries.
-        let _gc = self.gc_lock_guard();
         // SpeciesConstructor(rx, %RegExp%).
         let default_ctor = Value::heap(self.regexp_ctor);
         let c = {
@@ -4521,6 +4567,7 @@ impl<'p> Vm<'p> {
                 }
             }
         };
+        self.push_host_root(c);
         // flags (observable) + force the sticky `y` flag on the splitter copy.
         let flags_v = self.get_prop(rx, "flags")?;
         #[cfg(feature = "safe-sandbox")]
@@ -4550,7 +4597,9 @@ impl<'p> Vm<'p> {
         };
         #[cfg(not(feature = "safe-sandbox"))]
         let new_flags_v = self.alloc_str(new_flags);
+        self.push_host_root(new_flags_v);
         let splitter = self.construct(c, &[rx, new_flags_v])?;
+        self.push_host_root(splitter);
         let lim: u64 = if limit == Value::UNDEFINED {
             u32::MAX as u64
         } else {
@@ -4611,6 +4660,9 @@ impl<'p> Vm<'p> {
         // per-position loop takes one step per subject position, so a cap
         // truncated any split of a string longer than the cap.
         let mut native_work = 0u64;
+        // The pieces and the exec result in hand, across the user code below.
+        let held = self.held_list(Vec::new());
+        let slot = self.host_root_slot(Value::UNDEFINED);
         while q < size {
             native_work = native_work.saturating_add(1);
             self.preflight_native_iteration_work(native_work)?;
@@ -4629,6 +4681,7 @@ impl<'p> Vm<'p> {
                 q = advance_string_index(&u16s, q, unicode_matching);
                 continue;
             }
+            self.host_result_roots[slot] = z;
             if scan_bits.is_some() {
                 // The scan's match begins at the first position from `q`
                 // whose sticky attempt succeeds; continue from there.
@@ -4650,6 +4703,7 @@ impl<'p> Vm<'p> {
             regex_push_value(self, &mut array_reservation, &mut a, t)?;
             #[cfg(not(feature = "safe-sandbox"))]
             a.push(t);
+            self.held_push(held, t);
             if a.len() as u64 == lim {
                 #[cfg(feature = "safe-sandbox")]
                 return Ok(regex_values_to_heap(self, &mut array_reservation, a));
@@ -4680,6 +4734,7 @@ impl<'p> Vm<'p> {
                 regex_push_value(self, &mut array_reservation, &mut a, cap)?;
                 #[cfg(not(feature = "safe-sandbox"))]
                 a.push(cap);
+                self.held_push(held, cap);
                 if a.len() as u64 == lim {
                     #[cfg(feature = "safe-sandbox")]
                     return Ok(regex_values_to_heap(self, &mut array_reservation, a));

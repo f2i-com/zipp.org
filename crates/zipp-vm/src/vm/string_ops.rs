@@ -827,7 +827,36 @@ impl<'p> Vm<'p> {
         self.append_guest_string(out, part)
     }
 
+    /// `String.prototype[name]` on the string at `idx`. An object argument is
+    /// coerced (or, for `replace`, called) by program code that can collect:
+    /// the receiver is then often a string made just now from the real `this`,
+    /// so it and the arguments stay rooted for the whole method.
     pub(crate) fn string_method(
+        &mut self,
+        idx: u32,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, Thrown> {
+        if args.iter().any(|&a| self.is_object_value(a)) {
+            return self.string_method_rooted(idx, name, args);
+        }
+        self.string_method_inner(idx, name, args)
+    }
+
+    #[inline(never)]
+    fn string_method_rooted(
+        &mut self,
+        idx: u32,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, Thrown> {
+        self.with_host_roots(args, |vm| {
+            vm.push_host_root(Value::heap(idx));
+            vm.string_method_inner(idx, name, args)
+        })
+    }
+
+    fn string_method_inner(
         &mut self,
         idx: u32,
         name: &str,
