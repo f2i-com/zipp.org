@@ -1,5 +1,17 @@
 # ZIPP benchmark guide
 
+## Published v0.0.51 binaries
+
+The [22 December comparison](comparison/0.0.51.md) uses the Windows
+downloads and matching plugins from v0.0.50 and v0.0.51. Both releases
+use the same application versions, including WebforAI 5.3.0.
+
+[Application timings](comparison/0.0.51.md#web-applications) ·
+[Runtime comparisons](comparison/0.0.51.md#javascript-runtimes) ·
+[558 cases](comparison/0.0.51.csv) ·
+[Peak memory](comparison/0.0.51-rss.json) ·
+[Wasm sizes](comparison/0.0.51.md#webassembly-downloads)
+
 ## Published v0.0.50 binaries
 
 The [release report](comparison/0.0.50.md) compares v0.0.50 and v0.0.49

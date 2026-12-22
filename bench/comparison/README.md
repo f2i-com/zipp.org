@@ -1,5 +1,12 @@
 # ZIPP benchmark comparisons
 
+## v0.0.51 against v0.0.50 and reference runtimes
+
+The [22 December 2026 report](0.0.51.md) compares the published Windows
+binaries and Wasm engines. It includes [108 application runs](0.0.51-apps.json),
+[558 cases](0.0.51.csv), [6,696 timing pairs](0.0.51-pairs.csv),
+[peak memory](0.0.51-rss.json) and all eight Wasm downloads.
+
 ## v0.0.50 against v0.0.49 and reference runtimes
 
 The [15 December 2026 report](0.0.50.md) covers both published Windows

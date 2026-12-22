@@ -18,6 +18,14 @@ It is opt-in and excluded from the published application benchmark.
 
 ## Windows release comparison
 
+The [v0.0.51 report](../comparison/0.0.51.md#web-applications) compares
+both released CLIs and Node.js on WebforAI 5.3.0, Defuddle 0.19.6 and
+LinkeDOM 0.18.15. The [108 observations](../comparison/0.0.51-apps.json)
+cover 12 fresh processes per app and engine, each with one first call
+and 100 warm calls.
+
+### Earlier results
+
 The v0.0.50 comparison used WebforAI 5.1.0. Version 5.3.0 removes the
 parse5 dependency and changes the workload. Run both engines with the same
 lockfile when measuring an upgrade.
