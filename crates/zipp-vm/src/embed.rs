@@ -306,6 +306,7 @@ fn compile_with_origin_as(
             preamble: true,
             line_offset: origin.line_offset,
             column_offset: origin.column_offset,
+            map: None,
         }
     });
     let name = origin.name.as_deref();
@@ -321,7 +322,7 @@ fn compile_with_origin_as(
         }
     })?;
     let program = match at {
-        Some(at) => crate::compile::compile_main_program_with_origin(&ast, &full, at)?,
+        Some(at) => crate::compile::compile_main_program_with_origin(&ast, &full, Some(at))?,
         None => crate::compile::compile_main_program(&ast, &full)?,
     };
     let mut state = ScriptState::from_program(program);
@@ -1545,6 +1546,7 @@ fn wrapper_origin(guest: std::ops::Range<usize>) -> crate::compile::SourceOrigin
         preamble: false,
         line_offset: 0,
         column_offset: 0,
+        map: None,
     }
 }
 

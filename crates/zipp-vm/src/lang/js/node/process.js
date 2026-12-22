@@ -2,23 +2,13 @@
 // clock and exit.
 (function (host) {
   "use strict";
-  const G = globalThis;
-  const defineProperty = Object.defineProperty;
-  const ObjectCreate = Object.create;
-  const ObjectKeys = Object.keys;
-  const getPrototypeOf = Object.getPrototypeOf;
-  const PromiseResolve = Promise.resolve.bind(Promise);
-  const then = Promise.prototype.then;
-  const call = Function.prototype.call.bind(Function.prototype.call);
-  const apply = Function.prototype.call.bind(Function.prototype.apply);
-  const MapCtor = Map;
-  const mapGet = Map.prototype.get;
-  const mapSet = Map.prototype.set;
-  const mapHas = Map.prototype.has;
-  const mapDelete = Map.prototype.delete;
+  const {
+    ArrayIsArray, BigInt, Error, FunctionPrototypeApply, MathMax, ObjectAssign, ObjectCreate,
+    ObjectDefineProperty, Set, String, Symbol, TextDecoder, TypeError, uncurryThis,
+  } = host.primordials;
+  const defineProperty = ObjectDefineProperty;
+  const apply = uncurryThis(FunctionPrototypeApply);
   const SetCtor = Set;
-  const ArrayIsArray = Array.isArray;
-  const SymbolToPrimitive = Symbol.toPrimitive;
 
   const listeners = ObjectCreate(null);
   function on(event, fn) { (listeners[event] ||= []).push({ fn, once: false }); return process; }
@@ -78,8 +68,8 @@
       // A blocking read: a terminal hands over a line at a time, a pipe or
       // a file what it has. The program waits for input as it asked to.
       read(size) {
-        const chunk = host.readStdin(Math.max(size, 1), true);
-        this.push(chunk === null ? null : Buffer.from(chunk));
+        const chunk = host.readStdin(MathMax(size, 1), true);
+        this.push(chunk === null ? null : host.cjs().builtin("buffer").Buffer.from(chunk));
       },
     });
     s.fd = 0;
@@ -158,7 +148,7 @@
       const [s, ns] = hrtime(start);
       return s + ns / 1e9;
     },
-    memoryUsage: Object.assign(() => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }), { rss: () => 0 }),
+    memoryUsage: ObjectAssign(() => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }), { rss: () => 0 }),
     cpuUsage: () => ({ user: 0, system: 0 }),
     resourceUsage: () => ({}),
     umask: () => 0o22,

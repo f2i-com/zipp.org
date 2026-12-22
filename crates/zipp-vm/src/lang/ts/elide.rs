@@ -21,7 +21,7 @@ impl<'s> Parser<'s> {
     /// Elide `body`'s type-only imports and exports. Runs where the module's
     /// `export { x }` names would be checked against its bindings, and takes
     /// that check's place.
-    pub(crate) fn ts_finish_program(&mut self, body: &mut [Stmt]) {
+    pub(crate) fn ts_finish_program(&mut self, body: &mut Vec<Stmt>) {
         if self.goal != Goal::Module {
             return;
         }
@@ -93,6 +93,34 @@ impl<'s> Parser<'s> {
             if d.specifiers.is_empty() {
                 *s = Stmt::Empty;
             }
+        }
+        self.ts_bind_required(body);
+    }
+
+    /// `import x = require("m")` in a module, read as `import * as x from
+    /// "m"`: `x` is what `require` gives, a CommonJS module's
+    /// `module.exports` (which its namespace has under that name) and an
+    /// ES module's namespace.
+    fn ts_bind_required(&mut self, body: &mut Vec<Stmt>) {
+        for local in std::mem::take(&mut self.ts_state.required) {
+            let Some(at) = body.iter().position(|s| {
+                matches!(s, Stmt::Import(d) if matches!(d.specifiers.as_slice(),
+                    [ImportSpecifier::Namespace(n)] if *n == local))
+            }) else {
+                continue;
+            };
+            let ns: Name = format!("%{local}").into();
+            if let Stmt::Import(d) = &mut body[at] {
+                d.specifiers = vec![ImportSpecifier::Namespace(ns.clone())];
+            }
+            let ident = || Expr::Ident(ns.clone());
+            let key = || super::lower::str_expr("module.exports");
+            let value = Expr::Cond {
+                test: Box::new(Expr::Binary { op: BinaryOp::In, left: Box::new(key()), right: Box::new(ident()) }),
+                cons: Box::new(super::lower::computed(ident(), key())),
+                alt: Box::new(ident()),
+            };
+            body.insert(at + 1, super::lower::var_stmt(VarKind::Const, &local, Some(value)));
         }
     }
 }

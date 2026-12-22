@@ -84,6 +84,8 @@ pub(crate) struct TsState {
     /// The module's import bindings, by their interned name's address, and
     /// whether a value reference to each has been read.
     pub(crate) imports: FxHashMap<usize, bool>,
+    /// The names `import x = require("m")` declared in a module.
+    pub(crate) required: Vec<Name>,
     /// An import came after a statement that may have referred to it, so
     /// references are counted from the finished tree instead.
     pub(crate) late_import: bool,
@@ -372,6 +374,6 @@ pub(crate) fn looks_like_module(src: &str) -> bool {
 
 /// JSX lowered for the automatic runtime imports it, so the file is a
 /// module (tsc's `moduleDetection: "auto"` decides the same).
-fn jsx_needs_module(config: &TsConfig) -> bool {
+pub(crate) fn jsx_needs_module(config: &TsConfig) -> bool {
     config.jsx.is_some_and(|j| j.automatic)
 }

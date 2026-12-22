@@ -572,6 +572,11 @@ impl ScopeStack {
         self.scopes.len() == 1 && self.scopes[0].kind == ScopeKind::Module
     }
 
+    /// The same for a script's own top level.
+    pub(crate) fn at_script_top_level(&self) -> bool {
+        self.scopes.len() == 1 && self.scopes[0].kind == ScopeKind::Script
+    }
+
     /// Is `name` declared in a scope inside the outermost one, so a reference
     /// to it here does not reach a top-level binding of that name?
     pub(crate) fn shadowed(&self, name: &str) -> bool {

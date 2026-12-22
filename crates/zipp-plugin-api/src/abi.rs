@@ -552,6 +552,13 @@ pub struct ZippPluginV1 {
     >,
 
     /// Compile/lower guest source into plain JavaScript source for the core VM.
+    ///
+    /// The host calls it for the file it was given and for every file of the
+    /// plugin's extensions that a module imports or a script requires. The
+    /// text may end in an inline source map (`//# sourceMappingURL=data:`), by
+    /// which positions are reported, with an extra boolean member
+    /// `"x_zipp_module"`: whether the text is an ES module or a script,
+    /// decided by the file's name and its package when it is absent.
     pub compile_to_js: Option<
         extern "C" fn(
             host: *const ZippHostVtable,

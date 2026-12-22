@@ -1,7 +1,11 @@
 // node:url — file URLs and the legacy parse/format. (WHATWG `URL` is the
-// global's, when it has one.)
+// global's.)
 (function (host, builtin) {
   "use strict";
+  const {
+    String, TypeError, decodeURIComponent, encodeURI, encodeURIComponent,
+  } = host.primordials;
+  const { URL, URLSearchParams } = host.part("url_whatwg");
   const win = host.platform === "win32";
   function fileURLToPath(url) {
     const href = typeof url === "string" ? url : url && url.href;
@@ -31,8 +35,7 @@
     let p = pathMod.resolve(String(path));
     if (win) p = "/" + p.replace(/\\/g, "/");
     const href = "file://" + encodeURI(p).replace(/[?#]/g, encodeURIComponent);
-    if (typeof URL === "function") return new URL(href);
-    return { href, protocol: "file:", pathname: encodeURI(p), toString() { return href; }, toJSON() { return href; } };
+    return new URL(href);
   }
   function parse(url) {
     const m = /^(?:([a-z][a-z0-9+.-]*:))?(?:\/\/(?:([^@/]*)@)?([^/:?#]*)(?::(\d+))?)?([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(String(url));
@@ -57,5 +60,5 @@
     s += obj.hash || "";
     return s;
   }
-  return { fileURLToPath, pathToFileURL, parse, format, resolve: (from, to) => (typeof URL === "function" ? new URL(to, from).href : to), URL: globalThis.URL, URLSearchParams: globalThis.URLSearchParams };
+  return { fileURLToPath, pathToFileURL, parse, format, resolve: (from, to) => new URL(to, from).href, URL, URLSearchParams };
 })

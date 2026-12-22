@@ -3,7 +3,8 @@
 //!
 //! Never touched when running plain JavaScript (`zipp js file.js`), keeping JS
 //! startup overhead strictly 0.0 ms. Loaded lazily on demand for any plugin
-//! language (`ts`, `php`, `rs`, `py`, `lua`, or third-party plugins) or via
+//! language (`ts`, `php`, `rs`, `py`, `lua`, or third-party plugins), for a
+//! TypeScript file a JavaScript program imports ([`compile_dialect`]), or via
 //! `zipp plugin list/info/policy/manifest`.
 
 use std::path::{Path, PathBuf};
@@ -321,6 +322,71 @@ fn invoke_plugin_cli_or_file(plugin: &LoadedPlugin, args: &[String]) -> Result<(
     run_plugin_file(plugin, Path::new(file), &args[1..])
 }
 
+/// A plugin's `compile_to_js`, its code pinned for the process.
+type CompileToJs = extern "C" fn(
+    *const zipp_plugin_api::abi::ZippHostVtable,
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    *mut ZippOwnedBuf,
+    *mut ZippOwnedBuf,
+) -> i32;
+
+/// The plugin policy of this command line, for the files a program imports.
+static DIALECT_POLICY: std::sync::OnceLock<PluginPolicy> = std::sync::OnceLock::new();
+
+pub fn set_dialect_policy(policy: &PluginPolicy) {
+    let _ = DIALECT_POLICY.set(policy.clone());
+}
+
+/// The JavaScript of the TypeScript or `.jsx` file at `path`, whose text is
+/// `src`, by the plugin of its extension: what the core's module loader calls
+/// (`zipp_vm::frontend::set_dialect_compiler`).
+pub fn compile_dialect(path: &Path, src: &str) -> Result<String, String> {
+    static LOADED: std::sync::Mutex<Vec<(String, CompileToJs)>> = std::sync::Mutex::new(Vec::new());
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    let compile = match loaded.iter().find(|(e, _)| *e == ext) {
+        Some((_, compile)) => *compile,
+        None => {
+            let policy = DIALECT_POLICY.get().cloned().unwrap_or_default();
+            let mut mgr = PluginManager::with_policy(policy);
+            let missing = || format!("no ZIPP language plugin reads `.{ext}` files (run `zipp plugin list` to inspect installed plugins)");
+            let plugin = mgr
+                .find_by_extension(&ext)
+                .map_err(|e| format!("cannot load `{}`: {e}", path.display()))?
+                .ok_or_else(missing)?;
+            let compile = plugin.descriptor().compile_to_js.ok_or_else(missing)?;
+            plugin.pin_for_process();
+            loaded.push((ext, compile));
+            compile
+        }
+    };
+    drop(loaded);
+    compile_to_js(compile, path, src)
+}
+
+fn compile_to_js(compile: CompileToJs, path: &Path, src: &str) -> Result<String, String> {
+    let file = path.to_string_lossy();
+    let mut out_js = ZippOwnedBuf::empty();
+    let mut out_err = ZippOwnedBuf::empty();
+    let status = compile(
+        zipp_vm::plugin_host::host_vtable_ptr(),
+        src.as_ptr(),
+        src.len(),
+        file.as_ptr(),
+        file.len(),
+        &mut out_js,
+        &mut out_err,
+    );
+    if status == ZippStatus::Ok as i32 {
+        return Ok(out_js.to_string_and_free());
+    }
+    let err = out_err.to_string_and_free();
+    Err(if err.is_empty() { format!("cannot compile `{file}` to JavaScript") } else { err })
+}
+
 fn run_plugin_file(
     plugin: &LoadedPlugin,
     file: &Path,
@@ -331,6 +397,18 @@ fn run_plugin_file(
     let file_str = file.to_string_lossy();
     let src = std::fs::read_to_string(file)
         .map_err(|e| format!("cannot read '{}': {e}", file.display()))?;
+
+    // Path 0: a plugin that compiles to JavaScript and does not run it itself.
+    // The core runs that text as the file, Node's globals and module loader
+    // included.
+    if let (None, Some(compile)) = (desc.run_source, desc.compile_to_js) {
+        plugin.pin_for_process();
+        let path = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+        let js = compile_to_js(compile, &path, &src)?;
+        crate::enable_node_runtime(&file_str, extra_args);
+        zipp_vm::set_code_cache(crate::code_cache_dir());
+        return crate::emit(zipp_vm::run_compiled_file(file, js)?);
+    }
 
     // Path 1: Plugin has `run_source` (executes on host VM via ZBC/natives).
     if let Some(run_source) = desc.run_source {
@@ -406,40 +484,6 @@ fn run_plugin_file(
             return Ok(());
         }
         return Err(run_err.to_string_and_free());
-    }
-
-    // Path 3: Plugin lowers source to JS, executed directly on core VM + JIT!
-    if let Some(compile_to_js) = desc.compile_to_js {
-        plugin.pin_for_process();
-        let mut out_js = ZippOwnedBuf::empty();
-        let mut out_err = ZippOwnedBuf::empty();
-        let status = compile_to_js(
-            host,
-            src.as_ptr(),
-            src.len(),
-            file_str.as_ptr(),
-            file_str.len(),
-            &mut out_js,
-            &mut out_err,
-        );
-        if status != ZippStatus::Ok as i32 {
-            let err = out_err.to_string_and_free();
-            return Err(if err.is_empty() {
-                format!("{} lowering failed", plugin.display_name())
-            } else {
-                err
-            });
-        }
-        let js_src = out_js.to_string_and_free();
-        let base_dir = file.parent().map(|p| {
-            if p.as_os_str().is_empty() {
-                Path::new(".").to_path_buf()
-            } else {
-                p.to_path_buf()
-            }
-        });
-        let outcome = zipp_vm::run_file_then_exit(&js_src, base_dir, &file_str)?;
-        return crate::emit(outcome);
     }
 
     Err(format!(

@@ -1,16 +1,20 @@
 // WHATWG `URL` and `URLSearchParams` (see mod.rs): the URL Standard's basic URL
 // parser, serializer and setters, and the form-urlencoded query list, shaped as
 // Node's globals are (error codes, enumerable accessors, inspect output).
-(function () {
+(function (host) {
   "use strict";
-  const fromCharCode = String.fromCharCode;
-  const fromCodePoint = String.fromCodePoint;
-  const defineProperty = Object.defineProperty;
-  const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-  const ReflectOwnKeys = Reflect.ownKeys;
-  const ArrayIsArray = Array.isArray;
+  const {
+    Array, ArrayFrom, ArrayIsArray, Map, MathFloor, MathMin, MathPow, ObjectDefineProperty,
+    ObjectGetOwnPropertyDescriptor, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ReflectOwnKeys,
+    RegExp, String, StringFromCharCode, StringFromCodePoint, StringRaw, Symbol, SymbolFor,
+    TypeError, Uint8Array,
+  } = host.primordials;
+  const fromCharCode = StringFromCharCode;
+  const fromCodePoint = StringFromCodePoint;
+  const defineProperty = ObjectDefineProperty;
+  const getOwnPropertyDescriptor = ObjectGetOwnPropertyDescriptor;
   const SymbolIterator = Symbol.iterator;
-  const inspectCustom = Symbol.for("nodejs.util.inspect.custom");
+  const inspectCustom = SymbolFor("nodejs.util.inspect.custom");
   const hasNormalize = typeof "".normalize === "function";
 
   // ---- strings --------------------------------------------------------------
@@ -262,10 +266,10 @@
     }
     const count = nums.length;
     let ipv4 = nums[count - 1];
-    if (ipv4 >= Math.pow(256, 5 - count)) return null;
+    if (ipv4 >= MathPow(256, 5 - count)) return null;
     for (let i = 0; i < count - 1; i++) {
       if (nums[i] > 255) return null;
-      ipv4 += nums[i] * Math.pow(256, 3 - i);
+      ipv4 += nums[i] * MathPow(256, 3 - i);
     }
     return (ipv4 >>> 24) + "." + ((ipv4 >>> 16) & 255) + "." + ((ipv4 >>> 8) & 255) + "." + (ipv4 & 255);
   }
@@ -372,11 +376,11 @@
   // Punycode (RFC 3492) over code point arrays.
   const BASE = 36, TMIN = 1, TMAX = 26, SKEW = 38, DAMP = 700, MAXINT = 0x7FFFFFFF;
   function adapt(delta, numPoints, first) {
-    delta = first ? Math.floor(delta / DAMP) : delta >> 1;
-    delta += Math.floor(delta / numPoints);
+    delta = first ? MathFloor(delta / DAMP) : delta >> 1;
+    delta += MathFloor(delta / numPoints);
     let k = 0;
-    while (delta > ((BASE - TMIN) * TMAX) >> 1) { delta = Math.floor(delta / (BASE - TMIN)); k += BASE; }
-    return k + Math.floor(((BASE - TMIN + 1) * delta) / (delta + SKEW));
+    while (delta > ((BASE - TMIN) * TMAX) >> 1) { delta = MathFloor(delta / (BASE - TMIN)); k += BASE; }
+    return k + MathFloor(((BASE - TMIN + 1) * delta) / (delta + SKEW));
   }
   const punyDigit = (d) => fromCharCode(d < 26 ? 97 + d : 22 + d);
   function punycodeEncode(cps) {
@@ -388,7 +392,7 @@
     while (h < cps.length) {
       let m = MAXINT;
       for (let i = 0; i < cps.length; i++) if (cps[i] >= n && cps[i] < m) m = cps[i];
-      if (m - n > Math.floor((MAXINT - delta) / (h + 1))) return null;
+      if (m - n > MathFloor((MAXINT - delta) / (h + 1))) return null;
       delta += (m - n) * (h + 1);
       n = m;
       for (let i = 0; i < cps.length; i++) {
@@ -400,7 +404,7 @@
           const t = k <= bias ? TMIN : k >= bias + TMAX ? TMAX : k - bias;
           if (q < t) break;
           out += punyDigit(t + ((q - t) % (BASE - t)));
-          q = Math.floor((q - t) / (BASE - t));
+          q = MathFloor((q - t) / (BASE - t));
         }
         out += punyDigit(q);
         bias = adapt(delta, h + 1, h === basic);
@@ -425,17 +429,17 @@
         const c = s.charCodeAt(p++);
         const l = c | 0x20;
         const digit = c >= 0x30 && c <= 0x39 ? c - 22 : l >= 0x61 && l <= 0x7A ? l - 0x61 : -1;
-        if (digit < 0 || digit > Math.floor((MAXINT - i) / w)) return null;
+        if (digit < 0 || digit > MathFloor((MAXINT - i) / w)) return null;
         i += digit * w;
         const t = k <= bias ? TMIN : k >= bias + TMAX ? TMAX : k - bias;
         if (digit < t) break;
-        if (w > Math.floor(MAXINT / (BASE - t))) return null;
+        if (w > MathFloor(MAXINT / (BASE - t))) return null;
         w *= BASE - t;
       }
       const len = out.length + 1;
       bias = adapt(i - oldi, len, oldi === 0);
-      if (Math.floor(i / len) > MAXINT - n) return null;
-      n += Math.floor(i / len);
+      if (MathFloor(i / len) > MAXINT - n) return null;
+      n += MathFloor(i / len);
       i %= len;
       if (n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) return null;
       out.splice(i++, 0, n);
@@ -453,22 +457,22 @@
       try { return new RegExp(src, flags); } catch { return fallback; }
     };
     const never = /(?!)/;
-    const rtlRange = String.raw`\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF\u{10800}-\u{10FFF}\u{1E800}-\u{1EFFF}`;
+    const rtlRange = StringRaw`\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF\u{10800}-\u{10FFF}\u{1E800}-\u{1EFFF}`;
     idna = {
-      ignored: re(String.raw`[\u00AD\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B\u2060-\u2064\u206A-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0100}-\u{E01EF}]`,
+      ignored: re(StringRaw`[\u00AD\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B\u2060-\u2064\u206A-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0100}-\u{E01EF}]`,
         /[\u00AD\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B\u2060-\u2064\u206A-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/g, "gu"),
       // Disallowed code points NFKC would turn into dots (U+2025 is not "..").
-      dotted: re(String.raw`[\u2024-\u2026\u2488-\u249B\uFE12\u{1F100}]`, /[\u2024-\u2026\u2488-\u249B\uFE12]/),
-      disallowed: re(String.raw`[\p{Cc}\p{Cs}\p{Co}\p{Cn}\p{Z}\p{Noncharacter_Code_Point}\u2FF0-\u2FFF\uFFFC\uFFFD]|(?![\u200C\u200D])\p{Cf}`, /[\u2FF0-\u2FFF\uFFFC\uFFFD]/),
-      leadingMark: re(String.raw`^\p{M}`, never),
+      dotted: re(StringRaw`[\u2024-\u2026\u2488-\u249B\uFE12\u{1F100}]`, /[\u2024-\u2026\u2488-\u249B\uFE12]/),
+      disallowed: re(StringRaw`[\p{Cc}\p{Cs}\p{Co}\p{Cn}\p{Z}\p{Noncharacter_Code_Point}\u2FF0-\u2FFF\uFFFC\uFFFD]|(?![\u200C\u200D])\p{Cf}`, /[\u2FF0-\u2FFF\uFFFC\uFFFD]/),
+      leadingMark: re(StringRaw`^\p{M}`, never),
       rtl: re("[" + rtlRange + "]", never),
-      nsm: re(String.raw`^[\p{Mn}\p{Me}]$`, never),
-      an: re(String.raw`^[\u0600-\u0605\u0660-\u0669\u066B\u066C\u06DD\u0890\u0891\u08E2\u{10D30}-\u{10D39}\u{10E60}-\u{10E7E}]$`, never),
-      en: re(String.raw`^[0-9\u06F0-\u06F9]$`, never),
-      rtlLetter: re(String.raw`^(?![\p{Z}\p{C}\u060C\u06DE\u06E9\uFD3E\uFD3F])[` + rtlRange + "]$", never),
-      ltr: re(String.raw`^[\p{L}\p{Mc}\p{Nd}\p{Nl}]$`, never),
-      virama: re(String.raw`[\u094D\u09CD\u0A4D\u0ACD\u0B4D\u0BCD\u0C4D\u0CCD\u0D3B\u0D3C\u0D4D\u0DCA\u0E3A\u0EBA\u0F84\u1039\u103A\u1714\u1715\u1734\u17D2\u1A60\u1B44\u1BAA\u1BAB\u1BF2\u1BF3\u2D7F\uA806\uA82C\uA8C4\uA953\uA9C0\uAAF6\uABED\u{10A3F}\u{11046}\u{11070}\u{1107F}\u{110B9}\u{11133}\u{11134}\u{111C0}\u{11235}\u{112EA}\u{1134D}\u{11442}\u{114C2}\u{115BF}\u{1163F}\u{116B6}\u{1172B}\u{11839}\u{1193D}\u{1193E}\u{119E0}\u{11A34}\u{11A47}\u{11A99}\u{11C3F}\u{11D44}\u{11D45}\u{11D97}]$`, never),
-      joining: re(String.raw`[\p{Script=Arabic}\p{Script=Syriac}\p{Script=Nko}\p{Script=Mandaic}\p{Script=Mongolian}\p{Script=Phags_Pa}\p{Script=Manichaean}\p{Script=Psalter_Pahlavi}\p{Script=Adlam}\p{Script=Hanifi_Rohingya}\p{Script=Sogdian}]`, never),
+      nsm: re(StringRaw`^[\p{Mn}\p{Me}]$`, never),
+      an: re(StringRaw`^[\u0600-\u0605\u0660-\u0669\u066B\u066C\u06DD\u0890\u0891\u08E2\u{10D30}-\u{10D39}\u{10E60}-\u{10E7E}]$`, never),
+      en: re(StringRaw`^[0-9\u06F0-\u06F9]$`, never),
+      rtlLetter: re(StringRaw`^(?![\p{Z}\p{C}\u060C\u06DE\u06E9\uFD3E\uFD3F])[` + rtlRange + "]$", never),
+      ltr: re(StringRaw`^[\p{L}\p{Mc}\p{Nd}\p{Nl}]$`, never),
+      virama: re(StringRaw`[\u094D\u09CD\u0A4D\u0ACD\u0B4D\u0BCD\u0C4D\u0CCD\u0D3B\u0D3C\u0D4D\u0DCA\u0E3A\u0EBA\u0F84\u1039\u103A\u1714\u1715\u1734\u17D2\u1A60\u1B44\u1BAA\u1BAB\u1BF2\u1BF3\u2D7F\uA806\uA82C\uA8C4\uA953\uA9C0\uAAF6\uABED\u{10A3F}\u{11046}\u{11070}\u{1107F}\u{110B9}\u{11133}\u{11134}\u{111C0}\u{11235}\u{112EA}\u{1134D}\u{11442}\u{114C2}\u{115BF}\u{1163F}\u{116B6}\u{1172B}\u{11839}\u{1193D}\u{1193E}\u{119E0}\u{11A34}\u{11A47}\u{11A99}\u{11C3F}\u{11D44}\u{11D45}\u{11D97}]$`, never),
+      joining: re(StringRaw`[\p{Script=Arabic}\p{Script=Syriac}\p{Script=Nko}\p{Script=Mandaic}\p{Script=Mongolian}\p{Script=Phags_Pa}\p{Script=Manichaean}\p{Script=Psalter_Pahlavi}\p{Script=Adlam}\p{Script=Hanifi_Rohingya}\p{Script=Sogdian}]`, never),
     };
     return idna;
   }
@@ -490,7 +494,7 @@
     if (label.startsWith("xn--") || t.leadingMark.test(label) || t.disallowed.test(label)) return false;
     if (label.indexOf("\u200C") < 0 && label.indexOf("\u200D") < 0) return true;
     // CheckJoiners: ZWJ/ZWNJ only after a virama, or ZWNJ between joining letters.
-    const cps = Array.from(label);
+    const cps = ArrayFrom(label);
     for (let i = 0; i < cps.length; i++) {
       if (cps[i] !== "\u200C" && cps[i] !== "\u200D") continue;
       if (i > 0 && t.virama.test(cps[i - 1])) continue;
@@ -513,7 +517,7 @@
     return "ON";
   }
   function bidiLabel(label, t) {
-    const cls = Array.from(label, (ch) => bidiClass(ch, t));
+    const cls = ArrayFrom(label, (ch) => bidiClass(ch, t));
     if (cls.length === 0) return true;
     let last = cls.length - 1;
     while (last > 0 && cls[last] === "NSM") last--;
@@ -1080,7 +1084,7 @@
     let src = a, dst = new Array(n);
     for (let width = 2; width < n; width *= 2) {
       for (let lo = 0; lo < n; lo += 2 * width) {
-        const mid = Math.min(lo + width, n), hi = Math.min(lo + 2 * width, n);
+        const mid = MathMin(lo + width, n), hi = MathMin(lo + 2 * width, n);
         let i = lo, j = mid, k = lo;
         while (i < mid && j < hi) {
           if (src[j] < src[i]) { dst[k++] = src[j++]; dst[k++] = src[j++]; }
@@ -1276,7 +1280,7 @@
     }
   }
 
-  const IteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][SymbolIterator]()));
+  const IteratorPrototype = ObjectGetPrototypeOf(ObjectGetPrototypeOf([][SymbolIterator]()));
   let isParamsIterator;
   class ParamsIterator {
     #params;
@@ -1305,7 +1309,7 @@
       isParamsIterator = (o) => typeof o === "object" && o !== null && #params in o;
     }
   }
-  Object.setPrototypeOf(ParamsIterator.prototype, IteratorPrototype);
+  ObjectSetPrototypeOf(ParamsIterator.prototype, IteratorPrototype);
   delete ParamsIterator.prototype.constructor;
 
   // ---- URL ------------------------------------------------------------------

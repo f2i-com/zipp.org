@@ -1135,6 +1135,8 @@ pub(crate) use entry::*;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use lazy::{stub_mismatch, LazyBody};
 pub(crate) use lazy::{run_lazy, LazySession, RunLazy, LAZY_MIN_FUNCTIONS};
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+pub(crate) use positions::PositionMap;
 pub(crate) use positions::{locate_message, SourceOrigin};
 pub(crate) use scopes::Slot;
 pub(crate) use helpers::*;

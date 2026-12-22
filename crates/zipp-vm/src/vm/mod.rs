@@ -6032,12 +6032,17 @@ pub struct Vm<'p> {
     /// The host object, and the CommonJS loader (both roots).
     #[cfg(feature = "node")]
     pub(crate) node_host: Value,
+    /// The globals whose names the main script declares for itself, and the
+    /// slots files it loads have them in (`Vm::node_outer_slots`).
+    #[cfg(feature = "node")]
+    pub(crate) node_outer: Vec<(Box<str>, Option<u32>)>,
     #[cfg(feature = "node")]
     pub(crate) node_cjs: Value,
-    /// Last `.js` source text read by `node_format_with_source` while sniffing
-    /// ESM vs CJS, reused by the immediately-following CJS compile/readFile.
-    #[cfg(feature = "node")]
-    pub(crate) node_last_format_source: Option<(std::path::PathBuf, String)>,
+    /// The texts of module files read before they are loaded, by path
+    /// (`Vm::module_text`): what deciding a file's format or its requests had
+    /// to read is not read, compiled or parsed again.
+    #[cfg(not(feature = "wasm-no-fs-loader"))]
+    pub(crate) module_texts: rustc_hash::FxHashMap<std::path::PathBuf, engine::ModuleText>,
     /// Raw byte output buffer for PHP (`lang/php/vm/php_natives.rs`) when not
     /// streaming directly to OS stdout (tests, HTTP SAPI responses, embedders).
     #[cfg(feature = "php")]
@@ -6336,7 +6341,9 @@ mod dispatch;
 mod dispatch_cold;
 mod engine;
 #[cfg(not(feature = "wasm-no-fs-loader"))]
-pub(crate) use engine::file_url;
+pub(crate) use engine::{file_url, strip_verbatim, ModuleText};
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+pub(crate) use base64::decode_base64;
 pub(crate) use engine::large_programs_run_jit;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) use engine::CTOR_CHAIN_NEW_CLASS_OK;
@@ -6357,7 +6364,7 @@ pub(crate) use indexing_date::{
 #[cfg(feature = "instrument")]
 pub mod instrument;
 mod mathjson;
-mod natives;
+pub(crate) mod natives;
 #[cfg(feature = "webassembly")]
 pub(crate) mod webassembly;
 mod props;
@@ -6367,7 +6374,7 @@ pub(crate) use builtins::builtin_stats;
 pub(crate) use dispatch::interp_stats;
 mod agents;
 mod array_ops;
-mod index_walk;
+pub(crate) mod base64;
 pub(crate) mod bigint;
 mod cldr_alias;
 mod cldr_alias_data;
@@ -6394,7 +6401,7 @@ mod error_stack;
 mod lite;
 #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
 mod loop_tier;
-mod text_codec;
+pub(crate) mod text_codec;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 mod field_stream;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -6442,6 +6449,7 @@ impl ExecSpansCache {
 mod helpers_misc;
 pub(crate) mod helpers_num2;
 pub(crate) mod helpers_numeric;
+mod index_walk;
 mod intl;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 mod iter_jit;

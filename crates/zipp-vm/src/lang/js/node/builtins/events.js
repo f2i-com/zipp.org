@@ -28,12 +28,18 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 (function (host) {
   "use strict";
+  const {
+    ArrayIsArray, Error, JSONStringify, MathAbs, Number, NumberIsInteger, NumberIsNaN,
+    ObjectCreate, ObjectDefineProperties, ObjectDefineProperty, ObjectGetPrototypeOf, ObjectIs,
+    ObjectSetPrototypeOf, Promise, PromiseReject, PromiseResolve, RangeError, ReflectApply,
+    ReflectOwnKeys, String, Symbol, SymbolFor, TypeError,
+  } = host.primordials;
   const kCapture = Symbol("kCapture");
   const errorMonitor = Symbol("events.errorMonitor");
   const kMaxEventTargetListeners = Symbol("events.maxEventTargetListeners");
   const kMaxEventTargetListenersWarned = Symbol("events.maxEventTargetListenersWarned");
-  const kWatermarkData = Symbol.for("nodejs.watermarkData");
-  const kIsEventTarget = Symbol.for("nodejs.event_target");
+  const kWatermarkData = SymbolFor("nodejs.watermarkData");
+  const kIsEventTarget = SymbolFor("nodejs.event_target");
   let defaultMaxListeners = 10;
   let webEvents;
   const web = () => (webEvents ||= host.part("web_events"));
@@ -42,7 +48,7 @@
   // ---- errors: Node's codes and messages ----------------------------------
   function nodeError(Base, code, message) {
     const err = new Base(message);
-    Object.defineProperty(err, "toString", {
+    ObjectDefineProperty(err, "toString", {
       value() { return this.name + " [" + code + "]: " + this.message; },
       writable: true,
       configurable: true,
@@ -59,10 +65,10 @@
     }
     if (typeof v === "string") {
       const s = v.length > 28 ? v.slice(0, 25) + "..." : v;
-      return " Received type string (" + (s.indexOf("'") === -1 ? "'" + s + "'" : JSON.stringify(s)) + ")";
+      return " Received type string (" + (s.indexOf("'") === -1 ? "'" + s + "'" : JSONStringify(s)) + ")";
     }
     if (typeof v === "bigint") return " Received type bigint (" + v + "n)";
-    return " Received type " + typeof v + " (" + (Object.is(v, -0) ? "-0" : String(v)) + ")";
+    return " Received type " + typeof v + " (" + (ObjectIs(v, -0) ? "-0" : String(v)) + ")";
   }
   const errInvalidArgType = (name, expected, actual) =>
     nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "' + name + '" ' + (name.includes(".") ? "property" : "argument") +
@@ -76,7 +82,7 @@
   }
   const errOutOfRange = (name, range, v) =>
     nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "' + name + '" is out of range. It must be ' + range + ". Received " +
-      (Number.isInteger(v) && Math.abs(v) > 2 ** 32 ? addNumericalSeparator(String(v)) : Object.is(v, -0) ? "-0" : String(v)));
+      (NumberIsInteger(v) && MathAbs(v) > 2 ** 32 ? addNumericalSeparator(String(v)) : ObjectIs(v, -0) ? "-0" : String(v)));
   class AbortError extends Error {
     constructor(message = "The operation was aborted", options = undefined) {
       if (options !== undefined && typeof options !== "object") throw errInvalidArgType("options", "of type object", options);
@@ -87,15 +93,15 @@
   }
   function validateNumber(value, name, min) {
     if (typeof value !== "number") throw errInvalidArgType(name, "of type number", value);
-    if (value < min || Number.isNaN(value)) throw errOutOfRange(name, ">= " + min, value);
+    if (value < min || NumberIsNaN(value)) throw errOutOfRange(name, ">= " + min, value);
   }
   function validateInteger(value, name, min) {
     if (typeof value !== "number") throw errInvalidArgType(name, "of type number", value);
-    if (!Number.isInteger(value)) throw errOutOfRange(name, "an integer", value);
+    if (!NumberIsInteger(value)) throw errOutOfRange(name, "an integer", value);
     if (value < min || value > Number.MAX_SAFE_INTEGER) throw errOutOfRange(name, ">= " + min + " && <= " + Number.MAX_SAFE_INTEGER, value);
   }
   function validateObject(value, name) {
-    if (value === null || Array.isArray(value) || typeof value !== "object") throw errInvalidArgType(name, "of type object", value);
+    if (value === null || ArrayIsArray(value) || typeof value !== "object") throw errInvalidArgType(name, "of type object", value);
   }
   function validateAbortSignal(signal, name) {
     if (signal !== undefined && (signal === null || typeof signal !== "object" || !("aborted" in signal))) {
@@ -111,8 +117,8 @@
     EventEmitter.init.call(this, opts);
   }
   EventEmitter.init = function (opts) {
-    if (this._events === undefined || this._events === Object.getPrototypeOf(this)._events) {
-      this._events = Object.create(null);
+    if (this._events === undefined || this._events === ObjectGetPrototypeOf(this)._events) {
+      this._events = ObjectCreate(null);
       this._eventsCount = 0;
     }
     this._maxListeners = this._maxListeners || undefined;
@@ -146,9 +152,9 @@
       return false;
     }
     if (typeof handler === "function") {
-      Reflect.apply(handler, this, args);
+      ReflectApply(handler, this, args);
     } else {
-      for (const listener of handler.slice()) Reflect.apply(listener, this, args);
+      for (const listener of handler.slice()) ReflectApply(listener, this, args);
     }
     return true;
   };
@@ -156,7 +162,7 @@
     checkListener(listener);
     let events = target._events;
     if (events === undefined) {
-      events = target._events = Object.create(null);
+      events = target._events = ObjectCreate(null);
       target._eventsCount = 0;
     } else if (events.newListener !== undefined) {
       target.emit("newListener", type, listener.listener ? listener.listener : listener);
@@ -188,7 +194,7 @@
       if (!state.fired) {
         state.target.removeListener(state.type, wrapped);
         state.fired = true;
-        return Reflect.apply(state.listener, state.target, args);
+        return ReflectApply(state.listener, state.target, args);
       }
     };
     wrapped.listener = listener;
@@ -211,7 +217,7 @@
     const list = events[type];
     if (list === undefined) return this;
     if (list === listener || list.listener === listener) {
-      if (--this._eventsCount === 0) this._events = Object.create(null);
+      if (--this._eventsCount === 0) this._events = ObjectCreate(null);
       else delete events[type];
       if (events.removeListener) this.emit("removeListener", type, list.listener || listener);
     } else if (typeof list !== "function") {
@@ -234,10 +240,10 @@
     const events = this._events;
     if (events === undefined) return this;
     if (type === undefined) {
-      this._events = Object.create(null);
+      this._events = ObjectCreate(null);
       this._eventsCount = 0;
     } else if (events[type] !== undefined) {
-      if (--this._eventsCount === 0) this._events = Object.create(null);
+      if (--this._eventsCount === 0) this._events = ObjectCreate(null);
       else delete events[type];
     }
     return this;
@@ -263,12 +269,12 @@
     return l === undefined ? 0 : typeof l === "function" ? 1 : l.length;
   };
   proto.eventNames = function () {
-    return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : [];
+    return this._eventsCount > 0 ? ReflectOwnKeys(this._events) : [];
   };
   EventEmitter.EventEmitter = EventEmitter;
   EventEmitter.errorMonitor = errorMonitor;
-  EventEmitter.captureRejectionSymbol = Symbol.for("nodejs.rejection");
-  Object.defineProperty(EventEmitter, "defaultMaxListeners", {
+  EventEmitter.captureRejectionSymbol = SymbolFor("nodejs.rejection");
+  ObjectDefineProperty(EventEmitter, "defaultMaxListeners", {
     enumerable: true,
     get: () => defaultMaxListeners,
     set: (v) => {
@@ -276,7 +282,7 @@
       defaultMaxListeners = v;
     },
   });
-  Object.defineProperties(EventEmitter, {
+  ObjectDefineProperties(EventEmitter, {
     kMaxEventTargetListeners: { value: kMaxEventTargetListeners, enumerable: false, configurable: false, writable: false },
     kMaxEventTargetListenersWarned: { value: kMaxEventTargetListenersWarned, enumerable: false, configurable: false, writable: false },
   });
@@ -363,7 +369,7 @@
       if (signal != null) agnosticAddListener(signal, "abort", abortListener, onceFlags());
     });
   };
-  const AsyncIteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype);
+  const AsyncIteratorPrototype = ObjectGetPrototypeOf(ObjectGetPrototypeOf(async function* () {}).prototype);
   EventEmitter.on = function on(emitter, event, options = {}) {
     validateObject(options, "options");
     const signal = options.signal;
@@ -379,7 +385,7 @@
     let error = null;
     let finished = false;
     let size = 0;
-    const iterator = Object.setPrototypeOf({
+    const iterator = ObjectSetPrototypeOf({
       next() {
         if (size) {
           const value = unconsumedEvents.shift();
@@ -388,10 +394,10 @@
             emitter.resume();
             paused = false;
           }
-          return Promise.resolve({ value, done: false });
+          return PromiseResolve({ value, done: false });
         }
         if (error) {
-          const p = Promise.reject(error);
+          const p = PromiseReject(error);
           error = null;
           return p;
         }
@@ -456,7 +462,7 @@
       finished = true;
       const doneResult = { value: undefined, done: true };
       while (unconsumedPromises.length > 0) unconsumedPromises.shift().resolve(doneResult);
-      return Promise.resolve(doneResult);
+      return PromiseResolve(doneResult);
     }
   };
   EventEmitter.addAbortListener = function addAbortListener(signal, listener) {
@@ -465,7 +471,7 @@
     if (typeof listener !== "function") throw errInvalidArgType("listener", "of type function", listener);
     let removeEventListener;
     if (signal.aborted) {
-      queueMicrotask(() => listener());
+      host.part("timers").queueMicrotask(() => listener());
     } else {
       signal.addEventListener("abort", listener, onceFlags());
       removeEventListener = () => {

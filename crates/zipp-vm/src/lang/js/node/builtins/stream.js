@@ -31,18 +31,21 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 (function (host, builtin) {
   "use strict";
+  const {
+    AggregateError, ArrayBufferIsView, ArrayIsArray, Error, Function, MathFloor, MathTrunc,
+    NumberIsInteger, NumberParseInt, ObjectDefineProperties, ObjectDefineProperty, ObjectEntries,
+    ObjectGetOwnPropertyDescriptor, ObjectKeys, ObjectSetPrototypeOf, Promise, RangeError,
+    ReflectApply, Set, String, Symbol, SymbolFor, TypeError, Uint8Array,
+  } = host.primordials;
+  const process = () => host.part("process").process;
   const EE = builtin("events");
   const { Buffer } = builtin("buffer");
-  const ArrayIsArray = Array.isArray;
-  const ObjectSetPrototypeOf = Object.setPrototypeOf;
-  const ObjectDefineProperty = Object.defineProperty;
-  const ObjectDefineProperties = Object.defineProperties;
-  const kIsDestroyed = Symbol.for("nodejs.stream.destroyed");
-  const kIsErrored = Symbol.for("nodejs.stream.errored");
-  const kIsReadable = Symbol.for("nodejs.stream.readable");
-  const kIsWritable = Symbol.for("nodejs.stream.writable");
-  const kIsDisturbed = Symbol.for("nodejs.stream.disturbed");
-  const kPromisifyCustom = Symbol.for("nodejs.util.promisify.custom");
+  const kIsDestroyed = SymbolFor("nodejs.stream.destroyed");
+  const kIsErrored = SymbolFor("nodejs.stream.errored");
+  const kIsReadable = SymbolFor("nodejs.stream.readable");
+  const kIsWritable = SymbolFor("nodejs.stream.writable");
+  const kIsDisturbed = SymbolFor("nodejs.stream.disturbed");
+  const kPromisifyCustom = SymbolFor("nodejs.util.promisify.custom");
   const kDestroy = Symbol("kDestroy");
   const kConstruct = Symbol("kConstruct");
   const kOnFinished = Symbol("kOnFinished");
@@ -131,7 +134,7 @@
     return function (...args) {
       if (called) return;
       called = true;
-      return Reflect.apply(fn, this, args);
+      return ReflectApply(fn, this, args);
     };
   }
   // The layer's AbortController (web_events.js, the globals' own, whatever a
@@ -143,7 +146,7 @@
   }
   function addAbortListener(signal, listener) {
     if (signal.aborted) {
-      queueMicrotask(() => listener());
+      host.part("timers").queueMicrotask(() => listener());
       return nop;
     }
     signal.addEventListener("abort", listener, { __proto__: null, once: true, [webEvents().kResistStopPropagation]: true });
@@ -157,15 +160,15 @@
     return objectMode ? defaultHwmObjects : defaultHwmBytes;
   }
   function setDefaultHighWaterMark(objectMode, value) {
-    if (!Number.isInteger(value) || value < 0) throw errInvalidArgValue("value", value);
+    if (!NumberIsInteger(value) || value < 0) throw errInvalidArgValue("value", value);
     if (objectMode) defaultHwmObjects = value;
     else defaultHwmBytes = value;
   }
   function getHighWaterMark(state, options, duplexKey, isDuplex) {
     const hwm = options.highWaterMark != null ? options.highWaterMark : isDuplex ? options[duplexKey] : null;
     if (hwm != null) {
-      if (!Number.isInteger(hwm) || hwm < 0) throw errInvalidArgValue(isDuplex ? "options." + duplexKey : "options.highWaterMark", hwm);
-      return Math.floor(hwm);
+      if (!NumberIsInteger(hwm) || hwm < 0) throw errInvalidArgValue(isDuplex ? "options." + duplexKey : "options.highWaterMark", hwm);
+      return MathFloor(hwm);
     }
     return getDefaultHighWaterMark(state.objectMode);
   }
@@ -393,8 +396,8 @@
       if (w) w.closed = true;
       if (r) r.closed = true;
       if (typeof cb === "function") cb(err);
-      if (err) process.nextTick(emitErrorCloseNT, self, err);
-      else process.nextTick(emitCloseNT, self);
+      if (err) process().nextTick(emitErrorCloseNT, self, err);
+      else process().nextTick(emitCloseNT, self);
     }
     try {
       self._destroy(err || null, onDestroy);
@@ -444,7 +447,7 @@
     } else if (err) {
       if (w && !w.errored) w.errored = err;
       if (r && !r.errored) r.errored = err;
-      if (sync) process.nextTick(emitErrorNT, stream, err);
+      if (sync) process().nextTick(emitErrorNT, stream, err);
       else emitErrorNT(stream, err);
     }
   }
@@ -456,7 +459,7 @@
     if (w) w.constructed = false;
     stream.once(kConstruct, cb);
     if (stream.listenerCount(kConstruct) > 1) return; // A duplex: both sides wait on one call.
-    process.nextTick(constructNT, stream);
+    process().nextTick(constructNT, stream);
   }
   function constructNT(stream) {
     let called = false;
@@ -476,10 +479,10 @@
     }
     try {
       stream._construct((err) => {
-        process.nextTick(onConstruct, err);
+        process().nextTick(onConstruct, err);
       });
     } catch (err) {
-      process.nextTick(onConstruct, err);
+      process().nextTick(onConstruct, err);
     }
   }
   function emitCloseLegacy(stream) {
@@ -487,7 +490,7 @@
   }
   function emitErrorCloseLegacy(stream, err) {
     stream.emit("error", err);
-    process.nextTick(emitCloseLegacy, stream);
+    process().nextTick(emitCloseLegacy, stream);
   }
   // Destroys any stream-like thing, legacy ones included (stream.destroy).
   function destroyer(stream, err) {
@@ -495,8 +498,8 @@
     if (!err && !isFinished(stream)) err = new AbortError();
     if (typeof stream.destroy === "function") stream.destroy(err);
     else if (typeof stream.close === "function") stream.close();
-    else if (err) process.nextTick(emitErrorCloseLegacy, stream, err);
-    else process.nextTick(emitCloseLegacy, stream);
+    else if (err) process().nextTick(emitErrorCloseLegacy, stream, err);
+    else process().nextTick(emitCloseLegacy, stream);
     if (!stream.destroyed) stream[kIsDestroyed] = true;
   }
 
@@ -570,14 +573,14 @@
     if (options.error !== false) stream.on("error", onerror);
     stream.on("close", onclose);
     if (closed) {
-      process.nextTick(onclose);
+      process().nextTick(onclose);
     } else if (wState?.errorEmitted || rState?.errorEmitted) {
-      if (!emitsClose) process.nextTick(onclosed);
+      if (!emitsClose) process().nextTick(onclosed);
     } else if (!readable && (!emitsClose || isReadable(stream)) && (writableFinished || isWritable(stream) === false) &&
       (wState == null || wState.pendingcb === undefined || wState.pendingcb === 0)) {
-      process.nextTick(onclosed);
+      process().nextTick(onclosed);
     } else if (!writable && (!emitsClose || isWritable(stream)) && (readableFinished || isReadable(stream) === false)) {
-      process.nextTick(onclosed);
+      process().nextTick(onclosed);
     }
     const cleanup = () => {
       callback = nop;
@@ -596,7 +599,7 @@
         endCallback.call(stream, new AbortError(undefined, { cause: options.signal.reason }));
       };
       if (options.signal.aborted) {
-        process.nextTick(abort);
+        process().nextTick(abort);
       } else {
         const dispose = addAbortListener(options.signal, abort);
         const originalCallback = callback;
@@ -745,7 +748,7 @@
           // With an encoding set, the buffer holds strings in it.
           chunk = state.encoding ? Buffer.from(chunk, encoding).toString(state.encoding) : Buffer.from(chunk, encoding);
         }
-      } else if (ArrayBuffer.isView(chunk)) {
+      } else if (ArrayBufferIsView(chunk)) {
         if (!(chunk instanceof Buffer)) chunk = toBuffer(chunk);
       } else if (chunk !== undefined) {
         errorOrDestroy(this, errInvalidArgType("chunk", kChunkTypes, chunk));
@@ -772,7 +775,7 @@
       }
     } else if (chunk instanceof Buffer) {
       encoding = "";
-    } else if (ArrayBuffer.isView(chunk)) {
+    } else if (ArrayBufferIsView(chunk)) {
       chunk = toBuffer(chunk);
       encoding = "";
     } else if (chunk !== undefined) {
@@ -885,7 +888,7 @@
   }
   Readable.prototype.read = function (n) {
     if (n === undefined) n = NaN;
-    else if (!Number.isInteger(n)) n = Number.parseInt(n, 10);
+    else if (!NumberIsInteger(n)) n = NumberParseInt(n, 10);
     const state = this._readableState;
     const nOrig = n;
     if (n > state.highWaterMark) state.highWaterMark = computeNewHighWaterMark(n);
@@ -969,7 +972,7 @@
     state.needReadable = false;
     if (!state.emittedReadable) {
       state.emittedReadable = true;
-      process.nextTick(emitReadable_, stream);
+      process().nextTick(emitReadable_, stream);
     }
   }
   function emitReadable_(stream) {
@@ -987,7 +990,7 @@
   function maybeReadMore(stream, state) {
     if (!state.readingMore && !state.reading && state.constructed) {
       state.readingMore = true;
-      process.nextTick(maybeReadMore_, stream, state);
+      process().nextTick(maybeReadMore_, stream, state);
     }
   }
   function maybeReadMore_(stream, state) {
@@ -1010,9 +1013,9 @@
       state.awaitDrainWriters = new Set(state.awaitDrainWriters ? [state.awaitDrainWriters] : []);
     }
     state.pipes.push(dest);
-    const doEnd = (!pipeOpts || pipeOpts.end !== false) && dest !== process.stdout && dest !== process.stderr;
+    const doEnd = (!pipeOpts || pipeOpts.end !== false) && dest !== process().stdout && dest !== process().stderr;
     const endFn = doEnd ? onend : unpipe;
-    if (state.endEmitted) process.nextTick(endFn);
+    if (state.endEmitted) process().nextTick(endFn);
     else src.once("end", endFn);
     dest.on("unpipe", onunpipe);
     function onunpipe(readable, unpipeInfo) {
@@ -1132,7 +1135,7 @@
         state.flowing = false;
         state.emittedReadable = false;
         if (state.length) emitReadable(this);
-        else if (!state.reading) process.nextTick(nReadingNextTick, this);
+        else if (!state.reading) process().nextTick(nReadingNextTick, this);
       }
     }
     return res;
@@ -1142,14 +1145,14 @@
     const state = this._readableState;
     const res = Stream.prototype.removeListener.call(this, ev, fn);
     // On the next tick, so once('readable', fn) cycles keep paused mode.
-    if (ev === "readable") process.nextTick(updateReadableListening, this);
+    if (ev === "readable") process().nextTick(updateReadableListening, this);
     else if (ev === "data" && this.listenerCount("data") === 0) state.dataListening = false;
     return res;
   };
   Readable.prototype.off = Readable.prototype.removeListener;
   Readable.prototype.removeAllListeners = function (ev) {
-    const res = Reflect.apply(Stream.prototype.removeAllListeners, this, arguments);
-    if (ev === "readable" || ev === undefined) process.nextTick(updateReadableListening, this);
+    const res = ReflectApply(Stream.prototype.removeAllListeners, this, arguments);
+    if (ev === "readable" || ev === undefined) process().nextTick(updateReadableListening, this);
     return res;
   };
   function updateReadableListening(self) {
@@ -1174,7 +1177,7 @@
       state.flowing = !state.readableListening;
       if (!state.resumeScheduled) {
         state.resumeScheduled = true;
-        process.nextTick(resume_, this, state);
+        process().nextTick(resume_, this, state);
       }
     }
     state.hasPaused = true;
@@ -1229,7 +1232,7 @@
         stream.resume();
       }
     };
-    for (const key of Object.keys(stream)) {
+    for (const key of ObjectKeys(stream)) {
       if (this[key] === undefined && typeof stream[key] === "function") this[key] = stream[key].bind(stream);
     }
     return this;
@@ -1424,7 +1427,7 @@
     const state = stream._readableState;
     if (!state.endEmitted) {
       state.ended = true;
-      process.nextTick(endReadableNT, state, stream);
+      process().nextTick(endReadableNT, state, stream);
     }
   }
   function endReadableNT(state, stream) {
@@ -1433,7 +1436,7 @@
       state.endEmitted = true;
       stream.emit("end");
       if (stream.writable && stream.allowHalfOpen === false) {
-        process.nextTick(endWritableNT, stream);
+        process().nextTick(endWritableNT, stream);
       } else if (state.autoDestroy) {
         // A duplex is destroyed once its writable side is done too.
         const wState = stream._writableState;
@@ -1497,8 +1500,8 @@
       originalDestroy.call(this, error, (destroyError) => {
         const combinedError = destroyError || error;
         close(combinedError).then(
-          () => process.nextTick(cb, combinedError),
-          (closeError) => process.nextTick(cb, aggregateTwoErrors(combinedError, closeError)),
+          () => process().nextTick(cb, combinedError),
+          (closeError) => process().nextTick(cb, aggregateTwoErrors(combinedError, closeError)),
         );
       });
     };
@@ -1708,7 +1711,7 @@
         }
       } else if (chunk instanceof Buffer) {
         encoding = "buffer";
-      } else if (ArrayBuffer.isView(chunk)) {
+      } else if (ArrayBufferIsView(chunk)) {
         chunk = toBuffer(chunk);
         encoding = "buffer";
       } else {
@@ -1719,7 +1722,7 @@
     if (state.ending) err = errWriteAfterEnd();
     else if (state.destroyed) err = errDestroyed("write");
     if (err) {
-      process.nextTick(cb, err);
+      process().nextTick(cb, err);
       errorOrDestroy(stream, err, true);
       return err;
     }
@@ -1803,7 +1806,7 @@
       if (!state.errored) state.errored = er;
       // A duplex's readable side learns of it too.
       if (stream._readableState && !stream._readableState.errored) stream._readableState.errored = er;
-      if (sync) process.nextTick(onwriteError, stream, state, er, cb);
+      if (sync) process().nextTick(onwriteError, stream, state, er, cb);
       else onwriteError(stream, state, er, cb);
     } else {
       if (state.buffered.length > 0) clearBuffer(stream, state);
@@ -1815,7 +1818,7 @@
         const needTick = needDrain || state.objectMode || cb !== nop;
         if (cb === nop) {
           if (!state.afterWritePending && needTick) {
-            process.nextTick(afterWrite, stream, state, 1, cb);
+            process().nextTick(afterWrite, stream, state, 1, cb);
             state.afterWritePending = true;
           } else {
             state.pendingcb--;
@@ -1826,7 +1829,7 @@
           state.afterWriteTickInfo.count++;
         } else if (needTick) {
           state.afterWriteTickInfo = { count: 1, cb, stream, state };
-          process.nextTick(afterWriteTick, state.afterWriteTickInfo);
+          process().nextTick(afterWriteTick, state.afterWriteTickInfo);
           state.afterWritePending = true;
         } else {
           state.pendingcb--;
@@ -1940,9 +1943,9 @@
       err = errDestroyed("end");
     }
     if (typeof cb === "function") {
-      if (err) process.nextTick(cb, err);
-      else if (state.errored) process.nextTick(cb, state.errored);
-      else if (state.finished) process.nextTick(cb, null);
+      if (err) process().nextTick(cb, err);
+      else if (state.errored) process().nextTick(cb, state.errored);
+      else if (state.finished) process().nextTick(cb, null);
       else (state[kOnFinished] ||= []).push(cb);
     }
     return this;
@@ -1966,7 +1969,7 @@
       stream.emit("prefinish");
       // 'finish' a tick after _final's callback, which packages assume.
       state.pendingcb++;
-      process.nextTick(finish, stream, state);
+      process().nextTick(finish, stream, state);
     }
   }
   // _final if there is one, else 'prefinish' now.
@@ -1992,7 +1995,7 @@
       if (state.pendingcb === 0) {
         if (sync) {
           state.pendingcb++;
-          process.nextTick(finishMaybeNT, stream, state);
+          process().nextTick(finishMaybeNT, stream, state);
         } else if (needFinish(state)) {
           state.pendingcb++;
           finish(stream, state);
@@ -2063,7 +2066,7 @@
   Writable.prototype.destroy = function (err, cb) {
     const state = this._writableState;
     // Queued writes and end() callbacks fail on the next tick.
-    if ((state.buffered.length > 0 || state[kOnFinished] !== null) && !state.destroyed) process.nextTick(errorBuffer, state);
+    if ((state.buffered.length > 0 || state[kOnFinished] !== null) && !state.destroyed) process().nextTick(errorBuffer, state);
     destroy.call(this, err, cb);
     return this;
   };
@@ -2123,7 +2126,7 @@
   }
   ObjectSetPrototypeOf(Duplex.prototype, Readable.prototype);
   ObjectSetPrototypeOf(Duplex, Readable);
-  for (const method of Object.keys(Writable.prototype)) {
+  for (const method of ObjectKeys(Writable.prototype)) {
     if (!Duplex.prototype[method]) Duplex.prototype[method] = Writable.prototype[method];
   }
   Duplex.prototype.destroy = Writable.prototype.destroy;
@@ -2131,7 +2134,7 @@
     const props = {};
     for (const name of ["writable", "writableHighWaterMark", "writableObjectMode", "writableBuffer", "writableLength",
       "writableFinished", "writableCorked", "writableEnded", "writableNeedDrain"]) {
-      props[name] = Object.getOwnPropertyDescriptor(Writable.prototype, name);
+      props[name] = ObjectGetOwnPropertyDescriptor(Writable.prototype, name);
     }
     props.destroyed = {
       get() {
@@ -2224,7 +2227,7 @@
       }
       if (val != null) this.push(val);
       if (rState.ended) {
-        process.nextTick(callback);
+        process().nextTick(callback);
       } else if (wState.ended || length === rState.length || rState.length < rState.highWaterMark) {
         callback();
       } else {
@@ -2355,7 +2358,7 @@
       ac.abort();
       if (final) {
         if (!error) lastStreamCleanup.forEach((fn) => fn());
-        process.nextTick(callback, error, value);
+        process().nextTick(callback, error, value);
       }
     }
     let ret;
@@ -2409,10 +2412,10 @@
               value = val;
               if (val != null) pt.write(val);
               if (end) pt.end();
-              process.nextTick(finish);
+              process().nextTick(finish);
             }, (err) => {
               pt.destroy(err);
-              process.nextTick(finish, err);
+              process().nextTick(finish, err);
             });
           } else if (isIterable(ret, true)) {
             finishCount++;
@@ -2441,7 +2444,7 @@
         ret = Duplex.from(stream);
       }
     }
-    if (signal?.aborted || outerSignal?.aborted) process.nextTick(abort);
+    if (signal?.aborted || outerSignal?.aborted) process().nextTick(abort);
     return ret;
   }
   // One src→dst link of a pipeline; dst is ended here (not by pipe) so the
@@ -2457,7 +2460,7 @@
         ended = true;
         dst.end();
       }
-      if (isReadableFinished(src)) process.nextTick(endFn);
+      if (isReadableFinished(src)) process().nextTick(endFn);
       else src.once("end", endFn);
     } else {
       finish();
@@ -2511,13 +2514,13 @@
       }).call(this);
     },
     drop(number) {
-      number = Math.trunc(number) || 0;
+      number = MathTrunc(number) || 0;
       return (async function* drop() {
         for await (const val of this) if (number-- <= 0) yield val;
       }).call(this);
     },
     take(number) {
-      number = Math.trunc(number) || 0;
+      number = MathTrunc(number) || 0;
       return (async function* take() {
         if (number <= 0) return;
         for await (const val of this) {
@@ -2567,15 +2570,15 @@
       return initialValue;
     },
   };
-  for (const [key, op] of Object.entries(streamOperators)) {
+  for (const [key, op] of ObjectEntries(streamOperators)) {
     ObjectDefineProperty(Readable.prototype, key, {
-      value: { [key](...args) { return Readable.from(Reflect.apply(op, this, args)); } }[key],
+      value: { [key](...args) { return Readable.from(ReflectApply(op, this, args)); } }[key],
       enumerable: false,
       configurable: true,
       writable: true,
     });
   }
-  for (const [key, op] of Object.entries(promiseOperators)) {
+  for (const [key, op] of ObjectEntries(promiseOperators)) {
     ObjectDefineProperty(Readable.prototype, key, { value: op, enumerable: false, configurable: true, writable: true });
   }
 
@@ -2601,7 +2604,7 @@
   ObjectDefineProperty(pipeline, kPromisifyCustom, { enumerable: true, get: () => promises.pipeline });
   ObjectDefineProperty(eos, kPromisifyCustom, { enumerable: true, get: () => promises.finished });
   Stream.Stream = Stream;
-  Stream._isArrayBufferView = ArrayBuffer.isView;
+  Stream._isArrayBufferView = ArrayBufferIsView;
   Stream._isUint8Array = (v) => v instanceof Uint8Array;
   Stream._uint8ArrayToBuffer = toBuffer;
   return Stream;

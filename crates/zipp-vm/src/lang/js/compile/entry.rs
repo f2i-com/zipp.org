@@ -39,24 +39,27 @@ pub fn compile_main_program(prog: &ast::Program, source: &str) -> R<Program> {
 /// in one step as the root program's are. With `completion` its top level
 /// hands back its completion value, as ScriptEvaluation does (what
 /// `$262.evalScript` returns). Its declarations bind as a script's, not an
-/// eval's.
+/// eval's. `origin` is where the text's places came from when it is not its
+/// file's own (see [`SourceOrigin`]).
 pub(crate) fn compile_installed_script(
     prog: &ast::Program,
     source: &str,
     completion: bool,
+    origin: Option<SourceOrigin>,
     plan_budget: crate::bytecode::PlanBudget,
 ) -> R<Program> {
-    compile_program_with(prog, source, false, false, completion, None, Some(plan_budget))
+    compile_program_with(prog, source, false, false, completion, origin, Some(plan_budget))
 }
 
 /// [`compile_main_program`] for a source that is not all the host's (an
-/// embedding preamble ahead of it): call sites record the host's positions.
+/// embedding preamble ahead of it, JavaScript written from another
+/// language): call sites record the host's positions.
 pub(crate) fn compile_main_program_with_origin(
     prog: &ast::Program,
     source: &str,
-    origin: SourceOrigin,
+    origin: Option<SourceOrigin>,
 ) -> R<Program> {
-    compile_program_with(prog, source, false, true, false, Some(origin), None)
+    compile_program_with(prog, source, false, true, false, origin, None)
 }
 
 /// Compile a MODULE as the program entry: the top level is an async context
@@ -106,7 +109,7 @@ fn compile_program_with(
         // then every stub's body as its first call would.
         if !module_mode && main_goal && !script_completion && origin_is_none {
             super::lazy::take_eager_census();
-            let (c, session) = compile_main_program_lazy(prog, source, 0)?;
+            let (c, session) = compile_main_program_lazy(prog, source, None, 0)?;
             for (why, n, bytes) in super::lazy::take_eager_census() {
                 eprintln!("[lazy-stat] eager: {why}: {n} bodies, {bytes} source bytes");
             }
@@ -179,22 +182,25 @@ pub(super) fn compile_program_mode(
 /// program, its stubs in their place, and the session that compiles them
 /// (`None` when nothing was deferred). A program with fewer than
 /// `min_functions` functions compiles whole instead, exactly as
-/// [`compile_main_program`] compiles it. `prog` must outlive the session.
+/// [`compile_main_program_with_origin`] compiles it. `prog` must outlive the
+/// session.
 pub(crate) fn compile_main_program_lazy<'a>(
     prog: &'a ast::Program,
     source: &str,
+    origin: Option<SourceOrigin>,
     min_functions: usize,
 ) -> R<(Program, Option<super::lazy::LazySession<'a>>)> {
     let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Compile);
     let index = super::lazy::ProgramIndex::of(prog);
     if index.functions() < min_functions && !index.has_skipped_bodies() {
-        return compile_main_program(prog, source).map(|p| (p, None));
+        return compile_program_with(prog, source, false, true, false, origin, None).map(|p| (p, None));
     }
     // A regular expression literal's early error is the program's however
     // long its function waits to compile, so every one is checked now.
     index.check_regexes()?;
     let mut c = Compiler::new(source);
     c.lazy_mode = super::lazy::LazyMode::Run;
+    c.origin = origin;
     c.main_goal = true;
     c.force_strict = prog.strict;
     c.compile(prog)?;

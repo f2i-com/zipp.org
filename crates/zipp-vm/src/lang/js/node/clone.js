@@ -3,35 +3,40 @@
 (function (host) {
   "use strict";
   const G = globalThis;
-  const { defineProperty, getPrototypeOf, getOwnPropertyDescriptor, hasOwn, keys: ObjectKeys } = Object;
-  const call = Function.prototype.call.bind(Function.prototype.call);
-  const functionToString = Function.prototype.toString;
-  const objToString = Object.prototype.toString;
-  const ObjectPrototype = Object.prototype, ErrorPrototype = Error.prototype;
-  const ObjectCtor = Object, ArrayCtor = Array, DateCtor = Date, RegExpCtor = RegExp;
-  const MapCtor = Map, SetCtor = Set, BufferCtor = ArrayBuffer, DataViewCtor = DataView;
-  const mapGet = Map.prototype.get, mapSet = Map.prototype.set, mapHas = Map.prototype.has;
-  const mapForEach = Map.prototype.forEach, setForEach = Set.prototype.forEach, setAdd = Set.prototype.add;
-  const dateGetTime = Date.prototype.getTime;
-  const ArrayIsArray = Array.isArray;
+  const {
+    Array: ArrayCtor, ArrayBuffer: BufferCtor, ArrayBufferPrototypeTransfer: bufferTransfer, ArrayIsArray,
+    BigInt64Array, BigUint64Array, DataView: DataViewCtor, Date: DateCtor, DatePrototypeGetTime: dateGetTime,
+    Error, EvalError, Float16Array, Float32Array, Float64Array, FunctionPrototypeCall,
+    FunctionPrototypeToString: functionToString, Int16Array, Int32Array, Int8Array, Map: MapCtor,
+    MapPrototypeForEach: mapForEach, MapPrototypeGet: mapGet, MapPrototypeHas: mapHas, MapPrototypeSet: mapSet,
+    Object: ObjectCtor, ObjectDefineProperty: defineProperty,
+    ObjectGetOwnPropertyDescriptor: getOwnPropertyDescriptor, ObjectGetPrototypeOf: getPrototypeOf, ObjectKeys,
+    ObjectPrototypeHasOwnProperty, ObjectPrototypeToString: objToString, RangeError, ReferenceError,
+    RegExp: RegExpCtor, Set: SetCtor, SetPrototypeAdd: setAdd, SetPrototypeForEach: setForEach, String, Symbol,
+    SyntaxError, TypeError, URIError, Uint16Array, Uint32Array, Uint8Array, Uint8ArrayPrototypeSet: bytesSet,
+    Uint8ClampedArray, uncurryThis,
+  } = host.primordials;
+  const call = uncurryThis(FunctionPrototypeCall);
+  const hasOwn = uncurryThis(ObjectPrototypeHasOwnProperty);
+  const ObjectPrototype = ObjectCtor.prototype, ErrorPrototype = Error.prototype;
   const SymbolIterator = Symbol.iterator, SymbolToStringTag = Symbol.toStringTag;
+  // (The accessors are as this part's first use finds them.)
   const getter = (proto, name) => getOwnPropertyDescriptor(proto, name).get;
   const bytesProto = getPrototypeOf(Uint8Array.prototype);
   const viewBuffer = getter(bytesProto, "buffer"), viewOffset = getter(bytesProto, "byteOffset");
-  const viewLength = getter(bytesProto, "length"), bytesSet = bytesProto.set;
-  const dvBuffer = getter(DataView.prototype, "buffer"), dvOffset = getter(DataView.prototype, "byteOffset");
-  const dvLength = getter(DataView.prototype, "byteLength");
-  const bufferLength = getter(ArrayBuffer.prototype, "byteLength");
-  const bufferMax = getter(ArrayBuffer.prototype, "maxByteLength");
-  const bufferResizable = getter(ArrayBuffer.prototype, "resizable");
-  const bufferDetached = getter(ArrayBuffer.prototype, "detached");
-  const bufferTransfer = ArrayBuffer.prototype.transfer;
-  const regexpSource = getter(RegExp.prototype, "source");
+  const viewLength = getter(bytesProto, "length");
+  const dvBuffer = getter(DataViewCtor.prototype, "buffer"), dvOffset = getter(DataViewCtor.prototype, "byteOffset");
+  const dvLength = getter(DataViewCtor.prototype, "byteLength");
+  const bufferLength = getter(BufferCtor.prototype, "byteLength");
+  const bufferMax = getter(BufferCtor.prototype, "maxByteLength");
+  const bufferResizable = getter(BufferCtor.prototype, "resizable");
+  const bufferDetached = getter(BufferCtor.prototype, "detached");
+  const regexpSource = getter(RegExpCtor.prototype, "source");
   const regexpFlags = [
     ["d", "hasIndices"], ["g", "global"], ["i", "ignoreCase"], ["m", "multiline"],
     ["s", "dotAll"], ["u", "unicode"], ["v", "unicodeSets"], ["y", "sticky"],
   ];
-  for (let i = 0; i < regexpFlags.length; i++) regexpFlags[i][1] = getter(RegExp.prototype, regexpFlags[i][1]);
+  for (let i = 0; i < regexpFlags.length; i++) regexpFlags[i][1] = getter(RegExpCtor.prototype, regexpFlags[i][1]);
   const errorCtors = { __proto__: null, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
   const views = {
     __proto__: null, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,

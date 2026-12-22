@@ -1,0 +1,185 @@
+atob "YWJj" "abc"
+atob "YWI=" "ab"
+atob "YWI" "ab"
+atob "YQ==" "a"
+atob "YQ=" InvalidCharacterError 5 Invalid character true
+atob "Y===" InvalidCharacterError 5 Invalid character true
+atob "Y" InvalidCharacterError 5 The string to be decoded is not correctly encoded. true
+atob "YW=j" InvalidCharacterError 5 Invalid character true
+atob "YWJj=" InvalidCharacterError 5 Invalid character true
+atob "YWJj====" InvalidCharacterError 5 Invalid character true
+atob "=" InvalidCharacterError 5 Invalid character true
+atob "====" InvalidCharacterError 5 Invalid character true
+atob "" ""
+atob " Y\tW\nJ\fj\r" "abc"
+atob "Y\u000bWJj" InvalidCharacterError 5 Invalid character true
+atob "YW-_" InvalidCharacterError 5 Invalid character true
+atob "YW+/" "ao¿"
+atob "YWéj" InvalidCharacterError 5 Invalid character true
+atob "YWĀj" InvalidCharacterError 5 Invalid character true
+atob "YR==" "a"
+atob "YW Jj Z A = =" "abcd"
+atob "YWJjZ" InvalidCharacterError 5 The string to be decoded is not correctly encoded. true
+atob none TypeError ERR_MISSING_ARGS The "input" argument must be specified false
+atob others ["ée","×","abc"]
+btoa none TypeError ERR_MISSING_ARGS The "input" argument must be specified false
+btoa ["","YQ==","/4A=","dW5kZWZpbmVk","MTI="]
+btoa wide InvalidCharacterError 5 Invalid character true
+base64 "YWJj" 616263 3 3
+base64 "YW=Jj" 61 1 3
+base64 "YW JjZ" 616263 3 4
+base64 "YQ==YQ==" 61 1 4
+base64 "Y"  0 0
+base64 "-_+/" fbffbf 3 3
+base64 "Y!W#J$j" 616263 3 5
+base64 "=YWJj"  0 3
+base64 "řWJj" 616263 3 3
+base64 "YWJ\ud800" 6162 2 3
+hex "6162" 6162 2
+hex "616" 61 1
+hex "61zz62" 61 3
+hex "0x61"  2
+hex "AŁ" aa 1
+hex "FFfe" fffe 2
+u16 <880100>
+f64 <01ff2c>
+dv <>
+clamped <ff02>
+ab "0,7,0,0/2"
+ab nan 4
+ab range threw RangeError ERR_BUFFER_OUT_OF_BOUNDS
+ab len threw RangeError ERR_BUFFER_OUT_OF_BOUNDS
+num threw TypeError ERR_INVALID_ARG_TYPE
+null threw TypeError ERR_INVALID_ARG_TYPE
+arraylike <012c>
+json <6869>
+String obj <686579>
+prim <7470>
+badenc threw TypeError ERR_UNKNOWN_ENCODING
+nullenc <78>
+emptyenc <78>
+write1 "3/61c3a900"
+write2 "2/006162"
+write3 "4/6100620000"
+write4 "3/0061626300"
+write5 "0/000000"
+write oob threw RangeError ERR_OUT_OF_RANGE
+write num threw TypeError ERR_INVALID_ARG_TYPE
+fill1 <6162636162>
+fill2 <6162616261>
+fill3 <0101010101>
+fill4 <00000000>
+fill5 threw TypeError ERR_INVALID_ARG_VALUE
+fill6 <01020102>
+fill7 <c3a9c3a9>
+alloc -1 threw RangeError ERR_OUT_OF_RANGE
+alloc str threw TypeError ERR_INVALID_ARG_TYPE
+concat <616201>
+concat pad <61620000>
+concat empty <>
+concat bad threw TypeError ERR_INVALID_ARG_TYPE
+toString "el"
+toString neg "he"
+toString nan "el"
+toString end "ello"
+toString big "hello"
+toString bad threw TypeError ERR_UNKNOWN_ENCODING
+toString bad empty ""
+bl 3,6,3,1,1,3
+bl num threw TypeError ERR_INVALID_ARG_TYPE
+isEnc true,true,true,false,false,false,false,true
+idx 2,5,5,0,6,2,4,3,2,1,true,-1,2,2,6,0
+cmp -1,1,0,-1,false,true,0
+copy 3,00636465,1,0,4,ababcd
+slice Ae,abcAef,4,0,true
+rw efbeaddefffe0000000000000000f83f,4022250974,-2,1.5,-2,254,0,4609434218613702656
+rwoob threw RangeError ERR_BUFFER_OUT_OF_BOUNDS
+rwval threw RangeError ERR_OUT_OF_RANGE
+uintle 3,6,123456fbffff,1193046,-5
+swap 02010403,04030201,0807060504030201
+swap bad threw RangeError ERR_INVALID_BUFFER_SIZE
+iter 0,97|1,98,97,98,01022c
+inspect "<Buffer 61 62 63>"
+json2 "{\"type\":\"Buffer\",\"data\":[97,98]}"
+ctor "abab2"
+isUtf8 false,true,false,true
+m1 RangeError ERR_BUFFER_OUT_OF_BOUNDS Attempt to access memory outside buffer bounds RangeError [ERR_BUFFER_OUT_OF_BOUNDS]: Attempt to access memory outside buffer bounds
+m2 RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received 5 RangeError [ERR_OUT_OF_RANGE]: The value of "offset" is out of range. It must be >= 0 and <= 4. Received 5
+m3 RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 4. Received -1 RangeError [ERR_OUT_OF_RANGE]: The value of "offset" is out of range. It must be >= 0 and <= 4. Received -1
+m4 RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received 1.5 RangeError [ERR_OUT_OF_RANGE]: The value of "offset" is out of range. It must be an integer. Received 1.5
+m5 TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('1') TypeError [ERR_INVALID_ARG_TYPE]: The "offset" argument must be of type number. Received type string ('1')
+m6 RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 0. Received 1 RangeError [ERR_OUT_OF_RANGE]: The value of "offset" is out of range. It must be >= 0 and <= 0. Received 1
+m7 RangeError ERR_OUT_OF_RANGE The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 7 RangeError [ERR_OUT_OF_RANGE]: The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 7
+m8 TypeError ERR_INVALID_ARG_TYPE The "byteLength" argument must be of type number. Received undefined TypeError [ERR_INVALID_ARG_TYPE]: The "byteLength" argument must be of type number. Received undefined
+m9 TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received undefined TypeError [ERR_INVALID_ARG_TYPE]: The "offset" argument must be of type number. Received undefined
+m10 RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 5. Received 6 RangeError [ERR_OUT_OF_RANGE]: The value of "offset" is out of range. It must be >= 0 and <= 5. Received 6
+w1 RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0 and <= 255. Received 256 RangeError [ERR_OUT_OF_RANGE]: The value of "value" is out of range. It must be >= 0 and <= 255. Received 256
+w2 RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= -128 and <= 127. Received -129 RangeError [ERR_OUT_OF_RANGE]: The value of "value" is out of range. It must be >= -128 and <= 127. Received -129
+w3 RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0 and <= 65535. Received 70000 RangeError [ERR_OUT_OF_RANGE]: The value of "value" is out of range. It must be >= 0 and <= 65535. Received 70000
+w4 RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0 and <= 4294967295. Received 4294967296 RangeError [ERR_OUT_OF_RANGE]: The value of "value" is out of range. It must be >= 0 and <= 4294967295. Received 4294967296
+w5 RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= -2147483648 and <= 2147483647. Received 2147483648 RangeError [ERR_OUT_OF_RANGE]: The value of "value" is out of range. It must be >= -2147483648 and <= 2147483647. Received 2147483648
+w6 RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0 and < 2 ** 40. Received 1_099_511_627_776 RangeError [ERR_OUT_OF_RANGE]: The value of "value" is out of range. It must be >= 0 and < 2 ** 40. Received 1_099_511_627_776
+w7 RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= -(2 ** 47) and < 2 ** 47. Received -140_737_488_355_329 RangeError [ERR_OUT_OF_RANGE]: The value of "value" is out of range. It must be >= -(2 ** 47) and < 2 ** 47. Received -140_737_488_355_329
+w8 RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= -(2n ** 63n) and < 2n ** 63n. Received 9_223_372_036_854_775_808n RangeError [ERR_OUT_OF_RANGE]: The value of "value" is out of range. It must be >= -(2n ** 63n) and < 2n ** 63n. Received 9_223_372_036_854_775_808n
+w9 RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0n and < 2n ** 64n. Received -1n RangeError [ERR_OUT_OF_RANGE]: The value of "value" is out of range. It must be >= 0n and < 2n ** 64n. Received -1n
+w10 4
+w11 RangeError ERR_OUT_OF_RANGE The value of "value" is out of range. It must be >= 0 and <= 16777215. Received -1 RangeError [ERR_OUT_OF_RANGE]: The value of "value" is out of range. It must be >= 0 and <= 16777215. Received -1
+w12 RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 6. Received 7 RangeError [ERR_OUT_OF_RANGE]: The value of "offset" is out of range. It must be >= 0 and <= 6. Received 7
+w13 RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 0. Received 3 RangeError [ERR_OUT_OF_RANGE]: The value of "offset" is out of range. It must be >= 0 and <= 0. Received 3
+w14 20100000000000000
+w15 3ffffff0000000000
+w16 8fbffffffffffffff-518446744073709551611
+w17 RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 and <= 7. Received 9 RangeError [ERR_OUT_OF_RANGE]: The value of "offset" is out of range. It must be >= 0 and <= 7. Received 9
+w18 TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received type string ('0') TypeError [ERR_INVALID_ARG_TYPE]: The "offset" argument must be of type number. Received type string ('0')
+e1 TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type number (5) TypeError [ERR_INVALID_ARG_TYPE]: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type number (5)
+e2 TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Object TypeError [ERR_INVALID_ARG_TYPE]: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Object
+e3 TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received function  TypeError [ERR_INVALID_ARG_TYPE]: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received function 
+e4 TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type symbol (Symbol(a)) TypeError [ERR_INVALID_ARG_TYPE]: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type symbol (Symbol(a))
+e5 TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received undefined TypeError [ERR_INVALID_ARG_TYPE]: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received undefined
+e6 TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type bigint (5n) TypeError [ERR_INVALID_ARG_TYPE]: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type bigint (5n)
+e7 TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received [Object: null prototype] {} TypeError [ERR_INVALID_ARG_TYPE]: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received [Object: null prototype] {}
+e8 RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received -1 RangeError [ERR_OUT_OF_RANGE]: The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+e9 TypeError ERR_INVALID_ARG_TYPE The "size" argument must be of type number. Received type string ('5') TypeError [ERR_INVALID_ARG_TYPE]: The "size" argument must be of type number. Received type string ('5')
+e10 RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received 1_152_921_504_606_847_000 RangeError [ERR_OUT_OF_RANGE]: The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received 1_152_921_504_606_847_000
+e11 RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received NaN RangeError [ERR_OUT_OF_RANGE]: The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received NaN
+e12 TypeError ERR_INVALID_ARG_TYPE The "list" argument must be an instance of Array. Received type string ('x') TypeError [ERR_INVALID_ARG_TYPE]: The "list" argument must be an instance of Array. Received type string ('x')
+e13 TypeError ERR_INVALID_ARG_TYPE The "list[0]" argument must be an instance of Buffer or Uint8Array. Received type number (1) TypeError [ERR_INVALID_ARG_TYPE]: The "list[0]" argument must be an instance of Buffer or Uint8Array. Received type number (1)
+e14 
+e15 TypeError ERR_INVALID_ARG_TYPE argument must be a string TypeError: argument must be a string
+e16 RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 && <= 8. Received 9 RangeError [ERR_OUT_OF_RANGE]: The value of "offset" is out of range. It must be >= 0 && <= 8. Received 9
+e17 RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be >= 0 && <= 8. Received 9 RangeError [ERR_OUT_OF_RANGE]: The value of "length" is out of range. It must be >= 0 && <= 8. Received 9
+e18 TypeError ERR_UNKNOWN_ENCODING Unknown encoding: zz TypeError [ERR_UNKNOWN_ENCODING]: Unknown encoding: zz
+e19 ��������
+e20 RangeError ERR_OUT_OF_RANGE The value of "end" is out of range. It must be >= 0 && <= 8. Received 9 RangeError [ERR_OUT_OF_RANGE]: The value of "end" is out of range. It must be >= 0 && <= 8. Received 9
+e21 TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope TypeError [ERR_UNKNOWN_ENCODING]: Unknown encoding: nope
+e22 TypeError ERR_INVALID_ARG_VALUE The argument 'value' is invalid. Received 'zz' TypeError [ERR_INVALID_ARG_VALUE]: The argument 'value' is invalid. Received 'zz'
+e23 TypeError ERR_INVALID_ARG_TYPE The "encoding" argument must be of type string. Received type number (5) TypeError [ERR_INVALID_ARG_TYPE]: The "encoding" argument must be of type string. Received type number (5)
+e24 TypeError ERR_INVALID_ARG_TYPE The "otherBuffer" argument must be an instance of Buffer or Uint8Array. Received type string ('x') TypeError [ERR_INVALID_ARG_TYPE]: The "otherBuffer" argument must be an instance of Buffer or Uint8Array. Received type string ('x')
+e25 TypeError ERR_INVALID_ARG_TYPE The "target" argument must be an instance of Buffer or Uint8Array. Received type string ('x') TypeError [ERR_INVALID_ARG_TYPE]: The "target" argument must be an instance of Buffer or Uint8Array. Received type string ('x')
+e26 RangeError ERR_OUT_OF_RANGE The value of "targetEnd" is out of range. It must be >= 0 && <= 8. Received 9 RangeError [ERR_OUT_OF_RANGE]: The value of "targetEnd" is out of range. It must be >= 0 && <= 8. Received 9
+e27 TypeError ERR_INVALID_ARG_TYPE The "value" argument must be one of type number or string or an instance of Buffer or Uint8Array. Received an instance of Object TypeError [ERR_INVALID_ARG_TYPE]: The "value" argument must be one of type number or string or an instance of Buffer or Uint8Array. Received an instance of Object
+e28 TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope TypeError [ERR_UNKNOWN_ENCODING]: Unknown encoding: nope
+e29 TypeError ERR_INVALID_ARG_TYPE The "target" argument must be an instance of Buffer or Uint8Array. Received type string ('x') TypeError [ERR_INVALID_ARG_TYPE]: The "target" argument must be an instance of Buffer or Uint8Array. Received type string ('x')
+e30 RangeError ERR_OUT_OF_RANGE The value of "targetStart" is out of range. It must be >= 0. Received -1 RangeError [ERR_OUT_OF_RANGE]: The value of "targetStart" is out of range. It must be >= 0. Received -1
+e31 RangeError ERR_OUT_OF_RANGE The value of "sourceStart" is out of range. It must be >= 0 && <= 8. Received 9 RangeError [ERR_OUT_OF_RANGE]: The value of "sourceStart" is out of range. It must be >= 0 && <= 8. Received 9
+e32 RangeError ERR_OUT_OF_RANGE The value of "sourceEnd" is out of range. It must be >= 0. Received -1 RangeError [ERR_OUT_OF_RANGE]: The value of "sourceEnd" is out of range. It must be >= 0. Received -1
+e33 TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received type number (5) TypeError [ERR_INVALID_ARG_TYPE]: The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received type number (5)
+e34 TypeError ERR_INVALID_ARG_TYPE The "buf1" argument must be an instance of Buffer or Uint8Array. Received type string ('a') TypeError [ERR_INVALID_ARG_TYPE]: The "buf1" argument must be an instance of Buffer or Uint8Array. Received type string ('a')
+e35 TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope TypeError [ERR_UNKNOWN_ENCODING]: Unknown encoding: nope
+e36 TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope TypeError [ERR_UNKNOWN_ENCODING]: Unknown encoding: nope
+e37 TypeError ERR_UNKNOWN_ENCODING Unknown encoding: null TypeError [ERR_UNKNOWN_ENCODING]: Unknown encoding: null
+e38 RangeError ERR_INVALID_BUFFER_SIZE Buffer size must be a multiple of 32-bits RangeError [ERR_INVALID_BUFFER_SIZE]: Buffer size must be a multiple of 32-bits
+e39 RangeError ERR_BUFFER_OUT_OF_BOUNDS "offset" is outside of buffer bounds RangeError [ERR_BUFFER_OUT_OF_BOUNDS]: "offset" is outside of buffer bounds
+e40 RangeError ERR_BUFFER_OUT_OF_BOUNDS "length" is outside of buffer bounds RangeError [ERR_BUFFER_OUT_OF_BOUNDS]: "length" is outside of buffer bounds
+e41 TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string. Received type number (5) TypeError [ERR_INVALID_ARG_TYPE]: The "string" argument must be of type string. Received type number (5)
+s1 bcdef|cd|ef|abcdef||||true|bcdefg|def|true
+s2 false,true,3,3,Buffer,3,true,true,[object Uint8Array],false,FastBuffer
+s3 5,3,3,-1,3,-1,5,5,-1,5,3,1,-1,3,0,5,-1
+s4 00016100010062000161,2,-1,2,6,2,2
+s5 abcxyzxyca,00e9e9e9e9e9000000,00e282ace282ac,0101010101,000000,010101,ffffff,020102010201
+s6 6,2,1,2,1,7161abcd62ac,1,qz«,717aabcd62ac,eqvNYqw=
+s7 0,1,2truetruefalse
+s8 02000300,0100,2,24,0,0,01ff070000
+s9 <Buffer >| 00 ... 1 more byte>|00 ... 3 more bytes>
+s10 30,9a78563412123456789abc6687a9cbedfffffffffffe3f8ccccdcdcc8cbf00000000000000000000,78187493530,20015998343868,-78187493530,-2,1.100000023841858,-1.100000023841858,878082202,305419896
+1592237279

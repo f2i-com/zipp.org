@@ -578,6 +578,7 @@ const NODE_PRELUDE_JS: &str = r##"(function(__op) {
   let _tickHook = null;
   let _tickQueued = false;
   let _cjsObj = null;
+  let _b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   let _latin1ToU8 = function(s) {
     let n = s.length, u = new Uint8Array(n);
     for (let i = 0; i < n; i++) u[i] = s.charCodeAt(i) & 255;
@@ -649,7 +650,65 @@ const NODE_PRELUDE_JS: &str = r##"(function(__op) {
       return (r === null || !raw) ? r : _latin1ToU8(r);
     },
     timer: function() {},
+    // `Buffer`'s encodings, `atob` and `btoa` (natives in the core's layer).
+    bytes: function(s, enc) {
+      let out = [], bits = 0, acc = 0;
+      if (enc === "utf8") return new TextEncoder().encode(s);
+      if (enc === "latin1" || enc === "ascii") return _latin1ToU8(s);
+      for (let i = 0; i < s.length; i++) {
+        let c = s.charCodeAt(i);
+        if (enc === "utf16le") {
+          out.push(c & 255, c >> 8);
+        } else if (enc === "hex") {
+          if (++i >= s.length) break;
+          let pair = String.fromCharCode(c & 255, s.charCodeAt(i) & 255);
+          if (!/^[0-9a-f]{2}$/i.test(pair)) break;
+          out.push(parseInt(pair, 16));
+        } else {
+          c = String.fromCharCode(c & 255);
+          if (c === "=") break;
+          let v = (c === "-" ? "+" : c === "_" ? "/" : c);
+          v = _b64.indexOf(v);
+          if (v < 0) continue;
+          acc = ((acc << 6) | v) & 0xffff;
+          bits += 6;
+          if (bits >= 8) out.push((acc >> (bits -= 8)) & 255);
+        }
+      }
+      return new Uint8Array(out);
+    },
+    text: function(b, enc, start, end) {
+      let u = new Uint8Array(b.buffer, b.byteOffset + start, end - start), s = "";
+      switch (enc) {
+        case "utf8": return new TextDecoder("utf-8", { ignoreBOM: true }).decode(u);
+        case "hex": return u.toHex();
+        case "base64": return u.toBase64();
+        case "base64url": return u.toBase64({ alphabet: "base64url", omitPadding: true });
+        case "latin1": return _bytesToLatin1(u);
+        case "ascii": return _bytesToLatin1(u.map(function(x) { return x & 127; }));
+      }
+      for (let i = 0; i + 1 < u.length; i += 2) s += String.fromCharCode(u[i] | (u[i + 1] << 8));
+      return s;
+    },
+    atob: function(s) {
+      s = s.replace(/[\t\n\f\r ]/g, "");
+      if (s.length % 4 === 0) s = s.replace(/==?$/, "");
+      if (/[^A-Za-z0-9+/]/.test(s)) return false;
+      return s.length % 4 === 1 ? null : _bytesToLatin1(host.bytes(s, "base64"));
+    },
+    btoa: function(s) {
+      return /[^\0-\xff]/.test(s) ? false : _latin1ToU8(s).toBase64();
+    },
   };
+  host.primordials = {};
+  for (let path of __op(8, "primordials").split("`")[1].trim().split(/\s+/)) {
+    let value = globalThis, name = "";
+    for (let key of path.split(".")) {
+      value = value[key];
+      name += name ? key[0].toUpperCase() + key.slice(1) : key;
+    }
+    host.primordials[name] = value;
+  }
   let boot = __op(8, "bootstrap");
   boot(host, true);
   globalThis.__zipp_node_finish = function() {

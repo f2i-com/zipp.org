@@ -34,7 +34,7 @@ pub(crate) fn member(object: Expr, prop: &Name) -> Expr {
 }
 
 /// `object[key]`.
-fn computed(object: Expr, key: Expr) -> Expr {
+pub(crate) fn computed(object: Expr, key: Expr) -> Expr {
     Expr::Member(Box::new(Member {
         object,
         prop: MemberProp::Computed(Box::new(key)),

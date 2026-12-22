@@ -107,9 +107,100 @@ pub(crate) struct SourceOrigin {
     pub(crate) line_offset: i32,
     /// Added to the columns of `guest`'s first line.
     pub(crate) column_offset: i32,
+    /// Where `guest`'s places came from, when it is JavaScript a compiler
+    /// wrote from another language's text: positions are that text's.
+    pub(crate) map: Option<std::sync::Arc<PositionMap>>,
+}
+
+/// The mapped places of a generated text and the source places they came
+/// from: a source map's `mappings`. All 1-based, as [`SourceIndex`] counts.
+#[derive(Debug, Default)]
+pub(crate) struct PositionMap {
+    /// `[generated line, generated column, line, column]`, ascending.
+    marks: Vec<[u32; 4]>,
+}
+
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+impl PositionMap {
+    /// The map `mappings` (source map version 3) spells, all of its segments
+    /// taken to be of one source. `None` when it is malformed.
+    pub(crate) fn parse(mappings: &str) -> Option<PositionMap> {
+        let mut marks = Vec::new();
+        let place = |n: i64| u32::try_from(n).ok().filter(|&n| n > 0);
+        // The generated column restarts on each line; the source's line and
+        // column go on from the previous segment's.
+        let (mut line, mut src_line, mut src_col) = (1u32, 1i64, 1i64);
+        for generated in mappings.split(';') {
+            let mut col = 1i64;
+            for segment in generated.split(',').filter(|s| !s.is_empty()) {
+                let mut fields = [0i64; 5];
+                let mut n = 0;
+                let (mut value, mut shift) = (0i64, 0u32);
+                for c in segment.bytes() {
+                    let digit = match c {
+                        b'A'..=b'Z' => c - b'A',
+                        b'a'..=b'z' => c - b'a' + 26,
+                        b'0'..=b'9' => c - b'0' + 52,
+                        b'+' => 62,
+                        b'/' => 63,
+                        _ => return None,
+                    };
+                    if shift > 30 || n == fields.len() {
+                        return None;
+                    }
+                    value |= i64::from(digit & 31) << shift;
+                    shift += 5;
+                    if digit & 32 == 0 {
+                        fields[n] = if value & 1 == 1 { -(value >> 1) } else { value >> 1 };
+                        n += 1;
+                        (value, shift) = (0, 0);
+                    }
+                }
+                if shift != 0 {
+                    return None;
+                }
+                col += fields[0];
+                // One field alone is text with no source.
+                if n >= 4 {
+                    src_line += fields[2];
+                    src_col += fields[3];
+                    marks.push([line, place(col)?, place(src_line)?, place(src_col)?]);
+                }
+            }
+            line += 1;
+        }
+        marks.sort_unstable();
+        Some(PositionMap { marks })
+    }
+}
+
+impl PositionMap {
+    /// Where the text at generated `(line, col)` came from: the place of the
+    /// last mark at or before it on its line.
+    fn source(&self, line: u32, col: u32) -> Option<(u32, u32)> {
+        let after = self.marks.partition_point(|m| (m[0], m[1]) <= (line, col));
+        let mark = self.marks.get(after.checked_sub(1)?)?;
+        (mark[0] == line).then_some((mark[2], mark[3]))
+    }
 }
 
 impl SourceOrigin {
+    /// The origin of a text at `guest`, inside code the engine put around it
+    /// or all there is, whose places came from where `map` says.
+    #[cfg(not(feature = "wasm-no-fs-loader"))]
+    pub(crate) fn wrapped(
+        guest: std::ops::Range<usize>,
+        map: Option<std::sync::Arc<PositionMap>>,
+    ) -> SourceOrigin {
+        SourceOrigin {
+            guest: guest.start as u32..guest.end as u32,
+            preamble: false,
+            line_offset: 0,
+            column_offset: 0,
+            map,
+        }
+    }
+
     /// The `(line, col)` a call site at byte `off` records, `idx` being the
     /// whole compiled source's index and `(line, col)` its position there: a
     /// host position, a plumbing marker, or `(0, 0)` for a host position the
@@ -139,7 +230,11 @@ impl SourceOrigin {
         if line < 1 || col < 1 || line >= crate::bytecode::CallSite::PLUMBING as i64 {
             return (0, 0);
         }
-        (line as u32, col as u32)
+        match &self.map {
+            // A call the compiler added has no place of its own.
+            Some(map) => map.source(line as u32, col as u32).unwrap_or((0, 0)),
+            None => (line as u32, col as u32),
+        }
     }
 
     /// Where a syntax error at byte `pos` of `src`, the whole compiled
@@ -185,7 +280,23 @@ pub(crate) fn locate_message(
 
 #[cfg(test)]
 mod tests {
-    use super::SourceIndex;
+    use super::{PositionMap, SourceIndex};
+
+    #[test]
+    fn a_source_map_places_the_marks_of_each_line() {
+        // Line 1: column 1 is 1:1, column 5 is 3:9. Line 2 has none. Line 3:
+        // column 3 is 2:2, and column 4 has no source.
+        let map = PositionMap::parse("AAAA,IAEQ;;EADP,C").unwrap();
+        assert_eq!(map.source(1, 1), Some((1, 1)));
+        assert_eq!(map.source(1, 4), Some((1, 1)));
+        assert_eq!(map.source(1, 90), Some((3, 9)));
+        assert_eq!((map.source(2, 1), map.source(3, 2)), (None, None));
+        assert_eq!(map.source(3, 3), Some((2, 2)));
+        assert!(PositionMap::parse("").unwrap().marks.is_empty());
+        for malformed in ["A!AA", "g", "ggggggggA", "AADA", "AAAAAA"] {
+            assert!(PositionMap::parse(malformed).is_none(), "{malformed}");
+        }
+    }
 
     #[test]
     fn lines_and_utf16_columns() {

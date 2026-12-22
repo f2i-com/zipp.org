@@ -16,6 +16,8 @@ use crate::embed::{ScriptGoal, ScriptState};
 use std::path::Path;
 use std::str::FromStr;
 
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+pub(crate) mod dialect;
 mod js;
 mod php;
 pub(crate) mod python;
@@ -29,6 +31,8 @@ pub use php::frontend::PhpProgramConfig;
 #[cfg(feature = "rust")]
 pub use rust::frontend::RustProgramConfig;
 
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+pub use dialect::{set_dialect_compiler, DialectCompiler};
 pub use ts::run_file as run_typescript_file;
 
 /// Parse TypeScript `source` (a script or a module, as [`run_typescript_file`]

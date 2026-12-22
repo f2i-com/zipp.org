@@ -2,22 +2,17 @@
 // timer: ids, arguments, cancellation, intervals.
 (function (host, nativeSetTimeout) {
   "use strict";
-  const G = globalThis;
-  const defineProperty = Object.defineProperty;
-  const ObjectCreate = Object.create;
-  const ObjectKeys = Object.keys;
-  const getPrototypeOf = Object.getPrototypeOf;
-  const PromiseResolve = Promise.resolve.bind(Promise);
-  const then = Promise.prototype.then;
-  const call = Function.prototype.call.bind(Function.prototype.call);
-  const apply = Function.prototype.call.bind(Function.prototype.apply);
+  const {
+    FunctionPrototypeApply, FunctionPrototypeCall, Map, MapPrototypeDelete, MapPrototypeGet,
+    MapPrototypeSet, PromisePrototypeThen, PromiseResolve, Symbol, TypeError, uncurryThis,
+  } = host.primordials;
+  const then = PromisePrototypeThen;
+  const call = uncurryThis(FunctionPrototypeCall);
+  const apply = uncurryThis(FunctionPrototypeApply);
   const MapCtor = Map;
-  const mapGet = Map.prototype.get;
-  const mapSet = Map.prototype.set;
-  const mapHas = Map.prototype.has;
-  const mapDelete = Map.prototype.delete;
-  const SetCtor = Set;
-  const ArrayIsArray = Array.isArray;
+  const mapGet = MapPrototypeGet;
+  const mapSet = MapPrototypeSet;
+  const mapDelete = MapPrototypeDelete;
   const SymbolToPrimitive = Symbol.toPrimitive;
   // ---- queueMicrotask -----------------------------------------------------
   function queueMicrotask(callback) {

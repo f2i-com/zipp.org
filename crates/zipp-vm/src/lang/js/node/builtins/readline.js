@@ -32,9 +32,14 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 (function (host, builtin) {
   "use strict";
+  const {
+    ArrayIsArray, DateNow, Error, MathFloor, MathMax, NumberIsFinite, NumberIsNaN,
+    ObjectDefineProperty, ObjectGetPrototypeOf, ObjectSetPrototypeOf, Promise, PromiseReject,
+    PromiseResolve, RangeError, String, StringFromCharCode, Symbol, SymbolFor, TypeError,
+  } = host.primordials;
+  const process = () => host.part("process").process;
   const EventEmitter = builtin("events");
-  const ObjectDefineProperty = Object.defineProperty;
-  const kPromisifyCustom = Symbol.for("nodejs.util.promisify.custom");
+  const kPromisifyCustom = SymbolFor("nodejs.util.promisify.custom");
   const lineEnding = /\r?\n|\r(?!\n)|\u2028|\u2029/g;
   const kMinCrlfDelay = 100;
   const kHistorySize = 30;
@@ -102,11 +107,11 @@
         }
         historySize = size;
       }
-      if (Array.isArray(input.history)) history = input.history;
+      if (ArrayIsArray(input.history)) history = input.history;
       if (input.tabSize !== undefined) this.tabSize = input.tabSize;
       if (input.prompt !== undefined) prompt = input.prompt;
       if (input.escapeCodeTimeout !== undefined) {
-        if (!Number.isFinite(input.escapeCodeTimeout)) throw errInvalidArgValue("input.escapeCodeTimeout", input.escapeCodeTimeout);
+        if (!NumberIsFinite(input.escapeCodeTimeout)) throw errInvalidArgValue("input.escapeCodeTimeout", input.escapeCodeTimeout);
         this.escapeCodeTimeout = input.escapeCodeTimeout;
       }
       crlfDelay = input.crlfDelay;
@@ -120,7 +125,7 @@
     this.line = "";
     this.output = output;
     this.input = input;
-    this.crlfDelay = crlfDelay ? Math.max(kMinCrlfDelay, crlfDelay) : kMinCrlfDelay;
+    this.crlfDelay = crlfDelay ? MathMax(kMinCrlfDelay, crlfDelay) : kMinCrlfDelay;
     this.completer = completer;
     this.setPrompt(prompt);
     this.terminal = !!terminal;
@@ -151,13 +156,13 @@
     });
     if (signal) {
       const onAborted = () => self.close();
-      if (signal.aborted) process.nextTick(onAborted);
+      if (signal.aborted) process().nextTick(onAborted);
       else this.once("close", onAbort(signal, onAborted));
     }
     if (typeof input.resume === "function") input.resume();
   }
-  Object.setPrototypeOf(InterfaceConstructor.prototype, EventEmitter.prototype);
-  Object.setPrototypeOf(InterfaceConstructor, EventEmitter);
+  ObjectSetPrototypeOf(InterfaceConstructor.prototype, EventEmitter.prototype);
+  ObjectSetPrototypeOf(InterfaceConstructor, EventEmitter);
   const proto = InterfaceConstructor.prototype;
   ObjectDefineProperty(proto, "columns", {
     configurable: true,
@@ -218,7 +223,7 @@
   proto.getCursorPos = function () {
     const before = this[kPrompt] + this.line.slice(0, this.terminal ? this.cursor : this.line.length);
     const cols = this.columns;
-    return cols === Infinity ? { rows: 0, cols: before.length } : { rows: Math.floor(before.length / cols), cols: before.length % cols };
+    return cols === Infinity ? { rows: 0, cols: before.length } : { rows: MathFloor(before.length / cols), cols: before.length % cols };
   };
   proto.close = function () {
     if (this.closed) return;
@@ -253,7 +258,7 @@
     if (b === undefined) return;
     let string = this[kDecoder].write(b);
     // A \r that ended the last chunk already ended the line: skip its \n.
-    if (this[kSawReturnAt] && Date.now() - this[kSawReturnAt] <= this.crlfDelay) {
+    if (this[kSawReturnAt] && DateNow() - this[kSawReturnAt] <= this.crlfDelay) {
       if (string.codePointAt(0) === 10) string = string.slice(1);
       this[kSawReturnAt] = 0;
     }
@@ -265,7 +270,7 @@
         lineEnding.lastIndex = 0;
         newPartContainsEnding = lineEnding.exec(string);
       }
-      this[kSawReturnAt] = string.endsWith("\r") ? Date.now() : 0;
+      this[kSawReturnAt] = string.endsWith("\r") ? DateNow() : 0;
       const indexes = [0, newPartContainsEnding.index, lineEnding.lastIndex];
       let nextMatch;
       while ((nextMatch = lineEnding.exec(string)) !== null) indexes.push(nextMatch.index, lineEnding.lastIndex);
@@ -296,7 +301,7 @@
 
   // The lines as an async iterator (events.on(rl, 'line') in Node): queued
   // until asked for, the input paused while over 1024 wait, done at 'close'.
-  const AsyncIteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype);
+  const AsyncIteratorPrototype = ObjectGetPrototypeOf(ObjectGetPrototypeOf(async function* () {}).prototype);
   function lineIterator(rl) {
     const queue = [];
     let head = 0;
@@ -304,7 +309,7 @@
     let error = null;
     let finished = false;
     let paused = false;
-    const iterator = Object.setPrototypeOf({
+    const iterator = ObjectSetPrototypeOf({
       next() {
         if (head < queue.length) {
           const value = queue[head];
@@ -314,10 +319,10 @@
             rl.resume();
             paused = false;
           }
-          return Promise.resolve({ value, done: false });
+          return PromiseResolve({ value, done: false });
         }
         if (error) {
-          const p = Promise.reject(error);
+          const p = PromiseReject(error);
           error = null;
           return p;
         }
@@ -361,7 +366,7 @@
       paused = false;
       const done = { value: undefined, done: true };
       while (waiting.length) waiting.shift().resolve(done);
-      return Promise.resolve(done);
+      return PromiseResolve(done);
     }
     rl.on("line", lineHandler);
     rl.on("error", errorHandler);
@@ -382,8 +387,8 @@
     }
     InterfaceConstructor.call(this, input, output, completer, terminal);
   }
-  Object.setPrototypeOf(Interface.prototype, proto);
-  Object.setPrototypeOf(Interface, InterfaceConstructor);
+  ObjectSetPrototypeOf(Interface.prototype, proto);
+  ObjectSetPrototypeOf(Interface, InterfaceConstructor);
   Interface.prototype.question = function question(query, options, cb) {
     cb = typeof options === "function" ? options : cb;
     if (options === null || typeof options !== "object") options = {};
@@ -400,7 +405,7 @@
   };
   Interface.prototype.question[kPromisifyCustom] = function question(query, options) {
     if (options === null || typeof options !== "object") options = {};
-    if (options.signal?.aborted) return Promise.reject(new AbortError(undefined, { cause: options.signal.reason }));
+    if (options.signal?.aborted) return PromiseReject(new AbortError(undefined, { cause: options.signal.reason }));
     return new Promise((resolve, reject) => {
       let cb = resolve;
       if (options.signal) {
@@ -455,10 +460,10 @@
       callback = y;
       y = undefined;
     }
-    if (Number.isNaN(x)) throw errInvalidArgValue("x", x);
-    if (Number.isNaN(y)) throw errInvalidArgValue("y", y);
+    if (NumberIsNaN(x)) throw errInvalidArgValue("x", x);
+    if (NumberIsNaN(y)) throw errInvalidArgValue("y", y);
     if (stream == null || (typeof x !== "number" && typeof y !== "number")) {
-      if (typeof callback === "function") process.nextTick(callback, null);
+      if (typeof callback === "function") process().nextTick(callback, null);
       return true;
     }
     if (typeof x !== "number") throw nodeError(TypeError, "ERR_INVALID_CURSOR_POS", "Cannot set cursor row without setting its column");
@@ -475,7 +480,7 @@
   function moveCursor(stream, dx, dy, callback) {
     validateCallback(callback);
     if (stream == null || !(dx || dy)) {
-      if (typeof callback === "function") process.nextTick(callback, null);
+      if (typeof callback === "function") process().nextTick(callback, null);
       return true;
     }
     return stream.write(moveCursorData(dx, dy), callback);
@@ -483,7 +488,7 @@
   function clearLine(stream, dir, callback) {
     validateCallback(callback);
     if (stream === null || stream === undefined) {
-      if (typeof callback === "function") process.nextTick(callback, null);
+      if (typeof callback === "function") process().nextTick(callback, null);
       return true;
     }
     return stream.write(dir < 0 ? kClearToLineBeginning : dir > 0 ? kClearToLineEnd : kClearLine, callback);
@@ -491,7 +496,7 @@
   function clearScreenDown(stream, callback) {
     validateCallback(callback);
     if (stream === null || stream === undefined) {
-      if (typeof callback === "function") process.nextTick(callback, null);
+      if (typeof callback === "function") process().nextTick(callback, null);
       return true;
     }
     return stream.write(kClearScreenDown, callback);
@@ -509,7 +514,7 @@
       if (options?.autoCommit != null) this.#autoCommit = !!options.autoCommit;
     }
     #queue(data) {
-      if (this.#autoCommit) process.nextTick(() => this.#stream.write(data));
+      if (this.#autoCommit) process().nextTick(() => this.#stream.write(data));
       else this.#todo.push(data);
       return this;
     }
@@ -553,7 +558,7 @@
     else if (ch === "\x1b") key.name = "escape";
     else if (ch === " ") key.name = "space";
     else if (ch < " ") {
-      key.name = String.fromCharCode(ch.charCodeAt(0) + 96);
+      key.name = StringFromCharCode(ch.charCodeAt(0) + 96);
       key.ctrl = true;
     } else if (/^[0-9a-z]$/.test(ch)) {
       key.name = ch;

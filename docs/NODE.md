@@ -52,6 +52,12 @@ tick as an uncaught exception while the other listeners still run.
 cleared timer and one that was `unref()`'d (a pending `AbortSignal.timeout`
 among them) do not keep the process running.
 
+The Node layer uses the built-ins as they were before the program started,
+as Node's own code does: a program that replaces `Array.from`, `Map` or
+`TextDecoder` does not change `Buffer`, `URL` or the core modules. Methods of
+the built-in prototypes (`Array.prototype.push`) are still read where they
+are used.
+
 ## Packages
 
 A bare specifier (`zod`, `@scope/pkg/sub`) resolves as Node resolves it:
@@ -65,15 +71,25 @@ using this same resolution algorithm, and `process.exitCode` propagates through
 normal script, module, and TypeScript completion.
 
 A file's format is Node's: `.mjs` and `.cjs` by name, `.js` by its
-package's `"type"`, and with no `"type"`, by whether its source has
-`import`/`export` statements. TypeScript files are modules.
+package's `"type"`, and with no `"type"`, by its text: a script if it parses
+as one, else a module. The file on the command line goes by the same rule as
+the files it loads. `.mts`, `.cts` and `.ts` follow `.mjs`, `.cjs` and
+`.js`; imports and exports of types alone do not make a `.ts` file a module.
 
 ## CommonJS
+
+The script on the command line has `require`, `module`, `exports`,
+`__filename` and `__dirname`, but runs as a script and not inside the wrapper
+function: its top-level `this` is `globalThis`, and what it declares with
+`var` or `function` is a property of it. Files it loads do not see its
+declarations in place of a global of the same name (`const Promise = ...`,
+`var process = require("process")`), but do see its other names.
 
 `require` loads a file inside Node's wrapper function, caches it by its
 real path, and runs it once, so a cycle sees the other module's `exports` as
 far as it had got. `require` of JSON parses it; `require` of an ES module
-returns its namespace; `require.resolve`, `require.cache` and `require.main`
+returns its namespace, or what it exports as `"module.exports"`;
+`require.resolve`, `require.cache` and `require.main`
 are there. An ES module importing a CommonJS module gets `module.exports`
 as its default import (as Node, whatever `__esModule` says) and its
 properties as named imports. Node finds those names by reading the source;

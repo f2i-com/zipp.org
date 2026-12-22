@@ -1,7 +1,8 @@
 // node:os — what a program asks of its machine, from the environment.
 (function (host) {
   "use strict";
-  const env = () => (globalThis.process ? process.env : {});
+  const process = () => host.part("process").process;
+  const env = () => process().env;
   const win = host.platform === "win32";
   return {
     EOL: win ? "\r\n" : "\n",
@@ -24,7 +25,7 @@
     availableParallelism: () => 1,
     totalmem: () => 0,
     freemem: () => 0,
-    uptime: () => (globalThis.process ? process.uptime() : 0),
+    uptime: () => process().uptime(),
     loadavg: () => [0, 0, 0],
     networkInterfaces: () => ({}),
     userInfo: () => ({ username: env().USERNAME || env().USER || "", uid: -1, gid: -1, shell: env().SHELL || null, homedir: env().USERPROFILE || env().HOME || "" }),

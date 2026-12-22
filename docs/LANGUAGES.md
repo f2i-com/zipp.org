@@ -155,9 +155,15 @@ TypeScript is the one language that needs nothing past the parser. It is a
 dialect of JavaScript's grammar: the JavaScript parser reads a `.ts`, `.mts`
 or `.cts` file with `ParseOptions::typescript` on and calls into `lang/ts`
 at each place the grammars part, and the tree that comes out is the one the
-same program written in JavaScript gives. There is no transpile step and no
-JavaScript text; the compiler, the VM and the JIT run it as they run
-JavaScript.
+same program written in JavaScript gives.
+
+The engine's own front end (`static-typescript`, the TypeScript WebAssembly
+module) compiles that tree as it is. The plugin prints it as JavaScript
+(`emit_js.rs`) with an inline source map, and the engine compiles the text:
+the command registers the plugin as the compiler of `.ts`, `.mts`, `.cts`,
+`.tsx` and `.jsx` files, so an entry file, a module's import and a
+`require` all go through it, and stack traces and syntax errors name lines
+and columns of the source.
 
 - **Types are read and dropped** (`types.rs`): a recursive descent over
   tsc's type grammar that checks what it reads and builds nothing.

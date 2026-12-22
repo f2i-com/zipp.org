@@ -1,6 +1,7 @@
 // node:assert — assertions, deep equality as util's.
 (function (host, builtin) {
   "use strict";
+  const { Error, ObjectAssign, ObjectIs, ObjectKeys, RegExp, String } = host.primordials;
   const util = builtin("util");
   class AssertionError extends Error {
     constructor(options) {
@@ -36,7 +37,7 @@
     }
     if (expected instanceof RegExp) return expected.test(String(err));
     if (typeof expected === "object") {
-      return Object.keys(expected).every((k) => (expected[k] instanceof RegExp && typeof err[k] === "string"
+      return ObjectKeys(expected).every((k) => (expected[k] instanceof RegExp && typeof err[k] === "string"
         ? expected[k].test(err[k])
         : util.isDeepStrictEqual(err[k], expected[k])));
     }
@@ -44,8 +45,8 @@
   }
   function make(strict) {
     const assert = (...args) => ok(...args);
-    const eq = strict ? (a, b) => Object.is(a, b) : (a, b) => a == b || (a !== a && b !== b);
-    Object.assign(assert, {
+    const eq = strict ? (a, b) => ObjectIs(a, b) : (a, b) => a == b || (a !== a && b !== b);
+    ObjectAssign(assert, {
       ok,
       fail(message = "Failed") {
         if (message instanceof Error) throw message;
@@ -58,12 +59,12 @@
         if (eq(a, b)) fail(a, b, m, strict ? "notStrictEqual" : "!=");
       },
       strictEqual(a, b, m) {
-        if (!Object.is(a, b)) {
+        if (!ObjectIs(a, b)) {
           fail(a, b, m, "strictEqual", "Expected values to be strictly equal:\n\n" + util.inspect(a) + " !== " + util.inspect(b) + "\n");
         }
       },
       notStrictEqual(a, b, m) {
-        if (Object.is(a, b)) fail(a, b, m, "notStrictEqual", 'Expected "actual" to be strictly unequal to: ' + util.inspect(b));
+        if (ObjectIs(a, b)) fail(a, b, m, "notStrictEqual", 'Expected "actual" to be strictly unequal to: ' + util.inspect(b));
       },
       deepEqual(a, b, m) {
         if (!util._deepEqual(a, b, strict)) {

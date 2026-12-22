@@ -2,6 +2,7 @@
 // running platform's.
 (function (host) {
   "use strict";
+  const { Error, TypeError } = host.primordials;
   const isSep = (c) => c === 47 || c === 92;
   const isPosixSep = (c) => c === 47;
   const isLetter = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);

@@ -18,6 +18,20 @@ fn decompress_part(name: &str) -> Option<String> {
     String::from_utf8(raw).ok()
 }
 
+/// The paths of the built-ins the parts use, in the template literal.
+const PRIMORDIALS: &str = include_str!("primordials.js");
+
+/// The globals bootstrap.js defines, apart from CommonJS's own five.
+const NODE_GLOBALS: [&str; 21] = [
+    "AbortController", "AbortSignal", "Buffer", "CustomEvent", "DOMException", "Event", "EventTarget",
+    "URL", "URLSearchParams", "atob", "btoa", "clearImmediate", "clearInterval", "clearTimeout",
+    "global", "process", "queueMicrotask", "setImmediate", "setInterval", "setTimeout",
+    "structuredClone",
+];
+
+/// What a CommonJS file has as parameters.
+pub(crate) const CJS_BINDINGS: [&str; 5] = ["exports", "require", "module", "__filename", "__dirname"];
+
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LIVE: AtomicBool = AtomicBool::new(false);
 static ARGV: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -66,7 +80,7 @@ impl<'p> Vm<'p> {
         // file before it runs, as each entry pins it before native code can
         // hold a window pointer (`reserve_jit_regs`; the entry's own call is
         // then a no-op).
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(jit_native)]
         self.reserve_jit_regs();
         if LIVE.load(Ordering::Relaxed) && self.console_sink.is_none() {
             self.console_sink = Some(Box::new(|stream, line| {
@@ -80,43 +94,125 @@ impl<'p> Vm<'p> {
         }
         let bootstrap = decompress_part("bootstrap")
             .ok_or_else(|| Thrown("Error: failed to decompress Node bootstrap".into()))?;
-        let install = self.eval_cjs_module(&bootstrap)?;
-        let host = self.node_host_object();
+        let install = self.eval_cjs_module(&bootstrap, None)?;
+        let host = self.node_host_object()?;
         self.node_host = host;
-        self.call_value(install, Value::UNDEFINED, &[host, Value::bool(script)])?;
+        let mut args = vec![host, Value::bool(script)];
+        if script {
+            self.node_outer = CJS_BINDINGS.iter().map(|&name| (name.into(), None)).collect();
+            if let Some((vars, lexicals)) = self.node_names_of_main() {
+                args.extend([self.alloc_str(vars), self.alloc_str(lexicals)]);
+            }
+        }
+        self.call_value(install, Value::UNDEFINED, &args)?;
         Ok(())
+    }
+
+    /// The names of globals that the main script declares for itself, with
+    /// `var` or `function` and otherwise, or `None`. They are the script's
+    /// alone in Node, where it is a module; here a script's declarations are
+    /// the realm's, and the files it loads would get the script's `process`
+    /// or `Promise` by those names. They get the global (`node_outer_slots`).
+    fn node_names_of_main(&mut self) -> Option<(String, String)> {
+        let p = self.program;
+        let declared = p.hoisted_globals.iter().chain(&p.decl_globals).map(|s| (s, false));
+        let mut names = [String::new(), String::new()];
+        let mut seen = rustc_hash::FxHashSet::default();
+        for (&slot, lexical) in declared.chain(p.lexical_globals.iter().map(|s| (s, true))) {
+            let Some(name) = p.global_names.get(slot as usize) else { continue };
+            // No global's name is shorter, and most of a minified program's are.
+            if name.len() < 3 {
+                continue;
+            }
+            let own = CJS_BINDINGS.contains(&name.as_str());
+            if !own && !NODE_GLOBALS.contains(&name.as_str()) && !self.builtin_globals.contains_key(name)
+                || matches!(name.as_str(), "NaN" | "Infinity" | "undefined")
+                || !seen.insert(slot)
+            {
+                continue;
+            }
+            if !names[lexical as usize].is_empty() {
+                names[lexical as usize].push(' ');
+            }
+            names[lexical as usize].push_str(name);
+            if !own {
+                self.node_outer.push((name.as_str().into(), None));
+            }
+        }
+        let [vars, lexicals] = names;
+        (!seen.is_empty()).then_some((vars, lexicals))
+    }
+
+    /// Before a file the program loads is linked, an ES module or not: slots
+    /// for the globals among `names`, those it uses, that the main script has
+    /// its own of (`node_names_of_main`). `node_outer_slot` then gives them.
+    /// The main script's `require` and the rest are not defined in a module.
+    pub(crate) fn node_outer_slots(&mut self, names: &[String], module: bool) -> Result<(), Thrown> {
+        for i in 0..self.node_outer.len() {
+            let (name, slot) = &self.node_outer[i];
+            let own = CJS_BINDINGS.contains(&&**name);
+            if slot.is_some() || own && !module || !names.iter().any(|n| **n == **name) {
+                continue;
+            }
+            let name = name.to_string();
+            let mut value = if own || NODE_GLOBALS.contains(&name.as_str()) {
+                let outer = self.get_prop(self.node_host, "outer")?;
+                let arg = self.alloc_str(name.clone());
+                self.call_value(outer, Value::UNDEFINED, &[arg])?
+            } else {
+                self.builtin_globals.get(&name).map_or(Value::UNDEFINED, |&b| Value::heap(b))
+            };
+            if own {
+                if !self.truthy(value) {
+                    continue;
+                }
+                value = Value::UNINITIALIZED;
+            }
+            // Making the value may have loaded a file and come here itself.
+            if self.node_outer[i].1.is_none() {
+                let slot = self.alloc_global_pool_slot(value, "a loaded file's globals")?;
+                self.node_outer[i].1 = Some(slot);
+                if own {
+                    self.pool_slot_names.insert(slot, crate::vm::PoolSlotName::Realm(name.into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The slot of the global `name` for a file the program loads, when the
+    /// main script has a `name` of its own.
+    pub(crate) fn node_outer_slot(&self, name: &str) -> Option<u32> {
+        self.node_outer.iter().find(|(n, _)| **n == *name).and_then(|(_, slot)| *slot)
     }
 
     /// A module the loader reached that is not an ES module of a file: a
     /// builtin (`node:fs`), or a CommonJS file, evaluated now. Its namespace
     /// has `default` and `module.exports`, both its `module.exports`, and the
     /// names of its own enumerable properties then (Node finds them by
-    /// reading the source; these are a superset). When the file is an ES
-    /// module whose format had to be sniffed from its source text, returns
-    /// `(None, Some(src))` so the caller does not read the file a second time.
-    pub(crate) fn node_import_special_or_source(
-        &mut self,
-        path: &std::path::Path,
-        keep_source: bool,
-    ) -> Result<(Option<Value>, Option<String>), Thrown> {
+    /// reading the source; these are a superset). `None` for an ES module.
+    pub(crate) fn node_import_special(&mut self, path: &std::path::Path) -> Result<Option<Value>, Thrown> {
         let Some(text) = path.to_str() else {
-            return Ok((None, None));
+            return Ok(None);
         };
         let exports = if let Some(name) = text.strip_prefix("node:") {
             let f = self.node_cjs_fn("builtin")?;
             let name = self.alloc_str(name.to_string());
             self.call_value(f, Value::UNDEFINED, &[name])?
         } else {
-            let (fmt, src) = node_format_with_source(path);
-            if fmt != "commonjs" {
-                return Ok((None, if keep_source { src } else { None }));
+            if self.known_module(path) || self.node_format(path)? != "commonjs" {
+                return Ok(None);
             }
-            if let Some(s) = src {
-                self.node_last_format_source = Some((path.to_path_buf(), s));
-            }
+            // By the name `require` has for the file: one module either way.
             let f = self.node_cjs_fn("importCjs")?;
-            let name = self.alloc_str(text.to_string());
-            self.call_value(f, Value::UNDEFINED, &[name])?
+            let name = crate::vm::strip_verbatim(path);
+            let name = self.alloc_str(name.to_string_lossy().into_owned());
+            let exports = self.call_value(f, Value::UNDEFINED, &[name])?;
+            // It turned out to be an ES module (`NODE_HOST_COMPILE_CJS`).
+            if let Some(&ns) = self.module_cache.get(path) {
+                return Ok(Some(ns));
+            }
+            exports
         };
         let keys_fn = self.node_cjs_fn("exportNames")?;
         let keys = self.call_value(keys_fn, Value::UNDEFINED, &[exports])?;
@@ -145,14 +241,73 @@ impl<'p> Vm<'p> {
         self.populate_module_namespace(ns, &entries);
         let ns = Value::heap(ns);
         self.module_cache.insert(path.to_path_buf(), ns);
-        Ok((Some(ns), None))
+        Ok(Some(ns))
+    }
+
+    /// The format of the file at `path`, as Node decides it: what
+    /// [`crate::entry::declared_format`] says, else (its syntax detection)
+    /// whether the text is an ES module's. That text is kept for the load
+    /// that follows.
+    fn node_format(&mut self, path: &std::path::Path) -> Result<&'static str, Thrown> {
+        use crate::entry::{self, Format};
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+            return Ok("json");
+        }
+        let name = |format| match format {
+            Format::Module => "module",
+            Format::Script => "commonjs",
+        };
+        if crate::lang::ts::is_dialect_path(path) {
+            // The core's own TypeScript runs as modules.
+            if !crate::lang::dialect::wanted(path) {
+                return Ok("module");
+            }
+            let read = self.module_text(path)?;
+            let format = entry::declared_format(path, read.text.module);
+            self.keep_module_text(path, read);
+            return Ok(format.map_or("module", name));
+        }
+        if let Some(format) = entry::declared_format(path, None) {
+            return Ok(name(format));
+        }
+        let Ok(mut read) = self.module_text(path) else {
+            // The load reports what is wrong with the file.
+            return Ok("commonjs");
+        };
+        let code = &read.text.code;
+        let mut format = Format::Script;
+        if crate::lang::ts::looks_like_module(code) {
+            // The words may be in a comment or a string.
+            match crate::front::parse_module(code) {
+                Ok(ast) if entry::has_module_syntax(&ast) || crate::front::parse_script(code).is_err() => {
+                    format = Format::Module;
+                    read.module = Some(ast);
+                }
+                Err(_) if crate::front::parse_script(code).is_err() => format = Format::Module,
+                _ => {}
+            }
+        }
+        self.keep_module_text(path, read);
+        Ok(name(format))
+    }
+
+    /// The text of the CommonJS file at `path`; bytes that are not UTF-8 are
+    /// replaced, as Node reads them.
+    fn cjs_text(&mut self, path: &std::path::Path) -> Result<crate::vm::ModuleText, Thrown> {
+        if crate::lang::dialect::wanted(path) || self.module_texts.contains_key(&crate::vm::strip_verbatim(path)) {
+            return self.module_text(path);
+        }
+        let bytes = std::fs::read(path).map_err(|e| io_error(&e, "open", &path.to_string_lossy()))?;
+        let code = String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        Ok(crate::vm::ModuleText { text: crate::lang::dialect::JsText::plain(code), module: None })
     }
 
     /// A function of the CommonJS loader part (`cjs.js`), loaded once.
     fn node_cjs_fn(&mut self, name: &str) -> Result<Value, Thrown> {
         if !self.node_cjs.is_heap() {
             let src = decompress_part("cjs").unwrap_or_default();
-            let make = self.eval_cjs_module(&src)?;
+            let make = self.eval_cjs_module(&src, None)?;
             let host = self.node_host;
             self.node_cjs = self.call_value(make, Value::UNDEFINED, &[host])?;
         }
@@ -290,14 +445,14 @@ impl<'p> Vm<'p> {
             }
             "realpath" => {
                 let real = std::fs::canonicalize(p).map_err(|e| io_error(&e, "realpath", &path))?;
-                self.alloc_str(strip_verbatim(&real))
+                self.alloc_str(crate::vm::strip_verbatim(&real).to_string_lossy().into_owned())
             }
             _ => return Err(Thrown(format!("Error: unsupported file operation {op}"))),
         })
     }
 
     /// The host functions the bootstrap is handed.
-    fn node_host_object(&mut self) -> Value {
+    fn node_host_object(&mut self) -> Result<Value, Thrown> {
         let mut m = ObjMap::new();
         let attr = PropAttr::data();
         for (name, id) in [
@@ -324,6 +479,10 @@ impl<'p> Vm<'p> {
             ("timer", NODE_HOST_TIMER),
             ("cloneFast", NODE_HOST_CLONE_FAST),
             ("cloneOp", NODE_HOST_CLONE_OP),
+            ("bytes", NODE_HOST_BYTES),
+            ("text", NODE_HOST_TEXT),
+            ("atob", NODE_HOST_ATOB),
+            ("btoa", NODE_HOST_BTOA),
         ] {
             let f = Value::heap(self.heap.alloc(HeapObj::Native(id)));
             m.define(name, f, attr);
@@ -355,7 +514,33 @@ impl<'p> Vm<'p> {
         m.define("execPath", exe, attr);
         let version = self.alloc_str(env!("CARGO_PKG_VERSION").to_string());
         m.define("zippVersion", version, attr);
-        self.alloc_object_current_realm(m)
+        let primordials = self.node_primordials()?;
+        m.define("primordials", primordials, attr);
+        Ok(self.alloc_object_current_realm(m))
+    }
+
+    /// The object of the built-ins that primordials.js lists, as the program
+    /// has not touched them yet.
+    fn node_primordials(&mut self) -> Result<Value, Thrown> {
+        let mut m = ObjMap::new();
+        let mut name = String::new();
+        for path in PRIMORDIALS.split('`').nth(1).unwrap_or_default().split_ascii_whitespace() {
+            let mut keys = path.split('.');
+            let root = keys.next().unwrap_or_default();
+            let mut value = match self.builtin_globals.get(root) {
+                Some(&b) => Value::heap(b),
+                None => self.get_prop(Value::heap(self.global_this), root)?,
+            };
+            name.clear();
+            name.push_str(root);
+            for key in keys {
+                value = self.get_prop(value, key)?;
+                name.push(key.as_bytes()[0].to_ascii_uppercase() as char);
+                name.push_str(&key[1..]);
+            }
+            m.define(&name, value, PropAttr::data());
+        }
+        Ok(self.alloc_object_current_realm(m))
     }
 
     /// The host functions' bodies.
@@ -463,7 +648,7 @@ impl<'p> Vm<'p> {
                         "Error: no such part of Node's globals: {name}"
                     )));
                 };
-                self.eval_cjs_module(&src)?
+                self.eval_cjs_module(&src, None)?
             }
             NODE_HOST_CJS => {
                 // The CommonJS loader: one for the main script's `require`
@@ -506,15 +691,6 @@ impl<'p> Vm<'p> {
             NODE_HOST_READ_FILE => {
                 let path = self.to_js_string(arg(0))?;
                 if self.truthy(arg(1)) {
-                    let p = std::path::Path::new(&path);
-                    if self
-                        .node_last_format_source
-                        .as_ref()
-                        .is_some_and(|(cached, _)| cached == p)
-                    {
-                        let (_, text) = self.node_last_format_source.take().unwrap();
-                        return Ok(self.alloc_str(text));
-                    }
                     let bytes = std::fs::read(&path).map_err(|e| io_error(&e, "open", &path))?;
                     let text = String::from_utf8(bytes)
                         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
@@ -540,45 +716,48 @@ impl<'p> Vm<'p> {
                     })
                 };
                 match found.map(|p| self.canonicalize_cached_node_file(p)) {
-                    Some(p) => self.alloc_str(strip_verbatim(&p)),
+                    Some(p) => {
+                        let p = crate::vm::strip_verbatim(&p);
+                        self.alloc_str(p.to_string_lossy().into_owned())
+                    }
                     None => Value::NULL,
                 }
             }
             NODE_HOST_COMPILE_CJS => {
-                // A CommonJS file's source, inside Node's wrapper function.
-                // When arg(0) is null, read directly from `node_last_format_source`
-                // or disk in Rust without a JS-string round trip.
-                let src = if arg(0).is_null() {
-                    let file = self.to_js_string(arg(1))?;
-                    let fp = std::path::Path::new(&file);
-                    if self
-                        .node_last_format_source
-                        .as_ref()
-                        .is_some_and(|(cached, _)| cached == fp)
-                    {
-                        self.node_last_format_source.take().unwrap().1
-                    } else {
-                        let bytes =
-                            std::fs::read(&file).map_err(|e| io_error(&e, "open", &file))?;
-                        String::from_utf8(bytes)
-                            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-                    }
+                // A CommonJS file's text, inside Node's wrapper function. Null
+                // when the file is an ES module after all: no package.json
+                // says it is CommonJS, and it is a module's grammar alone
+                // that reads it (Node's syntax detection).
+                let file = self.to_js_string(arg(1))?;
+                let path = std::path::Path::new(&file);
+                let mut read = if arg(0).is_null() {
+                    self.cjs_text(path)?
                 } else {
-                    self.to_js_string(arg(0))?
+                    let code = self.to_js_string(arg(0))?;
+                    crate::vm::ModuleText { text: crate::lang::dialect::JsText::plain(code), module: None }
                 };
-                let body = match src.strip_prefix("#!") {
-                    Some(rest) => format!("//{rest}"),
-                    None => src,
-                };
-                let body = body.strip_prefix('\u{feff}').unwrap_or(&body);
-                let wrapped = format!(
-                    "(function (exports, require, module, __filename, __dirname) {{{body}\n}})"
-                );
-                // A syntax error names the file it is in.
-                match self.eval_cjs_module(&wrapped) {
+                const OPEN: &str = "(function (exports, require, module, __filename, __dirname) {";
+                let code = &read.text.code;
+                let code = code.strip_prefix('\u{feff}').unwrap_or(code);
+                let mut wrapped = String::with_capacity(OPEN.len() + code.len() + 3);
+                wrapped.push_str(OPEN);
+                match code.strip_prefix("#!") {
+                    Some(rest) => wrapped.extend(["//", rest]),
+                    None => wrapped.push_str(code),
+                }
+                let origin = crate::compile::SourceOrigin::wrapped(OPEN.len()..wrapped.len(), read.text.map.clone());
+                wrapped.push_str("\n})");
+                match self.eval_cjs_module(&wrapped, Some(origin)) {
                     Ok(f) => f,
                     Err(Thrown(msg)) if msg.starts_with("SyntaxError") => {
-                        let file = self.to_js_string(arg(1))?;
+                        if crate::entry::declared_format(path, read.text.module).is_none() {
+                            if let Ok(ast) = crate::front::parse_module(&read.text.code) {
+                                read.module = Some(ast);
+                                self.keep_module_text(path, read);
+                                return Ok(Value::NULL);
+                            }
+                        }
+                        // A syntax error names the file it is in.
                         return Err(Thrown(format!("{msg} (in {file})")));
                     }
                     Err(t) => return Err(t),
@@ -591,21 +770,8 @@ impl<'p> Vm<'p> {
             }
             NODE_HOST_FORMAT => {
                 let path = self.to_js_string(arg(0))?;
-                let p = std::path::Path::new(&path);
-                if self
-                    .node_last_format_source
-                    .as_ref()
-                    .is_some_and(|(cached, _)| cached == p)
-                {
-                    return Ok(self.alloc_str("commonjs".to_string()));
-                }
-                let (f, src) = node_format_with_source(p);
-                if f == "commonjs" {
-                    if let Some(s) = src {
-                        self.node_last_format_source = Some((p.to_path_buf(), s));
-                    }
-                }
-                self.alloc_str(f.to_string())
+                let format = self.node_format(std::path::Path::new(&path))?;
+                self.alloc_str(format.to_string())
             }
             NODE_HOST_FS => self.node_fs(args)?,
             NODE_HOST_INSPECT => {
@@ -614,6 +780,10 @@ impl<'p> Vm<'p> {
                 let line = self.inspect_line(1, |_| v);
                 self.alloc_str(line)
             }
+            NODE_HOST_BYTES => self.node_encode(arg(0), arg(1))?,
+            NODE_HOST_TEXT => self.node_decode(arg(0), arg(1), arg(2), arg(3))?,
+            NODE_HOST_ATOB => self.node_atob(arg(0))?,
+            NODE_HOST_BTOA => self.node_btoa(arg(0))?,
             NODE_HOST_CLONE_FAST => {
                 // Fast native Rust path for `structuredClone(value)` over plain
                 // objects, dense arrays, dates, and primitives (including cycles).
@@ -1016,46 +1186,6 @@ impl<'p> Vm<'p> {
     }
 }
 
-/// `\\?\C:\x` (what `canonicalize` gives on Windows) as `C:\x`.
-fn strip_verbatim(p: &std::path::Path) -> String {
-    let s = p.to_string_lossy();
-    match s.strip_prefix(r"\\?\") {
-        Some(rest) if !rest.starts_with("UNC\\") => rest.to_string(),
-        _ => s.into_owned(),
-    }
-}
-
-/// A file's module format, as Node decides it: `.cjs` and `.mjs` by their
-/// names, `.json`, TypeScript as a module, and a `.js` by its package's
-/// `"type"`; with none, by whether its source has `import`/`export`
-/// statements (Node's syntax detection). Returns the source text when the
-/// file had to be read for syntax detection so the caller avoids a second read.
-fn node_format_with_source(path: &std::path::Path) -> (&'static str, Option<String>) {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "cjs" => ("commonjs", None),
-        "mjs" | "ts" | "mts" | "cts" | "tsx" | "jsx" => ("module", None),
-        "json" => ("json", None),
-        _ => {
-            let dir = path.parent().unwrap_or(std::path::Path::new("."));
-            let declared = packages::nearest_package(dir).and_then(|(_, p)| p.module_type.clone());
-            match declared.as_deref() {
-                Some("module") => ("module", None),
-                Some(_) => ("commonjs", None),
-                None => match std::fs::read_to_string(path) {
-                    Ok(src) if crate::lang::ts::looks_like_module(&src) => ("module", Some(src)),
-                    Ok(src) => ("commonjs", Some(src)),
-                    Err(_) => ("commonjs", None),
-                },
-            }
-        }
-    }
-}
-
 /// An I/O error as Node words it (`ENOENT: no such file or directory, open
 /// 'x'`), its code first for the JavaScript side to read.
 fn io_error(e: &std::io::Error, syscall: &str, path: &str) -> Thrown {
@@ -1076,4 +1206,40 @@ fn io_error(e: &std::io::Error, syscall: &str, path: &str) -> Thrown {
 fn node_epoch() -> crate::vm::clock::Instant {
     static EPOCH: std::sync::OnceLock<crate::vm::clock::Instant> = std::sync::OnceLock::new();
     *EPOCH.get_or_init(crate::vm::clock::Instant::now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the parts take from `host.primordials` is there: a name missing
+    /// from primordials.js would be `undefined` in the part that asks for it.
+    #[test]
+    fn every_primordial_a_part_uses_is_listed() {
+        let list = PRIMORDIALS.split('`').nth(1).unwrap();
+        let mut names: Vec<String> = ["uncurryThis", "PromiseReject", "PromiseResolve"].map(String::from).into();
+        for path in list.split_ascii_whitespace() {
+            let mut keys = path.split('.');
+            let mut name = keys.next().unwrap().to_string();
+            keys.for_each(|k| name.extend([&k[..1].to_ascii_uppercase(), &k[1..]]));
+            names.push(name);
+        }
+        let mut used = 0;
+        for (part, _) in COMPRESSED_PARTS {
+            let text = decompress_part(part).unwrap();
+            let Some((head, _)) = text.split_once("} = host.primordials") else { continue };
+            let taken = &head[head.rfind('{').unwrap() + 1..];
+            // `Array: ArrayCtor` takes `Array`.
+            let named = |n: &str| n.split(':').next().unwrap().trim().to_string();
+            for name in taken.split(',').map(named).filter(|n| !n.is_empty()) {
+                assert!(names.contains(&name), "{part} takes {name}");
+                used += 1;
+            }
+        }
+        assert!(used > 200, "{used}");
+        // And each is a value the program could have replaced.
+        let paths: Vec<&str> = list.split_ascii_whitespace().collect();
+        let out = crate::run(&format!("console.log([{}].indexOf(undefined))", paths.join(", "))).unwrap();
+        assert_eq!((out.error, out.output), (None, vec!["-1".to_string()]));
+    }
 }

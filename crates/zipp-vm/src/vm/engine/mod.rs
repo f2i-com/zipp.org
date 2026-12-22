@@ -104,7 +104,7 @@ impl<'p> Vm<'p> {
 }
 pub(crate) use boot::large_programs_run_jit;
 #[cfg(not(feature = "wasm-no-fs-loader"))]
-pub(crate) use modules::file_url;
+pub(crate) use modules::{file_url, strip_verbatim, ModuleText};
 // Python's native-tier entry points (see `lang/python/jit/`).
 #[cfg(feature = "python")]
 #[path = "../../lang/python/jit/py_jit.rs"]

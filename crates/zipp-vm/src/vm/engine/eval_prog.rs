@@ -136,6 +136,10 @@ impl<'p> Vm<'p> {
         let cache_entry = self.eval_cache_entry.take().filter(|_| !module);
         let func_count = eval_prog.functions.len() as u32;
         let cjs_module = std::mem::take(&mut self.eval_cjs_module);
+        #[cfg(feature = "node")]
+        if (module || cjs_module) && !self.node_outer.is_empty() {
+            self.node_outer_slots(&eval_prog.global_names, module)?;
+        }
         // Runtime base ids: eval functions and classes are appended past the
         // compile-time tables (parallel to global slots).
         let base_func = (self.main_func_count + self.eval_funcs.len()) as u32;
@@ -179,6 +183,13 @@ impl<'p> Vm<'p> {
                 // classes or imports.
                 gmap.push(slot);
             } else {
+                #[cfg(feature = "node")]
+                if module || cjs_module {
+                    if let Some(slot) = self.node_outer_slot(name) {
+                        gmap.push(slot);
+                        continue;
+                    }
+                }
                 gmap.push(self.eval_global_slot(name)?);
             }
         }
@@ -970,10 +981,15 @@ impl<'p> Vm<'p> {
     /// semantics to [`Vm::eval_script`], but registers its installed functions in
     /// `module_func_ranges` so Tier O/C inlining, constant caches, and leaf/method
     /// guards treat CommonJS modules as first-class immutable module code.
+    /// `origin` says where a file's text is in `code`, its wrapper function.
     #[cfg(feature = "node")]
-    pub(crate) fn eval_cjs_module(&mut self, code: &str) -> Result<Value, Thrown> {
+    pub(crate) fn eval_cjs_module(
+        &mut self,
+        code: &str,
+        origin: Option<crate::compile::SourceOrigin>,
+    ) -> Result<Value, Thrown> {
         self.eval_cjs_module = true;
-        let res = self.eval_script_with(code, true);
+        let res = self.eval_script_from(code, true, origin);
         self.eval_cjs_module = false;
         res
     }
@@ -982,6 +998,15 @@ impl<'p> Vm<'p> {
     /// tracks its completion value (a harness prelude has no use for one) or
     /// completes with `undefined`.
     pub(crate) fn eval_script_with(&mut self, code: &str, completion: bool) -> Result<Value, Thrown> {
+        self.eval_script_from(code, completion, None)
+    }
+
+    fn eval_script_from(
+        &mut self,
+        code: &str,
+        completion: bool,
+        origin: Option<crate::compile::SourceOrigin>,
+    ) -> Result<Value, Thrown> {
         self.require_external_code_enabled()?;
         // SCRIPT goal: module mode would make the whole program strict and
         // silently disable Annex B.3.3 hoisting, sloppy semantics, and HTML
@@ -989,7 +1014,7 @@ impl<'p> Vm<'p> {
         let ast = crate::front::parse_script(code).map_err(Thrown)?;
         // Within what this VM has left for object-literal plans, so the
         // script's literals are made in one step (`PlanBudget`).
-        let prog = crate::compile::compile_installed_script(&ast, code, completion, self.static_key_plan_budget())
+        let prog = crate::compile::compile_installed_script(&ast, code, completion, origin, self.static_key_plan_budget())
             .map_err(Thrown::from_compile_error)?;
         drop(ast);
         // Dev aid (same flag as the main-program dump in lib.rs).
@@ -1123,7 +1148,7 @@ mod static_key_plan_budget_tests {
     /// `source` as a script a VM with `budget` left would install.
     fn installed(source: &str, budget: crate::bytecode::PlanBudget) -> crate::bytecode::Program {
         let ast = crate::front::parse_script(source).expect("source parses");
-        crate::compile::compile_installed_script(&ast, source, false, budget).expect("source compiles")
+        crate::compile::compile_installed_script(&ast, source, false, None, budget).expect("source compiles")
     }
 
     /// The one-step literals of `program`, as (plan length, key count) pairs.

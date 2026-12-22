@@ -3,9 +3,9 @@
 //! ZERO VM duplication: parses TypeScript/TSX/JSX with ZIPP's full TS grammar
 //! (type stripping, `enum`, `const enum`, `namespace`, constructor parameter
 //! properties, `tsconfig.json`, `experimentalDecorators`, `emitDecoratorMetadata`,
-//! automatic & classic React JSX), emits clean ES2025 JS, compiles to ZIPP
-//! register bytecode (`ZBC`) via `ZippHostVtable`, and runs natively on core
-//! `zipp.exe`'s VM + x86-64 JIT!
+//! automatic & classic React JSX) and emits JavaScript with a source map
+//! (`compile_to_js`). The host runs that as it runs a `.js` file, and its
+//! module loader asks for the TypeScript files a program imports one by one.
 
 #![allow(dead_code, unused_imports, unused_variables, unexpected_cfgs)]
 
@@ -43,7 +43,10 @@ pub(crate) mod vm {
         }
     }
     pub(crate) mod helpers_num2 {
+        /// ECMAScript's `Number::toString`: an exponent from 1e21 up and
+        /// below 1e-6, written with its sign (`1e+21`).
         pub fn fmt_f64(n: f64) -> String {
+            let size = n.abs();
             if n == 0.0 {
                 "0".to_owned()
             } else if n.is_nan() {
@@ -54,6 +57,10 @@ pub(crate) mod vm {
                 } else {
                     "-Infinity".to_owned()
                 }
+            } else if size >= 1e21 {
+                format!("{n:e}").replace('e', "e+")
+            } else if size < 1e-6 {
+                format!("{n:e}")
             } else {
                 format!("{n}")
             }
@@ -124,31 +131,42 @@ pub(crate) mod front {
     }
 
     impl ParseFailure {
+        /// The message with its place in `src` as a stack frame of `path`,
+        /// as the core reports a JavaScript file's syntax error: 1-based, the
+        /// column in UTF-16 units.
         pub fn located(&self, src: &str, path: Option<&Path>) -> String {
             let Some(pos) = self.pos else {
-                return format!("SyntaxError: {}", self.message);
+                return self.message.clone();
             };
-            let p = (pos as usize).min(src.len());
-            let mut line = 1usize;
-            let mut col = 1usize;
-            for b in &src.as_bytes()[..p] {
-                if *b == b'\n' {
+            let mut p = (pos as usize).min(src.len());
+            while !src.is_char_boundary(p) {
+                p -= 1;
+            }
+            let (mut line, mut col) = (1usize, 1usize);
+            let mut chars = src[..p].chars().peekable();
+            while let Some(c) = chars.next() {
+                let crlf = c == '\r' && chars.peek() == Some(&'\n');
+                if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') && !crlf {
                     line += 1;
                     col = 1;
                 } else {
-                    col += 1;
+                    col += c.len_utf16();
                 }
             }
             let name = path
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<typescript>".to_owned());
-            format!("SyntaxError: {} ({name}:{line}:{col})", self.message)
+                .unwrap_or_else(|| "<anonymous>".to_owned());
+            format!("{}\n    at {name}:{line}:{col}", self.message)
         }
     }
 
     pub fn failure(err: SyntaxError) -> ParseFailure {
+        // Nesting past the parser's budget is a limit, not a syntax error.
+        if err.msg.starts_with("RangeError: ") {
+            return ParseFailure { message: err.msg, pos: None };
+        }
         ParseFailure {
-            message: err.msg,
+            message: format!("SyntaxError: {}", err.msg.strip_prefix("SyntaxError: ").unwrap_or(&err.msg)),
             pos: Some(err.pos),
         }
     }
@@ -177,7 +195,8 @@ static TS_PLUGIN: ZippPluginV1 = ZippPluginV1 {
     compile_to_zbc: Some(ts_compile_to_zbc),
     compile_to_js: Some(ts_compile_to_js),
     attach_vm: None,
-    run_source: Some(ts_run_source),
+    // The host runs `compile_to_js`'s text itself: only it can link modules.
+    run_source: None,
     run_cli: None,
 };
 
@@ -204,15 +223,31 @@ extern "C" fn ts_shebang(cmd_ptr: *const u8, cmd_len: usize) -> u8 {
     }
 }
 
+/// The JavaScript of the TypeScript (or JSX) file `file`, and whether it is a
+/// module. A `.mts` file is one and a `.cts` file is not; any other is a script
+/// unless it does not parse as one, as tsc decides: a top-level `import`,
+/// `export` or `await` is a syntax error in a script, while an `export` inside
+/// a `namespace` is the namespace's own.
 fn lower_ts_to_js(src: &str, file: Option<&Path>) -> Result<(String, bool), String> {
+    use parse::ast::Goal;
     let config = match file {
         Some(p) => lang::ts::config::config_for(p),
         None => lang::ts::TsConfig::default(),
     };
-    let ast = lang::ts::parse_auto(src, config).map_err(|f| f.located(src, file))?;
-    let is_module = ast.goal == parse::ast::Goal::Module;
-    let js = emit_js::emit_program(&ast, src);
-    Ok((js, is_module))
+    let ext = file.and_then(Path::extension).and_then(|e| e.to_str()).unwrap_or("");
+    let ast = match ext {
+        "mts" => lang::ts::parse_module(src, config),
+        "cts" => lang::ts::parse_script(src, true, config),
+        _ if lang::ts::jsx_needs_module(&config) => lang::ts::parse_module(src, config),
+        _ => match lang::ts::parse_script(src, true, config) {
+            Ok(ast) => Ok(ast),
+            Err(script) => lang::ts::parse_module(src, config)
+                .map_err(|module| if lang::ts::looks_like_module(src) { module } else { script }),
+        },
+    }
+    .map_err(|f| f.located(src, file))?;
+    let name = file.map(|p| p.display().to_string()).unwrap_or_default();
+    Ok((emit_js::emit_program(&ast, src, &name), ast.goal == Goal::Module))
 }
 
 extern "C" fn ts_compile_to_js(
@@ -308,42 +343,4 @@ extern "C" fn ts_compile_to_zbc(
     };
     let host = unsafe { &*host };
     (host.compile_js_to_zbc)(js.as_ptr(), js.len(), is_module as u8, out_zbc, out_err)
-}
-
-extern "C" fn ts_run_source(
-    host: *const ZippHostVtable,
-    src_ptr: *const u8,
-    src_len: usize,
-    file_ptr: *const u8,
-    file_len: usize,
-    _argc: u32,
-    _argv: *const ZippSlice,
-    stream_stdout: u8,
-    out_stdout: *mut ZippOwnedBuf,
-    out_err: *mut ZippOwnedBuf,
-) -> i32 {
-    let mut zbc_buf = ZippOwnedBuf::empty();
-    let st = ts_compile_to_zbc(
-        host,
-        src_ptr,
-        src_len,
-        file_ptr,
-        file_len,
-        &mut zbc_buf,
-        out_err,
-    );
-    if st != ZippStatus::Ok as i32 {
-        return st;
-    }
-    let zbc = zbc_buf.to_vec_and_free();
-    let host = unsafe { &*host };
-    (host.run_zbc_program)(
-        zbc.as_ptr(),
-        zbc.len(),
-        std::ptr::null(),
-        0,
-        stream_stdout,
-        out_stdout,
-        out_err,
-    )
 }

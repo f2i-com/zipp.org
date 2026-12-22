@@ -191,9 +191,36 @@ impl<'s> Parser<'s> {
         Ok(Some(Stmt::Export(Box::new(r))))
     }
 
+    /// Say what is wrong with an `import` or `export` declaration in a script.
+    /// `import(…)` and `import.meta` are expressions, and left to theirs.
+    fn refuse_module_decl(&mut self) -> PResult<Option<Stmt>> {
+        let import = self.at_kw(Keyword::Import);
+        if !import && !self.at_kw(Keyword::Export) {
+            return Ok(None);
+        }
+        let pos = self.cur().span.start;
+        if import {
+            let save = self.save();
+            self.bump_after_operand()?;
+            let expr = self.at(Punct::LParen) || self.at(Punct::Dot);
+            self.restore(save);
+            if expr {
+                return Ok(None);
+            }
+        }
+        Err(SyntaxError::new(
+            if import {
+                "SyntaxError: Cannot use import statement outside a module"
+            } else {
+                "SyntaxError: Unexpected token 'export'"
+            },
+            pos,
+        ))
+    }
+
     fn parse_module_decl(&mut self) -> PResult<Option<Stmt>> {
         if self.goal != Goal::Module {
-            return Ok(None);
+            return self.refuse_module_decl();
         }
         // `import`/`export` DECLARATIONS are ModuleItems, not StatementListItems,
         // so they are legal only at the module's own top level — `function f() {

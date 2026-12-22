@@ -1,0 +1,21 @@
+atob: abc
+btoa: YWJj
+buffer: abcabceHl5
+buffer2: 515,2,true,2,3
+url: https://user@example.com/b?x=1&y=%C3%A9&k=v+w#z
+params: 2
+idna: xn--bcher-kva.example
+event: 1
+abort: AbortError
+clone: 9,true,r
+path: b/c.txt
+events: pppq
+util: a-5-{"z":1}truetrue
+assert: ERR_ASSERTION
+crypto: ba7816bf8f01cfeakAFQmDzST7DWlj99KOF/cg==
+fileurl: true
+os: string
+decoder: €
+fs: false,ENOENT
+process: string2bigint
+timer arg ABCD tick;micro;piped;immediate;

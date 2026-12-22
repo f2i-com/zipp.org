@@ -25,6 +25,26 @@ const FILES: &[(&str, &str, &str)] = &[
         "const s: string = \"export const x\";\n// export function y() {}\nconsole.log(s.length, typeof this, this === undefined);\n",
         "14 object false",
     ),
+    (
+        "types.ts",
+        "import type { A } from './nowhere';\nexport type B = A;\nexport interface C { c: B }\nconsole.log(typeof this, this === undefined);\n",
+        "object false",
+    ),
+    (
+        "common.cts",
+        "import type { A } from './nowhere';\nimport path = require('node:path');\nconst v: A = path.posix.sep;\nexport = { v };\nconsole.log(module.exports.v, this === undefined);\n",
+        "/ false",
+    ),
+    (
+        "requires.ts",
+        "import Eq = require('./equals.ts');\nimport Same from './equals';\nconsole.log(Eq.n, Eq === Same);\nexport {};\n",
+        "4 true",
+    ),
+    (
+        "equals.ts",
+        "import { sep } from 'node:path';\nclass Eq { static n: number = sep ? 4 : 0; }\nexport = Eq;\nconsole.log(typeof this);\n",
+        "undefined",
+    ),
 ];
 
 fn run(path: &Path) -> Vec<String> {
@@ -41,10 +61,13 @@ fn run(path: &Path) -> Vec<String> {
 fn ts_files_are_scripts_unless_they_must_be_modules() {
     let root = std::env::temp_dir().join(format!("zipp-ts-goal-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    for (name, text, want) in FILES {
-        let p = root.join(name);
-        std::fs::write(&p, text).unwrap();
-        assert_eq!(run(&p), vec![want.to_string()], "{name}");
+    for (name, text, _) in FILES {
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    for (name, _, want) in FILES {
+        let out = run(&root.join(name));
+        // What the file prints after its imports.
+        assert_eq!(out.last().map(String::as_str), Some(*want), "{name}: {out:?}");
     }
     let _ = std::fs::remove_dir_all(&root);
 }

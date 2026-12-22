@@ -1384,7 +1384,7 @@ mod lazy_tests {
             Ok(_) => vm.output.join("\n"),
             Err(e) => format!("{}\nerror: {}", vm.output.join("\n"), e.0),
         };
-        let (lazy, session) = super::super::entry::compile_main_program_lazy(&prog, src, 0).expect("compiles");
+        let (lazy, session) = super::super::entry::compile_main_program_lazy(&prog, src, None, 0).expect("compiles");
         let mut vm = crate::vm::Vm::new(&lazy);
         vm.set_lazy_session(session.expect("something waits"));
         let b = match vm.run() {
@@ -1448,7 +1448,7 @@ mod lazy_tests {
     fn a_waiting_body_keeps_its_regex_early_error() {
         let src = "function never() { return /a{2,1}/.test('a'); } 1;";
         let prog = crate::front::parse_script(src).expect("parses");
-        let err = super::super::entry::compile_main_program_lazy(&prog, src, 0).err().expect("an early error");
+        let err = super::super::entry::compile_main_program_lazy(&prog, src, None, 0).err().expect("an early error");
         assert!(err.contains("SyntaxError"), "{err}");
     }
 
@@ -1488,7 +1488,7 @@ mod lazy_tests {
                 "expected at least one skipped body in: {src}"
             );
             let (lazy, session) =
-                super::super::entry::compile_main_program_lazy(&skip_ast, src, 0).expect("lazy compiles");
+                super::super::entry::compile_main_program_lazy(&skip_ast, src, None, 0).expect("lazy compiles");
             let mut vm = crate::vm::Vm::new(&lazy);
             vm.set_lazy_session(session.expect("lazy session"));
             let actual = match vm.run() {
@@ -1502,7 +1502,7 @@ mod lazy_tests {
         let ast = crate::front::parse_auto_located_for_run(bad_re, true)
             .map_err(|f| f.message)
             .expect("parses");
-        let err = super::super::entry::compile_main_program_lazy(&ast, bad_re, 0)
+        let err = super::super::entry::compile_main_program_lazy(&ast, bad_re, None, 0)
             .err()
             .expect("invalid regex early error");
         assert!(err.contains("SyntaxError"), "{err}");

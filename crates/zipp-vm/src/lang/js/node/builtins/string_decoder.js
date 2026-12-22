@@ -30,6 +30,10 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 (function (host, builtin) {
   "use strict";
+  const {
+    ArrayBufferIsView, MathMin, ObjectDefineProperties, ObjectDefineProperty, ObjectIs,
+    ObjectPrototypeHasOwnProperty, String, Symbol, TextDecoder, TypeError, Uint8Array,
+  } = host.primordials;
   const { Buffer } = builtin("buffer");
   const kNativeDecoder = Symbol("kNativeDecoder");
   const kIncompleteCharactersStart = 0;
@@ -54,7 +58,7 @@
     const n = enc.length;
     if (n >= 3 && n <= 9) {
       const lower = `${enc}`.toLowerCase();
-      if (Object.prototype.hasOwnProperty.call(aliases, lower) && lower.length === n) return aliases[lower];
+      if (ObjectPrototypeHasOwnProperty.call(aliases, lower) && lower.length === n) return aliases[lower];
     } else if (enc === "") {
       return "utf8";
     }
@@ -62,7 +66,7 @@
   }
   function nodeError(Base, code, message) {
     const err = new Base(message);
-    Object.defineProperty(err, "toString", {
+    ObjectDefineProperty(err, "toString", {
       value() { return this.name + " [" + code + "]: " + this.message; },
       writable: true,
       configurable: true,
@@ -77,7 +81,7 @@
       const name = v.constructor && v.constructor.name;
       return name ? "Received an instance of " + name : "Received " + builtin("util").inspect(v, { depth: -1 });
     }
-    const shown = typeof v === "bigint" ? v + "n" : Object.is(v, -0) ? "-0" : String(v);
+    const shown = typeof v === "bigint" ? v + "n" : ObjectIs(v, -0) ? "-0" : String(v);
     return "Received type " + typeof v + " (" + (shown.length > 28 ? shown.slice(0, 25) + "..." : shown) + ")";
   }
 
@@ -109,7 +113,7 @@
           }
         }
       }
-      const found = Math.min(nread, state[kMissingBytes]);
+      const found = MathMin(nread, state[kMissingBytes]);
       state.set(data.subarray(pos, pos + found), kIncompleteCharactersStart + state[kBufferedBytes]);
       pos += found;
       nread -= found;
@@ -193,7 +197,7 @@
   }
   StringDecoder.prototype.write = function write(buf) {
     if (typeof buf === "string") return buf;
-    if (!ArrayBuffer.isView(buf)) {
+    if (!ArrayBufferIsView(buf)) {
       throw nodeError(TypeError, "ERR_INVALID_ARG_TYPE",
         'The "buf" argument must be an instance of Buffer, TypedArray, or DataView. ' + received(buf));
     }
@@ -213,7 +217,7 @@
     this[kNativeDecoder][kBufferedBytes] = 0;
     return this.write(buf.slice(offset));
   };
-  Object.defineProperties(StringDecoder.prototype, {
+  ObjectDefineProperties(StringDecoder.prototype, {
     lastChar: {
       configurable: true,
       enumerable: true,

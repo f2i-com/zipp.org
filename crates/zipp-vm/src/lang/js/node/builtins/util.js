@@ -2,9 +2,19 @@
 // promisify, deprecate, deep equality, types.
 (function (host) {
   "use strict";
-  const inspectCustom = Symbol.for("nodejs.util.inspect.custom");
-  const promisifyCustom = Symbol.for("nodejs.util.promisify.custom");
-  const toStr = Object.prototype.toString;
+  const {
+    ArrayBufferIsView, ArrayIsArray, Error, JSONStringify, Map, MathTrunc, Number, ObjectAssign,
+    ObjectDefineProperties, ObjectDefineProperty, ObjectGetOwnPropertyDescriptor,
+    ObjectGetOwnPropertyDescriptors, ObjectGetOwnPropertySymbols, ObjectGetPrototypeOf, ObjectIs,
+    ObjectKeys, ObjectPrototypeHasOwnProperty, ObjectPrototypePropertyIsEnumerable,
+    ObjectPrototypeToString, ObjectSetPrototypeOf, Promise, PromiseResolve, ReflectApply,
+    ReflectConstruct, RegExp, Set, String, Symbol, SymbolFor, TextDecoder, TextEncoder, TypeError,
+    Uint8Array, parseFloat,
+  } = host.primordials;
+  const process = () => host.part("process").process;
+  const inspectCustom = SymbolFor("nodejs.util.inspect.custom");
+  const promisifyCustom = SymbolFor("nodejs.util.promisify.custom");
+  const toStr = ObjectPrototypeToString;
   const tag = (v) => toStr.call(v);
 
   function inspect(value, opts) {
@@ -55,7 +65,7 @@
             else if (typeof v === "symbol") rep = "NaN";
             else {
               const n = Number(v);
-              rep = String(c === "i" ? Math.trunc(n) : n);
+              rep = String(c === "i" ? MathTrunc(n) : n);
             }
             break;
           }
@@ -64,7 +74,7 @@
             break;
           case "j":
             try {
-              rep = JSON.stringify(v);
+              rep = JSONStringify(v);
             } catch {
               rep = "[Circular]";
             }
@@ -98,26 +108,26 @@
     if (typeof ctor !== "function") throw new TypeError('The "ctor" argument must be of type function');
     if (typeof superCtor !== "function") throw new TypeError('The "superCtor" argument must be of type function');
     if (superCtor.prototype === undefined) throw new TypeError('The "superCtor.prototype" property must be of type object');
-    Object.defineProperty(ctor, "super_", { value: superCtor, writable: true, configurable: true });
-    Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
+    ObjectDefineProperty(ctor, "super_", { value: superCtor, writable: true, configurable: true });
+    ObjectSetPrototypeOf(ctor.prototype, superCtor.prototype);
   }
   function promisify(original) {
     if (typeof original !== "function") throw new TypeError('The "original" argument must be of type function');
     if (original[promisifyCustom]) {
       const fn = original[promisifyCustom];
-      return Object.defineProperty(fn, promisifyCustom, { value: fn, enumerable: false, writable: false, configurable: true });
+      return ObjectDefineProperty(fn, promisifyCustom, { value: fn, enumerable: false, writable: false, configurable: true });
     }
     function fn(...args) {
       return new Promise((resolve, reject) => {
-        Reflect.apply(original, this, [...args, (err, ...values) => {
+        ReflectApply(original, this, [...args, (err, ...values) => {
           if (err) return reject(err);
           resolve(values.length > 1 ? values : values[0]);
         }]);
       });
     }
-    Object.setPrototypeOf(fn, Object.getPrototypeOf(original));
-    Object.defineProperty(fn, promisifyCustom, { value: fn, enumerable: false, writable: false, configurable: true });
-    return Object.defineProperties(fn, Object.getOwnPropertyDescriptors(original));
+    ObjectSetPrototypeOf(fn, ObjectGetPrototypeOf(original));
+    ObjectDefineProperty(fn, promisifyCustom, { value: fn, enumerable: false, writable: false, configurable: true });
+    return ObjectDefineProperties(fn, ObjectGetOwnPropertyDescriptors(original));
   }
   promisify.custom = promisifyCustom;
   function callbackify(original) {
@@ -125,9 +135,9 @@
     return function (...args) {
       const cb = args.pop();
       if (typeof cb !== "function") throw new TypeError('The last argument must be of type function');
-      Reflect.apply(original, this, args).then(
-        (v) => process.nextTick(cb, null, v),
-        (e) => process.nextTick(cb, e || Object.assign(new Error("Promise was rejected with a falsy value"), { reason: e })),
+      ReflectApply(original, this, args).then(
+        (v) => process().nextTick(cb, null, v),
+        (e) => process().nextTick(cb, e || ObjectAssign(new Error("Promise was rejected with a falsy value"), { reason: e })),
       );
     };
   }
@@ -138,42 +148,42 @@
       const key = code || msg;
       if (!warned.has(key)) {
         warned.add(key);
-        if (!(globalThis.process && process.noDeprecation)) {
-          process.emitWarning(msg, "DeprecationWarning");
+        if (!process().noDeprecation) {
+          process().emitWarning(msg, "DeprecationWarning");
         }
       }
-      return new.target ? Reflect.construct(fn, args, new.target) : Reflect.apply(fn, this, args);
+      return new.target ? ReflectConstruct(fn, args, new.target) : ReflectApply(fn, this, args);
     };
   }
   function debuglog(section) {
-    const env = (globalThis.process && process.env.NODE_DEBUG) || "";
+    const env = process().env.NODE_DEBUG || "";
     const enabled = env.split(/[\s,]+/).some((s) => s && new RegExp("^" + s.replace(/\*/g, ".*") + "$", "i").test(section));
     const log = enabled
-      ? (...args) => process.stderr.write(section.toUpperCase() + " " + process.pid + ": " + format(...args) + "\n")
+      ? (...args) => process().stderr.write(section.toUpperCase() + " " + process().pid + ": " + format(...args) + "\n")
       : () => {};
-    Object.defineProperty(log, "enabled", { get: () => enabled });
+    ObjectDefineProperty(log, "enabled", { get: () => enabled });
     return log;
   }
 
   // Deep equality: assert.deepStrictEqual's comparison (`strict`) and
   // deepEqual's (loose: == on primitives, prototypes ignored).
   function deepEqual(a, b, strict, memo) {
-    if (strict ? Object.is(a, b) : a == b || (a !== a && b !== b)) return true;
+    if (strict ? ObjectIs(a, b) : a == b || (a !== a && b !== b)) return true;
     if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
       return false;
     }
-    if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+    if (strict && ObjectGetPrototypeOf(a) !== ObjectGetPrototypeOf(b)) return false;
     const ta = tag(a), tb = tag(b);
     if (ta !== tb) return false;
     if (ta === "[object Date]") return a.getTime() === b.getTime();
     if (ta === "[object RegExp]") return a.source === b.source && a.flags === b.flags && a.lastIndex === b.lastIndex;
     if (a instanceof Error && b instanceof Error && (a.message !== b.message || a.name !== b.name)) return false;
-    if (ArrayBuffer.isView(a)) {
+    if (ArrayBufferIsView(a)) {
       if (a.length !== b.length || a.byteLength !== b.byteLength) return false;
-      for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i]) && !(!strict && a[i] == b[i])) return false;
+      for (let i = 0; i < a.length; i++) if (!ObjectIs(a[i], b[i]) && !(!strict && a[i] == b[i])) return false;
     }
     if (ta === "[object Number]" || ta === "[object String]" || ta === "[object Boolean]") {
-      if (!Object.is(a.valueOf(), b.valueOf())) return false;
+      if (!ObjectIs(a.valueOf(), b.valueOf())) return false;
     }
     memo ||= new Map();
     const seen = memo.get(a);
@@ -194,24 +204,24 @@
         return false;
       }
     }
-    const ka = Object.keys(a), kb = Object.keys(b);
+    const ka = ObjectKeys(a), kb = ObjectKeys(b);
     if (ka.length !== kb.length) return false;
     for (const k of ka) {
-      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      if (!ObjectPrototypeHasOwnProperty.call(b, k)) return false;
       if (!deepEqual(a[k], b[k], strict, memo)) return false;
     }
     if (strict) {
-      const sa = Object.getOwnPropertySymbols(a).filter((s) => Object.prototype.propertyIsEnumerable.call(a, s));
-      const sb = Object.getOwnPropertySymbols(b).filter((s) => Object.prototype.propertyIsEnumerable.call(b, s));
+      const sa = ObjectGetOwnPropertySymbols(a).filter((s) => ObjectPrototypePropertyIsEnumerable.call(a, s));
+      const sb = ObjectGetOwnPropertySymbols(b).filter((s) => ObjectPrototypePropertyIsEnumerable.call(b, s));
       if (sa.length !== sb.length) return false;
       for (const s of sa) if (!deepEqual(a[s], b[s], strict, memo)) return false;
     }
     return true;
   }
 
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const GeneratorFunction = Object.getPrototypeOf(function* () {}).constructor;
-  const typedArrayTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+  const AsyncFunction = ObjectGetPrototypeOf(async function () {}).constructor;
+  const GeneratorFunction = ObjectGetPrototypeOf(function* () {}).constructor;
+  const typedArrayTag = ObjectGetOwnPropertyDescriptor(ObjectGetPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
   const types = {
     isPromise: (v) => tag(v) === "[object Promise]",
     isDate: (v) => tag(v) === "[object Date]",
@@ -226,7 +236,7 @@
     isDataView: (v) => tag(v) === "[object DataView]",
     isTypedArray: (v) => typedArrayTag.call(v) !== undefined,
     isUint8Array: (v) => typedArrayTag.call(v) === "Uint8Array",
-    isArrayBufferView: (v) => ArrayBuffer.isView(v),
+    isArrayBufferView: (v) => ArrayBufferIsView(v),
     isAsyncFunction: (v) => typeof v === "function" && v instanceof AsyncFunction,
     isGeneratorFunction: (v) => typeof v === "function" && v instanceof GeneratorFunction,
     isGeneratorObject: (v) => tag(v) === "[object Generator]",
@@ -251,7 +261,7 @@
     types,
     TextEncoder,
     TextDecoder,
-    isArray: Array.isArray,
+    isArray: ArrayIsArray,
     isBoolean: (v) => typeof v === "boolean",
     isNull: (v) => v === null,
     isNullOrUndefined: (v) => v == null,
@@ -269,6 +279,6 @@
     styleText: (_format, text) => String(text),
     toUSVString: (s) => String(s).toWellFormed(),
     getSystemErrorName: (n) => "Unknown system error " + n,
-    aborted: () => Promise.resolve(),
+    aborted: () => PromiseResolve(),
   };
 })

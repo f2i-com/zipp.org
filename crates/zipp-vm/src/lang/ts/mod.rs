@@ -160,6 +160,8 @@ pub(crate) struct TsState {
     /// which of them have had a value reference read. Shares `FxHashSet<usize>`.
     pub(crate) imports: FxHashSet<usize>,
     pub(crate) used_imports: FxHashSet<usize>,
+    /// The names `import x = require("m")` declared in a module.
+    pub(crate) required: Vec<Name>,
     /// An import came after a statement that may have referred to it, so
     /// references are counted from the finished tree instead.
     pub(crate) late_import: bool,
@@ -375,6 +377,7 @@ fn parse_goal(
 
 /// A TypeScript script (no `import`/`export`), CommonJS-shaped like the
 /// engine's `.js` scripts when `allow_return`.
+#[cfg(any(feature = "typescript", not(feature = "wasm-no-fs-loader")))]
 pub(crate) fn parse_script(
     src: &str,
     allow_return: bool,
@@ -401,6 +404,7 @@ pub(crate) fn parse_script_strict(
 }
 
 /// A TypeScript module.
+#[cfg(not(feature = "wasm-no-fs-loader"))]
 pub(crate) fn parse_module(
     src: &str,
     config: TsConfig,
@@ -485,19 +489,57 @@ pub(crate) fn is_ts_path(path: &Path) -> bool {
         .is_some_and(|e| matches!(e, "ts" | "mts" | "cts" | "tsx"))
 }
 
+/// Whether `path` names a file the JavaScript grammar alone does not read:
+/// TypeScript, or JavaScript with JSX.
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+pub(crate) fn is_dialect_path(path: &Path) -> bool {
+    is_ts_path(path) || config::is_jsx_path(path)
+}
+
+/// Whether this build's parser reads the file at `path` as TypeScript's
+/// front end does. Without the `typescript` feature the text the loader has
+/// of such a file is the JavaScript the host made of it (`lang/dialect.rs`).
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+fn reads(path: &Path) -> bool {
+    cfg!(feature = "typescript") && is_dialect_path(path)
+}
+
+/// Whether the file at `path` is a module whatever it holds.
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+pub(crate) fn is_module_dialect(path: &Path) -> bool {
+    reads(path) && jsx_needs_module(&config::config_for(path))
+}
+
 /// The module at `path`, read as TypeScript or JavaScript by its extension
 /// (`.jsx` is JavaScript with JSX, read here for its config's JSX settings).
-/// A TypeScript module's syntax error names the file, as an entry's does.
 #[cfg(not(feature = "wasm-no-fs-loader"))]
-pub(crate) fn parse_module_file(path: &Path, code: &str) -> Result<Program, String> {
-    if is_ts_path(path) || config::is_jsx_path(path) {
-        built()?;
-        parse_module(code, config::config_for(path)).map_err(|f| {
-            let url = std::path::absolute(path).map(|p| crate::vm::file_url(&p)).ok();
-            f.located(code, url.as_deref())
-        })
+pub(crate) fn parse_module_file(path: &Path, code: &str) -> Result<Program, crate::front::ParseFailure> {
+    if reads(path) {
+        parse_module(code, config::config_for(path))
     } else {
-        crate::front::parse_module(code)
+        crate::front::parse_module_located(code)
+    }
+}
+
+/// The CommonJS-shaped script at `path`, read as [`parse_module_file`] reads
+/// a module.
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+pub(crate) fn parse_script_file(path: &Path, code: &str) -> Result<Program, crate::front::ParseFailure> {
+    if reads(path) {
+        parse_script(code, true, config::config_for(path))
+    } else {
+        crate::front::parse_script_for_run(code, false)
+    }
+}
+
+/// [`parse_script_file`] for a program about to run, whose functions' bodies
+/// may be left for their first calls.
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+pub(crate) fn parse_script_file_for_run(path: &Path, code: &str) -> Result<Program, crate::front::ParseFailure> {
+    if reads(path) {
+        parse_script_file(path, code)
+    } else {
+        crate::front::parse_script_for_run(code, crate::skip_fn_bodies(code))
     }
 }
 
@@ -535,81 +577,14 @@ pub(crate) fn resolve_candidates(raw: &Path) -> Vec<std::path::PathBuf> {
 
 /// Run the TypeScript file at `path`: a module (it imports or exports, or is
 /// `.mts`) through the module loader, so the `.ts` files it imports load as
-/// TypeScript too; otherwise as a script, like `zipp js`.
-pub fn run_file(path: &Path) -> Result<crate::Outcome, String> {
-    built()?;
-    let src = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let config = config::config_for(path);
-    let module = match ext {
-        "mts" => true,
-        "cts" => false,
-        _ => jsx_needs_module(&config),
-    };
-    let name = std::path::absolute(path).unwrap_or_else(|_| path.into());
-    let name = name.to_string_lossy();
-    if !module {
-        // A script unless it does not parse as one, as tsc decides: an
-        // `import` or `export` at the top level is a syntax error in a
-        // script, while one inside a `namespace` (`export const x`, which
-        // the text scan takes for a module's) is the namespace's own.
-        match parse_script(&src, true, config) {
-            Ok(ast) => return run_script(&src, ast, path, &name),
-            // Not a script: the module loader reports a module's errors.
-            Err(e) => {
-                if !looks_like_module(&src) && parse_module(&src, config).is_err() {
-                    return Err(e.located(&src, Some(&name)));
-                }
-            }
-        }
-    }
-    run_module(path)
-}
-
-/// Run the TypeScript module at `path` through the module loader, which
-/// parses and compiles it (and each `.ts` file it imports) once. Unlike
-/// `crate::run_module_file` there is no separate pass over the entry first
-/// to report its syntax errors: the loader's report names the file and
-/// position the same way, and the pass cost a second parse and compile of
-/// every entry.
+/// TypeScript too; otherwise as a script, like `zipp js`. See
+/// [`crate::run_file_as_node`].
 #[cfg(not(feature = "wasm-no-fs-loader"))]
-fn run_module(path: &Path) -> Result<crate::Outcome, String> {
-    let host = crate::compile::compile_main_program(&crate::front::parse_auto("")?, "")?;
-    let mut vm = crate::vm::Vm::new(&host);
-    vm.set_module_base_dir(path.parent().map(|p| p.to_path_buf()));
-    let result = vm.run_module_entry(path);
-    if !matches!(&result, Err(thrown) if thrown.0.contains("top-level await is not supported")) {
-        vm.report_unhandled_errors();
-    }
-    let outcome = crate::Outcome {
-        output: std::mem::take(&mut vm.output),
-        errput: std::mem::take(&mut vm.errput),
-        error: result.err().map(|thrown| thrown.0),
-    };
-    // The process exits next; see `crate::run_then_exit`.
-    std::mem::forget(vm);
-    std::mem::forget(host);
-    Ok(outcome)
+pub fn run_file(path: &Path) -> Result<crate::Outcome, String> {
+    crate::run_file_as_node(path)
 }
 
 #[cfg(feature = "wasm-no-fs-loader")]
-fn run_module(_path: &Path) -> Result<crate::Outcome, String> {
+pub fn run_file(_path: &Path) -> Result<crate::Outcome, String> {
     Err("filesystem module loader is disabled in this build".into())
-}
-
-fn run_script(src: &str, ast: Program, path: &Path, name: &str) -> Result<crate::Outcome, String> {
-    let base_dir = path.parent().map(|p| {
-        if p.as_os_str().is_empty() {
-            Path::new(".").to_path_buf()
-        } else {
-            p.to_path_buf()
-        }
-    });
-    let (program, lazy) = crate::compile_main_for_run(&ast, src)?;
-    let outcome = crate::run_program(&program, lazy, base_dir, false, true, Some(name));
-    // The process exits next; see `crate::run_then_exit`.
-    std::mem::forget(program);
-    std::mem::forget(ast);
-    Ok(outcome)
 }

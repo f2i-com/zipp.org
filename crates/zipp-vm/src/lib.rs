@@ -239,7 +239,9 @@ mod bytecode;
 #[cfg(any(feature = "zbc-codec", not(any(target_arch = "wasm32", feature = "wasm-lite"))))]
 mod bytecode_codec;
 mod capture;
+// Without the module loader only the Python and PHP front ends' entries use it.
 #[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
+#[cfg_attr(feature = "wasm-no-fs-loader", allow(dead_code))]
 mod code_cache;
 mod cold_sort;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -364,6 +366,11 @@ pub mod bench_support {
 /// JavaScript: source text to an AST, one entry point per grammar.
 #[path = "lang/js/front.rs"]
 mod front;
+/// Running a program from its file, as Node decides what the file is.
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+mod entry;
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+pub use entry::{run_compiled_file, run_file_as_node};
 pub use front::set_pure_script_goal;
 
 /// Whether a rejection no handler took ends the program (#77). See
@@ -953,15 +960,26 @@ pub fn run_then_exit(src: &str, base_dir: Option<std::path::PathBuf>) -> Result<
 /// When the host keeps compiled code ([`set_code_cache`]), a large script's
 /// program is loaded from there instead of parsed and compiled, and a
 /// script compiled here is stored there, encoded beside the run.
+///
+/// A `src` that only parses as an ES module is one: the module loader links
+/// its imports, from the folder of `script_name` (taken to be in `base_dir`
+/// when it is relative). [`run_file_as_node`] also asks the file's name and
+/// package.
 pub fn run_file_then_exit(
     src: &str,
     base_dir: Option<std::path::PathBuf>,
     script_name: &str,
 ) -> Result<Outcome, String> {
-    #[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
-    if let Some(entry) = code_cache::script(src) {
-        return run_cached(src, base_dir, script_name, entry);
+    #[cfg(not(feature = "wasm-no-fs-loader"))]
+    {
+        let path = match &base_dir {
+            Some(dir) if !std::path::Path::new(script_name).is_absolute() => dir.join(script_name),
+            _ => script_name.into(),
+        };
+        let format = front::pure_script_goal().then_some(entry::Format::Script);
+        entry::run(&path, script_name, base_dir, lang::dialect::JsText::plain(src.to_string()), format)
     }
+    #[cfg(feature = "wasm-no-fs-loader")]
     run_with_policy(src, base_dir, false, true, Some(script_name))
 }
 
@@ -1004,20 +1022,29 @@ pub fn set_code_cache(dir: Option<std::path::PathBuf>) {
     let _ = dir;
 }
 
-/// [`run_file_then_exit`] with a code-cache entry for `src`: its program
-/// loaded from there, or else compiled and, while it runs, stored there.
-#[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
+/// Run the script `text` with a code-cache entry for it: its program loaded
+/// from there, or else compiled and, while it runs, stored there. The inner
+/// error is why it does not parse as a script.
+#[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite", feature = "wasm-no-fs-loader")))]
 fn run_cached(
-    src: &str,
-    base_dir: Option<std::path::PathBuf>,
+    path: &std::path::Path,
     script_name: &str,
+    base_dir: Option<std::path::PathBuf>,
+    text: &lang::dialect::JsText,
     entry: code_cache::ScriptEntry,
-) -> Result<Outcome, String> {
+) -> Result<Result<Outcome, front::ParseFailure>, String> {
+    let src = &text.code;
     let (program, compiled) = match entry.load(src) {
         Some(program) => (program, None),
         None => {
-            let ast = front::parse_auto_located(src).map_err(|f| f.located(src, Some(script_name)))?;
-            let program = compile::compile_main_program(&ast, src)?;
+            let ast = match lang::ts::parse_script_file(path, src) {
+                Ok(ast) => ast,
+                Err(failure) => return Ok(Err(failure)),
+            };
+            if let Some(failure) = entry::redeclared_binding(&ast) {
+                return Ok(Err(failure));
+            }
+            let program = compile::compile_main_program_with_origin(&ast, src, text.origin())?;
             (program, Some(ast))
         }
     };
@@ -1037,7 +1064,22 @@ fn run_cached(
     // See `run_then_exit`: the process's exit reclaims both.
     std::mem::forget(program);
     std::mem::forget(compiled);
-    Ok(outcome)
+    Ok(Ok(outcome))
+}
+
+/// An ES module's text given to an entry point that runs scripts runs as one
+/// would, its exports plain declarations. What it imports cannot link there.
+fn no_unlinked_imports(ast: &parse::ast::Program) -> Result<(), String> {
+    use parse::ast::{ExportDecl, Stmt};
+    let requests = |s: &Stmt| match s {
+        Stmt::Import(_) => true,
+        Stmt::Export(e) => matches!(&**e, ExportDecl::Named { source: Some(_), .. } | ExportDecl::All { .. }),
+        _ => false,
+    };
+    match ast.body.iter().any(requests) {
+        true => Err("SyntaxError: Cannot use import statement outside a module".into()),
+        false => Ok(()),
+    }
 }
 
 /// Run one release-PGO training program while denying every secondary source
@@ -1064,15 +1106,10 @@ fn run_with_policy(
     // source-rewrite-and-reparse any more: the parser produces `Target::Call`
     // directly and the compiler emits the runtime ReferenceError. A syntax
     // error is reported where it is, as a frame of the script.
-    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
-    let skip_fn_bodies = !front::pure_script_goal()
-        && compile::run_lazy() == compile::RunLazy::Large
-        && src.len() >= 64 * 1024;
-    #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
-    let skip_fn_bodies = false;
-    let ast = front::parse_auto_located_for_run(src, skip_fn_bodies)
+    let ast = front::parse_auto_located_for_run(src, skip_fn_bodies(src))
         .map_err(|f| f.located(src, script_name))?;
-    let (program, lazy) = compile_main_for_run(&ast, src)?;
+    no_unlinked_imports(&ast)?;
+    let (program, lazy) = compile_main_for_run(&ast, src, None)?;
     let outcome = run_program(&program, lazy, base_dir, disable_external_code, leave_heap, script_name);
     if leave_heap {
         // See `run_then_exit`: the process's exit reclaims all three.
@@ -1082,26 +1119,39 @@ fn run_with_policy(
     Ok(outcome)
 }
 
+/// Whether a run parses `src` with its functions' bodies skipped, to be read
+/// when they are first called: a large script's (see [`compile_main_for_run`]).
+fn skip_fn_bodies(src: &str) -> bool {
+    !cfg!(any(feature = "meter-only", feature = "safe-sandbox"))
+        && !front::pure_script_goal()
+        && compile::run_lazy() == compile::RunLazy::Large
+        && src.len() >= 64 * 1024
+}
+
 /// Compile main program `ast` for a run: a large one, which the interpreter
 /// runs alone, with its deferred bodies left to their first calls
 /// (`compile::LazySession`; `ZIPP_LAZY=off` compiles every program whole and
-/// `ZIPP_LAZY=run-all` defers in every one, its JIT off), else whole.
+/// `ZIPP_LAZY=run-all` defers in every one, its JIT off), else whole. `origin`
+/// places a text that is not the file's own.
 fn compile_main_for_run<'a>(
     ast: &'a parse::ast::Program,
     src: &str,
+    origin: Option<compile::SourceOrigin>,
 ) -> Result<(bytecode::Program, Option<compile::LazySession<'a>>), String> {
     // A metered build counts every instruction a program runs, so a stub's
     // `LazyCompile` would be a step the whole program does not take; the
     // hardened build compiles whole, as it always has.
     if cfg!(any(feature = "meter-only", feature = "safe-sandbox")) {
-        return Ok((compile::compile_main_program(ast, src)?, None));
+        return Ok((compile::compile_main_program_with_origin(ast, src, origin)?, None));
     }
     let min_functions = match compile::run_lazy() {
-        compile::RunLazy::Off => return Ok((compile::compile_main_program(ast, src)?, None)),
+        compile::RunLazy::Off => {
+            return Ok((compile::compile_main_program_with_origin(ast, src, origin)?, None));
+        }
         compile::RunLazy::Large => compile::LAZY_MIN_FUNCTIONS,
         compile::RunLazy::All => 0,
     };
-    compile::compile_main_program_lazy(ast, src, min_functions)
+    compile::compile_main_program_lazy(ast, src, origin, min_functions)
 }
 
 /// Run a compiled main program (see [`run_with_policy`]); with `leave_heap`,
@@ -1189,7 +1239,8 @@ pub fn run_with_harness(
     // script semantics in full; the harness is the prelude. See
     // `Vm::run_with_prelude` for why it is this way round and not the other.
     let ast = front::parse_auto(src)?;
-    let (program, lazy) = compile_main_for_run(&ast, src)?;
+    no_unlinked_imports(&ast)?;
+    let (program, lazy) = compile_main_for_run(&ast, src, None)?;
     let mut vm = vm::Vm::new(&program);
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if let Some(session) = lazy {
@@ -1237,65 +1288,11 @@ fn run_module_entry_file(
     harness_path: Option<&str>,
     leave_heap: bool,
 ) -> Result<Outcome, String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
-    let base_dir = path.parent().map(|p| p.to_path_buf());
     let harness = match harness_path {
         Some(h) => Some(std::fs::read_to_string(h).map_err(|e| format!("read error: {e}"))?),
         None => None,
     };
-    // A syntax error is reported where it is, in the entry's file URL, as
-    // its frames and its `import.meta.url` name it.
-    let entry_ast = if lang::ts::is_ts_path(path) || lang::ts::config::is_jsx_path(path) {
-        lang::ts::built()?;
-        lang::ts::parse_module(&src, lang::ts::config::config_for(path))
-    } else {
-        front::parse_module_located(&src)
-    }
-    .map_err(|f| {
-        let url = std::path::absolute(path).map(|p| vm::file_url(&p));
-        f.located(&src, url.as_deref().ok())
-    })?;
-    compile::compile_module(&entry_ast, &src)?;
-    // The harness (if any) runs as a realm SCRIPT — its vars become realm
-    // globals every module can reference — then the entry loads through the
-    // module loader: imports link before evaluation and the module's own
-    // declarations stay MODULE-scoped (never globalThis properties).
-    let host_src = harness.unwrap_or_default();
-    // The harness runs as a realm SCRIPT (its declarations become realm
-    // globals), so it parses script-first — which is also what it compiled as
-    // before the front-end swap, oxc's module-flavoured default notwithstanding.
-    let host_ast = front::parse_auto(&host_src)?;
-    let host = compile::compile_main_program(&host_ast, &host_src)?;
-    let mut vm = vm::Vm::new(&host);
-    vm.set_module_base_dir(base_dir);
-    if harness_path.is_some() {
-        if let Err(thrown) = vm.run() {
-            vm.report_unhandled_errors();
-            return Ok(Outcome {
-                output: std::mem::take(&mut vm.output),
-                errput: std::mem::take(&mut vm.errput),
-                error: Some(thrown.0),
-            });
-        }
-    }
-    let entry_result = vm.run_module_entry(path);
-    if !matches!(&entry_result, Err(thrown) if thrown.0.contains("top-level await is not supported")) {
-        vm.report_unhandled_errors();
-    }
-    #[cfg(feature = "census")]
-    vm.record_census();
-    let outcome = Outcome {
-        output: std::mem::take(&mut vm.output),
-        errput: std::mem::take(&mut vm.errput),
-        error: entry_result.err().map(|thrown| thrown.0),
-    };
-    // Keep normal destruction for plugin state callbacks and heap diagnostics.
-    #[cfg(feature = "plugin-host")]
-    let leave_heap = leave_heap && vm.plugin_states.is_empty();
-    if leave_heap && crate::env_var_os("ZIPP_GCSTATS").is_none() {
-        std::mem::forget(vm);
-    }
-    Ok(outcome)
+    entry::run_module_file(path, harness.as_deref(), leave_heap)
 }
 
 /// The artifact-only WebAssembly profile cannot grant filesystem module-loader
@@ -1309,12 +1306,22 @@ fn run_module_entry_file(
     Err("filesystem module loader is disabled in this build".into())
 }
 
+/// Run `src` as an ES module whose imports are relative to `base_dir` (the
+/// working directory without one).
 pub fn run_module_with_base(
     src: &str,
     base_dir: Option<std::path::PathBuf>,
 ) -> Result<Outcome, String> {
     let ast = front::parse_module(src)?;
     let program = compile::compile_main_module(&ast, src)?;
+    #[cfg(not(feature = "wasm-no-fs-loader"))]
+    if !program.module_imports.is_empty() {
+        // Only the loader links what a module imports: this one as a file in
+        // `base_dir` would.
+        let dir = base_dir.or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        let text = lang::dialect::JsText::plain(src.to_string());
+        return entry::run_module(&dir.join("[module]"), text, ast, None, false);
+    }
     #[cfg(feature = "wasm-no-fs-loader")]
     if !program.module_imports.is_empty() {
         // The direct-module runner executes func 0 without the loader's link

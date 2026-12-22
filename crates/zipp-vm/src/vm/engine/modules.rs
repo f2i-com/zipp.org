@@ -54,6 +54,39 @@ fn err_no_export(spec: &str, name: &str) -> Thrown {
     ])
 }
 
+/// A module file's JavaScript.
+pub(crate) struct ModuleText {
+    pub(crate) text: crate::lang::dialect::JsText,
+    /// Its syntax tree, when finding out that it is a module already had to
+    /// parse it as one.
+    pub(crate) module: Option<crate::parse::ast::Program>,
+}
+
+impl ModuleText {
+    /// The syntax tree of the module at `path`, this its text.
+    fn parse(&mut self, path: &std::path::Path) -> Result<crate::parse::ast::Program, Thrown> {
+        match self.module.take() {
+            Some(ast) => Ok(ast),
+            None => crate::lang::ts::parse_module_file(path, &self.text.code).map_err(|f| {
+                // A JavaScript module's error has been its message alone.
+                if !crate::lang::ts::is_dialect_path(path) {
+                    return Thrown(f.message);
+                }
+                let url = file_url(path);
+                Thrown(f.located(&self.text.code, Some(&url)))
+            }),
+        }
+    }
+}
+
+/// `\\?\C:\x`, what `canonicalize` gives on Windows, as `C:\x`.
+pub(crate) fn strip_verbatim(path: &std::path::Path) -> std::path::PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => rest.into(),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// An absolute path as a `file:` URL, as Node's `url.pathToFileURL(path).href`
 /// writes it (and so `import.meta.url`): on Windows `\` is a separator and a
 /// verbatim `\\?\` prefix is dropped, a UNC server becomes the URL's host, and
@@ -556,6 +589,64 @@ impl<'p> Vm<'p> {
             .map_err(|_| Thrown(MODULE_NOT_FOUND.into()))
     }
 
+    /// The JavaScript of the file `path`: what was read of it ahead of its
+    /// load (`module_texts`), else its text, which the host compiles when it
+    /// is another language's (`lang::dialect`).
+    pub(crate) fn module_text(&mut self, path: &std::path::Path) -> Result<ModuleText, Thrown> {
+        if !self.module_texts.is_empty() {
+            if let Some(read) = self.module_texts.remove(&strip_verbatim(path)) {
+                return Ok(read);
+            }
+        }
+        let code = self.read_module_text(path)?;
+        let text = if crate::lang::dialect::wanted(path) {
+            crate::lang::dialect::compile(path, &code).map_err(Thrown)?
+        } else {
+            crate::lang::dialect::JsText::plain(code)
+        };
+        Ok(ModuleText { text, module: None })
+    }
+
+    /// Have the import of `path` that follows load `read`, parsed as an ES
+    /// module, whatever its name says and whether or not the file exists.
+    pub(crate) fn set_module_entry(&mut self, path: &std::path::Path, read: ModuleText) {
+        let canon = match self.resolve_module_path(path) {
+            Ok(canon) => canon,
+            Err(_) => {
+                let canon = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+                self.module_canon_memo.insert(path.to_path_buf(), canon.clone());
+                canon
+            }
+        };
+        self.keep_module_text(&canon, read);
+    }
+
+    /// Whether the text kept for `path` is already parsed as an ES module.
+    #[cfg(feature = "node")]
+    pub(crate) fn known_module(&self, path: &std::path::Path) -> bool {
+        !self.module_texts.is_empty()
+            && self.module_texts.get(&strip_verbatim(path)).is_some_and(|read| read.module.is_some())
+    }
+
+    /// Have [`Vm::module_text`] give `read` for `path`.
+    pub(crate) fn keep_module_text(&mut self, path: &std::path::Path, read: ModuleText) {
+        self.module_texts.insert(strip_verbatim(path), read);
+    }
+
+    /// The syntax tree of the module at canonical `path`, for what is asked
+    /// of it apart from its load. Its compiled text waits for that load; a
+    /// JavaScript file's is read again.
+    fn peek_module(&mut self, path: &std::path::Path) -> Result<(crate::lang::dialect::JsText, crate::parse::ast::Program), Thrown> {
+        let mut read = self.module_text(path)?;
+        let ast = read.parse(path)?;
+        if crate::lang::dialect::wanted(path) {
+            let text = read.text.clone();
+            self.keep_module_text(path, read);
+            return Ok((text, ast));
+        }
+        Ok((read.text, ast))
+    }
+
     /// Allocate a fresh live global slot from the eval pool (UNINITIALIZED),
     /// for module-loader bookkeeping (canonical namespace/source binding slots).
     pub(crate) fn alloc_module_shared_slot(&mut self) -> Result<u32, Thrown> {
@@ -974,26 +1065,17 @@ impl<'p> Vm<'p> {
             return Ok(Value::heap(ns_idx));
         }
         // Node's builtins and CommonJS files, for a program run with Node's
-        // globals: a namespace over what they export. Reuse source text if
-        // `node_format` already read the file to detect ES module syntax.
+        // globals: a namespace over what they export.
         #[cfg(feature = "node")]
-        let prefetched_code = if self.node_installed {
-            let (special, src) =
-                self.node_import_special_or_source(&path, self.module_max_bytes.is_none())?;
-            if let Some(ns) = special {
+        if self.node_installed {
+            if let Some(ns) = self.node_import_special(&path)? {
                 return Ok(ns);
             }
-            src
-        } else {
-            None
-        };
-        #[cfg(not(feature = "node"))]
-        let prefetched_code: Option<String> = None;
-        let code = match prefetched_code {
-            Some(s) => s,
-            None => self.read_module_text(&path)?,
-        };
-        let ast = crate::lang::ts::parse_module_file(&path, &code).map_err(Thrown)?;
+        }
+        let mut read = self.module_text(&path)?;
+        let ast = read.parse(&path)?;
+        let origin = read.text.origin();
+        let code = read.text.code;
         let mut prog = match crate::compile::compile_eval(
             &ast,
             &code,
@@ -1009,7 +1091,7 @@ impl<'p> Vm<'p> {
             Vec::new(),
             false,
             false,
-            None,
+            origin,
             Some(self.static_key_plan_budget()),
             None,
             None,
@@ -2039,15 +2121,12 @@ impl<'p> Vm<'p> {
         if let Some(&tla) = self.module_tla_cache.get(&path) {
             return tla;
         }
-        let Ok(code) = self.read_module_text(&path) else {
-            return false;
-        };
-        let Ok(ast) = crate::lang::ts::parse_module_file(&path, &code) else {
+        let Ok((text, ast)) = self.peek_module(&path) else {
             return false;
         };
         let Ok(prog) = crate::compile::compile_eval(
             &ast,
-            &code,
+            &text.code,
             true,
             false,
             None,
@@ -2155,14 +2234,13 @@ impl<'p> Vm<'p> {
             return Ok(cached.clone());
         }
         let confined = self.module_root.is_some();
-        let code = self.read_module_text(&path).map_err(|err| {
+        let (_, ast) = self.peek_module(&path).map_err(|err| {
             if confined || err.0 != MODULE_NOT_FOUND {
                 err
             } else {
                 err_resolve_spec(&path.to_string_lossy())
             }
         })?;
-        let ast = crate::lang::ts::parse_module_file(&path, &code).map_err(Thrown)?;
         let dir = path.parent().map(|p| p.to_path_buf());
         let mut out = Vec::new();
         for s in &ast.body {
@@ -2657,11 +2735,7 @@ impl<'p> Vm<'p> {
     fn read_static_exports(&mut self, dep: &std::path::Path) -> crate::vm::ModuleStaticExports {
         use crate::parse::ast::{ExportDecl, ExportDefault, ModuleExportName, Stmt, VarKind};
         let mut t = crate::vm::ModuleStaticExports::default();
-        let Ok(code) = self.read_module_text(dep) else {
-            t.unknown = true;
-            return t;
-        };
-        let Ok(ast) = crate::lang::ts::parse_module_file(dep, &code) else {
+        let Ok((_, ast)) = self.peek_module(dep) else {
             t.unknown = true;
             return t;
         };

@@ -23,8 +23,12 @@
 pub(crate) mod resolve;
 
 #[cfg(feature = "node")]
+mod codec;
+#[cfg(feature = "node")]
 mod packages;
 #[cfg(feature = "node")]
 mod runtime;
+#[cfg(feature = "node")]
+pub(crate) use packages::nearest_package;
 #[cfg(feature = "node")]
 pub(crate) use runtime::*;

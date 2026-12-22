@@ -1432,6 +1432,12 @@ impl<'s> Parser<'s> {
                             };
                             self.bump_after_operand()?;
                             let Some(phase) = phase else {
+                                if self.goal != Goal::Module {
+                                    return Err(SyntaxError::new(
+                                        "SyntaxError: Cannot use 'import.meta' outside a module",
+                                        start,
+                                    ));
+                                }
                                 return Ok(Expr::ImportMeta);
                             };
                             return self.parse_import_call(phase);

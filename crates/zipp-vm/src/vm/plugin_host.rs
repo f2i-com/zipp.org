@@ -769,6 +769,24 @@ extern "C" fn host_run_zbc_program(
             }
             return ZippStatus::CompileError as i32;
         }
+        // This runs one program. A module's requests are other files', which
+        // only the loader links: `compile_to_js` gives it the text to.
+        if !program.module_imports.is_empty()
+            || !program.module_reexports.is_empty()
+            || !program.module_star_reexports.is_empty()
+            || !program.module_ns_reexports.is_empty()
+        {
+            if !out_err.is_null() {
+                let text = "SyntaxError: a compiled program cannot import other modules; the host links the modules of a language that compiles to JavaScript";
+                unsafe { *out_err = ZippOwnedBuf::from_string(text.into()) };
+            }
+            return ZippStatus::NotSupported as i32;
+        }
+        // Top-level await suspends the program: it ends when its body does.
+        let awaits = program.functions.first().is_some_and(|main| {
+            use crate::bytecode::Instr;
+            main.code.iter().any(|i| matches!(i, Instr::Await { .. } | Instr::ForAwaitNext { .. }))
+        });
         let arena = crate::vm::eval_arena::EvalArena::default();
         let mut vm = Vm::new_with_arena(&program, &arena);
         vm.host_262 = false;
@@ -802,7 +820,7 @@ extern "C" fn host_run_zbc_program(
             let attach_fn: AutoAttachFn = unsafe { std::mem::transmute(gpu_attach) };
             let _ = attach_fn(host_vtable_ptr(), (&mut vm as *mut Vm) as *mut c_void);
         }
-        match vm.run() {
+        match if awaits { vm.run_module() } else { vm.run() } {
             Ok(_) => {
                 if !out_stdout.is_null() {
                     let text = if stream_stdout == 0 {

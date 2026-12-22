@@ -199,6 +199,13 @@ pub(crate) fn parse_auto_located_for_run(
     }
 }
 
+/// The CommonJS-shaped script `src` about to run, its functions' bodies left
+/// unread when `skip_fn_bodies`.
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+pub(crate) fn parse_script_for_run(src: &str, skip_fn_bodies: bool) -> Result<Program, ParseFailure> {
+    parse_script_with_located_opts(src, !pure_script_goal(), false, skip_fn_bodies)
+}
+
 /// What an eval call site knows that the source text cannot say.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct EvalFlags {

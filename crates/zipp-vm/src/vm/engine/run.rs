@@ -161,18 +161,20 @@ console.log("module-rec:" + sum);
             std::env::temp_dir().join(format!("zipp-tier-a-module-pin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create module-pin temp dir");
         let path = dir.join("entry.mjs");
-        std::fs::write(&path, MODULE_SRC).expect("write module-pin entry");
+        let read = crate::vm::ModuleText {
+            text: crate::lang::dialect::JsText::plain(MODULE_SRC.to_string()),
+            module: Some(crate::front::parse_module(MODULE_SRC).expect("module entry parses")),
+        };
 
         let host_ast = crate::front::parse_script("").expect("empty host parses");
         let host =
             crate::compile::compile_main_program(&host_ast, "").expect("empty host compiles");
         let mut vm = Vm::new(&host);
         vm.set_module_base_dir(Some(dir.clone()));
-        let result = vm.run_module_entry(&path);
+        let result = vm.run_module_entry(&path, read);
         let output = vm.output.clone();
         let capacity = vm.reg_capacity;
 
-        let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
         result.expect("fresh module entry runs");
         assert_eq!(output, ["module-rec:2176"]);
@@ -441,16 +443,20 @@ impl<'p> Vm<'p> {
         self.uncaught_in_promise = false;
     }
 
-    /// Run a MODULE as the program entry. The top-level body (func 0) is an async
-    /// activation so top-level `await` works; the event loop then drains to
-    /// completion (settling promises, running queued async tests). An uncaught
-    /// top-level rejection is surfaced as the program error.
-    /// Run an ENTRY module that contains STATIC IMPORTS through the module
-    /// loader: dependencies link before the body evaluates. The loader path
-    /// is synchronous, so a top-level await in such an entry surfaces the
-    /// explicit not-yet-supported TypeError (B15 lifts that).
+    /// Run a MODULE as the program entry, through the module loader:
+    /// dependencies link before the body evaluates, and the event loop then
+    /// drains to completion (top-level `await`, settling promises, running
+    /// queued async tests). An uncaught top-level rejection is surfaced as the
+    /// program error.
+    ///
+    /// The entry is read and parsed before there is a VM: the loader takes
+    /// `read` as what it found at `path`.
     #[cfg(not(feature = "wasm-no-fs-loader"))]
-    pub fn run_module_entry(&mut self, path: &std::path::Path) -> Result<Value, Thrown> {
+    pub(crate) fn run_module_entry(
+        &mut self,
+        path: &std::path::Path,
+        read: crate::vm::ModuleText,
+    ) -> Result<Value, Thrown> {
         // The host (harness) script may have already run on this Vm — do NOT
         // re-setup (re-hoisting would re-materialize host functions, losing
         // properties assigned to them, e.g. assert.sameValue).
@@ -468,6 +474,7 @@ impl<'p> Vm<'p> {
         // composition.
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         self.reserve_jit_regs();
+        self.set_module_entry(path, read);
         let r = self.import_module(path, None);
         // An ENTRY whose top-level await suspended finishes through the
         // microtask drain below; if its body promise then REJECTED, that

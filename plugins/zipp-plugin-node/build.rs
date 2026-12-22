@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 const PARTS: &[(&str, &str)] = &[
     ("bootstrap", "bootstrap.js"),
+    ("primordials", "primordials.js"),
     ("timers", "timers.js"),
     ("clone", "clone.js"),
     ("url_whatwg", "url_whatwg.js"),

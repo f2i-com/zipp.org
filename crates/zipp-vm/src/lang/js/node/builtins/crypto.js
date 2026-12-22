@@ -3,17 +3,22 @@
 // unpredictable enough for ids, not for keys.
 (function (host, builtin) {
   "use strict";
+  const {
+    ArrayFrom, DataView, Error, Int32Array, MathAbs, MathFloor, MathRandom, MathSin, ObjectKeys,
+    String, Uint8Array,
+  } = host.primordials;
+  const process = () => host.part("process").process;
   const { Buffer } = builtin("buffer");
   function fillRandom(view) {
     const u8 = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-    for (let i = 0; i < u8.length; i++) u8[i] = (Math.random() * 256) | 0;
+    for (let i = 0; i < u8.length; i++) u8[i] = (MathRandom() * 256) | 0;
     return view;
   }
   function randomUUID() {
     const b = fillRandom(new Uint8Array(16));
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    const h = Array.from(b, (x) => (x < 16 ? "0" : "") + x.toString(16)).join("");
+    const h = ArrayFrom(b, (x) => (x < 16 ? "0" : "") + x.toString(16)).join("");
     return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
   }
   const rotl = (x, n) => (x << n) | (x >>> (32 - n));
@@ -37,9 +42,9 @@
     const dv = new DataView(out.buffer);
     if (littleEndian) {
       dv.setUint32(total - 8, bitLen >>> 0, true);
-      dv.setUint32(total - 4, Math.floor(bitLen / 2 ** 32), true);
+      dv.setUint32(total - 4, MathFloor(bitLen / 2 ** 32), true);
     } else {
-      dv.setUint32(total - 8, Math.floor(bitLen / 2 ** 32), false);
+      dv.setUint32(total - 8, MathFloor(bitLen / 2 ** 32), false);
       dv.setUint32(total - 4, bitLen >>> 0, false);
     }
     return out;
@@ -111,7 +116,7 @@
   }
   const S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
     4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
-  const KMD5 = Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 2 ** 32) | 0);
+  const KMD5 = ArrayFrom({ length: 64 }, (_, i) => MathFloor(MathAbs(MathSin(i + 1)) * 2 ** 32) | 0);
   function md5(bytes) {
     const H = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
     const msg = pad(bytes, true);
@@ -180,7 +185,7 @@
     randomBytes(n, cb) {
       const b = fillRandom(Buffer.alloc(n));
       if (typeof cb === "function") {
-        process.nextTick(cb, null, b);
+        process().nextTick(cb, null, b);
         return undefined;
       }
       return b;
@@ -188,20 +193,20 @@
     randomFillSync: fillRandom,
     randomFill(buf, cb) {
       fillRandom(buf);
-      process.nextTick(cb, null, buf);
+      process().nextTick(cb, null, buf);
     },
     randomInt(min, max) {
       if (max === undefined) {
         max = min;
         min = 0;
       }
-      return min + Math.floor(Math.random() * (max - min));
+      return min + MathFloor(MathRandom() * (max - min));
     },
     getRandomValues: fillRandom,
     webcrypto: { getRandomValues: fillRandom, randomUUID, subtle: {} },
     createHash: (algorithm) => new Hash(algorithm),
     createHmac: (algorithm, key) => new Hash(algorithm, key),
-    getHashes: () => Object.keys(digests),
+    getHashes: () => ObjectKeys(digests),
     timingSafeEqual: (a, b) => a.length === b.length && a.every((x, i) => x === b[i]),
   };
 })

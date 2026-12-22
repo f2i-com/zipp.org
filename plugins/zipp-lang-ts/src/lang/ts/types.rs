@@ -162,11 +162,20 @@ impl<'s> Parser<'s> {
     fn ts_primary_type(&mut self) -> PResult<()> {
         match &self.cur().kind {
             TokenKind::Ident {
+                name,
                 kw,
                 had_escape,
                 private: false,
                 ..
             } => {
+                // `number` and its like take no arguments: the `<` of
+                // `x as number < 2` is a comparison.
+                let keyword_type = !*had_escape
+                    && matches!(
+                        &**name,
+                        "any" | "unknown" | "never" | "object" | "undefined" | "string" | "number"
+                            | "bigint" | "boolean" | "symbol"
+                    );
                 let kw = if *had_escape { Keyword::None } else { *kw };
                 match kw {
                     Keyword::Typeof => {
@@ -190,8 +199,10 @@ impl<'s> Parser<'s> {
                         Err(self.err_here("SyntaxError: type expected"))
                     }
                     _ => {
-                        self.ts_entity_name()?;
-                        self.ts_type_args_on_line()
+                        if self.ts_entity_name()? || !keyword_type {
+                            self.ts_type_args_on_line()?;
+                        }
+                        Ok(())
                     }
                 }
             }
@@ -231,12 +242,14 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `A.B.C` — the dotted name of a type or a `typeof` query.
-    fn ts_entity_name(&mut self) -> PResult<()> {
+    /// `A.B.C` — the dotted name of a type or a `typeof` query. Whether it
+    /// had a dot.
+    fn ts_entity_name(&mut self) -> PResult<bool> {
         if !matches!(self.cur().kind, TokenKind::Ident { private: false, .. }) {
             return Err(self.err_here("SyntaxError: type expected"));
         }
         self.bump(false)?;
+        let dotted = self.at(Punct::Dot);
         while self.at(Punct::Dot) {
             self.bump(false)?;
             if !matches!(self.cur().kind, TokenKind::Ident { .. }) {
@@ -244,7 +257,7 @@ impl<'s> Parser<'s> {
             }
             self.bump(false)?;
         }
-        Ok(())
+        Ok(dotted)
     }
 
     /// Type arguments after a type's name, which must be on its line.

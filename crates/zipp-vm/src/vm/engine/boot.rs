@@ -1235,9 +1235,11 @@ impl<'p> Vm<'p> {
             #[cfg(feature = "node")]
             node_host: Value::UNDEFINED,
             #[cfg(feature = "node")]
-            node_cjs: Value::UNDEFINED,
+            node_outer: Vec::new(),
             #[cfg(feature = "node")]
-            node_last_format_source: None,
+            node_cjs: Value::UNDEFINED,
+            #[cfg(not(feature = "wasm-no-fs-loader"))]
+            module_texts: rustc_hash::FxHashMap::default(),
             #[cfg(feature = "php")]
             php_output: Vec::new(),
             #[cfg(feature = "php")]

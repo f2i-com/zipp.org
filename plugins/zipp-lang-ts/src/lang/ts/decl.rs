@@ -75,8 +75,40 @@ impl<'s> Parser<'s> {
                 let s = self.ts_import_equals(pos, false)?;
                 Ok(Some(s))
             }
+            "import" | "export" if self.scopes.at_script_top_level() => {
+                self.ts_script_module_item()
+            }
             _ => Ok(None),
         }
+    }
+
+    /// An `import` or `export` at a script's top level. The forms that only
+    /// name types leave nothing, so they do not make the file a module (Node
+    /// decides from the text without its types), and `export = v` is a
+    /// CommonJS module's `module.exports = v`. `None` leaves any other to the
+    /// JavaScript parser, which refuses it.
+    fn ts_script_module_item(&mut self) -> PResult<Option<Stmt>> {
+        let pos = self.cur().span.start;
+        let saved = self.peek_state();
+        let import = self.at_kw(Keyword::Import);
+        self.bump(false)?;
+        if import {
+            if self.ts_import_is_type()? {
+                return self.ts_import_rest(pos).map(Some);
+            }
+        } else if self.eat(Punct::Eq, true)? {
+            let value = self.parse_assign_full()?;
+            self.semicolon()?;
+            return Ok(Some(lower::assign_member_stmt(&"module".into(), &"exports".into(), value)));
+        } else if self.ts_at("type")
+            || (self.ts_at("as") && self.ts_peek(|p| p.ts_at("namespace"))?)
+            || ((self.ts_at("interface") || self.ts_at("declare"))
+                && self.ts_next_is_ident_on_line()?)
+        {
+            return self.ts_export_rest(pos).map(Some);
+        }
+        self.peek_restore(saved);
+        Ok(None)
     }
 
     /// The source after the current token, past blanks, starts with the word
@@ -598,6 +630,7 @@ impl<'s> Parser<'s> {
                 if !exported {
                     self.ts_state.imports.insert(super::name_key(&local), false);
                 }
+                self.ts_state.required.push(local.clone());
                 return Ok(Stmt::Import(Box::new(ImportDecl {
                     specifiers: vec![ImportSpecifier::Namespace(local)],
                     source,
@@ -662,15 +695,7 @@ impl<'s> Parser<'s> {
         if self.ts_import_equals_here()? {
             return self.ts_import_equals(pos, false);
         }
-        // `import type …` — but `import type from "m"` and `import type, {…}`
-        // bind a default import named `type`.
-        let type_only = self.ts_at("type")
-            && self.ts_peek(|p| {
-                p.at(Punct::LBrace)
-                    || p.at(Punct::Star)
-                    || (p.is_binding_ident() && !p.ts_at("from"))
-            })?;
-        if type_only {
+        if self.ts_import_is_type()? {
             self.bump(false)?;
             if self.at(Punct::Star) {
                 self.bump(false)?;
@@ -748,6 +773,17 @@ impl<'s> Parser<'s> {
             attributes,
             phase,
         })))
+    }
+
+    /// After `import`: is this an `import type …`? `import type from "m"` and
+    /// `import type, {…}` bind a default import named `type`.
+    fn ts_import_is_type(&mut self) -> PResult<bool> {
+        Ok(self.ts_at("type")
+            && self.ts_peek(|p| {
+                p.at(Punct::LBrace)
+                    || p.at(Punct::Star)
+                    || (p.is_binding_ident() && !p.ts_at("from"))
+            })?)
     }
 
     /// At the binding after `import`: `x =` or `type x =`.
@@ -843,15 +879,34 @@ impl<'s> Parser<'s> {
 
     /// An export declaration after `export`.
     fn ts_export_rest(&mut self, pos: u32) -> PResult<Stmt> {
-        // `export = value;` — the module's one export, its default here.
+        // `export = value;` — the module's one export: its default, and under
+        // the name `require` takes the module's value from.
         if self.at(Punct::Eq) {
             self.bump(true)?;
             let e = self.parse_assign_full()?;
             self.semicolon()?;
-            self.record_export_name(&ModuleExportName::Ident("default".into()), pos)?;
-            return Ok(Stmt::Export(Box::new(ExportDecl::Default(
-                ExportDefault::Expr(e),
-            ))));
+            let local: Name = "%export".into();
+            let mut specifiers = Vec::new();
+            for exported in [
+                ModuleExportName::Ident("default".into()),
+                ModuleExportName::Str(crate::parse::token::StrVal::Utf8("module.exports".into())),
+            ] {
+                self.record_export_name(&exported, pos)?;
+                specifiers.push(ExportSpecifier {
+                    local: ModuleExportName::Ident(local.clone()),
+                    exported,
+                });
+            }
+            // `(0, value)`: a function without a name does not get this one.
+            let value = Expr::Seq(vec![Expr::Num(0.0), e]);
+            return Ok(self.ts_emit(vec![
+                lower::var_stmt(VarKind::Const, &local, Some(value)),
+                Stmt::Export(Box::new(ExportDecl::Named {
+                    specifiers,
+                    source: None,
+                    attributes: Vec::new(),
+                })),
+            ]));
         }
         if self.at(Punct::LBrace) {
             return self.ts_export_named(pos);

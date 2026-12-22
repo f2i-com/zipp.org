@@ -195,7 +195,13 @@ impl<'p> Vm<'p> {
             return Err(Thrown::from_static("TypeError: source is not iterable"));
         }
         if self.is_callable(method) {
-            let list = self.iterator_to_list(src, method)?;
+            // The list is complete before anything is made of it, so a
+            // built-in's own iterator need not be driven to fill it.
+            let list = if self.builtin_iter_pristine(src, method, false) {
+                self.positional_iteration_elements(src)?
+            } else {
+                self.iterator_to_list(src, method)?
+            };
             return Ok((list.len(), Some(list)));
         }
         let lenv = self.get_prop(src, "length")?;
@@ -3726,7 +3732,7 @@ impl<'p> Vm<'p> {
             TE_ENCODE | TE_ENCODE_INTO | TE_ENCODING_GET | TD_DECODE | TD_ENCODING_GET
             | TD_FATAL_GET | TD_IGNORE_BOM_GET => self.text_codec_native(id, this, args)?,
             #[cfg(feature = "node")]
-            NODE_HOST_WRITE..=NODE_HOST_TIMER | NODE_HOST_CLONE_FAST | NODE_HOST_CLONE_OP => {
+            NODE_HOST_WRITE..=NODE_HOST_TIMER | NODE_HOST_CLONE_FAST..=NODE_HOST_BTOA => {
                 self.node_host_native(id, args)?
             }
             #[cfg(feature = "php")]
@@ -6031,7 +6037,7 @@ impl<'p> Vm<'p> {
         let mut out = self.guest_string_with_capacity(out_len)?;
         let bytes = self.u8_bytes(idx, len).ok_or_else(detached)?;
         if base64 {
-            to_base64_into(bytes, url, omit, &mut out);
+            base64::to_base64_into(bytes, url, omit, &mut out);
         } else {
             for &byte in bytes {
                 let [high, low] = hex_lower(byte);
@@ -6100,7 +6106,7 @@ impl<'p> Vm<'p> {
         };
         let mut bytes = Vec::new();
         let result = if base64 {
-            from_base64(&input, url, lch, max_len, &mut bytes)
+            base64::from_base64(&input, url, lch, max_len, &mut bytes)
         } else {
             from_hex(&input, units, max_len, &mut bytes)
         };
@@ -6124,15 +6130,13 @@ impl<'p> Vm<'p> {
         args: &[Value],
     ) -> Result<Value, Thrown> {
         use native::*;
+        // `None` is another constructor: a subclass, or any that is given.
         let kind = self
             .ta_ctors
             .iter()
             .position(|&c| this.is_heap() && c == this.heap_index());
         if kind.is_none() {
-            if this.is_heap()
-                && self.ta_base_ctor != 0
-                && this.heap_index() == self.ta_base_ctor
-            {
+            if this.is_heap() && self.ta_base_ctor != 0 && this.heap_index() == self.ta_base_ctor {
                 if id == TA_FROM {
                     self.array_from(
                         Value::UNDEFINED,
@@ -6939,7 +6943,7 @@ fn hex_upper(b: u8) -> [u8; 2] {
     [H[(b >> 4) as usize], H[(b & 0xF) as usize]]
 }
 
-fn hex_val(b: u8) -> Result<u8, ()> {
+pub(crate) fn hex_val(b: u8) -> Result<u8, ()> {
     match b {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
@@ -6953,7 +6957,7 @@ fn hex_val(b: u8) -> Result<u8, ()> {
 /// holds only Unicode scalar values, so the lone-surrogate URIError branch is
 /// unreachable here.
 /// A byte → its two lowercase hex ASCII digits.
-fn hex_lower(b: u8) -> [u8; 2] {
+pub(crate) fn hex_lower(b: u8) -> [u8; 2] {
     const D: &[u8; 16] = b"0123456789abcdef";
     [D[(b >> 4) as usize], D[(b & 0xf) as usize]]
 }
@@ -7085,96 +7089,8 @@ fn from_hex(input: &str, units: usize, max_len: usize, out: &mut Vec<u8>) -> Res
     Ok(out.len() * 2)
 }
 
-/// FromBase64 (ECMA-262). Accumulate one atomic four-sextet chunk in a
-/// register. Only ASCII characters can be consumed, so the original byte
-/// index also counts code units, including whitespace. The output retains
-/// the committed prefix on error for setFromBase64.
-fn from_base64(
-    input: &str,
-    url: bool,
-    lch: u8,
-    max_len: usize,
-    out: &mut Vec<u8>,
-) -> Result<usize, Thrown> {
-    let invalid = || Thrown::from_static("SyntaxError: invalid base64 string");
-    if max_len == 0 {
-        return Ok(0);
-    }
-    let mut chars = input.bytes().enumerate().filter(|&(_, b)| {
-        !matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ')
-    });
-    let mut read = 0;
-    let mut bits = 0u32;
-    let mut count = 0;
-    loop {
-        let Some((index, byte)) = chars.next() else {
-            if count == 0 {
-                return Ok(input.len());
-            }
-            if lch == 2 {
-                return Ok(read); // stop-before-partial
-            }
-            if lch == 1 || count == 1 {
-                return Err(invalid());
-            }
-            break; // loose, without padding
-        };
-        if byte == b'=' {
-            if count < 2 {
-                return Err(invalid());
-            }
-            if count == 2 {
-                match chars.next() {
-                    Some((_, b'=')) => {}
-                    None if lch == 2 => return Ok(read),
-                    _ => return Err(invalid()),
-                }
-            }
-            if chars.next().is_some() {
-                return Err(invalid());
-            }
-            break;
-        }
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' if !url => 62,
-            b'/' if !url => 63,
-            b'-' if url => 62,
-            b'_' if url => 63,
-            _ => return Err(invalid()),
-        };
-        // Validate this character before deciding whether accepting it
-        // would overflow the target. Never inspect later input in that case.
-        if count >= 2 && max_len - out.len() == count - 1 {
-            return Ok(read);
-        }
-        bits = (bits << 6) | u32::from(value);
-        count += 1;
-        if count == 4 {
-            out.extend_from_slice(&bits.to_be_bytes()[1..]);
-            bits = 0;
-            count = 0;
-            read = index + 1;
-            if out.len() == max_len {
-                return Ok(read);
-            }
-        }
-    }
-    // Strict decoding requires the unused low bits to be zero.
-    let shift = if count == 2 { 4 } else { 2 };
-    if lch == 1 && bits & ((1 << shift) - 1) != 0 {
-        return Err(invalid());
-    }
-    let tail = (bits >> shift).to_be_bytes();
-    out.extend_from_slice(&tail[5 - count..]);
-    Ok(input.len())
-}
-
-/// Encode bytes as base64 (Uint8Array.prototype.toBase64). `url` selects the
-/// base64url alphabet (`-_` for `+/`); `omit_padding` drops trailing `=`.
-fn base64_output_len(bytes: usize, omit_padding: bool) -> Result<usize, Thrown> {
+/// The length of `bytes` bytes as base64, without `=` when `omit_padding`.
+pub(crate) fn base64_output_len(bytes: usize, omit_padding: bool) -> Result<usize, Thrown> {
     let full = (bytes / 3)
         .checked_mul(4)
         .ok_or_else(invalid_native_string_length)?;
@@ -7186,42 +7102,6 @@ fn base64_output_len(bytes: usize, omit_padding: bool) -> Result<usize, Thrown> 
         _ => unreachable!(),
     };
     checked_native_output_add(full, tail)
-}
-
-fn to_base64_into(bytes: &[u8], url: bool, omit_padding: bool, out: &mut String) {
-    const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let t = if url { URL } else { STD };
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        let (b0, b1, b2) = (bytes[i], bytes[i + 1], bytes[i + 2]);
-        out.push(t[(b0 >> 2) as usize] as char);
-        out.push(t[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
-        out.push(t[(((b1 & 0xf) << 2) | (b2 >> 6)) as usize] as char);
-        out.push(t[(b2 & 0x3f) as usize] as char);
-        i += 3;
-    }
-    match bytes.len() - i {
-        1 => {
-            let b0 = bytes[i];
-            out.push(t[(b0 >> 2) as usize] as char);
-            out.push(t[((b0 & 3) << 4) as usize] as char);
-            if !omit_padding {
-                out.push('=');
-                out.push('=');
-            }
-        }
-        2 => {
-            let (b0, b1) = (bytes[i], bytes[i + 1]);
-            out.push(t[(b0 >> 2) as usize] as char);
-            out.push(t[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
-            out.push(t[((b1 & 0xf) << 2) as usize] as char);
-            if !omit_padding {
-                out.push('=');
-            }
-        }
-        _ => {}
-    }
 }
 
 /// `escape(string)` (Annex B B.2.1.1): keep `A-Za-z0-9@*_+-./`, encode any

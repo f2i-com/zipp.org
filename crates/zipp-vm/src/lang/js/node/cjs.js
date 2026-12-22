@@ -6,10 +6,12 @@
 // the other module's `exports` as far as it had got.
 (function (host) {
   "use strict";
-  const call = Function.prototype.call.bind(Function.prototype.call);
-  const ObjectCreate = Object.create;
-  const ObjectKeys = Object.keys;
-  const hasOwn = Object.prototype.hasOwnProperty;
+  const {
+    Error, FunctionPrototypeCall, JSONParse, MathMax, ObjectCreate, ObjectKeys,
+    ObjectPrototypeHasOwnProperty, Promise, Proxy, Set, String, TypeError, console, uncurryThis,
+  } = host.primordials;
+  const call = uncurryThis(FunctionPrototypeCall);
+  const hasOwn = ObjectPrototypeHasOwnProperty;
   const cache = ObjectCreate(null);
   const resolveCache = ObjectCreate(null);
   const builtinCache = ObjectCreate(null);
@@ -28,7 +30,7 @@
     return typeof id === "string" && (id.startsWith("node:") || builtinSet.has(id));
   }
   function dirname(p) {
-    const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+    const i = MathMax(p.lastIndexOf("/"), p.lastIndexOf("\\"));
     if (i < 0) return ".";
     if (i === 0) return p.slice(0, 1);
     if (i === 2 && p[1] === ":") return p.slice(0, 3);
@@ -105,18 +107,29 @@
   function stripBOM(s) {
     return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
   }
+  // An ES module's value for `require`: what it exports as "module.exports",
+  // else its namespace.
+  function requireEsm(filename) {
+    const ns = host.importEsm(filename);
+    return "module.exports" in ns ? ns["module.exports"] : ns;
+  }
   function loadFile(filename, parent) {
     const hit = cache[filename];
     if (hit) return hit.exports;
     const format = host.format(filename);
-    if (format === "module") return host.importEsm(filename);
+    if (format === "module") return requireEsm(filename);
     const m = new Module(filename, parent);
     cache[filename] = m;
     try {
       if (format === "json") {
-        m.exports = JSON.parse(stripBOM(host.readFile(filename, true)));
+        m.exports = JSONParse(stripBOM(host.readFile(filename, true)));
       } else {
         const fn = host.compileCjs(null, filename);
+        // Its text turned out to be an ES module's (see `node_format`).
+        if (fn === null) {
+          delete cache[filename];
+          return requireEsm(filename);
+        }
         call(fn, m.exports, m.exports, makeRequire(m), m, filename, m.path);
       }
     } catch (e) {
@@ -171,10 +184,12 @@
   function builtin(name) {
     if (name in builtinCache) return builtinCache[name];
     let value;
-    if (name === "process") value = globalThis.process;
+    if (name === "process") value = host.part("process").process;
     else if (name === "timers") {
+      const { setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate } = host.part("timers");
       value = { setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate };
     } else if (name === "timers/promises") {
+      const { setTimeout, setImmediate } = host.part("timers");
       value = {
         setTimeout: (ms, v) => new Promise((r) => setTimeout(() => r(v), ms)),
         setImmediate: (v) => new Promise((r) => setImmediate(() => r(v))),

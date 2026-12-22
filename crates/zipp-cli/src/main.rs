@@ -107,6 +107,7 @@ pub(crate) fn enable_node_runtime(path: &str, program_args: &[String]) {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     zipp_vm::set_unhandled_rejections_fatal(true);
+    zipp_vm::frontend::set_dialect_compiler(plugins::compile_dialect);
 
     let stats = std::env::var_os("ZIPP_SHAPESTATS").is_some();
     let bstats = std::env::var_os("ZIPP_BUILTINSTATS").is_some();
@@ -251,7 +252,7 @@ pub(crate) fn emit(outcome: zipp_vm::Outcome) -> Result<(), String> {
     }
 }
 
-fn code_cache_dir() -> Option<PathBuf> {
+pub(crate) fn code_cache_dir() -> Option<PathBuf> {
     if let Ok(v) = std::env::var("ZIPP_CACHE_DIR") {
         return if v.is_empty() {
             None
@@ -269,6 +270,12 @@ fn code_cache_dir() -> Option<PathBuf> {
 }
 
 fn run_js_file(path: &str, harness: Option<&str>, pgo_training: bool) -> Result<(), String> {
+    if harness.is_none() && !pgo_training {
+        // A script or an ES module, as its name, its package or its text says.
+        enable_node_runtime(path, &[]);
+        zipp_vm::set_code_cache(code_cache_dir());
+        return emit(zipp_vm::run_file_as_node(Path::new(path))?);
+    }
     let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
     let base_dir = Path::new(path).parent().map(|p| {
         if p.as_os_str().is_empty() {
@@ -278,14 +285,7 @@ fn run_js_file(path: &str, harness: Option<&str>, pgo_training: bool) -> Result<
         }
     });
     match harness {
-        None if pgo_training => emit(zipp_vm::run_for_pgo_training(&src, base_dir)?),
-        None => {
-            enable_node_runtime(path, &[]);
-            let name = std::path::absolute(path).unwrap_or_else(|_| path.into());
-            let name = name.to_string_lossy();
-            zipp_vm::set_code_cache(code_cache_dir());
-            emit(zipp_vm::run_file_then_exit(&src, base_dir, &name)?)
-        }
+        None => emit(zipp_vm::run_for_pgo_training(&src, base_dir)?),
         Some(_) if pgo_training => Err("--pgo-training does not accept a harness prelude".into()),
         Some(h) => {
             let hsrc =
@@ -337,6 +337,7 @@ fn parse_global_plugin_flags(args: &[String]) -> Result<(zipp_plugin_api::Plugin
 fn run(args: &[String]) -> Result<(), String> {
     let (policy, start_idx) = parse_global_plugin_flags(args)?;
     let args = &args[start_idx..];
+    plugins::set_dialect_policy(&policy);
     let Some(first) = args.first().map(String::as_str) else {
         print_help();
         return Ok(());
@@ -461,6 +462,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 .ok_or("usage: zipp run [--lang=<name>] <file> [args...]")?;
             let extra = &rest[idx + 1..];
             dispatch_file(lang.as_deref(), file, extra, &policy)
+        }
+        // `zipp node FILE` is `zipp FILE`: the core runs files as Node does.
+        "node" | "nodejs" if rest.first().is_some_and(|a| !a.starts_with('-')) => {
+            dispatch_file(None, &rest[0], &rest[1..], &policy)
         }
         // Known language/runtime/accelerator plugin commands — lazily load ONLY the requested plugin!
         "ts" | "typescript" | "py" | "python" | "php" | "rs" | "rust" | "lua" | "node" | "nodejs"

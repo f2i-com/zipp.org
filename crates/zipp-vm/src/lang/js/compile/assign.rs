@@ -453,9 +453,10 @@ impl<'a> FnCompiler<'a> {
         val: Reg,
     ) -> R<()> {
         if let Some(init) = default {
-            // `[a = function(){}] = arr` ⇒ the default function takes name "a".
+            // `[a = function(){}] = arr` ⇒ the default function takes name "a";
+            // `[(a) = function(){}]` leaves it unnamed, as `(a) = …` does.
             let name = match target {
-                Target::Ident { name, .. } => Some(name.to_string()),
+                Target::Ident { name, covered: false } => Some(name.to_string()),
                 _ => None,
             };
             self.apply_default_in_place_named(val, init, name.as_deref())?;

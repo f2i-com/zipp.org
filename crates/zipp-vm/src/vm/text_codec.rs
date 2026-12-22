@@ -41,7 +41,7 @@ fn encoding_name(e: u8) -> &'static str {
 /// A string's WTF-8 bytes as UTF-8: each lone surrogate (`ED A0..=BF xx`; a
 /// pair is always one four-byte sequence in WTF-8) becomes U+FFFD, as the
 /// conversion to a USVString the encoder starts with does.
-fn usv_utf8(w: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+pub(crate) fn usv_utf8(w: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let lone = |i: usize| w[i] == 0xED && w.get(i + 1).is_some_and(|&b| b >= 0xA0);
     if !(0..w.len()).any(lone) {
         return std::borrow::Cow::Borrowed(w);

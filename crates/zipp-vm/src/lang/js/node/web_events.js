@@ -31,16 +31,18 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 (function (host) {
   "use strict";
-  const ObjectDefineProperty = Object.defineProperty;
-  const ObjectDefineProperties = Object.defineProperties;
-  const ObjectSetPrototypeOf = Object.setPrototypeOf;
-  const ObjectPrototypeIsPrototypeOf = Function.prototype.call.bind(Object.prototype.isPrototypeOf);
-  const ReflectApply = Reflect.apply;
-  const NumberIsInteger = Number.isInteger;
+  const {
+    ArrayIsArray, Boolean, Error, FinalizationRegistry, JSONStringify, Map, MathAbs,
+    NumberIsInteger, ObjectAssign, ObjectDefineProperties, ObjectDefineProperty, ObjectFreeze,
+    ObjectGetOwnPropertyDescriptor, ObjectIs, ObjectPrototypeIsPrototypeOf, ObjectSetPrototypeOf,
+    RangeError, ReflectApply, Set, String, Symbol, SymbolFor, TypeError, WeakMap, WeakRef, WeakSet,
+    uncurryThis,
+  } = host.primordials;
+  const isPrototypeOf = uncurryThis(ObjectPrototypeIsPrototypeOf);
   const SymbolToStringTag = Symbol.toStringTag;
-  const inspectCustom = Symbol.for("nodejs.util.inspect.custom");
+  const inspectCustom = SymbolFor("nodejs.util.inspect.custom");
   const kEnumerableProperty = { __proto__: null, enumerable: true };
-  const kEmptyObject = Object.freeze({ __proto__: null });
+  const kEmptyObject = ObjectFreeze({ __proto__: null });
 
   const EventEmitter = host.cjs().builtin("events");
   const { kMaxEventTargetListeners, kMaxEventTargetListenersWarned } = EventEmitter;
@@ -55,7 +57,7 @@
     return typeof inspect === "function" ? inspect(value, options) : host.inspect(value);
   }
   function nestedOptions(options, depth) {
-    return Object.assign({}, options, { depth });
+    return ObjectAssign({}, options, { depth });
   }
 
   // ---- errors: Node's codes and messages ----------------------------------
@@ -83,9 +85,9 @@
         return " Received " + host.inspect(v);
       case "string": {
         const s = v.length > 28 ? v.slice(0, 25) + "..." : v;
-        return " Received type string (" + (s.indexOf("'") === -1 ? "'" + s + "'" : JSON.stringify(s)) + ")";
+        return " Received type string (" + (s.indexOf("'") === -1 ? "'" + s + "'" : JSONStringify(s)) + ")";
       }
-      case "number": return " Received type number (" + (Object.is(v, -0) ? "-0" : String(v)) + ")";
+      case "number": return " Received type number (" + (ObjectIs(v, -0) ? "-0" : String(v)) + ")";
       case "bigint": return " Received type bigint (" + v + "n)";
       default: return " Received type " + typeof v + " (" + String(v) + ")";
     }
@@ -102,14 +104,14 @@
   }
   const errOutOfRange = (name, range, v) =>
     nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "' + name + '" is out of range. It must be ' + range + ". Received " +
-      (NumberIsInteger(v) && Math.abs(v) > 2 ** 32 ? addNumericalSeparator(String(v)) : Object.is(v, -0) ? "-0" : String(v)));
+      (NumberIsInteger(v) && MathAbs(v) > 2 ** 32 ? addNumericalSeparator(String(v)) : ObjectIs(v, -0) ? "-0" : String(v)));
   const errMissingArgs = (...names) =>
     nodeError(TypeError, "ERR_MISSING_ARGS", "The " + (names.length === 1 ? '"' + names[0] + '" argument' : '"' + names[0] + '" and "' + names[1] + '" arguments') + " must be specified");
   const errInvalidThis = (type) => nodeError(TypeError, "ERR_INVALID_THIS", 'Value of "this" must be of type ' + type);
   const errIllegalConstructor = () => nodeError(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor");
   const errEventRecursion = (type) => nodeError(Error, "ERR_EVENT_RECURSION", 'The event "' + type + '" is already being dispatched');
   function validateObject(value, name, allowArrayAndFunction) {
-    if (value === null || (!allowArrayAndFunction && Array.isArray(value)) ||
+    if (value === null || (!allowArrayAndFunction && ArrayIsArray(value)) ||
         (typeof value !== "object" && (!allowArrayAndFunction || typeof value !== "function"))) {
       throw errInvalidArgType(name, "of type object", value);
     }
@@ -212,7 +214,7 @@
   }
 
   // ---- Event, CustomEvent -----------------------------------------------------
-  const kIsEventTarget = Symbol.for("nodejs.event_target");
+  const kIsEventTarget = SymbolFor("nodejs.event_target");
   const kEvents = Symbol("kEvents");
   const kIsBeingDispatched = Symbol("kIsBeingDispatched");
   const kStop = Symbol("kStop");
@@ -220,7 +222,7 @@
   const kHandlers = Symbol("kHandlers");
   const kWeakHandler = Symbol("kWeak");
   const kResistStopPropagation = Symbol("kResistStopPropagation");
-  const kHybridDispatch = Symbol.for("nodejs.internal.kHybridDispatch");
+  const kHybridDispatch = SymbolFor("nodejs.internal.kHybridDispatch");
   const kRemoveWeakListenerHelper = Symbol("kRemoveWeakListenerHelper");
   const kCreateEvent = Symbol("kCreateEvent");
   const kNewListener = Symbol("kNewListener");
@@ -232,7 +234,7 @@
   const kInPassiveListener = Symbol("kInPassiveListener");
 
   const isTrustedSet = new WeakSet();
-  const isTrusted = Object.getOwnPropertyDescriptor({
+  const isTrusted = ObjectGetOwnPropertyDescriptor({
     get isTrusted() {
       return isTrustedSet.has(this);
     },
@@ -820,7 +822,7 @@
       const next = ReflectApply(nextMethod, iterator, []);
       if (next === null || (typeof next !== "object" && typeof next !== "function")) throw fail();
       if (next.done) break;
-      if (!ObjectPrototypeIsPrototypeOf(AbortSignal.prototype, next.value)) {
+      if (!isPrototypeOf(AbortSignal.prototype, next.value)) {
         throw codedTypeError("signals[" + signals.length + "] is not of type AbortSignal.");
       }
       signals.push(next.value);

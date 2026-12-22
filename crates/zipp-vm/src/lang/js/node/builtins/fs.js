@@ -26,6 +26,12 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 (function (host, builtin) {
   "use strict";
+  const {
+    Array, ArrayBufferIsView, Date, Error, Map, MathAbs, MathCeil, MathMax, MathMin, MathRandom,
+    Number, NumberIsInteger, ObjectDefineProperty, ObjectIs, ObjectSetPrototypeOf, PromiseReject,
+    PromiseResolve, RangeError, ReflectApply, String, Symbol, TextDecoder, TypeError, Uint8Array,
+  } = host.primordials;
+  const process = () => host.part("process").process;
   const { Buffer, _toBuffer } = builtin("buffer");
   const pathMod = builtin("path");
   function fsError(e, syscall, path) {
@@ -41,7 +47,7 @@
   function toPath(p) {
     if (typeof p === "string") return p;
     if (p && typeof p === "object" && typeof p.href === "string") return builtin("url").fileURLToPath(p.href);
-    if (ArrayBuffer.isView(p)) return new TextDecoder().decode(p);
+    if (ArrayBufferIsView(p)) return new TextDecoder().decode(p);
     throw new TypeError('The "path" argument must be of type string or an instance of Buffer or URL. Received ' + (p === null ? "null" : typeof p));
   }
   function op(name, syscall, path, a, b) {
@@ -75,7 +81,7 @@
       this.ino = 0;
       this.rdev = 0;
       this.blksize = 4096;
-      this.blocks = Math.ceil(raw.size / 512);
+      this.blocks = MathCeil(raw.size / 512);
     }
     isFile() { return this._kind === "file"; }
     isDirectory() { return this._kind === "dir"; }
@@ -126,13 +132,13 @@
       const enc = encodingOf(options);
       const flag = options && typeof options === "object" && options.flag;
       if (typeof data === "string" && enc && enc !== "utf8" && enc !== "utf-8") data = Buffer.from(data, enc);
-      op(flag === "a" ? "append" : "write", "open", path, ArrayBuffer.isView(data) ? data : String(data));
+      op(flag === "a" ? "append" : "write", "open", path, ArrayBufferIsView(data) ? data : String(data));
     },
     appendFileSync(path, data, options) {
       path = toPath(path);
       const enc = encodingOf(options);
       if (typeof data === "string" && enc && enc !== "utf8" && enc !== "utf-8") data = Buffer.from(data, enc);
-      op("append", "open", path, ArrayBuffer.isView(data) ? data : String(data));
+      op("append", "open", path, ArrayBufferIsView(data) ? data : String(data));
     },
     existsSync(path) {
       try {
@@ -195,7 +201,7 @@
       op("stat", "access", path, false);
     },
     mkdtempSync(prefix) {
-      const p = prefix + Math.random().toString(36).slice(2, 8);
+      const p = prefix + MathRandom().toString(36).slice(2, 8);
       fs.mkdirSync(p);
       return p;
     },
@@ -220,18 +226,18 @@
       } catch (e) {
         error = e;
       }
-      if (cb) process.nextTick(() => (error ? cb(error) : cb(null, result)));
+      if (cb) process().nextTick(() => (error ? cb(error) : cb(null, result)));
     };
   }
-  fs.exists = (path, cb) => process.nextTick(() => cb(fs.existsSync(path)));
+  fs.exists = (path, cb) => process().nextTick(() => cb(fs.existsSync(path)));
   fs.promises = {};
   for (const name of asyncNames) {
     const sync = fs[name + "Sync"];
     fs.promises[name] = (...args) => {
       try {
-        return Promise.resolve(sync(...args));
+        return PromiseResolve(sync(...args));
       } catch (e) {
-        return Promise.reject(e);
+        return PromiseReject(e);
       }
     };
   }
@@ -299,12 +305,12 @@
       op("append", "write", file.path, chunk);
     } else {
       const old = readWhole(file.path, "write");
-      const out = new Uint8Array(Math.max(old.length, at + chunk.length));
+      const out = new Uint8Array(MathMax(old.length, at + chunk.length));
       out.set(old);
       out.set(chunk, at);
       op("write", "write", file.path, out);
     }
-    file.size = file.append ? file.size + chunk.length : Math.max(file.size, at + chunk.length);
+    file.size = file.append ? file.size + chunk.length : MathMax(file.size, at + chunk.length);
     if (position === null) file.pos = at + chunk.length;
   }
   function positionOf(p) {
@@ -328,9 +334,9 @@
       const file = files.get(fd);
       let n = 0;
       if (fd === 0) {
-        const chunk = host.readStdin(Math.max(length, 1), true);
+        const chunk = host.readStdin(MathMax(length, 1), true);
         if (chunk !== null) {
-          n = Math.min(chunk.length, length);
+          n = MathMin(chunk.length, length);
           buffer.set(chunk.subarray(0, n), offset);
         }
       } else if (!file) {
@@ -342,7 +348,7 @@
       } else {
         const p = positionOf(position);
         const at = p === null ? file.pos : p;
-        n = Math.max(0, Math.min(length, file.data.length - at));
+        n = MathMax(0, MathMin(length, file.data.length - at));
         buffer.set(file.data.subarray(at, at + n), offset);
         if (p === null) file.pos = at + n;
       }
@@ -381,7 +387,7 @@
   // a program that never makes one never loads stream.
   function nodeError(Base, code, message) {
     const err = new Base(message);
-    Object.defineProperty(err, "toString", {
+    ObjectDefineProperty(err, "toString", {
       value() { return this.name + " [" + code + "]: " + this.message; },
       writable: true,
       configurable: true,
@@ -413,12 +419,12 @@
       "' " + reason + ". Received " + quoted(v));
   function errOutOfRange(name, range, v) {
     let shown = String(v);
-    if (Number.isInteger(v) && Math.abs(v) > 2 ** 32) shown = shown.replace(/(\d)(?=(\d{3})+$)/g, "$1_");
+    if (NumberIsInteger(v) && MathAbs(v) > 2 ** 32) shown = shown.replace(/(\d)(?=(\d{3})+$)/g, "$1_");
     return nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "' + name + '" is out of range. It must be ' + range + ". Received " + shown);
   }
   function validateInteger(v, name, min = 0, max = Number.MAX_SAFE_INTEGER) {
     if (typeof v !== "number") throw errInvalidArgType(name, "of type number", v);
-    if (!Number.isInteger(v)) throw errOutOfRange(name, "an integer", v);
+    if (!NumberIsInteger(v)) throw errOutOfRange(name, "an integer", v);
     if (v < min || v > max) throw errOutOfRange(name, ">= " + min + " && <= " + max, v);
   }
   function validateFunction(v, name) {
@@ -458,7 +464,7 @@
       throw errInvalidArgType("options.fd", "of type number or an instance of FileHandle", options.fd);
     }
     stream[kFs] = options.fs || fileOps;
-    const fd = Object.is(options.fd, -0) ? 0 : options.fd;
+    const fd = ObjectIs(options.fd, -0) ? 0 : options.fd;
     validateInteger(fd, "fd", 0, 2147483647);
     return fd;
   }
@@ -484,18 +490,18 @@
   function joinStream() {
     if (Readable) return;
     ({ Readable, Writable, finished } = builtin("stream"));
-    Object.setPrototypeOf(ReadStream.prototype, Readable.prototype);
-    Object.setPrototypeOf(ReadStream, Readable);
-    Object.setPrototypeOf(WriteStream.prototype, Writable.prototype);
-    Object.setPrototypeOf(WriteStream, Writable);
+    ObjectSetPrototypeOf(ReadStream.prototype, Readable.prototype);
+    ObjectSetPrototypeOf(ReadStream, Readable);
+    ObjectSetPrototypeOf(WriteStream.prototype, Writable.prototype);
+    ObjectSetPrototypeOf(WriteStream, Writable);
     WriteStream.prototype.destroySoon = Writable.prototype.end;
   }
   function deprecatedOpen(name) {
     let warned = false;
     return function open() {
-      if (warned || process.noDeprecation) return;
+      if (warned || process().noDeprecation) return;
       warned = true;
-      process.emitWarning(name + ".prototype.open() is deprecated", "DeprecationWarning", "DEP0135");
+      process().emitWarning(name + ".prototype.open() is deprecated", "DeprecationWarning", "DEP0135");
     };
   }
   const openReadFs = deprecatedOpen("ReadStream");
@@ -514,12 +520,12 @@
         if (args[0] === "open") {
           this.emit = orgEmit;
           callback();
-          Reflect.apply(orgEmit, this, args);
+          ReflectApply(orgEmit, this, args);
         } else if (args[0] === "error") {
           this.emit = orgEmit;
           callback(args[1]);
         } else {
-          Reflect.apply(orgEmit, this, args);
+          ReflectApply(orgEmit, this, args);
         }
       };
       stream.open();
@@ -607,11 +613,11 @@
     }
     Readable.call(this, options);
   }
-  Object.defineProperty(ReadStream.prototype, "autoClose", autoCloseAccessor("ReadStream", "_readableState"));
+  ObjectDefineProperty(ReadStream.prototype, "autoClose", autoCloseAccessor("ReadStream", "_readableState"));
   ReadStream.prototype.open = openReadFs;
   ReadStream.prototype._construct = construct;
   ReadStream.prototype._read = function (n) {
-    n = this.pos !== undefined ? Math.min(this.end - this.pos + 1, n) : Math.min(this.end - this.bytesRead + 1, n);
+    n = this.pos !== undefined ? MathMin(this.end - this.pos + 1, n) : MathMin(this.end - this.bytesRead + 1, n);
     if (n <= 0) {
       this.push(null);
       return;
@@ -645,7 +651,7 @@
     if (typeof cb === "function") finished(this, cb);
     this.destroy();
   };
-  Object.defineProperty(ReadStream.prototype, "pending", pendingAccessor);
+  ObjectDefineProperty(ReadStream.prototype, "pending", pendingAccessor);
 
   function WriteStream(path, options) {
     if (!(this instanceof WriteStream)) return new WriteStream(path, options);
@@ -688,7 +694,7 @@
     Writable.call(this, options);
     if (options.encoding) this.setDefaultEncoding(options.encoding);
   }
-  Object.defineProperty(WriteStream.prototype, "autoClose", autoCloseAccessor("WriteStream", "_writableState"));
+  ObjectDefineProperty(WriteStream.prototype, "autoClose", autoCloseAccessor("WriteStream", "_writableState"));
   WriteStream.prototype.open = openWriteFs;
   WriteStream.prototype._construct = construct;
   // A write is retried for what it left unwritten, up to five times in a row
@@ -755,7 +761,7 @@
   WriteStream.prototype.close = function (cb) {
     if (cb) {
       if (this.closed) {
-        process.nextTick(cb);
+        process().nextTick(cb);
         return;
       }
       this.on("close", cb);
@@ -765,7 +771,7 @@
     this.end();
   };
   WriteStream.prototype.destroySoon = undefined;
-  Object.defineProperty(WriteStream.prototype, "pending", pendingAccessor);
+  ObjectDefineProperty(WriteStream.prototype, "pending", pendingAccessor);
 
   fs.ReadStream = fs.FileReadStream = ReadStream;
   fs.WriteStream = fs.FileWriteStream = WriteStream;

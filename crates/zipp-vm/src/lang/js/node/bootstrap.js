@@ -9,11 +9,18 @@
 // writes to EVERY captured variable (the sticky `const_cells_nonempty`),
 // which a program that never touches these globals would pay for (18% of
 // calls-closures with the JIT on).
-(function (host, script) {
+(function (host, script, vars, lexicals) {
   "use strict";
   let G = globalThis;
   let defineProperty = Object.defineProperty;
   let nativeSetTimeout = G.setTimeout;
+  // The built-ins the parts use, taken before the program can replace them
+  // (primordials.js): a part is made at the first use of what it defines,
+  // long after a program may have patched `Array.from` or `Map`.
+  let primordials = host.primordials, bind = Function.prototype.bind;
+  primordials.uncurryThis = bind.bind(Function.prototype.call);
+  primordials.PromiseReject = Promise.reject.bind(Promise);
+  primordials.PromiseResolve = Promise.resolve.bind(Promise);
   let parts = Object.create(null);
   function part(name) {
     return (parts[name] ||= host.load(name)(host, nativeSetTimeout));
@@ -27,11 +34,29 @@
     "Event", "EventTarget", "CustomEvent", "AbortController", "AbortSignal", "DOMException",
   ]);
   let hidden = (name) => hiddenNames.has(name);
+  // Names of globals that the main script declares for itself (strings of
+  // words): with `var` or `function`, which leaves no global of the name to
+  // define, and with `let`, `const` or `class`. `host.outer` gives what the
+  // files it loads are to have by the name.
+  let outer = { __proto__: null };
+  vars = vars ? vars.split(" ") : [];
+  lexicals = lexicals ? lexicals.split(" ") : [];
+  host.outer = (name) => outer[name]();
+  function ownVar(name, make) {
+    if (vars.includes(name)) {
+      G[name] = undefined;
+      outer[name] = make;
+      return true;
+    }
+    if (lexicals.includes(name)) outer[name] = () => G[name];
+    return false;
+  }
   function settle(name, value) {
     defineProperty(G, name, { value, writable: true, configurable: true, enumerable: !hidden(name) });
     return value;
   }
   function lazy(name, from, make = () => part(from)[name]) {
+    if (ownVar(name, make)) return;
     defineProperty(G, name, {
       configurable: true,
       enumerable: !hidden(name),
@@ -52,7 +77,7 @@
   for (let name of ["Buffer", "atob", "btoa"]) {
     lazy(name, null, () => host.cjs().builtin("buffer")[name]);
   }
-  settle("global", G);
+  if (!ownVar("global", () => G)) settle("global", G);
   // A script is a CommonJS module of its own: `require` and the rest are
   // its, made on first use (a module has none, as in Node).
   if (script) {
@@ -66,12 +91,21 @@
       __dirname: () => cjs().dirname,
     };
     for (let name of Object.keys(bindings)) {
-      defineProperty(G, name, {
-        configurable: true,
-        enumerable: false,
-        get() { return settleHidden(name, bindings[name]()); },
-        set(v) { settleHidden(name, v); },
-      });
+      // A `var` of a parameter's name starts out as the parameter.
+      if (vars.includes(name)) G[name] = bindings[name]();
+      // Whether it is the script's alone, and not a global that the program
+      // made of the name (`globalThis.require = ...`).
+      outer[name] = () => true;
+      if (vars.includes(name) || lexicals.includes(name)) continue;
+      // `require` stays an accessor: a program may well make a global of it
+      // for the modules it loads, which a data property would not tell.
+      let get = name === "require" ? bindings.require : () => settleHidden(name, bindings[name]());
+      outer[name] = () => {
+        let now = primordials.ObjectGetOwnPropertyDescriptor(G, name);
+        if (now === undefined) return true;
+        return now.get ? now.get === get : name !== "require" && now.value === bindings[name]();
+      };
+      defineProperty(G, name, { configurable: true, enumerable: false, get, set(v) { settleHidden(name, v); } });
     }
   }
   function settleHidden(name, value) {
