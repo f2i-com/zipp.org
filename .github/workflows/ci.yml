@@ -123,7 +123,7 @@ jobs:
       - name: Test the CLI with its language and GPU plugins
         if: ${{ matrix.group == 'cli-gpu-parser' }}
         run: |
-          cargo +1.92.0 build --locked -p zipp-lang-php -p zipp-lang-rust -p zipp-lang-python -p zipp-plugin-gpu
+          cargo +1.92.0 build --locked -p zipp-lang-php -p zipp-lang-rust -p zipp-lang-python -p zipp-lang-ts -p zipp-plugin-gpu
           ZIPP_PLUGIN_DIR="$PWD/target/debug" cargo +1.92.0 test --locked -p zipp-cli --features plugin-tests
           cargo +1.92.0 test --locked -p zipp-lang-rust --lib
       # ZIPP's Python front end (crates/zipp-vm/src/lang/python/parser): whatever the runner's

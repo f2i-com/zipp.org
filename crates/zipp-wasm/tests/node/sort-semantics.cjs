@@ -59,7 +59,10 @@ try {
         visits.push(a + ':' + b);
         return { valueOf() { visits.push('coerce'); return a - b; } };
       });
-      check(visits.join(',') === '3:1,coerce,3:2,coerce,1:2,coerce', method + ' callback order');
+      // Which pairs are compared is the engine's choice. Each result is
+      // converted before the next call.
+      check(visits.length >= 4 && visits.length % 2 === 0 &&
+        visits.every((v, i) => (v === 'coerce') === (i % 2 === 1)), method + ' callback order');
       const marker = {};
       let caught = false;
       try { new Int32Array([2, 1])[method](() => ({ valueOf() { throw marker; } })); }
