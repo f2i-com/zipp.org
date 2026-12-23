@@ -6770,6 +6770,44 @@ fn fuse_get_index_f64(f: &mut Func) {
     }
 }
 
+/// Whether each value converted by a `TaggedToI32` or `F64ToI32` must stay
+/// whole in the frame states: the int32 goes to an operation that means ToInt32
+/// only while its guards hold (a store by a DataView method or a
+/// `Math.imul` that was replaced), and a state other than that operation's own
+/// holds the value, from which the interpreter would carry on and hand it over.
+fn whole_in_states(f: &Func) -> Vec<bool> {
+    let nv = f.insts.len();
+    let mut whole = vec![false; nv];
+    // The conversion's operand, and the state of the operation it goes to.
+    let mut args: Vec<(V, Option<u32>)> = Vec::new();
+    for &v in f.blocks.iter().flat_map(|blk| &blk.insts) {
+        let inst = &f.insts[v as usize];
+        let (vals, fs) = match inst.op {
+            Op::DvSet { val, .. } => ([val, val], inst.fs),
+            Op::ImulI(a, b) => ([a, b], None),
+            Op::Clz32(a) => ([a, a], None),
+            _ => continue,
+        };
+        for val in vals {
+            if let Op::TaggedToI32(x) | Op::F64ToI32(x) = f.insts[val as usize].op {
+                args.push((x, fs));
+            }
+        }
+    }
+    if args.is_empty() {
+        return whole;
+    }
+    for &v in f.blocks.iter().flat_map(|blk| &blk.insts) {
+        let inst = &f.insts[v as usize];
+        let Some(sid) = inst.fs else { continue };
+        let own = matches!(inst.op, Op::DvSet { .. });
+        f.states[sid as usize].for_each_val(|u| {
+            whole[u as usize] |= args.iter().any(|&(x, fs)| x == u && !(own && fs == Some(sid)));
+        });
+    }
+    whole
+}
+
 /// Fuse single-use `Op::TaggedToI32(Op::GetIndex { ta: Some(_), keyed: None })`
 /// into an unboxed `Rep::I32` `Op::GetIndex` so integer TypedArray lookups
 /// (especially `Uint32Array` CRC tables where half the entries exceed `i32::MAX`)
@@ -6796,7 +6834,8 @@ fn fuse_get_index_i32(f: &mut Func) {
                 // resume into bytecode outside the SSA graph where `gi` might be
                 // observed without `ToInt32`/`ToUint32`. Otherwise, since
                 // `uses[gi] == 1` with sole consumer `TaggedToI32(gi)` (only
-                // emitted for `ToInt32`/`ToUint32`/`Math.imul`), every reachable
+                // emitted for `ToInt32`/`ToUint32`, `whole_in_states` telling
+                // where that may turn out otherwise), every reachable
                 // deopt either never reads `gi` again (post-`u`) or consumes it
                 // via `ToInt32`/`ToUint32` (for which `i32` bit-cast of `u32`
                 // produces the identical JS value).
@@ -6836,6 +6875,7 @@ fn fuse_get_index_i32(f: &mut Func) {
         }
     }
 
+    let whole = whole_in_states(f);
     let mut subst: Vec<V> = (0..nv as V).collect();
     let mut deleted: Vec<bool> = vec![false; nv];
     let mut any = false;
@@ -6846,6 +6886,7 @@ fn fuse_get_index_i32(f: &mut Func) {
             };
             if uses[gi as usize] != 1
                 || unmodeled_fs[gi as usize]
+                || whole[gi as usize]
                 || f.insts[gi as usize].rep != Rep::Tagged
             {
                 continue;
@@ -6942,7 +6983,8 @@ fn push_const_i32_b0(f: &mut Func, k: i32) -> V {
 /// - Bitwise-only case (e.g. `let c = 0xffffffff` in CRC-32/hash loops): allowed
 ///   when every real use is `F64ToI32` (only emitted by `Builder::i32` for
 ///   `Bitwise`/`BitNot`/`Math.imul`) and no unmodeled exit
-///   (`BailOnly`/`Throw`/`JumpFinally`) captures the phi. `blk.entry_state` is
+///   (`BailOnly`/`Throw`/`JumpFinally`) captures the phi, nor any state it must
+///   be whole in (`whole_in_states`). `blk.entry_state` is
 ///   only a LICM snapshot (LICM already ran) and never escapes as a non-`ToInt32`
 ///   observation.
 fn narrow_f64_i32_phis(f: &mut Func) {
@@ -7023,6 +7065,7 @@ fn narrow_f64_i32_phis(f: &mut Func) {
         }
     }
 
+    let whole = whole_in_states(f);
     let mut narrowed = vec![false; nv];
     let mut to_narrow: Vec<(V, Vec<V>)> = Vec::new();
     for v in 0..nv as V {
@@ -7064,7 +7107,7 @@ fn narrow_f64_i32_phis(f: &mut Func) {
         let eligible = if all_exact {
             ru == f2i_uses[v as usize] + box_uses[v as usize] + cmp_uses[v as usize]
         } else {
-            ru == f2i_uses[v as usize] && !in_unmodeled_fs[v as usize]
+            ru == f2i_uses[v as usize] && !in_unmodeled_fs[v as usize] && !whole[v as usize]
         };
         if eligible {
             narrowed[v as usize] = true;
