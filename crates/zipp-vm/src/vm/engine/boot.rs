@@ -194,6 +194,16 @@ impl<'p> Vm<'p> {
         (func_id < end).then_some(scope)
     }
 
+    /// Whether `slot` is a top-level `const` of the main program. Nothing but
+    /// its declaration writes one, once: its own code cannot, nor what is
+    /// compiled at run time (`main_const_names`). An import's local, listed
+    /// with them, follows the binding it stands for.
+    #[cfg(jit_native)]
+    pub(crate) fn main_const(&self, slot: u32) -> bool {
+        self.program.const_globals.binary_search(&slot).is_ok()
+            && !self.program.module_imports.iter().any(|m| m.local_slot == slot)
+    }
+
     /// The names of the main program's top-level `const`s, for a run-time
     /// compile: code it compiles may read them and not assign them.
     pub(crate) fn main_const_names(&mut self) -> Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>> {

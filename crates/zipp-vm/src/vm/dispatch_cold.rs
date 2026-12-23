@@ -34,6 +34,13 @@ pub(crate) enum ColdFlow {
     Done(Value),
 }
 
+#[cfg(jit_native)]
+env_off_switch! {
+    /// A script's top-level `const`s are constants to the compiled tiers
+    /// (`Vm::main_const`), as a module's are.
+    fn main_const_fold_enabled() = "ZIPP_NO_MAIN_CONST_FOLD"
+}
+
 impl<'p> Vm<'p> {
     /// `ObjectRest`'s value (`let {a, ...rest} = src`) over the window at
     /// `base`: the interpreter's arm, and Tier C's (`jit_cold_op_ic`).
@@ -6996,12 +7003,13 @@ impl<'p> Vm<'p> {
             }
             opt_callees.class_epoch = self.mi_class_epoch;
         }
-        if !self.immutable_module_consts.is_empty() {
+        let main_consts = main_const_fold_enabled() && !self.program.const_globals.is_empty();
+        if !self.immutable_module_consts.is_empty() || main_consts {
             let mut record_consts = |code: &[Instr]| {
                 for ins in code {
                     if let Instr::LoadGlobal { idx, .. } | Instr::LoadGlobalOrUndefined { idx, .. } = *ins {
                         if !opt_callees.const_globals.contains_key(&idx)
-                            && self.immutable_module_consts.contains(&idx)
+                            && (self.immutable_module_consts.contains(&idx) || (main_consts && self.main_const(idx)))
                             && self.global_slot_directly_routable(idx)
                         {
                             if let Some(v) = self.globals.get(idx as usize).copied() {
