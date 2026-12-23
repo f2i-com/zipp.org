@@ -2405,6 +2405,11 @@ mod native_id_tests {
                 continue;
             };
             let (value, _comment) = value.split_once(';').expect(name);
+            // Another name for one id of `PROTO_METHOD_BASE`'s range, which the
+            // table itself gives (a name it lacks does not compile).
+            if value.starts_with("const_proto_method_id(") {
+                continue;
+            }
             let first: u16 = value.parse().expect(name);
             let len = if name.ends_with("_BASE") {
                 bases += 1;

@@ -2059,12 +2059,33 @@ pub(crate) extern "efiapi" fn jit_float_bail(vm: *mut core::ffi::c_void, func_id
 /// Win64 helper for a Tier C index operation about to bail
 /// (`Jit::note_index_bail`): no allocation and no user code.
 ///
+/// An Array under a number is not counted. It got here for being sparse, and
+/// a program that fills a sparse array usually enumerates it next: the loop
+/// reductions for that (`enum_stream`) run in the interpreter, which a body
+/// that no longer bails would not come back to.
+///
 /// # Safety
-/// `vm` is the running VM.
+/// `vm` is the running VM, `base` the bailing body's register window.
 #[cfg(jit_native)]
-pub(crate) extern "efiapi" fn jit_index_bail(vm: *mut core::ffi::c_void, func_id: u32, ip: u32) {
+pub(crate) extern "efiapi" fn jit_index_bail(
+    vm: *mut core::ffi::c_void,
+    func_id: u32,
+    ip: u32,
+    base: *const u64,
+) {
     // SAFETY: exclusive view; the bailing body holds no borrow of the VM.
     let vm = unsafe { &mut *(vm as *mut Vm) };
+    let (Instr::GetIndex { obj, key, .. } | Instr::SetIndex { obj, key, .. }) =
+        vm.func(func_id as usize).code[ip as usize]
+    else {
+        return;
+    };
+    // SAFETY: both are registers of the running body's window.
+    let (o, k) = unsafe { (*base.add(obj as usize), *base.add(key as usize)) };
+    let (o, k) = (Value::from_bits(o), Value::from_bits(k));
+    if k.is_number() && o.is_heap() && matches!(vm.heap.get(o.heap_index()), HeapObj::Array(_)) {
+        return;
+    }
     vm.jit.note_index_bail(func_id, ip);
 }
 

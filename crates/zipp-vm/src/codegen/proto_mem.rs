@@ -11348,6 +11348,7 @@ pub(crate) fn compile_proto_mem(
             ; mov rcx, rdi
             ; mov edx, func_id as i32
             ; mov r8d, [rsi]
+            ; mov r9, rbx
             ; mov rax, QWORD crate::vm::jit_index_bail as *const () as i64
             ; call rax
             ; jmp => out
