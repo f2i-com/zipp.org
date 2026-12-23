@@ -581,6 +581,16 @@ enum MakeResult {
 }
 
 enum ColdTask {
+    /// An accessor lane's call (`Emit::acc_lane`): `lane`'s guards held.
+    AccLaneCall {
+        lbl: DynamicLabel,
+        join: DynamicLabel,
+        s: u32,
+        ip: u32,
+        packed: u64,
+        lane: &'static super::super::AccLane,
+        set: bool,
+    },
     TaggedToI32Prim {
         lbl: DynamicLabel,
         done: DynamicLabel,
@@ -2084,6 +2094,31 @@ impl Em<'_> {
             ; => hit
         );
         Some((site, direct))
+    }
+
+    /// The accessor the site at `ip` met first (`AccLane`), ahead of its
+    /// probe: guarded and a trivial one done in place, others called out of
+    /// line. A value read is in rax at `join`; other receivers fall through.
+    fn acc_lane(&mut self, obj: u16, name: u32, set_val: Option<u16>, s: u32, ip: u32, packed: u64, join: DynamicLabel) {
+        let lanes = self.f.heap.and_then(|h| h.acc_lanes);
+        let Some(lane) = lanes.and_then(|p| p.get(&(ip as usize))).filter(|l| l.name == name) else {
+            return;
+        };
+        let (call, skip) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        super::super::emit::emit_acc_lane_try(&mut self.ops, lane, obj, None, set_val, false, call, join, skip);
+        dynasm!(self.ops
+            ; jmp => call
+            ; => skip
+        );
+        self.deferred_cold.push(ColdTask::AccLaneCall {
+            lbl: call,
+            join,
+            s,
+            ip,
+            packed,
+            lane,
+            set: set_val.is_some(),
+        });
     }
 
     /// `obj.<method>(args)` through Tier C's dedicated helper for it (`m`),
@@ -3916,6 +3951,29 @@ impl Em<'_> {
                     ; jne => stub
                 );
             }
+            Op::GuardSuper { lane } => {
+                let stub = self.use_stub(fs);
+                let lane = &f.super_lanes[lane as usize];
+                let versions = crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32;
+                dynasm!(self.ops
+                    ; cmp DWORD [rdi + crate::vm::host_api::JIT_MI_CLASS_EPOCH_OFFSET as i32], lane.epoch as i32
+                    ; jne => stub
+                    ; mov r11, [rdi + versions]
+                );
+                // The holder's version first proves its slots where they were.
+                for &(idx, ver) in &lane.hops {
+                    dynasm!(self.ops
+                        ; cmp DWORD [r11 + (idx as i32) * 4], ver as i32
+                        ; jne => stub
+                    );
+                }
+                dynasm!(self.ops
+                    ; mov r11, QWORD lane.slot_addr as i64
+                    ; mov rax, QWORD lane.bits as i64
+                    ; cmp [r11], rax
+                    ; jne => stub
+                );
+            }
             Op::GuardFid { v: x, fid } => {
                 let stub = self.use_stub(fs);
                 self.cmp_fid(x, fid, stub);
@@ -5735,6 +5793,7 @@ impl Em<'_> {
                         self.ensure_window_reg(val, val_v);
                         let miss = self.ops.new_dynamic_label();
                         let done = self.ops.new_dynamic_label();
+                        self.acc_lane(obj, name, Some(val), s, ip, packed, done);
                         let (ic_site, ic_direct) = self
                             .prop_ic_probe(obj, IcProbe::Set { val, gen_lane: self.f.gen_lane }, ip, miss)
                             .expect("checked ic_sites and heap");
@@ -5933,6 +5992,7 @@ impl Em<'_> {
                                 ; jne => join
                             );
                         }
+                        self.acc_lane(obj, name, None, s, ip, packed, join);
                         let ic_miss = self.prop_ic_probe(obj, IcProbe::Get { dst: None }, ip, miss);
                         if ic_miss.is_none() {
                             dynasm!(self.ops ; jmp => miss);
@@ -14694,6 +14754,27 @@ impl Em<'_> {
                 self.call_written(helper, ip, packed, argc);
                 dynasm!(self.ops ; jmp => join);
             }
+            ColdTask::AccLaneCall { lbl, join, s, ip, packed, lane, set } => {
+                let helper = if set {
+                    crate::vm::jit_acc_lane_set as *const ()
+                } else {
+                    crate::vm::jit_acc_lane_get as *const ()
+                };
+                dynasm!(self.ops ; => lbl);
+                self.write_state_full(s);
+                dynasm!(self.ops
+                    ; mov rax, QWORD lane as *const super::super::AccLane as i64
+                    ; mov [rsp + 32], rax
+                    ; mov rcx, rdi
+                    ; mov rdx, rbx
+                    ; mov r8, QWORD ((f.func_id as u64) << 32 | ip as u64) as i64
+                    ; mov r9, QWORD packed as i64
+                    ; mov rax, QWORD helper as i64
+                    ; call rax
+                );
+                self.leave_on_sentinel(ip);
+                dynasm!(self.ops ; jmp => join);
+            }
             ColdTask::CallOutSetPropMiss {
                 lbl,
                 done,
@@ -21219,6 +21300,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::LoadGlobalSlow { .. }
         | Op::LoadGlobalOrUndefSlow { .. }
         | Op::GuardConstObj { .. }
+        | Op::GuardSuper { .. }
         | Op::GuardFid { .. }
         | Op::IsFid { .. }
         | Op::CalleeUpvalGet { .. }
@@ -22663,6 +22745,7 @@ fn compute_ta_hoist_plan(
                     | Op::CharCodeAt { .. }
                     | Op::Length { pure_deopt: true, .. }
                     | Op::MathGuard { .. }
+                    | Op::GuardSuper { .. }
                     | Op::GuardCallee { .. }
                     | Op::MathF1(..)
                     | Op::MathCall1(..)

@@ -75,6 +75,24 @@ impl<'p> Vm<'p> {
         out
     }
 
+    /// Whether `fid` has run off-frame from compiled code so often that its
+    /// own compiled body serves it better: the emitted call lanes enter that
+    /// natively, and it is only made of a function whose calls are counted.
+    /// A body no tier makes stays off-frame.
+    #[cfg(jit_native)]
+    pub(crate) fn mi_hot(&mut self, fid: u32) -> bool {
+        const HOT: u16 = 256;
+        let i = fid as usize;
+        if i >= self.mi_runs.len() {
+            self.mi_runs.resize(i + 1, 0);
+        }
+        if self.mi_runs[i] < HOT {
+            self.mi_runs[i] += 1;
+            return false;
+        }
+        self.jit.fn_state(fid) != crate::codegen::FN_DEAD
+    }
+
     /// `try_method_inline` with the arguments in a SLICE instead of the caller's
     /// register window — the `f.apply(thisArg, [a, b])` entry (B82), where the
     /// forwarded args live in a heap Array rather than contiguous caller regs.

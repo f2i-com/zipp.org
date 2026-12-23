@@ -33,7 +33,7 @@ pub(crate) mod worker;
 
 use rustc_hash::FxHashMap;
 
-pub(crate) use build::{OsrEntry, OsrKind};
+pub(crate) use build::{OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
 pub(super) use osr::OsrLoop;
 pub(crate) use osr::{opt_osr_enabled, OsrState};
 
@@ -95,6 +95,8 @@ pub(crate) struct OptCallee<'a> {
     pub(crate) poly: FxHashMap<usize, Vec<(u32, u32)>>,
     /// Constant own-data primitive properties on `const_watched_objs` (`ip -> (oidx, ver, bits)`).
     pub(crate) const_props: FxHashMap<usize, (u32, u32, u64)>,
+    /// `super.name` reads found to be a plain method (`Vm::opt_super_plan`).
+    pub(crate) supers: super::SuperPlan,
     /// Canonical VM-wide property key IDs indexed by `name_idx` in `proto.string_constants`.
     pub(crate) prop_key_ids: Vec<u32>,
     /// Constant-key shaped `GetIndex` plans for this callee (`ip -> KeyedGetPlan`).
@@ -133,6 +135,8 @@ pub(crate) struct OptCallees<'a> {
     pub(crate) poly_getters: super::ClassPolyPlan,
     /// Polymorphic same-FID class methods (`Vm::ic_class_method_poly`), by position.
     pub(crate) poly_methods: super::ClassPolyPlan,
+    /// Class methods and getters of several functions (`Vm::ic_class_arms`).
+    pub(crate) class_arms: FxHashMap<usize, Vec<super::ClassPolyLane>>,
     /// Polymorphic same-target ES5 prototype getters, methods, and inherited data.
     pub(crate) proto_getters: super::ProtoPolyPlan,
     pub(crate) proto_methods: super::ProtoPolyPlan,
@@ -147,6 +151,8 @@ pub(crate) struct OptCallees<'a> {
     /// checked live inline).
     pub(crate) super_parents: FxHashMap<u32, (u32, u64)>,
     pub(crate) class_epoch: u32,
+    /// `super.name` reads found to be a plain method (`Vm::opt_super_plan`).
+    pub(crate) supers: super::SuperPlan,
     /// The `GetProp` sites with no single-shape plan whose cache holds own
     /// data properties of several shapes (`Vm::ic_own_data_ways`).
     pub(crate) poly: FxHashMap<usize, Vec<(u32, u32)>>,
@@ -220,11 +226,23 @@ pub(crate) fn plan_sites(
     getters: &ClassReadPlan,
     poly_getters: &super::ClassPolyPlan,
     poly_methods: &super::ClassPolyPlan,
+    class_arms: &FxHashMap<usize, Vec<super::ClassPolyLane>>,
     proto_getters: &super::ProtoPolyPlan,
     proto_methods: &super::ProtoPolyPlan,
 ) -> FxHashMap<usize, build::Site> {
     let mut sites = FxHashMap::default();
+    for (&ip, arms) in class_arms {
+        let mut fids = [0u32; build::MAX_POLY_INLINE_ARMS];
+        let len = arms.len().min(fids.len());
+        for (f, a) in fids.iter_mut().zip(arms) {
+            *f = a.fid;
+        }
+        sites.insert(ip, build::Site::ClassArms { fids, len: len as u8 });
+    }
     for (&ip, lane) in poly_getters {
+        if sites.contains_key(&ip) {
+            continue;
+        }
         sites.insert(
             ip,
             build::Site::ClassGetterPoly {
@@ -359,6 +377,7 @@ pub(crate) fn plan_callee_ids(
     getters: &ClassReadPlan,
     poly_getters: &super::ClassPolyPlan,
     poly_methods: &super::ClassPolyPlan,
+    class_arms: &FxHashMap<usize, Vec<super::ClassPolyLane>>,
     proto_getters: &super::ProtoPolyPlan,
     proto_methods: &super::ProtoPolyPlan,
 ) -> Vec<u32> {
@@ -371,6 +390,7 @@ pub(crate) fn plan_callee_ids(
         getters,
         poly_getters,
         poly_methods,
+        class_arms,
         proto_getters,
         proto_methods,
     )
@@ -493,6 +513,7 @@ pub(crate) fn plan_nested_sites(
         &empty_getters,
         &empty_poly,
         &empty_poly,
+        &FxHashMap::default(),
         &empty_proto,
         &empty_proto,
     );
@@ -1443,6 +1464,7 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         &callees.getters,
         &callees.poly_getters,
         &callees.poly_methods,
+        &callees.class_arms,
         &callees.proto_getters,
         &callees.proto_methods,
     );
@@ -1486,9 +1508,11 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         class_values: &callees.class_values,
         super_parents: &callees.super_parents,
         class_epoch: callees.class_epoch,
+        supers: &callees.supers,
         poly: &callees.poly,
         poly_getters: &callees.poly_getters,
         poly_methods: &callees.poly_methods,
+        class_arms: &callees.class_arms,
         proto_getters: &callees.proto_getters,
         proto_methods: &callees.proto_methods,
         proto_data: &callees.proto_data,

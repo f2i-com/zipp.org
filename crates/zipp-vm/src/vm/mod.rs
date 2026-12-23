@@ -6232,6 +6232,10 @@ pub struct Vm<'p> {
     /// Sound because a FuncProto's code is immutable for the program's life.
     #[cfg(jit_native)]
     mi_cache: Vec<i32>,
+    /// Runs of each function's body off-frame from a compiled caller, up to
+    /// where its own compiled body serves the calls (`Vm::mi_hot`).
+    #[cfg(jit_native)]
+    mi_runs: Vec<u16>,
     /// B82 `%Function.prototype%` SLOT memo for the `f.call`/`f.apply`/`f.bind`
     /// fast paths: `(fn_proto version when computed, own "call" slot, own
     /// "apply" slot, own "bind" slot)`, `u32::MAX` = no such own key. Slot

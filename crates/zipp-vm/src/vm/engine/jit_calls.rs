@@ -4614,7 +4614,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         // `CallWithThis` whose exact target is a trivial straight-line body can
         // evaluate it off-frame. Lexical-this arrows must go through setup_call,
         // which substitutes their captured receiver.
-        if call_kind != 0 && !self.func(fid as usize).lexical_this {
+        if call_kind != 0 && !self.func(fid as usize).lexical_this && !self.mi_hot(fid) {
             if let Some(bits) = self.try_method_inline(fid, this_v, base, arg_base, argc) {
                 return bits;
             }

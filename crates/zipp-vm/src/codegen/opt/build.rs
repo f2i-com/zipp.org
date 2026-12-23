@@ -27,6 +27,7 @@ use rustc_hash::FxHashMap;
 use crate::bytecode::{BitwiseOp, FuncProto, Instr, MathFn};
 use crate::value::Value;
 
+use super::super::SuperKind;
 use super::{MathIntrinsicGuard, PropShapePlan};
 
 /// An SSA value: an index into `Func::insts`.
@@ -72,6 +73,10 @@ pub(crate) enum Cmp {
 
 /// Maximum candidate arms for a polymorphic inlined call site (`Site::PolyCall`).
 pub(crate) const MAX_POLY_INLINE_ARMS: usize = 4;
+
+/// What the builder knows at a block's start of shapes, atoms, constant
+/// objects and globals (the `Builder`'s memos of those names).
+type BlockMemos = (Vec<(V, u32, V)>, Vec<(V, V)>, Vec<(V, u32, u32)>, Vec<(u32, V)>);
 
 /// A call site's plain user-function callee(s), from the cross-call plan.
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +125,12 @@ pub(crate) enum Site {
         fid: u32,
         value: u64,
     },
+    /// A class method or getter that is a different function for different
+    /// receivers (`Inputs::class_arms`, the first of them here).
+    ClassArms {
+        fids: [u32; MAX_POLY_INLINE_ARMS],
+        len: u8,
+    },
     /// Polymorphic same-callee ES5 prototype getter (`Inputs::proto_getters`),
     /// dispatched via non-deopting `Op::IsProtoPoly`.
     ProtoGetterPoly {
@@ -143,7 +154,7 @@ impl Site {
             | Site::ClassMethodPoly { fid, .. }
             | Site::ProtoGetterPoly { fid, .. }
             | Site::ProtoMethodPoly { fid, .. } => Some(fid),
-            Site::PolyCall { .. } => None,
+            Site::PolyCall { .. } | Site::ClassArms { .. } => None,
         }
     }
 
@@ -157,7 +168,7 @@ impl Site {
             | Site::ClassMethodPoly { fid, .. }
             | Site::ProtoGetterPoly { fid, .. }
             | Site::ProtoMethodPoly { fid, .. } => f(fid),
-            Site::PolyCall { fids, len } => {
+            Site::PolyCall { fids, len } | Site::ClassArms { fids, len } => {
                 for &fid in &fids[..usize::from(len)] {
                     f(fid);
                 }
@@ -233,9 +244,11 @@ pub(crate) struct Inputs<'a> {
     pub(crate) class_epoch: u32,
     /// `OptCallees::poly`.
     pub(crate) poly: &'a FxHashMap<usize, Vec<(u32, u32)>>,
+    pub(crate) supers: &'a super::super::SuperPlan,
     /// Polymorphic same-FID class getters and methods (`OptCallees::poly_getters/poly_methods`).
     pub(crate) poly_getters: &'a super::super::ClassPolyPlan,
     pub(crate) poly_methods: &'a super::super::ClassPolyPlan,
+    pub(crate) class_arms: &'a FxHashMap<usize, Vec<super::super::ClassPolyLane>>,
     /// Polymorphic ES5 prototype getters, methods, and inherited data (`OptCallees::proto_*`).
     pub(crate) proto_getters: &'a super::super::ProtoPolyPlan,
     pub(crate) proto_methods: &'a super::super::ProtoPolyPlan,
@@ -888,6 +901,8 @@ pub(crate) enum Op {
     /// Guard that `obj` is `Value::heap(oidx)` and `Heap::versions[oidx] == ver`
     /// (for objects in `const_watched_objs`); else deopts.
     GuardConstObj { obj: V, oidx: u32, ver: u32 },
+    /// `super.name` is still the method it was (`Func::super_lanes[lane]`).
+    GuardSuper { lane: u16 },
     /// `v` is a function of id `fid`; anything else fails.
     GuardFid { v: V, fid: u32 },
     /// Pure boolean test: true iff `v` is a heap `Func`/`Closure` of id `fid`
@@ -1541,6 +1556,7 @@ impl Op {
             | Op::IterCloseFin { .. }
             | Op::JumpFinally { .. }
             | Op::UpvalGet(_)
+            | Op::GuardSuper { .. }
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { ref vals, .. } | Op::NewArrayLit { ref vals, .. } => {
                 for &u in vals {
@@ -1822,6 +1838,7 @@ impl Op {
             | Op::IterCloseFin { .. }
             | Op::JumpFinally { .. }
             | Op::UpvalGet(_)
+            | Op::GuardSuper { .. }
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { vals, .. } | Op::NewArrayLit { vals, .. } => {
                 for u in vals.iter_mut() {
@@ -2345,6 +2362,7 @@ pub(crate) struct Func {
     pub(crate) has_prop_plans: Vec<super::HasPropPlan>,
     /// Polymorphic ES5 prototype guard plans indexed by `Op::IsProtoPoly::plan`.
     pub(crate) proto_poly_plans: Vec<super::super::ProtoPolyLane>,
+    pub(crate) super_lanes: Vec<super::super::SuperLane>,
     /// Scalarized non-escaping stack-of-literals descriptors (Step 27B).
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) virt_obj_stacks: Vec<VirtObjStack>,
@@ -2425,6 +2443,8 @@ struct Admit<'a> {
     poly: &'a FxHashMap<usize, Vec<(u32, u32)>>,
     /// Constant own-data primitive properties on `const_watched_objs`.
     const_props: &'a FxHashMap<usize, (u32, u32, u64)>,
+    /// `super.name` reads found to be a plain method (a callee's).
+    supers: Option<&'a super::super::SuperPlan>,
     /// Monomorphic `Call`/`CallWithThis`/`CallMethod` sites admitted for depth-2
     /// inlining inside a callee.
     callee_sites: Option<&'a FxHashMap<usize, Site>>,
@@ -2769,7 +2789,9 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
         Instr::LenOf { dst, obj } => (vec![obj], Some(dst)),
         Instr::ForInKeys { dst, obj } if top => (vec![obj], Some(dst)),
         Instr::ForInLive { dst, obj, key } if top => (vec![obj, key], Some(dst)),
-        Instr::SuperGet { dst, .. } if top => (vec![0], Some(dst)),
+        Instr::SuperGet { dst, .. } if top || a.supers.is_some_and(|m| m.get(&ip).is_some_and(|l| l.kind == SuperKind::Method)) => {
+            (vec![0], Some(dst))
+        }
         Instr::ThisCheck { src } if top => (vec![src], Some(src)),
         Instr::SuperCtorFetch { dst, .. } if top => (vec![], Some(dst)),
         Instr::SuperCtor {
@@ -3232,6 +3254,7 @@ fn inlinable_ops(
         strs: &callee.const_strs,
         poly: &callee.poly,
         const_props: &callee.const_props,
+        supers: Some(&callee.supers),
         callee_sites: allow_nested.then_some(&callee.sites),
         callee_has_obj,
         math,
@@ -3261,6 +3284,25 @@ fn inlinable_ops(
     let mut saw_upval_set = false;
     let mut ok = true;
     for (ip, i) in c.code.iter().enumerate() {
+        // `super.name` that calls a getter: its body in place of the read.
+        if let (Instr::SuperGet { dst, .. }, Some(l)) =
+            (i, callee.supers.get(&ip).filter(|l| l.kind == SuperKind::Getter))
+        {
+            let sub = callees.get(&l.fid).filter(|_| depth <= 1).and_then(|g| {
+                inlinable_ops(g, l.fid, true, true, math, has_bool_fn, has_str_from_char, callees, depth + 1, stack)
+            });
+            match sub {
+                Some(k) if *dst < c.reg_count && total_ops + k <= MAX_INLINE_OPS * 2 => {
+                    total_ops += k;
+                    reads_this = true;
+                    continue;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
         let Some((uses, def)) = uses_def(i, ip, &admit) else {
             ok = false;
             break;
@@ -3387,6 +3429,107 @@ fn inlinable_ops(
     }
 }
 
+/// Where the store at `ip` of an inlined body puts its value in a receiver
+/// of `shape`, when its cache has met that shape.
+fn store_slot(
+    plan: &PropShapePlan,
+    poly: Option<&FxHashMap<usize, Vec<(u32, u32)>>>,
+    ip: usize,
+    shape: u32,
+) -> Option<u32> {
+    let ways = poly.and_then(|m| m.get(&ip)).into_iter().flatten().chain(plan.get(&ip));
+    ways.into_iter().find(|w| w.0 == shape).map(|w| w.1)
+}
+
+/// The ops of a setter that can be inlined for receivers of `shape`: one
+/// path of what an inlined body may hold, then one store to `this` (or
+/// `super.name = v` of a setter that can be), then the return. No guard
+/// follows the store, so an exit restarts the write with nothing done.
+fn setter_ops(
+    callee: &super::OptCallee,
+    fid: u32,
+    shape: u32,
+    math: Option<&MathIntrinsicGuard>,
+    callees: &FxHashMap<u32, super::OptCallee>,
+    stack: &mut Vec<u32>,
+) -> Option<usize> {
+    let c = callee.proto;
+    if cfg!(feature = "safe-sandbox")
+        || stack.contains(&fid)
+        || stack.len() > 3
+        || c.is_generator
+        || c.is_async
+        || c.lexical_this
+        || !c.is_strict
+        || c.rest_reg.is_some()
+        || c.arguments_reg.is_some()
+        || !c.eval_sites.is_empty()
+        || c.param_count != 1
+        || c.code.len() > MAX_INLINE_OPS
+        || !(2..=MAX_INLINE_OPS).contains(&(c.reg_count as usize))
+    {
+        return None;
+    }
+    let reads = math_reads_known(&c.code, math);
+    let admit = Admit {
+        p: c,
+        plan: &callee.prop_shape,
+        top: None,
+        strs: &callee.const_strs,
+        poly: &callee.poly,
+        const_props: &callee.const_props,
+        supers: Some(&callee.supers),
+        callee_sites: None,
+        callee_has_obj: true,
+        math,
+        math_reads: &reads,
+        cell_regs: &[],
+        has_bool_fn: false,
+        has_str_from_char: false,
+        plain_closures: None,
+    };
+    let regs = |rs: &[u16]| rs.iter().all(|&r| r < c.reg_count);
+    let mut ops = 0;
+    let mut stored = false;
+    for (ip, i) in c.code.iter().enumerate() {
+        ops += 1;
+        match *i {
+            Instr::Return { .. } | Instr::ReturnUndefined => return stored.then_some(ops),
+            Instr::LoadInt { dst, .. } | Instr::LoadBool { dst, .. } | Instr::LoadNull { dst } | Instr::LoadUndefined { dst }
+                if stored && dst != 0 && regs(&[dst]) => {}
+            _ if stored => return None,
+            Instr::SetProp { obj: 0, name, val, .. } if !is_private(c, name) && regs(&[val]) => {
+                store_slot(&callee.prop_shape, Some(&callee.poly), ip, shape)?;
+                stored = true;
+            }
+            Instr::SuperBase { dst, .. } if dst != 0 && regs(&[dst]) => {}
+            Instr::SuperSet { val, .. } if regs(&[val]) => {
+                let l = callee.supers.get(&ip).filter(|l| l.kind == SuperKind::Setter)?;
+                let sub = callees.get(&l.fid)?;
+                stack.push(fid);
+                let k = setter_ops(sub, l.fid, shape, math, callees, stack);
+                stack.pop();
+                ops += k?;
+                stored = true;
+            }
+            Instr::Call { .. }
+            | Instr::CallWithThis { .. }
+            | Instr::CallMethod { .. }
+            | Instr::MakeClosure { .. }
+            | Instr::MakeArrow { .. }
+            | Instr::UpvalSet { .. } => return None,
+            _ => {
+                let (uses, def) = uses_def(i, ip, &admit)?;
+                let (_, target) = flow(i, ip);
+                if target.is_some() || def == Some(0) || !regs(&uses) || !def.iter().all(|&d| d < c.reg_count) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The block a partially inlined callee's edges to its cold blocks name
 /// until the block that makes the call exists (`Builder::patch_cold_exits`).
 const COLD_EXIT: B = B::MAX - 1;
@@ -3499,7 +3642,7 @@ fn guard_pure_getter(insts: &mut [Inst]) -> Option<()> {
                 PropSlow::InlineMega { allow_getter, .. } => *allow_getter = false,
                 _ => *slow = PropSlow::Deopt,
             },
-            Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::CalleeUpvalGet { .. }
+            Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::GuardSuper { .. } | Op::CalleeUpvalGet { .. }
             | Op::IsProtoPoly { .. } | Op::LoadProtoSlot { .. }
             | Op::ShapeVals { .. } | Op::LoadSlot { .. } | Op::Box(_) | Op::Phi(_)
             | Op::ConstTagged(_) | Op::ConstI32(_) | Op::ConstBool(_) | Op::ConstF64(_)
@@ -3757,6 +3900,7 @@ fn counter_path(
         strs: &callee.const_strs,
         poly: &callee.poly,
         const_props: &callee.const_props,
+        supers: Some(&callee.supers),
         callee_sites: Some(&callee.sites),
         callee_has_obj: true,
         math: None,
@@ -3941,6 +4085,7 @@ fn partial_inline_cold(
         strs: &callee.const_strs,
         poly: &callee.poly,
         const_props: &callee.const_props,
+        supers: Some(&callee.supers),
         callee_sites: (!callee.sites.is_empty()).then_some(&callee.sites),
         callee_has_obj: true,
         math,
@@ -4222,6 +4367,7 @@ fn callee_reads_this(callee: &super::OptCallee, math: Option<&MathIntrinsicGuard
         strs: &callee.const_strs,
         poly: &callee.poly,
         const_props: &callee.const_props,
+        supers: Some(&callee.supers),
         callee_sites: (!callee.sites.is_empty()).then_some(&callee.sites),
         callee_has_obj: true,
         math,
@@ -4717,6 +4863,8 @@ struct Fn<'a> {
     poly: Option<&'a FxHashMap<usize, Vec<(u32, u32)>>>,
     /// Constant own-data primitive properties on `const_watched_objs`.
     const_props: Option<&'a FxHashMap<usize, (u32, u32, u64)>>,
+    /// `super.name` reads found to be a plain method.
+    supers: Option<&'a super::super::SuperPlan>,
     /// Constant-key shaped `GetIndex` plans (`ip -> KeyedGetPlan`).
     keyed_get: Option<&'a FxHashMap<usize, super::KeyedGetPlan>>,
     /// Constant-key shaped writable `SetIndex` plans (`ip -> KeyedGetPlan`).
@@ -4877,6 +5025,7 @@ pub(crate) fn admits(p: &FuncProto, const_strs: &FxHashMap<u32, u64>, math: Opti
         strs: const_strs,
         poly: &empty_poly,
         const_props: &empty_const,
+        supers: None,
         callee_sites: None,
         callee_has_obj: false,
         math,
@@ -4959,6 +5108,7 @@ fn build_with(
         strs: inputs.const_strs,
         poly: inputs.poly,
         const_props: inputs.const_props,
+        supers: None,
         callee_sites: None,
         callee_has_obj: false,
         math,
@@ -5065,7 +5215,51 @@ fn build_with(
         let deopted_fid = inputs
             .generic
             .is_some_and(|g| g.contains(&(ip as u32 | GUARD_FID_BIT)));
+        let mut site = site;
+        if matches!(site, Site::ClassArms { .. }) {
+            let is_getter = matches!(code.get(ip), Some(Instr::GetProp { .. }));
+            let is_setter = matches!(code.get(ip), Some(Instr::SetProp { .. }));
+            if deopted || all_generic || !(is_getter || is_setter || matches!(code.get(ip), Some(Instr::CallMethod { .. }))) {
+                continue;
+            }
+            let mut arms = Vec::new();
+            for lane in inputs.class_arms.get(&ip).into_iter().flatten().take(MAX_POLY_INLINE_ARMS) {
+                let Some(callee) = inputs.callees.get(&lane.fid) else {
+                    continue;
+                };
+                let cost = if is_setter {
+                    setter_ops(callee, lane.fid, lane.ways[0].0, math, inputs.callees, &mut inline_stack)
+                } else {
+                    inlinable_ops(callee, lane.fid, true, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack)
+                };
+                if let Some(cost) = cost {
+                    if inline_budget + cost <= MAX_INLINE_BUDGET {
+                        inline_budget += cost;
+                        arms.push((callee, lane));
+                    }
+                }
+            }
+            if arms.len() >= 2 || (is_setter && !arms.is_empty()) {
+                inline_at.insert(ip, InlinePlan::ClassArms { arms, is_getter });
+                continue;
+            }
+            if is_setter {
+                continue;
+            }
+            // At most one function fits: the one most receivers find, alone.
+            let known = if is_getter { inputs.poly_getters } else { inputs.poly_methods };
+            let Some(lane) = known.get(&ip) else {
+                continue;
+            };
+            let (epoch, fid, value) = (lane.epoch, lane.fid, lane.value);
+            site = if is_getter {
+                Site::ClassGetterPoly { epoch, fid, value }
+            } else {
+                Site::ClassMethodPoly { epoch, fid, value }
+            };
+        }
         match site {
+            Site::ClassArms { .. } => unreachable!("planned above"),
             Site::Call { fid } => {
                 if !matches!(code.get(ip), Some(Instr::Call { .. } | Instr::CallWithThis { .. })) {
                     continue;
@@ -6079,6 +6273,8 @@ fn build_with(
         inlined_closures: Vec::new(),
         has_prop_plans: Vec::new(),
         proto_poly_plans: Vec::new(),
+        super_lanes: Vec::new(),
+        recv_shape: None,
     };
     // Identify shaped GetProp/SetProp sites that share `(obj, shape)` with at
     // least one other shaped access in the same basic block before a call/reshape
@@ -6248,6 +6444,7 @@ fn build_with(
         super_parents: Some((inputs.super_parents, inputs.class_epoch)),
         poly: Some(inputs.poly),
         const_props: Some(inputs.const_props),
+        supers: Some(inputs.supers),
         keyed_get: Some(inputs.keyed_get),
         keyed_set: Some(inputs.keyed_set),
         has_prop: Some(inputs.has_prop),
@@ -6672,6 +6869,7 @@ fn build_with(
         span_vals: rustc_hash::FxHashSet::default(),
         has_prop_plans: b.has_prop_plans,
         proto_poly_plans: b.proto_poly_plans,
+        super_lanes: b.super_lanes,
         #[cfg(not(feature = "safe-sandbox"))]
         virt_obj_stacks: Vec::new(),
         #[cfg(not(feature = "safe-sandbox"))]
@@ -6699,6 +6897,10 @@ enum InlinePlan<'a> {
         value: u64,
         epoch: u32,
         ways: Vec<(u32, u32, u32)>,
+        is_getter: bool,
+    },
+    ClassArms {
+        arms: Vec<(&'a super::OptCallee<'a>, &'a super::super::ClassPolyLane)>,
         is_getter: bool,
     },
     ProtoPoly {
@@ -6905,8 +7107,11 @@ fn translate(
         #[cfg(not(feature = "safe-sandbox"))]
         Instr::SetProp { obj, val, .. } if !f.is_top => {
             let s = fs.id(b, defs);
-            let &(shape, slot) = f.plan.get(&ip)?;
             let o = b.tagged(defs[obj as usize]);
+            let (shape, slot) = match b.recv_shape {
+                Some((recv, shape)) if recv == o => (shape, store_slot(f.plan, f.poly, ip, shape)?),
+                _ => *f.plan.get(&ip)?,
+            };
             let x = b.tagged(defs[val as usize]);
             // ShapeVals guards before StoreSlot so any mismatch/freeze deopts
             // cleanly to `call_fs` with zero mutation (Step 39B).
@@ -6916,7 +7121,25 @@ fn translate(
         Instr::SetProp { obj, name, val, .. } => {
             let s = fs.id(b, defs);
             let packed = ((name as u64) << 32) | ((obj as u64) << 16) | val as u64;
-            if let Some(ways) = f.poly.and_then(|m| m.get(&ip)) {
+            let slow = |defs: &[V]| Op::CallOut {
+                helper: helper(crate::vm::jit_set_prop_slow as *const ()),
+                ip: ip as u32,
+                packed,
+                argc: 0,
+                lane: CallLane::SetProp {
+                    obj,
+                    obj_v: defs[obj as usize],
+                    val,
+                    val_v: defs[val as usize],
+                    name,
+                    is_last_index: f.p.string_constants.get(name as usize).is_some_and(|k| k == "lastIndex"),
+                },
+            };
+            if let Some(InlinePlan::ClassArms { arms, .. }) = inline {
+                let o = b.tagged(defs[obj as usize]);
+                let x = defs[val as usize];
+                b.inline_class_arms(arms, o, &[x], s, f.i32_spec_for_inline(ip), slow(defs), true, f.callees)?;
+            } else if let Some(ways) = f.poly.and_then(|m| m.get(&ip)) {
                 let o = b.tagged(defs[obj as usize]);
                 let x = b.tagged(defs[val as usize]);
                 b.push_out(
@@ -6968,32 +7191,7 @@ fn translate(
                         );
                     }
                     None => {
-                        let obj_v = defs[obj as usize];
-                        let val_v = defs[val as usize];
-                        let is_last_index = f
-                            .p
-                            .string_constants
-                            .get(name as usize)
-                            .map(String::as_str)
-                            == Some("lastIndex");
-                        b.push_out(
-                            Op::CallOut {
-                                helper: helper(crate::vm::jit_set_prop_slow as *const ()),
-                                ip: ip as u32,
-                                packed,
-                                argc: 0,
-                                lane: CallLane::SetProp {
-                                    obj,
-                                    obj_v,
-                                    val,
-                                    val_v,
-                                    name,
-                                    is_last_index,
-                                },
-                            },
-                            Rep::Void,
-                            Some(s),
-                        );
+                        b.push_out(slow(defs), Rep::Void, Some(s));
                     }
                 }
             }
@@ -7689,6 +7887,10 @@ fn translate(
                     b.partial_cold = b.partial_at.get(&ip).cloned();
                 }
                 b.inline_class_poly(callee, *fid, *value, *epoch, ways, o, &[], s, f.i32_spec_for_inline(ip), fb, f.callees)?
+            } else if let Some(InlinePlan::ClassArms { arms, is_getter: true }) = inline {
+                let o = b.tagged(defs[obj as usize]);
+                let fb = make_top_prop_slow(false);
+                b.inline_class_arms(arms, o, &[], s, f.i32_spec_for_inline(ip), fb, false, f.callees)?
             } else if let Some(InlinePlan::ProtoPoly {
                 callee,
                 lane,
@@ -8183,7 +8385,12 @@ fn translate(
                 }
                 _ => nested_method,
             };
-            defs[dst as usize] = if let Some((callee_info, fid, value, epoch, ways)) = class_poly_method {
+            defs[dst as usize] = if let Some(InlinePlan::ClassArms { arms, is_getter: false }) = inline {
+                let o = b.tagged(defs[obj as usize]);
+                let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                let fb = make_top_method_slow();
+                b.inline_class_arms(arms, o, &args, s, f.i32_spec_for_inline(ip), fb, false, f.callees)?
+            } else if let Some((callee_info, fid, value, epoch, ways)) = class_poly_method {
                 let o = b.tagged(defs[obj as usize]);
                 let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
                 let fb = make_top_method_slow();
@@ -9459,6 +9666,24 @@ fn translate(
             name,
         } => {
             let s = fs.id(b, defs);
+            let known = f
+                .supers
+                .and_then(|m| m.get(&ip))
+                .filter(|l| !f.is_top || (l.kind == SuperKind::Method && !f.generic(ip)));
+            if let Some(known) = known {
+                let m = b.guard_super(known, s)?;
+                defs[dst as usize] = if known.kind == SuperKind::Method {
+                    m
+                } else {
+                    let g = f.callees.get(&known.fid)?;
+                    let v = b.inline_call(g, known.fid, Some(m), defs[0], &[], s, f.i32_spec_blame, f.callees, f.inline_depth + 1, None)?;
+                    b.tagged(v)
+                };
+                return Some(Flow::Next);
+            }
+            if !f.is_top {
+                return None;
+            }
             defs[dst as usize] = b.push_out(
                 Op::CallOut {
                     helper: helper(crate::vm::jit_super_get_ic as *const ()),
@@ -9470,6 +9695,18 @@ fn translate(
                 Rep::Tagged,
                 Some(s),
             );
+        }
+        // In an inlined setter only (`setter_ops`): the object is one the
+        // write's guards walk.
+        Instr::SuperBase { dst, .. } if !f.is_top => {
+            defs[dst as usize] = b.konst(Op::ConstTagged(Value::UNDEFINED.bits()), Rep::Tagged);
+        }
+        Instr::SuperSet { val, .. } if !f.is_top => {
+            let s = fs.id(b, defs);
+            let known = f.supers.and_then(|m| m.get(&ip)).filter(|l| l.kind == SuperKind::Setter)?;
+            let m = b.guard_super(known, s)?;
+            let body = f.callees.get(&known.fid)?;
+            b.inline_call(body, known.fid, Some(m), defs[0], &[defs[val as usize]], s, f.i32_spec_blame, f.callees, f.inline_depth + 1, None)?;
         }
         Instr::NewRegExp {
             dst,
@@ -9897,6 +10134,9 @@ struct Builder<'a> {
     has_prop_plans: Vec<super::HasPropPlan>,
     /// Polymorphic ES5 prototype guard plans indexed by `Op::IsProtoPoly::plan`.
     proto_poly_plans: Vec<super::super::ProtoPolyLane>,
+    super_lanes: Vec<super::super::SuperLane>,
+    /// The receiver of the setter being inlined and its shape.
+    recv_shape: Option<(V, u32)>,
 }
 
 impl Builder<'_> {
@@ -10373,6 +10613,97 @@ impl Builder<'_> {
         Some(self.push_out(Op::Phi(phi_inputs), Rep::Tagged, None))
     }
 
+    /// Inline a class method, getter or (`setter`) setter that is a different
+    /// function for different receivers: the receiver's class is asked arm by
+    /// arm (`Op::IsClassPoly`), each arm's body inlined, and `fallback_op`
+    /// makes the call for any other receiver. A setter gives no value.
+    #[allow(clippy::too_many_arguments)]
+    fn inline_class_arms(
+        &mut self,
+        arms: &[(&super::OptCallee, &super::super::ClassPolyLane)],
+        this: V,
+        args: &[V],
+        call_fs: u32,
+        i32_spec_blame: Option<u32>,
+        fallback_op: Op,
+        setter: bool,
+        callees: &FxHashMap<u32, super::OptCallee>,
+    ) -> Option<V> {
+        debug_assert_eq!(self.cur_block as usize, self.blocks.len());
+        let memos = (
+            self.shape_memo.clone(),
+            self.atom_memo.clone(),
+            self.const_obj_memo.clone(),
+            self.global_memo.clone(),
+        );
+        let mut exits: Vec<B> = Vec::with_capacity(arms.len() + 1);
+        let mut vals: Vec<V> = Vec::with_capacity(arms.len() + 1);
+        for &(callee, lane) in arms {
+            let cond = self.emit(
+                Op::IsClassPoly { obj: this, ways: lane.ways.clone(), epoch: lane.epoch },
+                Rep::Bool,
+            );
+            let check = self.cur_block;
+            self.end_block(Term::Exit);
+            let arm = self.blocks.len() as B;
+            self.begin_block(arm, vec![check], &memos);
+            let cv = self.konst(Op::ConstTagged(lane.value), Rep::Tagged);
+            // The receivers of a setter's arm have one shape.
+            self.recv_shape = setter.then(|| (this, lane.ways[0].0));
+            let r = self.inline_call(callee, lane.fid, Some(cv), this, args, call_fs, i32_spec_blame, callees, 1, None)?;
+            self.recv_shape = None;
+            if !setter {
+                vals.push(self.tagged(r));
+            }
+            exits.push(self.cur_block);
+            self.end_block(Term::Exit);
+            let next = self.blocks.len() as B;
+            self.blocks[check as usize].term = Term::Branch { cond, t: arm, f: next };
+            self.begin_block(next, vec![check], &memos);
+        }
+        vals.push(self.push_out(fallback_op, if setter { Rep::Void } else { Rep::Tagged }, Some(call_fs)));
+        exits.push(self.cur_block);
+        self.end_block(Term::Exit);
+        let cont = self.blocks.len() as B;
+        for &e in &exits {
+            self.blocks[e as usize].term = Term::Jump(cont);
+        }
+        self.begin_block(cont, exits, &Default::default());
+        Some(if setter { vals[0] } else { self.push_out(Op::Phi(vals), Rep::Tagged, None) })
+    }
+
+    /// `super.name` is still the function `known` found, a constant then.
+    fn guard_super(&mut self, known: &super::super::SuperLane, fs: u32) -> Option<V> {
+        let lane = u16::try_from(self.super_lanes.len()).ok()?;
+        self.super_lanes.push(known.clone());
+        self.push_out(Op::GuardSuper { lane }, Rep::Void, Some(fs));
+        Some(self.konst(Op::ConstTagged(known.bits), Rep::Tagged))
+    }
+
+    /// Close the block being built with `term`.
+    fn end_block(&mut self, term: Term) {
+        debug_assert_eq!(self.cur_block as usize, self.blocks.len());
+        self.blocks.push(Block {
+            insts: std::mem::take(&mut self.out),
+            term,
+            preds: std::mem::take(&mut self.cur_preds),
+            entry_state: None,
+        });
+    }
+
+    /// Start block `id`, entered from `preds` knowing what `memos` (shapes,
+    /// atoms, constant objects, globals) says.
+    fn begin_block(&mut self, id: B, preds: Vec<B>, memos: &BlockMemos) {
+        self.cur_block = id;
+        self.out.clear();
+        self.memo.clear();
+        self.shape_memo = memos.0.clone();
+        self.atom_memo = memos.1.clone();
+        self.const_obj_memo = memos.2.clone();
+        self.global_memo = memos.3.clone();
+        self.cur_preds = preds;
+    }
+
     /// Polymorphic non-deopting same-FID class getter/method inlining: emits
     /// `Op::IsClassPoly` checking up to 8 `(recv_shape, class, ver)` receiver
     /// guards sharing ONE inlined callee body on the true arm, with a
@@ -10765,6 +11096,7 @@ impl Builder<'_> {
             super_parents: None,
             poly: Some(&callee_info.poly),
             const_props: Some(&callee_info.const_props),
+            supers: Some(&callee_info.supers),
             keyed_get: Some(&callee_info.keyed_get),
             keyed_set: None,
             has_prop: Some(&callee_info.has_prop),
@@ -10940,6 +11272,7 @@ impl Builder<'_> {
             super_parents: None,
             poly: Some(&callee_info.poly),
             const_props: Some(&callee_info.const_props),
+            supers: Some(&callee_info.supers),
             keyed_get: Some(&callee_info.keyed_get),
             keyed_set: None,
             has_prop: Some(&callee_info.has_prop),

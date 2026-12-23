@@ -525,6 +525,15 @@ const _: () = assert!(
     "interpreter IcEntry exceeded its existing largest-variant size budget"
 );
 
+/// What a site asks a receiver's class for (`Vm::ic_class_arms`).
+#[cfg(jit_native)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassMember {
+    Method,
+    Getter,
+    Setter,
+}
+
 /// Read-only resolution of a `super.m()` op for Stage 3 method inlining
 /// (`ic_super_method_baked`): the resolved super-method `fid`, the hop
 /// `(heap_idx, version)` guards to re-check, and the holder slot + baked fn bits
@@ -1670,6 +1679,74 @@ impl<'p> Vm<'p> {
             }
         }
         None
+    }
+
+    /// The class methods, getters or setters the site's cache holds, one lane
+    /// for each different function with the receivers that find it, the most
+    /// receivers first. A setter's receivers of different shapes have lanes
+    /// of their own: its store then has one slot. A read only of live ways.
+    #[cfg(jit_native)]
+    pub(crate) fn ic_class_arms(&self, func_id: u32, ip: usize, kind: ClassMember) -> Vec<crate::codegen::ClassPolyLane> {
+        let mut arms: Vec<crate::codegen::ClassPolyLane> = Vec::new();
+        let least = if kind == ClassMember::Setter { 1 } else { 2 };
+        let Some(site) = self.ic_site(func_id, ip).filter(|s| s.n >= least) else {
+            return arms;
+        };
+        let proto = self.func(func_id as usize);
+        let name = match proto.code.get(ip).copied() {
+            Some(Instr::CallMethod { name, .. }) if kind == ClassMember::Method => name,
+            Some(Instr::GetProp { name, .. }) if kind == ClassMember::Getter => name,
+            Some(Instr::SetProp { name, .. }) if kind == ClassMember::Setter => name,
+            _ => return arms,
+        };
+        let Some(key) = proto.string_constants.get(name as usize).map(|k| k.as_str()) else {
+            return arms;
+        };
+        let now = self.class_proto_epoch;
+        for e in &site.entries[..site.n as usize] {
+            let (class, ver, epoch, value, shape) = match *e {
+                IcEntry::ClassMethod { class, ver, epoch, callee, recv_shape, .. } if kind == ClassMember::Method => {
+                    (class, ver, epoch, callee, recv_shape)
+                }
+                IcEntry::ClassGetter { class, ver, epoch, getter, recv_shape } if kind == ClassMember::Getter => {
+                    (class, ver, epoch, getter, recv_shape)
+                }
+                // A setter's way is good for the epoch it was filled in.
+                IcEntry::ClassSetter { class, ver, epoch, setter, recv_shape }
+                    if kind == ClassMember::Setter && epoch == now =>
+                {
+                    (class, ver, epoch, setter, recv_shape)
+                }
+                _ => continue,
+            };
+            if shape == crate::shape::DICT
+                || crate::heap::class_mirror_fid(class) == crate::heap::FID_MIRROR_NONE
+                || ver != self.heap.version_of(class)
+                || (epoch != now
+                    && !self.class_chain_member_still_valid(class, key, value.bits(), kind == ClassMember::Getter))
+                || arms.iter().any(|a| a.ways.iter().any(|&(sh, cl, _)| sh == shape && cl == class))
+            {
+                continue;
+            }
+            let Some((fid, _)) = self.ic_plain_fn(value) else {
+                continue;
+            };
+            let way = (shape, class, ver);
+            let same = |a: &crate::codegen::ClassPolyLane| {
+                a.value == value.bits() && (kind != ClassMember::Setter || a.ways[0].0 == shape)
+            };
+            match arms.iter_mut().find(|a| same(a)) {
+                Some(a) => a.ways.push(way),
+                None => arms.push(crate::codegen::ClassPolyLane {
+                    ways: vec![way],
+                    epoch: now,
+                    value: value.bits(),
+                    fid,
+                }),
+            }
+        }
+        arms.sort_by_key(|a| std::cmp::Reverse(a.ways.len()));
+        arms
     }
 
     /// Polymorphic same-callee class-getter ways for Tier O: harvests up to

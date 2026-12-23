@@ -2143,7 +2143,7 @@ fn is_guard_licm_op(
         | Op::ShapeVals { .. }
         | Op::ClassConst { .. }
         | Op::Length { pure_deopt: true, .. } => !loop_reshapes,
-        Op::GuardCharCodeStr(_) => !loop_reshapes && !loop_stores_slot,
+        Op::GuardCharCodeStr(_) | Op::GuardSuper { .. } => !loop_reshapes && !loop_stores_slot,
         Op::MathGuard { .. } => !loop_reshapes && !loop_stores_global,
         Op::GuardFid { .. }
         | Op::TaggedToF64(_)
@@ -2654,6 +2654,8 @@ struct GvnEnv {
     proto_polys: FxHashSet<(V, u16)>,
     class_consts: FxHashMap<(u64, u32), V>,
     math_guards: FxHashSet<(Option<V>, u32, u8)>,
+    /// `GuardSuper` lanes passed since the last store of a slot or reshape.
+    supers: Vec<u16>,
     lengths: FxHashMap<V, V>,
     // Global-sensitive expressions.
     globals: FxHashMap<u32, V>,
@@ -2704,6 +2706,7 @@ impl GvnEnv {
         self.proto_polys.clear();
         self.class_consts.clear();
         self.math_guards.clear();
+        self.supers.clear();
         self.lengths.clear();
         self.globals.clear();
         self.globals_undef.clear();
@@ -2721,6 +2724,7 @@ impl GvnEnv {
     fn clear_slots(&mut self) {
         self.slots.clear();
         self.proto_polys.clear();
+        self.supers.clear();
         self.char_code_strs.clear();
         self.guard_char_code_strs.clear();
     }
@@ -3186,6 +3190,15 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                                 *slot = Some(v);
                             }
                         }
+                        None
+                    }
+                }
+                Op::GuardSuper { lane } => {
+                    let (lanes, seen) = (&f.super_lanes, &mut env.supers);
+                    if seen.iter().any(|&l| lanes[l as usize] == lanes[lane as usize]) {
+                        Some(None)
+                    } else {
+                        seen.push(lane);
                         None
                     }
                 }
@@ -7877,6 +7890,7 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::GuardFid { .. }
             | Op::GuardClass { .. }
             | Op::GuardConstObj { .. }
+            | Op::GuardSuper { .. }
             | Op::GuardBits { .. }
             | Op::MathGuard { .. }
             | Op::ShapeVals { .. }

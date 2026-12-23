@@ -1209,6 +1209,8 @@ impl<'p> Vm<'p> {
             const_props_rooted_fns: rustc_hash::FxHashSet::default(),
             #[cfg(jit_native)]
             mi_cache: Vec::new(),
+            #[cfg(jit_native)]
+            mi_runs: Vec::new(),
             // The sentinel version never equals a live object's, so the first
             // use recomputes against the real `%Function.prototype%`.
             #[cfg(jit_native)]

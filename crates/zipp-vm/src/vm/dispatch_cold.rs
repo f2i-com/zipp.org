@@ -6326,6 +6326,7 @@ impl<'p> Vm<'p> {
         class_read: &crate::codegen::ClassReadPlan,
         const_strs: &rustc_hash::FxHashMap<u32, u64>,
     ) -> crate::codegen::OptCallees<'p> {
+        use crate::vm::ic::ClassMember;
         let mut opt_callees = crate::codegen::OptCallees::default();
         if self.jit.opt_compiles_now(func_id) {
             const POLY_HARVEST_BUDGET: u32 = 256;
@@ -6351,6 +6352,7 @@ impl<'p> Vm<'p> {
             } else if let Some(b) = self.opt_harvest_budget.get_mut(func_id as usize) {
                 *b = 0;
             }
+            opt_callees.supers = self.opt_super_plan(func_id, &mut opt_callees.const_global_fids, &mut opt_callees.const_rooted_fns);
             opt_callees.const_props = self.build_const_prop_plan(func_id);
             opt_callees.keyed_get = self.build_keyed_get_plan(func_id);
             opt_callees.keyed_set = self.build_keyed_set_plan(func_id);
@@ -6362,7 +6364,12 @@ impl<'p> Vm<'p> {
             for (ip, instr) in self.func(func_id as usize).code.iter().enumerate() {
                 match *instr {
                     Instr::GetProp { .. } => {
-                        if let Some(lane) = self.ic_class_getter_poly(func_id, ip) {
+                        let mut arms = self.ic_class_arms(func_id, ip, ClassMember::Getter);
+                        if arms.len() >= 2 {
+                            opt_callees.poly_getters.insert(ip, arms[0].clone());
+                            arms.truncate(crate::codegen::MAX_CLASS_ARMS);
+                            opt_callees.class_arms.insert(ip, arms);
+                        } else if let Some(lane) = self.ic_class_getter_poly(func_id, ip) {
                             opt_callees.poly_getters.insert(ip, lane);
                         } else if let Some(lane) = self.ic_class_getter_read(func_id, ip) {
                             opt_callees.getters.insert(ip, lane);
@@ -6389,7 +6396,12 @@ impl<'p> Vm<'p> {
                         }
                     }
                     Instr::CallMethod { .. } => {
-                        if let Some(lane) = self.ic_class_method_poly(func_id, ip) {
+                        let mut arms = self.ic_class_arms(func_id, ip, ClassMember::Method);
+                        if arms.len() >= 2 {
+                            opt_callees.poly_methods.insert(ip, arms[0].clone());
+                            arms.truncate(crate::codegen::MAX_CLASS_ARMS);
+                            opt_callees.class_arms.insert(ip, arms);
+                        } else if let Some(lane) = self.ic_class_method_poly(func_id, ip) {
                             opt_callees.poly_methods.insert(ip, lane);
                         } else {
                             #[cfg(not(feature = "safe-sandbox"))]
@@ -6409,6 +6421,9 @@ impl<'p> Vm<'p> {
                             opt_callees.poly.insert(ip, ways);
                         } else if let Some(&(sh, sl)) = ways.first() {
                             prop_shape.entry(ip).or_insert((sh, sl));
+                        } else if let arms @ [_, ..] = self.ic_class_arms(func_id, ip, ClassMember::Setter).as_mut_slice() {
+                            let len = arms.len().min(crate::codegen::MAX_CLASS_ARMS);
+                            opt_callees.class_arms.insert(ip, arms[..len].to_vec());
                         } else if self.jit.any_ic_site_for(func_id, ip as u32, |site| {
                             self.jit_add_ways
                                 .get(site as usize)
@@ -6577,6 +6592,7 @@ impl<'p> Vm<'p> {
                 &opt_callees.getters,
                 &opt_callees.poly_getters,
                 &opt_callees.poly_methods,
+                &opt_callees.class_arms,
                 &opt_callees.proto_getters,
                 &opt_callees.proto_methods,
             )
@@ -6668,6 +6684,18 @@ impl<'p> Vm<'p> {
                         self.jit_build_const_strs(fid)
                     };
                     let c_const_props = self.build_const_prop_plan_for(fid, feedback);
+                    let c_supers = if dispatch.is_some() {
+                        Default::default()
+                    } else {
+                        self.opt_super_plan(fid, &mut opt_callees.const_global_fids, &mut opt_callees.const_rooted_fns)
+                    };
+                    if depth <= 1 {
+                        for l in c_supers.values() {
+                            if l.kind != crate::codegen::SuperKind::Method && l.fid != func_id {
+                                queue.push_back((l.fid, depth + 1));
+                            }
+                        }
+                    }
                     if crate::vm::opt_const_prop_func_enabled() {
                         for &(_, _, bits) in c_const_props.values() {
                             let v = Value::from_bits(bits);
@@ -6893,6 +6921,7 @@ impl<'p> Vm<'p> {
                             const_strs: c_strs,
                             poly: c_poly,
                             const_props: c_const_props,
+                            supers: c_supers,
                             prop_key_ids: c_prop_key_ids,
                             keyed_get: c_keyed_get,
                             has_prop: c_has_prop,
@@ -7017,7 +7046,7 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
-            for lane in opt_callees.poly_methods.values() {
+            for lane in opt_callees.poly_methods.values().chain(opt_callees.class_arms.values().flatten()) {
                 check_fid(lane.fid);
             }
             for lane in opt_callees.proto_methods.values() {
@@ -7076,6 +7105,61 @@ impl<'p> Vm<'p> {
             self.jit.note_cross_baked(func_id, &[(arm.fid, arm.mask_gen)]);
         }
         opt_callees
+    }
+
+    /// The `super.name` reads of `func_id` whose cache found a plain method
+    /// (`SuperLane`). Each method is rooted: the code names it outright.
+    #[cfg(jit_native)]
+    fn opt_super_plan(
+        &mut self,
+        func_id: u32,
+        fids: &mut rustc_hash::FxHashMap<u64, u32>,
+        rooted: &mut rustc_hash::FxHashSet<u64>,
+    ) -> crate::codegen::SuperPlan {
+        let mut plan = crate::codegen::SuperPlan::default();
+        let proto: &'p crate::bytecode::FuncProto = self.func(func_id as usize);
+        for (ip, ins) in proto.code.iter().enumerate() {
+            use crate::codegen::SuperKind::{Getter, Method, Setter};
+            let (home, name, write) = match *ins {
+                Instr::SuperGet { home_class_id, name, .. } => (home_class_id, name, false),
+                Instr::SuperSet { home_class_id, name, .. } => (home_class_id, name, true),
+                _ => continue,
+            };
+            let Some(key) = proto.string_constants.get(name as usize) else {
+                continue;
+            };
+            let key = key.as_str();
+            let found = if write {
+                self.ic_super_setter_baked(func_id, ip, home, key).map(|m| (m, Setter))
+            } else {
+                self.ic_super_method_baked(func_id, ip, home, key)
+                    .map(|m| (m, Method))
+                    .or_else(|| self.ic_super_getter_baked(func_id, ip, home, key).map(|m| (m, Getter)))
+            };
+            let Some((m, kind)) = found else {
+                continue;
+            };
+            if m.fid >= crate::heap::FID_MIRROR_FUNC_MAX {
+                continue;
+            }
+            if self.const_props_rooted_fns.insert(m.fn_bits) {
+                self.jit_const_strings.push(Value::from_bits(m.fn_bits));
+            }
+            fids.insert(m.fn_bits, m.fid);
+            rooted.insert(m.fn_bits);
+            plan.insert(
+                ip,
+                crate::codegen::SuperLane {
+                    epoch: self.mi_class_epoch,
+                    hops: m.hops,
+                    slot_addr: m.holder_vals_ptr + 8 * u64::from(m.holder_slot),
+                    bits: m.fn_bits,
+                    fid: m.fid,
+                    kind,
+                },
+            );
+        }
+        plan
     }
 
     /// What Tier O needs to make a literal of constant computed keys whole

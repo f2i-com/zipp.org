@@ -787,6 +787,31 @@ pub(crate) struct ClassPolyLane {
 
 pub(crate) type ClassPolyPlan = FxHashMap<usize, ClassPolyLane>;
 
+/// What a `super.name` found (`SuperLane`): a method it reads, a getter the
+/// read calls, or a setter the write calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SuperKind {
+    Method,
+    Getter,
+    Setter,
+}
+
+/// `super.name` of a class evaluated once, found to be the plain function
+/// `bits` (`Vm::ic_super_method_baked` and its accessor twins): so while no
+/// class has been evaluated again (`epoch`), every object walked holds its
+/// version (`hops`), and the holder's slot still holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SuperLane {
+    pub epoch: u32,
+    pub hops: Vec<(u32, u32)>,
+    pub slot_addr: u64,
+    pub bits: u64,
+    pub fid: u32,
+    pub kind: SuperKind,
+}
+
+pub(crate) type SuperPlan = FxHashMap<usize, SuperLane>;
+
 /// Polymorphic same-target ES5 prototype getter, method, or inherited data lane
 /// for Tier O: checks `obj` is a plain shaped object (`FID_MIRROR_NONE`) with
 /// `shape ∈ recv_shapes` (or O(1) `shape_prop_memo == SHAPE_PROP_ES5_PROTO`),
@@ -9434,7 +9459,7 @@ pub(crate) use opt::{
     opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,
     has_partial_tail as opt_has_partial_tail, opt_counter_candidate, opt_dispatch_site, opt_keyed_harvest_enabled,
     opt_str_from_char_enabled, plan_callee_ids as opt_plan_callee_ids,
-    opt_loop_ok, plan_nested_sites as opt_plan_nested_sites, OsrEntry, OsrKind, OsrState, HasPropPlan, HasPropWay, KeyedGetPlan, OptCallee,
+    opt_loop_ok, plan_nested_sites as opt_plan_nested_sites, MAX_CLASS_ARMS, OsrEntry, OsrKind, OsrState, HasPropPlan, HasPropWay, KeyedGetPlan, OptCallee,
     OptCallees,
 };
 mod plan;

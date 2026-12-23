@@ -1,0 +1,202 @@
+warm0.calls: 26500d28
+warm0.gets: 17000
+warm0.kinds: 110007
+warm0.sets: 2469320
+warm0.trip: 16002000
+warm0.adds: 8001000
+warm1.calls: 31987500d32004
+warm1.gets: 31986000
+warm1.kinds: 110007
+warm1.sets: 2469320
+warm1.trip: 16002000
+warm1.adds: 8001000
+warm2.calls: 31987500d32004
+warm2.gets: 31986000
+warm2.kinds: 110007
+warm2.sets: 2469320
+warm2.trip: 16002000
+warm2.adds: 8001000
+warm3.calls: 31987500d32004
+warm3.gets: 31986000
+warm3.kinds: 110007
+warm3.sets: 2469320
+warm3.trip: 16002000
+warm3.adds: 8001000
+warm4.calls: 31987500d32004
+warm4.gets: 31986000
+warm4.kinds: 110007
+warm4.sets: 2469320
+warm4.trip: 16002000
+warm4.adds: 8001000
+warm5.calls: 31987500d32004
+warm5.gets: 31986000
+warm5.kinds: 110007
+warm5.sets: 2469320
+warm5.trip: 16002000
+warm5.adds: 8001000
+one.calls: 63984000
+one.gets: 31976000
+one.kinds: 4000s
+one.sets: 1973456
+one.trip: 15996000
+one.adds: -2000
+plain.calls: 15996500d32004
+plain.gets: 23997000
+plain.kinds: 110007
+plain.sets: 1977456
+plain.trip: 14003000
+plain.adds: 8302000
+string.calls: throws TypeError
+string.gets: NaN
+string.kinds: NaN7
+string.sets: 2760
+string.trip: 19996
+string.adds: throws TypeError
+missing.calls: throws TypeError
+missing.gets: NaN
+missing.kinds: NaN7
+missing.sets: 2760
+missing.trip: 14003000
+missing.adds: throws TypeError
+undefined.calls: throws TypeError
+undefined.gets: throws TypeError
+undefined.kinds: throws TypeError
+undefined.sets: throws TypeError
+undefined.trip: throws TypeError
+undefined.adds: throws TypeError
+back.calls: 20007500d32004
+back.gets: 27994000
+back.kinds: 110007
+back.sets: 2469320
+back.trip: 16002000
+back.adds: 8001000
+odd0: 613 333
+odd1: 613 666
+odd2: 613 999
+odd3: 613 1332
+symbol: TypeError 1,1,3,6
+frozen0.calls: 26500d28
+frozen0.gets: 17000
+frozen0.kinds: 110007
+frozen0.sets: throws TypeError
+frozen0.trip: throws TypeError
+frozen0.adds: 9000
+frozen1.calls: 23500d28
+frozen1.gets: 16000
+frozen1.kinds: 110007
+frozen1.sets: throws TypeError
+frozen1.trip: throws TypeError
+frozen1.adds: 9000
+frozen2.calls: 23500d28
+frozen2.gets: 16000
+frozen2.kinds: 110007
+frozen2.sets: throws TypeError
+frozen2.trip: throws TypeError
+frozen2.adds: 9000
+frozen: 0,2,3,4
+own0.calls: 1020500d28
+own0.gets: 53000
+own0.kinds: 110007
+own0.sets: 1978456
+own0.trip: 14003000
+own0.adds: 8001000
+own1.calls: 5016500d32004
+own1.gets: 27989000
+own1.kinds: 110007
+own1.sets: 1978456
+own1.trip: 14003000
+own1.adds: 8001000
+own2.calls: 5016500d32004
+own2.gets: 27989000
+own2.kinds: 110007
+own2.sets: 1978456
+own2.trip: 14003000
+own2.adds: 8001000
+ownkeys: _v,area|_v,side,v|_v|_v,side
+chg.calls: 26500d28
+chg.gets: 17000
+chg.kinds: 110007
+chg.sets: 2469320
+chg.trip: 16002000
+chg.adds: 8001000
+chg.super.calls: 32779500d32400
+chg.super.gets: 31986000
+chg.super.kinds: 110007
+chg.super.sets: 2469320
+chg.super.trip: 16002000
+chg.super.adds: 8001000
+chg.own.calls: 24681000d32400
+chg.own.gets: 31986000
+chg.own.kinds: 110007
+chg.own.sets: 2469320
+chg.own.trip: 16002000
+chg.own.adds: 8001000
+chg.deleted.calls: 16489000d32400
+chg.deleted.gets: 31986000
+chg.deleted.kinds: 110007
+chg.deleted.sets: 2469320
+chg.deleted.trip: 16002000
+chg.deleted.adds: 8001000
+chg.accessor.calls: 16489000d32400
+chg.accessor.gets: 319851000
+chg.accessor.kinds: 110007
+chg.accessor.sets: 2465320
+chg.accessor.trip: 159951000
+chg.accessor.adds: 7999000
+chg.setter.calls: 16485000d32396
+chg.setter.gets: 319791000
+chg.setter.kinds: 110007
+chg.setter.sets: 19986000
+chg.setter.trip: 319791000
+chg.setter.adds: 7999000
+chg.none.calls: 16485000d32396
+chg.none.gets: NaN
+chg.none.kinds: 110007
+chg.none.sets: throws TypeError
+chg.none.trip: throws TypeError
+chg.none.adds: 7999000
+chg.gone.calls: 16485000d32396
+chg.gone.gets: NaN
+chg.gone.kinds: 110007
+chg.gone.sets: 19986000
+chg.gone.trip: 7998000
+chg.gone.adds: 7999000
+chg.w: 3996 3995 _v,w,v,3997 3996 _v,side,w,v,3999 3998 _v,w,v,7998 7997 _v,side,w,v
+chg.proto.calls: 121000d28
+chg.proto.gets: 15990000
+chg.proto.kinds: 130007
+chg.proto.sets: 19986000
+chg.proto.trip: 7998000
+chg.proto.adds: 7999000
+mid0: 50923
+mid1: 50936
+mid2: 50936
+mid3: 50936
+mid.m: 125479
+mid.q: 180984
+mid.get: 216467
+mid.set: 109565
+mid.reproto: 28508
+mid.throw: 73989
+twice0: 40532
+twice1: 40532
+twice2: 40532
+twice3: 40532
+static0: 48927
+static1: 48936
+static2: 48936
+busy0: 71331
+busy1: 71331
+busy2: 71331
+busy3: 71331
+leaf0: 8000
+leaf1: 8000
+leaf2: 8000
+leaf3: 8000
+leaf4: 8000
+leaf.f: 8500
+leaf.s: NaN
+leaf.big: TypeError
+leaf.i: 6500
+rec: 12200
+deep: RangeError

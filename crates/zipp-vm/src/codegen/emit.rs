@@ -589,6 +589,50 @@ pub(crate) fn emit_acc_lane(
     join: dynasmrt::DynamicLabel,
 ) {
     let skip = ops.new_dynamic_label();
+    let call = ops.new_dynamic_label();
+    emit_acc_lane_try(ops, lane, obj, get_dst, set_val, true, call, join, skip);
+    dynasm!(ops
+        ; => call
+        ; mov rax, QWORD lane as *const AccLane as i64
+        ; mov [rsp + 32], rax                     // 5th arg: the lane
+        ; mov rcx, rdi                            // vm
+        ; mov rdx, rbx                            // caller window base
+        ; mov r8, QWORD packed_fip as i64         // (func_id<<32)|ip
+        ; mov r9, QWORD packed2 as i64
+        ; mov rax, QWORD helper as i64
+        ; call rax
+        ; .bytes crate::codegen::CMP_DEOPT
+        ; je => bail
+        ; .bytes crate::codegen::CMP_THREW
+        ; je => bail
+    );
+    if let Some(dst) = get_dst {
+        dynasm!(ops ; mov [rbx + dreg(dst)], rax);
+    }
+    dynasm!(ops
+        ; jmp => join
+        ; => skip
+    );
+}
+
+/// The part of an accessor lane that calls nothing: its guards, which go to
+/// `skip` when they fail, then a trivial accessor's field in place, to
+/// `join` (a value read is in rax, and in `get_dst` when there is one).
+/// Goes to `call` when the accessor wants the call. The caller binds `call`
+/// next, or out of line after a jump to it.
+/// `pinned`: r13 holds the version array; else it is loaded into r11.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_acc_lane_try(
+    ops: &mut crate::codegen::X64Asm,
+    lane: &'static AccLane,
+    obj: u16,
+    get_dst: Option<u16>,
+    set_val: Option<u16>,
+    pinned: bool,
+    call: dynasmrt::DynamicLabel,
+    join: dynasmrt::DynamicLabel,
+    skip: dynasmrt::DynamicLabel,
+) {
     let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
     let proto_raw = crate::vm::host_api::JIT_PROTO_RAW_OFFSET as i32;
     let proto_len = crate::vm::host_api::JIT_PROTO_LEN_OFFSET as i32;
@@ -629,11 +673,16 @@ pub(crate) fn emit_acc_lane(
         }
         _ => {}
     }
+    if !pinned && lane.nhops > 0 {
+        dynasm!(ops ; mov r11, [rdi + crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32]);
+    }
     for &(h, v) in &lane.hops[..lane.nhops as usize] {
-        dynasm!(ops
-            ; cmp DWORD [r13 + (h as i32) * 4], v as i32
-            ; jne => skip
-        );
+        if pinned {
+            dynasm!(ops ; cmp DWORD [r13 + (h as i32) * 4], v as i32);
+        } else {
+            dynasm!(ops ; cmp DWORD [r11 + (h as i32) * 4], v as i32);
+        }
+        dynasm!(ops ; jne => skip);
     }
     // A trivial accessor (`AccLane::field`): the field read or written in
     // place through the receiver's mirror, whose shape (just matched) makes
@@ -642,24 +691,22 @@ pub(crate) fn emit_acc_lane(
     // want the barrier) take the call below.
     let inline_field = lane.kind != ACC_OWN
         && lane.field != u32::MAX
-        && (lane.field as usize) < (i32::MAX as usize) / 8
-        && (get_dst.is_some() || set_val.is_some());
+        && (lane.field as usize) < (i32::MAX as usize) / 8;
     if inline_field {
-        let call = ops.new_dynamic_label();
         let fslot = (lane.field as i32) * 8;
         dynasm!(ops
             ; cmp DWORD [r9 + rcx*8 + 4], crate::heap::FID_MIRROR_CLASS as i32
             ; jb => call                              // a function's mirror
             ; mov r8, [r9 + rcx*8 + 8]                // the receiver's values
         );
-        match (get_dst, set_val) {
-            (Some(dst), _) => {
-                dynasm!(ops
-                    ; mov rax, [r8 + fslot]
-                    ; mov [rbx + dreg(dst)], rax
-                );
+        match set_val {
+            None => {
+                dynasm!(ops ; mov rax, [r8 + fslot]);
+                if let Some(dst) = get_dst {
+                    dynasm!(ops ; mov [rbx + dreg(dst)], rax);
+                }
             }
-            (None, Some(val)) => {
+            Some(val) => {
                 dynasm!(ops
                     ; mov rdx, [rbx + dreg(val)]
                     ; mov r10, rdx
@@ -678,34 +725,9 @@ pub(crate) fn emit_acc_lane(
                 }
                 dynasm!(ops ; mov [r8 + fslot], rdx);
             }
-            (None, None) => {}
         }
-        dynasm!(ops
-            ; jmp => join
-            ; => call
-        );
+        dynasm!(ops ; jmp => join);
     }
-    dynasm!(ops
-        ; mov rax, QWORD lane as *const AccLane as i64
-        ; mov [rsp + 32], rax                     // 5th arg: the lane
-        ; mov rcx, rdi                            // vm
-        ; mov rdx, rbx                            // caller window base
-        ; mov r8, QWORD packed_fip as i64         // (func_id<<32)|ip
-        ; mov r9, QWORD packed2 as i64
-        ; mov rax, QWORD helper as i64
-        ; call rax
-        ; .bytes crate::codegen::CMP_DEOPT
-        ; je => bail
-        ; .bytes crate::codegen::CMP_THREW
-        ; je => bail
-    );
-    if let Some(dst) = get_dst {
-        dynasm!(ops ; mov [rbx + dreg(dst)], rax);
-    }
-    dynasm!(ops
-        ; jmp => join
-        ; => skip
-    );
 }
 
 /// A private-field lane (`PrivLane`) ahead of its site's helper: while the
