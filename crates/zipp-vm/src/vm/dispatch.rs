@@ -5200,12 +5200,10 @@ impl<'p> Vm<'p> {
         entry_ip: u32,
         base: usize,
     ) -> Option<usize> {
-        // Global-route revalidation, as in `try_run_jit`. Scoped to the whole
-        // FUNCTION rather than the region's `[header, back-edge)` slice: declining a
-        // region because a global elsewhere in the body went backwards is
-        // conservative in the safe direction, it shares the per-func memo, and this
-        // path is only reachable at all once some program has deleted a global.
-        if self.global_route_epoch != 0 && !self.jit_globals_still_routable(func_id) {
+        // Global-route revalidation, as in `try_run_jit`, of the loop's own
+        // slots: a function that reads `process` above its loops never passes
+        // whole, and all of them ran interpreted.
+        if self.global_route_epoch != 0 && !self.region_globals_still_routable(func_id, entry_ip) {
             return None;
         }
         // Copy the native entry pointer and the SROA plan OUT of the region

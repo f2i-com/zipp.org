@@ -4536,6 +4536,9 @@ pub struct Region {
     /// Entries refused in a row by the entry guard — see
     /// [`Jit::note_region_entry_refused`]. Reset by every run.
     entry_refusals: u32,
+    /// The global-route epoch the loop's own global slots were last checked
+    /// at, and the answer (`Vm::region_globals_still_routable`).
+    routes: std::cell::Cell<(u32, bool)>,
     /// True if compiled by the integer path. On eviction an int region falls
     /// back to the double path (rather than full-blacklisting the loop).
     is_int: bool,
@@ -8215,6 +8218,7 @@ impl Jit {
                             deopts: 0,
                             ok_runs: 0,
                             entry_refusals: 0,
+                            routes: Default::default(),
                             is_int: false,
                             is_mem,
                             field_plan: None,
@@ -8296,6 +8300,7 @@ impl Jit {
                                 deopts: 0,
                                 ok_runs: 0,
                                 entry_refusals: 0,
+                                routes: Default::default(),
                                 is_int,
                                 is_mem: false,
                                 field_plan: Some(plan),
@@ -8374,6 +8379,7 @@ impl Jit {
                         deopts: 0,
                         ok_runs: 0,
                         entry_refusals: 0,
+                        routes: Default::default(),
                         is_int: true,
                         is_mem: false,
                         field_plan: None,
@@ -8465,6 +8471,7 @@ impl Jit {
                         deopts: 0,
                         ok_runs: 0,
                         entry_refusals: 0,
+                        routes: Default::default(),
                         is_int: false,
                         is_mem,
                         field_plan: None,
@@ -9319,6 +9326,11 @@ impl Jit {
 }
 
 impl Region {
+    /// See [`Region::routes`].
+    pub(crate) fn routes(&self) -> &std::cell::Cell<(u32, bool)> {
+        &self.routes
+    }
+
     /// Raw native entry pointer (into the region's mmap'd `ExecutableBuffer`,
     /// which never moves — stable across `regions`-map rehashes and, via
     /// `Jit::retired`, even across an eviction of a still-running region).
