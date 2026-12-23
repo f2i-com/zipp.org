@@ -3639,9 +3639,15 @@ pub(crate) extern "efiapi" fn jit_iter_to_array_plain(
 /// `vm` is a valid `*mut Vm`.
 #[cfg(jit_native)]
 pub(crate) extern "efiapi" fn jit_spread_list_plain(vm: *mut core::ffi::c_void, src_bits: u64) -> u64 {
-    // SAFETY: read-only view; the running code holds no conflicting borrow.
-    let vm = unsafe { &*(vm as *const Vm) };
-    if vm.is_spread_list(Value::from_bits(src_bits)) {
+    // SAFETY: exclusive view; the running code holds no conflicting borrow.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let src = Value::from_bits(src_bits);
+    if vm.is_spread_list(src) {
+        // The call reads the list through its mirror entry (`<stub:spread_dyn>`),
+        // which an Array the interpreter made has not got yet.
+        if !vm.heap.arr_mirror_live(src.heap_index()) {
+            settle_arr_mirror_after_store(vm, src.heap_index());
+        }
         return src_bits;
     }
     crate::codegen::SELF_CALL_DEOPT
@@ -20202,8 +20208,9 @@ pub(crate) extern "efiapi" fn jit_window_close(vm: *mut core::ffi::c_void, new_b
 }
 
 /// Allocate a rest-parameter `Array` from a raw pointer slice (used by
-/// `cross3_dyn_stub` when a `CROSS_DYN_REST_APPLY` callee's arguments arrived
-/// from outside `vm.regs`, e.g., `fn.apply(ctx, heapArray)`).
+/// `cross3_dyn_stub` for a `CROSS_DYN_REST_ARRAY` callee, and when a
+/// `CROSS_DYN_REST_APPLY` callee's arguments arrived from outside `vm.regs`,
+/// e.g., `fn.apply(ctx, heapArray)`).
 ///
 /// # Safety
 /// `vm` is valid and `ptr[0..len]` holds `len` live tagged `Value` bits.
@@ -20338,7 +20345,7 @@ pub(crate) extern "efiapi" fn jit_cross3_finish(
         };
         (p.rest_reg, a1)
     };
-    if let Some(rreg) = rest_reg {
+    if let Some(rreg) = rest_reg.filter(|_| vm.jit.rest_token_fids.contains(&fid)) {
         let rslot = new_base + rreg as usize;
         if rslot < vm.regs.len() {
             let arr = vm.materialize_rest_slot(rslot);

@@ -1751,6 +1751,7 @@ impl Em<'_> {
             {
                 dst
             }
+            CallLane::Spread { dst, .. } if dyn_ok && crate::codegen::spread_dyn_enabled() => dst,
             _ => return None,
         };
         let cross_done = self.ops.new_dynamic_label();
@@ -2039,6 +2040,22 @@ impl Em<'_> {
                     ; jmp => join
                     ; => lookup_miss
                 );
+            }
+            CallLane::Spread { callee, this, args, .. } => {
+                let miss = self.ops.new_dynamic_label();
+                let reg_hi = self.reg_hi();
+                dynasm!(self.ops
+                    ; mov rax, [rbx + 8 * callee as i32]
+                    ; mov r8, [rbx + 8 * args as i32]
+                );
+                match this {
+                    Some(t) => dynasm!(self.ops ; mov rdx, [rbx + 8 * t as i32]),
+                    None => dynasm!(self.ops ; mov rdx, QWORD crate::value::Value::UNDEFINED.bits() as i64),
+                }
+                dynasm!(self.ops ; mov ecx, reg_hi);
+                self.stub_calls.call(&mut self.ops, self.shared.spread_dyn as i64, R10);
+                crate::codegen::emit_call_exits(&mut self.ops, miss, bail);
+                dynasm!(self.ops ; jmp => join ; => miss);
             }
             CallLane::None | CallLane::InlineTail { .. } | CallLane::Prop { .. } | CallLane::SetProp { .. } => unreachable!(),
         }
@@ -5391,7 +5408,7 @@ impl Em<'_> {
                             }
                             return;
                         }
-                        CallLane::None | CallLane::InlineTail { .. } | CallLane::SetProp { .. } | CallLane::Computed { .. } => unreachable!("non-D3 CallLane in d3_mode"),
+                        CallLane::None | CallLane::InlineTail { .. } | CallLane::SetProp { .. } | CallLane::Computed { .. } | CallLane::Spread { .. } => unreachable!("non-D3 CallLane in d3_mode"),
                     }
                 }
                 let s = i.fs.expect("a call-out has a frame state");
@@ -22409,6 +22426,7 @@ pub(crate) fn d3_reject_reason(f: &Func) -> String {
                     Op::CallOut { argc, lane: CallLane::Method { intr, .. }, .. } => format!("CallMethod(argc={argc},intr={intr:?})"),
                     Op::CallOut { lane: CallLane::SetProp { .. }, .. } => "CallSetProp".to_string(),
                     Op::CallOut { lane: CallLane::Computed { .. }, .. } => "CallComputed".to_string(),
+                    Op::CallOut { lane: CallLane::Spread { .. }, .. } => "CallSpread".to_string(),
                     Op::CallOut { lane: CallLane::None, .. } => "CallNone".to_string(),
                     other => {
                         let s = format!("{other:?}");

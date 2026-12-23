@@ -4309,6 +4309,7 @@ pub(crate) fn compile_proto_mem(
     let mut fn_call_dyn_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut fn_apply_dyn_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut fn_apply_arr_stub: Option<dynasmrt::DynamicLabel> = None;
+    let mut spread_dyn_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut fn_get_call_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut fn_get_apply_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut is_array_stub: Option<dynasmrt::DynamicLabel> = None;
@@ -6307,6 +6308,16 @@ pub(crate) fn compile_proto_mem(
                     Instr::GetIndexConcat { .. } => 18,
                     _ => unreachable!(),
                 };
+                let done = match proto.code[ip] {
+                    Instr::CallWithThisSpread { callee, this_v, args, .. }
+                        if can_cross3_dyn && crate::codegen::spread_dyn_enabled() =>
+                    {
+                        let stub = *spread_dyn_stub.get_or_insert_with(|| ops.new_dynamic_label());
+                        let _ = cross3_dyn_stub.get_or_insert_with(|| ops.new_dynamic_label());
+                        Some(emit_spread_dyn_lane(&mut ops, stub, callee, Some(this_v), args, dst, bail, |_| {}))
+                    }
+                    _ => None,
+                };
                 let packed_fip = ((func_id as u64) << 32) | ip as u64;
                 emit_region_call_ic(
                     &mut ops,
@@ -6321,6 +6332,9 @@ pub(crate) fn compile_proto_mem(
                     refetch,
                     None,
                 );
+                if let Some(done) = done {
+                    dynasm!(ops ; => done);
+                }
             }
             Instr::SuperCtorFetch { dst, home_class_id } if !py => {
                 let scf_done = ops.new_dynamic_label();
@@ -10159,6 +10173,11 @@ pub(crate) fn compile_proto_mem(
             }
             Instr::CallSpread { dst, callee, args } if !py => {
                 // `f(...v)`: `jit_call_spread_ic`, as the region arm.
+                let done = (can_cross3_dyn && crate::codegen::spread_dyn_enabled()).then(|| {
+                    let stub = *spread_dyn_stub.get_or_insert_with(|| ops.new_dynamic_label());
+                    let _ = cross3_dyn_stub.get_or_insert_with(|| ops.new_dynamic_label());
+                    emit_spread_dyn_lane(&mut ops, stub, callee, None, args, dst, bail, |_| {})
+                });
                 let packed_fip = ((func_id as u64) << 32) | ip as u64;
                 emit_region_call_ic(
                     &mut ops,
@@ -10173,6 +10192,9 @@ pub(crate) fn compile_proto_mem(
                     refetch,
                     None,
                 );
+                if let Some(done) = done {
+                    dynasm!(ops ; => done);
+                }
             }
             Instr::NewRegExp { .. } | Instr::RegExpLitProbe { .. } | Instr::RegExpLitTest { .. }
                 if !py =>
@@ -11365,6 +11387,10 @@ pub(crate) fn compile_proto_mem(
     if let Some(lbl) = fn_apply_dyn_stub {
         let dyn_target = cross3_dyn_stub.expect("fn_apply_dyn_stub requires cross3_dyn_stub");
         emit_fn_call_dyn_stub(&mut ops, lbl, dyn_target, true);
+    }
+    if let Some(lbl) = spread_dyn_stub {
+        let dyn_target = cross3_dyn_stub.expect("spread_dyn_stub requires cross3_dyn_stub");
+        emit_spread_dyn_stub(&mut ops, lbl, dyn_target, false);
     }
     if let Some(lbl) = cross3_dyn_stub {
         emit_mem_cross3_dyn(&mut ops, lbl, shared, &heap, proto, refetch)?;
@@ -14465,6 +14491,53 @@ pub(crate) fn emit_fn_apply_arr_stub(
     );
 }
 
+/// `f(...list)` / `o.m(...list)` native to native. Input: `rax` = callee,
+/// `rdx` = `this`, `r8` = the argument list, the upper 16 bits of `ecx` =
+/// `caller_regs`. The list of a plain dense Array goes to `cross3_dyn_stub` as
+/// an ordinary call's arguments; anything else, and a collection that is due,
+/// answers `SELF_CALL_DEOPT` with nothing done.
+pub(crate) fn emit_spread_dyn_stub(
+    ops: &mut crate::codegen::X64Asm,
+    stub: dynasmrt::DynamicLabel,
+    dyn_target: dynasmrt::DynamicLabel,
+    preserve_hi_ecx: bool,
+) {
+    emit_fn_apply_arr_stub(ops, stub, dyn_target, preserve_hi_ecx);
+}
+
+/// A spread call's way through `stub` ([`emit_spread_dyn_stub`]) in a body
+/// with its registers in the window: the result goes to `dst` and `hit`'s
+/// code runs, then to the returned label, which the caller binds after its
+/// helper call. A decline falls through to that.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_spread_dyn_lane(
+    ops: &mut crate::codegen::X64Asm,
+    stub: dynasmrt::DynamicLabel,
+    callee: u16,
+    this_v: Option<u16>,
+    args: u16,
+    dst: u16,
+    bail: dynasmrt::DynamicLabel,
+    hit: impl FnOnce(&mut crate::codegen::X64Asm),
+) -> dynasmrt::DynamicLabel {
+    let (general, done) = (ops.new_dynamic_label(), ops.new_dynamic_label());
+    dynasm!(ops ; mov rax, [rbx + dreg(callee)]);
+    match this_v {
+        Some(t) => dynasm!(ops ; mov rdx, [rbx + dreg(t)]),
+        None => dynasm!(ops ; mov rdx, QWORD Value::UNDEFINED.bits() as i64),
+    }
+    dynasm!(ops
+        ; mov r8, [rbx + dreg(args)]
+        ; call => stub
+        ;; crate::codegen::emit_call_exits(ops, general, bail)
+        ; mov [rbx + dreg(dst)], rax
+        ;; hit(ops)
+        ; jmp => done
+        ; => general
+    );
+    done
+}
+
 /// Shared per-function `fn.call` / `fn.apply` pristine-guard prefix stub.
 /// Proves `%Function.prototype%.call` (or `.apply`) is pristine, `fn` has no
 /// own `"call"` / `"apply"` property in `fn_props`, and `fn` has no `proto_of`
@@ -14634,7 +14707,7 @@ fn emit_cross_dyn_fill(
     fast: bool,
     rest_apply: Option<dynasmrt::DynamicLabel>,
 ) {
-    use crate::codegen::{CROSS_DYN_REST_APPLY, CROSS_DYN_WIDE_ZERO};
+    use crate::codegen::{CROSS_DYN_REST_APPLY, CROSS_DYN_REST_ARRAY, CROSS_DYN_WIDE_ZERO};
     let CrossDynFill { slow, missing, done } = fill;
     if let Some(missing) = missing {
         // With EXTRA_INIT clear the only work is the contiguous suffix
@@ -14660,7 +14733,7 @@ fn emit_cross_dyn_fill(
         let finish = ops.new_dynamic_label();
         dynasm!(ops
             ; => finish
-            ; test DWORD [BYTE r11 + 12], CROSS_DYN_REST_APPLY as i32
+            ; test DWORD [BYTE r11 + 12], (CROSS_DYN_REST_APPLY | CROSS_DYN_REST_ARRAY) as i32
             ; jnz => rest
             ; jmp => done
             ; => slow
@@ -14834,7 +14907,7 @@ pub(crate) fn emit_cross3_dyn_stub(
 ) {
     use crate::codegen::{
         CROSS_DYN_ACT_FREE, CROSS_DYN_ARGC, CROSS_DYN_ARROW, CROSS_DYN_D3_SWITCH, CROSS_DYN_EPOCH_OK,
-        CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_ROUTE_SHIFT,
+        CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_REST_ARRAY, CROSS_DYN_ROUTE_SHIFT,
         CROSS_DYN_STRICT,
     };
     use crate::vm::host_api::{
@@ -15356,8 +15429,9 @@ pub(crate) fn emit_cross3_dyn_stub(
     dynasm!(ops
         // A callee that counts its arguments (`Jit::cross_areg`): the number
         // goes into its register once the window is filled.
+        // One with a rest parameter gets its Array then (`rest_apply_cold`).
         ; => counts_args
-        ; test eax, CROSS_DYN_ARGC as i32
+        ; test eax, (CROSS_DYN_ARGC | CROSS_DYN_REST_ARRAY) as i32
         ; jz => fast_decline
         ; jmp => entry_ok
         ; => put_argc
@@ -15609,6 +15683,8 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; jbe => rest_empty
         ; mov r8, [rsp + 32]
         ; lea r8, [r8 + rcx * 8]
+        ; test DWORD [BYTE r11 + 12], CROSS_DYN_REST_ARRAY as i32
+        ; jnz => rest_alloc
     );
     if allow_rest_slice {
         dynasm!(ops
@@ -15638,9 +15714,13 @@ pub(crate) fn emit_cross3_dyn_stub(
     }
     dynasm!(ops
         ; => rest_empty
+        ; test DWORD [BYTE r11 + 12], CROSS_DYN_REST_ARRAY as i32
+        ; jnz >empty_array
         ; mov rax, QWORD (0x7FF9u64 << 48) as i64
         ; mov [r9 + rcx * 8 + 8], rax
         ; jmp => rest_done
+        ; empty_array:
+        ; xor eax, eax
         ; => rest_alloc
         ; mov rcx, rdi
         ; mov rdx, r8
@@ -16006,6 +16086,7 @@ pub(crate) struct SharedStubAddrs {
     pub(crate) fn_call_dyn: usize,
     pub(crate) fn_apply_dyn: usize,
     pub(crate) fn_apply_arr: usize,
+    pub(crate) spread_dyn: usize,
     pub(crate) super_ctor: usize,
     pub(crate) new_class: usize,
     pub(crate) d3_call_bridge: usize,
@@ -16073,6 +16154,7 @@ impl SharedStubs {
         let l_fn_call_dyn = ops.new_dynamic_label();
         let l_fn_apply_dyn = ops.new_dynamic_label();
         let l_fn_apply_arr = ops.new_dynamic_label();
+        let l_spread_dyn = ops.new_dynamic_label();
         let l_super_ctor = ops.new_dynamic_label();
         let l_new_class = ops.new_dynamic_label();
         let l_mega_prop_probe = ops.new_dynamic_label();
@@ -16134,6 +16216,8 @@ impl SharedStubs {
         emit_fn_call_dyn_stub(&mut ops, l_fn_call_dyn, l_cross3_dyn, false);
         let o_fn_apply_arr = ops.offset();
         emit_fn_apply_arr_stub(&mut ops, l_fn_apply_arr, l_fn_apply_dyn, true);
+        let o_spread_dyn = ops.offset();
+        emit_spread_dyn_stub(&mut ops, l_spread_dyn, l_cross3_dyn, true);
         let o_fn_apply_dyn = ops.offset();
         emit_fn_call_dyn_stub(&mut ops, l_fn_apply_dyn, l_cross3_dyn, true);
         let o_cross3_dyn = ops.offset();
@@ -16207,6 +16291,7 @@ impl SharedStubs {
             ("<stub:fn_get_apply>", o_fn_get_apply.0),
             ("<stub:fn_call_dyn>", o_fn_call_dyn.0),
             ("<stub:fn_apply_arr>", o_fn_apply_arr.0),
+            ("<stub:spread_dyn>", o_spread_dyn.0),
             ("<stub:fn_apply_dyn>", o_fn_apply_dyn.0),
             ("<stub:cross3_dyn>", o_cross3_dyn.0),
             ("<stub:cross3_pinned>", o_cross3_pinned.0),
@@ -16259,6 +16344,7 @@ impl SharedStubs {
             fn_call_dyn: buf.ptr(o_fn_call_dyn) as usize,
             fn_apply_dyn: buf.ptr(o_fn_apply_dyn) as usize,
             fn_apply_arr: buf.ptr(o_fn_apply_arr) as usize,
+            spread_dyn: buf.ptr(o_spread_dyn) as usize,
             super_ctor: buf.ptr(o_super_ctor) as usize,
             new_class: buf.ptr(o_new_class) as usize,
             d3_call_bridge: buf.ptr(o_d3_call_bridge) as usize,
