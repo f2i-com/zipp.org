@@ -73,7 +73,7 @@ impl Vm<'_> {
         self.try_run_opt_osr(func_id, at, base).unwrap_or(at as usize)
     }
 
-    fn osr_plan(&mut self, func_id: u32, head: u32, base: usize) {
+    pub(super) fn osr_plan(&mut self, func_id: u32, head: u32, base: usize) {
         let proto = self.func(func_id as usize);
         let last = proto.code.iter().enumerate().skip(head as usize).filter(|(_, i)| {
             control_targets(i).into_iter().flatten().any(|t| t == head)

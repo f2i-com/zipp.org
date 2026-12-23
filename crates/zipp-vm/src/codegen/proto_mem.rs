@@ -1339,10 +1339,14 @@ pub(crate) fn mem_can_compile(proto: &FuncProto, const_strs: &FxHashMap<u32, u64
                 }
             }
             Instr::LoadBigInt { value, .. } => {
-                if !tierc_try_enabled() || Value::small_bigint(value.get()).is_none() {
+                let known = Value::small_bigint(value.get()).is_some()
+                    || !py && const_strs.contains_key(&(crate::codegen::BIG_LIT_BIT | ip as u32));
+                if !tierc_try_enabled() || !known {
                     reject!("[tierC-reject] BigInt literal (disabled or not an immediate)");
                 }
             }
+            Instr::LoadBigIntBig { .. }
+                if !py && tierc_try_enabled() && const_strs.contains_key(&(crate::codegen::BIG_LIT_BIT | ip as u32)) => {}
             // Captured accesses use Tier-C-specific helpers. A frame-free native
             // cross-call installs its live closure explicitly; using the region
             // helper here would read `frames.last()` (the CALLER) and silently
@@ -1535,7 +1539,7 @@ fn tierc_operands_in_bounds(instr: &Instr, reg_count: u16, code_len: usize) -> b
         return uses.into_iter().chain(defs).all(reg);
     }
     match *instr {
-        Instr::LoadBigInt { dst, .. } => return reg(dst),
+        Instr::LoadBigInt { dst, .. } | Instr::LoadBigIntBig { dst, .. } => return reg(dst),
         Instr::PushHandler { catch_reg, .. } => return reg(catch_reg),
         Instr::PopHandler => return true,
         Instr::Throw { src } => return reg(src),
@@ -6108,10 +6112,16 @@ pub(crate) fn compile_proto_mem(
                 }
                 emit_region_bail(&mut ops, ip, bail, epilogue);
             }
-            // A JavaScript body's BigInt literal: admission took only the
-            // immediates.
-            Instr::LoadBigInt { dst, value } if !py => {
-                let bits = Value::small_bigint(value.get()).map_or(0, Value::bits);
+            // A JavaScript body's BigInt literal: an immediate, or the
+            // value the VM rooted for it.
+            Instr::LoadBigIntBig { dst, .. } | Instr::LoadBigInt { dst, .. } if !py => {
+                let small = match proto.code[ip] {
+                    Instr::LoadBigInt { value, .. } => Value::small_bigint(value.get()).map(Value::bits),
+                    _ => None,
+                };
+                let bits = small
+                    .or_else(|| const_strs.get(&(crate::codegen::BIG_LIT_BIT | ip as u32)).copied())
+                    .expect("mem_can_compile");
                 dynasm!(ops
                     ; mov rax, QWORD bits as i64
                     ; mov [rbx + dreg(dst)], rax

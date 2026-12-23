@@ -5015,6 +5015,9 @@ impl<'p> Vm<'p> {
             self.meter_return();
             self.meter_unpark(outer_steps);
         }
+        if bail != crate::codegen::NO_BAIL {
+            self.jit_note_bigint_bail(func_id, bail, base);
+        }
         Some((Value::from_bits(bits), bail))
     }
 
@@ -5138,7 +5141,19 @@ impl<'p> Vm<'p> {
     /// VM's life in `jit_const_strings` (compiled code isn't GC-traced).
     #[cfg(jit_native)]
     pub(crate) fn jit_build_const_strs(&mut self, func_id: u32) -> rustc_hash::FxHashMap<u32, u64> {
-        self.jit_const_strs_in(func_id, &self.func(func_id as usize).code)
+        let code = &self.func(func_id as usize).code;
+        let mut consts = self.jit_const_strs_in(func_id, code);
+        for (ip, instr) in code.iter().enumerate() {
+            let big = match *instr {
+                Instr::LoadBigInt { value, .. } => Value::small_bigint(value.get()).is_none(),
+                Instr::LoadBigIntBig { .. } => true,
+                _ => false,
+            };
+            if big {
+                consts.insert(crate::codegen::BIG_LIT_BIT | ip as u32, self.jit_big_literal(func_id, ip));
+            }
+        }
+        consts
     }
 
     #[cfg(jit_native)]

@@ -2094,11 +2094,21 @@ pub(crate) extern "efiapi" fn jit_index_bail(
 /// evict the body. No allocation and no user code.
 ///
 /// # Safety
-/// `vm` is the running VM.
+/// `vm` is the running VM and `window` the body's register window.
 #[cfg(jit_native)]
-pub(crate) extern "efiapi" fn jit_opt_deopt(vm: *mut core::ffi::c_void, func_id: u32, ip: u32, body_gen: u32) {
+pub(crate) unsafe extern "efiapi" fn jit_opt_deopt(
+    vm: *mut core::ffi::c_void,
+    window: *const u64,
+    ip: u32,
+    func_and_gen: u64,
+) {
+    let (func_id, body_gen) = ((func_and_gen >> 32) as u32, func_and_gen as u32);
     // SAFETY: exclusive view; the deopting body holds no borrow of the VM.
     let vm = unsafe { &mut *(vm as *mut Vm) };
+    if crate::codegen::opt_bigint_enabled() {
+        // SAFETY: the caller's contract.
+        unsafe { vm.jit_note_bigint_deopt(window, func_id, ip) };
+    }
     if crate::jitlog_enabled() && vm.jit.opt_first_deopt(func_id, ip) {
         let code = &vm.func(func_id as usize).code;
         let raw_ip = if ip == u32::MAX {

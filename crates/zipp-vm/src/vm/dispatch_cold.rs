@@ -4502,6 +4502,7 @@ impl<'p> Vm<'p> {
         if self.jit.should_yield_to_region(func_id) && yield_heads.is_empty() {
             self.jit.compile_defer(func_id);
         } else {
+            self.jit_bigint_entry(func_id, base);
             self.jit_plan_body(func_id, base, yield_heads, None);
         }
     }
@@ -4772,6 +4773,9 @@ impl<'p> Vm<'p> {
             }
             e
         };
+        if let Some(resume) = self.osr_bigint_loop(func_id, t as u32, region_end, base) {
+            return resume;
+        }
         let region_globals_ok = {
             let proto = self.func(func_id as usize);
             let s = t;

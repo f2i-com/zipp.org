@@ -2,6 +2,9 @@
 // byte arithmetic that no lane touches.
 'use strict';
 const out = [];
+// Rounds that make a site hot. The run that collects at every turn compiles
+// at the first one, and is given fewer (`SHORT`).
+const HOT = typeof SHORT === 'undefined' ? 3000 : 40;
 const check = (name, ok) => { if (!ok) out.push(name); };
 const G = ['Int8', 'Uint8', 'Int16', 'Uint16', 'Int32', 'Uint32', 'Float32', 'Float64'];
 const SIZE = { Int8: 1, Uint8: 1, Int16: 2, Uint16: 2, Int32: 4, Uint32: 4, Float32: 4, Float64: 8 };
@@ -56,7 +59,7 @@ for (const kind of G) {
     const n = len - SIZE[kind] + 1;
     const want = le => { const a = []; for (let i = 0; i < n; i++) a.push(refGet(bytes, kind, i, typeof le === 'function' ? le(i) : le)); return a; };
     const eq = (a, b) => a.length === b.length && a.every((x, i) => same(x, b[i]));
-    for (let r = 0; r < 60; r++) {
+    for (let r = 0; r < HOT / 50; r++) {
       check(`get${kind} absent`, eq(forms.absent(view, n), want(false)));
       check(`get${kind} true`, eq(forms.yes(view, n), want(true)));
       check(`get${kind} false`, eq(forms.no(view, n), want(false)));
@@ -98,12 +101,12 @@ function fill(v, n, at) { let i = at; for (; i < n; i++) v.setUint16(i, 0x0102);
 function sum(v, n, k) { let s = 0; for (let i = 0; i < n; i++) s += v.getUint8(i * k); return s; }
 {
   const b = new ArrayBuffer(16), v = new DataView(b), u = new Uint8Array(b);
-  for (let r = 0; r < 3000; r++) fill(v, 15, 0);
+  for (let r = 0; r < HOT; r++) fill(v, 15, 0);
   u.fill(0);
   let e; try { fill(v, 17, 10); } catch (x) { e = x; }
   check('oob set', e instanceof RangeError && u[14] === 1 && u[15] === 2 && u[9] === 0);
   for (let i = 0; i < 16; i++) u[i] = i;
-  for (let r = 0; r < 3000; r++) sum(v, 16, 1);
+  for (let r = 0; r < HOT; r++) sum(v, 16, 1);
   e = 0; try { sum(v, 17, 1); } catch (x) { e = x; }
   check('oob get', e instanceof RangeError);
   e = 0; try { sum(v, 2, -1); } catch (x) { e = x; }
@@ -121,7 +124,7 @@ function read(v, n) { let s = 0; for (let i = 0; i < n; i++) s += v.getInt16(i, 
 {
   const mk = () => { const u = new Uint8Array(32); for (let i = 0; i < 32; i++) u[i] = i; return u.buffer; };
   const v = new DataView(mk()), want = read(v, 30);
-  for (let r = 0; r < 3000; r++) read(v, 30);
+  for (let r = 0; r < HOT; r++) read(v, 30);
   check('warm', read(v, 30) === want);
   const own = new DataView(mk()); own.getInt16 = () => 5;
   check('own method', read(own, 30) === 150);
@@ -162,7 +165,7 @@ function read(v, n) { let s = 0; for (let i = 0; i < n; i++) s += v.getInt16(i, 
   const b = new ArrayBuffer(8), v = new DataView(b);
   const args = { get at() { return 0; }, x: 1 };
   function put(v, o, n) { for (let i = 0; i < n; i++) v.setUint8(o.at + i, o.x); }
-  for (let r = 0; r < 3000; r++) put(v, args, 8);
+  for (let r = 0; r < HOT; r++) put(v, args, 8);
   const boot = DataView.prototype.setUint8;
   let calls = 0;
   const evil = { get at() { DataView.prototype.setUint8 = () => { calls++; }; return 0; }, x: 9 };
@@ -185,24 +188,25 @@ function read(v, n) { let s = 0; for (let i = 0; i < n; i++) s += v.getInt16(i, 
     }
     return s;
   }
-  check('churn', churn(60000) === 60000 * 59999 / 2 * 1.5);
+  const nc = HOT * 20;
+  check('churn', churn(nc) === nc * (nc - 1) / 2 * 1.5);
   function many(vs, n) { let s = 0; for (let i = 0; i < n; i++) { const v = vs[i % vs.length]; v.setInt32(0, i); s += v.getInt32(0) - vs[(i + 1) % vs.length].getInt32(4); } return s; }
   const vs = Array.from({ length: 9 }, () => new DataView(new ArrayBuffer(8)));
-  check('many', many(vs, 50000) === 50000 * 49999 / 2);
+  check('many', many(vs, nc) === nc * (nc - 1) / 2);
   function hold(n) { const v = new DataView(new Uint8Array(1000).fill(3).buffer); let s = 0, junk; for (let i = 0; i < n; i++) { s += v.getUint8(i % 1000); if (i % 64 === 0) junk = new Array(50).fill(i); } return s + (junk.length - 50); }
-  check('held', hold(300000) === 900000);
+  check('held', hold(HOT * 100) === HOT * 300);
 }
 
 // A Uint32 with its top bit set, in arithmetic and as a position.
 {
   const b = new ArrayBuffer(64), v = new DataView(b);
   function words(v, n) { let s = 0; for (let i = 0; i < n; i++) s = s + v.getUint32(i * 4) ; return s; }
-  for (let r = 0; r < 3000; r++) words(v, 16);
+  for (let r = 0; r < HOT; r++) words(v, 16);
   v.setUint32(8, 0xfffffff0);
   check('u32', words(v, 16) === 0xfffffff0 && (v.getUint32(8) | 0) === -16);
   function chain(v, n) { let p = 0; for (let i = 0; i < n; i++) p = v.getUint32(p); return p; }
   for (let i = 0; i < 15; i++) v.setUint32(i * 4, (i * 4 + 4) % 60);
-  for (let r = 0; r < 3000; r++) chain(v, 15);
+  for (let r = 0; r < HOT; r++) chain(v, 15);
   check('chain', chain(v, 16) === 4);
   v.setUint32(20, 0x80000000);
   let e; try { chain(v, 15); } catch (x) { e = x; }

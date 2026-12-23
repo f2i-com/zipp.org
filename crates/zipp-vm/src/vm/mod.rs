@@ -6247,6 +6247,10 @@ pub struct Vm<'p> {
     /// number of string constants across compiled regions.
     #[cfg(jit_native)]
     jit_const_strings: Vec<Value>,
+    /// The BigInt literals compiled code embeds that are no immediates, by
+    /// function and position; `jit_const_strings` roots them.
+    #[cfg(jit_native)]
+    jit_big_literals: rustc_hash::FxHashMap<(u32, u32), u64>,
     /// Prefix of `jit_const_strings` already promoted to OLD by prior GCs.
     #[cfg(jit_native)]
     jit_const_strings_old: usize,
@@ -6824,6 +6828,12 @@ mod object_literal_jit;
 mod object_loop;
 #[cfg(jit_native)]
 mod opt_osr;
+#[cfg(jit_native)]
+mod jit_bigint;
+#[cfg(jit_native)]
+pub(crate) use jit_bigint::{
+    jit_big_binop, jit_big_from_raw, jit_big_low64, jit_big_to_f64, jit_number_slow, BIG_BINOP_POLL,
+};
 #[cfg(jit_native)]
 pub(crate) use opt_osr::jit_osr_poll;
 mod proxy_regexp;

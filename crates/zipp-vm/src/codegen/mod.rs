@@ -591,6 +591,13 @@ env_off_switch! {
     fn tierc_index_full_enabled() = "ZIPP_NO_TIERC_INDEX_FULL"
 }
 
+/// `arith_fb` bit of an arithmetic or relational op: a Tier O body deopted
+/// there on a BigInt operand (`Vm::note_bigint_operands`).
+pub(crate) const ARITH_FB_BIGINT: u8 = 4;
+/// Of a key of [`CompilePlans::const_strs`]: the rest is the position of a
+/// BigInt literal that is no immediate, not a string constant's index.
+pub(crate) const BIG_LIT_BIT: u32 = 1 << 31;
+
 /// `arith_fb` bit: the op's double-only form met an operand that is not a
 /// number (`Jit::note_float_bail`).
 pub(crate) const ARITH_FB_OTHER: u8 = 2;
@@ -6188,7 +6195,7 @@ impl Jit {
     }
 
     #[inline]
-    fn mark_has_region(&mut self, func_id: u32) {
+    pub(crate) fn mark_has_region(&mut self, func_id: u32) {
         let i = func_id as usize;
         if self.fn_has_region.len() <= i {
             self.fn_has_region.resize(i + 1, 0);
@@ -6945,6 +6952,15 @@ impl Jit {
             return;
         }
         self.evict_tier_c(func_id, format_args!("first double at ip {ip}"));
+    }
+
+    /// The op at `(func_id, ip)` met a BigInt in a Tier O body.
+    pub(crate) fn note_bigint_site(&mut self, func_id: u32, ip: usize, code_len: usize) {
+        if self.arith_table(func_id, code_len) != 0 {
+            if let Some(b) = self.arith_fb[func_id as usize].as_mut().and_then(|t| t.get_mut(ip)) {
+                *b |= ARITH_FB_BIGINT;
+            }
+        }
     }
 
     /// `func_id`'s arithmetic feedback (`arith_fb`), if any op recorded some.
@@ -9470,7 +9486,7 @@ pub(crate) mod meter;
 mod opt;
 pub(crate) use opt::worker::{Guard as OptWorkerGuard, Worker as OptWorker};
 pub(crate) use opt::{
-    admits as opt_admits, opt_builtin_const_prop_enabled, opt_call_computed_stub_enabled,
+    admits as opt_admits, numeric_operands, opt_bigint_enabled, opt_builtin_const_prop_enabled, opt_call_computed_stub_enabled,
     opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,
     has_partial_tail as opt_has_partial_tail, opt_counter_candidate, opt_dispatch_site, opt_keyed_harvest_enabled,
     opt_str_from_char_enabled, plan_callee_ids as opt_plan_callee_ids,

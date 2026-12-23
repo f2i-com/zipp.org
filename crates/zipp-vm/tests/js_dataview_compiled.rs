@@ -51,13 +51,23 @@ fn holds_in_every_mode() {
         &[("ZIPP_NOJIT", "1")],
         &[("ZIPP_GC_STRESS", "1"), ("ZIPP_JIT_THRESHOLD", "1")],
     ];
-    for mode in modes {
-        let out = std::process::Command::new(&exe)
-            .args(["child", "--exact", "--nocapture"])
-            .env(CHILD, "1")
-            .envs(mode.iter().copied())
-            .output()
-            .expect("child runs");
+    // One process each, side by side.
+    let children: Vec<_> = modes
+        .iter()
+        .map(|mode| {
+            let child = std::process::Command::new(&exe)
+                .args(["child", "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .envs(mode.iter().copied())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("child starts");
+            (mode, child)
+        })
+        .collect();
+    for (mode, child) in children {
+        let out = child.wait_with_output().expect("child runs");
         assert!(
             out.status.success(),
             "{mode:?}\n{}\n{}",

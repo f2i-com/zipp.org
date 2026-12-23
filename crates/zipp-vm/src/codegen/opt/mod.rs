@@ -33,7 +33,7 @@ pub(crate) mod worker;
 
 use rustc_hash::FxHashMap;
 
-pub(crate) use build::{OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
+pub(crate) use build::{numeric_operands, OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
 pub(super) use osr::OsrLoop;
 pub(crate) use osr::{opt_osr_enabled, OsrState};
 
@@ -977,6 +977,17 @@ env_off_switch! {
     /// (`MethodIntr::DataView`) instead of compiled reads and writes
     /// (`Op::DvGet`, `Op::DvSet`).
     fn opt_dv_lane_on() = "ZIPP_NO_OPT_DV_LANE"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_BIGINT=1`: Tier O takes no BigInt literal and builds no
+    /// operator for BigInts (`Op::BigBin`, `Op::BigCmp`), which then deopt.
+    fn opt_bigint_on() = "ZIPP_NO_OPT_BIGINT"
+}
+
+#[inline]
+pub(crate) fn opt_bigint_enabled() -> bool {
+    opt_bigint_on()
 }
 
 #[inline]
@@ -1992,6 +2003,18 @@ impl super::Jit {
         }
         *n += 1;
         *n == 2
+    }
+
+    /// Whether BigInt operators in `func_id` are for Tier O.
+    pub(crate) fn opt_takes_bigints(&self, func_id: u32) -> bool {
+        opt_bigint_on() && tier_up_on() && self.opt_may_compile(func_id)
+    }
+
+    /// `func_id`'s next compile is Tier O's.
+    pub(crate) fn opt_want(&mut self, func_id: u32) {
+        if !self.mem_pending.contains_key(&func_id) {
+            self.opt_ready.insert(func_id);
+        }
     }
 
     /// Arm a cold function whose `MEM` OSR region has warmed its ICs to compile

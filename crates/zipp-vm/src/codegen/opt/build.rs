@@ -27,7 +27,7 @@ use rustc_hash::FxHashMap;
 use crate::bytecode::{BitwiseOp, FuncProto, Instr, MathFn};
 use crate::value::Value;
 
-use super::super::SuperKind;
+use super::super::{SuperKind, BIG_LIT_BIT};
 use super::{MathIntrinsicGuard, PropShapePlan};
 
 /// An SSA value: an index into `Func::insts`.
@@ -755,6 +755,24 @@ pub(crate) enum Op {
     /// A relational compare of two boxed values: Numbers inline, two
     /// strings through `jit_str_relational`; anything else fails.
     CmpT(Cmp, V, V),
+    /// A numeric operator on two boxed BigInts: immediates inline, larger
+    /// ones through `jit_big_binop`. Two Numbers take the helper too; any
+    /// other pair, whose conversion could run code or throw, fails.
+    BigBin(BigArith, V, V),
+    /// A relational compare as [`Op::CmpT`]'s, with immediate BigInts inline.
+    BigCmp(Cmp, V, V),
+    /// The BigInt of the raw 64-bit word `raw`: an immediate inline, else
+    /// `jit_big_from_raw`. Dead when nothing names it.
+    BigFromRaw { raw: V, signed: bool },
+    /// `& k` or `>> k` on the BigInt of the raw word `raw`, for a `k` whose
+    /// result is always an immediate.
+    BigRawBit { raw: V, k: u64, shr: bool, signed: bool },
+    /// `Number(v)` of a boxed BigInt; anything else fails.
+    BigToF64(V),
+    /// The same of the BigInt of a raw word.
+    BigRawToF64 { raw: V, signed: bool },
+    /// The low 64 bits of a boxed BigInt; anything else fails.
+    BigLow64(V),
     /// `<upvalue idx> = v`; a const or TDZ cell fails.
     UpvalSet(u16, V),
     /// A class value fixed while `Vm::mi_class_epoch` is `epoch`; a class
@@ -1242,7 +1260,8 @@ pub(crate) enum Op {
     },
     /// Unary `+src` (`ToNumber`): inline Number pass-through, else pure
     /// `jit_to_num_slow` (declining objects/Symbol/BigInt to plain bail).
-    ToNum { src: V, ip: u32 },
+    /// `number`: `Number(src)`, which takes a BigInt too.
+    ToNum { src: V, ip: u32, number: bool },
     /// Single-arg `String.fromCodePoint(arg)` (`is_code_point: true`) or
     /// `String.fromCharCode(arg)`: inline zero-FFI ASCII fast path (`0..=127`
     /// -> pre-interned `Value::heap(cp)`), else cold `jit_static_fn_ic` (or
@@ -1740,6 +1759,11 @@ impl Op {
             | Op::IsProtoPoly { obj: a, .. }
             | Op::NewEmptyColl { callee: a, .. }
             | Op::ToNum { src: a, .. }
+            | Op::BigFromRaw { raw: a, .. }
+            | Op::BigRawBit { raw: a, .. }
+            | Op::BigToF64(a)
+            | Op::BigRawToF64 { raw: a, .. }
+            | Op::BigLow64(a)
             | Op::RegExpSpanLen { exec_v: a, .. }
             | Op::RegExpSpanArrLen { exec_v: a }
             | Op::RegExpSpanIndex { exec_v: a }
@@ -1793,6 +1817,8 @@ impl Op {
             | Op::CmpF(_, a, b)
             | Op::CmpI(_, a, b)
             | Op::CmpT(_, a, b)
+            | Op::BigBin(_, a, b)
+            | Op::BigCmp(_, a, b)
             | Op::CmpB(_, a, b)
             | Op::StrictEqT(_, a, b) => {
                 f(a);
@@ -2044,6 +2070,11 @@ impl Op {
             | Op::IsProtoPoly { obj: a, .. }
             | Op::NewEmptyColl { callee: a, .. }
             | Op::ToNum { src: a, .. }
+            | Op::BigFromRaw { raw: a, .. }
+            | Op::BigRawBit { raw: a, .. }
+            | Op::BigToF64(a)
+            | Op::BigRawToF64 { raw: a, .. }
+            | Op::BigLow64(a)
             | Op::RegExpSpanLen { exec_v: a, .. }
             | Op::RegExpSpanArrLen { exec_v: a }
             | Op::RegExpSpanIndex { exec_v: a }
@@ -2099,6 +2130,8 @@ impl Op {
             | Op::CmpF(_, a, b)
             | Op::CmpI(_, a, b)
             | Op::CmpT(_, a, b)
+            | Op::BigBin(_, a, b)
+            | Op::BigCmp(_, a, b)
             | Op::CmpB(_, a, b)
             | Op::StrictEqT(_, a, b) => {
                 *a = f(*a);
@@ -2229,6 +2262,22 @@ impl Term {
             Term::Return(_) | Term::Exit => Successors::Inline(None, None),
         }
     }
+}
+
+/// The operators of [`Op::BigBin`]; `>>>` has none on BigInts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum BigArith {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
 }
 
 pub(crate) struct Block {
@@ -2598,6 +2647,17 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             if !num && !a.strs.contains_key(&(idx as u32)) {
                 return None;
             }
+            (vec![], Some(dst))
+        }
+        // A BigInt literal: an immediate, or one the VM roots for its life.
+        Instr::LoadBigInt { dst, value } if top && super::opt_bigint_enabled() => {
+            if Value::small_bigint(value.get()).is_none() && !a.strs.contains_key(&(BIG_LIT_BIT | ip as u32)) {
+                return None;
+            }
+            (vec![], Some(dst))
+        }
+        Instr::LoadBigIntBig { dst, .. }
+            if top && super::opt_bigint_enabled() && a.strs.contains_key(&(BIG_LIT_BIT | ip as u32)) => {
             (vec![], Some(dst))
         }
         Instr::LoadGlobal { dst, .. } => (vec![], Some(dst)),
@@ -3133,6 +3193,8 @@ fn result_rep(i: &Instr, reps: &[Rep], p: &FuncProto, call: Rep, over: Option<Re
             }
         }
         Instr::UpvalGet { .. }
+        | Instr::LoadBigInt { .. }
+        | Instr::LoadBigIntBig { .. }
         | Instr::New { .. }
         | Instr::LoadClassValue { .. }
         | Instr::GetIndex { .. }
@@ -4717,6 +4779,8 @@ fn dst_of(i: &Instr) -> Option<u16> {
         | Instr::LoadNull { dst }
         | Instr::LoadUndefined { dst }
         | Instr::LoadConst { dst, .. }
+        | Instr::LoadBigInt { dst, .. }
+        | Instr::LoadBigIntBig { dst, .. }
         | Instr::LoadGlobal { dst, .. }
         | Instr::LoadGlobalOrUndefined { dst, .. }
         | Instr::LoadCallee { dst }
@@ -4905,6 +4969,8 @@ struct Fn<'a> {
     /// The top level's deopted sites (`Inputs::generic`) and full `+`s.
     generic: Option<&'a rustc_hash::FxHashSet<u32>>,
     addt: Option<&'a rustc_hash::FxHashSet<usize>>,
+    /// `bigint_sites` of the top level.
+    big: Option<&'a rustc_hash::FxHashSet<usize>>,
     ushr_i: Option<&'a rustc_hash::FxHashSet<usize>>,
     new_lanes: Option<&'a FxHashMap<usize, &'static super::super::NewLanePlan>>,
     /// `ta_regs` of the top level.
@@ -5025,7 +5091,7 @@ impl Fn<'_> {
 
 /// The `TA_KINDS` index of each numeric DataView accessor, by its
 /// `DV_PROTO_METHODS` entry modulo 10.
-const DV_KINDS: [u8; 8] = [0, 1, 3, 4, 5, 6, 7, 8];
+const DV_KINDS: [u8; 10] = [0, 1, 3, 4, 5, 6, 7, 8, 9, 10];
 
 /// What the DataView accessor `slot` answers; `spec`: a Uint32 is taken for
 /// an i32 behind a guard.
@@ -5058,8 +5124,9 @@ fn dv_sites(p: &FuncProto, inputs: &Inputs, inlined: &FxHashMap<usize, InlinePla
             continue;
         };
         let ok = match slot {
-            0..=7 => argc.is_none_or(|n| (1..=2).contains(&n)),
-            10..=17 => argc.is_none_or(|n| (2..=3).contains(&n)),
+            8 | 9 | 18 | 19 if !super::opt_bigint_enabled() => false,
+            0..=9 => argc.is_none_or(|n| (1..=2).contains(&n)),
+            10..=19 => argc.is_none_or(|n| (2..=3).contains(&n)),
             _ => false,
         };
         if ok
@@ -6001,6 +6068,8 @@ fn build_with(
     }
     let _ = &rpo_index;
 
+    let block_end = |k: usize| starts.get(k + 1).copied().unwrap_or(n);
+    let big = bigint_sites(p, inputs, &ud, &starts, &block_end, &bpreds);
     // The `Add`s built as the full `+` (`AddT`, a boxed result): a site that
     // deopted before (`generic`), or one whose operand the same block made a
     // string, a string constant or another such `Add`.
@@ -6029,7 +6098,7 @@ fn build_with(
             .arith_fb
             .and_then(|fb| fb.get(ip).copied())
             .is_some_and(|b| b & super::super::ARITH_FB_OTHER != 0);
-        if generic(ip) || fb_other || stringy(a) || stringy(c) {
+        if (generic(ip) || fb_other || stringy(a) || stringy(c)) && !big.contains(&ip) {
             addt.insert(ip);
         }
     }
@@ -6132,6 +6201,7 @@ fn build_with(
             if ud[ip].0.contains(&r16) {
                 match *i {
                     Instr::Add { .. } if addt.contains(&ip) => ok = false,
+                    _ if big.contains(&ip) => ok = false,
                     Instr::Add { .. }
                     | Instr::Sub { .. }
                     | Instr::Mul { .. }
@@ -6252,7 +6322,7 @@ fn build_with(
                     .and_then(|fb| fb.get(ip).copied())
                     .is_some_and(|b| b & super::super::ARITH_FB_DOUBLE != 0);
                 let i32_off = is_i32_spec_off(inputs.generic, ip as u32);
-                let over = if addt.contains(&ip) {
+                let over = if addt.contains(&ip) || (big.contains(&ip) && big_operands(&code[ip]).is_some()) {
                     Some(Rep::Tagged)
                 } else if ushr_i.contains(&ip) {
                     Some(Rep::I32)
@@ -6557,6 +6627,7 @@ fn build_with(
         math_reads: top_reads.clone(),
         generic: inputs.generic,
         addt: Some(&addt),
+        big: (!big.is_empty()).then_some(&big),
         ushr_i: Some(&ushr_i),
         new_lanes: Some(inputs.new_lanes),
         ta_regs: &top_ta,
@@ -7139,6 +7210,216 @@ fn map_length_exit(p: &FuncProto, ip: usize, defs: &[V]) -> bool {
         && !p.is_generator && !p.is_async && map_length_exit_enabled()
 }
 
+/// The operands and operator of an arithmetic `i` as a BigInt one: a
+/// register or, for `x++`, `-x` and `~x`, the literal that makes it binary.
+fn big_operands(i: &Instr) -> Option<(BigArith, BigSide, BigSide)> {
+    use BigSide::{Lit, Reg};
+    Some(match *i {
+        Instr::Add { a, b, .. } => (BigArith::Add, Reg(a), Reg(b)),
+        Instr::Sub { a, b, .. } => (BigArith::Sub, Reg(a), Reg(b)),
+        Instr::Mul { a, b, .. } => (BigArith::Mul, Reg(a), Reg(b)),
+        Instr::Div { a, b, .. } => (BigArith::Div, Reg(a), Reg(b)),
+        Instr::Mod { a, b, .. } => (BigArith::Mod, Reg(a), Reg(b)),
+        Instr::Bitwise { a, b, op, .. } => {
+            let op = match op {
+                BitwiseOp::And => BigArith::And,
+                BitwiseOp::Or => BigArith::Or,
+                BitwiseOp::Xor => BigArith::Xor,
+                BitwiseOp::Shl => BigArith::Shl,
+                BitwiseOp::Shr => BigArith::Shr,
+                BitwiseOp::Ushr => return None,
+            };
+            (op, Reg(a), Reg(b))
+        }
+        Instr::AddInt { a, imm, upd: true, .. } => (BigArith::Add, Reg(a), Lit(imm as i64)),
+        Instr::Neg { a, .. } => (BigArith::Sub, Lit(0), Reg(a)),
+        Instr::BitNot { a, .. } => (BigArith::Xor, Reg(a), Lit(-1)),
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum BigSide {
+    Reg(u16),
+    Lit(i64),
+}
+
+/// The operands of a relational compare.
+fn compare_operands(i: &Instr) -> Option<(u16, u16)> {
+    match *i {
+        Instr::Lt { a, b, .. }
+        | Instr::Le { a, b, .. }
+        | Instr::Gt { a, b, .. }
+        | Instr::Ge { a, b, .. }
+        | Instr::JumpIfNotLt { a, b, .. }
+        | Instr::JumpIfNotLe { a, b, .. } => Some((a, b)),
+        _ => None,
+    }
+}
+
+/// Which registers `i` reads as numeric operands, for the feedback of a
+/// failed conversion (`Vm::note_bigint_operands`).
+pub(crate) fn numeric_operands(i: &Instr) -> Option<(u16, Option<u16>)> {
+    let reg = |s: BigSide| match s {
+        BigSide::Reg(r) => Some(r),
+        BigSide::Lit(_) => None,
+    };
+    if let Some((a, b)) = compare_operands(i) {
+        return Some((a, Some(b)));
+    }
+    let (_, a, b) = big_operands(i)?;
+    match (reg(a), reg(b)) {
+        (Some(a), b) => Some((a, b)),
+        (None, Some(b)) => Some((b, None)),
+        (None, None) => None,
+    }
+}
+
+/// The arithmetic and relational ops of `p` built on BigInts (`Op::BigBin`,
+/// `Op::BigCmp`): those whose operands deopted holding one
+/// (`ARITH_FB_BIGINT`), and those a BigInt may reach from a literal, a
+/// conversion or another such op. A guess: the ops check their operands.
+fn bigint_sites(
+    p: &FuncProto,
+    inputs: &Inputs,
+    ud: &[(Vec<u16>, Option<u16>)],
+    starts: &[usize],
+    end_of: &dyn std::ops::Fn(usize) -> usize,
+    preds: &[Vec<usize>],
+) -> rustc_hash::FxHashSet<usize> {
+    let code = &p.code;
+    let mut out = rustc_hash::FxHashSet::default();
+    if !super::opt_bigint_enabled() {
+        return out;
+    }
+    let fed = |ip: usize| {
+        inputs
+            .arith_fb
+            .and_then(|fb| fb.get(ip))
+            .is_some_and(|b| b & super::super::ARITH_FB_BIGINT != 0)
+            && (big_operands(&code[ip]).is_some() || compare_operands(&code[ip]).is_some())
+    };
+    let named = |name: u32| {
+        p.string_constants
+            .get(name as usize)
+            .is_some_and(|s| matches!(s.as_str(), "getBigInt64" | "getBigUint64" | "asIntN" | "asUintN"))
+    };
+    let made = |i: &Instr| match *i {
+        Instr::LoadBigInt { .. } | Instr::LoadBigIntBig { .. } | Instr::BigIntFrom { .. } => true,
+        Instr::CallMethod { name, .. } | Instr::CallWithThis { name, .. } => named(name as u32),
+        _ => false,
+    };
+    if !(0..code.len()).any(|ip| made(&code[ip]) || fed(ip)) {
+        return out;
+    }
+    let nregs = p.reg_count as usize;
+    let stringy = |ip: usize, start: usize, r: u16| {
+        (start..ip).rev().find(|&k| ud[k].1 == Some(r)).is_some_and(|k| {
+            matches!(code[k], Instr::LoadConst { idx, .. } if inputs.const_strs.contains_key(&(idx as u32)))
+                || matches!(code[k], Instr::Add { .. } | Instr::StrConcatChain { .. } | Instr::TypeOf { .. })
+        })
+    };
+    // Ops an op that is one takes its operand from, and parameters.
+    let mut forced: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
+    let mut entry = vec![false; nregs];
+    let written = |r: u16| ud.iter().any(|u| u.1 == Some(r));
+    // One op over the registers that may hold a BigInt; whether it is one.
+    let step = |ip: usize, start: usize, regs: &mut [bool], forced: &rustc_hash::FxHashSet<usize>| -> bool {
+        let i = &code[ip];
+        let mut hit = false;
+        let is = |r: u16, regs: &[bool]| regs.get(r as usize).copied().unwrap_or(false);
+        let result = if let Instr::Move { src, .. } = *i {
+            is(src, regs)
+        } else if let Some((op, a, c)) = big_operands(i) {
+            let one = |s: BigSide| match s {
+                BigSide::Reg(r) => is(r, regs),
+                BigSide::Lit(_) => false,
+            };
+            hit = fed(ip) || forced.contains(&ip) || one(a) || one(c);
+            if let (true, BigArith::Add, BigSide::Reg(ra), BigSide::Reg(rc)) = (hit, op, a, c) {
+                // `text + big` is a string.
+                hit = fed(ip)
+                    || (one(a) && one(c))
+                    || (!is_generic(inputs.generic, ip as u32) && !stringy(ip, start, ra) && !stringy(ip, start, rc));
+            }
+            hit
+        } else {
+            if let Some((a, c)) = compare_operands(i) {
+                hit = fed(ip) || is(a, regs) || is(c, regs);
+            }
+            made(i)
+        };
+        if let Some(d) = ud[ip].1 {
+            if let Some(slot) = regs.get_mut(d as usize) {
+                *slot = result;
+            }
+        }
+        hit
+    };
+    let nb = starts.len();
+    // Each round adds an op or a parameter; a few reach through any code
+    // worth it.
+    for _ in 0..8 {
+        let mut ins = vec![vec![false; nregs]; nb];
+        let mut outs = ins.clone();
+        ins[0].clone_from(&entry);
+        let mut again = true;
+        while again {
+            again = false;
+            for k in 0..nb {
+                let mut regs = ins[k].clone();
+                for &q in &preds[k] {
+                    regs.iter_mut().zip(&outs[q]).for_each(|(r, &o)| *r |= o);
+                }
+                ins[k].clone_from(&regs);
+                for ip in starts[k]..end_of(k) {
+                    step(ip, starts[k], &mut regs, &forced);
+                }
+                if regs != outs[k] {
+                    outs[k] = regs;
+                    again = true;
+                }
+            }
+        }
+        out.clear();
+        let before = (forced.len(), entry.iter().filter(|&&e| e).count());
+        for k in 0..nb {
+            let mut regs = ins[k].clone();
+            for ip in starts[k]..end_of(k) {
+                let had = regs.clone();
+                if !step(ip, starts[k], &mut regs, &forced) {
+                    continue;
+                }
+                out.insert(ip);
+                // Both operands of an arithmetic one are BigInts, `+` aside.
+                let Some((op, a, c)) = big_operands(&code[ip]) else { continue };
+                if op == BigArith::Add && !fed(ip) {
+                    continue;
+                }
+                for s in [a, c] {
+                    let BigSide::Reg(r) = s else { continue };
+                    if had.get(r as usize).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    match (starts[k]..ip).rev().find(|&j| ud[j].1 == Some(r)) {
+                        Some(j) if big_operands(&code[j]).is_some() => {
+                            forced.insert(j);
+                        }
+                        None if r >= 1 && r <= p.param_count && !written(r) => {
+                            entry[r as usize] = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if before == (forced.len(), entry.iter().filter(|&&e| e).count()) {
+            break;
+        }
+    }
+    out
+}
+
 /// One op of `f` at `ip` into the current block. `inline`: the call site's
 /// callee(s), inlined. `None` when the op is not one Tier O builds.
 fn translate(
@@ -7152,7 +7433,34 @@ fn translate(
     partial: Option<PartialSite<'_>>,
 ) -> Option<Flow> {
     let undefined_bits = Value::UNDEFINED.bits();
+    if f.big.is_some_and(|s| s.contains(&ip)) {
+        if let (Some((op, x, y)), Some(dst)) = (big_operands(ins), dst_of(ins)) {
+            let side = |b: &mut Builder, s: BigSide| match s {
+                BigSide::Reg(r) => b.tagged(defs[r as usize]),
+                BigSide::Lit(n) => {
+                    let v = Value::small_bigint(n as i128).expect("an i32 literal");
+                    b.konst(Op::ConstTagged(v.bits()), Rep::Tagged)
+                }
+            };
+            let (x, y) = (side(b, x), side(b, y));
+            if let Some(v) = b.big_raw_bit(op, x, y) {
+                defs[dst as usize] = v;
+                return Some(Flow::Next);
+            }
+            let s = fs.id(b, defs);
+            defs[dst as usize] = b.push_out(Op::BigBin(op, x, y), Rep::Tagged, Some(s));
+            return Some(Flow::Next);
+        }
+    }
     match *ins {
+        Instr::LoadBigInt { dst, .. } | Instr::LoadBigIntBig { dst, .. } => {
+            let bits = match *ins {
+                Instr::LoadBigInt { value, .. } => Value::small_bigint(value.get()).map(Value::bits),
+                _ => None,
+            };
+            let bits = bits.or_else(|| f.strs?.get(&(BIG_LIT_BIT | ip as u32)).copied())?;
+            defs[dst as usize] = b.konst(Op::ConstTagged(bits), Rep::Tagged);
+        }
         Instr::LoadInt { dst, val } => defs[dst as usize] = b.konst(Op::ConstI32(val), Rep::I32),
         Instr::LoadConst { dst, idx } => {
             let c = f.p.constants[idx as usize];
@@ -7804,7 +8112,9 @@ fn translate(
                         if bits == Value::UNDEFINED.bits()
                             || bits == Value::NULL.bits()
                             || bits == Value::TRUE.bits()
-                            || bits == Value::FALSE.bits() =>
+                            || bits == Value::FALSE.bits()
+                            // An immediate is a BigInt's one form.
+                            || Value::from_bits(bits).is_small_bigint() =>
                     {
                         Some(bits)
                     }
@@ -9542,6 +9852,7 @@ fn translate(
                         Op::ToNum {
                             src,
                             ip: ip as u32,
+                            number: false,
                         },
                         Rep::Tagged,
                         Some(s),
@@ -9643,12 +9954,17 @@ fn translate(
                 let v = defs[arg_base as usize];
                 match b.insts[v as usize].rep {
                     Rep::I32 | Rep::F64 => b.tagged(v),
+                    _ if b.is_big(v) => match b.insts[v as usize].op {
+                        Op::BigFromRaw { raw, signed } => b.emit(Op::BigRawToF64 { raw, signed }, Rep::F64),
+                        _ => b.push_out(Op::BigToF64(v), Rep::F64, Some(s)),
+                    },
                     _ => {
                         let src = b.tagged(v);
                         b.push_out(
                             Op::ToNum {
                                 src,
                                 ip: ip as u32,
+                                number: true,
                             },
                             Rep::Tagged,
                             Some(s),
@@ -11245,6 +11561,7 @@ impl Builder<'_> {
             addt: crate::vm::opt_partial_inline_setprop_enabled().then_some(&callee_info.addt),
             #[cfg(feature = "safe-sandbox")]
             addt: None,
+            big: None,
             ushr_i: None,
             new_lanes: None,
             ta_regs: &[],
@@ -11422,6 +11739,7 @@ impl Builder<'_> {
             addt: crate::vm::opt_partial_inline_setprop_enabled().then_some(&callee_info.addt),
             #[cfg(feature = "safe-sandbox")]
             addt: None,
+            big: None,
             ushr_i: None,
             new_lanes: None,
             ta_regs: &[],
@@ -11752,6 +12070,11 @@ impl Builder<'_> {
     /// with a boxed operand, which then compares strings too (`CmpT`).
     #[allow(clippy::too_many_arguments)]
     fn compare(&mut self, f: &Fn, ip: usize, cmp: Cmp, x: V, y: V, fs: &mut FsCtx, defs: &[V]) -> V {
+        if f.big.is_some_and(|s| s.contains(&ip)) {
+            let (xt, yt) = (self.tagged(x), self.tagged(y));
+            let s = fs.id(self, defs);
+            return self.push_out(Op::BigCmp(cmp, xt, yt), Rep::Bool, Some(s));
+        }
         if f.generic(ip) && (self.rep(x) == Rep::Tagged || self.rep(y) == Rep::Tagged) {
             let xt = self.tagged(x);
             let yt = self.tagged(y);
@@ -11786,7 +12109,11 @@ impl Builder<'_> {
         let kind = DV_KINDS[slot as usize % 10];
         let obj = self.tagged(view);
         let pos = self.index_key(args[0]);
-        let val = set.then(|| if kind < 7 { self.i32(args[1], fs, defs) } else { self.f64(args[1], fs, defs) });
+        let val = set.then(|| match kind {
+            0..=6 => self.i32(args[1], fs, defs),
+            7 | 8 => self.f64(args[1], fs, defs),
+            _ => self.big_low64(args[1], fs, defs),
+        });
         let le = match args.get(1 + usize::from(set)) {
             Some(&x) if kind > 2 => match self.insts[x as usize].op {
                 Op::ConstTagged(bits) if bits == Value::UNDEFINED.bits() => self.konst(Op::ConstBool(false), Rep::Bool),
@@ -11803,9 +12130,64 @@ impl Builder<'_> {
         }
         // A Uint32 past i32 ends the speculation, not the lane.
         let why = f.i32_spec_why(ip).filter(|_| kind == 6);
-        let rep = dv_result_rep(slot, why.is_some());
+        let big = kind >= 9;
+        let rep = if big { Rep::Raw } else { dv_result_rep(slot, why.is_some()) };
         let s = why.map_or(s, |why| fs.id_why(self, defs, why));
-        self.push_out(Op::DvGet { obj, base, len, pos, le, kind }, rep, Some(s))
+        let v = self.push_out(Op::DvGet { obj, base, len, pos, le, kind }, rep, Some(s));
+        if !big {
+            return v;
+        }
+        self.push_out(Op::BigFromRaw { raw: v, signed: kind == 9 }, Rep::Tagged, Some(s))
+    }
+
+    /// The low 64 bits of `v`, a BigInt or a deopt.
+    fn big_low64(&mut self, v: V, fs: &mut FsCtx, defs: &[V]) -> V {
+        if let Op::BigFromRaw { raw, .. } = self.insts[v as usize].op {
+            return raw;
+        }
+        let t = self.tagged(v);
+        let s = fs.id(self, defs);
+        self.push_out(Op::BigLow64(t), Rep::Raw, Some(s))
+    }
+
+    /// Whether `v` is a BigInt for certain.
+    fn is_big(&self, v: V) -> bool {
+        match self.insts[v as usize].op {
+            Op::BigFromRaw { .. } | Op::BigRawBit { .. } => true,
+            // Two Numbers take a `BigBin` too; one with a literal has none.
+            Op::BigBin(_, x, y) => self.big_literal(x).or(self.big_literal(y)).is_some(),
+            Op::ConstTagged(_) => self.big_literal(v).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The immediate BigInt `v` is a constant of.
+    fn big_literal(&self, v: V) -> Option<i64> {
+        match self.insts[v as usize].op {
+            Op::ConstTagged(bits) => Value::from_bits(bits).small_bigint_val(),
+            _ => None,
+        }
+    }
+
+    /// `x <op> y` on the raw word one of them is the BigInt of, when the
+    /// result fits an immediate whatever the word.
+    fn big_raw_bit(&mut self, op: BigArith, x: V, y: V) -> Option<V> {
+        let word = |b: &Builder, v: V| match b.insts[v as usize].op {
+            Op::BigFromRaw { raw, signed } => Some((raw, signed)),
+            _ => None,
+        };
+        let ((raw, signed), k) = match op {
+            BigArith::And => match (word(self, x), word(self, y)) {
+                (Some(w), _) => (w, self.big_literal(y)?),
+                (_, Some(w)) => (w, self.big_literal(x)?),
+                _ => return None,
+            },
+            BigArith::Shr => (word(self, x)?, self.big_literal(y)?),
+            _ => return None,
+        };
+        let shr = op == BigArith::Shr;
+        let ok = if shr { (if signed { 17 } else { 18 }..64).contains(&k) } else { (0..1 << 46).contains(&k) };
+        ok.then(|| self.emit(Op::BigRawBit { raw, k: k as u64, shr, signed }, Rep::Tagged))
     }
 
     /// `v` as an element key: a Number as it is (an i32 or a double), any

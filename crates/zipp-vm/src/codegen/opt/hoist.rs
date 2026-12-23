@@ -1777,7 +1777,8 @@ fn dce_pure(f: &mut Func) {
                 }
                 let inst = &f.insts[v as usize];
                 if inst.fs.is_some() {
-                    return true;
+                    // Boxing fails for no program to see.
+                    return !matches!(inst.op, Op::BigFromRaw { .. });
                 }
                 !matches!(
                     inst.op,

@@ -1206,6 +1206,8 @@ impl<'p> Vm<'p> {
             #[cfg(jit_native)]
             jit_const_strings: Vec::new(),
             #[cfg(jit_native)]
+            jit_big_literals: rustc_hash::FxHashMap::default(),
+            #[cfg(jit_native)]
             jit_const_strings_old: 0,
             #[cfg(jit_native)]
             const_props_rooted_fns: rustc_hash::FxHashSet::default(),
