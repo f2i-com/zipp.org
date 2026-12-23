@@ -3038,6 +3038,15 @@ impl<'p> Vm<'p> {
                         .try_reserve(1)
                         .map_err(|_| Thrown::from_static("RangeError: timer queue allocation failed"))?;
                     let due = crate::vm::clock::Instant::now() + delay;
+                    // `setTimeout(f, ms, ...args)` passes `args` to `f`.
+                    let cb = match args.get(2..) {
+                        Some(rest) if !rest.is_empty() => Value::heap(self.heap.alloc(HeapObj::Bound {
+                            target: cb,
+                            this: Value::UNDEFINED,
+                            args: rest.to_vec(),
+                        })),
+                        _ => cb,
+                    };
                     self.timer_queue.push((due, cb));
                 }
                 Value::UNDEFINED
