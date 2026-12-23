@@ -4383,6 +4383,9 @@ pub struct Vm<'p> {
     /// The constructions Tier O may build in line, by callee bits.
     #[cfg(jit_native)]
     ctor_inlines: rustc_hash::FxHashMap<u64, engine::ctor_inline::CtorInlineMemo>,
+    /// The static members of classes compiled code names (`Vm::plan_statics`).
+    #[cfg(jit_native)]
+    static_uses: engine::statics::StaticUses,
     /// The constructor `ctor_store_new` served last: its fid, stores and
     /// proof (a copy of its `ctor_stores` entry, rechecked at every use).
     #[cfg(jit_native)]

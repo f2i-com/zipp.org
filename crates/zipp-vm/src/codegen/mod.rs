@@ -1610,6 +1610,20 @@ pub struct NewLanePlan {
     pub vals: Vec<NewLaneVal>,
 }
 
+/// A static data member a site names (`Vm::plan_statics`).
+#[cfg(jit_native)]
+#[derive(Clone, Debug)]
+pub(crate) struct StaticSite {
+    /// The class the site names, and its version.
+    pub(crate) class: u32,
+    pub(crate) ver: u32,
+    /// For an inherited member, the classes from there up to its holder.
+    pub(crate) hops: Box<[(u32, u32)]>,
+    /// The holder's values, where they are at these versions, and which one.
+    pub(crate) vals: u64,
+    pub(crate) slot: u32,
+}
+
 /// A construction Tier O may build in line (`Vm::plan_ctor_inline`): the
 /// bodies `new` runs, written into the caller with the instance's fields as
 /// values, and the finished instance allocated at the end (`Op::NewInst`).

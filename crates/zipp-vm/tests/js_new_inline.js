@@ -328,4 +328,39 @@ hot('before a new parent', i => new PC(i), 'PC{a:7,c:1}', f => {
   for (const b of keep) s += b.hi.x - b.lo.x + b.hi.y;
   check('kept', s, keep.length * 1.5);
 }
+var shown = 0;
+// What runs after a write that is held back sees it: a function, an arrow, a
+// getter or a method that reads the variable the constructor has just changed.
+{
+  const tag = () => made, twice = function () { return made * 2; };
+  class H { get k() { return made; } m() { return made * 3; } }
+  const h = new H();
+  class A { constructor() { this.id = ++made; this.t = tag(); } }
+  class B { constructor() { this.id = ++made; this.t = twice(); } }
+  class C { constructor() { this.id = ++made; this.t = h.k; } }
+  class D { constructor() { this.id = ++made; this.t = h.m(); } }
+  class E { constructor() { this.id = ++made; this.t = this.r(); } r() { return this.q(); } q() { return tag(); } }
+  class F { constructor() { this.id = ++shown; this.t = globalThis.shown; } }
+  const loops = [
+    [1, () => { for (let i = 0; i < N; i++) { const o = new A(); if (o.t !== o.id) return i; } }],
+    [2, () => { for (let i = 0; i < N; i++) { const o = new B(); if (o.t !== o.id * 2) return i; } }],
+    [3, () => { for (let i = 0; i < N; i++) { const o = new C(); if (o.t !== o.id) return i; } }],
+    [4, () => { for (let i = 0; i < N; i++) { const o = new D(); if (o.t !== o.id * 3) return i; } }],
+    [5, () => { for (let i = 0; i < N; i++) { const o = new E(); if (o.t !== o.id) return i; } }],
+    [6, () => { for (let i = 0; i < N; i++) { const o = new F(); if (o.t !== o.id) return i; } }],
+  ];
+  for (const [n, f] of loops) check('sees the write ' + n, f(), undefined);
+}
+// The same with a getter that is found among many shapes.
+{
+  const make = i => { const C = class { get k() { return made; } }; const o = new C(); o['z' + i] = 1; return o; };
+  const getters = [], plain = [];
+  for (let i = 0; i < 40; i++) getters.push(make(i));
+  for (let i = 0; i < 12; i++) plain.push({ ['a' + i]: 1, k: 7 });
+  class A { constructor(o) { this.id = ++made; this.t = o.k; } }
+  const f = (list, want) => {
+    for (let i = 0; i < N; i++) { const o = new A(list[i % list.length]); if (o.t !== (want || o.id)) return i; }
+  };
+  for (const [list, want] of [[plain, 7], [getters], [getters.slice(0, 3)], [plain, 7], [getters]]) check('among shapes', f(list, want), undefined);
+}
 console.log(bad.length ? bad.join('\n') : 'ok');

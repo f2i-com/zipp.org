@@ -2693,6 +2693,12 @@ impl<'p> Vm<'p> {
             && !self.global_name_is_lexical(key);
         let revived = global_builtin && self.deleted_globals.contains(key);
         let mut added = false;
+        // Compiled code may call the static method this replaces.
+        #[cfg(jit_native)]
+        let was_called = matches!(self.heap.get(idx), HeapObj::Class(c)
+            if c.statics.get(key).is_some_and(|v| self.class_slot_called(v)));
+        #[cfg(not(jit_native))]
+        let was_called = false;
         match self.heap.get_mut(idx) {
             HeapObj::Object(map) if global_builtin && !revived && map.pos(key).is_none() => {
                 let attr = crate::heap::PropAttr {
@@ -2717,7 +2723,7 @@ impl<'p> Vm<'p> {
             }
             // Static-member assignment on a class value (`C.x = …`).
             HeapObj::Class(c) => {
-                added = c.statics.set(key, val);
+                added = c.statics.set(key, val) || was_called;
             }
             _ => {}
         }

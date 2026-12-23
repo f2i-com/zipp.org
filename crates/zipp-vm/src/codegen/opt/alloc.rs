@@ -191,7 +191,7 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
         | Op::Bit(..) | Op::BitNotI(_) | Op::UshrI(..)
         | Op::CmpI(..) | Op::I32Truthy(_) | Op::CmpB(..) | Op::NotB(_)
         | Op::InRangeI(..) | Op::InBitmaskI(..) | Op::StrictEqBits(..)
-        | Op::ShapeVals { .. } | Op::TryShapeVals { .. }
+        | Op::ShapeVals { .. } | Op::StaticVals { .. } | Op::TryShapeVals { .. }
         | Op::HotVals(_) | Op::LoadSlot { .. } | Op::TryD3Target(_)
         | Op::AddF(..) | Op::SubF(..) | Op::MulF(..) | Op::DivF(..) | Op::NegF(_)
     );

@@ -6422,6 +6422,7 @@ impl<'p> Vm<'p> {
             }
             opt_callees.supers = self.opt_super_plan(func_id, &mut opt_callees.const_global_fids, &mut opt_callees.const_rooted_fns);
             opt_callees.const_props = self.build_const_prop_plan(func_id);
+            opt_callees.statics = self.plan_statics(func_id, &self.func(func_id as usize).code, &mut opt_callees.const_props);
             opt_callees.keyed_get = self.build_keyed_get_plan(func_id);
             opt_callees.keyed_set = self.build_keyed_set_plan(func_id);
             opt_callees.has_prop = self.build_has_prop_plan(func_id, const_strs);
@@ -6743,7 +6744,8 @@ impl<'p> Vm<'p> {
                     } else {
                         self.jit_build_const_strs(fid)
                     };
-                    let c_const_props = self.build_const_prop_plan_for(fid, feedback);
+                    let mut c_const_props = self.build_const_prop_plan_for(fid, feedback);
+                    let c_statics = self.plan_statics(fid, feedback, &mut c_const_props);
                     let c_supers = if dispatch.is_some() {
                         Default::default()
                     } else {
@@ -7014,6 +7016,7 @@ impl<'p> Vm<'p> {
                             has_prop: c_has_prop,
                             proto_getters: c_proto_getters,
                             sites: c_sites,
+                            statics: c_statics,
                             news: c_news,
                             new_empty_colls: c_colls,
                             classes_known,

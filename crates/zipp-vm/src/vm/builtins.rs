@@ -1584,6 +1584,10 @@ impl<'p> Vm<'p> {
             return false;
         };
         self.store_barrier_v(crate::heap::gcoracle::SET_PROP, o, v);
+        #[cfg(jit_native)]
+        if matches!(self.heap.get(idx), HeapObj::Class(c) if self.class_slot_called(c.statics.val_at(i))) {
+            self.heap.bump_version(idx);
+        }
         if let HeapObj::Class(c) = self.heap.get_mut(idx) {
             c.statics.set_val_at(i, v);
         }

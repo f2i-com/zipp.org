@@ -82,6 +82,8 @@ mod ctor_flat;
 pub(crate) mod ctor_inline;
 #[cfg(jit_native)]
 pub(crate) mod ctor_store;
+#[cfg(jit_native)]
+pub(crate) mod statics;
 mod eval_prog;
 mod jit_calls;
 #[cfg(jit_native)]

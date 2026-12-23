@@ -2213,6 +2213,7 @@ fn is_guard_licm_op(
         Op::TaGet { .. } => !loop_reshapes && !loop_stores_elem.buffers,
         Op::LoadGlobal(_) | Op::LoadGlobalOrUndef(_) | Op::RouteGuard => !loop_stores_global,
         Op::GuardConstObj { .. }
+        | Op::StaticVals { .. }
         | Op::GuardClass { .. }
         | Op::ShapeVals { .. }
         | Op::ClassConst { .. }
@@ -2722,6 +2723,7 @@ struct GvnEnv {
     /// (`None` until lazily materialized as `Op::HotVals(obj)`).
     proven_shapes: FxHashMap<(V, u32), Option<V>>,
     const_objs: FxHashSet<(V, u32, u32)>,
+    statics: FxHashMap<(V, u32, u32), V>,
     classes: FxHashSet<(V, u32, u32, u32, u32)>,
     proto_polys: FxHashSet<(V, u16)>,
     class_consts: FxHashMap<(u64, u32), V>,
@@ -2789,6 +2791,7 @@ impl GvnEnv {
         self.try_shapes.clear();
         self.proven_shapes.clear();
         self.const_objs.clear();
+        self.statics.clear();
         self.classes.clear();
         self.proto_polys.clear();
         self.class_consts.clear();
@@ -3302,6 +3305,16 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                         Some(None)
                     } else {
                         seen.push(lane);
+                        None
+                    }
+                }
+                Op::StaticVals { obj, class, ver, .. } => {
+                    let at = (resolve(&subst, obj), class, ver);
+                    if let Some(&prev) = env.statics.get(&at) {
+                        Some(Some(prev))
+                    } else {
+                        env.const_objs.insert(at);
+                        env.statics.insert(at, v);
                         None
                     }
                 }
@@ -7970,6 +7983,7 @@ fn hoist_commit_tail_guards(f: &mut Func) {
                 | Op::HotVals(_)
                 | Op::GuardClass { .. }
                 | Op::GuardConstObj { .. }
+                | Op::StaticVals { .. }
                 | Op::GuardBits { .. }
                 | Op::GuardFid { .. }
                 | Op::ConstI32(_)
@@ -8123,6 +8137,7 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::GuardFid { .. }
             | Op::GuardClass { .. }
             | Op::GuardConstObj { .. }
+            | Op::StaticVals { .. }
             | Op::GuardSuper { .. }
             | Op::GuardBits { .. }
             | Op::MathGuard { .. }

@@ -265,6 +265,7 @@ pub(crate) struct Inputs<'a> {
     pub(crate) new_empty_colls: &'a FxHashMap<usize, (u64, bool)>,
     /// `OptCallees::news`.
     pub(crate) news: &'a FxHashMap<usize, super::NewSite>,
+    pub(crate) statics: &'a FxHashMap<usize, super::super::StaticSite>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
     pub(crate) super_ctors: &'a FxHashMap<usize, &'static super::super::SuperCtorPlan>,
     /// Pure property-append (`AddWay`) `SetProp` sites (`OptCallees::add_sets`).
@@ -773,6 +774,9 @@ pub(crate) enum Op {
         callee_fid: u32,
         callee_ip: u32,
         name: u32,
+        /// Whether a getter it finds may run (a direct entry's, which writes
+        /// nothing).
+        allow_getter: bool,
     },
     /// `a + b`, the whole operator (`jit_concat`: strings, coercions), with
     /// the frame state written first; a boxed result.
@@ -1011,6 +1015,9 @@ pub(crate) enum Op {
     /// Guard that `obj` is `Value::heap(oidx)` and `Heap::versions[oidx] == ver`
     /// (for objects in `const_watched_objs`); else deopts.
     GuardConstObj { obj: V, oidx: u32, ver: u32 },
+    /// `GuardConstObj` of a class, and where its static members' values are
+    /// at that version (`StaticSite`).
+    StaticVals { obj: V, class: u32, ver: u32, vals: u64 },
     /// `super.name` is still the method it was (`Func::super_lanes[lane]`).
     GuardSuper { lane: u16 },
     /// `v` is a function of id `fid`; anything else fails.
@@ -1849,6 +1856,7 @@ impl Op {
             | Op::CalleeUpvalGet { callee: a, .. }
             | Op::CalleeThis { callee: a }
             | Op::GuardConstObj { obj: a, .. }
+            | Op::StaticVals { obj: a, .. }
             | Op::GuardClass { obj: a, .. }
             | Op::TruthyShape { obj: a, .. }
             | Op::IsClassPoly { obj: a, .. }
@@ -2187,6 +2195,7 @@ impl Op {
             | Op::CalleeUpvalGet { callee: a, .. }
             | Op::CalleeThis { callee: a }
             | Op::GuardConstObj { obj: a, .. }
+            | Op::StaticVals { obj: a, .. }
             | Op::GuardClass { obj: a, .. }
             | Op::TruthyShape { obj: a, .. }
             | Op::IsClassPoly { obj: a, .. }
@@ -2752,6 +2761,8 @@ struct Admit<'a> {
     /// An inlined callee whose class values and constructions are known
     /// (`OptCallee::news`).
     news: Option<&'a super::OptCallee<'a>>,
+    /// The static members it names, where it may write one.
+    statics: Option<&'a FxHashMap<usize, super::super::StaticSite>>,
 }
 
 fn collect_cell_regs(p: &FuncProto) -> Vec<u16> {
@@ -3232,6 +3243,7 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             }
             (u, Some(dst))
         }
+        Instr::SetProp { obj, val, .. } if a.statics.is_some_and(|m| m.contains_key(&ip)) => (vec![obj, val], None),
         Instr::Move { dst, src } => (vec![src], Some(dst)),
         Instr::Add { dst, a, b }
         | Instr::Sub { dst, a, b }
@@ -3599,6 +3611,7 @@ fn inlinable_ops(
         has_str_from_char,
         plain_closures: Some(&callee.plain_closures),
         news: Some(callee),
+        statics: Some(&callee.statics),
     };
     let n = c.code.len();
     if n == 0
@@ -3643,9 +3656,9 @@ fn inlinable_ops(
             ok = false;
             break;
         };
-        if matches!(*i, Instr::UpvalSet { .. }) {
+        if matches!(*i, Instr::UpvalSet { .. } | Instr::SetProp { .. }) {
             // Commit-tail soundness: only directly-inlined (`depth == 0`)
-            // callees with at most one `UpvalSet` whose post-write suffix is
+            // callees with at most one write whose post-write suffix is
             // strictly pure and non-deopting (so a later guard can never roll
             // back to `call_fs` after the cell write already committed).
             if depth != 0 || saw_upval_set {
@@ -3914,6 +3927,7 @@ fn ctor_body_ops(
         has_str_from_char,
         plain_closures: Some(&callee.plain_closures),
         news: Some(callee),
+        statics: None,
     };
     let throws = throw_runs(&c.code);
     let text = |name: u32| c.string_constants.get(name as usize);
@@ -3965,6 +3979,9 @@ fn ctor_body_ops(
             .then_some(0),
             Instr::StoreGlobal { src, .. } | Instr::StoreGlobalStrict { src, .. } | Instr::StoreGlobalResolved { src, .. } => {
                 (kind.top && regs(&[src])).then_some(0)
+            }
+            Instr::SetProp { obj, val, .. } if callee.statics.contains_key(&ip) => {
+                (kind.top && regs(&[obj, val])).then_some(0)
             }
             Instr::UpvalSet { .. } | Instr::Return { .. } => None,
             _ => uses_def(i, ip, &admit).and_then(|(uses, def)| {
@@ -4084,6 +4101,7 @@ fn setter_ops(
         has_str_from_char: false,
         plain_closures: None,
         news: None,
+        statics: None,
     };
     let regs = |rs: &[u16]| rs.iter().all(|&r| r < c.reg_count);
     let mut ops = 0;
@@ -4507,6 +4525,7 @@ fn counter_path(
         has_str_from_char: false,
         plain_closures: None,
         news: None,
+        statics: None,
     };
     let mut leader = vec![false; c.code.len()];
     leader[0] = true;
@@ -4693,6 +4712,7 @@ fn partial_inline_cold(
         has_str_from_char,
         plain_closures: Some(&callee.plain_closures),
         news: None,
+        statics: None,
     };
     // The blocks, as `inline_cfg` cuts them.
     let mut leader = vec![false; n];
@@ -4976,6 +4996,7 @@ fn callee_reads_this(callee: &super::OptCallee, math: Option<&MathIntrinsicGuard
         has_str_from_char: true,
         plain_closures: Some(&callee.plain_closures),
         news: None,
+        statics: None,
     };
     c.code
         .iter()
@@ -5486,6 +5507,8 @@ struct Fn<'a> {
     new_empty_colls: Option<&'a FxHashMap<usize, (u64, bool)>>,
     /// The constructions to build in line.
     news: &'a FxHashMap<usize, super::NewSite>,
+    /// The static members of classes it names.
+    statics: &'a FxHashMap<usize, super::super::StaticSite>,
     /// Which level of `Builder::virts`' entry this body constructs, for a
     /// constructor: (the entry, the level).
     ctor: Option<(usize, usize)>,
@@ -5547,6 +5570,11 @@ impl Fn<'_> {
     /// Whether the top level's op at `ip` deopted in an earlier body.
     fn generic(&self, ip: usize) -> bool {
         is_generic(self.generic, ip as u32)
+    }
+
+    /// The static member the op at `ip` names, while no guard of it failed.
+    fn static_site(&self, ip: usize) -> Option<&super::super::StaticSite> {
+        self.statics.get(&ip).filter(|_| !self.is_top || !self.generic(ip))
     }
 
     /// Whether exact-int32 speculation is disabled at `ip`.
@@ -5706,6 +5734,7 @@ pub(crate) fn admits(p: &FuncProto, const_strs: &FxHashMap<u32, u64>, math: Opti
         has_str_from_char: false,
         plain_closures: None,
         news: None,
+        statics: None,
     };
     let nregs = p.reg_count as usize;
     p.code.iter().enumerate().all(|(ip, i)| {
@@ -5812,6 +5841,7 @@ fn build_with(
         has_str_from_char,
         plain_closures: None,
         news: None,
+        statics: None,
     };
     let mut ud = Vec::with_capacity(n);
     // The ops of a loop's function this tier does not build: the loop leaves
@@ -7217,6 +7247,7 @@ fn build_with(
         proto_getters: None,
         new_empty_colls: Some(inputs.new_empty_colls),
         news: inputs.news,
+        statics: inputs.statics,
         ctor: None,
         super_ctors: Some(inputs.super_ctors),
         add_sets: Some(inputs.add_sets),
@@ -8047,7 +8078,15 @@ fn translate_virt(
     match *ins {
         Instr::SetProp { obj, name, val, .. } | Instr::DefineField { obj, name, val } => {
             let Some(k) = virt(b, defs[obj as usize]) else {
-                return Some(None);
+                let Some(site) = f.static_site(ip).filter(|_| b.virts[0].top && matches!(ins, Instr::SetProp { .. })) else {
+                    return Some(None);
+                };
+                let s = fs.id(b, defs);
+                let o = b.tagged(defs[obj as usize]);
+                let v = b.tagged(defs[val as usize]);
+                b.static_vals(o, site, s);
+                b.write_later(Dest::of(site), v);
+                return next;
             };
             if is_private(f.p, name) {
                 return Some(None);
@@ -8062,7 +8101,25 @@ fn translate_virt(
             next
         }
         Instr::GetProp { dst, obj, name } => {
-            let k = virt(b, defs[obj as usize])?;
+            let Some(k) = virt(b, defs[obj as usize]) else {
+                if !b.static_pending() {
+                    return None;
+                }
+                let Some(site) = f.static_site(ip) else {
+                    let shaped = f.plan.contains_key(&ip)
+                        || f.poly.is_some_and(|m| m.contains_key(&ip))
+                        || f.const_props.is_some_and(|m| m.contains_key(&ip))
+                        || f.math_reads.contains_key(&ip)
+                        || f.callee_sites.is_some_and(|m| m.contains_key(&ip));
+                    return if shaped { None } else { Some(None) };
+                };
+                let v = b.pending(Dest::of(site))?;
+                let s = fs.id(b, defs);
+                let o = b.tagged(defs[obj as usize]);
+                b.static_vals(o, site, s);
+                defs[dst as usize] = v;
+                return next;
+            };
             let key = &f.p.string_constants[name as usize];
             let Some(&(_, v)) = b.virts[k].fields.iter().find(|(have, _)| have == key) else {
                 return Some(None);
@@ -8133,16 +8190,11 @@ fn translate_virt(
             let v = b.tagged(defs[src as usize]);
             let s = fs.id(b, defs);
             b.push_out(Op::GuardGlobalSet(idx), Rep::Void, Some(s));
-            let stores = &mut b.virts[0].stores;
-            match stores.iter_mut().find(|(have, _)| *have == idx) {
-                Some(store) => store.1 = v,
-                None => stores.push((idx, v)),
-            }
+            b.write_later(Dest::Global(idx), v);
             next
         }
         Instr::LoadGlobal { dst, idx } | Instr::LoadGlobalOrUndefined { dst, idx } => {
-            let &(_, v) = b.virts[0].stores.iter().find(|(have, _)| *have == idx)?;
-            defs[dst as usize] = v;
+            defs[dst as usize] = b.pending(Dest::Global(idx))?;
             next
         }
         // Nothing else outside the instance is written.
@@ -8268,6 +8320,14 @@ fn translate(
                 Rep::Void,
                 Some(s),
             );
+        }
+        Instr::SetProp { obj, val, .. } if f.static_site(ip).is_some() => {
+            let site = f.static_site(ip)?;
+            let s = fs.id(b, defs);
+            let o = b.tagged(defs[obj as usize]);
+            let x = b.tagged(defs[val as usize]);
+            let vals = b.static_vals(o, site, s);
+            b.push_out(Op::StoreSlot { vals, obj: o, val: x, slot: site.slot }, Rep::Void, None);
         }
         #[cfg(not(feature = "safe-sandbox"))]
         Instr::SetProp { obj, val, .. } if !f.is_top => {
@@ -9252,6 +9312,7 @@ fn translate(
                     callee_fid: f.func_id as u32,
                     callee_ip: ip as u32,
                     name,
+                    allow_getter: b.inline_getter_ok(f),
                 };
                 b.partial_cold = opt_cold;
                 b.inline_proto_poly(
@@ -9291,6 +9352,10 @@ fn translate(
                     Some(s),
                 );
                 b.konst(Op::ConstTagged(value), Rep::Tagged)
+            } else if let Some(site) = f.static_site(ip) {
+                let o = b.tagged(defs[obj as usize]);
+                let vals = b.static_vals(o, site, s);
+                b.push_out(Op::LoadSlot { vals, slot: site.slot }, Rep::Tagged, None)
             } else if let Some(&op) = f.math_reads.get(&ip) {
                 // `Math.<op>` for a `MathOp`: the receiver is the intrinsic
                 // `Math` holding its intrinsic method, a constant then.
@@ -9380,9 +9445,11 @@ fn translate(
                             ip: ip as u32,
                             packed: ((name as u64) << 32) | obj as u64,
                         }
+                    } else if b.static_pending() {
+                        PropSlow::Deopt
                     } else {
                         PropSlow::InlineMega {
-                            allow_getter: f.allow_inline_getter,
+                            allow_getter: b.inline_getter_ok(f),
                             key_id: inline_key_id,
                             callee_fid: f.func_id as u32,
                             callee_ip: ip as u32,
@@ -9411,9 +9478,11 @@ fn translate(
                         ip: ip as u32,
                         packed: ((name as u64) << 32) | obj as u64,
                     }
+                } else if b.static_pending() {
+                    PropSlow::Deopt
                 } else {
                     PropSlow::InlineMega {
-                        allow_getter: f.allow_inline_getter,
+                        allow_getter: b.inline_getter_ok(f),
                         key_id: inline_key_id,
                         callee_fid: f.func_id as u32,
                         callee_ip: ip as u32,
@@ -9463,6 +9532,7 @@ fn translate(
                         callee_fid: f.func_id as u32,
                         callee_ip: ip as u32,
                         name,
+                        allow_getter: b.inline_getter_ok(f),
                     },
                     Rep::Tagged,
                     Some(s),
@@ -9719,6 +9789,9 @@ fn translate(
                         .filter(|&(_, _, bits)| f.const_global_fids.get(&bits) == Some(&fid));
                     if let Some((oidx, ver, bits)) = const_fn {
                         b.guard_const_obj(o, oidx, ver, s);
+                        if let Some(site) = f.statics.get(&ip) {
+                            b.guard_hops(&site.hops, s);
+                        }
                         let m = b.konst(Op::ConstTagged(bits), Rep::Tagged);
                         let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
                         b.inline_call(callee_info, fid, Some(m), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
@@ -11532,13 +11605,55 @@ struct Virt {
     /// The `New` is the compiled function's own, not one inside a function
     /// inlined there: what follows it never runs it again.
     top: bool,
-    /// Global slots the bodies wrote, and their values: nothing may be written
+    /// What the bodies wrote elsewhere, and the values: nothing may be written
     /// until the instance is made, when no guard is left to fail. Those of
     /// the constructions inside this one are here too.
-    stores: Vec<(u32, V)>,
+    stores: Vec<(Dest, V)>,
+}
+
+/// Where a write a construction makes outside its instance goes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Dest {
+    /// A global slot.
+    Global(u32),
+    /// The slot of a static member `class` holds at version `ver`.
+    Static { class: u32, ver: u32, vals: u64, slot: u32 },
+}
+
+impl Dest {
+    /// Where a static member `site` names is held.
+    fn of(site: &super::super::StaticSite) -> Dest {
+        let (class, ver) = site.hops.last().copied().unwrap_or((site.class, site.ver));
+        Dest::Static { class, ver, vals: site.vals, slot: site.slot }
+    }
 }
 
 impl Builder<'_> {
+    /// The value a construction has yet to write to `to`.
+    fn pending(&self, to: Dest) -> Option<V> {
+        self.virts.first()?.stores.iter().find(|(have, _)| *have == to).map(|&(_, v)| v)
+    }
+
+    fn write_later(&mut self, to: Dest, v: V) {
+        let stores = &mut self.virts[0].stores;
+        match stores.iter_mut().find(|(have, _)| *have == to) {
+            Some(store) => store.1 = v,
+            None => stores.push((to, v)),
+        }
+    }
+
+    /// Whether a construction has yet to write a static member: a read that
+    /// may be of any class would miss it.
+    fn static_pending(&self) -> bool {
+        self.virts.first().is_some_and(|v| v.stores.iter().any(|(to, _)| matches!(to, Dest::Static { .. })))
+    }
+
+    /// Whether a getter an inlined read finds may run where the builder is: it
+    /// would not see what a construction has yet to write.
+    fn inline_getter_ok(&self, f: &Fn) -> bool {
+        f.allow_inline_getter && self.virts.first().is_none_or(|v| v.stores.is_empty())
+    }
+
     fn const_val(&mut self, bits: u64) -> V {
         let val = Value::from_bits(bits);
         if val.is_int() {
@@ -11576,6 +11691,26 @@ impl Builder<'_> {
         let v = self.push_out(Op::LoadGlobal(idx), Rep::Tagged, Some(fs));
         self.global_memo.push((idx, v));
         v
+    }
+
+    /// The classes a static member is inherited through are as they were.
+    fn guard_hops(&mut self, hops: &[(u32, u32)], fs: u32) {
+        for &(class, ver) in hops {
+            let c = self.konst(Op::ConstTagged(Value::heap(class).bits()), Rep::Tagged);
+            self.guard_const_obj(c, class, ver, fs);
+        }
+    }
+
+    /// Where the values of `site`'s holder are, `obj` being the class it names.
+    fn static_vals(&mut self, obj: V, site: &super::super::StaticSite, fs: u32) -> V {
+        let (mut obj, mut class, mut ver) = (obj, site.class, site.ver);
+        if let Some((&(c, v), hops)) = site.hops.split_last() {
+            self.guard_const_obj(obj, class, ver, fs);
+            self.guard_hops(hops, fs);
+            (obj, class, ver) = (self.konst(Op::ConstTagged(Value::heap(c).bits()), Rep::Tagged), c, v);
+        }
+        let op = Op::StaticVals { obj, class, ver, vals: site.vals };
+        self.push_out(op, Rep::Raw, Some(fs))
     }
 
     fn guard_const_obj(&mut self, obj: V, oidx: u32, ver: u32, fs: u32) {
@@ -11885,6 +12020,16 @@ impl Builder<'_> {
             return None;
         }
         self.inlined += 1;
+        // The last guards, before the instance is made.
+        let places: Vec<Option<(V, V)>> = virt
+            .stores
+            .iter()
+            .map(|&(to, _)| {
+                let Dest::Static { class, ver, vals, .. } = to else { return None };
+                let obj = self.konst(Op::ConstTagged(Value::heap(class).bits()), Rep::Tagged);
+                Some((obj, self.push_out(Op::StaticVals { obj, class, ver, vals }, Rep::Raw, Some(s))))
+            })
+            .collect();
         let this = if early {
             self.emit(Op::InitInst { obj: this, vals }, Rep::Void);
             this
@@ -11892,8 +12037,13 @@ impl Builder<'_> {
             // With a write to come, the `New` cannot run as a call here.
             self.push_out(made(vals, !f.is_top || !virt.stores.is_empty()), Rep::Tagged, Some(s))
         };
-        for (idx, v) in virt.stores {
-            self.push_out(Op::StoreGlobal(idx, v), Rep::Void, None);
+        for ((to, val), place) in virt.stores.into_iter().zip(places) {
+            let op = match (to, place) {
+                (Dest::Global(idx), _) => Op::StoreGlobal(idx, val),
+                (Dest::Static { slot, .. }, Some((obj, vals))) => Op::StoreSlot { vals, obj, val, slot },
+                (Dest::Static { .. }, None) => unreachable!("a static member has its place"),
+            };
+            self.push_out(op, Rep::Void, None);
         }
         Some(this)
     }
@@ -12723,6 +12873,7 @@ impl Builder<'_> {
                 .then_some(&callee_info.proto_getters),
             new_empty_colls: Some(&callee_info.new_empty_colls),
             news: &callee_info.news,
+            statics: &callee_info.statics,
             ctor: self.ctor_next.take(),
             super_ctors: None,
             add_sets: None,
@@ -12904,6 +13055,7 @@ impl Builder<'_> {
                 .then_some(&callee_info.proto_getters),
             new_empty_colls: Some(&callee_info.new_empty_colls),
             news: &callee_info.news,
+            statics: &callee_info.statics,
             ctor: self.ctor_next.take(),
             super_ctors: None,
             add_sets: None,

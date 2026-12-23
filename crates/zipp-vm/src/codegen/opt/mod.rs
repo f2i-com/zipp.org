@@ -128,6 +128,8 @@ pub(crate) struct OptCallee<'a> {
     pub(crate) proto_getters: super::ProtoPolyPlan,
     /// Nested call targets and guarded class-method reads (`ip -> Site`).
     pub(crate) sites: FxHashMap<usize, build::Site>,
+    /// The static members of classes it names.
+    pub(crate) statics: FxHashMap<usize, super::StaticSite>,
     /// The constructions inside this callee that may be built in line.
     pub(crate) news: FxHashMap<usize, NewSite>,
     /// `OptCallees::new_empty_colls` of the callee.
@@ -195,6 +197,8 @@ pub(crate) struct OptCallees<'a> {
     pub(crate) has_prop: FxHashMap<usize, HasPropPlan>,
     /// Zero-arg `new Map()` / `new Set()` sites (`ip -> (ctor_bits, is_set)`).
     pub(crate) new_empty_colls: FxHashMap<usize, (u64, bool)>,
+    /// The static members of classes the top-level function names.
+    pub(crate) statics: FxHashMap<usize, super::StaticSite>,
     /// The `New`s whose construction may be built in line.
     pub(crate) news: FxHashMap<usize, NewSite>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
@@ -1596,6 +1600,7 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         keyed_set: &callees.keyed_set,
         has_prop: &callees.has_prop,
         new_empty_colls: &callees.new_empty_colls,
+        statics: &callees.statics,
         news: &callees.news,
         super_ctors: &callees.super_ctors,
         add_sets: &callees.add_sets,

@@ -404,7 +404,7 @@ impl SlotCarry {
             | Op::AddStrPure(_, _, super::build::StrAddMode::Inline)
             | Op::Param(_) | Op::Phi(_) | Op::Box(_) | Op::AddIK(..)
             | Op::CharCodeAt { .. } | Op::CmpI(..) | Op::GuardCharCodeStr(_)
-            | Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::GuardFid { .. }
+            | Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::StaticVals { .. } | Op::GuardFid { .. }
             | Op::HotVals(_) | Op::InBitmaskI(..) | Op::InRangeI(..)
             | Op::IsClassPoly { .. } | Op::IsProtoPoly { .. } | Op::LoadProtoSlot { .. }
             | Op::Length { pure_deopt: true, .. }
@@ -1792,6 +1792,31 @@ impl Em<'_> {
         );
         self.restore_vol();
         dynasm!(self.ops ; jmp => done);
+    }
+
+    /// `obj` is the object `oidx` at version `ver`.
+    fn emit_guard_const_obj(&mut self, obj: V, oidx: u32, ver: u32, stub: DynamicLabel) {
+        let obj_bits = Value::heap(oidx).bits();
+        let versions = crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32;
+        // A folded module binding proves identity. Its properties may
+        // still change, so always check the current object version.
+        let known = match self.f.insts[obj as usize].op {
+            Op::ConstTagged(bits) | Op::ClassConst { bits, .. } => bits == obj_bits,
+            _ => false,
+        };
+        if !known {
+            let ro = self.gpr(obj, RDX);
+            dynasm!(self.ops
+                ; mov rax, QWORD obj_bits as i64
+                ; cmp Rq(ro), rax
+                ; jne => stub
+            );
+        }
+        dynasm!(self.ops
+            ; mov r11, [rdi + versions]
+            ; cmp DWORD [r11 + (oidx as i32) * 4], ver as i32
+            ; jne => stub
+        );
     }
 
     fn d3_undo_slot(&self, v: V) -> Option<usize> {
@@ -4429,25 +4454,16 @@ impl Em<'_> {
                 dynasm!(self.ops ; mov Rq(d), rax);
                 self.done_gpr(d, st);
             }
+            Op::StaticVals { obj, class, ver, vals } => {
+                let stub = self.use_stub(fs);
+                self.emit_guard_const_obj(obj, class, ver, stub);
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), QWORD vals as i64);
+                self.done_gpr(d, st);
+            }
             Op::GuardConstObj { obj, oidx, ver } => {
                 let stub = self.use_stub(fs);
-                let obj_bits = Value::heap(oidx).bits();
-                let versions = crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32;
-                // A folded module binding proves identity. Its properties may
-                // still change, so always check the current object version.
-                if !matches!(f.insts[obj as usize].op, Op::ConstTagged(bits) if bits == obj_bits) {
-                    let ro = self.gpr(obj, RDX);
-                    dynasm!(self.ops
-                        ; mov rax, QWORD obj_bits as i64
-                        ; cmp Rq(ro), rax
-                        ; jne => stub
-                    );
-                }
-                dynasm!(self.ops
-                    ; mov r11, [rdi + versions]
-                    ; cmp DWORD [r11 + (oidx as i32) * 4], ver as i32
-                    ; jne => stub
-                );
+                self.emit_guard_const_obj(obj, oidx, ver, stub);
             }
             Op::GuardSuper { lane } => {
                 let stub = self.use_stub(fs);
@@ -10619,6 +10635,7 @@ impl Em<'_> {
                 callee_fid,
                 callee_ip,
                 name,
+                allow_getter,
             } => {
                 let stub = self.use_stub(fs);
                 let (d, st) = self.dst_gpr(v);
@@ -10626,7 +10643,7 @@ impl Em<'_> {
                     let ro = self.gpr(obj, RDX);
                     let cold = self.ops.new_dynamic_label();
                     let done = self.ops.new_dynamic_label();
-                    let getter_lbl = super::opt_d3_enabled().then(|| self.ops.new_dynamic_label());
+                    let getter_lbl = (allow_getter && super::opt_d3_enabled()).then(|| self.ops.new_dynamic_label());
                     dynasm!(self.ops ; mov rdx, Rq(ro));
                     self.probe_mega_prop(key_id, cold, getter_lbl);
                     if self.f.harvest_poly && !self.stress {
@@ -23180,6 +23197,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::LoadGlobalSlow { .. }
         | Op::LoadGlobalOrUndefSlow { .. }
         | Op::GuardConstObj { .. }
+        | Op::StaticVals { .. }
         | Op::GuardSuper { .. }
         | Op::GuardFid { .. }
         | Op::IsFid { .. }
@@ -23920,6 +23938,8 @@ fn d3_val_is_non_heap(f: &Func, v: V) -> bool {
 
 fn d3_is_undoable_non_heap_store(f: &Func, op: &Op) -> Option<u32> {
     match *op {
+        // (The undo finds the values by the object's mirror; a class has none.)
+        Op::StoreSlot { vals, .. } if matches!(f.insts[vals as usize].op, Op::StaticVals { .. }) => None,
         Op::StoreSlot { val, slot, .. }
         | Op::SetPropShape { val, slot, .. }
         | Op::StoreSlotOrSlow { val, slot, .. }
