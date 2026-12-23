@@ -81,7 +81,7 @@ impl StartFilter {
 /// all `n` bytes. That is a superset of the true starts (two prefixes of a
 /// bucket can lend each other nibbles), never a subset: every caller checks
 /// its candidates.
-#[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "prohibit-unsafe")))]
 #[derive(Debug, Clone)]
 struct Fingerprint {
     /// Offset of the third byte read: 2, or 1 when the shortest prefix has
@@ -91,7 +91,7 @@ struct Fingerprint {
     hi: [[u8; 16]; 3],
 }
 
-#[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "prohibit-unsafe")))]
 impl Fingerprint {
     /// `minimal` is sorted, every prefix ASCII and at least two bytes long,
     /// lowercase when `icase`.
@@ -129,6 +129,7 @@ impl Fingerprint {
 
     /// The first candidate in `bytes`, or `Err(off)`: none starts before
     /// `off`, and the bytes from `off` on are too few to fill a block.
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "ssse3")]
     unsafe fn scan_ssse3(&self, bytes: &[u8]) -> Result<usize, usize> {
         use core::arch::x86_64::*;
@@ -173,6 +174,7 @@ impl Fingerprint {
     }
 
     /// [`Self::scan_ssse3`], thirty-two positions at a time.
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn scan_avx2(&self, bytes: &[u8]) -> Result<usize, usize> {
         use core::arch::x86_64::*;
@@ -223,7 +225,7 @@ impl Fingerprint {
     /// block's candidates are taken from one mask, where a search that asks
     /// for the next candidate from scratch each time reloads both and scans
     /// the block again.
-    #[cfg(not(feature = "bounded-backtracking"))]
+    #[cfg(all(target_arch = "x86_64", not(feature = "bounded-backtracking")))]
     #[target_feature(enable = "ssse3")]
     unsafe fn walk_ssse3<F: FnMut(usize) -> Option<usize>>(
         &self,
@@ -278,7 +280,7 @@ impl Fingerprint {
     }
 
     /// [`Self::walk_ssse3`], thirty-two positions at a time.
-    #[cfg(not(feature = "bounded-backtracking"))]
+    #[cfg(all(target_arch = "x86_64", not(feature = "bounded-backtracking")))]
     #[target_feature(enable = "avx2")]
     unsafe fn walk_avx2<F: FnMut(usize) -> Option<usize>>(
         &self,
@@ -330,6 +332,45 @@ impl Fingerprint {
         }
     }
 
+    /// [`Self::walk_ssse3`] on ARM64.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn walk_neon<F: FnMut(usize) -> Option<usize>>(&self, bytes: &[u8], start: usize, check: &mut F) -> Option<usize> {
+        use core::arch::aarch64::*;
+        let d2 = self.d2 as usize;
+        let len = bytes.len();
+        let ptr = bytes.as_ptr();
+        // SAFETY: NEON is part of ARM64; each load ends at `off + 16 + d2` or before.
+        unsafe {
+            let tbl = |t: &[u8; 16]| vld1q_u8(t.as_ptr());
+            let lo = [tbl(&self.lo[0]), tbl(&self.lo[1]), tbl(&self.lo[2])];
+            let hi = [tbl(&self.hi[0]), tbl(&self.hi[1]), tbl(&self.hi[2])];
+            let class = |j: usize, v: uint8x16_t| {
+                vandq_u8(vqtbl1q_u8(lo[j], vandq_u8(v, vdupq_n_u8(0x0F))), vqtbl1q_u8(hi[j], vshrq_n_u8::<4>(v)))
+            };
+            let mut off = start;
+            'blocks: while off + 16 + d2 <= len {
+                let c = vandq_u8(
+                    vandq_u8(class(0, vld1q_u8(ptr.add(off))), class(1, vld1q_u8(ptr.add(off + 1)))),
+                    class(2, vld1q_u8(ptr.add(off + d2))),
+                );
+                let hit = vreinterpretq_u16_u8(vtstq_u8(c, c));
+                // Four bits a position.
+                let mut m = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(hit)));
+                while m != 0 {
+                    let resume = check(off + (m.trailing_zeros() / 4) as usize)?;
+                    if resume >= off + 16 {
+                        off = resume;
+                        continue 'blocks;
+                    }
+                    m &= u64::MAX << (4 * (resume - off));
+                }
+                off += 16;
+            }
+            Some(off)
+        }
+    }
+
     /// The first candidate in `bytes` (`Ok`), or how far the blocks reached
     /// without one (`Err`); `None` when this machine or this length has no
     /// block scan and the automaton answers alone.
@@ -340,6 +381,20 @@ impl Fingerprint {
         if len < 16 + d2 {
             return None;
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut found = 0usize;
+            return Some(
+                match self.walk_neon(bytes, 0, &mut |p| {
+                    found = p;
+                    None
+                }) {
+                    Some(off) => Err(off),
+                    None => Ok(found),
+                },
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
         match crate::bytesearch::bitmap_simd_level() {
             // SAFETY: the level says the feature is present.
             3 if len >= 32 + d2 => Some(match unsafe { self.scan_avx2(bytes) } {
@@ -390,7 +445,7 @@ pub struct MultiLitDfa {
     /// Optional SIMD first-byte prefilter when in root state `0`.
     start_filter: StartFilter,
     /// The block filter over the prefixes' first bytes ([`Fingerprint`]).
-    #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "prohibit-unsafe")))]
     fingerprint: Fingerprint,
 }
 
@@ -623,7 +678,7 @@ impl MultiLitDfa {
         }
 
         let start_filter = StartFilter::from_literals(&minimal, icase);
-        #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+        #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "prohibit-unsafe")))]
         let fingerprint = Fingerprint::build(&minimal, icase);
 
         Some(Self {
@@ -635,7 +690,7 @@ impl MultiLitDfa {
             num_classes: nc_u16,
             max_lit_len: max_lit_len as u16,
             start_filter,
-            #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+            #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "prohibit-unsafe")))]
             fingerprint,
         })
     }
@@ -683,7 +738,7 @@ impl MultiLitDfa {
     /// literal prefix begins, or `None` if no prefix occurs anywhere in `bytes`.
     #[inline]
     pub(crate) fn find_first_start(&self, bytes: &[u8]) -> Option<usize> {
-        #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+        #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "prohibit-unsafe")))]
         {
             // Candidates from the block filter, each checked by the
             // automaton from that offset; the tail too short for a block is
@@ -705,7 +760,7 @@ impl MultiLitDfa {
             }
             return self.find_first_start_scalar(&bytes[from..]).map(|p| from + p);
         }
-        #[cfg(not(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe"))))]
+        #[cfg(not(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "prohibit-unsafe"))))]
         self.find_first_start_scalar(bytes)
     }
 
@@ -716,7 +771,7 @@ impl MultiLitDfa {
     /// in `bytes`; a candidate promises nothing.
     #[inline]
     pub(crate) fn find_candidate(&self, bytes: &[u8]) -> Option<usize> {
-        #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+        #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "prohibit-unsafe")))]
         if let Some(found) = self.fingerprint.scan(bytes) {
             return match found {
                 Ok(p) => Some(p),
@@ -741,9 +796,12 @@ impl MultiLitDfa {
     ) -> bool {
         let len = bytes.len();
         let mut from = start;
-        #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+        #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "prohibit-unsafe")))]
         if from <= len && len - from >= 16 + self.fingerprint.d2 as usize {
+            #[cfg(target_arch = "aarch64")]
+            let stopped = self.fingerprint.walk_neon(bytes, from, &mut check);
             // SAFETY: the level says the feature is present.
+            #[cfg(target_arch = "x86_64")]
             let stopped = match crate::bytesearch::bitmap_simd_level() {
                 3 => unsafe { self.fingerprint.walk_avx2(bytes, from, &mut check) },
                 2 => unsafe { self.fingerprint.walk_ssse3(bytes, from, &mut check) },
