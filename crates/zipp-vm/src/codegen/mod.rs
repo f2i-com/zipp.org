@@ -957,6 +957,12 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_SPREAD_DYN=1`: a compiled `f(...list)` / `o.m(...list)` always
+    /// takes its helper, as before `emit_spread_dyn_stub`.
+    fn spread_dyn_enabled() = "ZIPP_NO_SPREAD_DYN"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_READY_CLOSURE_NOP_RELOAD=1`: restore the legacy memory reload of
     /// `inline_slots_off` in `emit_ready_make_closure` for 1- and 2-cell closures
     /// (same-binary A/B).
@@ -1732,7 +1738,11 @@ pub(crate) const CROSS_DYN_D3_SWITCH: u32 = 1 << 9;
 /// In place of `CROSS_DYN_OK`: as that, for a caller that also stores the
 /// number of arguments in the callee's register `Jit::cross_areg`.
 pub(crate) const CROSS_DYN_ARGC: u32 = 1 << 10;
-pub(crate) const CROSS_DYN_ROUTE_SHIFT: u32 = 11;
+/// In place of `CROSS_DYN_OK`: as that, for a caller that also builds the
+/// callee's rest Array (`rest_reg == param_count + 1`). Only
+/// `<stub:cross3_dyn>` does; the constructor stubs test `CROSS_DYN_OK`.
+pub(crate) const CROSS_DYN_REST_ARRAY: u32 = 1 << 11;
+pub(crate) const CROSS_DYN_ROUTE_SHIFT: u32 = 12;
 pub(crate) const CROSS_DYN_MAX_EPOCH: u32 = (1 << (32 - CROSS_DYN_ROUTE_SHIFT)) - 1;
 pub(crate) const CROSS_DYN_ROUTE_BITS_MASK: u32 =
     CROSS_DYN_NO_GLOBALS | CROSS_DYN_EPOCH_OK | (CROSS_DYN_MAX_EPOCH << CROSS_DYN_ROUTE_SHIFT);
@@ -1742,6 +1752,14 @@ env_off_switch!(
     /// natively by callers that store the count (`Jit::cross_areg`), and the
     /// optimizing tier compiles it. Off, each call sets up a frame.
     fn args_count_entry_enabled() = "ZIPP_NO_ARGS_COUNT_ENTRY"
+);
+
+env_off_switch!(
+    /// A function with a rest parameter is entered natively by
+    /// `<stub:cross3_dyn>`, which builds its Array, and the optimizing tier
+    /// compiles it. Off, each call sets up a frame and Tier C is the last
+    /// tier, except where the rest parameter only feeds `apply`.
+    fn rest_array_entry_enabled() = "ZIPP_NO_REST_ARRAY_ENTRY"
 );
 
 pub(crate) fn proto_has_direct_globals(code: &[Instr]) -> bool {
@@ -5401,6 +5419,10 @@ pub struct Jit {
     /// `jit_cross_call_impl` write it, so every other reader of an entry sees
     /// none (`cross_entry`, `cross_entry_lane`, `CROSS_DYN_OK`).
     cross_areg: Vec<u16>,
+    /// Functions that have been entered with the packed rest token of
+    /// `CROSS_DYN_REST_APPLY`.
+    #[cfg(jit_native)]
+    pub(crate) rest_token_fids: FxHashSet<u32>,
     /// Compiled fused `map` kernels, keyed by callback `func_id`. `None` =
     /// tried and ineligible (so we don't recompile every `map` call). Keyed by
     /// `func_id` alone: a given callback proto has fixed param_count/body.
@@ -6368,19 +6390,29 @@ impl Jit {
         };
         let rest_apply = proto.rest_reg.is_some()
             && crate::codegen::proto_mem::proto_rest_apply_only(proto);
+        // Its rest register holds the token of `CROSS_DYN_REST_APPLY` from now
+        // on, in any body it ever has (`jit_cross3_finish`).
+        if rest_apply {
+            self.rest_token_fids.insert(func_id);
+        }
+        let rest_array = !rest_apply
+            && proto.rest_reg == Some(proto.param_count.saturating_add(1))
+            && areg == 0
+            && rest_array_entry_enabled();
+        let rest_window = rest_apply || rest_array;
         let dyn_ok = self.cross_table[i].entry != 0
             && func_id < 0x0100_0000
             && !proto.is_generator
             && !proto.is_async
-            && (proto.rest_reg.is_none() || rest_apply)
+            && (proto.rest_reg.is_none() || rest_window)
             && (proto.arguments_reg.is_none() || (areg != 0 && areg < reg_count && args_count_entry_enabled()))
             && proto.eval_sites.is_empty()
             && !has_py_ops(&proto.code)
             && json_walk.is_none()
             && markdown_inline.is_none()
             && reg_count <= CROSS_DYN_MAX_REGS
-            && proto.param_count <= if rest_apply { 61 } else { 62 }
-            && (1 + proto.param_count as usize + usize::from(rest_apply)) <= reg_count as usize;
+            && proto.param_count <= if rest_window { 61 } else { 62 }
+            && (1 + proto.param_count as usize + usize::from(rest_window)) <= reg_count as usize;
         let route_bits = if !has_direct_globals {
             CROSS_DYN_NO_GLOBALS
         } else if route_epoch <= CROSS_DYN_MAX_EPOCH {
@@ -6390,10 +6422,16 @@ impl Jit {
         };
         self.cross_table[i].dyn_flags = route_bits
             | if dyn_ok {
-                (if areg == 0 { CROSS_DYN_OK } else { CROSS_DYN_ARGC })
+                (if rest_array {
+                    CROSS_DYN_REST_ARRAY
+                } else if areg == 0 {
+                    CROSS_DYN_OK
+                } else {
+                    CROSS_DYN_ARGC
+                })
                     | if wide_zero { CROSS_DYN_WIDE_ZERO } else { 0 }
                     | if rest_apply { CROSS_DYN_REST_APPLY } else { 0 }
-                    | if wide_zero || dyn_uninit_mask != 0 || rest_apply {
+                    | if wide_zero || dyn_uninit_mask != 0 || rest_window {
                         CROSS_DYN_EXTRA_INIT
                     } else {
                         0

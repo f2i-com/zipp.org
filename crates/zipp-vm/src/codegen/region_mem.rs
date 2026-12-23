@@ -512,6 +512,7 @@ pub(crate) fn compile_region_mem(
         && crate::codegen::cross3_grow_enabled()
         && crate::codegen::cross3_sloppy_enabled();
     let mut cross3_dyn_stub: Option<dynasmrt::DynamicLabel> = None;
+    let mut spread_dyn_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut keyed_get_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut keyed_set_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut mega_prop_stubs: Option<(dynasmrt::DynamicLabel, dynasmrt::DynamicLabel)> = None;
@@ -4711,6 +4712,15 @@ pub(crate) fn compile_region_mem(
             }
             Instr::CallSpread { dst, callee, args } if !py => {
                 // `f(...v)`: `jit_call_spread_ic`, with the call protocol.
+                let done = (can_cross3_dyn && crate::codegen::spread_dyn_enabled()).then(|| {
+                    let stub = *spread_dyn_stub.get_or_insert_with(|| ops.new_dynamic_label());
+                    let _ = cross3_dyn_stub.get_or_insert_with(|| ops.new_dynamic_label());
+                    proto_mem::emit_spread_dyn_lane(&mut ops, stub, callee, None, args, dst, bail, |ops| {
+                        if let Some((snap, plan, _)) = ta_refetch {
+                            emit_cross_refetch_ta(ops, snap, plan, array_epoch_cache);
+                        }
+                    })
+                });
                 let packed_fip = ((heap.func_id as u64) << 32) | ip as u64;
                 emit_region_call_ic(
                     &mut ops,
@@ -4725,6 +4735,9 @@ pub(crate) fn compile_region_mem(
                     refetch_pinned.then_some((heap.versions_base, heap.ic_base)),
                     ta_refetch,
                 );
+                if let Some(done) = done {
+                    dynasm!(ops ; => done);
+                }
             }
             Instr::ObjectKeys { dst, obj, callee, this_v }
             | Instr::ObjectValues { dst, obj, callee, this_v }
@@ -6147,6 +6160,10 @@ pub(crate) fn compile_region_mem(
         &mut ops, &mut shared, &heap, keyed_get_stub, keyed_set_stub, mega_prop_stubs, mega_set_stubs,
         proto_mem::shared_mem_stubs_enabled(),
     )?;
+    if let Some(lbl) = spread_dyn_stub {
+        let dyn_target = cross3_dyn_stub.expect("spread_dyn_stub requires cross3_dyn_stub");
+        proto_mem::emit_spread_dyn_stub(&mut ops, lbl, dyn_target, false);
+    }
     if let Some(lbl) = cross3_dyn_stub {
         proto_mem::emit_mem_cross3_dyn(
             &mut ops, lbl, &mut shared, &heap, proto,

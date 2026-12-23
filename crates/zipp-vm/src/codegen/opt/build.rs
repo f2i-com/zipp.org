@@ -348,6 +348,14 @@ pub(crate) enum CallLane {
         arg_base: u16,
         dst: u16,
     },
+    /// `f(...list)` / `o.m(...list)`: `<stub:spread_dyn>` over the argument
+    /// list ahead of the helper.
+    Spread {
+        callee: u16,
+        this: Option<u16>,
+        args: u16,
+        dst: u16,
+    },
 }
 
 /// Execution mode for `Op::RegExpMethod` (`Exec` / `Match`), refined by `hoist::optimize_regexp_exec`.
@@ -1495,7 +1503,7 @@ impl Op {
             | Op::IterProbe
             | Op::ReadD3EvictGen
             | Op::CallOut {
-                lane: CallLane::None | CallLane::Computed { .. },
+                lane: CallLane::None | CallLane::Computed { .. } | CallLane::Spread { .. },
                 ..
             }
             | Op::NewLane { .. }
@@ -1776,7 +1784,7 @@ impl Op {
             | Op::IterProbe
             | Op::ReadD3EvictGen
             | Op::CallOut {
-                lane: CallLane::None | CallLane::Computed { .. },
+                lane: CallLane::None | CallLane::Computed { .. } | CallLane::Spread { .. },
                 ..
             }
             | Op::NewLane { .. }
@@ -4785,7 +4793,9 @@ impl Fn<'_> {
 /// Whether Tier O builds a body of `p`'s kind and size at all.
 fn body_ok(p: &FuncProto) -> bool {
     let (n, nregs) = (p.code.len(), p.reg_count as usize);
-    let rest_ok = p.rest_reg.is_none() || super::super::proto_mem::proto_rest_apply_only(p);
+    let rest_ok = p.rest_reg.is_none()
+        || super::super::proto_mem::proto_rest_apply_only(p)
+        || (p.rest_reg == Some(p.param_count.saturating_add(1)) && super::super::rest_array_entry_enabled());
     !(n == 0
         || n > MAX_OPS
         || nregs > MAX_REGS
@@ -6166,7 +6176,7 @@ fn build_with(
         let mut insts = Vec::new();
         let undef = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged);
         for (r, d) in defs.iter_mut().enumerate() {
-            *d = if r <= p.param_count as usize || Some(r as u16) == rest_apply_reg || Some(r as u16) == p.arguments_reg {
+            *d = if r <= p.param_count as usize || Some(r as u16) == p.rest_reg || Some(r as u16) == p.arguments_reg {
                 let v = b.push(Op::Param(r as u16), Rep::Tagged, None);
                 insts.push(v);
                 v
@@ -9530,6 +9540,12 @@ fn translate(
                 Instr::GetIndexConcat { .. } => (18, 0),
                 _ => unreachable!(),
             };
+            let lane = match *ins {
+                Instr::CallWithThisSpread { callee, this_v, args, .. } => {
+                    CallLane::Spread { callee, this: Some(this_v), args, dst }
+                }
+                _ => CallLane::None,
+            };
             let s = fs.id(b, defs);
             defs[dst as usize] = b.push_out(
                 Op::CallOut {
@@ -9537,7 +9553,7 @@ fn translate(
                     ip: ip as u32,
                     packed,
                     argc: cold_op,
-                    lane: CallLane::None,
+                    lane,
                 },
                 Rep::Tagged,
                 Some(s),
@@ -9551,7 +9567,7 @@ fn translate(
                     ip: ip as u32,
                     packed: callee as u64 | (args as u64) << 16,
                     argc: 0,
-                    lane: CallLane::None,
+                    lane: CallLane::Spread { callee, this: None, args, dst },
                 },
                 Rep::Tagged,
                 Some(s),
