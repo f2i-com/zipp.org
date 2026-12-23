@@ -1,0 +1,15 @@
+proxy reads: 972000 NaN 972000 16000
+proxy writes: -24 24002 NaN
+accessors: 19990 26002 13
+keys with code: 5333 6667 2 3
+nullish: TypeError TypeError 1604800
+throws: 4012882 34676 4487611
+into itself: A B
+changes: NaN 4000
+allocating: 7964,7966,7968,7970,7972,7974,7976,7978,7980,7982,7984,7986,7988,7990,7992,7994,7996,7998,8000,8002,8004,8006
+builtin getters: 8000
+recursion: 50 RangeError
+recursion in a loop: 8000
+generator: 15878000
+small functions: 4136500 3971 3972
+async: 15878000

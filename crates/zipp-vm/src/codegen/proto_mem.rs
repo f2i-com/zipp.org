@@ -4313,6 +4313,16 @@ pub(crate) fn compile_proto_mem(
     let mut fn_get_apply_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut is_array_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut keyed_get_stub: Option<dynasmrt::DynamicLabel> = None;
+    // The index sites compiled with the whole operation (`INDEX_FB_FULL`),
+    // and where the others' bails go to be counted, per way out.
+    let index_counted = meter.is_none() && !py;
+    let index_full = |ip: usize| {
+        index_counted
+            && arith_fb
+                .and_then(|fb| fb.get(ip))
+                .is_some_and(|b| b & crate::codegen::INDEX_FB_FULL != 0)
+    };
+    let mut index_bails: Vec<(dynasmrt::DynamicLabel, dynasmrt::DynamicLabel)> = Vec::new();
     let mut keyed_set_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut has_prop_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut mega_prop_stubs: Option<(dynasmrt::DynamicLabel, dynasmrt::DynamicLabel)> = None;
@@ -5755,6 +5765,8 @@ pub(crate) fn compile_proto_mem(
                 // keys on shaped/DICT JS objects) before tail-jumping to
                 // `jit_set_index`. Fast hit returns `1` (no alloc / no refetch);
                 // slow `jit_set_index` returns `0` (refetch) or `SELF_CALL_DEOPT`.
+                let slow = ops.new_dynamic_label();
+                let declined = if index_full(ip) { slow } else { bail };
                 if meter.is_none() && !py && heap.inline_store_lane_ok {
                     let stub = *keyed_set_stub.get_or_insert_with(|| ops.new_dynamic_label());
                     dynasm!(ops
@@ -5766,7 +5778,7 @@ pub(crate) fn compile_proto_mem(
                         ; cmp rax, 1
                         ; je => set_done
                         ; .bytes crate::codegen::CMP_DEOPT
-                        ; je => bail
+                        ; je => declined
                     );
                 } else {
                     dynasm!(ops
@@ -5778,13 +5790,37 @@ pub(crate) fn compile_proto_mem(
                         ; call rax
                         ; => after_call
                         ; .bytes crate::codegen::CMP_DEOPT
-                        ; je => bail
+                        ; je => declined
                     );
                 }
                 if let Some((vb, icb)) = refetch {
                     emit_refetch_pinned(&mut ops, vb, Some(icb));
                 }
-                emit_region_bail(&mut ops, ip, bail, epilogue);
+                if index_full(ip) {
+                    let packed_fip = ((func_id as u64) << 32) | ip as u64;
+                    let packed = obj as u64 | (key as u64) << 16 | (val as u64) << 32 | 1u64 << 56;
+                    dynasm!(ops
+                        ; jmp => set_done
+                        ; => slow
+                        ; mov rcx, rdi
+                        ; mov rdx, rbx
+                        ; mov r8, QWORD packed_fip as i64
+                        ; mov r9, QWORD packed as i64
+                        ; mov DWORD [rsp + 32], 0
+                        ; mov rax, QWORD crate::vm::jit_opt_index_full as *const () as i64
+                        ; call rax
+                        ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)
+                    );
+                    if let Some((vb, icb)) = refetch {
+                        emit_refetch_pinned(&mut ops, vb, Some(icb));
+                    }
+                    emit_region_bail(&mut ops, ip, bail, epilogue);
+                } else {
+                    let out = index_counted
+                        .then(|| index_bail_exit(&mut ops, &mut index_bails, epilogue))
+                        .unwrap_or(epilogue);
+                    emit_region_bail(&mut ops, ip, bail, out);
+                }
                 dynasm!(ops ; => set_done);
             }
             Instr::CallMethodComputed {
@@ -8152,14 +8188,32 @@ pub(crate) fn compile_proto_mem(
                 // `jit_get_index`. No alloc / no user code → no re-fetch.
                 if meter.is_none() {
                     let stub = *keyed_get_stub.get_or_insert_with(|| ops.new_dynamic_label());
+                    let slow = ops.new_dynamic_label();
+                    let declined = if index_full(ip) { slow } else { bail };
                     dynasm!(ops
                         ; mov rdx, [rbx + dreg(obj)]          // array/object bits
                         ; mov r8, [rbx + dreg(key)]           // index/key bits
                         ; call => stub
                         ; .bytes crate::codegen::CMP_DEOPT
-                        ; je => bail
+                        ; je => declined
                         ; mov [rbx + dreg(dst)], rax
                     );
+                    if index_full(ip) {
+                        dynasm!(ops ; jmp => done ; => slow);
+                        emit_region_call_ic(
+                            &mut ops,
+                            ip,
+                            bail,
+                            epilogue,
+                            crate::vm::jit_opt_index_full as *const () as usize,
+                            ((func_id as u64) << 32) | ip as u64,
+                            obj as u64 | (key as u64) << 16,
+                            0,
+                            dst,
+                            refetch,
+                            None,
+                        );
+                    }
                 } else {
                     dynasm!(ops
                         ; mov rcx, rdi                        // vm
@@ -8172,7 +8226,12 @@ pub(crate) fn compile_proto_mem(
                         ; mov [rbx + dreg(dst)], rax
                     );
                 }
-                emit_region_bail(&mut ops, ip, bail, epilogue);
+                if !index_full(ip) {
+                    let out = index_counted
+                        .then(|| index_bail_exit(&mut ops, &mut index_bails, epilogue))
+                        .unwrap_or(epilogue);
+                    emit_region_bail(&mut ops, ip, bail, out);
+                }
                 dynasm!(ops ; => done);
             }
             Instr::TypeOf { dst, a } => {
@@ -11282,6 +11341,18 @@ pub(crate) fn compile_proto_mem(
     emit_mem_property_stubs(
         &mut ops, shared, &heap, keyed_get_stub, keyed_set_stub, mega_prop_stubs, mega_set_stubs, true,
     )?;
+    for (out, lbl) in index_bails {
+        // The site's ip is in the bail slot already.
+        dynasm!(ops
+            ; => lbl
+            ; mov rcx, rdi
+            ; mov edx, func_id as i32
+            ; mov r8d, [rsi]
+            ; mov rax, QWORD crate::vm::jit_index_bail as *const () as i64
+            ; call rax
+            ; jmp => out
+        );
+    }
     if let Some(lbl) = fn_call_dyn_stub {
         let dyn_target = cross3_dyn_stub.expect("fn_call_dyn_stub requires cross3_dyn_stub");
         emit_fn_call_dyn_stub(&mut ops, lbl, dyn_target, false);
@@ -12533,6 +12604,21 @@ pub(crate) fn emit_is_array_stub(
         ; mov rax, QWORD Value::FALSE.bits() as i64
         ; ret
     );
+}
+
+/// Where an index operation that leaves its body by `out` goes first, to be
+/// counted (`jit_index_bail`): one stub per way out of the body.
+fn index_bail_exit(
+    ops: &mut crate::codegen::X64Asm,
+    stubs: &mut Vec<(dynasmrt::DynamicLabel, dynasmrt::DynamicLabel)>,
+    out: dynasmrt::DynamicLabel,
+) -> dynasmrt::DynamicLabel {
+    if let Some(&(_, lbl)) = stubs.iter().find(|&&(o, _)| o == out) {
+        return lbl;
+    }
+    let lbl = ops.new_dynamic_label();
+    stubs.push((out, lbl));
+    lbl
 }
 
 /// Shared per-function inline `Vm::keyed_slot_memo` probe for `Instr::GetIndex`

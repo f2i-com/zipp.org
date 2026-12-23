@@ -573,6 +573,24 @@ env_off_switch!(
 
 /// `arith_fb` bit: the op computed on a double.
 pub(crate) const ARITH_FB_DOUBLE: u8 = 1;
+/// `arith_fb` bit of a `GetIndex` or `SetIndex`: Tier C compiles it with the
+/// whole operation behind its fast paths (`jit_opt_index_full`: getters,
+/// setters, a Proxy's traps, key coercion). The bits from
+/// [`INDEX_FB_BAIL`] up count the times its body bailed there for want of it
+/// (`Jit::note_index_bail`).
+pub(crate) const INDEX_FB_FULL: u8 = 4;
+const INDEX_FB_BAIL: u8 = 8;
+/// Bails at one index site before its body is made again with the whole
+/// operation there: fewer than the runs in a row that turn the function's
+/// mid-loop entries off ([`TIERC_OSR_SHORT_RUNS`]).
+const INDEX_FB_BAILS: u8 = 4;
+
+env_off_switch! {
+    /// `ZIPP_NO_TIERC_INDEX_FULL=1`: a Tier C index operation its helpers
+    /// decline bails to the interpreter every time, as before.
+    fn tierc_index_full_enabled() = "ZIPP_NO_TIERC_INDEX_FULL"
+}
+
 /// `arith_fb` bit: the op's double-only form met an operand that is not a
 /// number (`Jit::note_float_bail`).
 pub(crate) const ARITH_FB_OTHER: u8 = 2;
@@ -8818,6 +8836,37 @@ impl Jit {
             return;
         }
         self.evict_tier_c(func_id, format_args!("float op at ip {ip} met a non-number"));
+    }
+
+    /// The Tier C body of `func_id` is about to bail at the `GetIndex` or
+    /// `SetIndex` at `ip`: the receiver is a Proxy, the key finds an
+    /// accessor, or anything else the fast helpers leave alone. A loop over
+    /// such a site bailed on every iteration and was interpreted for good.
+    /// After [`INDEX_FB_BAILS`] of them the site is marked
+    /// ([`INDEX_FB_FULL`]) and the body evicted, as the call fallback does.
+    pub fn note_index_bail(&mut self, func_id: u32, ip: u32) {
+        if !tierc_index_full_enabled() || self.meter.is_some() {
+            return;
+        }
+        let Some(b) = self
+            .arith_fb
+            .get_mut(func_id as usize)
+            .and_then(|t| t.as_mut())
+            .and_then(|t| t.get_mut(ip as usize))
+        else {
+            return;
+        };
+        if *b & INDEX_FB_FULL != 0 {
+            return;
+        }
+        *b += INDEX_FB_BAIL;
+        if *b / INDEX_FB_BAIL < INDEX_FB_BAILS {
+            return;
+        }
+        *b |= INDEX_FB_FULL;
+        if self.fn_state(func_id) == FN_COMPILED {
+            self.evict_tier_c(func_id, format_args!("index at ip {ip} runs code"));
+        }
     }
 
     /// Evict `func_id`'s Tier C body so its next entry recompiles it, under

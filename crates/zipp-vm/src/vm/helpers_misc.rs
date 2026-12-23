@@ -2056,6 +2056,18 @@ pub(crate) extern "efiapi" fn jit_float_bail(vm: *mut core::ffi::c_void, func_id
     vm.jit.note_float_bail(func_id, ip);
 }
 
+/// Win64 helper for a Tier C index operation about to bail
+/// (`Jit::note_index_bail`): no allocation and no user code.
+///
+/// # Safety
+/// `vm` is the running VM.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_index_bail(vm: *mut core::ffi::c_void, func_id: u32, ip: u32) {
+    // SAFETY: exclusive view; the bailing body holds no borrow of the VM.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    vm.jit.note_index_bail(func_id, ip);
+}
+
 /// Win64 helper of a Tier O deopt stub, called after it has written the
 /// frame state into the window (`codegen::opt`): count the deopt, which may
 /// evict the body. No allocation and no user code.
@@ -2152,8 +2164,9 @@ pub(crate) extern "efiapi" fn jit_opt_get_prop_slow(
     r
 }
 
-/// Win64 helpers for Tier O's `o[k]` (`op` 0) and `o[k] = v` (1) that its
-/// lanes did not answer: the interpreter's whole `GetIndex` / `SetIndex`
+/// Win64 helpers for `o[k]` (`op` 0) and `o[k] = v` (1) that Tier O's lanes,
+/// or Tier C's helpers at a site that bailed before (`INDEX_FB_FULL`), did
+/// not answer: the interpreter's whole `GetIndex` / `SetIndex`
 /// (getters, setters, proxies, key coercion), with the call protocol.
 /// `packed_args` = `obj | key << 16 | val << 32 | op << 56`; a write
 /// returns 0.
