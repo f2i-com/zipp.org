@@ -791,8 +791,9 @@ impl Scratch {
                     }
                     K::Ret => {
                         a = 0;
-                        // a stub may answer in the flags of its last instruction
-                        if k > 0 && matches!(ins[k - 1].k, K::Alu(6) | K::AluI(1) | K::Inc) && ins[k - 1].rm != Rm::R(4) { stub = Z | S; }
+                        // a stub may answer in the flags of its last instruction: `xor r, r` (dynasm
+                        // writes it as 31 /r, `AluM`), `or r, -1` or `inc r`
+                        if k > 0 && matches!(ins[k - 1].k, K::Alu(6) | K::AluM(6) | K::AluI(1) | K::Inc) && ins[k - 1].rm != Rm::R(4) { stub = Z | S; }
                     }
                     K::JmpR | K::JmpLit | K::Ud => a = 0,
                     _ => {}
@@ -1800,6 +1801,48 @@ mod tests {
         }
         drop(tx);
         t.join().unwrap();
+    }
+
+    /// `<stub:mega_prop_probe>` answers in the zero and sign flags of the instruction before its
+    /// `ret`; its callers branch on them straight after the call. The flags before each ending
+    /// say something else, so an ending whose flags are lost gives a wrong number here.
+    #[test]
+    fn a64_a_stub_answers_in_its_last_flags() {
+        for (n, want) in [(0u64, 100u32), (1, 200), (2, 300)] {
+            let mut ops = X64Asm::new(0);
+            dynasm!(ops
+                ; mov eax, ecx
+                ; call >stub
+                ; js >miss
+                ; jnz >getter
+                ; mov eax, 100
+                ; ret
+                ; getter:
+                ; mov eax, 200
+                ; ret
+                ; miss:
+                ; mov eax, 300
+                ; ret
+                ; stub:
+                ; cmp eax, 1
+                ; je >one
+                ; ja >two
+                ; mov edx, 7
+                ; test edx, edx
+                ; js >two
+                ; xor ecx, ecx
+                ; ret
+                ; one:
+                ; xor ecx, ecx
+                ; inc ecx
+                ; ret
+                ; two:
+                ; or ecx, -1
+                ; ret
+            );
+            let c = finalize_code(ops).expect("translated");
+            assert_eq!(unsafe { super::enter(c.as_ptr() as usize, [n, 0, 0, 0, 0, 0, 0]) } as u32, want, "answer {n}");
+        }
     }
 
     /// The clock the tier thresholds are compared with runs at about 4 GHz.
