@@ -1,0 +1,53 @@
+Span { secs: 1, nanos: 2 }
+Span { secs: 3, nanos: 4 }
+invalid length 1, expected struct Span at line 1 column 3
+invalid length 0, expected struct Span at line 1 column 2
+missing field `nanos` at line 1 column 10
+unknown field `x`, expected `secs` or `nanos` at line 1 column 13
+invalid type: integer `5`, expected struct Span at line 1 column 1
+invalid type: string "a", expected u64 at line 1 column 11
+trailing characters at line 1 column 6
+invalid type: null, expected struct Span at line 1 column 4
+missing field `nanos` at line 1 column 40
+Service { build: Build { context: "./dir", args: {} }, n: 4 }
+Service { build: Build { context: "c", args: {"a": 1} }, n: 0 }
+missing field `context` at line 1 column 23
+bad build: void at line 1 column 14
+invalid type: integer `5`, expected string or map at line 1 column 10
+missing field `build` at line 1 column 7
+Outer { id: "a", max_value: 384 }
+no values in seq when looking for maximum at line 1 column 21
+invalid type: string "x", expected u64 at line 1 column 25
+invalid type: integer `7`, expected a nonempty sequence of numbers at line 1 column 20
+U(1)
+I(-1)
+F(1.5)
+S("s")
+B(true)
+Nil
+L([U(1), L([F(2.0), S("A")]), M([("k", Nil), ("j", L([]))])])
+invalid value: integer `13`, expected a lucky number at line 1 column 2
+invalid value: integer `13`, expected a lucky number at line 1 column 6
+invalid value: integer `13`, expected a lucky number at line 1 column 8
+invalid value: integer `13`, expected a lucky number at line 1 column 14
+U(18446744073709551615)
+invalid value: integer `13`, expected a lucky number at line 1 column 8
+Port#8080
+port out of range: 70000 at line 1 column 5
+Port#80
+unknown variant `ftp`, expected `http` at line 1 column 5
+invalid type: null, expected a port at line 1 column 4
+invalid type: integer `-4`, expected a port at line 1 column 2
+invalid type: floating point `1.5`, expected a port at line 1 column 3
+port out of range: 70000 at line 1 column 9
+[Some(Port#1), None, Some(Port#80)]
+2 Some(5)
+0 None
+invalid type: sequence, expected a map at line 1 column 0
+Some(5)
+None
+invalid type: string "x", expected u8 at line 1 column 3
+M([("a", S("t")), ("z", L([U(1), F(2.5)]))])
+Span { secs: 8, nanos: 9 }
+Span { secs: 7, nanos: 1 }
+Ok([1, 2])

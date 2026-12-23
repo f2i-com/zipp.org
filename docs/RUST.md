@@ -106,7 +106,9 @@ programs behave as they do with `cargo run` (a debug build):
 - **JSON:** `serde_json` writes what the crate writes: `5.0` for a float, the
   digits of an `f32`, exact 64-bit integers, and the keys of a `Value` in
   sorted order. `from_str` checks types, ranges and missing fields, and reports
-  them with the crate's messages and positions.
+  them with the crate's messages and positions. Hand-written `Deserialize`,
+  `Serialize` and `Visitor` code runs as with the crate, and so do the functions
+  that `with`, `serialize_with`, `deserialize_with` and `default` name.
 - **Sockets** (`TcpStream`, `TcpListener`) close when the value that owns them
   is dropped, and `BufReader` reads them by line or by byte count.
 - **Exit status:** the argument of `std::process::exit`, 1 when `main` returns
@@ -117,9 +119,12 @@ What differs from rustc:
 - These are compile errors: `const` generic parameters used as values,
   `thread_local!`, other macros that are neither known nor defined in the
   program, patterns on a `Cow`, and names that cannot be resolved. So are the
-  serde attributes `with`, `serialize_with`, `deserialize_with`, `from`,
-  `into`, `try_from`, `other` and `rename_all_fields`.
+  serde attributes `remote` and `getter`, `with` and its parts on an enum
+  variant or a tuple field, and `with` for a module of another crate.
   `std::thread::spawn` panics at run time.
+- Serde code can only read and write JSON: a program cannot implement
+  `Deserializer` or `Serializer` itself, and `DeserializeSeed` and
+  `deserialize_enum` panic.
 - Library functions and methods that ZIPP does not have panic when the program
   reaches them. `std::num::Wrapping`, `ControlFlow`, `std::sync::mpsc` and
   `Read` on a byte slice are among them. So are methods of a blanket `impl`

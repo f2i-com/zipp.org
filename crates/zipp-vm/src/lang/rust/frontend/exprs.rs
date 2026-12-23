@@ -411,6 +411,9 @@ impl<'a> RsEmitter<'a> {
                 self.emit_path(expr, path)
             }
             ExprKind::QualifiedPath { ty, item, .. } => {
+                if let Some(r) = self.emit_serde_value(expr)? {
+                    return Ok(r);
+                }
                 if let Some(t) = self.target(expr) {
                     return self.load_fn(t.fid, t.env);
                 }
@@ -676,6 +679,9 @@ impl<'a> RsEmitter<'a> {
             }
         }
         // 2. Function
+        if let Some(r) = self.emit_serde_value(e)? {
+            return Ok(r);
+        }
         if let Some(t) = self.target(e) {
             return self.load_fn(t.fid, t.env);
         }
@@ -1568,6 +1574,9 @@ impl<'a> RsEmitter<'a> {
 
     fn emit_call(&mut self, callee: &Expr, args: &[Expr], ty: &Ty, hint: Option<&str>) -> R<Reg> {
         let refs: Vec<&Expr> = args.iter().collect();
+        if let Some(r) = self.emit_serde_call(callee, args)? {
+            return Ok(r);
+        }
         if let Some(t) = self.target(callee) {
             return self.call_target(&t, None, &refs);
         }
@@ -1713,10 +1722,10 @@ impl<'a> RsEmitter<'a> {
     fn json_type_args(&self, resolved: &[String], args: &[Expr], ty: &Ty) -> Option<Vec<String>> {
         let last = resolved.last()?.as_str();
         let owner = resolved.len().checked_sub(2).map_or("", |i| resolved[i].as_str());
-        let written = |i: usize| args.get(i).map(|a| self.desc(&self.ty(a)));
+        let written = |i: usize| args.get(i).map(|a| self.json_type(&self.ty(a)));
         let t = match (owner, last) {
             ("serde_json", "from_str" | "from_slice" | "from_reader" | "from_value") => match ty {
-                Ty::Std(n, a) if &**n == "Result" => a.first().map(|t| self.desc(t)),
+                Ty::Std(n, a) if &**n == "Result" => a.first().map(|t| self.json_type(t)),
                 _ => None,
             },
             ("serde_json", "to_writer" | "to_writer_pretty") => written(1),
@@ -1775,6 +1784,9 @@ impl<'a> RsEmitter<'a> {
             | "partition" | "max" | "min" | "try_fold" | "replace_with" => Some(ty.clone()),
             _ => return None,
         };
+        if let ("json", Some(t)) = (method, &part) {
+            self.u.note_json(t);
+        }
         let known = part.filter(|t| !matches!(t, Ty::Unknown)).map(|t| self.desc(&t)).filter(|d| !d.is_empty());
         known.or_else(|| hint.map(str::to_owned))
     }
@@ -1874,6 +1886,9 @@ impl<'a> RsEmitter<'a> {
         args: &[Expr],
         hint: Option<&str>,
     ) -> R<Reg> {
+        if let Some(r) = self.emit_serde_method(receiver, method, args)? {
+            return Ok(r);
+        }
         if let Some(t) = self.target(e) {
             let def = &self.u.table.fns[t.fid];
             let self_ty = self.target_params(&t).first().cloned();
@@ -2060,6 +2075,9 @@ impl<'a> RsEmitter<'a> {
         ty: &Ty,
         hint: Option<&str>,
     ) -> Vec<String> {
+        if let Some(types) = self.serde_types(method, args, recv, ty) {
+            return types;
+        }
         // Builders of `Debug` output format their arguments by type.
         if matches!(method, "field" | "entry" | "entries" | "key" | "value")
             && !matches!(recv.peel(), Ty::User(..))
@@ -2071,7 +2089,7 @@ impl<'a> RsEmitter<'a> {
             return vec![t];
         }
         if let ("json", [body]) = (method, args) {
-            return vec![self.desc(&self.ty(body))];
+            return vec![self.json_type(&self.ty(body))];
         }
         if written.is_empty() {
             return match method {

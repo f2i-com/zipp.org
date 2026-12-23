@@ -990,6 +990,8 @@ var __zipp_rs = (function () {
     R.getStatic = function (k) { return localStatics[k]; };
     R.setStatic = function (k, v) { localStatics[k] = v; };
 
+    // Index of the element `n` from the end of a tuple.
+    R.fromEnd = function (items, n) { return items.length - n; };
     R.isErr = function (v) {
         v = deref(v);
         return !!(v && v.__rs === 2 && v.__enum === "Result" && v.__var === "Err");
@@ -1017,10 +1019,14 @@ var __zipp_rs = (function () {
         structs[path] = info;
         if (!structs[shortName]) structs[shortName] = info;
     };
-    // A function that an attribute of a field names: its default value, or
-    // whether to skip it.
-    R.setSerdeFn = function (structName, fieldName, what, fn) {
-        structs[structName].serde.fields[fieldName][what] = fn;
+    // A function that an attribute of a type or field names. `names` are its
+    // type parameters, which stand for `types` in the type.
+    R.setSerdeFn = function (type, variant, field, what, fn, names, types) {
+        let meta = (structs[type] || enums[type]).serde;
+        if (variant !== null) meta = meta.variants[variant];
+        if (field !== null) meta = meta.fields[field];
+        meta[what] = fn;
+        if (names.length) meta[what + "_env"] = { generics: names, a: types };
     };
     // `types` holds the payload types by variant: an array for tuple variants,
     // `[name, type]` pairs for struct variants.

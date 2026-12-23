@@ -139,7 +139,10 @@ pub(super) struct Infer<'e, 'a> {
 /// empty for the version that dynamic calls use.
 pub(super) fn infer_fn(cx: Cx<'_, '_>, fid: usize, args: &[Ty]) -> (BodyTypes, Vec<Ty>, Ty) {
     let def = &cx.table.fns[fid];
-    let env: Env = def.generics.iter().cloned().zip(args.iter().cloned()).collect();
+    let env: Env = match args {
+        [] => def.fixed.clone(),
+        _ => def.generics.iter().cloned().zip(args.iter().cloned()).collect(),
+    };
     let scope = TyScope {
         module: def.module.clone(),
         generics: def.generics.clone(),
@@ -398,7 +401,7 @@ impl<'e, 'a> Infer<'e, 'a> {
     }
 
     /// Resolve associated types whose base is known.
-    fn norm(&mut self, t: &Ty) -> Ty {
+    pub(super) fn norm(&mut self, t: &Ty) -> Ty {
         fn has_proj(t: &Ty) -> bool {
             let mut found = false;
             t.map(&mut |t| {
@@ -1135,7 +1138,9 @@ impl<'e, 'a> Infer<'e, 'a> {
                 }
             }
             PatKind::Path(path) => {
-                if self.ctor(path).is_none() && path.segments.len() == 1 {
+                if let Some(c) = self.ctor(path) {
+                    self.unify(&c.ty, &t);
+                } else if path.segments.len() == 1 {
                     let raw = self.segments(path);
                     let known = raw[0] == "None"
                         || self.local(&raw[0]).is_some_and(|l| l.fid.is_some())
@@ -1306,7 +1311,7 @@ impl<'e, 'a> Infer<'e, 'a> {
         t
     }
 
-    fn infer(&mut self, e: &Expr, want: &Ty) -> Ty {
+    pub(super) fn infer(&mut self, e: &Expr, want: &Ty) -> Ty {
         let mut t = self.infer_kind(e, want);
         // `let a: [u8; 4] = std::array::from_fn(..)`
         if let Ty::Array(_, n @ Len(None)) = &mut t {
@@ -2029,7 +2034,11 @@ impl<'e, 'a> Infer<'e, 'a> {
         let mut explicit = targs.iter().map(|t| self.cx.table.lower(t, &self.scope, self.cx.syms)).collect::<Vec<_>>().into_iter();
         let mut env: Env = Vec::with_capacity(def.generics.len());
         for (i, g) in def.generics.iter().enumerate() {
-            let t = match known.iter().find(|(n, _)| n == g) {
+            let fixed = def.fixed.iter().find(|(n, _)| n == g);
+            if fixed.is_some() && i >= def.outer_generics && !g.starts_with("impl#") {
+                explicit.next();
+            }
+            let t = match known.iter().find(|(n, _)| n == g).or(fixed) {
                 Some((_, t)) => t.clone(),
                 None if i >= def.outer_generics && !g.starts_with("impl#") => match explicit.next() {
                     Some(t) => {
@@ -2148,6 +2157,14 @@ impl<'e, 'a> Infer<'e, 'a> {
         let parent = &p.segments[p.segments.len() - 2].ident;
         if let ("Into", "into") | ("From", "from") = (parent.as_str(), name.as_str()) {
             return Ty::Fn([self.var()].into(), Rc::new(self.var()));
+        }
+        if let ("FromStr", "from_str") = (parent.as_str(), name.as_str()) {
+            let text = Ty::reference(false, Ty::Str);
+            return Ty::Fn([text].into(), Rc::new(Ty::std("Result", vec![self.var(), self.var()])));
+        }
+        if matches!(parent.as_str(), "Deserialize" | "DeserializeOwned" | "Serialize") && !self.cx.table.traits.contains_key(parent.as_str()) {
+            let t = self.var();
+            return self.serde_assoc(&t, name).unwrap_or(Ty::Unknown);
         }
         if self.cx.table.traits.contains_key(parent.as_str())
             || matches!(parent.as_str(), "Default" | "From" | "Into" | "Iterator" | "FromStr" | "FromIterator")

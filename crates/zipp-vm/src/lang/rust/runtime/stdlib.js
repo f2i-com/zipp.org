@@ -53,10 +53,11 @@
     rt.serdeAlias = function (fm, raw) {
         return fm && fm.alias ? fm.alias.find(function (k) { return Object.prototype.hasOwnProperty.call(raw, k); }) : undefined;
     };
-    function serdeFieldKey(fieldName, fieldMeta, containerMeta) {
-        if (fieldMeta && fieldMeta.rename) return fieldMeta.rename;
-        if (containerMeta && containerMeta.rename_all) return applyRenameAll(fieldName, containerMeta.rename_all);
-        return fieldName;
+    // The key of a field in the JSON that is read, or with `ser` written.
+    function serdeFieldKey(fieldName, fieldMeta, containerMeta, ser) {
+        const own = fieldMeta && (ser ? fieldMeta.rename_ser : fieldMeta.rename_de);
+        const rule = containerMeta && (ser ? containerMeta.rename_all_ser : containerMeta.rename_all_de);
+        return own || (rule ? applyRenameAll(fieldName, rule) : fieldName);
     }
 
     // ---- JSON values ----
@@ -201,7 +202,7 @@
     // floats and the digits of large integers, so a text with such numbers is
     // read again here, as is one with an error, for serde_json's message.
     // `spans`, if given, gets the start and end of each value by its container
-    // and key.
+    // and key, and the end of the key.
     function parseJson(text, spans) {
         if (!spans) {
             let raw;
@@ -277,7 +278,7 @@
             i++;
             return escaped ? JSON.parse(text.slice(from, i)) : text.slice(from + 1, i - 1);
         };
-        const value = function (box, key) {
+        const value = function (box, key, keyEnd) {
             let c = skip();
             if (c === undefined) eof("a value");
             const from = i;
@@ -309,19 +310,19 @@
                     }
                     if (list) { out.push(value(out, out.length)); continue; }
                     if (c !== '"') fail("key must be a string");
-                    const k = string();
+                    const k = string(), kEnd = i;
                     c = skip();
                     if (c === undefined) eof("an object");
                     if (c !== ":") fail("expected `:`");
                     i++;
-                    setJsonKey(out, k, value(out, k));
+                    setJsonKey(out, k, value(out, k, kEnd));
                 }
                 i++;
                 depth--;
             } else fail("expected value");
             if (spans) {
                 if (!spans.has(box)) spans.set(box, new Map());
-                spans.get(box).set(key, [from, i]);
+                spans.get(box).set(key, [from, i, 0, keyEnd]);
             }
             return out;
         };
@@ -338,29 +339,82 @@
             dbg: "Error(" + rt.fmtDebug(msg) + ", line: " + line + ", column: " + column + ")"
         };
     }
+    // The text being read and its value, for the places of errors. `trial` is
+    // set while a variant of an untagged enum is tried: its errors have none.
+    let reading = null;
+    // `left` holds the items of `raw` that are not read yet, from the element
+    // `from` on.
+    const standIns = new WeakMap();
+    rt.standFor = function (left, raw, from) { standIns.set(left, { raw: raw, from: from }); };
+    // Line and column of `at` in the text, if they are known.
+    function placeOf(at) {
+        if (!reading || reading.trial || at === undefined) return null;
+        const text = reading.text;
+        if (Array.isArray(at)) {
+            const whole = at[0] && standIns.get(at[0]);
+            if (whole) at = [whole.raw, whole.from ? at[1] + whole.from : at[1], at[2], at[3]];
+            const path = at[0] === null ? [] : pathTo(reading.root, at[0]);
+            if (!path || at[0] === null && at[2] === 2) return null;
+            // Read once more to learn where the values are.
+            const spans = new Map();
+            let box = parseJson(text, spans);
+            for (let i = 0; i < path.length; i++) box = box[path[i]];
+            const of = spans.get(at[0] === null ? null : box), span = of && of.get(at[1]);
+            if (!span) return null;
+            if (at[2] === 2) {
+                // After the value, and the end of the container if it is next,
+                // or the comma in a list.
+                const list = Array.isArray(box), next = function (i) {
+                    while (i < text.length && " \n\r\t".indexOf(text[i]) >= 0) i++;
+                    return i;
+                };
+                at = next(span[1]);
+                if (text[at] === "}" || text[at] === "]") at++;
+                else if (list && text[at] === ",") at = next(at + 1);
+            } else at = span[at[2]] + (at[3] || 0);
+        }
+        const before = text.slice(0, at), line = before.lastIndexOf("\n") + 1;
+        return [before.split("\n").length, rt.utf8ByteLen(before.slice(line))];
+    }
+    // Whether a text is read, not a `Value`.
+    rt.readsText = function () { return !!reading; };
+    // The keys that lead from `raw` to the container `box`.
+    function pathTo(raw, box) {
+        if (raw === box) return [];
+        if (raw === null || typeof raw !== "object" || raw instanceof JsonNum) return null;
+        const ks = Object.keys(raw);
+        for (let i = 0; i < ks.length; i++) {
+            const rest = pathTo(raw[ks[i]], box);
+            if (rest) { rest.unshift(ks[i]); return rest; }
+        }
+        return null;
+    }
+    // The error as Rust code holds it. `plain` and `at` are for one that goes
+    // on to the code that reads the rest.
+    rt.jsonErrValue = function (e) {
+        const p = placeOf(e.at), v = mkJsonErr(e.msg, p ? p[0] : 0, p ? p[1] : 0);
+        v.plain = e.msg;
+        v.at = e.at;
+        return v;
+    };
     // `serde_json::from_str`: the text as a value of the type `desc`.
     rt.fromJsonText = function (text, desc) {
-        let e;
-        try { return Ok(fromJsonRaw(parseJson(text), desc)); } catch (err) { e = err; }
-        if (!(e instanceof JsonErr)) throw e;
-        let at = e.at;
-        if (Array.isArray(at)) {
-            // Read once more to learn where the value is.
-            const spans = new Map();
-            try { fromJsonRaw(parseJson(text, spans), desc); } catch (err) { at = err.at; }
-            const span = Array.isArray(at) && spans.has(at[0]) && spans.get(at[0]).get(at[1]);
-            at = span ? span[at[2]] + (at[3] || 0) : undefined;
-        }
-        if (at === undefined) return Err(mkJsonErr(e.msg, 0, 0));
-        const before = text.slice(0, at), line = before.lastIndexOf("\n") + 1;
-        return Err(mkJsonErr(e.msg, before.split("\n").length, rt.utf8ByteLen(before.slice(line))));
+        const outer = reading;
+        reading = { text: text, root: undefined, trial: 0 };
+        try {
+            return rt.attempt(function () {
+                reading.root = parseJson(text);
+                return fromJsonRaw(reading.root, desc);
+            });
+        } finally { reading = outer; }
     };
     // `serde_json::from_value`.
     rt.fromJsonValue = function (raw, desc) {
-        try { return Ok(fromJsonRaw(copyJson(raw), desc)); } catch (e) {
-            if (!(e instanceof JsonErr)) throw e;
-            return Err(mkJsonErr(e.msg, 0, 0));
-        }
+        const outer = reading;
+        reading = null;
+        try {
+            return rt.attempt(function () { return fromJsonRaw(copyJson(raw), desc); });
+        } finally { reading = outer; }
     };
 
     // ---- serde ----
@@ -379,10 +433,17 @@
     function variantMeta(en, name) {
         return en && en.serde && en.serde.variants && en.serde.variants[name] || null;
     }
-    function variantKey(en, name) {
-        const own = variantMeta(en, name);
-        if (own && own.rename) return own.rename;
-        return en && en.serde && en.serde.rename_all ? applyRenameAll(name, en.serde.rename_all) : name;
+    function variantKey(en, name, ser) {
+        return serdeFieldKey(name, variantMeta(en, name), en && en.serde, ser);
+    }
+    // The settings for the fields of a variant, some of which the enum has.
+    function variantFields(en, name) {
+        const own = variantMeta(en, name), of = en && en.serde;
+        if (!own || !of || !(of.deny_unknown_fields || of.rename_all_fields_ser || of.rename_all_fields_de)) return own;
+        return own.with_enum || (own.with_enum = {
+            fields: own.fields, deny_unknown_fields: of.deny_unknown_fields,
+            rename_all_ser: own.rename_all_ser || of.rename_all_fields_ser, rename_all_de: own.rename_all_de || of.rename_all_fields_de
+        });
     }
     function isNone(v) {
         v = deref(v);
@@ -405,12 +466,13 @@
         for (let i = 0; i < names.length; i++) {
             const k = names[i], fm = fMetas ? fMetas[k] : null;
             if (fm && (fm.skip || fm.skip_serializing || skipsField(fm, v[k]))) continue;
-            const sub = toJsonRaw(v[k], by[k] ? rt.fieldTy(by[k], owner, t) : null);
+            const own = rt.fieldFn(fm, "ser_fn", owner, t);
+            const sub = own ? rt.writeWith(own, v[k]) : toJsonRaw(v[k], by[k] ? rt.fieldTy(by[k], owner, t) : null);
             if (fm && fm.flatten) {
                 if (isJsonObject(sub)) Object.assign(out, sub);
                 continue;
             }
-            setJsonKey(out, serdeFieldKey(k, fm, meta), sub);
+            setJsonKey(out, serdeFieldKey(k, fm, meta, true), sub);
         }
         return out;
     }
@@ -448,28 +510,35 @@
             case 13: return all(v.items);
             case 3: return v.__items.length ? v.__items.map(function (x, i) { return toJsonRaw(x, typeArg(t, i)); }) : null;
             case 1: {
-                const st = rt.structs[v.__type], names = rt.userFields(v);
+                const st = rt.structs[v.__type], names = rt.userFields(v), own = st && rt.ownSerde(st, "Serialize", "serialize", t);
+                if (own) return rt.writeWith(own, v);
+                if (st && st.serde && st.serde.into) return toJsonRaw(R.convertInto(cloneVal(v), st.serde.into), st.serde.into);
                 if (st && st.serde && st.serde.unit) return null;
                 const types = st && st.fields || [];
                 if (v.__tuple || st && st.serde && st.serde.transparent) {
                     const arr = names.map(function (f, i) { return toJsonRaw(v[f], types[i] ? rt.fieldTy(types[i][1], st, t) : typeArg(t, i)); });
                     return arr.length === 1 ? arr[0] : arr;
                 }
-                return fieldsToJson({}, v, names, types, st && st.serde, st || {}, t);
+                const out = {};
+                if (st && st.serde && st.serde.tag) out[st.serde.tag] = st.serde.rename_ser || rt.plainName(st.name);
+                return fieldsToJson(out, v, names, types, st && st.serde, st || {}, t);
             }
             case 2: {
                 if (v.__enum === "Option") return v.__var === "Some" ? toJsonRaw(v.__data[0], typeArg(t, 0)) : null;
-                const en = rt.enums[v.__enum], how = en && en.serde || {};
-                const key = variantKey(en, v.__var);
+                const en = rt.enums[v.__enum], how = en && en.serde || {}, own = en && rt.ownSerde(en, "Serialize", "serialize", t);
+                if (own) return rt.writeWith(own, v);
+                if (how.into) return toJsonRaw(R.convertInto(cloneVal(v), how.into), how.into);
+                const key = variantKey(en, v.__var, true), vm = variantMeta(en, v.__var);
+                if (vm && (vm.skip || vm.skip_serializing)) throw new JsonErr("the enum variant " + rt.plainName(en.name) + "::" + v.__var + " cannot be serialized");
                 let types = en && en.types ? en.types[v.__var] : null, data = null;
                 if (v.__kind === 1) {
                     if (v.__enum === "Result") types = [typeArg(t, v.__var === "Ok" ? 0 : 1)];
                     data = v.__data.map(function (x, i) { return toJsonRaw(x, types && types[i] ? rt.fieldTy(types[i], en || {}, t) : null); });
                     if (data.length === 1) data = data[0];
                 } else if (v.__kind === 2) {
-                    data = fieldsToJson({}, v.__data, Object.keys(v.__data), types, variantMeta(en, v.__var), en || {}, t);
+                    data = fieldsToJson({}, v.__data, Object.keys(v.__data), types, variantFields(en, v.__var), en || {}, t);
                 }
-                if (how.untagged) return data;
+                if (how.untagged || vm && vm.untagged) return data;
                 const out = {};
                 if (how.tag) {
                     out[how.tag] = key;
@@ -502,7 +571,7 @@
     rt.toJsonRaw = toJsonRaw;
     function jsonKey(k) {
         k = deref(k);
-        if (k && k.__rs === 2 && k.__kind === 0) return variantKey(rt.enums[k.__enum], k.__var);
+        if (k && k.__rs === 2 && k.__kind === 0) return variantKey(rt.enums[k.__enum], k.__var, true);
         return strVal(k);
     }
 
@@ -541,7 +610,10 @@
     function jsonItems(raw, want, types, count, box, key) {
         if (!Array.isArray(raw)) jsonWrong(raw, want, box, key);
         if (count >= 0 && raw.length < count) jsonFail("invalid length " + raw.length + ", expected " + want, box, key);
-        if (count >= 0 && raw.length > count) jsonFail("trailing characters", raw, count, 0, 1);
+        if (count >= 0 && raw.length > count) {
+            if (!reading) throw new JsonErr("invalid length " + raw.length + ", expected fewer elements in array");
+            jsonFail("trailing characters", raw, count, 0, 1);
+        }
         const out = new Array(raw.length);
         for (let i = 0; i < out.length; i++) out[i] = fromJsonRaw(raw[i], count >= 0 ? types[i] : types, raw, i);
         return out;
@@ -562,6 +634,12 @@
         if (!isJsonObject(raw)) jsonWrong(raw, want, box, key);
         const fMetas = meta && meta.fields, used = {}, rest = [];
         const has = function (k) { return Object.prototype.hasOwnProperty.call(raw, k); };
+        const unknown = function () {
+            if (!meta || !meta.deny_unknown_fields || rest.length) return;
+            const known = types.map(function (f) { return serdeFieldKey(f[0], fMetas && fMetas[f[0]], meta); });
+            const extra = Object.keys(raw).find(function (k) { return !used[k] && known.indexOf(k) < 0; });
+            if (extra !== undefined) jsonFail("unknown field `" + extra + "`, " + (known.length ? "expected " + oneOf(known) : "there are no fields"), raw, extra, 3);
+        };
         let whole;
         for (let i = 0; i < types.length; i++) {
             const name = types[i][0], ty = tyOf(types[i]), fm = fMetas ? fMetas[name] : null;
@@ -571,14 +649,16 @@
             const skip = fm && (fm.skip || fm.skip_deserializing);
             if (!skip && has(k)) {
                 used[k] = true;
-                obj[name] = fromJsonRaw(raw[k], ty, raw, k);
+                const own = rt.fieldFn(fm, "de_fn", owner, t);
+                obj[name] = own ? rt.readWith(own, raw[k], raw, k) : fromJsonRaw(raw[k], ty, raw, k);
             } else if (fm && typeof fm.default_fn === "function") obj[name] = fm.default_fn();
+            else if (fm && fm.default) obj[name] = rt.defaultOf(rt.tyText(ty));
             else if (meta && meta.default) {
-                whole = whole || rt.defaultOf(owner.name);
+                whole = whole || (meta.default_fn ? meta.default_fn() : rt.defaultOf(owner.name));
                 obj[name] = whole[name];
-            } else if (skip || fm && fm.default) obj[name] = rt.defaultOf(rt.tyText(ty));
-            else if (ty && ty.n === "Option") obj[name] = None;
-            else jsonFail("missing field `" + main + "`", box, key);
+            } else if (skip) obj[name] = rt.defaultOf(rt.tyText(ty));
+            else if (ty && ty.n === "Option" && !(fm && fm.de_fn)) obj[name] = None;
+            else { unknown(); jsonFail("missing field `" + main + "`", box, key); }
         }
         for (let i = 0; i < rest.length; i++) {
             const inner = serdeMeta(rt.structs, rest[i][1].n), left = {};
@@ -589,12 +669,29 @@
                 inner.fields.forEach(function (f) { used[serdeFieldKey(f[0], m[f[0]], inner.serde)] = true; });
             }
         }
-        if (meta && meta.deny_unknown_fields && !rest.length) {
-            const extra = Object.keys(raw).find(function (k) { return !used[k]; });
-            const known = types.map(function (f) { return serdeFieldKey(f[0], fMetas && fMetas[f[0]], meta); });
-            if (extra !== undefined) jsonFail("unknown field `" + extra + "`, expected " + oneOf(known), box, key);
-        }
+        unknown();
         return obj;
+    }
+    // The key `k` of the object `raw` as a value of the type `kt`.
+    function jsonMapKey(k, kt, raw) {
+        if (!kt || kt.n === "" || kt.n === "String") return R.mkString(k);
+        const whole = rt.INTS[kt.n] && /^-?\d+$/.test(k);
+        try {
+            return fromJsonRaw(whole ? jsonInt(rt.canon(BigInt(k))) : kt.n === "bool" ? k === "true" : k, kt, raw, k);
+        } catch (e) {
+            // It is the key that is wrong, not its value.
+            if (e instanceof JsonErr && Array.isArray(e.at) && e.at[0] === raw && e.at[1] === k) e.at = [raw, k, 3];
+            throw e;
+        }
+    }
+    // `#[serde(from = "..")]` and `#[serde(try_from = "..")]`.
+    function fromOther(info, raw, box, key) {
+        const how = info.serde, v = fromJsonRaw(raw, how.from || how.try_from, box, key);
+        if (how.from) return R.convertInto(v, info.name);
+        const got = rt.tryConvertTryFrom(info.name, v);
+        if (got === rt.CONVERT_MISS) return R.convertInto(v, info.name);
+        if (got.__var === "Err") jsonFail(rt.fmtDisplay(got.__data[0]), box, key, 2);
+        return got.__data[0];
     }
     // A JSON value as a value of the type `t`. `box` and `key` say where the
     // value is, for errors.
@@ -645,15 +742,7 @@
             case "HashMap": case "BTreeMap": case "Map": {
                 if (!isJsonObject(raw)) jsonWrong(raw, "a map", box, key);
                 const m = rt.mkMap(n !== "HashMap"), kt = typeArg(t, 0), vt = typeArg(t, 1), ks = Object.keys(raw);
-                for (let i = 0; i < ks.length; i++) {
-                    let k = ks[i];
-                    if (kt.n === "" || kt.n === "String") k = R.mkString(k);
-                    else {
-                        const whole = rt.INTS[kt.n] && /^-?\d+$/.test(k);
-                        k = fromJsonRaw(whole ? jsonInt(rt.canon(BigInt(k))) : kt.n === "bool" ? k === "true" : k, kt, raw, k);
-                    }
-                    rt.mapSetRaw(m, k, fromJsonRaw(raw[ks[i]], vt, raw, ks[i]));
-                }
+                for (let i = 0; i < ks.length; i++) rt.mapSetRaw(m, jsonMapKey(ks[i], kt, raw), fromJsonRaw(raw[ks[i]], vt, raw, ks[i]));
                 return m;
             }
             case "Cow":
@@ -665,6 +754,9 @@
         if (WRAPPERS[n]) return rt.mkSmart(WRAPPERS[n], fromJsonRaw(raw, typeArg(t, 0), box, key));
         const st = serdeMeta(rt.structs, n);
         if (st) {
+            const own = rt.ownSerde(st, "Deserialize", "deserialize", t);
+            if (own) return rt.readWith(own, raw, box, key);
+            if (st.serde && (st.serde.from || st.serde.try_from)) return fromOther(st, raw, box, key);
             const short = rt.plainName(st.name), types = st.fields;
             const obj = { __rs: 1, __type: st.name, __tuple: st.isTuple };
             if (st.isTuple) {
@@ -693,57 +785,100 @@
         return raw === null ? undefined : jsonNumber(raw) === undefined ? raw : jsonNumber(raw);
     }
     function enumFromJson(raw, en, t, box, key) {
-        const how = en.serde || {}, names = Object.keys(en.variants || {}), short = rt.plainName(en.name);
+        const own = rt.ownSerde(en, "Deserialize", "deserialize", t);
+        if (own) return rt.readWith(own, raw, box, key);
+        const how = en.serde || {}, short = rt.plainName(en.name);
+        if (how.from || how.try_from) return fromOther(en, raw, box, key);
+        const metaOf = function (n) { return variantMeta(en, n) || {}; };
+        // Those that are never read are not there at all.
+        const all = Object.keys(en.variants || {}).filter(function (n) { return !metaOf(n).skip && !metaOf(n).skip_deserializing; });
+        const names = all.filter(function (n) { return !how.untagged && !metaOf(n).untagged; });
         const typesOf = function (v) { return en.types && en.types[v] || []; };
-        const find = function (k, box, key) {
-            const v = names.find(function (n) { return variantKey(en, n) === k || ((variantMeta(en, n) || {}).alias || []).indexOf(k) >= 0; });
-            if (v === undefined) jsonFail("unknown variant `" + k + "`, expected " + oneOf(names.map(function (n) { return variantKey(en, n); })), box, key);
-            return v;
+        const field = how.field_identifier;
+        const find = function (k, box, key, side) {
+            const v = names.find(function (n) { return variantKey(en, n) === k || (metaOf(n).alias || []).indexOf(k) >= 0; });
+            if (v !== undefined) return v;
+            const other = names.find(function (n) { return metaOf(n).other; });
+            if (other !== undefined) return other;
+            const known = names.filter(function (n) { return !metaOf(n).other; }).map(function (n) { return variantKey(en, n); });
+            const what = field ? "field" : "variant";
+            jsonFail("unknown " + what + " `" + k + "`, " + (known.length ? "expected " + oneOf(known) : "there are no " + what + "s"), box, key, side);
         };
+        if (field || how.variant_identifier) {
+            if (typeof raw !== "string") jsonWrong(raw, (field ? "field" : "variant") + " identifier", box, key);
+            // The last variant can take what no other does.
+            const last = names[names.length - 1], rest = field && last && typesOf(last).length ? names.pop() : null;
+            if (!rest || names.some(function (n) { return variantKey(en, n) === raw || (metaOf(n).alias || []).indexOf(raw) >= 0; })) {
+                const v = find(raw, box, key);
+                return R.mkEnumUnit(en.name, v, en.variants[v]);
+            }
+            return R.mkEnumTuple(en.name, rest, [fromJsonRaw(raw, rt.fieldTy(typesOf(rest)[0], en, t), box, key)]);
+        }
         // Variant `v` with its content, which is undefined if there is none.
         const make = function (v, data, box, key) {
             const types = typesOf(v), of = short + "::" + v;
             if (!types.length) {
-                if (data !== undefined && data !== null) jsonWrong(data, "unit", box, key);
+                if (data !== undefined && data !== null && !metaOf(v).other) jsonWrong(data, "unit", box, key);
                 return R.mkEnumUnit(en.name, v, en.variants[v]);
             }
             if (Array.isArray(types[0])) {
-                return R.mkEnumStruct(en.name, v, jsonFields({}, data === undefined ? null : data, types, variantMeta(en, v), en, t, "struct variant " + of, box, key));
+                return R.mkEnumStruct(en.name, v, jsonFields({}, data === undefined ? null : data, types, variantFields(en, v), en, t, "struct variant " + of, box, key));
             }
             const tys = types.map(function (f) { return rt.fieldTy(f, en, t); });
             if (data === undefined) throw new JsonErr("invalid type: unit variant, expected " + (tys.length === 1 ? "newtype" : "tuple") + " variant");
             return R.mkEnumTuple(en.name, v, tys.length === 1 ? [fromJsonRaw(data, tys[0], box, key)]
                 : jsonItems(data, "tuple variant " + of + " with " + tys.length + " elements", tys, tys.length, box, key));
         };
-        if (how.untagged) {
-            for (let i = 0; i < names.length; i++) {
-                try { return make(names[i], raw, box, key); } catch (e) { if (!(e instanceof JsonErr)) throw e; }
+        // The first of these variants that fits, or undefined.
+        const trial = function (names, read) {
+            if (reading) reading.trial++;
+            try {
+                for (let i = 0; i < names.length; i++) {
+                    try { return read(names[i]); } catch (e) { if (!(e instanceof JsonErr)) throw e; }
+                }
+            } finally { if (reading) reading.trial--; }
+        };
+        const tagged = function () {
+            if (how.tag) {
+                const has = function (k) { return Object.prototype.hasOwnProperty.call(raw, k); };
+                if (!isJsonObject(raw)) jsonWrong(raw, (how.content ? "adjacently" : "internally") + " tagged enum " + short, box, key);
+                if (!has(how.tag)) jsonFail("missing field `" + how.tag + "`", box, key);
+                if (typeof raw[how.tag] !== "string") jsonWrong(raw[how.tag], "variant identifier", raw, how.tag);
+                const v = find(raw[how.tag], raw, how.tag), unit = !typesOf(v).length;
+                if (how.content) {
+                    if (!has(how.content) && !unit) jsonFail("missing field `" + how.content + "`", box, key);
+                    return make(v, has(how.content) ? raw[how.content] : undefined, raw, how.content);
+                }
+                if (unit) return make(v, undefined);
+                const left = {};
+                Object.keys(raw).forEach(function (k) { if (k !== how.tag) setJsonKey(left, k, raw[k]); });
+                try { return make(v, left, box, key); } catch (e) { throw e instanceof JsonErr ? new JsonErr(e.msg, [box, key, 2]) : e; }
             }
-            throw new JsonErr("data did not match any variant of untagged enum " + short);
-        }
-        if (how.tag) {
-            const has = function (k) { return Object.prototype.hasOwnProperty.call(raw, k); };
-            if (!isJsonObject(raw)) jsonWrong(raw, (how.content ? "adjacently" : "internally") + " tagged enum " + short, box, key);
-            if (!has(how.tag)) jsonFail("missing field `" + how.tag + "`", box, key);
-            if (typeof raw[how.tag] !== "string") jsonWrong(raw[how.tag], "variant identifier", raw, how.tag);
-            const v = find(raw[how.tag], raw, how.tag), unit = !typesOf(v).length;
-            if (how.content) {
-                if (!has(how.content) && !unit) jsonFail("missing field `" + how.content + "`", box, key);
-                return make(v, has(how.content) ? raw[how.content] : undefined, raw, how.content);
-            }
-            if (unit) return make(v, undefined);
-            const left = {};
-            Object.keys(raw).forEach(function (k) { if (k !== how.tag) setJsonKey(left, k, raw[k]); });
-            try { return make(v, left, box, key); } catch (e) { throw e instanceof JsonErr ? new JsonErr(e.msg) : e; }
-        }
-        if (typeof raw === "string") return make(find(raw, box, key), undefined);
-        const ks = isJsonObject(raw) ? Object.keys(raw) : [];
-        if (ks.length !== 1) jsonFail("expected value", box, key);
-        return make(find(ks[0], raw, ks[0]), raw[ks[0]], raw, ks[0]);
+            if (typeof raw === "string") return make(find(raw, box, key), undefined);
+            const ks = isJsonObject(raw) ? Object.keys(raw) : [];
+            if (ks.length !== 1) jsonFail("expected value", box, key);
+            return make(find(ks[0], raw, ks[0], 3), raw[ks[0]], raw, ks[0]);
+        };
+        if (names.length === all.length && !how.untagged) return tagged();
+        const got = (names.length ? trial([0], tagged) : undefined) ||
+            trial(all.filter(function (n) { return names.indexOf(n) < 0; }), function (n) { return make(n, raw, box, key); });
+        if (got === undefined) jsonFail("data did not match any variant of untagged enum " + short, box, key, 2);
+        return got;
     }
 
     rt.parseTypeDesc = parseTypeDesc;
     rt.fromJsonRaw = fromJsonRaw;
+    // For serde.js.
+    rt.JsonErr = JsonErr;
+    rt.jsonWrong = jsonWrong;
+    rt.jsonNumber = jsonNumber;
+    rt.isJsonFloat = isJsonFloat;
+    rt.jsonMapKey = jsonMapKey;
+    rt.setJsonKey = setJsonKey;
+    rt.jsonKey = jsonKey;
+    rt.serdeMeta = serdeMeta;
+    rt.serdeFieldKey = serdeFieldKey;
+    rt.oneOf = oneOf;
 
     // ---- Path helpers ----
     function mkPath(p) {
@@ -1394,6 +1529,8 @@
     // ---- Stdlib object method dispatch (`__rs === 15`) ----
     function callStdMethod(obj, name, args, typeArgs) {
         switch (obj.kind) {
+            case "deserializer": case "seq_access": case "map_access": case "serializer": case "ser_items":
+                return rt.serdeMethod(obj, name, args, typeArgs || []);
             case "entry": {
                 const m = obj.map, k = obj.key, mk = obj.mk;
                 if (name === "or_insert") return R.or_insert(obj, args[0]);
@@ -2744,17 +2881,21 @@
             case "DefaultHasher":
                 if (last === "new") return { __rs: 15, kind: "hasher", h: 0xcbf29ce484222325n };
                 break;
+            case "Unexpected": case "Deserializer": case "SeqAccessDeserializer": case "MapAccessDeserializer":
+                return rt.serdeAssoc(parent, last, args);
             case "serde_json":
                 switch (last) {
-                    case "to_string": return Ok(R.mkString(rt.toJsonText(args[0], typeArgs && typeArgs[0])));
-                    case "to_string_pretty": return Ok(R.mkString(rt.toJsonText(args[0], typeArgs && typeArgs[0], true)));
+                    case "to_string": case "to_string_pretty":
+                        return rt.attempt(function () { return R.mkString(rt.toJsonText(args[0], typeArgs && typeArgs[0], last === "to_string_pretty")); });
                     case "to_vec": case "to_vec_pretty":
-                        return Ok({ __rs: 7, items: rt.strToUtf8Bytes(rt.toJsonText(args[0], typeArgs && typeArgs[0], last === "to_vec_pretty")) });
+                        return rt.attempt(function () {
+                            return { __rs: 7, items: rt.strToUtf8Bytes(rt.toJsonText(args[0], typeArgs && typeArgs[0], last === "to_vec_pretty")) };
+                        });
                     case "to_writer": case "to_writer_pretty": {
-                        const text = rt.toJsonText(args[1], typeArgs && typeArgs[0], last === "to_writer_pretty");
-                        return R.callMethod(args[0], "write_all", [{ __rs: 7, items: rt.strToUtf8Bytes(text) }]);
+                        const text = rt.attempt(function () { return rt.toJsonText(args[1], typeArgs && typeArgs[0], last === "to_writer_pretty"); });
+                        return text.__var === "Err" ? text : R.callMethod(args[0], "write_all", [{ __rs: 7, items: rt.strToUtf8Bytes(text.__data[0]) }]);
                     }
-                    case "to_value": return Ok(R.mkJson(toJsonRaw(args[0], typeArgs && typeArgs[0])));
+                    case "to_value": return rt.attempt(function () { return R.mkJson(toJsonRaw(args[0], typeArgs && typeArgs[0])); });
                     case "from_str": return rt.fromJsonText(strVal(args[0]), typeArgs && typeArgs[0]);
                     case "from_slice": return rt.fromJsonText(rt.utf8BytesToStr(deref(args[0]).items), typeArgs && typeArgs[0]);
                     case "from_reader": {

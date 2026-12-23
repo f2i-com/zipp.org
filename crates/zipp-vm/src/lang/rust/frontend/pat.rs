@@ -162,6 +162,17 @@ impl<'a> RsEmitter<'a> {
         self.part(whole, obj, key, ty)
     }
 
+    fn item_part(&mut self, whole: &Part, obj: Reg, at: At, ty: Ty) -> R<Part> {
+        match at {
+            At::Start(i) => self.index_part(whole, obj, i, ty),
+            At::End(n) => {
+                let n = self.small_int(n as i32)?;
+                let key = self.helper("fromEnd", &[obj, n])?;
+                self.part(whole, obj, key, ty)
+            }
+        }
+    }
+
     fn named_part(&mut self, whole: &Part, obj: Reg, name: &str, ty: Ty, pat: &Pat) -> R<Part> {
         let val = self.prop(obj, name)?;
         // Only a mutable borrow or a move needs the place itself.
@@ -434,9 +445,12 @@ impl<'a> RsEmitter<'a> {
                 let miss = self.jump_if_false(items)?;
                 self.cold(vec![miss], "tupleItems", vec![ColdArg::Reg(p.val)], items);
                 let total = (!types.is_empty()).then_some(types.len());
-                for (i, e) in spread(elems, total)? {
-                    let ty = types.get(i).cloned().unwrap_or(Ty::Unknown);
-                    let part = self.index_part(&p, items, i, ty)?;
+                for (at, e) in spread(elems, total) {
+                    let ty = match at {
+                        At::Start(i) => types.get(i).cloned().unwrap_or(Ty::Unknown),
+                        At::End(_) => self.pat_ty(e),
+                    };
+                    let part = self.item_part(&p, items, at, ty)?;
                     self.pat(e, part, fails.as_deref_mut())?;
                 }
                 Ok(())
@@ -463,9 +477,12 @@ impl<'a> RsEmitter<'a> {
                     _ => return Err(format!("Rust: `{}` is not a tuple struct or variant", path.last_ident())),
                 };
                 let total = self.variant_fields(&p.ty, variant.as_deref()).map(|f| f.len());
-                for (i, e) in spread(elems, total)? {
-                    let ty = self.part_ty(&p.ty, variant.as_deref(), &i.to_string(), e);
-                    let part = self.index_part(&p, obj, i, ty)?;
+                for (at, e) in spread(elems, total) {
+                    let ty = match at {
+                        At::Start(i) => self.part_ty(&p.ty, variant.as_deref(), &i.to_string(), e),
+                        At::End(_) => self.pat_ty(e),
+                    };
+                    let part = self.item_part(&p, obj, at, ty)?;
                     self.pat(e, part, fails.as_deref_mut())?;
                 }
                 Ok(())
@@ -745,22 +762,30 @@ pub(super) fn has_ref(p: &Pat) -> bool {
     }
 }
 
+/// Position of an element of a tuple.
+#[derive(Clone, Copy)]
+enum At {
+    Start(usize),
+    /// This many from the end, when the size is not known here.
+    End(usize),
+}
+
 /// Elements of a tuple pattern with their positions. Those after `..` count
 /// from the end.
-fn spread(elems: &[Pat], total: Option<usize>) -> R<Vec<(usize, &Pat)>> {
+fn spread(elems: &[Pat], total: Option<usize>) -> Vec<(At, &Pat)> {
     let rest = elems.iter().position(|p| matches!(p.kind, PatKind::Rest));
     let mut out = Vec::with_capacity(elems.len());
     for (i, e) in elems.iter().enumerate() {
         match rest {
             Some(r) if i == r => {}
             Some(r) if i > r => {
-                let total = total.ok_or("Rust: ZIPP could not determine the size of the tuple that `..` stands for in a pattern; add a type annotation")?;
-                out.push(((total + i).saturating_sub(elems.len()), e));
+                let back = elems.len() - i;
+                out.push((total.map_or(At::End(back), |n| At::Start(n.saturating_sub(back))), e));
             }
-            _ => out.push((i, e)),
+            _ => out.push((At::Start(i), e)),
         }
     }
-    Ok(out)
+    out
 }
 
 fn is_or(p: &Pat) -> bool {

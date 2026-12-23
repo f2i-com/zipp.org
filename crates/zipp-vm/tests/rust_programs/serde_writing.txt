@@ -1,0 +1,72 @@
+Patch { a: Missing, b: Missing, c: Missing } {}
+Patch { a: Null, b: Null, c: Missing } {"a":null,"b":null}
+Patch { a: Value("x"), b: Value([Value(1), Null, Value(3)]), c: Value({"j": Value(true), "k": Null}) } {"a":"x","b":[1,null,3],"c":{"j":true,"k":null}}
+invalid type: integer `5`, expected a string at line 1 column 6
+invalid type: string "2", expected i32 at line 1 column 11
+invalid type: integer `3`, expected a boolean at line 1 column 11
+Patch { a: Value("v"), b: Value([Null]), c: Missing }
+[{"x":1,"why":4},{"x":3,"why":8,"tag":"t"}]
+{
+  "a": 1.0,
+  "b": 2.5,
+  "end": null
+}
+[0,2,4,6] {"c":"#ff0010","p":{"why":2,"x":0}}
+[{"circle":{"r":1.0}},[1,2],"unit",{"new":"#010203"}]
+[1,3] {"1":"#000000","2":"#090909"} "1.53"
+secrets stay here
+[-5,7,1.5,"q",true,-1,null,[97,98],-5]
+Object {"why": Number(2), "x": Number(1)}
+Temp { c: 100.0 } {"f":212.0}
+missing field `f` at line 1 column 9
+Even(4) 4
+5 is odd
+3 is odd at line 1 column 8
+7 is odd at line 1 column 8
+First("who", Rest { n: 2, list: [1] })
+missing field `n` at line 1 column 20
+invalid type: string "x", expected i32 at line 1 column 16
+invalid value: integer `300`, expected u8 at line 1 column 26
+empty at line 1 column 2
+First("a", Rest { n: 5, list: [1] })
+invalid type: string "1", expected u8 at line 1 column 11
+invalid type: string "b", expected i32 at line 1 column 8
+invalid length 0, expected a name first at line 1 column 2
+invalid type: integer `3`, expected first at line 1 column 1
+{"a": 1}
+FirstName
+Age
+Other("zip")
+invalid type: floating point `3.5`, expected field identifier at line 1 column 3
+One
+Two
+unknown variant `zip`, expected `One` or `Two` at line 1 column 5
+invalid type: null, expected variant identifier at line 1 column 4
+[Red, Unknown]
+expected value at line 1 column 1
+Num(5) 5
+data did not match any variant of untagged enum Id
+Text("a") "a"
+Pair(1, 2) [1,2]
+data did not match any variant of untagged enum Id
+Obj { id: 4 } {"id":4}
+data did not match any variant of untagged enum Id
+Nil null
+data did not match any variant of untagged enum Id
+One(3) {"t":"ONE","c":3}
+Two { first_part: 1 } {"t":"TWO","c":{"firstPart":1}}
+missing field `firstPart` at line 1 column 31
+Three {"t":"THREE"}
+missing field `c` at line 1 column 11
+unknown variant `X`, expected one of `ONE`, `TWO`, `THREE` at line 1 column 8
+missing field `t` at line 1 column 7
+Both { long_name: 1, other_one: 2 } {"long-name":1,"o":2}
+missing field `otherOne` at line 1 column 20
+Strict { a: 1 }
+unknown field `b`, expected `a` at line 1 column 10
+unknown field `b`, expected `a` at line 1 column 4
+Tagged { v: 1 } {"type":"thing","v":1}
+Tagged { v: 1 } {"type":"thing","v":1}
+Tagged { v: 1 } {"type":"thing","v":1}
+Err("invalid length 3, expected fewer elements in array")
+[1, 2]

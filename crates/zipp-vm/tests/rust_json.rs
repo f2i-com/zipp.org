@@ -369,17 +369,17 @@ vv 7!
 
 #[test]
 fn unsupported_attributes_do_not_compile() {
-    let src = r#"
-use serde::Serialize;
-#[derive(Serialize)]
-struct A {
-    #[serde(with = "hex")]
-    id: Vec<u8>,
-}
-fn main() {}
-"#;
-    match compile_source(src, SCRIPT) {
-        Ok(_) => panic!("compiled"),
-        Err(e) => assert!(format!("{e:?}").contains("serde attribute `with`"), "{e:?}"),
+    for (attr, what) in [
+        ("with = \"hex\"", "cannot find the function `hex::serialize`"),
+        ("deserialize_with = \"missing\"", "cannot find the function `missing`"),
+        ("getter = \"get\"", "serde attribute `getter`"),
+    ] {
+        let src = format!(
+            "use serde::{{Deserialize, Serialize}};\n#[derive(Serialize, Deserialize)]\nstruct A {{ #[serde({attr})] id: Vec<u8> }}\nfn main() {{}}\n"
+        );
+        match compile_source(&src, SCRIPT) {
+            Ok(_) => panic!("compiled with {attr}"),
+            Err(e) => assert!(format!("{e:?}").contains(what), "{e:?}"),
+        }
     }
 }

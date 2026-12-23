@@ -74,6 +74,9 @@ impl Infer<'_, '_> {
             };
             return Some((vec![], ret));
         }
+        if let Some(sig) = self.serde_method(t, name, args, targs) {
+            return Some(sig);
+        }
         let specific = match t {
             Ty::Int(i) => self.int_method(t, Some(*i), name),
             Ty::F32 | Ty::F64 => float_method(t, name),
@@ -960,6 +963,9 @@ impl Infer<'_, '_> {
     pub(super) fn std_assoc(&mut self, t: &Ty, name: &str, targs: &[Ty]) -> Option<Ty> {
         let f = |p: Vec<Ty>, r: Ty| Some(function(p, r));
         let me = || t.clone();
+        if let Some(t) = self.serde_assoc(t, name) {
+            return Some(t);
+        }
         match (t, name) {
             (_, "default") => return f(vec![], me()),
             (Ty::Int(_), "MAX" | "MIN") | (Ty::F32 | Ty::F64, _) if name.chars().all(|c| !c.is_lowercase()) => {

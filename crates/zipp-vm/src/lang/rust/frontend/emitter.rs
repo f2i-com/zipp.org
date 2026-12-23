@@ -10,7 +10,7 @@ use super::infer::{infer_fn, infer_value, BodyTypes, Cx};
 use super::num::Cold;
 use super::scope::{
     extract_axum_params, extract_derives, extract_result_err_type, extract_return_ok_desc,
-    has_attr, item_cfg_enabled, mangle, qualify, serde_settings,
+    has_attr, item_cfg_enabled, mangle, qualify, serde_settings, SerdeOn,
     type_base_name, type_path_str, CrateSymbols,
 };
 use super::types::{for_each_block_item, for_each_body, FnDef, Len, Shape, SelfKind, Ty, TyScope, TypeTable};
@@ -112,6 +112,7 @@ pub(super) struct Unit<'a> {
     inferred: RefCell<HashMap<usize, FnTypes>>,
     /// Object literals made in one step so far.
     pub plans: std::cell::Cell<usize>,
+    pub json: RefCell<super::serde::JsonTypes>,
 }
 
 type FnTypes = Rc<(Rc<BodyTypes>, Vec<Ty>, Ty)>;
@@ -148,6 +149,7 @@ impl<'a> Unit<'a> {
             shared: RefCell::default(),
             inferred: RefCell::default(),
             plans: std::cell::Cell::default(),
+            json: RefCell::default(),
         };
         let mut mutated = Mutated::default();
         for (fid, def) in table.fns.iter().enumerate() {
@@ -261,7 +263,10 @@ impl<'a> Unit<'a> {
         };
         let mut e = RsEmitter::new(self, &proto_name, param_count, f.is_async, scope)?;
         e.self_type = def.self_ty.as_ref().filter(|_| def.impl_id.is_some()).map(|t| self.type_name(t));
-        e.env = Rc::new(def.generics.iter().cloned().zip(env.iter().cloned()).collect());
+        e.env = Rc::new(match env {
+            [] => def.fixed.clone(),
+            _ => def.generics.iter().cloned().zip(env.iter().cloned()).collect(),
+        });
         e.types = types.clone();
         e.facts = Rc::new(Facts::of_block(body, types, self.table, self.macros, self.syms));
         e.proto.name_global = Some(slot);
@@ -325,7 +330,15 @@ impl<'a> Unit<'a> {
         let ret = init.undefined()?;
         init.emit(Instr::Return { src: ret })?;
         let init = init.finish()?;
-        let fns = self.drain()?;
+        let mut fns = self.drain()?;
+        loop {
+            self.ask_serde_fns()?;
+            let more = self.drain()?;
+            if more.is_empty() {
+                break;
+            }
+            fns.extend(more);
+        }
         let init = self.push_func(init)?;
         let mut entry = RsEmitter::new(self, "__zipp_rs_entry", 0, false, scope)?;
         for (name, slot) in self.shared.borrow().iter() {
@@ -344,6 +357,13 @@ impl<'a> Unit<'a> {
         let f = entry.alloc()?;
         entry.emit(Instr::MakeFunc { dst: f, func_id: init })?;
         let ret = entry.call_raw(f, &[])?;
+        for (tr, name, desc, slot) in &self.json.borrow().fns {
+            let mark = entry.mark();
+            let args = [entry.string(tr)?, entry.string(name)?, entry.string(desc)?, entry.alloc()?];
+            entry.emit(Instr::LoadGlobal { dst: args[3], idx: *slot })?;
+            entry.helper("regSerdeFn", &args)?;
+            entry.release(mark);
+        }
         entry.emit(Instr::Return { src: ret })?;
         entry.finish()
     }
@@ -950,7 +970,7 @@ impl<'a> RsEmitter<'a> {
         self.js_array(&pairs)
     }
 
-    fn string_list(&mut self, items: &[impl AsRef<str>]) -> R<Reg> {
+    pub(super) fn string_list(&mut self, items: &[impl AsRef<str>]) -> R<Reg> {
         let mut regs = Vec::with_capacity(items.len());
         for d in items {
             regs.push(self.string(d.as_ref())?);
@@ -989,7 +1009,7 @@ impl<'a> RsEmitter<'a> {
                 let Some(def) = user(&s.name) else { return Ok(()) };
                 let name = self.string(&def.name)?;
                 let path = self.string(&qname)?;
-                let serde = self.serde_object(&item.attrs)?;
+                let serde = self.serde_object(&item.attrs, SerdeOn::Struct)?;
                 self.serde_fields(serde, &s.fields)?;
                 if matches!(s.fields, StructFields::Unit) {
                     let yes = self.boolean(true)?;
@@ -1001,30 +1021,15 @@ impl<'a> RsEmitter<'a> {
                 let generics = self.string_list(&def.generics)?;
                 self.helper("regStruct", &[name, fields, is_tuple, derives, serde, generics, path])?;
                 self.register_error_from(&def.name, None, &s.fields)?;
-                let StructFields::Named(fs) = &s.fields else { return Ok(()) };
-                for f in fs {
-                    for (key, path) in serde_settings(&f.attrs)? {
-                        let what = match key {
-                            "default" => "default_fn",
-                            "skip_serializing_if" => "skip_fn",
-                            _ => continue,
-                        };
-                        let raw: Vec<String> = path.unwrap_or("").split("::").map(|s| s.trim().to_owned()).collect();
-                        if let Some((q, _)) = self.syms.lookup_fn_global(&module, &raw) {
-                            let fid = table.fn_by_name[&q];
-                            let args = [self.string(&qname)?, self.string(&f.name)?, self.string(what)?, self.load_fn(fid, Rc::from([]))?];
-                            self.helper("setSerdeFn", &args)?;
-                        } else if key == "default" && path.is_some() {
-                            return Err(format!("Rust: ZIPP cannot find the function `{}` of a serde attribute", raw.join("::")));
-                        }
-                    }
-                }
+                self.register_serde_fns(&qname, None, None, &item.attrs, SerdeOn::Struct)?;
+                let tys = def.variants.first().map_or(&[][..], |v| &v.fields);
+                self.field_serde_fns(&qname, None, &s.fields, tys)?;
             }
             ItemKind::Enum(e) => {
                 let Some(def) = user(&e.name) else { return Ok(()) };
                 let name = self.string(&def.name)?;
                 let path = self.string(&def.qname)?;
-                let serde = self.serde_object(&item.attrs)?;
+                let serde = self.serde_object(&item.attrs, SerdeOn::Enum)?;
                 let by_variant = self.new_js_obj()?;
                 self.set_prop(serde, "variants", by_variant)?;
                 let variants = self.new_js_obj()?;
@@ -1041,7 +1046,7 @@ impl<'a> RsEmitter<'a> {
                     }
                     let n = self.int(next)?;
                     self.set_prop(variants, &v.name, n)?;
-                    let own = self.serde_object(&v.attrs)?;
+                    let own = self.serde_object(&v.attrs, SerdeOn::Variant)?;
                     self.serde_fields(own, &v.fields)?;
                     self.set_prop(by_variant, &v.name, own)?;
                     next += 1;
@@ -1064,6 +1069,9 @@ impl<'a> RsEmitter<'a> {
                     None => self.null()?,
                 };
                 self.helper("regEnum", &[name, variants, derives, serde, types, generics, dflt, path])?;
+                for (v, d) in e.variants.iter().filter(on).zip(&def.variants) {
+                    self.field_serde_fns(&def.qname, Some(&v.name), &v.fields, &d.fields)?;
+                }
                 for v in &e.variants {
                     self.register_error_from(&def.name, Some(&v.name), &v.fields)?;
                 }
@@ -1090,6 +1098,7 @@ impl<'a> RsEmitter<'a> {
                 }
                 let func = self.load_fn(fid, Rc::from([]))?;
                 if let Some(params) = extract_axum_params(self.syms, &module, &f.params) {
+                    self.note_params(fid);
                     let mut regs = Vec::with_capacity(params.len());
                     for (kind, inner) in &params {
                         regs.push(self.string_list(&[kind, inner])?);
@@ -1181,6 +1190,7 @@ impl<'a> RsEmitter<'a> {
                             self.helper(reg, &[ty, src, func])?;
                         }
                         Some(tr) => {
+                            self.mark_serde_fn(func, tr, def.map(|d| &d.self_ty))?;
                             let tn = self.string(tr)?;
                             // Operators can be implemented once per operand type.
                             let rhs = match def.and_then(|d| d.trait_ref.as_ref()).and_then(|(_, a)| a.first()) {
@@ -1219,18 +1229,23 @@ impl<'a> RsEmitter<'a> {
 
     /// The serde settings of a type, variant or field as an object: texts, or
     /// `true` for those without one. `alias` can be given several times.
-    fn serde_object(&mut self, attrs: &[Attribute]) -> R<Reg> {
+    fn serde_object(&mut self, attrs: &[Attribute], on: SerdeOn) -> R<Reg> {
         let obj = self.new_js_obj()?;
-        let settings = serde_settings(attrs)?;
-        let aliases: Vec<&str> = settings.iter().filter(|s| s.0 == "alias").filter_map(|s| s.1).collect();
+        let settings = serde_settings(attrs, on)?;
+        let aliases: Vec<&str> = settings.iter().filter(|s| s.0 == "alias").filter_map(|s| s.1.as_deref()).collect();
         if !aliases.is_empty() {
             let list = self.string_list(&aliases)?;
             self.set_prop(obj, "alias", list)?;
         }
-        for (key, value) in settings {
+        for (key, value) in &settings {
             let v = match value {
-                _ if key == "alias" => continue,
-                Some(v) if key != "default" => self.string(v)?,
+                _ if *key == "alias" => continue,
+                Some(v) if matches!(*key, "from" | "try_from" | "into") => {
+                    let t = self.written(&super::serde::named_type(v)?);
+                    let d = self.json_type(&t);
+                    self.string(&d)?
+                }
+                Some(v) if *key != "default" => self.string(v)?,
                 _ => self.boolean(true)?,
             };
             self.set_prop(obj, key, v)?;
@@ -1244,15 +1259,15 @@ impl<'a> RsEmitter<'a> {
         match fields {
             StructFields::Named(fs) => {
                 for f in fs {
-                    if !serde_settings(&f.attrs)?.is_empty() {
-                        let own = self.serde_object(&f.attrs)?;
+                    if !serde_settings(&f.attrs, SerdeOn::Field)?.is_empty() {
+                        let own = self.serde_object(&f.attrs, SerdeOn::Field)?;
                         self.set_prop(obj, &f.name, own)?;
                     }
                 }
             }
             StructFields::Tuple(fs) => {
                 for f in fs {
-                    if let Some((name, _)) = serde_settings(&f.attrs)?.first() {
+                    if let Some((name, _)) = serde_settings(&f.attrs, SerdeOn::Field)?.first() {
                         return Err(format!("Rust: ZIPP does not support the serde attribute `{name}` on a tuple field"));
                     }
                 }
@@ -1260,6 +1275,14 @@ impl<'a> RsEmitter<'a> {
             StructFields::Unit => {}
         }
         self.set_prop(serde, "fields", obj)
+    }
+
+    fn field_serde_fns(&mut self, qname: &str, variant: Option<&str>, fields: &StructFields, tys: &[(String, Ty)]) -> R<()> {
+        let StructFields::Named(fs) = fields else { return Ok(()) };
+        for (f, (_, t)) in fs.iter().zip(tys) {
+            self.register_serde_fns(qname, variant, Some((&f.name, t)), &f.attrs, SerdeOn::Field)?;
+        }
+        Ok(())
     }
 
     /// Compute constants and statics, each after those its value uses.

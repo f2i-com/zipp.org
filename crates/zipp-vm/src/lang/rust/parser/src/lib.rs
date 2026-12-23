@@ -4,6 +4,7 @@
 
 pub mod ast;
 pub mod lexer;
+mod locals;
 pub mod mbe;
 pub mod parser;
 pub mod token;
@@ -76,7 +77,8 @@ pub fn parse(source: &str, limits: Limits) -> Result<ast::Crate, ParseError> {
 
 /// Parse a source file that can call the macros of `scope`, and add its own.
 pub fn parse_in(source: &str, limits: Limits, scope: &mut MacroScope) -> Result<ast::Crate, ParseError> {
-    let tokens = lexer::Lexer::new(source, limits.max_tokens).tokenize()?;
+    let mut tokens = lexer::Lexer::new(source, limits.max_tokens).tokenize()?;
+    locals::separate(&mut tokens);
     let mut p = parser::Parser::new(source, tokens, limits);
     p.macros = scope.clone();
     let krate = p.parse_crate()?;

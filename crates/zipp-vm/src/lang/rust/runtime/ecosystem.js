@@ -604,12 +604,18 @@
             return got.__data[0];
         }
         if (base === "String") return R.mkString(str);
-        const enShort = base && base.indexOf("::") >= 0 ? base.slice(base.lastIndexOf("::") + 2) : base;
-        if (base && (rt.enums[base] || rt.enums[enShort])) {
-            return rt.fromJsonRaw(str, typeDesc);
+        const st = rt.serdeMeta(rt.structs, base), en = st ? null : rt.serdeMeta(rt.enums, base), t = rt.parseTy(typeDesc);
+        const own = (st || en) && rt.ownSerde(st || en, "Deserialize", "deserialize", t);
+        if (own) return rt.readTextWith(own, str);
+        if (st && st.isTuple && st.fields.length === 1) {
+            return R.mkTupleStruct(st.name, [coerceQueryScalar(str, rt.tyText(rt.fieldTy(st.fields[0][1], st, t)))]);
+        }
+        if (en) {
+            try { return rt.fromJsonRaw(str, typeDesc); } catch (e) { throw e instanceof rt.JsonErr ? e.msg : e; }
         }
         return R.mkString(str);
     }
+    rt.coerceQueryScalar = coerceQueryScalar;
 
     function fromQueryMap(qmap, typeDesc) {
         const td = rt.parseTypeDesc(typeDesc || "");
@@ -633,18 +639,16 @@
                 const fname = st.fields[i][0];
                 const ftype = st.fields[i][1];
                 const fm = fMetas ? fMetas[fname] : null;
-                const qkey = (fm && fm.rename) ? fm.rename : fname;
-                if (Object.prototype.hasOwnProperty.call(rawObj, qkey)) {
-                    obj[fname] = coerceQueryScalar(rawObj[qkey], ftype);
-                } else if (Object.prototype.hasOwnProperty.call(rawObj, fname)) {
-                    obj[fname] = coerceQueryScalar(rawObj[fname], ftype);
-                } else if (rt.serdeAlias(fm, rawObj)) {
-                    obj[fname] = coerceQueryScalar(rawObj[rt.serdeAlias(fm, rawObj)], ftype);
+                const qkey = rt.serdeFieldKey(fname, fm, cMeta);
+                const has = Object.prototype.hasOwnProperty.call(rawObj, qkey) ? qkey : rt.serdeAlias(fm, rawObj);
+                const own = rt.fieldFn(fm, "de_fn", st, rt.parseTy(typeDesc));
+                if (has !== undefined && !(fm && (fm.skip || fm.skip_deserializing))) {
+                    obj[fname] = own ? rt.readTextWith(own, rawObj[has]) : coerceQueryScalar(rawObj[has], ftype);
                 } else if (fm && typeof fm.default_fn === "function") {
                     obj[fname] = fm.default_fn();
                 } else if (cMeta && cMeta.default) {
-                    obj[fname] = rt.defaultOf(st.name)[fname];
-                } else if (fm && fm.default || /^Option\b/.test(ftype)) {
+                    obj[fname] = (cMeta.default_fn ? cMeta.default_fn() : rt.defaultOf(st.name))[fname];
+                } else if (fm && (fm.default || fm.skip || fm.skip_deserializing) || /^Option\b/.test(ftype) && !own) {
                     obj[fname] = rt.defaultOf(ftype);
                 } else {
                     throw "missing field `" + qkey + "`";

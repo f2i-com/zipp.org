@@ -1,0 +1,25 @@
+Row { n: 12, f: 1.5, a: Some(Some([1, 2])), price: 1235, k: 44, name: "bob", list: [1, 2, 3] } {"n":12,"f":1.5,"a":[1,2],"price":"12.35","k":44,"name":"BOB","list":"1|2|3"}
+Row { n: 12, f: 2.0, a: None, price: 300, k: 5, name: "x", list: [9] } {"n":12,"f":2.0,"price":"3.00","k":5,"name":"X","list":"9"}
+Row { n: 12, f: 2.0, a: Some(None), price: 300, k: 5, name: "x", list: [9] } {"n":12,"f":2.0,"a":null,"price":"3.00","k":5,"name":"X","list":"9"}
+invalid digit found in string at line 1 column 9
+invalid digit found in string at line 1 column 35
+data did not match any variant of untagged enum Either at line 1 column 35
+must not be empty at line 1 column 42
+invalid digit found in string at line 1 column 57
+missing field `list` at line 1 column 44
+invalid type: integer `1`, expected a string at line 1 column 6
+Gen { v: Some(Some("s")), id: 1 } {"v":"s","id":1}
+Gen { v: Some(Some(2.0)), id: 1 } {"v":2.0,"id":1}
+Gen { v: Some(None), id: 1 } {"v":null,"id":1}
+Gen { v: Some(Some([Gen { v: None, id: 2 }, Gen { v: Some(None), id: 3 }, Gen { v: Some(Some(9)), id: 4 }])), id: 1 } {"v":[{"v":null,"id":2},{"v":null,"id":3},{"v":9,"id":4}],"id":1}
+invalid value: integer `300`, expected u8 at line 1 column 15
+Gen { v: None, id: 1 } {"v":null,"id":1}
+Conf { host: "h", port: 80, tags: ["t"] } {"host":"h","port":80,"tags":["t"]}
+Conf { host: "h", port: 1, tags: ["t"] } {"host":"h","port":1,"tags":["t"]}
+Move { steps: 7, by: 5 } {"op":"Move","steps":7,"by":5}
+Move { steps: 1, by: 0 } {"op":"Move","steps":1,"by":0}
+Say { text: "hi", to: None } {"op":"Say","msg":"HI"}
+Say { text: "hi", to: Some("b") } {"op":"Say","msg":"HI","to":"b"}
+{"x": Gen { v: Some(None), id: 1 }}
+Ok(Gen { v: Some(Some(true)), id: 3 })
+Err(Error("invalid type: integer `3`, expected a string", line: 0, column: 0))

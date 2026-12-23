@@ -18,6 +18,7 @@ fn main() {
         "core.js",
         "collections.js",
         "stdlib.js",
+        "serde.js",
         "ecosystem.js",
         "entry.js",
     ];

@@ -16,6 +16,7 @@ mod ops;
 mod options;
 mod pat;
 mod scope;
+mod serde;
 mod stdsig;
 mod typed;
 mod types;
@@ -47,6 +48,8 @@ const RUNTIME_JS: &str = concat!(
     rssrc!("runtime/collections.js"),
     "\n",
     rssrc!("runtime/stdlib.js"),
+    "\n",
+    rssrc!("runtime/serde.js"),
     "\n",
     rssrc!("runtime/ecosystem.js"),
     "\n",

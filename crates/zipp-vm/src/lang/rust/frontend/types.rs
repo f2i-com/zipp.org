@@ -382,6 +382,8 @@ pub(super) struct FnDef<'a> {
     pub generics: Vec<Rc<str>>,
     pub outer_generics: usize,
     pub bounds: Vec<Bound>,
+    /// Parameters that can only be one type, by a bound of serde.
+    pub fixed: Vec<(Rc<str>, Ty)>,
     pub self_ty: Option<Ty>,
     pub self_kind: SelfKind,
     pub params: Vec<Ty>,
@@ -461,6 +463,9 @@ pub(super) struct TypeTable<'a> {
     pub track_guards: bool,
     /// Some type in the crate implements `DerefMut`.
     pub deref_mut: bool,
+    /// Some generic type in the crate has its own `Deserialize`, `Serialize`
+    /// or `Visitor`.
+    pub serde_generic: bool,
     /// A macro call in place of an item that no macro of the crate fits.
     pub unknown_macro: Option<String>,
     depth: RefCell<usize>,
@@ -514,6 +519,10 @@ impl<'a> TypeTable<'a> {
             }
         }
         t.define("", items, syms, is_test, true);
+        for i in 0..t.fns.len() {
+            t.fns[i].fixed = super::serde::fixed_types(&t.fns[i], &t);
+        }
+        t.serde_generic = super::serde::any_generic(&t);
         t.link(items, &Rc::default());
         t.track_guards = super::drops::reads_borrows(items);
         t.track_drops = t.track_guards || t.users.iter().any(|u| u.drop) || super::drops::reads_counts(items);
@@ -909,6 +918,7 @@ impl<'a> TypeTable<'a> {
             generics: scope.generics,
             outer_generics,
             bounds,
+            fixed: Vec::new(),
             self_ty: scope.self_ty,
             self_kind,
             params,
@@ -957,9 +967,23 @@ impl<'a> TypeTable<'a> {
 
     fn lower_bound(&self, subject: Ty, p: &Path, scope: &TyScope, syms: &CrateSymbols) -> Bound {
         let last = p.segments.last();
+        let raw = || -> Vec<String> {
+            let mut raw: Vec<String> = p.segments.iter().map(|s| s.ident.clone()).collect();
+            if let Some(target) = scope.uses.get(&raw[0]) {
+                raw.splice(..1, target.iter().cloned());
+            }
+            syms.resolve_path(&scope.module, &raw)
+        };
+        let of_serde = |r: &[String]| matches!(r, [.., m, n] if n == "Error" && (m == "de" || m == "ser"));
+        let trait_name = match last.map(|s| s.ident.as_str()) {
+            // Another trait than `std::error::Error`, often imported by a
+            // name of its own.
+            Some(n) if n.ends_with("Error") && of_serde(&raw()) => "de::Error",
+            _ => p.last_ident(),
+        };
         Bound {
             subject,
-            trait_name: p.last_ident().into(),
+            trait_name: trait_name.into(),
             args: last.map_or(Vec::new(), |s| {
                 s.type_args.iter().map(|t| self.lower(t, scope, syms)).collect()
             }),
@@ -1064,6 +1088,9 @@ impl<'a> TypeTable<'a> {
                 return (**item).clone();
             }
         }
+        if let Some(t) = super::serde::assoc_type(&t, name) {
+            return t;
+        }
         if !t.is_open() || matches!(t, Ty::User(..)) {
             for &id in self.impls_of.get(&head(&t)).into_iter().flatten() {
                 let imp = &self.impls[id];
@@ -1153,6 +1180,9 @@ impl<'a> TypeTable<'a> {
         let parent = resolved.len().checked_sub(2).map_or("", |i| resolved[i].as_str());
         if let Some(i) = IntTy::parse(name) {
             return Ty::Int(i);
+        }
+        if let Some(t) = super::serde::known_type(parent, name) {
+            return t;
         }
         let mut a = args(self);
         match (parent, name) {

@@ -177,11 +177,23 @@ fn classify_axum_param(syms: &CrateSymbols, mod_prefix: &str, ty: &Type) -> (Str
     }
 }
 
+/// What a `#[serde(..)]` attribute is on.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SerdeOn {
+    Struct,
+    Enum,
+    Variant,
+    Field,
+}
+
 /// The settings in the `#[serde(..)]` attributes of a type, variant or field:
-/// names with the text they are set to. One that ZIPP does not follow is an
-/// error, since the JSON would silently be another one.
-pub(super) fn serde_settings(attrs: &[Attribute]) -> Result<Vec<(&str, Option<&str>)>, String> {
+/// names with the text they are set to. Those that can differ for reading and
+/// writing end in `_de` and `_ser`. One that ZIPP does not follow is an error,
+/// since the JSON would silently be another one.
+pub(super) fn serde_settings(attrs: &[Attribute], on: SerdeOn) -> Result<Vec<(&'static str, Option<String>)>, String> {
     use zipp_rsparse::token::TokenKind as T;
+    use SerdeOn::*;
+    let of_type = matches!(on, Struct | Enum);
     let mut out = Vec::new();
     for a in attrs.iter().filter(|a| a.path.last().is_some_and(|s| s == "serde")) {
         let AttrArgs::Delimited(toks) = &a.args else { continue };
@@ -191,34 +203,79 @@ pub(super) fn serde_settings(attrs: &[Attribute]) -> Result<Vec<(&str, Option<&s
                 i += 1;
                 continue;
             };
-            let next = |n: usize| toks.get(i + n).map(|t| &t.kind);
-            let value = match (next(1), next(2)) {
-                (Some(T::Eq), Some(T::Str(v))) => Some(v.as_str()),
-                _ => None,
-            };
-            match (name.as_str(), value) {
-                ("rename" | "alias" | "rename_all" | "tag" | "content" | "skip_serializing_if" | "default", Some(_))
-                | (
-                    "skip" | "skip_serializing" | "skip_deserializing" | "flatten" | "default" | "untagged"
-                    | "transparent" | "deny_unknown_fields",
-                    None,
-                ) => out.push((name.as_str(), value)),
-                // These only guide what the derive generates.
-                ("bound" | "borrow" | "expecting", _) => {}
-                _ => return Err(format!("Rust: ZIPP does not support the serde attribute `{name}`")),
-            }
-            // Go on after the next comma that is not inside parentheses.
+            // Up to the next comma that is not inside parentheses.
             let mut depth = 0;
-            while let Some(t) = toks.get(i) {
+            let len = toks[i..].iter().position(|t| {
                 match t.kind {
                     T::LParen => depth += 1,
                     T::RParen => depth -= 1,
-                    T::Comma if depth == 0 => break,
                     _ => {}
                 }
-                i += 1;
+                depth == 0 && matches!(t.kind, T::Comma)
+            });
+            let own = &toks[i + 1..len.map_or(toks.len(), |n| i + n)];
+            i += own.len() + 2;
+            let value = match own {
+                [eq, v] if matches!(eq.kind, T::Eq) => match &v.kind {
+                    T::Str(v) => Some(v.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            // `rename(serialize = "..", deserialize = "..")`
+            let part = |which: &str| {
+                own.windows(3).find_map(|w| match (&w[0].kind, &w[1].kind, &w[2].kind) {
+                    (T::Ident(n), T::Eq, T::Str(v)) if n == which => Some(v.clone()),
+                    _ => None,
+                })
+            };
+            let two = (name.as_str(), &value, part("serialize"), part("deserialize"));
+            let both = match two.0 {
+                "rename" => Some(["rename_ser", "rename_de"]),
+                "rename_all" if on != Field => Some(["rename_all_ser", "rename_all_de"]),
+                "rename_all_fields" if on == Enum => Some(["rename_all_fields_ser", "rename_all_fields_de"]),
+                _ => None,
+            };
+            let before = out.len();
+            if let Some([ser, de]) = both {
+                out.extend(value.clone().or(two.2).map(|v| (ser, Some(v))));
+                out.extend(value.clone().or(two.3).map(|v| (de, Some(v))));
             }
-            i += 1;
+            let known: Option<&'static str> = match (name.as_str(), value.is_some()) {
+                _ if both.is_some() => None,
+                ("alias", true) if !of_type => Some("alias"),
+                ("tag", true) if of_type => Some("tag"),
+                ("content", true) if on == Enum => Some("content"),
+                ("from", true) if of_type => Some("from"),
+                ("try_from", true) if of_type => Some("try_from"),
+                ("into", true) if of_type => Some("into"),
+                ("default", _) if matches!(on, Struct | Field) => Some("default"),
+                ("untagged", false) if matches!(on, Enum | Variant) => Some("untagged"),
+                ("transparent", false) if on == Struct => Some("transparent"),
+                ("field_identifier", false) if on == Enum => Some("field_identifier"),
+                ("variant_identifier", false) if on == Enum => Some("variant_identifier"),
+                ("deny_unknown_fields", false) if of_type => Some("deny_unknown_fields"),
+                ("skip", false) if !of_type => Some("skip"),
+                ("skip_serializing", false) if !of_type => Some("skip_serializing"),
+                ("skip_deserializing", false) if !of_type => Some("skip_deserializing"),
+                ("other", false) if on == Variant => Some("other"),
+                ("flatten", false) if on == Field => Some("flatten"),
+                ("skip_serializing_if", true) if on == Field => Some("skip_serializing_if"),
+                ("serialize_with", true) if on == Field => Some("serialize_with"),
+                ("deserialize_with", true) if on == Field => Some("deserialize_with"),
+                _ => None,
+            };
+            if let ("with", Some(module), Field) = (name.as_str(), &value, on) {
+                out.push(("serialize_with", Some(format!("{module}::serialize"))));
+                out.push(("deserialize_with", Some(format!("{module}::deserialize"))));
+            }
+            // These only guide what the derive generates.
+            let ignored = matches!(name.as_str(), "bound" | "borrow" | "expecting" | "crate");
+            match known {
+                Some(k) => out.push((k, value)),
+                None if out.len() > before || ignored => {}
+                None => return Err(format!("Rust: ZIPP does not support the serde attribute `{name}` here")),
+            }
         }
     }
     Ok(out)
