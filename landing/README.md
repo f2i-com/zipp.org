@@ -36,7 +36,7 @@ into the stock playground, as described in the main README.
 and selected examples into `public/` before dev/build. The paired engine files
 under `public/playground-runtime/` are committed and SHA-256 checked against their
 manifest, so a clean checkout can build without Rust or downloading WASM.
-Use the [published release files](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.52)
+Use the [published release files](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.53)
 and verify each download with `SHA256SUMS`. Extract the embed kit ZIP in
 the same directory. Set `zippEngineRelease` in `package.json` and
 `EMBED_RELEASE` in `src/embed-data.mjs` to the same version. Run these
@@ -79,17 +79,14 @@ project is maintained separately at https://github.com/f2i-com/neuralautomata.co
 
 ### BrewDesk
 
-The v0.0.52 PHP module cannot parse FastRoute’s extended, recursive
-placeholder pattern. All routes in the BrewDesk demo are literal paths.
-Inside `public/container-demo/bundles/brewdesk.softn`, FastRoute’s
-`server/vendor/nikic/fast-route/src/RouteParser/Std.php` returns
-`[[$route]]` directly for paths without braces or square brackets.
-This keeps the published PHP module and its sandbox limits unchanged.
+`public/container-demo/bundles/brewdesk.softn` is the marketplace bundle,
+unchanged. The PHP module in v0.0.52 could not parse the extended, recursive
+placeholder pattern of FastRoute, so that release's site carried a bundle with
+a patched `RouteParser/Std.php`. The PHP module in v0.0.53 runs the original.
 
-When updating PHP, try the original marketplace bundle with
-`node --test tests/brewdesk.test.mjs` from `landing/`. The test starts
-a fresh session, sets up a café, orders two coffees and checks the
-barista queue. A running worker alone does not verify routing.
+When updating PHP, run `node --test tests/brewdesk.test.mjs` from `landing/`.
+The test starts a fresh session, sets up a café, orders two coffees and checks
+the barista queue. A running worker alone does not verify routing.
 
 ## Sandbox playground
 
@@ -97,7 +94,7 @@ barista queue. A running worker alone does not verify routing.
 `/playground/`) edits JavaScript and runs it in a sandbox made by the embed kit's
 loader, `zipp.mjs`, with a switch for each permission (storage, files, network,
 host functions) and each limit (steps, time), and shows the output and any
-refusal or timeout. The checked-in sandbox uses the v0.0.52 single-file
+refusal or timeout. The checked-in sandbox uses the v0.0.53 single-file
 JavaScript engine. To refresh it, point the sync script at the release files.
 
 ```sh
@@ -216,8 +213,8 @@ cannot fetch live repository facts. Normal builds work without network access.
 
 ## Evidence and engine provenance
 
-The [Windows comparisons](../bench/homepage/README.md) use v0.0.52 by default.
-Choose v0.0.51 to compare the previous published CLI and matching plugins on
+The [Windows comparisons](../bench/homepage/README.md) use v0.0.53 by default.
+Choose v0.0.52 to compare the previous published CLI and matching plugins on
 the same inputs. The URL saves the suite, release, measurement, reference and
 workload. For example, `/?bench=python&build=release&measure=wall#benchmarks`
 opens the whole-process Python chart. PHP and Python also show timed work
@@ -225,7 +222,7 @@ and the startup cost of printing a single line in a fresh process.
 
 JavaScript measures full process time. The [Rust chart](../bench/rust/README.md)
 compares both releases with optimized `rustc` executables and shows native
-build time separately. The [Web apps chart](../bench/comparison/0.0.52.md)
+build time separately. The [Web apps chart](../bench/comparison/0.0.53.md)
 shows first calls, warm calls and whole processes for LinkeDOM, Defuddle
 and WebforAI against Node.js. Each chart links to its raw capture.
 
@@ -235,8 +232,8 @@ without modifying it. See [the benchmark guide](../bench/README.md) for the
 underlying evidence and reproduction steps.
 
 The JavaScript editor at the top of the page and the story scratchpad share
-the same Worker implementation. The browser engine is v0.0.52, 4,327,501 raw bytes, SHA-256
-`7c081c4912bc58441b4aa32237310497fe0985713c2ed3c99e7981b61bfdab27`.
+the same Worker implementation. The browser engine is v0.0.53, 4,327,998 raw bytes, SHA-256
+`e36447452f76ad54ebf4d6082e2fc309cd2063415ecc39e4a914ad0552c43b2f`.
 Its file pair is fingerprinted together in Vite configuration to avoid loading
 mismatched glue and WASM files. Each run uses a disposable Worker, a 6-second
 host deadline, and the module's instruction and heap limits.

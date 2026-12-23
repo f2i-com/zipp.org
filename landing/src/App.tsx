@@ -652,7 +652,7 @@ function App() {
             ))}
           </svg>
           <div className="hero-copy">
-            <a className="version-link" href="/releases/"><span>v{EMBED_RELEASE}</span> Linux ARM64 JIT and Lua 5.4 <ArrowIcon /></a>
+            <a className="version-link" href="/releases/"><span>v{EMBED_RELEASE}</span> Array fix and faster generators <ArrowIcon /></a>
             <h1>Six languages.<br /><em>One runtime.</em></h1>
             <p className="hero-intro">
               Run JavaScript, TypeScript, Python, PHP, Rust and Lua on a single virtual machine.

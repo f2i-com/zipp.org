@@ -29,7 +29,7 @@ functions that use `process` run in the JIT again. Generators and async function
 now compile to machine code, and class methods, accessors and `super` calls are
 inlined.
 
-[Release notes](docs/releases/0.0.53.md) · [v0.0.52 benchmarks](bench/comparison/0.0.52.md) · [Run examples in your browser](https://www.zipp.org/playground/)
+[Release notes](docs/releases/0.0.53.md) · [v0.0.53 benchmarks](bench/comparison/0.0.53.md) · [Run examples in your browser](https://www.zipp.org/playground/)
 
 **ZIPP compiles all six languages to the same register bytecode and runs it
 on one virtual machine written in Rust.** Run the native CLI on Windows or
@@ -277,60 +277,59 @@ detail.
 
 ## Performance
 
-On a shared Windows 11 desktop, ZIPP v0.0.52 finished **13 of 13 JavaScript
+On a shared Windows 11 desktop, ZIPP v0.0.53 finished **13 of 13 JavaScript
 scripts** sooner than Node.js 24.19.0. Across the ten main scripts it ran at
-**1.45× the speed of Node.js**. Adding three diagnostics brought the
-13-script result to 1.97×. Against v0.0.51, time across all 13 changed
-by +0.10%. Small differences can vary between runs.
+**1.49× the speed of Node.js**. Adding three diagnostics brought the
+13-script result to 2.00×. Against v0.0.52, time across all 13 changed
+by −2.31%. Small differences can vary between runs.
 
-[Interactive charts](https://www.zipp.org/#benchmarks) · [23 December measurements](bench/comparison/0.0.52.md) · [Slower cases](bench/comparison/0.0.52.md#slower-cases)
+[Interactive charts](https://www.zipp.org/#benchmarks) · [24 December measurements](bench/comparison/0.0.53.md) · [Slower cases](bench/comparison/0.0.53.md#slower-cases)
 
 ### Web applications
 
-| Warm call (ms) | v0.0.51 | v0.0.52 | Node.js 24.19.0 | vs v0.0.51 | vs Node.js |
+| Warm call (ms) | v0.0.52 | v0.0.53 | Node.js 24.19.0 | vs v0.0.52 | vs Node.js |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| LinkeDOM | 0.968 | 1.089 | 1.228 | +12.56% | −11.33% |
-| Defuddle | 24.957 | 23.068 | 20.607 | −7.57% | +11.94% |
-| WebforAI | 19.663 | 17.837 | 20.374 | −9.29% | −12.45% |
+| LinkeDOM | 1.015 | 0.933 | 0.988 | −8.02% | −5.56% |
+| Defuddle | 23.517 | 24.003 | 22.264 | +2.07% | +7.81% |
+| WebforAI | 21.016 | 20.194 | 24.022 | −3.91% | −15.93% |
 
 Lower is faster. Each engine ran each application in six fresh processes.
 We took the median of 100 warm calls in each process, then the median of
-those six results. The [full table](bench/comparison/0.0.52.md#web-applications)
+those six results. The [full table](bench/comparison/0.0.53.md#web-applications)
 also shows first calls and whole processes.
 
-On **Linux ARM64**, warm calls ran **2.4× to 5.4×** as fast with the new
-JavaScript JIT enabled. The first call took longer for LinkeDOM and
-WebforAI. See the [release measurements](docs/releases/0.0.52.md#performance)
+On **Linux ARM64**, first calls took **17% to 27% less time** than in v0.0.52
+and warm calls 3% to 23% less. See the [release measurements](docs/releases/0.0.53.md#performance)
 for the ARM64 run and separate Windows lower-quartile measurements.
 
 ### Runtime comparisons
 
-| Suite | Scripts | Work vs v0.0.51 | Launch to exit vs v0.0.51 | Reference | Launch to exit vs reference |
+| Suite | Scripts | Work vs v0.0.52 | Launch to exit vs v0.0.52 | Reference | Launch to exit vs reference |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| JavaScript · main | 10 | — | +0.48% | Node.js | −31.16% |
-| JavaScript · all | 13 | — | +0.10% | Node.js | −49.37% |
-| PHP | 4 | −1.87% | −2.81% | PHP 8.4.15 | −67.58% |
-| Python | 36 | +1.34% | −33.13% | CPython 3.13.14 | −36.36% |
-| Rust | 8 | −16.86% | +6.66% | Native Rust | +233.28% |
+| JavaScript · main | 10 | — | −1.50% | Node.js | −32.98% |
+| JavaScript · all | 13 | — | −2.31% | Node.js | −50.02% |
+| PHP | 4 | −13.79% | −6.19% | PHP 8.4.15 | −68.25% |
+| Python | 36 | +1.07% | −0.21% | CPython 3.13.14 | −38.18% |
+| Rust | 8 | +1.47% | +0.55% | Native Rust | +259.34% |
 
-Percentages show the change in elapsed time for v0.0.52. Negative means
+Percentages show the change in elapsed time for v0.0.53. Negative means
 less time. Each script contributes equally to the geometric mean of the
 median time ratios. Work time covers the timed function. Launch to exit
 includes startup and output. Native Rust compilation is measured separately.
 
-[JavaScript runtimes](bench/comparison/0.0.52.md#javascript-runtimes) · [Python, PHP and Rust](bench/comparison/0.0.52.md#python-php-and-rust) · [Startup](bench/comparison/0.0.52.md#startup)
+[JavaScript runtimes](bench/comparison/0.0.53.md#javascript-runtimes) · [Python, PHP and Rust](bench/comparison/0.0.53.md#python-php-and-rust) · [Startup](bench/comparison/0.0.53.md#startup)
 
 ### WebAssembly downloads
 
-The full JavaScript engine grew by 7,066 bytes after Brotli compression.
-Lite grew by 45,359 bytes. Both figures include the bindings.
+The full JavaScript engine grew by 603 bytes after Brotli compression.
+Lite grew by 627 bytes. Both figures include the bindings.
 
-| Module | v0.0.51 raw | v0.0.52 raw | v0.0.51 Brotli | v0.0.52 Brotli | Brotli change |
+| Module | v0.0.52 raw | v0.0.53 raw | v0.0.52 Brotli | v0.0.53 Brotli | Brotli change |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| JavaScript Full | 4,323,418 | 4,349,183 | 1,250,631 | 1,257,697 | +0.56% |
-| JavaScript Lite | 2,598,961 | 2,759,141 | 791,799 | 837,158 | +5.73% |
+| JavaScript Full | 4,349,183 | 4,349,680 | 1,257,697 | 1,258,300 | +0.05% |
+| JavaScript Lite | 2,759,141 | 2,760,350 | 837,158 | 837,785 | +0.07% |
 
-[All eight downloads in bytes](bench/comparison/0.0.52.md#webassembly-downloads) · [v0.0.51 benchmarks and memory checks](bench/comparison/0.0.51.md)
+[All eight downloads in bytes](bench/comparison/0.0.53.md#webassembly-downloads) · [v0.0.51 benchmarks and memory checks](bench/comparison/0.0.51.md)
 
 ## How it is built
 

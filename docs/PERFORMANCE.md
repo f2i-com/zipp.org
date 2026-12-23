@@ -1,11 +1,21 @@
 # Performance
 
+## ZIPP v0.0.53 · 24 December 2026
+
+The [Windows comparison](../bench/comparison/0.0.53.md) measures the published
+v0.0.53 and v0.0.52 downloads alongside Node.js, Bun, Deno, Bellard QuickJS,
+PHP, CPython and native Rust. The [charts](https://www.zipp.org/#benchmarks)
+let you switch between releases and download the raw observations.
+
+The [release measurements](releases/0.0.53.md#performance) use a different
+sampling method. On Linux ARM64, first calls of three web apps took 17% to 27%
+less time than in v0.0.52. On Windows the same apps ran within 2% of v0.0.52.
+
 ## ZIPP v0.0.52 · 23 December 2026
 
 The [Windows comparison](../bench/comparison/0.0.52.md) measures the published
 v0.0.52 and v0.0.51 downloads alongside Node.js, Bun, Deno, Bellard QuickJS,
-PHP, CPython and native Rust. The [charts](https://www.zipp.org/#benchmarks)
-let you switch between releases and download the raw observations.
+PHP, CPython and native Rust.
 
 The [release measurements](releases/0.0.52.md#performance) use a different
 sampling method. They include Linux ARM64, where the new JavaScript JIT

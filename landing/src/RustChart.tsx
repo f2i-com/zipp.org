@@ -1,6 +1,6 @@
 import data from './benchmark-data.json'
 import type { ChartSettings } from './RuntimeChart'
-import capture from '../../bench/rust/0.0.52-windows.json?url&no-inline'
+import capture from '../../bench/rust/0.0.53-windows.json?url&no-inline'
 
 const rust = data.latest.rust
 const ms = (time: number) => time.toFixed(time < 1 ? 3 : 2)
@@ -87,7 +87,7 @@ export function RustChart({ build, params, changeSetting }: ChartSettings) {
       </div>
       <div className="runtime-source">
         <span>Windows 11 x64 · Ryzen 9 9950X3D · {rust.reps} runs per engine and program · Outputs matched</span>
-        <a href="/benchmarks/#rust-52">Method and results ↗</a>
+        <a href="/benchmarks/#rust-53">Method and results ↗</a>
         <a href={capture} download={`zipp-${data.latest.version}-rust.json`}>Raw timings ↓</a>
       </div>
     </div>
