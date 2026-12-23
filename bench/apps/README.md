@@ -24,6 +24,10 @@ LinkeDOM 0.18.15. The [108 observations](../comparison/0.0.51-apps.json)
 cover 12 fresh processes per app and engine, each with one first call
 and 100 warm calls.
 
+Since 23 December 2026 the lockfile overrides `domutils` to 4.1.2, which
+fixes six security advisories. LinkeDOM's selectors use that package, so
+these results and newer ones ran slightly different code.
+
 ### Earlier results
 
 The v0.0.50 comparison used WebforAI 5.1.0. Version 5.3.0 removes the
