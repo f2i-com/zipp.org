@@ -1324,6 +1324,21 @@ pub fn jit_on() -> bool {
 pub fn stats_on() -> bool { static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&L, "ZIPP_A64_STATS") }
 /// `ZIPP_A64_LOG=1`: one line per body, and on Linux a register dump on a fault.
 fn log_on() -> bool { static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&L, "ZIPP_A64_LOG") }
+/// `ZIPP_A64_CODE=file` appends every published body: its address, the x86-64 bytes, the A64
+/// words and which instruction became which word, to lay a profile's samples over.
+#[cold]
+fn dump_code(at: usize, x86: &[u8], words: &[u32], map: &[(u32, u32)]) {
+    use std::io::Write;
+    let Some(p) = std::env::var_os("ZIPP_A64_CODE") else { return };
+    let mut b = Vec::with_capacity(32 + x86.len() + words.len() * 4 + map.len() * 8);
+    b.extend_from_slice(&(at as u64).to_le_bytes());
+    for n in [x86.len(), words.len(), map.len()] { b.extend_from_slice(&(n as u32).to_le_bytes()); }
+    b.extend_from_slice(x86);
+    for w in words { b.extend_from_slice(&w.to_le_bytes()); }
+    for (o, w) in map { b.extend_from_slice(&o.to_le_bytes()); b.extend_from_slice(&w.to_le_bytes()); }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = f.write_all(&b); }
+}
+fn code_on() -> bool { static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&L, "ZIPP_A64_CODE") }
 fn dump_on() -> bool { static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&L, "ZIPP_A64_DUMP") }
 /// `ZIPP_A64_CHECK=1` (tests): every indirect call and jump is checked against its mark, before
 /// it is made, and the emulated stack pointer around every call between bodies.
@@ -1362,10 +1377,12 @@ pub fn lower_body<R>(x86: &[u8], publish: impl FnOnce(&mut Vec<u32>, Vec<(u32, u
             let map = s.entries();
             let t1 = timed.then(std::time::Instant::now);
             let words = s.o.len();
+            let kept = code_on().then(|| s.o.clone());
             let r = publish(&mut s.o, map);
             if let (Some(t0), Some(t1)) = (t0, t1) { count(5, (t1 - t0).as_nanos() as u64); count(6, t1.elapsed().as_nanos() as u64); }
             count(0, 1); count(2, n as u64); count(3, x86.len() as u64); count(4, words as u64);
             r.map(|(r, at)| {
+                if let Some(w) = &kept { dump_code(at, x86, w, &s.full_map()); }
                 if check_on() || log_on() { register(at, words * 4); }
                 if log_on() { eprintln!("[a64] ok {} insns {} bytes -> {words} insns at {at:#x}", n, x86.len()); }
                 r
