@@ -2884,6 +2884,17 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 return SELF_CALL_DEOPT;
             }
         }
+        if op == 8 {
+            // An element of a plain Array, or a plain object's own property.
+            if let Some(&Instr::DeleteIndex { obj, key, .. }) = self.func(func_id as usize).code.get(ip) {
+                let (obj, key) = (self.get(base, obj), self.get(base, key));
+                let vm = self as *mut Self as *mut core::ffi::c_void;
+                let r = crate::vm::helpers_misc::jit_delete_index(vm, obj.bits(), key.bits());
+                if r != SELF_CALL_DEOPT {
+                    return r;
+                }
+            }
+        }
         // The window's Values are roots: the safe point may precede the reads.
         self.maybe_gc();
         self.jit.hot.call_depth += 1;

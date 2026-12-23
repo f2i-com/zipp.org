@@ -6788,6 +6788,10 @@ pub(crate) mod native;
 mod object_literal_jit;
 #[cfg(all(feature = "meter-only", not(feature = "jit")))]
 mod object_loop;
+#[cfg(jit_native)]
+mod opt_osr;
+#[cfg(jit_native)]
+pub(crate) use opt_osr::jit_osr_poll;
 mod proxy_regexp;
 mod segmenter;
 mod special_casing;

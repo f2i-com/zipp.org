@@ -14511,6 +14511,21 @@ pub(crate) struct LoopPoll {
     _pad: [bool; 2],
 }
 
+/// What a memory region's back-edges count down before they look at whether
+/// their loop should run as a body of its own (`Vm::osr_poll`): the region's
+/// own, and those of the loops inside it.
+#[repr(C)]
+#[derive(Default)]
+#[cfg_attr(not(jit_native), allow(dead_code))]
+pub(crate) struct OsrPoll {
+    pub(crate) outer: i32,
+    pub(crate) inner: i32,
+    /// Looks at the inner loops since the region's own came round.
+    pub(crate) looks: u32,
+    /// The region that has just returned left for its loop's body.
+    pub(crate) left: bool,
+}
+
 /// Bit positions inside [`HeapHot::jit_slow_flags`], packing the 8 rare JIT
 /// slow-path guards into a single byte in the hot mirror cache line.
 pub(crate) const JIT_SLOW_GC_REQUESTED: u8 = 1 << 0;
@@ -14987,6 +15002,8 @@ pub struct Heap {
     /// `alloc` sets this once the live count passes `gc_threshold`; the interpreter
     /// dispatch loop polls it at a safe point and runs a collection.
     pub(crate) loop_poll: LoopPoll,
+    #[cfg_attr(not(jit_native), allow(dead_code))]
+    pub(crate) osr_poll: OsrPoll,
     /// The embedder's resident-byte ceiling, mirrored from the recorder's
     /// `heap_limit` by [`Heap::set_resident_ceiling`] so the slot table can
     /// refuse to DOUBLE past it. `usize::MAX` (the native default) leaves
@@ -15900,6 +15917,7 @@ impl Heap {
             free: Vec::new(),
             live,
             loop_poll: LoopPoll::default(),
+            osr_poll: OsrPoll::default(),
             resident_ceiling: usize::MAX,
             string_limit: crate::vm::MAX_STRING_BYTES,
             non_heap_resident: Cell::new(0),

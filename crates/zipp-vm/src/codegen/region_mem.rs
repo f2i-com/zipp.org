@@ -600,6 +600,14 @@ pub(crate) fn compile_region_mem(
         }
     }
 
+    // Its long loops may move to bodies Tier O makes for them.
+    let osr_polls = meter.is_none()
+        && !py
+        && scalar_matchall.is_none()
+        && scalar_exec.is_none()
+        && crate::codegen::opt_loop_ok(proto, heap.func_id);
+    let mut osr_cold: Vec<(u32, dynasmrt::DynamicLabel, dynasmrt::DynamicLabel)> = Vec::new();
+
     // One label per in-region ip (offset by `start`). Out-of-region jump targets
     // resolve to lazily-created exit stubs.
     let in_region: Vec<_> = (s..=e).map(|_| ops.new_dynamic_label()).collect();
@@ -2097,6 +2105,22 @@ pub(crate) fn compile_region_mem(
             }
             Instr::Jump { target } => {
                 let t = region_target(target, start, end, &in_region, &mut exit_stubs, &mut ops);
+                if osr_polls && (target as usize) <= ip && target >= start {
+                    // Whether the loop is to run as a body of its own.
+                    let poll = ops.new_dynamic_label();
+                    let on = ops.new_dynamic_label();
+                    let count = if target == start {
+                        crate::vm::host_api::JIT_OSR_POLL_OUTER_OFFSET
+                    } else {
+                        crate::vm::host_api::JIT_OSR_POLL_INNER_OFFSET
+                    };
+                    dynasm!(ops
+                        ; sub DWORD [rdi + count as i32], 1
+                        ; js => poll
+                        ; => on
+                    );
+                    osr_cold.push((target, poll, on));
+                }
                 // A back-edge is the interpreter's GC safe point; here it is
                 // one when a collection is requested (`jit_loop_gc_poll`).
                 // The pins are re-derived after it as after any helper that
@@ -6107,6 +6131,23 @@ pub(crate) fn compile_region_mem(
         dynasm!(ops
             ; => entry_len_bail
             ; mov DWORD [rsi], start as i32
+            ; jmp => epilogue
+        );
+    }
+
+    // The looks whose count ran out: leave at the loop's head, or go on.
+    for (at, poll, on) in osr_cold {
+        dynasm!(ops
+            ; => poll
+            ; mov rcx, rdi
+            ; mov edx, heap.func_id as i32
+            ; mov r8d, start as i32
+            ; mov r9d, at as i32
+            ; mov rax, QWORD crate::vm::jit_osr_poll as *const () as i64
+            ; call rax
+            ; test eax, eax
+            ; jz => on
+            ; mov DWORD [rsi], at as i32
             ; jmp => epilogue
         );
     }

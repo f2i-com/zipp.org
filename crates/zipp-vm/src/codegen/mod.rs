@@ -5379,6 +5379,13 @@ pub struct Jit {
     opt_counters: FxHashMap<u32, Box<u32>>,
     opt_ready: FxHashSet<u32>,
     opt_osr_runs: FxHashMap<u32, u8>,
+    /// The loops asked of Tier O by themselves, by function and head, the
+    /// one each body made for a loop belongs to, how many are being made, and
+    /// the function a loop of which is being planned (`opt::osr`).
+    osr_loops: FxHashMap<(u32, u32), opt::OsrLoop>,
+    osr_gens: FxHashMap<u32, (u32, u32)>,
+    osr_pending: u32,
+    osr_planning: Option<u32>,
     /// Tier C bodies out of use until their function's next entry, the
     /// functions whose Tier O body the helper thread is making, and that
     /// thread (`Jit::opt_hand_over`).
@@ -6633,6 +6640,48 @@ impl Jit {
         }
     }
 
+    /// Make Tier O's body for the loop `entry` of `func_id` (`opt::osr`).
+    pub(crate) fn compile_loop(
+        &mut self,
+        func_id: u32,
+        proto: &FuncProto,
+        entry: OsrEntry,
+        heap_helpers: HeapHelperAddrs,
+        plans: Box<CompilePlans>,
+        route_epoch: u32,
+    ) {
+        let head = entry.head;
+        let body_gen = self.opt_next_gen();
+        let n_sites = proto.code.iter().filter(|i| matches!(i, Instr::GetProp { .. } | Instr::SetProp { .. })).count();
+        let ic_base = (n_sites > 0 && opt::opt_ic_enabled()).then(|| {
+            let base = self.reserve_ic_sites(n_sites);
+            self.register_ic_sites(base, func_id, OPT_IC_ENTRY, &proto.code, 0);
+            base
+        });
+        let heap = heap_helpers.to_heap_helpers(func_id, ic_base.unwrap_or(0));
+        let gen_lane = heap_helpers.inline_store_lane_ok;
+        let Some(shared_stubs) = proto_mem::SharedStubs::ensure(&mut self.shared_stubs[gen_lane as usize], &heap) else {
+            self.osr_off(func_id, head);
+            return;
+        };
+        let env = opt::Env {
+            proto,
+            osr: Some(entry),
+            func_id,
+            math: heap_helpers.math_imul_guard,
+            gen_lane,
+            body_gen,
+            ic_base,
+            generic: self.osr_generic(func_id, head),
+            heap,
+            arith_fb: self.arith_feedback(func_id).map(<[u8]>::to_vec),
+            shared_stubs,
+            route_epoch,
+            opt_non_d3: self.opt_non_d3.clone(),
+        };
+        self.osr_compile(func_id, head, env, plans);
+    }
+
     /// B199 retry: park every compiled artifact of `fid` (regions + whole
     /// fn) and reset its counters so hotness re-triggers — the yield/deopt
     /// retire discipline, NO blacklists.
@@ -6656,6 +6705,7 @@ impl Jit {
             }
             self.clear_region_count(key.0, key.1);
         }
+        self.osr_cross_retry(fid);
         // One being made is planned again, as it would be once installed.
         #[cfg(jit_native)]
         if self.mem_pending.contains_key(&fid) {
@@ -7055,6 +7105,7 @@ impl Jit {
             if let Some(shared_stubs) = proto_mem::SharedStubs::ensure(slot, &opt_heap) {
                 let env = opt::Env {
                     proto,
+                    osr: None,
                     func_id,
                     math: heap_helpers.math_imul_guard,
                     gen_lane,
@@ -9383,7 +9434,7 @@ pub(crate) use opt::{
     opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,
     has_partial_tail as opt_has_partial_tail, opt_counter_candidate, opt_dispatch_site, opt_keyed_harvest_enabled,
     opt_str_from_char_enabled, plan_callee_ids as opt_plan_callee_ids,
-    plan_nested_sites as opt_plan_nested_sites, HasPropPlan, HasPropWay, KeyedGetPlan, OptCallee,
+    opt_loop_ok, plan_nested_sites as opt_plan_nested_sites, OsrEntry, OsrKind, OsrState, HasPropPlan, HasPropWay, KeyedGetPlan, OptCallee,
     OptCallees,
 };
 mod plan;

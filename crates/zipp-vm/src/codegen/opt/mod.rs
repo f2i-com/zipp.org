@@ -28,9 +28,14 @@ mod alloc;
 mod build;
 mod emit;
 mod hoist;
+mod osr;
 pub(crate) mod worker;
 
 use rustc_hash::FxHashMap;
+
+pub(crate) use build::{OsrEntry, OsrKind};
+pub(super) use osr::OsrLoop;
+pub(crate) use osr::{opt_osr_enabled, OsrState};
 
 use super::{ClassReadPlan, CrossCallPlan, FuncProto, JitFn, MathIntrinsicGuard, PropShapePlan};
 
@@ -1342,6 +1347,8 @@ const ROUTE_RETURN_CYCLES: u64 = 20_000;
 /// on another thread (`worker`).
 pub(crate) struct Env {
     pub(crate) proto: *const FuncProto,
+    /// The loop to make instead of the function (`osr`).
+    pub(crate) osr: Option<OsrEntry>,
     pub(crate) func_id: u32,
     /// The intrinsic `Math` and its methods.
     pub(crate) math: Option<MathIntrinsicGuard>,
@@ -1412,6 +1419,8 @@ pub(crate) struct Made {
     pub(crate) plain: rustc_hash::FxHashSet<u32>,
     pub(crate) inlined_callees: Vec<u32>,
     pub(crate) has_globals: bool,
+    /// `Func::osr_handlers`.
+    pub(crate) osr_handlers: Vec<(u64, bool)>,
 }
 
 /// Tier O's code for `env.proto`, or `None` when the tier does not admit it.
@@ -1472,6 +1481,7 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
     let new_lanes: FxHashMap<usize, &'static super::NewLanePlan> =
         cross_plan.iter().filter_map(|(&ip, s)| s.new_lane.map(|l| (ip, l))).collect();
     let inputs = build::Inputs {
+        osr: env.osr.as_ref(),
         new_lanes: &new_lanes,
         class_values: &callees.class_values,
         super_parents: &callees.super_parents,
@@ -1665,7 +1675,8 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
             None => format!(", no-d3({})", emit::d3_reject_reason(&func)),
         };
         eprintln!(
-            "[jit] Tier O fn{func_id} compiled ({} ops, {} blocks, {} values, {} guards, {} spills, {} inlined{d3_tag})",
+            "[jit] Tier O fn{func_id}{} compiled ({} ops, {} blocks, {} values, {} guards, {} spills, {} inlined{d3_tag})",
+            env.osr.as_ref().map_or(String::new(), |o| format!(" loop [{},{}]", o.head, o.end)),
             proto.code.len(),
             func.blocks.len(),
             func.insts.len(),
@@ -1684,7 +1695,14 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         plain,
         inlined_callees: func.inlined_callees,
         has_globals,
+        osr_handlers: func.osr_handlers,
     })
+}
+
+/// Whether a loop of `func_id` may have a body of its own (`osr`), as far as
+/// its function decides.
+pub(crate) fn opt_loop_ok(p: &FuncProto, func_id: u32) -> bool {
+    opt_enabled() && opt_osr_enabled() && only_fns().is_none_or(|only| only.contains(&func_id)) && build::osr_fn_ok(p)
 }
 
 /// Entries of a Tier C body between its looks for the Tier O code that will
@@ -1774,6 +1792,7 @@ impl super::Jit {
             return;
         }
         if !self.opt_body_current(func_id, body_gen) {
+            self.note_osr_deopt(why, body_gen);
             return;
         }
         let fb = self.opt_feedback.entry(func_id).or_default();
@@ -1815,7 +1834,8 @@ impl super::Jit {
     /// Whether `func_id`'s next compile is Tier O's: a function it may take,
     /// once its Tier C body has asked (`opt_tier_up`).
     pub(crate) fn opt_compiles_now(&self, func_id: u32) -> bool {
-        self.opt_may_compile(func_id) && (self.opt_ready.contains(&func_id) || !tier_up_enabled())
+        self.osr_planning == Some(func_id)
+            || (self.opt_may_compile(func_id) && (self.opt_ready.contains(&func_id) || !tier_up_enabled()))
     }
 
     /// `func_id`'s Tier C countdown expired. Its body is parked
@@ -2104,6 +2124,9 @@ impl super::Jit {
                     continue;
                 }
             };
+            let Some(made) = self.osr_install(body_gen, made) else {
+                continue;
+            };
             // A compile given up on meanwhile (`opt_forget`).
             if self.opt_pending.get(&func_id).is_none_or(|p| p.body_gen != body_gen) {
                 continue;
@@ -2150,7 +2173,7 @@ impl super::Jit {
     /// and not installed.
     #[inline]
     pub(crate) fn code_pending(&self) -> bool {
-        !self.mem_pending.is_empty() || !self.opt_pending.is_empty()
+        !self.mem_pending.is_empty() || !self.opt_pending.is_empty() || self.osr_pending != 0
     }
 
     /// Whether a new body of `func_id` is being made, so that what its present
@@ -2189,7 +2212,7 @@ impl super::Jit {
     /// and would be taken for a body that came later.
     #[inline]
     pub(crate) fn opt_routes_changed(&mut self) {
-        if !self.opt_pending.is_empty() || !self.mem_pending.is_empty() {
+        if self.code_pending() {
             self.opt_forget_routes();
         }
     }
@@ -2200,6 +2223,7 @@ impl super::Jit {
         for func_id in opt {
             self.opt_forget(func_id);
         }
+        self.osr_forget_pending();
         let mem: Vec<u32> = self.mem_pending.keys().copied().collect();
         for func_id in mem {
             self.mem_forget(func_id);
@@ -2209,6 +2233,7 @@ impl super::Jit {
     /// Give up on every body being made, and on every Tier C body parked to
     /// come back.
     pub(super) fn opt_forget_all(&mut self) {
+        self.osr_forget_all();
         for (func_id, p) in std::mem::take(&mut self.opt_pending) {
             self.opt_worker.cancel(p.body_gen);
             if !self.compiled.contains_key(&func_id) {
@@ -2253,7 +2278,7 @@ impl super::Jit {
         install: OptInstall,
         made: Made,
     ) -> Result<(), OptInstall> {
-        let Made { code, plain, inlined_callees, has_globals } = made;
+        let Made { code, plain, inlined_callees, has_globals, .. } = made;
         let Some((f, d3_entry, d3_arg_mask, d3_switch_tail)) = emit::publish(code) else {
             return Err(install);
         };
@@ -2407,6 +2432,7 @@ impl super::Jit {
     /// they are returns (`leaves`) at least `ROUTE_RETURN_CYCLES` apart.
     pub(crate) fn note_opt_route_exit(&mut self, func_id: u32, body_gen: u32, leaves: bool) {
         if !self.opt_body_current(func_id, body_gen) {
+            self.note_osr_route_exit(body_gen);
             return;
         }
         let now = crate::codegen::cycle_stamp();

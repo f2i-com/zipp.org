@@ -1856,6 +1856,7 @@ impl Jit {
                         deopts: 0,
                         ok_runs: 0,
                         entry_refusals: 0,
+                        routes: Default::default(),
                         is_int: false,
                         is_mem: true,
                         field_plan: None,

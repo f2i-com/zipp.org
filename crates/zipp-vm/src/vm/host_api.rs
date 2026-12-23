@@ -579,6 +579,15 @@ pub(crate) const JIT_GC_REQUESTED_OFFSET: usize = core::mem::offset_of!(Vm<'stat
 #[cfg(jit_native)]
 pub(crate) const JIT_LOOP_POLL_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, loop_poll);
+/// `heap::OsrPoll::outer` and `inner`.
+#[cfg(jit_native)]
+pub(crate) const JIT_OSR_POLL_OUTER_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
+    + core::mem::offset_of!(crate::heap::Heap, osr_poll)
+    + core::mem::offset_of!(crate::heap::OsrPoll, outer);
+#[cfg(jit_native)]
+pub(crate) const JIT_OSR_POLL_INNER_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
+    + core::mem::offset_of!(crate::heap::Heap, osr_poll)
+    + core::mem::offset_of!(crate::heap::OsrPoll, inner);
 #[cfg(jit_native)]
 pub(crate) const JIT_GC_STRESS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, gc_stress);
 /// Packed bitmask of the 7 rare JIT guards (`JIT_SLOW_*` in `heap.rs`):

@@ -5200,6 +5200,11 @@ impl<'p> Vm<'p> {
         entry_ip: u32,
         base: usize,
     ) -> Option<usize> {
+        if self.jit.has_osr_bodies() {
+            if let Some(resume) = self.try_run_opt_osr(func_id, entry_ip, base) {
+                return Some(resume);
+            }
+        }
         // Global-route revalidation, as in `try_run_jit`, of the loop's own
         // slots: a function that reads `process` above its loops never passes
         // whole, and all of them ran interpreted.
@@ -5506,6 +5511,9 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         // a throw the call legitimately produced) — legal recursion and caught
         // exceptions must not evict a hot region.
         let exempt = std::mem::take(&mut self.osr_deopt_exempt) || meter_exit;
+        if std::mem::take(&mut self.heap.osr_poll.left) {
+            return Some(self.osr_after_region(func_id, resume, base));
+        }
         if !exempt {
             self.jit.note_region_resume(func_id, entry_ip, resume);
             // Two clean exits from substantial MEM regions can promote a

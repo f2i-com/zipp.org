@@ -191,7 +191,30 @@ pub(crate) enum PropSlow {
 /// What a compile knows besides the function: its property and call sites,
 /// and the bodies of the callees it may inline (each with its own
 /// property plan).
+/// What a register held when a loop's body was planned (`OsrEntry::kinds`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OsrKind {
+    Boxed,
+    Int,
+    Double,
+}
+
+/// The loop a body is built for instead of a whole call (`super::osr`): it is
+/// entered at the loop's head over the live window of the running call, and
+/// leaves for the interpreter wherever control leaves the loop.
+#[derive(Clone)]
+pub(crate) struct OsrEntry {
+    pub(crate) head: u32,
+    /// The loop's last back-edge.
+    pub(crate) end: u32,
+    /// By register, for the ones live at the head: a Number is unboxed once at
+    /// the entry, behind a guard, where the loop keeps it as one.
+    pub(crate) kinds: Vec<OsrKind>,
+}
+
 pub(crate) struct Inputs<'a> {
+    /// The loop to build, or the whole function.
+    pub(crate) osr: Option<&'a OsrEntry>,
     pub(crate) prop_shape: &'a PropShapePlan,
     pub(crate) sites: &'a FxHashMap<usize, Site>,
     pub(crate) callees: &'a FxHashMap<u32, super::OptCallee<'a>>,
@@ -2235,6 +2258,10 @@ pub(crate) struct VirtObjStack {
 
 pub(crate) struct Func {
     pub(crate) func_id: u32,
+    /// Built for one loop (`OsrEntry`).
+    pub(crate) osr: bool,
+    /// The handlers a loop's entry takes off the frame (`LazyTry::chain`).
+    pub(crate) osr_handlers: Vec<(u64, bool)>,
     pub(crate) insts: Vec<Inst>,
     pub(crate) blocks: Vec<Block>,
     pub(crate) states: Vec<FrameState>,
@@ -2636,7 +2663,10 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             dst, key_base, count, ..
         } if top => ((key_base..key_base + count.saturating_mul(2)).collect(), Some(dst)),
         Instr::SetIndex { obj, key, val } if top => (vec![obj, key, val], None),
-        Instr::StoreGlobal { src, .. } | Instr::StoreGlobalStrict { src, .. } if top => (vec![src], None),
+        Instr::StoreGlobal { src, .. }
+        | Instr::StoreGlobalStrict { src, .. }
+        | Instr::StoreGlobalResolved { src, .. }
+            if top => (vec![src], None),
         Instr::SetProp { obj, val, name, .. } if top && (!is_private(p, name) || is_priv_hash(p, name)) => {
             (vec![obj, val], None)
         }
@@ -4807,6 +4837,24 @@ fn body_ok(p: &FuncProto) -> bool {
         || (p.param_count as usize) >= nregs.max(1))
 }
 
+/// Whether Tier O builds the loop `o` of `p` at all. Its function's size
+/// matters for the analyses only.
+fn osr_ok(p: &FuncProto, o: &OsrEntry) -> bool {
+    let (head, end) = (o.head as usize, o.end as usize);
+    head <= end && end < p.code.len() && end - head < MAX_OPS && osr_fn_ok(p)
+}
+
+/// `osr_ok`'s questions of the function.
+pub(crate) fn osr_fn_ok(p: &FuncProto) -> bool {
+    p.code.len() <= 8 * MAX_OPS
+        && (p.reg_count as usize) <= MAX_REGS
+        && !p.is_generator
+        && !p.is_async
+        && p.rest_reg.is_none()
+        && p.arguments_reg.is_none()
+        && p.eval_sites.is_empty()
+}
+
 /// Whether Tier O admits every op of `p` without plans (which only widen
 /// it): a Tier C body counts its entries toward Tier O only then
 /// (`Jit::opt_tier_up`); one Tier O would decline is left be.
@@ -4890,9 +4938,13 @@ fn build_with(
     let code = &p.code;
     let n = code.len();
     let nregs = p.reg_count as usize;
-    if !body_ok(p) {
+    let osr = inputs.osr;
+    if !osr.map_or_else(|| body_ok(p), |o| osr_ok(p, o)) {
         return None;
     }
+    let entry_ip = osr.map_or(0, |o| o.head as usize);
+    // The positions of the loop, or of the function.
+    let span = osr.map_or(0..n, |o| o.head as usize..o.end as usize + 1);
     let math = inputs.math.as_ref();
     let top_reads = math_reads_known(code, math);
     let cell_regs = collect_cell_regs(p);
@@ -4917,8 +4969,19 @@ fn build_with(
         plain_closures: None,
     };
     let mut ud = Vec::with_capacity(n);
+    // The ops of a loop's function this tier does not build: the loop leaves
+    // before them. What they read still counts as live there.
+    let mut unbuilt = vec![false; if osr.is_some() { n } else { 0 }];
     for (ip, i) in code.iter().enumerate() {
         let Some((uses, def)) = uses_def(i, ip, &admit) else {
+            if osr.is_some() {
+                unbuilt[ip] = true;
+                let mut uses = super::super::instr_uses(i);
+                uses.extend_from_slice(&cell_regs);
+                uses.retain(|&r| (r as usize) < nregs);
+                ud.push((uses, None));
+                continue;
+            }
             if crate::jitlog_enabled() {
                 eprintln!("[jit] Tier O fn{func_id} declines at ip {ip}: {i:?}");
             }
@@ -4930,7 +4993,7 @@ fn build_with(
         ud.push((uses, def));
     }
     // Every path ends at a return.
-    if !matches!(code[n - 1], Instr::Return { .. } | Instr::ReturnUndefined) {
+    if osr.is_none() && !matches!(code[n - 1], Instr::Return { .. } | Instr::ReturnUndefined) {
         return None;
     }
     for (ip, i) in code.iter().enumerate() {
@@ -4941,7 +5004,8 @@ fn build_with(
     }
     // The call sites inlined: deterministic ip order with a total inline budget
     // so representation dataflow and SSA translation always agree.
-    let mut site_ips: Vec<(usize, Site)> = inputs.sites.iter().map(|(&ip, &s)| (ip, s)).collect();
+    let mut site_ips: Vec<(usize, Site)> =
+        inputs.sites.iter().filter(|(ip, _)| span.contains(ip)).map(|(&ip, &s)| (ip, s)).collect();
     // `x.apply(self, rest)` is called, never inlined: `rest` may still be the
     // token, and only the call's lane makes it the Array a method of the
     // program's own must see.
@@ -5393,9 +5457,11 @@ fn build_with(
         Vec<Vec<usize>>,
         Vec<Bits>,
         Vec<Option<Bits>>,
+        Vec<bool>,
     ) {
         let mut leader = vec![false; n];
         leader[0] = true;
+        leader[entry_ip] = true;
         for (ip, i) in code.iter().enumerate() {
             if let Some(&plan) = switches.get(&ip) {
                 let end_ip = ip + 4 * plan.n_cases;
@@ -5428,7 +5494,7 @@ fn build_with(
         let nb = starts.len();
         let block_of_ip = |ip: usize| starts.partition_point(|&s| s <= ip) - 1;
         let end_of = |b: usize| if b + 1 < nb { starts[b + 1] } else { n };
-        let bsuccs: Vec<Vec<usize>> = (0..nb)
+        let all_succs: Vec<Vec<usize>> = (0..nb)
             .map(|b| {
                 let last = end_of(b) - 1;
                 if let Some(&plan) = switches.get(&last) {
@@ -5458,10 +5524,38 @@ fn build_with(
                 s
             })
             .collect();
+        // A loop's body is the blocks that can come back to its head; any
+        // other block one of them reaches is where it leaves.
+        let entry = block_of_ip(entry_ip);
+        let mut leaves = vec![false; nb];
+        let bsuccs: Vec<Vec<usize>> = if osr.is_some() {
+            let built = |b: usize| {
+                span.contains(&starts[b]) && !(starts[b]..end_of(b)).any(|ip| unbuilt[ip])
+            };
+            let mut back = vec![false; nb];
+            let mut grew = true;
+            while grew {
+                grew = false;
+                for b in (0..nb).rev() {
+                    if !back[b] && built(b) && all_succs[b].iter().any(|&s| s == entry || back[s]) {
+                        back[b] = true;
+                        grew = true;
+                    }
+                }
+            }
+            (0..nb)
+                .map(|b| {
+                    leaves[b] = !back[b];
+                    if back[b] { all_succs[b].clone() } else { Vec::new() }
+                })
+                .collect()
+        } else {
+            all_succs.clone()
+        };
         let mut order = Vec::new();
         let mut seen = vec![false; nb];
-        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-        seen[0] = true;
+        let mut stack: Vec<(usize, usize)> = vec![(entry, 0)];
+        seen[entry] = true;
         while let Some(&mut (b, ref mut k)) = stack.last_mut() {
             if *k < bsuccs[b].len() {
                 let s = bsuccs[b][*k];
@@ -5494,7 +5588,7 @@ fn build_with(
             }
             l
         };
-        let all_blocks: Vec<usize> = if resume_blocks.is_empty() {
+        let all_blocks: Vec<usize> = if resume_blocks.is_empty() && osr.is_none() {
             order.clone()
         } else {
             (0..nb).collect()
@@ -5508,7 +5602,7 @@ fn build_with(
             for &b in all_blocks.iter().rev() {
                 let extra = has_resume.then(|| resume_live(&live_in));
                 live_scratch.clear_all();
-                for &s in &bsuccs[b] {
+                for &s in &all_succs[b] {
                     live_scratch.union(&live_in[s]);
                 }
                 for ip in (starts[b]..end_of(b)).rev() {
@@ -5533,7 +5627,7 @@ fn build_with(
         let mut live_before: Vec<Option<Bits>> = vec![None; n];
         for &b in &order {
             live_scratch.clear_all();
-            for &s in &bsuccs[b] {
+            for &s in &all_succs[b] {
                 live_scratch.union(&live_in[s]);
             }
             for ip in (starts[b]..end_of(b)).rev() {
@@ -5550,11 +5644,11 @@ fn build_with(
                 live_before[ip] = Some(live_scratch.clone());
             }
         }
-        (leader, starts, bsuccs, order, rpo_index, bpreds, live_in, live_before)
+        (leader, starts, bsuccs, order, rpo_index, bpreds, live_in, live_before, leaves)
     };
 
     let empty_switches: FxHashMap<usize, &super::super::EnumSwitchPlan> = FxHashMap::default();
-    let (mut leader, mut starts, mut bsuccs, mut order, mut rpo_index, mut bpreds, mut live_in, mut live_before) =
+    let (mut leader, mut starts, mut bsuccs, mut order, mut rpo_index, mut bpreds, mut live_in, mut live_before, mut leaves) =
         build_cfg(&empty_switches, &ud);
 
     // Filter eligible constant-enum switches whose intermediate temp registers
@@ -5573,6 +5667,7 @@ fn build_with(
         for (&start_ip, plan) in inputs.enum_switches {
             let end_ip = start_ip + 4 * plan.n_cases;
             if end_ip >= n
+                || !span.contains(&start_ip)
                 || generic(start_ip)
                 || (plan.upval_idx.is_none() && inputs.slow_global_loads.contains(&plan.global_idx))
                 || rpo_index[orig_block_of(start_ip)] == usize::MAX
@@ -5595,7 +5690,7 @@ fn build_with(
             for (&start_ip, &plan) in &active_switches {
                 ud[start_ip] = (vec![plan.x], None);
             }
-            (leader, starts, bsuccs, order, rpo_index, bpreds, live_in, live_before) =
+            (leader, starts, bsuccs, order, rpo_index, bpreds, live_in, live_before, leaves) =
                 build_cfg(&active_switches, &ud);
         }
     }
@@ -5666,13 +5761,25 @@ fn build_with(
     let block_of_ip = |ip: usize| starts.partition_point(|&s| s <= ip) - 1;
     let nb = starts.len();
     let end_of = |b: usize| if b + 1 < nb { starts[b + 1] } else { n };
+    let entry_block = block_of_ip(entry_ip);
+    if osr.is_some() && leaves[entry_block] {
+        if crate::jitlog_enabled() {
+            let at = span.clone().find(|&ip| unbuilt[ip]).unwrap_or(n - 1);
+            eprintln!("[jit] Tier O fn{func_id} loop at {entry_ip} declines at ip {at}: {:?}", code[at]);
+        }
+        return None;
+    }
 
     // Parameters (including `r == 0`, `this`) that are never written anywhere
     // in the function already live boxed in `[rbx + 8*r]` for the entire
     // activation: excluding them from `FrameState::regs` eliminates redundant
     // window spills at every call-out and frees callee-saved GPRs.
+    // (A loop's: every register it never writes.)
     let mut written = vec![false; nregs];
     for (ip, ins) in code.iter().enumerate() {
+        if osr.is_some() && leaves[block_of_ip(ip)] {
+            continue;
+        }
         if let Some(d) = ud[ip].1 {
             written[d as usize] = true;
         }
@@ -5693,7 +5800,8 @@ fn build_with(
     }
     let rest_apply_reg = super::super::proto_mem::proto_rest_apply_only(p).then(|| p.rest_reg.unwrap());
     let mut readonly_param = vec![false; nregs];
-    for r in 0..=(p.param_count as usize).min(nregs.saturating_sub(1)) {
+    let held = if osr.is_some() { nregs } else { p.param_count as usize + 1 };
+    for r in 0..held.min(nregs) {
         if !written[r] {
             readonly_param[r] = true;
         }
@@ -5710,7 +5818,8 @@ fn build_with(
     // it merged a box with Numbers at its phi and was reboxed every
     // iteration.
     let mut spec = vec![false; nregs];
-    for r in 1..=(p.param_count as usize).min(nregs.saturating_sub(1)) {
+    let params = if osr.is_some() { 0 } else { p.param_count as usize };
+    for r in 1..=params.min(nregs.saturating_sub(1)) {
         let r16 = r as u16;
         let mut numeric_read = false;
         let mut ok = true;
@@ -5807,11 +5916,23 @@ fn build_with(
     };
     // `None`: not yet reached.
     let mut in_rep: Vec<Option<Vec<Rep>>> = vec![None; nb];
-    in_rep[0] = Some((0..nregs).map(|r| if spec[r] { Rep::F64 } else { Rep::Tagged }).collect());
+    in_rep[entry_block] = Some(match osr {
+        Some(o) => (0..nregs)
+            .map(|r| match o.kinds.get(r).filter(|_| live_in[entry_block].get(r)) {
+                Some(OsrKind::Int) => Rep::I32,
+                Some(OsrKind::Double) => Rep::F64,
+                _ => Rep::Tagged,
+            })
+            .collect(),
+        None => (0..nregs).map(|r| if spec[r] { Rep::F64 } else { Rep::Tagged }).collect(),
+    });
     let mut changed = true;
     while changed {
         changed = false;
         for &b in &order {
+            if leaves[b] {
+                continue;
+            }
             let Some(mut reps) = in_rep[b].clone() else {
                 continue;
             };
@@ -5965,6 +6086,9 @@ fn build_with(
     // isolated sites emit non-deopting `GetPropShape`/`SetPropShape`.
     let mut multi_prop = vec![false; n];
     for &bb in &order {
+        if leaves[bb] {
+            continue;
+        }
         let mut seen: Vec<(u16, u32, usize)> = Vec::new();
         let mut cca_regs: Vec<u16> = Vec::new();
         for ip in starts[bb]..end_of(bb) {
@@ -6089,6 +6213,21 @@ fn build_with(
         super::super::proto_mem::LazyPlan::empty()
     };
     let lazy_ff = top_handlers && super::super::proto_mem::lazy_frame_free_opt(p);
+    let mut osr_handlers = Vec::new();
+    if osr.is_some() {
+        // The frame's handlers are the ones pushed up to the head: a lazy
+        // bracket's is taken off at the entry, and pushed again at an exit.
+        let inner = lazy_plan.tries.iter().filter(|t| t.push < entry_ip && entry_ip <= t.pop).max_by_key(|t| t.push);
+        if let Some(t) = inner {
+            osr_handlers.clone_from(&t.chain);
+        }
+        // Between a bracket's first pop and its last an exit would push a
+        // handler that is gone.
+        let after_pop = |ip: usize| lazy_plan.tries.iter().any(|t| ip < t.pop && t.pops.iter().any(|&q| q + 1 == ip));
+        if after_pop(entry_ip) || order.iter().any(|&b| leaves[b] && after_pop(starts[b])) {
+            return None;
+        }
+    }
     let top = Fn {
         p,
         is_top: true,
@@ -6145,7 +6284,7 @@ fn build_with(
     // entry is a loop header, not a unique predecessor-free entry block.
     // Split out a synthetic SSA preheader so its first invocation and its
     // back-edges enter through distinct phi inputs.
-    let entry_preheader = !bpreds[0].is_empty();
+    let entry_preheader = !bpreds[entry_block].is_empty();
     let mut bb_entry: Vec<B> = vec![B::MAX; nb];
     let mut bb_exit: Vec<B> = vec![B::MAX; nb];
     let mut exit_defs: Vec<Vec<V>> = Vec::with_capacity(order.len() + 2);
@@ -6175,6 +6314,39 @@ fn build_with(
         let mut defs: Vec<V> = vec![V::MAX; nregs];
         let mut insts = Vec::new();
         let undef = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged);
+        if osr.is_some() {
+            // A loop finds what is live at its head in the window, which a
+            // failed guard here leaves as it is.
+            let live = &live_in[entry_block];
+            let reps = in_rep[entry_block].as_ref().expect("the entry has representations");
+            let mut state = None;
+            for (r, d) in defs.iter_mut().enumerate() {
+                if !live.get(r) {
+                    *d = undef;
+                    continue;
+                }
+                *d = b.push(Op::Param(r as u16), Rep::Tagged, None);
+                insts.push(*d);
+                let (op, rep) = match reps[r] {
+                    Rep::I32 => (Op::TaggedToI32Exact(*d), Rep::I32),
+                    Rep::F64 => (Op::TaggedToF64(*d), Rep::F64),
+                    _ => continue,
+                };
+                let s = *state.get_or_insert_with(|| {
+                    b.states.push(FrameState {
+                        ip: entry_ip as u32,
+                        why: ENTRY_SITE,
+                        regs: Vec::new(),
+                        virt_cells: Vec::new(),
+                        virt_closures: Vec::new(),
+                    });
+                    b.states.len() as u32 - 1
+                });
+                *d = b.push(op, rep, Some(s));
+                insts.push(*d);
+            }
+            return (defs, insts);
+        }
         for (r, d) in defs.iter_mut().enumerate() {
             *d = if r <= p.param_count as usize || Some(r as u16) == p.rest_reg || Some(r as u16) == p.arguments_reg {
                 let v = b.push(Op::Param(r as u16), Rep::Tagged, None);
@@ -6277,7 +6449,15 @@ fn build_with(
             }
         }
         let mut term: Option<TopTerm> = None;
-        for ip in starts[bb]..end_of(bb) {
+        if leaves[bb] {
+            let ip = starts[bb] as u32;
+            let live = live_before[starts[bb]].as_ref().expect("every reachable position has liveness");
+            let mut fs = FsCtx { ip, live: Some(live), readonly_param: &readonly_param, id: None };
+            let s = fs.id(&mut b, &defs);
+            b.push_out(Op::BailOnly { ip }, Rep::Void, Some(s));
+            term = Some(TopTerm::Exit);
+        }
+        for ip in if leaves[bb] { 0..0 } else { starts[bb]..end_of(bb) } {
             let live = live_before[ip].as_ref().expect("every reachable position has liveness");
             let mut fs = FsCtx {
                 ip: ip as u32,
@@ -6436,7 +6616,8 @@ fn build_with(
         .iter()
         .map(|(&ip, &child)| (ip as u32, child))
         .collect();
-    let d3_proto_ok = (!top.handlers || lazy_ff)
+    let d3_proto_ok = osr.is_none()
+        && (!top.handlers || lazy_ff)
         && func_id < 0x0100_0000
         && !p.is_generator
         && !p.is_async
@@ -6449,6 +6630,8 @@ fn build_with(
         && (1 + p.param_count as usize) <= p.reg_count.max(1) as usize;
     Some(Func {
         func_id,
+        osr: inputs.osr.is_some(),
+        osr_handlers,
         insts: b.insts,
         blocks: b.blocks,
         states: b.states,
@@ -6678,7 +6861,9 @@ fn translate(
                 )
             };
         }
-        Instr::StoreGlobal { idx, src } | Instr::StoreGlobalStrict { idx, src } => {
+        Instr::StoreGlobal { idx, src }
+        | Instr::StoreGlobalStrict { idx, src }
+        | Instr::StoreGlobalResolved { idx, src } => {
             let x = b.tagged(defs[src as usize]);
             let s = fs.id(b, defs);
             b.push_out(Op::StoreGlobal(idx, x), Rep::Void, Some(s));

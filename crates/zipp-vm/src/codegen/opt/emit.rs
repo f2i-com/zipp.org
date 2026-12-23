@@ -873,6 +873,9 @@ enum ColdTask {
         d: u8,
     },
     SetIndexSlow {
+        /// The store found a hole at `[r10]`: go on to the store when a new
+        /// index property is one.
+        hole: Option<(DynamicLabel, DynamicLabel)>,
         lbl: DynamicLabel,
         done: DynamicLabel,
         arr_append: Option<DynamicLabel>,
@@ -10396,6 +10399,7 @@ impl Em<'_> {
                     }
                 }
                 let mut arr_append = None;
+                let mut hole = None;
                 let mut ta_fill = None;
                 let is_ta_pinned = self
                     .ta_pinned_insts
@@ -10434,11 +10438,20 @@ impl Em<'_> {
                     }
                     let ro = self.gpr(obj, RDX);
                     self.mirror_entry_split(ro, slow, ta_lane.map_or(append_lbl, |(_, l)| l));
+                    let store = self.ops.new_dynamic_label();
+                    let at_hole = if self.d3_deopt.is_none() {
+                        let l = self.ops.new_dynamic_label();
+                        hole = Some((l, store));
+                        l
+                    } else {
+                        slow
+                    };
                     dynasm!(self.ops
                         ; lea r10, [r10 + rax * 8]
                         ; mov rcx, QWORD crate::codegen::ARR_HOLE_BITS as i64
                         ; cmp [r10], rcx
-                        ; je => slow                          // a hole: not an overwrite
+                        ; je => at_hole                       // not an overwrite
+                        ; => store
                     );
                     if self.rep(val) == Rep::F64 {
                         let xv = self.xmm(val, X1);
@@ -10534,6 +10547,7 @@ impl Em<'_> {
                 }
                 if self.d3_deopt.is_none() {
                     self.deferred_cold.push(ColdTask::SetIndexSlow {
+                        hole,
                         lbl: slow,
                         done,
                         arr_append,
@@ -15475,6 +15489,7 @@ impl Em<'_> {
                 );
             }
             ColdTask::SetIndexSlow {
+                hole,
                 lbl,
                 done,
                 arr_append,
@@ -15486,6 +15501,23 @@ impl Em<'_> {
                 ip,
                 packed,
             } => {
+                if let Some((at_hole, store)) = hole {
+                    // What `<stub:arr_push>` asks before it adds an index.
+                    use crate::vm::host_api::{
+                        JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET, JIT_ARRAY_PROTO_HAS_INDEX_OFFSET,
+                        JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
+                    };
+                    dynasm!(self.ops
+                        ; => at_hole
+                        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+                        ; jne => lbl
+                        ; cmp BYTE [rdi + JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
+                        ; jne => lbl
+                        ; cmp BYTE [rdi + JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET as i32], 0
+                        ; jne => lbl
+                        ; jmp => store
+                    );
+                }
                 // Zero-FFI dense Array append (`a[a.length] = v`) via shared `<stub:arr_push>`:
                 // entered from `mirror_entry_split` (or `ta_record_check_split` on receiver
                 // mismatch) with `r10 = &arr_mirror[idx]` and `rax = i >= arr_mirror[idx].len`.
@@ -22808,7 +22840,9 @@ pub(crate) fn emit(
     } else {
         0
     };
-    let window_predicate = if super::opt_d3_enabled() && super::stress_every() == 0
+    let window_predicate = if !f.osr
+        && super::opt_d3_enabled()
+        && super::stress_every() == 0
         && !cfg!(feature = "safe-sandbox")
     {
         predicate_chain(f).map(|p| (p.lhs_up, p.rhs_up, p.right, vol_save + vol_area))
@@ -22978,10 +23012,12 @@ pub(crate) fn emit(
     let mut lazy_at: Vec<Option<DynamicLabel>> = if max_lazy_pop == 0 {
         Vec::new()
     } else {
-        vec![None; max_lazy_pop]
+        vec![None; max_lazy_pop + 1]
     };
     for (t, &exit) in f.lazy_plan.tries.iter().zip(&lazy_exit) {
-        lazy_at[t.push + 1..t.pop].fill(Some(exit));
+        // (A loop's body may leave at the pop itself, for the interpreter to
+        // make it.)
+        lazy_at[t.push + 1..t.pop + usize::from(f.osr)].fill(Some(exit));
     }
     #[cfg(not(feature = "safe-sandbox"))]
     let bail_epilogue = if f.virt_obj_stacks.is_empty() {

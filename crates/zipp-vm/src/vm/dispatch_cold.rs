@@ -4502,6 +4502,21 @@ impl<'p> Vm<'p> {
         if self.jit.should_yield_to_region(func_id) && yield_heads.is_empty() {
             self.jit.compile_defer(func_id);
         } else {
+            self.jit_plan_body(func_id, base, yield_heads, None);
+        }
+    }
+
+    /// Plan and make the body of `func_id`, or Tier O's of its loop `osr`
+    /// alone, from the caches and the window at `base` as they are.
+    #[cfg(jit_native)]
+    pub(crate) fn jit_plan_body(
+        &mut self,
+        func_id: u32,
+        base: usize,
+        yield_heads: Vec<u32>,
+        osr: Option<crate::codegen::OsrEntry>,
+    ) {
+        {
             let proto: *const crate::bytecode::FuncProto = self.func(func_id as usize);
             // SAFETY: program functions are immutable during execution.
             let proto_ref = unsafe { &*proto };
@@ -4531,7 +4546,8 @@ impl<'p> Vm<'p> {
             let metered = self.jit.metered();
             let mut slow_global_loads = rustc_hash::FxHashSet::default();
             let mut globals_ok = true;
-            for ins in &proto_ref.code {
+            let span = osr.as_ref().map_or(0..proto_ref.code.len(), |o| o.head as usize..o.end as usize + 1);
+            for ins in &proto_ref.code[span] {
                 match *ins {
                     Instr::LoadGlobal { idx, .. }
                     | Instr::LoadGlobalOrUndefined { idx, .. } => {
@@ -4555,7 +4571,9 @@ impl<'p> Vm<'p> {
                 }
             }
             if !globals_ok {
-                self.jit.compile_defer_globals(func_id);
+                if osr.is_none() {
+                    self.jit.compile_defer_globals(func_id);
+                }
             } else {
                 // The self-function's current global Value (a heap Func),
                 // stable since hoist_functions ran at startup. Embedded so a
@@ -4578,7 +4596,7 @@ impl<'p> Vm<'p> {
                     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     *ON.get_or_init(|| crate::env_var_os("ZIPP_NO_TIERC_LEAF").is_none())
                 };
-                let mut leaf_plan = if tierc_leaf_on {
+                let mut leaf_plan = if tierc_leaf_on && osr.is_none() {
                     self.build_leaf_inline_plan(
                         func_id,
                         0,
@@ -4588,7 +4606,7 @@ impl<'p> Vm<'p> {
                     rustc_hash::FxHashMap::default()
                 };
                 let method_plan =
-                    if crate::codegen::tierc_method_global_inline_enabled() {
+                    if osr.is_none() && crate::codegen::tierc_method_global_inline_enabled() {
                         self.build_tierc_method_global_plan(
                             func_id,
                             0,
@@ -4655,6 +4673,10 @@ impl<'p> Vm<'p> {
                     atoms,
                     lit_shapes,
                 });
+                if let Some(entry) = osr {
+                    self.jit.compile_loop(func_id, proto_ref, entry, heap_helper_addrs, plans, self.global_route_epoch);
+                    return;
+                }
                 self.jit.compile(
                     func_id,
                     proto_ref,
