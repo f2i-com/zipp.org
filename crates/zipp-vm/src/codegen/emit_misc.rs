@@ -1657,6 +1657,98 @@ pub(crate) fn emit_int_mod_fast(
     dynasm!(ops ; jmp => done);
 }
 
+/// `a % b` on the frame's registers, the integer remainder when both are
+/// integral. The rest (a fraction, a zero divisor, -0, NaN) is `js_rem`'s, a
+/// call that keeps no volatile register, noted at `fb` when that is a site's
+/// feedback byte; without `call` it is the interpreter's. Any operand that is
+/// not a Number takes `bail`, before any effect.
+pub(crate) fn emit_mod(
+    ops: &mut crate::codegen::X64Asm,
+    dst: u16,
+    a: u16,
+    b: u16,
+    imm: Option<i32>,
+    call: Option<u64>,
+    bail: dynasmrt::DynamicLabel,
+) {
+    let as_dbl = ops.new_dynamic_label();
+    let done = ops.new_dynamic_label();
+    let boxed = ops.new_dynamic_label();
+    let rem = ops.new_dynamic_label();
+    let frac = if call.is_some() { ops.new_dynamic_label() } else { bail };
+    if crate::codegen::int_mod_enabled() {
+        let dbl_mod = ops.new_dynamic_label();
+        match imm.filter(|&d| d > 0 && a != b) {
+            Some(d) => emit_int_mod_imm(ops, dst, a, d, dbl_mod, done),
+            None => emit_int_mod_fast(ops, dst, a, b, dbl_mod, done),
+        }
+        dynasm!(ops ; => dbl_mod);
+    }
+    load_num_xmm(ops, a, 0, bail);
+    load_num_xmm(ops, b, 1, bail);
+    dynasm!(ops
+        ; cvttsd2si rax, xmm0
+        ; cvttsd2si rcx, xmm1
+        ; test rcx, rcx
+        ; jz => frac
+        // i64::MIN / -1 faults, and i64::MIN is also what NaN and an
+        // infinity convert to.
+        ; cmp rcx, -1
+        ; je => frac
+        ; xorps xmm2, xmm2
+        ; cvtsi2sd xmm2, rax
+        ; ucomisd xmm2, xmm0
+        ; jp => frac
+        ; jne => frac
+        ; xorps xmm2, xmm2
+        ; cvtsi2sd xmm2, rcx
+        ; ucomisd xmm2, xmm1
+        ; jp => frac
+        ; jne => frac
+        ; cqo
+        ; idiv rcx
+        // A zero remainder of a negative dividend (-0 too) is -0.
+        ; test rdx, rdx
+        ; jnz => rem
+        ; movq rax, xmm0
+        ; test rax, rax
+        ; js => frac
+        ; => rem
+        // An Int when it fits one: `s += (i % k)` appends an interned digit.
+        ; movsxd r8, edx
+        ; cmp r8, rdx
+        ; jne => as_dbl
+        ; mov r8, QWORD INT_TAG as i64
+        ; mov eax, edx
+        ; or rax, r8
+        ; jmp => boxed
+        ; => as_dbl
+        ; xorps xmm0, xmm0
+        ; cvtsi2sd xmm0, rdx
+        ; movq rax, xmm0
+        ; => boxed
+        ; mov [rbx + dreg(dst)], rax
+    );
+    if let Some(fb) = call {
+        dynasm!(ops ; jmp => done ; => frac);
+        if fb != 0 {
+            dynasm!(ops
+                ; mov rax, QWORD fb as i64
+                ; or BYTE [rax], crate::codegen::ARITH_FB_DOUBLE as i8
+            );
+        }
+        dynasm!(ops
+            ; movq rcx, xmm0
+            ; movq rdx, xmm1
+            ; mov rax, QWORD crate::vm::jit_opt_fmod as *const () as i64
+            ; call rax
+            ; movq xmm0, rax
+        );
+        emit_box_num(ops, dst);
+    }
+    dynasm!(ops ; => done);
+}
+
 /// Store `xmm0` (an f64 result) into `regs[dst]` as a double `Value`.
 pub(crate) fn store_xmm(ops: &mut crate::codegen::X64Asm, dst: u16) {
     dynasm!(ops

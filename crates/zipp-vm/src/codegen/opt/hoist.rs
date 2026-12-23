@@ -1817,6 +1817,9 @@ fn dce_pure(f: &mut Func) {
                         | Op::IsNullish { .. }
                         | Op::TypeOfIs { .. }
                         | Op::MathF1(..)
+                        | Op::Clz32(_)
+                        | Op::MinMaxF(..)
+                        | Op::MinMaxI(..)
                         | Op::LoadSlot { .. }
                         | Op::HotVals(_)
                         | Op::TryShapeVals { .. }
@@ -2125,6 +2128,9 @@ fn is_pure_licm_op(op: &Op, loop_stores_slot: bool) -> bool {
         | Op::F64Truthy(_)
         | Op::I32Truthy(_)
         | Op::TypeOfIs { .. }
+        | Op::Clz32(_)
+        | Op::MinMaxF(..)
+        | Op::MinMaxI(..)
         | Op::MathF1(..) => true,
         Op::LoadSlot { .. } | Op::CharCodeStr(_) => !loop_stores_slot,
         _ => false,
@@ -3373,7 +3379,7 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                     }
                 }
                 Op::MathGuard { recv, gidx, op: mop } => {
-                    let key = (recv.map(|r| resolve(&subst, r)), gidx, mop as u8);
+                    let key = (recv.map(|r| resolve(&subst, r)), gidx, mop);
                     if env.math_guards.contains(&key) {
                         Some(None)
                     } else {

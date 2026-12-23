@@ -102,11 +102,7 @@ fn truthy(x: f64) -> bool {
 /// `Math.pow`, as the interpreter computes it (`vm::mathjson`).
 #[inline]
 fn js_pow(a: f64, b: f64) -> f64 {
-    if (a == 1.0 || a == -1.0) && (b.is_nan() || b.is_infinite()) {
-        f64::NAN
-    } else {
-        a.powf(b)
-    }
+    crate::vm::helpers_num2::js_pow(a, b)
 }
 
 /// `Math.max(x, y)` for non-NaN x, y: +0 wins a tie of zeros.

@@ -2463,13 +2463,19 @@ pub struct MathIntrinsicGuard {
     /// emitted `MathOp` validate its captured callee/receiver with three inline
     /// compares instead of a helper call per execution — the helper's namespace
     /// lookup alone was a string hash per `Math.floor(x)`.
-    pub op_callee_bits: [u64; crate::bytecode::MATH_FN_COUNT],
-    pub op_callee_ver: [u32; crate::bytecode::MATH_FN_COUNT],
+    /// The entry past the last is `Math.random`'s ([`MATH_GUARD_RANDOM`]).
+    pub op_callee_bits: [u64; MATH_GUARDS],
+    pub op_callee_ver: [u32; MATH_GUARDS],
     /// Own data slot of each baked `Math.<op>` in the receiver's values
     /// vector (`u32::MAX` = not baked): what the BARE `MathOp` guard re-reads
     /// through `receiver_vals` after validating `receiver_ver`.
-    pub op_slot: [u32; crate::bytecode::MATH_FN_COUNT],
+    pub op_slot: [u32; MATH_GUARDS],
 }
+
+/// `Math.random`'s index in the tables of [`MathIntrinsicGuard`]: no
+/// `MathFn`, as those are pure.
+pub(crate) const MATH_GUARD_RANDOM: u8 = crate::bytecode::MATH_FN_COUNT as u8;
+pub(crate) const MATH_GUARDS: usize = crate::bytecode::MATH_FN_COUNT + 1;
 
 /// One planned constant enum-object switch chain (`UpvalGet`/`LoadGlobal` +
 /// `GetProp` + `Eq` + `JumpIfTrue` runs with `>= 4` dense Int cases).

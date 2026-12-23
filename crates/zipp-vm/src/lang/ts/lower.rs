@@ -356,7 +356,7 @@ fn fold(
                 BinaryOp::Mul => a * b,
                 BinaryOp::Div => a / b,
                 BinaryOp::Rem => a % b,
-                BinaryOp::Exp => a.powf(b),
+                BinaryOp::Exp => crate::vm::helpers_num2::js_pow(a, b),
                 BinaryOp::Shl => to_int32(a).wrapping_shl(to_uint32(b) & 31) as f64,
                 BinaryOp::Shr => (to_int32(a) >> (to_uint32(b) & 31)) as f64,
                 BinaryOp::UShr => (to_uint32(a) >> (to_uint32(b) & 31)) as f64,

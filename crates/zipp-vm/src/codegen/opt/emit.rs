@@ -971,6 +971,14 @@ enum ColdTask {
         a: V,
         stub: DynamicLabel,
     },
+    /// `Op::MinMaxF` of equal or unordered operands, `a` in xmm0: of the two
+    /// zeroes `max` is +0 and `min` -0; NaN is NaN.
+    MinMaxEq {
+        lbl: DynamicLabel,
+        done: DynamicLabel,
+        max: bool,
+        b: V,
+    },
     CmpTSlow {
         lbl: DynamicLabel,
         done: DynamicLabel,
@@ -3646,7 +3654,7 @@ impl Em<'_> {
             Op::I32ToF64(a) => {
                 let ra = self.gpr(a, RDX);
                 let (d, st) = self.dst_xmm(v);
-                dynasm!(self.ops ; cvtsi2sd Rx(d), Rd(ra));
+                dynasm!(self.ops ; xorps Rx(d), Rx(d) ; cvtsi2sd Rx(d), Rd(ra));
                 self.done_xmm(d, st);
             }
             Op::TaggedToF64(a) => {
@@ -3666,6 +3674,7 @@ impl Em<'_> {
                     ; movq Rx(d), Rq(ra)
                     ; jmp => done
                     ; => is_int
+                    ; xorps Rx(d), Rx(d)
                     ; cvtsi2sd Rx(d), Rd(ra)
                     ; => done
                 );
@@ -8469,17 +8478,80 @@ impl Em<'_> {
                 let xa = self.xmm(a, X1);
                 let (d, st) = self.dst_xmm(v);
                 match op {
-                    MathFn::Sqrt => dynasm!(self.ops ; sqrtsd Rx(d), Rx(xa)),
-                    MathFn::Abs => dynasm!(self.ops
-                        ; movq rax, Rx(xa)
-                        ; btr rax, 63
-                        ; movq Rx(d), rax
+                    // These write a register's low half only: into a copy
+                    // of the operand, not on top of what `d` held last.
+                    MathFn::Sqrt => dynasm!(self.ops ; movapd Rx(d), Rx(xa) ; sqrtsd Rx(d), Rx(d)),
+                    MathFn::Fround => dynasm!(self.ops
+                        ; movapd Rx(d), Rx(xa)
+                        ; cvtsd2ss Rx(d), Rx(d)
+                        ; cvtss2sd Rx(d), Rx(d)
                     ),
+                    MathFn::Abs => dynasm!(self.ops
+                        ; mov rax, QWORD i64::MAX
+                        ; movq xmm0, rax
+                        ; movapd Rx(d), Rx(xa)
+                        ; andpd Rx(d), xmm0
+                    ),
+                    // To the half: of -0 it is +0 and of -Infinity Infinity.
+                    MathFn::Pow => {
+                        let inf = self.ops.new_dynamic_label();
+                        dynasm!(self.ops
+                            ; mov rax, QWORD f64::INFINITY.to_bits() as i64
+                            ; movq rcx, Rx(xa)
+                            ; btr rcx, 63
+                            ; movq xmm0, rax
+                            ; cmp rcx, rax
+                            ; je => inf
+                            ; xorps xmm0, xmm0
+                            ; addsd xmm0, Rx(xa)
+                            ; sqrtsd xmm0, xmm0
+                            ; => inf
+                            ; movapd Rx(d), xmm0
+                        );
+                    }
                     // roundsd's immediate: bit 3 keeps the precision
                     // exception quiet, bits 0-1 the mode.
-                    MathFn::Floor => dynasm!(self.ops ; roundsd Rx(d), Rx(xa), 9),
-                    MathFn::Ceil => dynasm!(self.ops ; roundsd Rx(d), Rx(xa), 10),
-                    MathFn::Trunc => dynasm!(self.ops ; roundsd Rx(d), Rx(xa), 11),
+                    MathFn::Floor => dynasm!(self.ops ; movapd Rx(d), Rx(xa) ; roundsd Rx(d), Rx(d), 9),
+                    MathFn::Ceil => dynasm!(self.ops ; movapd Rx(d), Rx(xa) ; roundsd Rx(d), Rx(d), 10),
+                    MathFn::Trunc => dynasm!(self.ops ; movapd Rx(d), Rx(xa) ; roundsd Rx(d), Rx(d), 11),
+                    // As Tier C's (`emit_math_unary_inline`): the floor, one
+                    // more when half or more is left, and x's sign.
+                    MathFn::Round => dynasm!(self.ops
+                        ; movapd xmm0, Rx(xa)
+                        ; roundsd xmm0, xmm0, 9
+                        ; movapd xmm2, Rx(xa)
+                        ; subsd xmm2, xmm0
+                        ; mov rax, QWORD 0x3FE0_0000_0000_0000u64 as i64
+                        ; movq xmm3, rax
+                        ; cmplesd xmm3, xmm2
+                        ; mov rax, QWORD 0x3FF0_0000_0000_0000u64 as i64
+                        ; movq xmm2, rax
+                        ; andpd xmm2, xmm3
+                        ; addsd xmm0, xmm2
+                        ; mov rax, QWORD i64::MIN
+                        ; movq xmm2, rax
+                        ; andpd xmm2, Rx(xa)
+                        ; orpd xmm0, xmm2
+                        ; movapd Rx(d), xmm0
+                    ),
+                    // NaN and either zero are their own sign.
+                    MathFn::Sign => {
+                        let done = self.ops.new_dynamic_label();
+                        dynasm!(self.ops
+                            ; xorps xmm0, xmm0
+                            ; movapd xmm2, Rx(xa)
+                            ; ucomisd xmm2, xmm0
+                            ; je => done
+                            ; mov rax, QWORD i64::MIN
+                            ; movq xmm0, rax
+                            ; andpd xmm2, xmm0
+                            ; mov rax, QWORD 0x3FF0_0000_0000_0000u64 as i64
+                            ; movq xmm0, rax
+                            ; orpd xmm2, xmm0
+                            ; => done
+                            ; movapd Rx(d), xmm2
+                        );
+                    }
                     _ => unreachable!("not a one-instruction Math op: {op:?}"),
                 }
                 self.done_xmm(d, st);
@@ -8508,6 +8580,102 @@ impl Em<'_> {
                 );
                 let (d, st) = self.dst_xmm(v);
                 dynasm!(self.ops ; movq Rx(d), rax);
+                self.done_xmm(d, st);
+            }
+            Op::Hypot3(a, b, c) => {
+                let xa = self.xmm(a, X1);
+                let xb = self.xmm(b, X2);
+                let xc = self.xmm(c, X3);
+                dynasm!(self.ops
+                    ; movq rcx, Rx(xa)
+                    ; movq rdx, Rx(xb)
+                    ; movq r8, Rx(xc)
+                    ; mov rax, QWORD crate::vm::jit_math_hypot3 as *const () as i64
+                    ; call rax
+                );
+                let (d, st) = self.dst_xmm(v);
+                dynasm!(self.ops ; movq Rx(d), rax);
+                self.done_xmm(d, st);
+            }
+            Op::MinMaxF(max, a, b) => {
+                let (lbl, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                let xa = self.xmm(a, X1);
+                let xb = self.xmm(b, X2);
+                // Equal, which either zero is to the other, and unordered.
+                dynasm!(self.ops
+                    ; movapd xmm0, Rx(xa)
+                    ; ucomisd xmm0, Rx(xb)
+                    ; je => lbl
+                );
+                if max {
+                    dynasm!(self.ops ; maxsd xmm0, Rx(xb));
+                } else {
+                    dynasm!(self.ops ; minsd xmm0, Rx(xb));
+                }
+                let (d, st) = self.dst_xmm(v);
+                dynasm!(self.ops ; => done ; movapd Rx(d), xmm0);
+                self.deferred_cold.push(ColdTask::MinMaxEq { lbl, done, max, b });
+                self.done_xmm(d, st);
+            }
+            Op::MinMaxI(max, a, b) => {
+                let ra = self.gpr(a, RDX);
+                let rb = self.gpr(b, R11);
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov eax, Rd(ra) ; cmp eax, Rd(rb));
+                if max {
+                    dynasm!(self.ops ; cmovl eax, Rd(rb));
+                } else {
+                    dynasm!(self.ops ; cmovg eax, Rd(rb));
+                }
+                dynasm!(self.ops ; mov Rd(d), eax);
+                self.done_gpr(d, st);
+            }
+            Op::Clz32(a) => {
+                let ra = self.gpr(a, RDX);
+                let (d, st) = self.dst_gpr(v);
+                if crate::codegen::x86_has!("lzcnt") {
+                    dynasm!(self.ops ; lzcnt eax, Rd(ra) ; mov Rd(d), eax);
+                } else {
+                    let zero = self.ops.new_dynamic_label();
+                    dynasm!(self.ops
+                        ; mov ecx, Rd(ra)
+                        ; mov eax, 32
+                        ; test ecx, ecx
+                        ; jz => zero
+                        ; bsr ecx, ecx
+                        ; mov eax, 31
+                        ; sub eax, ecx
+                        ; => zero
+                        ; mov Rd(d), eax
+                    );
+                }
+                self.done_gpr(d, st);
+            }
+            // `natives`' MATH_RANDOM: xorshift64*, its top 53 bits over 2^53.
+            Op::Random => {
+                let state = crate::vm::host_api::JIT_RNG_STATE_OFFSET as i32;
+                let (d, st) = self.dst_xmm(v);
+                dynasm!(self.ops
+                    ; mov rax, [rdi + state]
+                    ; mov rcx, rax
+                    ; shr rcx, 12
+                    ; xor rax, rcx
+                    ; mov rcx, rax
+                    ; shl rcx, 25
+                    ; xor rax, rcx
+                    ; mov rcx, rax
+                    ; shr rcx, 27
+                    ; xor rax, rcx
+                    ; mov [rdi + state], rax
+                    ; mov rcx, QWORD 0x2545_F491_4F6C_DD1Du64 as i64
+                    ; imul rax, rcx
+                    ; shr rax, 11
+                    ; mov rcx, QWORD (1.0 / (1u64 << 53) as f64).to_bits() as i64
+                    ; movq xmm0, rcx
+                    ; xorps Rx(d), Rx(d)
+                    ; cvtsi2sd Rx(d), rax
+                    ; mulsd Rx(d), xmm0
+                );
                 self.done_xmm(d, st);
             }
             Op::ImulI(a, b) => {
@@ -8598,10 +8766,12 @@ impl Em<'_> {
                     ; jz => slow
                     ; cmp rcx, -1
                     ; je => slow
+                    ; xorps xmm0, xmm0
                     ; cvtsi2sd xmm0, rax
                     ; ucomisd xmm0, Rx(xa)
                     ; jp => slow
                     ; jne => slow
+                    ; xorps xmm0, xmm0
                     ; cvtsi2sd xmm0, rcx
                     ; ucomisd xmm0, Rx(xb)
                     ; jp => slow
@@ -8615,6 +8785,7 @@ impl Em<'_> {
                     ; test rax, rax
                     ; js => slow
                     ; => conv
+                    ; xorps Rx(d), Rx(d)
                     ; cvtsi2sd Rx(d), rdx
                     ; => done
                 );
@@ -16546,6 +16717,18 @@ impl Em<'_> {
                 }
                 dynasm!(self.ops ; mov Rq(d), rax ; jmp => done);
             }
+            ColdTask::MinMaxEq { lbl, done, max, b } => {
+                let nan = self.ops.new_dynamic_label();
+                dynasm!(self.ops ; => lbl);
+                let xb = self.xmm(b, X2);
+                dynasm!(self.ops ; jp => nan);
+                if max {
+                    dynasm!(self.ops ; andpd xmm0, Rx(xb));
+                } else {
+                    dynasm!(self.ops ; orpd xmm0, Rx(xb));
+                }
+                dynasm!(self.ops ; jmp => done ; => nan ; addsd xmm0, Rx(xb) ; jmp => done);
+            }
             ColdTask::BigWordSlow { lbl, done, helper, a, stub } => {
                 dynasm!(self.ops ; => lbl);
                 self.save_vol();
@@ -22131,8 +22314,13 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::MathGuard { .. }
         | Op::GuardCallee { .. }
         | Op::GuardBits { .. }
+        | Op::Random
         | Op::MathF1(..)
+        | Op::Clz32(_)
+        | Op::MinMaxF(..)
+        | Op::MinMaxI(..)
         | Op::MathCall1(..)
+        | Op::Hypot3(..)
         | Op::MathCall2(..)
         | Op::ShapeVals { .. }
         | Op::TryShapeVals { .. }
@@ -22569,7 +22757,11 @@ fn d3_op_never_deopts(op: &Op) -> bool {
             | Op::ImulI(..)
             | Op::ModF(..)
             | Op::MathF1(..)
+            | Op::Clz32(_)
+            | Op::MinMaxF(..)
+            | Op::MinMaxI(..)
             | Op::MathCall1(..)
+            | Op::Hypot3(..)
             | Op::MathCall2(..)
             | Op::HotVals(_)
             | Op::TryShapeVals { .. }
@@ -23467,6 +23659,7 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::TypeOfSame { .. }
             | Op::ModF(..)
             | Op::MathCall1(..)
+            | Op::Hypot3(..)
             | Op::MathCall2(..)
             | Op::CmpT(..)
             | Op::BigBin(..)
@@ -23621,7 +23814,11 @@ fn compute_ta_hoist_plan(
                     | Op::GuardSuper { .. }
                     | Op::GuardCallee { .. }
                     | Op::MathF1(..)
+                    | Op::Clz32(_)
+                    | Op::MinMaxF(..)
+                    | Op::MinMaxI(..)
                     | Op::MathCall1(..)
+                    | Op::Hypot3(..)
                     | Op::MathCall2(..) => {}
                     Op::GetIndex {
                         obj,

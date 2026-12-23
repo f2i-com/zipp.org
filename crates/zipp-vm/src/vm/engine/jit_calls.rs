@@ -2900,6 +2900,15 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         self.maybe_gc();
         self.jit.hot.call_depth += 1;
         let r: Result<Value, Thrown> = match op {
+            crate::vm::COLD_OP_MATH => match self.func(func_id as usize).code.get(ip).copied() {
+                Some(Instr::MathOp { op, callee, this_v, arg_base, argc, .. }) => {
+                    self.math_op_value(func_id, base, op, callee, this_v, arg_base, argc)
+                }
+                _ => {
+                    self.jit.hot.call_depth -= 1;
+                    return SELF_CALL_DEOPT;
+                }
+            },
             0 => self.object_rest_value(
                 base,
                 func_id,

@@ -7797,64 +7797,8 @@ pub(crate) fn compile_proto_mem(
                 rc_pending = FcEffect::Write(dst);
             }
             Instr::Mod { dst, a, b } => {
-                // Integer-valued Number remainder, copied from the MEM-region
-                // path.  Every unsupported case exits at this exact ip before
-                // observable coercion: the interpreter owns fractional/zero,
-                // BigInt and object-ToNumeric semantics.
-                let as_dbl = ops.new_dynamic_label();
-                let mod_done = ops.new_dynamic_label();
-                let rem_signed = ops.new_dynamic_label();
-                if crate::codegen::int_mod_enabled() {
-                    let dbl_mod = ops.new_dynamic_label();
-                    if let Some(d) = prev_load_int(ip, b).filter(|&d| d > 0 && a != b) {
-                        emit_int_mod_imm(&mut ops, dst, a, d, dbl_mod, mod_done);
-                    } else {
-                        emit_int_mod_fast(&mut ops, dst, a, b, dbl_mod, mod_done);
-                    }
-                    dynasm!(ops ; => dbl_mod);
-                }
-                load_num_xmm(&mut ops, a, 0, bail);
-                load_num_xmm(&mut ops, b, 1, bail);
-                dynasm!(ops
-                    ; cvttsd2si rax, xmm0
-                    ; cvttsd2si rcx, xmm1
-                    ; test rcx, rcx
-                    ; jz => bail
-                    // Avoid the sole signed-idiv overflow (#DE): MIN / -1.
-                    // Bailing for every divisor -1 also preserves ±0 exactly.
-                    ; cmp rcx, -1
-                    ; je => bail
-                    ; cvtsi2sd xmm2, rax
-                    ; ucomisd xmm2, xmm0
-                    ; jp => bail
-                    ; jne => bail
-                    ; cvtsi2sd xmm2, rcx
-                    ; ucomisd xmm2, xmm1
-                    ; jp => bail
-                    ; jne => bail
-                    ; cqo
-                    ; idiv rcx
-                    // A zero remainder inherits the dividend's sign in JS.
-                    ; test rdx, rdx
-                    ; jnz => rem_signed
-                    ; movq rax, xmm0
-                    ; test rax, rax
-                    ; js => bail
-                    ; => rem_signed
-                    ; movsxd r8, edx
-                    ; cmp r8, rdx
-                    ; jne => as_dbl
-                    ; mov r8, QWORD INT_TAG as i64
-                    ; mov eax, edx
-                    ; or rax, r8
-                    ; mov [rbx + dreg(dst)], rax
-                    ; jmp => mod_done
-                    ; => as_dbl
-                    ; cvtsi2sd xmm0, rdx
-                    ; movq rax, xmm0
-                    ; mov [rbx + dreg(dst)], rax
-                    ; => mod_done
-                );
+                let fb = if arith_fb_base != 0 { arith_fb_base + ip as u64 } else { 0 };
+                emit_mod(&mut ops, dst, a, b, prev_load_int(ip, b), Some(fb), bail);
                 emit_region_bail(&mut ops, ip, bail, epilogue);
             }
             Instr::CheckCoercible { src } => {

@@ -1329,60 +1329,7 @@ pub(crate) fn emit_inline_leaf_call(
             }
             Instr::Mod { dst: d, a, b } => {
                 let bail = ops.new_dynamic_label();
-                let as_dbl = ops.new_dynamic_label();
-                let mod_done = ops.new_dynamic_label();
-                let rem_nz = ops.new_dynamic_label();
-                if crate::codegen::int_mod_enabled() {
-                    let dbl_mod = ops.new_dynamic_label();
-                    emit_int_mod_fast(ops, rg(d), rg(a), rg(b), dbl_mod, mod_done);
-                    dynasm!(ops ; => dbl_mod);
-                }
-                load_num_xmm(ops, rg(a), 0, bail);
-                load_num_xmm(ops, rg(b), 1, bail);
-                dynasm!(ops
-                    ; cvttsd2si rax, xmm0
-                    ; cvttsd2si rcx, xmm1
-                    ; test rcx, rcx
-                    ; jz => bail
-                    // idiv #DE guard: i64::MIN % -1 overflows the quotient and
-                    // faults the process. `a % -1` is ±0 and rare — bail and let
-                    // the interpreter get the sign right (the B116 hazard).
-                    ; cmp rcx, -1
-                    ; je => bail
-                    ; cvtsi2sd xmm2, rax
-                    ; ucomisd xmm2, xmm0
-                    ; jp => bail                     // NaN: unordered, `jne` misses
-                    ; jne => bail
-                    ; cvtsi2sd xmm2, rcx
-                    ; ucomisd xmm2, xmm1
-                    ; jp => bail
-                    ; jne => bail
-                    ; cqo
-                    ; idiv rcx
-                    // Zero remainder from a NEGATIVE dividend (incl. -0.0, which
-                    // passes the integer guard: 0.0 == -0.0) is -0 in JS — boxing
-                    // Int(0) loses the sign. xmm0 still holds the original
-                    // dividend; bail and let the interpreter make the double.
-                    ; test rdx, rdx
-                    ; jnz => rem_nz
-                    ; movq rax, xmm0
-                    ; test rax, rax
-                    ; js => bail
-                    ; => rem_nz
-                    ; movsxd r8, edx
-                    ; cmp r8, rdx
-                    ; jne => as_dbl
-                    ; mov r8, QWORD INT_TAG as i64
-                    ; mov eax, edx
-                    ; or rax, r8
-                    ; mov [rbx + dreg(rg(d))], rax
-                    ; jmp => mod_done
-                    ; => as_dbl
-                    ; cvtsi2sd xmm0, rdx
-                    ; movq rax, xmm0
-                    ; mov [rbx + dreg(rg(d))], rax
-                    ; => mod_done
-                );
+                emit_mod(ops, rg(d), rg(a), rg(b), None, Some(0), bail);
                 emit_region_bail(ops, call_ip, bail, epilogue);
             }
             Instr::AddInt { dst: d, a, imm, upd } => {
@@ -2038,60 +1985,8 @@ pub(crate) fn emit_mi_body(
             }
             Instr::Mod { dst: d, a, b } => {
                 let bail = ops.new_dynamic_label();
-                let as_dbl = ops.new_dynamic_label();
-                let mod_done = ops.new_dynamic_label();
-                let rem_nz = ops.new_dynamic_label();
-                if crate::codegen::int_mod_enabled() {
-                    let dbl_mod = ops.new_dynamic_label();
-                    emit_int_mod_fast(ops, rg(d), rg(a), rg(b), dbl_mod, mod_done);
-                    dynasm!(ops ; => dbl_mod);
-                }
-                load_num_xmm(ops, rg(a), 0, bail);
-                load_num_xmm(ops, rg(b), 1, bail);
-                dynasm!(ops
-                    ; cvttsd2si rax, xmm0
-                    ; cvttsd2si rcx, xmm1
-                    ; test rcx, rcx
-                    ; jz => bail
-                    // idiv #DE guard: i64::MIN % -1 overflows the quotient and
-                    // faults the process. `a % -1` is ±0 and rare — bail and let
-                    // the interpreter get the sign right (the B116 hazard).
-                    ; cmp rcx, -1
-                    ; je => bail
-                    ; cvtsi2sd xmm2, rax
-                    ; ucomisd xmm2, xmm0
-                    ; jp => bail                     // NaN: unordered, `jne` misses
-                    ; jne => bail
-                    ; cvtsi2sd xmm2, rcx
-                    ; ucomisd xmm2, xmm1
-                    ; jp => bail
-                    ; jne => bail
-                    ; cqo
-                    ; idiv rcx
-                    // Zero remainder from a NEGATIVE dividend (incl. -0.0, which
-                    // passes the integer guard: 0.0 == -0.0) is -0 in JS — boxing
-                    // Int(0) loses the sign. xmm0 still holds the original
-                    // dividend; bail and let the interpreter make the double.
-                    ; test rdx, rdx
-                    ; jnz => rem_nz
-                    ; movq rax, xmm0
-                    ; test rax, rax
-                    ; js => bail
-                    ; => rem_nz
-                    ; movsxd r8, edx
-                    ; cmp r8, rdx
-                    ; jne => as_dbl
-                    ; mov r8, QWORD INT_TAG as i64
-                    ; mov eax, edx
-                    ; or rax, r8
-                    ; mov [rbx + dreg(rg(d))], rax
-                    ; jmp => mod_done
-                    ; => as_dbl
-                    ; cvtsi2sd xmm0, rdx
-                    ; movq rax, xmm0
-                    ; mov [rbx + dreg(rg(d))], rax
-                    ; => mod_done
-                );
+                // Such a body makes no calls: a fraction is the interpreter's.
+                emit_mod(ops, rg(d), rg(a), rg(b), None, None, bail);
                 emit_region_bail(ops, call_ip, bail, epilogue);
             }
             Instr::AddInt { dst: d, a, imm, upd } => {

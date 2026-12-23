@@ -1072,7 +1072,13 @@ pub(crate) enum Op {
     /// `Math`'s method `op` is the intrinsic: through `recv` (the receiver a
     /// `Math.<op>` read was made on) or the global `gidx` (a bare `MathOp`);
     /// anything else fails.
-    MathGuard { recv: Option<V>, gidx: u32, op: MathFn },
+    MathGuard { recv: Option<V>, gidx: u32, op: u8 },
+    /// `Math.max` (or `min`) of two doubles, and of two i32s.
+    MinMaxF(bool, V, V),
+    MinMaxI(bool, V, V),
+    Clz32(V),
+    /// `Math.random()`: steps `Vm::rng_state`.
+    Random,
     /// `v` is `Math`'s intrinsic `op`; anything else fails.
     GuardCallee { v: V, op: MathFn },
     /// `v` equals the exact boot intrinsic Value `bits` (e.g. `Boolean`);
@@ -1084,6 +1090,7 @@ pub(crate) enum Op {
     /// `Math.<op>` through its pure helpers.
     MathCall1(MathFn, V),
     MathCall2(MathFn, V, V),
+    Hypot3(V, V, V),
     /// `Math.imul` on ToInt32s.
     ImulI(V, V),
     /// `a % b` on Numbers (fmod).
@@ -1370,6 +1377,7 @@ impl Op {
                 | Op::StrAppend(..)
                 | Op::MathCall1(..)
                 | Op::MathCall2(..)
+                | Op::Hypot3(..)
                 | Op::StrictEqH(..)
                 | Op::StrictEqId { .. }
                 | Op::NewLane { .. }
@@ -1599,6 +1607,7 @@ impl Op {
             | Op::UpvalGet(_)
             | Op::GuardSuper { .. }
             | Op::DvIntrinsic { .. }
+            | Op::Random
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { ref vals, .. } | Op::NewArrayLit { ref vals, .. } => {
                 for &u in vals {
@@ -1708,6 +1717,7 @@ impl Op {
             | Op::GuardCallee { v: a, .. }
             | Op::GuardBits { v: a, .. }
             | Op::MathF1(_, a)
+            | Op::Clz32(a)
             | Op::MathCall1(_, a)
             | Op::BitNotI(a)
             | Op::TypeOf(a)
@@ -1789,6 +1799,8 @@ impl Op {
             | Op::SetPropAdd { obj: a, val: b, .. }
             | Op::CalleeUpvalSet { callee: a, val: b, .. }
             | Op::MathCall2(_, a, b)
+            | Op::MinMaxF(_, a, b)
+            | Op::MinMaxI(_, a, b)
             | Op::ImulI(a, b)
             | Op::ModF(a, b)
             | Op::AddT(a, b)
@@ -1828,7 +1840,8 @@ impl Op {
                 f(a);
                 f(b);
             }
-            Op::IsArray { val: a, callee: b, this_v: c, .. }
+            Op::Hypot3(a, b, c)
+            | Op::IsArray { val: a, callee: b, this_v: c, .. }
             | Op::ObjectKeys { obj: a, callee: b, this_v: c, .. }
             | Op::StoreSlot { vals: a, obj: b, val: c, .. }
             | Op::StoreSlotOrSlow { vals: a, obj: b, val: c, .. }
@@ -1906,6 +1919,7 @@ impl Op {
             | Op::UpvalGet(_)
             | Op::GuardSuper { .. }
             | Op::DvIntrinsic { .. }
+            | Op::Random
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { vals, .. } | Op::NewArrayLit { vals, .. } => {
                 for u in vals.iter_mut() {
@@ -2020,6 +2034,7 @@ impl Op {
             | Op::GuardCallee { v: a, .. }
             | Op::GuardBits { v: a, .. }
             | Op::MathF1(_, a)
+            | Op::Clz32(a)
             | Op::MathCall1(_, a)
             | Op::BitNotI(a)
             | Op::TypeOf(a)
@@ -2103,6 +2118,8 @@ impl Op {
             | Op::SetPropAdd { obj: a, val: b, .. }
             | Op::CalleeUpvalSet { callee: a, val: b, .. }
             | Op::MathCall2(_, a, b)
+            | Op::MinMaxF(_, a, b)
+            | Op::MinMaxI(_, a, b)
             | Op::ImulI(a, b)
             | Op::ModF(a, b)
             | Op::AddT(a, b)
@@ -2142,7 +2159,8 @@ impl Op {
                 *a = f(*a);
                 *b = f(*b);
             }
-            Op::IsArray { val: a, callee: b, this_v: c, .. }
+            Op::Hypot3(a, b, c)
+            | Op::IsArray { val: a, callee: b, this_v: c, .. }
             | Op::ObjectKeys { obj: a, callee: b, this_v: c, .. }
             | Op::StoreSlot { vals: a, obj: b, val: c, .. }
             | Op::StoreSlotOrSlow { vals: a, obj: b, val: c, .. }
@@ -3031,10 +3049,17 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
         } if a
             .math
             .is_some_and(|g| g.op_callee_bits[op as usize] != 0 && g.op_slot[op as usize] != u32::MAX)
-            && (1..=2).contains(&argc)
-            && super::super::emit_misc::math_op_emittable(op, argc)
+            && !math_called(op, argc)
             && (callee != crate::bytecode::NO_REG || this_v < crate::bytecode::BARE_MATH_BY_NAME) =>
         {
+            let mut u: Vec<u16> = (arg_base..arg_base + argc).collect();
+            if callee != crate::bytecode::NO_REG {
+                u.push(callee);
+                u.push(this_v);
+            }
+            (u, Some(dst))
+        }
+        Instr::MathOp { dst, op, callee, this_v, arg_base, argc } if top && math_called(op, argc) => {
             let mut u: Vec<u16> = (arg_base..arg_base + argc).collect();
             if callee != crate::bytecode::NO_REG {
                 u.push(callee);
@@ -3123,10 +3148,28 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
 fn math_f1_inline(op: MathFn) -> bool {
     crate::codegen::math_inline_enabled()
         && match op {
-            MathFn::Sqrt | MathFn::Abs => true,
-            MathFn::Floor | MathFn::Ceil | MathFn::Trunc => crate::codegen::x86_has!("sse4.1"),
+            MathFn::Sqrt | MathFn::Abs | MathFn::Fround | MathFn::Sign => true,
+            MathFn::Floor | MathFn::Ceil | MathFn::Trunc | MathFn::Round => crate::codegen::x86_has!("sse4.1"),
             _ => false,
         }
+}
+
+/// Whether `Math.<op>` of `argc` arguments is the interpreter's own arm, as
+/// a call: `hypot` of more than three, no arguments, too many.
+fn math_called(op: MathFn, argc: u16) -> bool {
+    !super::super::emit_misc::math_op_emittable(op, argc) || (matches!(op, MathFn::Hypot) && argc > 3)
+}
+
+/// Whether `**` is of Numbers: one operand is, and the other then is one or
+/// throws.
+fn pow_of_numbers(a: Rep, b: Rep) -> bool {
+    let num = |r| matches!(r, Rep::I32 | Rep::F64);
+    (num(a) && (num(b) || b == Rep::Tagged)) || (num(b) && a == Rep::Tagged)
+}
+
+/// `Math.<op>` of an integer that is that integer.
+fn math_keeps_int(op: MathFn) -> bool {
+    matches!(op, MathFn::Floor | MathFn::Ceil | MathFn::Round | MathFn::Trunc)
 }
 
 fn is_private(p: &FuncProto, name: u32) -> bool {
@@ -3268,11 +3311,17 @@ fn result_rep(i: &Instr, reps: &[Rep], p: &FuncProto, call: Rep, over: Option<Re
         | Instr::CallMethodSpread { .. }
         | Instr::NewSpread { .. }
         | Instr::CallSpread { .. }
-        | Instr::ArrayFrom { .. }
-        | Instr::Pow { .. } => Rep::Tagged,
+        | Instr::ArrayFrom { .. } => Rep::Tagged,
         Instr::Mod { .. } => Rep::F64,
-        Instr::MathOp { op, .. } => {
-            if matches!(op, MathFn::Imul) {
+        Instr::Pow { a, b, .. } if pow_of_numbers(reps[a as usize], reps[b as usize]) => Rep::F64,
+        Instr::Pow { .. } => Rep::Tagged,
+        Instr::MathOp { op, arg_base, argc, .. } => {
+            let int = || (arg_base..arg_base + argc).all(|r| reps[r as usize] == Rep::I32);
+            if math_called(op, argc) {
+                Rep::Tagged
+            } else if matches!(op, MathFn::Imul | MathFn::Clz32)
+                || ((matches!(op, MathFn::Min | MathFn::Max) || math_keeps_int(op)) && int())
+            {
                 Rep::I32
             } else {
                 Rep::F64
@@ -7722,14 +7771,28 @@ fn translate(
             arg_base,
             argc,
         } => {
-            let g = f.math?;
             let s = fs.id(b, defs);
+            if math_called(op, argc) {
+                defs[dst as usize] = b.push_out(
+                    Op::CallOut {
+                        helper: helper(crate::vm::jit_cold_op_ic as *const ()),
+                        ip: ip as u32,
+                        packed: 0,
+                        argc: crate::vm::COLD_OP_MATH as u16,
+                        lane: CallLane::None,
+                    },
+                    Rep::Tagged,
+                    Some(s),
+                );
+                return Some(Flow::Next);
+            }
+            let g = f.math?;
             if callee == crate::bytecode::NO_REG {
                 b.push_out(
                     Op::MathGuard {
                         recv: None,
                         gidx: this_v as u32,
-                        op,
+                        op: op as u8,
                     },
                     Rep::Void,
                     Some(s),
@@ -7744,7 +7807,31 @@ fn translate(
                 }
             }
             let x = defs[arg_base as usize];
-            defs[dst as usize] = if argc == 2 {
+            let args = arg_base as usize..(arg_base + argc) as usize;
+            let int = defs[args.clone()].iter().all(|&v| b.rep(v) == Rep::I32);
+            defs[dst as usize] = if matches!(op, MathFn::Min | MathFn::Max) {
+                // Every argument is a Number before any is compared.
+                let max = matches!(op, MathFn::Max);
+                let nums: Vec<V> =
+                    args.map(|r| if int { defs[r] } else { b.f64(defs[r], fs, defs) }).collect();
+                let mut m = nums[0];
+                for &y in &nums[1..] {
+                    m = if int {
+                        b.emit(Op::MinMaxI(max, m, y), Rep::I32)
+                    } else {
+                        b.emit(Op::MinMaxF(max, m, y), Rep::F64)
+                    };
+                }
+                m
+            } else if int && math_keeps_int(op) {
+                x
+            } else if matches!(op, MathFn::Clz32) {
+                let xi = b.i32(x, fs, defs);
+                b.emit(Op::Clz32(xi), Rep::I32)
+            } else if argc == 3 {
+                let [x, y, z] = [0, 1, 2].map(|k| b.f64(defs[arg_base as usize + k], fs, defs));
+                b.emit(Op::Hypot3(x, y, z), Rep::F64)
+            } else if argc == 2 {
                 let y = defs[arg_base as usize + 1];
                 if matches!(op, MathFn::Imul) {
                     let xi = b.i32(x, fs, defs);
@@ -7753,7 +7840,11 @@ fn translate(
                 } else {
                     let xf = b.f64(x, fs, defs);
                     let yf = b.f64(y, fs, defs);
-                    b.emit(Op::MathCall2(op, xf, yf), Rep::F64)
+                    if matches!(op, MathFn::Pow) {
+                        b.pow(xf, yf)
+                    } else {
+                        b.emit(Op::MathCall2(op, xf, yf), Rep::F64)
+                    }
                 }
             } else {
                 let xf = b.f64(x, fs, defs);
@@ -8458,7 +8549,7 @@ fn translate(
                     Op::MathGuard {
                         recv: Some(o),
                         gidx: 0,
-                        op,
+                        op: op as u8,
                     },
                     Rep::Void,
                     Some(s),
@@ -8932,6 +9023,20 @@ fn translate(
                     let cv = b.konst(Op::ConstTagged(value), Rep::Tagged);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
                     b.inline_call(callee_info, fid, Some(cv), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
+                }
+                _ if argc == 0
+                    && f.is_top
+                    && !f.generic(ip)
+                    && f.math.is_some_and(|g| {
+                        let k = super::super::MATH_GUARD_RANDOM as usize;
+                        g.op_callee_bits[k] != 0 && g.op_slot[k] != u32::MAX
+                    })
+                    && f.p.string_constants.get(name as usize).is_some_and(|k| k == "random") =>
+                {
+                    let o = b.tagged(defs[obj as usize]);
+                    let guard = Op::MathGuard { recv: Some(o), gidx: 0, op: super::super::MATH_GUARD_RANDOM };
+                    b.push_out(guard, Rep::Void, Some(s));
+                    b.push_out(Op::Random, Rep::F64, Some(s))
                 }
                 _ if f.dv_sites.is_some_and(|m| m.contains_key(&ip)) => {
                     let slot = f.dv_sites.expect("checked")[&ip];
@@ -10491,6 +10596,11 @@ fn translate(
                 Rep::Tagged,
                 Some(s),
             );
+        }
+        Instr::Pow { dst, a, b: c } if pow_of_numbers(b.rep(defs[a as usize]), b.rep(defs[c as usize])) => {
+            let x = b.f64(defs[a as usize], fs, defs);
+            let y = b.f64(defs[c as usize], fs, defs);
+            defs[dst as usize] = b.pow(x, y);
         }
         Instr::Pow { dst, .. } | Instr::DeleteProp { dst, .. }
             if super::opt_call_spread_cold_enabled() =>
@@ -12251,6 +12361,15 @@ impl Builder<'_> {
                 self.memo.push((v, Rep::F64, c));
                 c
             }
+        }
+    }
+
+    /// `x ** y` (`js_pow`). `MathF1` of `Pow` is the square root it has.
+    fn pow(&mut self, x: V, y: V) -> V {
+        match self.insts[y as usize].op {
+            Op::ConstF64(2.0) => self.emit(Op::MulF(x, x), Rep::F64),
+            Op::ConstF64(0.5) => self.emit(Op::MathF1(MathFn::Pow, x), Rep::F64),
+            _ => self.emit(Op::MathCall2(MathFn::Pow, x, y), Rep::F64),
         }
     }
 

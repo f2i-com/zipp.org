@@ -218,6 +218,10 @@ pub(crate) const JIT_HTMLDDA_SCALAR_ENABLED_OFFSET: usize =
 pub(crate) const JIT_TYPEOF_SPECIAL_MAX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, typeof_special_max);
 
+/// `Vm::rng_state`, which `Math.random` steps in compiled code.
+#[cfg(jit_native)]
+pub(crate) const JIT_RNG_STATE_OFFSET: usize = core::mem::offset_of!(Vm<'static>, rng_state);
+
 /// VM-relative bases pinned by Tier-C whole-function entry code. These are
 /// explicit mirrors rather than offsets into `Vec`: Rust does not expose a
 /// stable `Vec` layout. Globals never grow after boot; the versions and IC

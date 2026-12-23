@@ -4545,19 +4545,24 @@ impl<'p> Vm<'p> {
                 // call (`emit_math_identity_guard`). An op whose property is
                 // missing, an accessor, replaced or foreign-realm stays `0`
                 // and keeps the helper-call guard.
-                use crate::bytecode::MATH_FN_COUNT;
-                debug_assert_eq!(native::MATH_METHODS.len(), MATH_FN_COUNT);
-                let mut op_callee_bits = [0u64; MATH_FN_COUNT];
-                let mut op_callee_ver = [0u32; MATH_FN_COUNT];
-                let mut op_slot = [u32::MAX; MATH_FN_COUNT];
+                use crate::codegen::MATH_GUARDS;
+                debug_assert_eq!(native::MATH_METHODS.len(), MATH_GUARDS - 1);
+                let mut op_callee_bits = [0u64; MATH_GUARDS];
+                let mut op_callee_ver = [0u32; MATH_GUARDS];
+                let mut op_slot = [u32::MAX; MATH_GUARDS];
                 if let HeapObj::Object(map) = self.heap.get(receiver_idx) {
-                    for (i, &(name, _, _)) in native::MATH_METHODS.iter().enumerate() {
+                    let methods = native::MATH_METHODS.iter().map(|m| m.0).chain(["random"]);
+                    for (i, name) in methods.enumerate() {
                         let Some(slot) = map.pos(name) else { continue };
                         if map.attr_at(slot).accessor {
                             continue;
                         }
                         let v = map.val_at(slot);
-                        let id = native::MATH_METHOD_BASE + i as u16;
+                        let id = if i == crate::codegen::MATH_GUARD_RANDOM as usize {
+                            native::MATH_RANDOM
+                        } else {
+                            native::MATH_METHOD_BASE + i as u16
+                        };
                         if self.static_builtin_is_intrinsic("Math", id, v, receiver) {
                             op_callee_bits[i] = v.bits();
                             op_callee_ver[i] = self.heap.version_of(v.heap_index());

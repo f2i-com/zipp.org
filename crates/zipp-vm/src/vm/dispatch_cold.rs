@@ -5972,6 +5972,32 @@ impl<'p> Vm<'p> {
         Ok(ColdFlow::Frame)
     }
 
+    /// `Instr::MathOp` as compiled code calls it: the interpreter's arm.
+    #[cfg(jit_native)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn math_op_value(
+        &mut self,
+        func_id: u32,
+        base: usize,
+        op: crate::bytecode::MathFn,
+        callee: u16,
+        this_v: u16,
+        arg_base: u16,
+        argc: u16,
+    ) -> Result<Value, Thrown> {
+        let intrinsic = if callee == crate::bytecode::NO_REG {
+            self.math_bare_is_intrinsic(op, this_v as u32)
+        } else {
+            let (cv, tv) = (self.get(base, callee), self.get(base, this_v));
+            self.math_method_is_intrinsic(native::MATH_METHOD_BASE + op as u16, cv, tv)
+        };
+        if intrinsic {
+            self.eval_math_value(op, base, arg_base, argc)
+        } else {
+            self.interp_math_op_slow(func_id, base, op, callee, this_v, arg_base, argc)
+        }
+    }
+
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]

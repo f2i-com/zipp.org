@@ -2295,6 +2295,10 @@ pub(crate) extern "efiapi" fn jit_throw(vm: *mut core::ffi::c_void, v: u64) {
     vm.osr_deopt_exempt = true;
 }
 
+/// [`jit_cold_op_ic`]'s code for a whole `Instr::MathOp`.
+#[cfg(jit_native)]
+pub(crate) const COLD_OP_MATH: u32 = 22;
+
 /// Win64 helper for an object rest (`let {a, ...rest} = o`, `op` 0) and a
 /// spread `Math` call (`Math.max(...xs)`, 1) in a Tier C body: the
 /// interpreter's arm for the op (`Vm::jit_cold_op_impl`). A getter and a
@@ -19178,13 +19182,7 @@ pub(crate) extern "efiapi" fn jit_math_two(code: u32, a_bits: u64, b_bits: u64) 
     let a = f64::from_bits(a_bits);
     let b = f64::from_bits(b_bits);
     let r = match op {
-        M::Pow => {
-            if (a == 1.0 || a == -1.0) && (b.is_nan() || b.is_infinite()) {
-                f64::NAN
-            } else {
-                a.powf(b)
-            }
-        }
+        M::Pow => crate::vm::helpers_num2::js_pow(a, b),
         M::Atan2 => a.atan2(b),
         M::Imul => {
             (crate::vm::helpers_num2::to_uint32(a)
@@ -19228,6 +19226,12 @@ pub(crate) extern "efiapi" fn jit_math_two(code: u32, a_bits: u64, b_bits: u64) 
         _ => f64::NAN,
     };
     r.to_bits()
+}
+
+/// Win64 helper: `Math.hypot` of three Numbers. PURE.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_math_hypot3(a: u64, b: u64, c: u64) -> u64 {
+    crate::vm::helpers_num2::hypot_scaled(&[a, b, c].map(f64::from_bits)).to_bits()
 }
 
 /// Win64 helper: `Math.min`, `max` or `hypot` of the `argc` registers at

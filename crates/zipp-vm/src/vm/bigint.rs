@@ -576,14 +576,7 @@ impl<'p> Vm<'p> {
             BigOp::Pow => {
                 let bb = self.to_number(pa)?;
                 let ee = self.to_number(pb)?;
-                // Spec: |base|==1 with a NaN/±Infinity exponent is NaN
-                // (C/Rust powf returns 1 — a deliberate deviation).
-                let p = if (bb == 1.0 || bb == -1.0) && (ee.is_nan() || ee.is_infinite()) {
-                    f64::NAN
-                } else {
-                    bb.powf(ee)
-                };
-                Value::num(p)
+                Value::num(super::helpers_num2::js_pow(bb, ee))
             }
             BigOp::And => Value::int(to_int32(self.to_number(pa)?) & to_int32(self.to_number(pb)?)),
             BigOp::Or => Value::int(to_int32(self.to_number(pa)?) | to_int32(self.to_number(pb)?)),

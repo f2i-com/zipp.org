@@ -4790,7 +4790,9 @@ pub(crate) fn compile_region_regalloc(
 
     let n_ta = ta_plan.pins.len() as i32;
     let xmm_bytes = 16 * used_xmm.len() as i32;
-    let (frame, xmm_off, ta_base, spill_off, probe_off) = if needs_ic {
+    // `%` of a fraction is a call (the arm's `m_frac`).
+    let needs_spill = needs_ic || proto.code[s..=e].iter().any(|i| matches!(i, Instr::Mod { .. }));
+    let (frame, xmm_off, ta_base, spill_off, probe_off) = if needs_spill {
         let xo = 32 + 32 * n_ta;
         let so = xo + xmm_bytes;
         let po = so + 96;
@@ -5253,18 +5255,9 @@ pub(crate) fn compile_region_regalloc(
             // integers in their f64 homes, so the remainder is the i64 `idiv`
             // remainder, and fmod exactness (the true remainder of two f64s is
             // itself an f64) makes the cvtsi2sd back into the home exact.
-            // Everything else DEOPTs to the interpreter AT this ip — nothing is
-            // written before the deopt, the op is pure, re-execution is sound
-            // and the interpreter computes the real `%` (fractional operands,
-            // NaN/Inf, b == 0 → NaN, b == -1, |x| >= 2^63):
-            //   (1) each operand round-trips cvttsd2si/cvtsi2sd (a non-integral,
-            //       NaN, Inf or >= 2^63 value fails; the INT64_MIN "integer
-            //       indefinite" fails its own round-trip except for a literal
-            //       -2^63, which (3) then rejects);
-            //   (2) b == 0 deopts (JS: NaN);
-            //   (3) b == -1 deopts (the one `idiv` #DE case left after (1)-(2):
-            //       INT64_MIN / -1 overflows; a % -1 is ±0 and rare — the
-            //       interpreter gets the sign right).
+            // Everything else (a fraction, NaN, an infinity, |x| >= 2^63, a
+            // divisor of 0, and of -1, which could fault) is `js_rem`'s, a call
+            // with the volatile homes saved around it.
             // A ZERO remainder takes its sign from the ORIGINAL f64 dividend
             // (still unclobbered in its home — `d` is not written yet), which
             // covers both `-0.0 % n` (round-trips as integer 0) and `-6 % 3`
@@ -5273,24 +5266,26 @@ pub(crate) fn compile_region_regalloc(
             Instr::Mod { dst, a, b } if double_mod_enabled() => {
                 let (d, ax, bx) = (xh(&plan, dst), xh(&plan, a), xh(&plan, b));
                 copy_clobber(&mut lc, d);
-                let m_bail = ops.new_dynamic_label();
+                let m_frac = ops.new_dynamic_label();
                 let m_zero = ops.new_dynamic_label();
                 let m_done = ops.new_dynamic_label();
                 dynasm!(ops
                     ; cvttsd2si rax, Rx(ax)
+                    ; xorps xmm0, xmm0
                     ; cvtsi2sd xmm0, rax
                     ; ucomisd xmm0, Rx(ax)
-                    ; jp => m_bail                 // NaN operand (unordered)
-                    ; jne => m_bail                // non-integral / out of i64 range
+                    ; jp => m_frac                 // NaN operand (unordered)
+                    ; jne => m_frac                // non-integral / out of i64 range
                     ; cvttsd2si rcx, Rx(bx)
+                    ; xorps xmm0, xmm0
                     ; cvtsi2sd xmm0, rcx
                     ; ucomisd xmm0, Rx(bx)
-                    ; jp => m_bail
-                    ; jne => m_bail
+                    ; jp => m_frac
+                    ; jne => m_frac
                     ; test rcx, rcx
-                    ; jz => m_bail                 // b == 0 → NaN in the interpreter
+                    ; jz => m_frac                 // b == 0 → NaN
                     ; cmp rcx, -1
-                    ; je => m_bail                 // idiv #DE guard; a % -1 is ±0
+                    ; je => m_frac                 // idiv #DE guard; a % -1 is ±0
                     ; cqo
                     ; idiv rcx                     // remainder → rdx, sign of dividend
                     ; test rdx, rdx
@@ -5307,13 +5302,19 @@ pub(crate) fn compile_region_regalloc(
                     ; and rax, rcx
                     ; movq Rx(d), rax
                     ; jmp => m_done
-                    // Resume at THIS ip: nothing has been written yet (the bail
-                    // precedes the only store to `d`), so every home is still
-                    // consistent and `flush_exit` writes them all back before
-                    // the interpreter re-executes the op with full semantics.
-                    ; => m_bail
-                    ; mov DWORD [rsi], ip as i32
-                    ; jmp => flush_exit
+                    // `js_rem`, off the straight path.
+                    ; => m_frac
+                );
+                emit_probe_spill(&mut ops, spill_off, true);
+                dynasm!(ops
+                    ; movq rcx, Rx(ax)
+                    ; movq rdx, Rx(bx)
+                    ; mov rax, QWORD crate::vm::jit_opt_fmod as *const () as i64
+                    ; call rax
+                );
+                emit_probe_spill(&mut ops, spill_off, false);
+                dynasm!(ops
+                    ; movq Rx(d), rax
                     ; => m_done
                 );
             }

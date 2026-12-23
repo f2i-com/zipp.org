@@ -161,10 +161,7 @@ pub(crate) fn math_unary(op: crate::bytecode::MathFn, x: f64) -> f64 {
 pub(crate) fn math_binary(op: crate::bytecode::MathFn, a: f64, b: f64) -> f64 {
     use crate::bytecode::MathFn as M;
     match op {
-        // Spec: base of magnitude 1 with a NaN/±Infinity exponent is NaN
-        // (C/Rust powf returns 1 for these — a deliberate deviation).
-        M::Pow if (a == 1.0 || a == -1.0) && (b.is_nan() || b.is_infinite()) => f64::NAN,
-        M::Pow => a.powf(b),
+        M::Pow => js_pow(a, b),
         M::Atan2 => a.atan2(b),
         M::Imul => (to_uint32(a).wrapping_mul(to_uint32(b)) as i32) as f64,
         _ => math_unary(op, a),
@@ -1556,11 +1553,33 @@ pub(crate) fn normalize_zero(v: Value) -> Value {
     }
 }
 
+/// JS `**` on two Numbers (Number::exponentiate). A square and a square root
+/// are correctly rounded, which the C library's `pow` is not everywhere
+/// (UCRT's differs from `a * a` once in 1500), and compiled code computes
+/// them itself: every tier has to agree. A power of two is its exponent.
+#[inline]
+pub(crate) fn js_pow(a: f64, b: f64) -> f64 {
+    if b == 2.0 {
+        a * a
+    } else if b == 0.5 {
+        // Of -0 it is +0 and of -Infinity +Infinity.
+        if a == f64::NEG_INFINITY { f64::INFINITY } else { (a + 0.0).sqrt() }
+    } else if a == 2.0 && b == b.trunc() && (-1022.0..=1023.0).contains(&b) {
+        f64::from_bits(((b as i64 + 1023) as u64) << 52)
+    } else if (a == 1.0 || a == -1.0) && !b.is_finite() {
+        // C and Rust answer 1.
+        f64::NAN
+    } else {
+        a.powf(b)
+    }
+}
+
 /// JS `%` on two Numbers (Number::remainder): the truncating remainder, with
 /// the dividend's sign and -0 kept. Two integral operands under 2^53 take the
 /// exact integer remainder: `f64 % f64` is a call to a software `fmod`, and
 /// `(x >>> 0) % n` (an index past 2^31, a hash) is a double on both sides.
-/// The rest (a fraction, a zero divisor, NaN, an infinity) is the IEEE fmod.
+/// The rest (a fraction, a zero divisor, NaN, an infinity) is the IEEE fmod,
+/// by [`fma_rem`] where the machine has the instruction.
 #[inline]
 pub(crate) fn js_rem(x: f64, y: f64) -> f64 {
     const EXACT: f64 = 9_007_199_254_740_992.0;
@@ -1574,8 +1593,43 @@ pub(crate) fn js_rem(x: f64, y: f64) -> f64 {
             0.0
         }
     } else {
-        x % y
+        #[cfg(target_arch = "aarch64")]
+        return fma_rem(x, y);
+        #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        if std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: the machine has it.
+            return unsafe { fma_rem_x86(x, y) };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        return x % y;
     }
+}
+
+/// `x % y` by one division and one fused multiply-add, exact while the
+/// quotient is under 2^53. Rounded to a double and truncated it is the true
+/// one or, having rounded up to an integer, one more; either way
+/// `|x| - q * |y|` is a multiple of `y`'s last place no larger than `y`, so
+/// a double, and one more `y` makes up for the second case.
+#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", not(feature = "safe-sandbox"))))]
+#[inline(always)]
+fn fma_rem(x: f64, y: f64) -> f64 {
+    let (a, b) = (x.abs(), y.abs());
+    if a < b {
+        return x;
+    }
+    let q = a / b;
+    // Not so: a zero divisor, an infinity, NaN.
+    if q < 9_007_199_254_740_992.0 {
+        let r = (-q.trunc()).mul_add(b, a);
+        return (if r < 0.0 { r + b } else { r }).copysign(x);
+    }
+    x % y
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[target_feature(enable = "fma,sse4.1")]
+fn fma_rem_x86(x: f64, y: f64) -> f64 {
+    fma_rem(x, y)
 }
 
 /// [`js_rem`] of two Int-tagged operands: the i32 remainder when it is one,
