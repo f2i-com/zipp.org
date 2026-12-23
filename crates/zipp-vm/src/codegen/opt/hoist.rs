@@ -5706,6 +5706,7 @@ pub(crate) fn optimize_regexp_exec(
                     | Op::NewArrayLit { .. }
                     | Op::NewEmptyColl { .. }
                     | Op::NewObject { .. }
+                    | Op::NewInst { .. }
                     | Op::NewPlannedObject { .. }
                     | Op::NewLane { .. }
                     | Op::NewClass { .. }

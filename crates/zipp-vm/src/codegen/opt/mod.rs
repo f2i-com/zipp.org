@@ -84,6 +84,26 @@ pub(crate) struct HasPropPlan {
     pub(crate) ways: Vec<HasPropWay>,
 }
 
+/// A `New` whose construction may be built in line. `off` once a build found
+/// it cannot: it was made again without it.
+pub(crate) struct NewSite {
+    pub(crate) plan: &'static super::CtorInline,
+    pub(crate) off: std::cell::Cell<bool>,
+}
+
+impl NewSite {
+    pub(crate) fn new(plan: &'static super::CtorInline) -> NewSite {
+        NewSite { plan, off: std::cell::Cell::new(false) }
+    }
+
+    /// The functions the construction runs.
+    pub(crate) fn fids(&self) -> impl Iterator<Item = u32> {
+        let plan = self.plan;
+        let bodies = plan.levels.iter().flat_map(|l| l.body.iter().chain(&l.fields));
+        bodies.chain(plan.methods.iter().map(|(_, b)| b)).map(|b| b.fid)
+    }
+}
+
 /// One inlinable callee's bytecode and cached feedback (`OptCallees::bodies`).
 pub(crate) struct OptCallee<'a> {
     pub(crate) fid: u32,
@@ -108,6 +128,12 @@ pub(crate) struct OptCallee<'a> {
     pub(crate) proto_getters: super::ProtoPolyPlan,
     /// Nested call targets and guarded class-method reads (`ip -> Site`).
     pub(crate) sites: FxHashMap<usize, build::Site>,
+    /// The constructions inside this callee that may be built in line.
+    pub(crate) news: FxHashMap<usize, NewSite>,
+    /// `OptCallees::new_empty_colls` of the callee.
+    pub(crate) new_empty_colls: FxHashMap<usize, (u64, bool)>,
+    /// Whether every class it names has the one value (`Inputs::class_values`).
+    pub(crate) classes_known: bool,
     /// `Jit::ta_site_kinds` of the callee.
     pub(crate) ta_kinds: Vec<u8>,
     /// Plain `Upvals::Vals` `MakeClosure` / `MakeArrow` plans inside this callee
@@ -169,6 +195,8 @@ pub(crate) struct OptCallees<'a> {
     pub(crate) has_prop: FxHashMap<usize, HasPropPlan>,
     /// Zero-arg `new Map()` / `new Set()` sites (`ip -> (ctor_bits, is_set)`).
     pub(crate) new_empty_colls: FxHashMap<usize, (u64, bool)>,
+    /// The `New`s whose construction may be built in line.
+    pub(crate) news: FxHashMap<usize, NewSite>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
     pub(crate) super_ctors: FxHashMap<usize, &'static super::SuperCtorPlan>,
     /// Pure property-append (`AddWay`) `SetProp` sites with no overwrite ways
@@ -1568,6 +1596,7 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         keyed_set: &callees.keyed_set,
         has_prop: &callees.has_prop,
         new_empty_colls: &callees.new_empty_colls,
+        news: &callees.news,
         super_ctors: &callees.super_ctors,
         add_sets: &callees.add_sets,
         harvest_poly: callees.harvest_poly,

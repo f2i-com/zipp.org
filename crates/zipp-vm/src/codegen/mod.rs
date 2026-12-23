@@ -1610,6 +1610,46 @@ pub struct NewLanePlan {
     pub vals: Vec<NewLaneVal>,
 }
 
+/// A construction Tier O may build in line (`Vm::plan_ctor_inline`): the
+/// bodies `new` runs, written into the caller with the instance's fields as
+/// values, and the finished instance allocated at the end (`Op::NewInst`).
+/// Nothing the bodies may hold there can be seen from outside before that, so
+/// whatever fails on the way runs the whole `new` again, as a call.
+#[cfg(jit_native)]
+#[derive(Debug)]
+pub(crate) struct CtorInline {
+    /// The guards, the finished instance's shape and its keys in order (`vals`
+    /// is empty: the bodies say what is stored).
+    pub(crate) lane: NewLanePlan,
+    /// The constructed class first, then its parents to the base.
+    pub(crate) levels: Vec<CtorLevel>,
+    /// The methods the bodies call on `this`, by name.
+    pub(crate) methods: Vec<(String, CtorBody)>,
+}
+
+/// One class of a [`CtorInline`]'s chain (or its plain function).
+#[cfg(jit_native)]
+#[derive(Debug)]
+pub(crate) struct CtorLevel {
+    /// The constructor, or, for a class that wrote none, its fields.
+    pub(crate) body: Option<CtorBody>,
+    /// Whether `body` is a constructor: `new.target` is the class there.
+    pub(crate) written: bool,
+    /// Whether it constructs the next level itself, at its `super(...)`. The
+    /// next level comes before `body` otherwise.
+    pub(crate) derived: bool,
+    /// A derived constructor's fields, for after its `super(...)`.
+    pub(crate) fields: Option<CtorBody>,
+}
+
+/// A function of a [`CtorInline`] and its value.
+#[cfg(jit_native)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CtorBody {
+    pub(crate) fid: u32,
+    pub(crate) bits: u64,
+}
+
 /// One store of a fused run of appends (`AddRunSite`).
 #[cfg(jit_native)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9570,7 +9610,7 @@ pub(crate) use opt::{
     opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,
     has_partial_tail as opt_has_partial_tail, opt_counter_candidate, opt_dispatch_site, opt_keyed_harvest_enabled,
     opt_str_from_char_enabled, plan_callee_ids as opt_plan_callee_ids,
-    opt_loop_ok, plan_nested_sites as opt_plan_nested_sites, MAX_CLASS_ARMS, OsrEntry, OsrKind, OsrState, HasPropPlan, HasPropWay, KeyedGetPlan, OptCallee,
+    opt_loop_ok, plan_nested_sites as opt_plan_nested_sites, MAX_CLASS_ARMS, OsrEntry, OsrKind, OsrState, HasPropPlan, HasPropWay, KeyedGetPlan, NewSite, OptCallee,
     OptCallees,
 };
 mod plan;

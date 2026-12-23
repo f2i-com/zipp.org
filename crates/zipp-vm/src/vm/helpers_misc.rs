@@ -2270,6 +2270,15 @@ pub(crate) extern "efiapi" fn jit_new_ic(
     })
 }
 
+/// More ready objects of slab class `kind`, or ready arrays
+/// (`Heap::ready_more`), for an allocation in line that ran out: 1 when there
+/// are some. Collects nothing, so no value need be rooted across it.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_ready_more(vm: *mut core::ffi::c_void, kind: u32) -> u64 {
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    u64::from(vm.heap.ready_more(kind))
+}
+
 /// Non-GC Win64 helper for Tier O `new Map()` when `callee == map_ctor`,
 /// `gc_requested == 0`, and `obj_realm` is empty: thin settled allocation with
 /// `GEN_LEAF` and `HotMirror::MAP`, skipping `catch_effectful_jit_u64`,

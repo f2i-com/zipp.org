@@ -3157,6 +3157,12 @@ pub(crate) type ReadyFuncs = ReadyWindow<u32>;
 /// Capacity of pre-allocated `HeapObj::Array` slots in [`ReadyArrays`].
 #[cfg(not(feature = "safe-sandbox"))]
 pub(crate) const READY_ARRAY_CAP: usize = 4;
+/// The ready arrays, to [`Heap::ready_more`]: past every slab class.
+#[cfg(jit_native)]
+pub(crate) const READY_ARRAYS_KIND: u32 = 0x100;
+/// The ready closures, likewise.
+#[cfg(jit_native)]
+pub(crate) const READY_CLOSURES_KIND: u32 = 0x101;
 
 /// Pre-allocated ready dense `HeapObj::Array` slots (`next..end` of `buf` of
 /// `u32` slot indices), mirroring [`ReadyClosures`]. Each slot already holds a
@@ -18429,6 +18435,32 @@ impl Heap {
             self.thin_stats[0] += 1;
         }
         self.alloc_object_settled_thin(boxed, shape)
+    }
+
+    /// Refill the ready objects of slab class `kind`, or the ready arrays or
+    /// closures ([`READY_ARRAYS_KIND`], [`READY_CLOSURES_KIND`]), when they
+    /// are out. Nothing is collected: `false`
+    /// leaves that to the caller.
+    #[cfg(jit_native)]
+    pub(crate) fn ready_more(&mut self, kind: u32) -> bool {
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            if kind == READY_ARRAYS_KIND {
+                let ra = &self.ready_arrays;
+                return ra.next != ra.end || self.ready_arrays_refill();
+            }
+            if kind == READY_CLOSURES_KIND {
+                let rc = &self.ready_closures;
+                return rc.next != rc.end || self.ready_closures_refill();
+            }
+            let r = &self.ready[kind as usize];
+            r.next != r.end || self.ready_refill(kind as usize)
+        }
+        #[cfg(feature = "safe-sandbox")]
+        {
+            let _ = kind;
+            false
+        }
     }
 
     /// The next ready object of slab class `class`, refilling the buffer when

@@ -4380,6 +4380,9 @@ pub struct Vm<'p> {
     /// `new` answered that way (`engine::ctor_store`).
     #[cfg(jit_native)]
     ctor_stores: rustc_hash::FxHashMap<u32, engine::ctor_store::CtorStore>,
+    /// The constructions Tier O may build in line, by callee bits.
+    #[cfg(jit_native)]
+    ctor_inlines: rustc_hash::FxHashMap<u64, engine::ctor_inline::CtorInlineMemo>,
     /// The constructor `ctor_store_new` served last: its fid, stores and
     /// proof (a copy of its `ctor_stores` entry, rechecked at every use).
     #[cfg(jit_native)]

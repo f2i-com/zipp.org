@@ -263,6 +263,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) has_prop: &'a FxHashMap<usize, super::HasPropPlan>,
     /// Zero-arg `new Map()` / `new Set()` sites (`ip -> (ctor_bits, is_set)`).
     pub(crate) new_empty_colls: &'a FxHashMap<usize, (u64, bool)>,
+    /// `OptCallees::news`.
+    pub(crate) news: &'a FxHashMap<usize, super::NewSite>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
     pub(crate) super_ctors: &'a FxHashMap<usize, &'static super::super::SuperCtorPlan>,
     /// Pure property-append (`AddWay`) `SetProp` sites (`OptCallees::add_sets`).
@@ -647,6 +649,37 @@ pub(crate) enum Op {
         ip: u32,
         a: u64,
         b: u64,
+        /// In a callee's body, which has no window for the helper: a miss
+        /// runs the whole call again.
+        inlined: bool,
+    },
+    /// Stands for an instance under construction in line (`Virt`). In no
+    /// block, and read by no op of a body that was built.
+    Unmade,
+    /// The callee of a `New` built in line is `plan`'s still (`callee`: its
+    /// value, when that is not known) and nothing its proof read has moved.
+    GuardNew {
+        callee: Option<V>,
+        plan: &'static super::super::NewLanePlan,
+    },
+    /// `StoreGlobal` of the slot may be made as it is: it is routed where it
+    /// was and out of its TDZ. The store itself follows with no frame state
+    /// (`Virt::stores`).
+    GuardGlobalSet(u32),
+    /// The values of an instance made before they were known, because it is in
+    /// one of them (`Builder::inline_new`). Nothing has read it yet.
+    InitInst { obj: V, vals: Vec<V> },
+    /// The instance a construction built in line made (`Builder::inline_new`):
+    /// a ready object of `plan`'s shape and class with these values. Out of
+    /// ready objects, the `New` at `ip` runs as a call (`inlined`: the call it
+    /// is inside does).
+    NewInst {
+        vals: Vec<V>,
+        plan: &'static super::super::NewLanePlan,
+        inlined: bool,
+        ip: u32,
+        packed: u64,
+        argc: u16,
     },
     /// An array or object literal at `ip` through its allocating helper
     /// (`jit_new_array`, `jit_finalize_object`: `vm`, window, `a`, `b`),
@@ -859,6 +892,8 @@ pub(crate) enum Op {
         callee: V,
         ctor_bits: u64,
         is_set: bool,
+        /// As `NewArrayLit`'s.
+        inlined: bool,
         ip: u32,
         packed: u64,
     },
@@ -1263,7 +1298,8 @@ pub(crate) enum Op {
     /// `MakeFunc` via `jit_make_func(vm, (func_id<<32)|ip)`.
     MakeFunc { ip: u32 },
     /// `NewObject` via `jit_new_object(vm, hint)`.
-    NewObject { hint: u16, ip: u32 },
+    /// (`inlined`: as `NewArrayLit`'s.)
+    NewObject { hint: u16, ip: u32, inlined: bool },
     /// `NewPlannedObject` via `jit_new_planned_object(vm, (func_id<<32)|plan)`.
     NewPlannedObject { plan: u32, ip: u32 },
     /// `AppendDataProp` via `jit_append_data_prop(vm, obj, (func_id<<32)|name, val)`.
@@ -1420,6 +1456,7 @@ impl Op {
                 | Op::NewClass { .. }
                 | Op::AllocOut { .. }
                 | Op::Literal { .. }
+                | Op::NewInst { .. }
                 | Op::NewArrayLit { .. }
                 | Op::IterPure { .. }
                 | Op::IterStep { .. }
@@ -1505,6 +1542,8 @@ impl Op {
                 | Op::NewClass { .. }
                 | Op::AllocOut { .. }
                 | Op::Literal { .. }
+                | Op::InitInst { .. }
+                | Op::NewInst { .. }
                 | Op::NewArrayLit { .. }
                 | Op::IterPure { .. }
                 | Op::IterStep { .. }
@@ -1645,7 +1684,13 @@ impl Op {
             | Op::Random
             | Op::RouteGuard
             | Op::MathGuard { recv: None, .. } => {}
-            Op::Literal { ref vals, .. } | Op::NewArrayLit { ref vals, .. } => {
+            Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardNew { callee: None, .. } => {}
+            Op::GuardNew { callee: Some(a), .. } => f(a),
+            Op::InitInst { obj, ref vals } => {
+                f(obj);
+                vals.iter().copied().for_each(f);
+            }
+            Op::Literal { ref vals, .. } | Op::NewArrayLit { ref vals, .. } | Op::NewInst { ref vals, .. } => {
                 for &u in vals {
                     f(u);
                 }
@@ -1970,7 +2015,15 @@ impl Op {
             | Op::Random
             | Op::RouteGuard
             | Op::MathGuard { recv: None, .. } => {}
-            Op::Literal { vals, .. } | Op::NewArrayLit { vals, .. } => {
+            Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardNew { callee: None, .. } => {}
+            Op::GuardNew { callee: Some(a), .. } => *a = f(*a),
+            Op::InitInst { obj, vals } => {
+                *obj = f(*obj);
+                for v in vals {
+                    *v = f(*v);
+                }
+            }
+            Op::Literal { vals, .. } | Op::NewArrayLit { vals, .. } | Op::NewInst { vals, .. } => {
                 for u in vals.iter_mut() {
                     *u = f(*u);
                 }
@@ -2696,6 +2749,9 @@ struct Admit<'a> {
     has_str_from_char: bool,
     /// Plain `Upvals::Vals` closure plans for an inlined callee (`None` at top level).
     plain_closures: Option<&'a FxHashMap<usize, super::super::PlainClosurePlan>>,
+    /// An inlined callee whose class values and constructions are known
+    /// (`OptCallee::news`).
+    news: Option<&'a super::OptCallee<'a>>,
 }
 
 fn collect_cell_regs(p: &FuncProto) -> Vec<u16> {
@@ -2835,7 +2891,7 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
         }
         Instr::MakeArrow { dst, this_reg, .. } if !top && super::opt_closure_inline_enabled() => {
             let plan = a.plain_closures.and_then(|m| m.get(&ip))?;
-            if !(plan.is_vals
+            if !((plan.is_vals || plan.upvalues.is_empty())
                 && plan.this_reg == Some(this_reg)
                 && plan.upvalues.len() <= crate::heap::INLINE_VAL_UPVALS_CAP
                 && crate::heap::ready_objects_enabled()
@@ -3139,8 +3195,14 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             callee,
             arg_base,
             argc,
-        } if top => (args(callee, arg_base, argc), Some(dst)),
-        Instr::LoadClassValue { dst, .. } if top => (vec![], Some(dst)),
+        } if top
+            || a.news.is_some_and(|c| {
+                c.new_empty_colls.contains_key(&ip) || c.news.get(&ip).is_some_and(|n| !n.off.get())
+            }) =>
+        {
+            (args(callee, arg_base, argc), Some(dst))
+        }
+        Instr::LoadClassValue { dst, .. } if top || a.news.is_some_and(|c| c.classes_known) => (vec![], Some(dst)),
         Instr::Mod { dst, a: x, b: y } => (vec![x, y], Some(dst)),
         Instr::MathOp {
             dst,
@@ -3536,6 +3598,7 @@ fn inlinable_ops(
         has_bool_fn,
         has_str_from_char,
         plain_closures: Some(&callee.plain_closures),
+        news: Some(callee),
     };
     let n = c.code.len();
     if n == 0
@@ -3672,6 +3735,19 @@ fn inlinable_ops(
                 break;
             }
         }
+        // A construction built in line inside this one (`Builder::inline_new`).
+        if matches!(*i, Instr::New { .. }) && !callee.new_empty_colls.contains_key(&ip) {
+            let made = callee.news.get(&ip).filter(|_| depth <= 1).and_then(|n| {
+                new_ops(n.plan, false, math, has_bool_fn, has_str_from_char, callees, depth + 1, stack)
+            });
+            match made {
+                Some(k) if total_ops + k <= MAX_INLINE_OPS * 2 => total_ops += k,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
         // Forward-only DAG: every branch target strictly after `ip` and in bounds.
         let fwd = match *i {
             Instr::Jump { target }
@@ -3700,6 +3776,253 @@ fn inlinable_ops(
     } else {
         None
     }
+}
+
+/// For each position of `code`, whether it only leads to a `throw`: the
+/// straight run that ends at one. A construction built in line leaves there
+/// for the call, which throws.
+fn throw_runs(code: &[Instr]) -> Vec<bool> {
+    let mut out = vec![false; code.len()];
+    if !code.iter().any(|i| matches!(i, Instr::Throw { .. })) {
+        return out;
+    }
+    let mut leader = vec![false; code.len()];
+    for (ip, i) in code.iter().enumerate() {
+        let (next, target) = flow(i, ip);
+        if let Some(l) = target.and_then(|t| leader.get_mut(t)) {
+            *l = true;
+        }
+        if target.is_some() || next.is_none() {
+            if let Some(l) = leader.get_mut(ip + 1) {
+                *l = true;
+            }
+        }
+    }
+    for ip in (0..code.len()).rev() {
+        out[ip] = matches!(code[ip], Instr::Throw { .. })
+            || (out.get(ip + 1) == Some(&true) && !leader[ip + 1]);
+    }
+    out
+}
+
+/// The ops of the construction `plan` written in line, when its bodies hold
+/// only what they may there (`translate_virt`). `depth`: of the function with
+/// the `New`. `top`: it is the compiled function, or a construction it makes.
+#[allow(clippy::too_many_arguments)]
+fn new_ops(
+    plan: &super::super::CtorInline,
+    top: bool,
+    math: Option<&MathIntrinsicGuard>,
+    has_bool_fn: bool,
+    has_str_from_char: bool,
+    callees: &FxHashMap<u32, super::OptCallee>,
+    depth: u8,
+    stack: &mut Vec<u32>,
+) -> Option<usize> {
+    let mut total = plan.lane.names.len() + 1;
+    let ctors = plan.levels.iter().flat_map(|l| [(l.body, l.written, l.derived), (l.fields, false, false)]);
+    let methods = plan.methods.iter().map(|(_, m)| (Some(*m), false, false));
+    for (body, written, derived) in ctors.chain(methods) {
+        let Some(body) = body else { continue };
+        let kind = CtorKind { plan, written, derived, top };
+        total += ctor_body_ops(
+            callees.get(&body.fid)?, body.fid, kind, math, has_bool_fn, has_str_from_char, callees, depth, stack,
+        )?;
+        if total > MAX_INLINE_OPS * 2 {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+/// Whether a body of the construction hands `this` on as a value.
+fn construction_keeps_this(plan: &super::super::CtorInline, callees: &FxHashMap<u32, super::OptCallee>) -> bool {
+    let bodies = plan.levels.iter().flat_map(|l| l.body.iter().chain(&l.fields));
+    bodies.chain(plan.methods.iter().map(|(_, m)| m)).any(|b| {
+        callees.get(&b.fid).is_some_and(|c| {
+            c.proto.code.iter().any(|i| {
+                matches!(
+                    i,
+                    Instr::Move { src: 0, .. }
+                        | Instr::MakeArrow { this_reg: 0, .. }
+                        | Instr::SetProp { val: 0, .. }
+                        | Instr::StoreGlobal { src: 0, .. }
+                        | Instr::StoreGlobalStrict { src: 0, .. }
+                        | Instr::StoreGlobalResolved { src: 0, .. }
+                )
+            })
+        })
+    })
+}
+
+/// What a body of a construction is, for [`ctor_body_ops`].
+#[derive(Clone, Copy)]
+struct CtorKind<'a> {
+    plan: &'a super::super::CtorInline,
+    written: bool,
+    derived: bool,
+    /// It may write a global (`Virt::stores`).
+    top: bool,
+}
+
+/// One body of [`new_ops`]: what an inlined callee may hold (`uses_def`),
+/// reads and stores of `this`, calls of its methods, and what allocates.
+#[allow(clippy::too_many_arguments)]
+fn ctor_body_ops(
+    callee: &super::OptCallee,
+    fid: u32,
+    kind: CtorKind,
+    math: Option<&MathIntrinsicGuard>,
+    has_bool_fn: bool,
+    has_str_from_char: bool,
+    callees: &FxHashMap<u32, super::OptCallee>,
+    depth: u8,
+    stack: &mut Vec<u32>,
+) -> Option<usize> {
+    let c = callee.proto;
+    let n = c.code.len();
+    if n == 0
+        || stack.contains(&fid)
+        || c.is_generator
+        || c.is_async
+        || c.lexical_this
+        || c.rest_reg.is_some()
+        || c.arguments_reg.is_some()
+        || !c.eval_sites.is_empty()
+        || n > MAX_INLINE_OPS
+        || c.reg_count as usize > MAX_INLINE_OPS
+        || (c.param_count as usize) >= (c.reg_count as usize).max(1)
+        || !matches!(c.code[n - 1], Instr::Return { .. } | Instr::ReturnUndefined)
+    {
+        return None;
+    }
+    let reads = math_reads_known(&c.code, math);
+    let admit = Admit {
+        p: c,
+        plan: &callee.prop_shape,
+        top: None,
+        strs: &callee.const_strs,
+        poly: &callee.poly,
+        const_props: &callee.const_props,
+        supers: None,
+        callee_sites: (depth == 0 && !callee.sites.is_empty()).then_some(&callee.sites),
+        callee_has_obj: true,
+        math,
+        math_reads: &reads,
+        cell_regs: &[],
+        has_bool_fn,
+        has_str_from_char,
+        plain_closures: Some(&callee.plain_closures),
+        news: Some(callee),
+    };
+    let throws = throw_runs(&c.code);
+    let text = |name: u32| c.string_constants.get(name as usize);
+    let regs = |rs: &[u16]| rs.iter().all(|&r| r < c.reg_count);
+    stack.push(fid);
+    let mut total = n;
+    let mut ok = true;
+    for (ip, i) in c.code.iter().enumerate() {
+        if throws[ip] {
+            continue;
+        }
+        let cost = match *i {
+            Instr::SetProp { obj: 0, name, val, .. } | Instr::DefineField { obj: 0, name, val } => {
+                (!is_private(c, name) && regs(&[val])).then_some(0)
+            }
+            Instr::ThisCheck { src: 0 } => Some(0),
+            Instr::SuperCtorFetch { dst, .. } if kind.derived => regs(&[dst]).then_some(0),
+            Instr::SuperCtor { arg_base, argc, .. } if kind.derived => {
+                (arg_base != 0 && arg_base as u32 + argc as u32 <= c.reg_count as u32).then_some(0)
+            }
+            Instr::LoadNewTarget { dst } if kind.written => (dst != 0 && regs(&[dst])).then_some(0),
+            Instr::CallMethod { obj: 0, name, arg_base, argc, dst } => {
+                let known = text(name).is_some_and(|k| kind.plan.methods.iter().any(|(m, _)| m == k));
+                (known
+                    && dst != 0
+                    && arg_base != 0
+                    && regs(&[dst])
+                    && arg_base as u32 + argc as u32 <= c.reg_count as u32)
+                    .then_some(0)
+            }
+            Instr::NewArray { dst, arg_base, argc } => (dst != 0
+                && regs(&[dst])
+                && inlined_array_ok(argc)
+                && (argc == 0 || arg_base != 0)
+                && arg_base as u32 + argc as u32 <= c.reg_count as u32)
+                .then_some(0),
+            Instr::NewObject { dst, hint } => (dst != 0 && regs(&[dst]) && inlined_object_ok(hint)).then_some(0),
+            Instr::FinalizeObject { dst, plan, val_base, count } => (dst != 0
+                && regs(&[dst])
+                && val_base != 0
+                && val_base as u32 + count as u32 <= c.reg_count as u32
+                && c.static_key_plans.get(plan as usize).is_some_and(|pl| {
+                    pl.runtime_valid()
+                        && !pl.has_element_key()
+                        && pl.len() == count as usize
+                        && (count as usize) < crate::heap::PROP_INDEX_THRESHOLD
+                })
+                && inlined_object_ok(count))
+            .then_some(0),
+            Instr::StoreGlobal { src, .. } | Instr::StoreGlobalStrict { src, .. } | Instr::StoreGlobalResolved { src, .. } => {
+                (kind.top && regs(&[src])).then_some(0)
+            }
+            Instr::UpvalSet { .. } | Instr::Return { .. } => None,
+            _ => uses_def(i, ip, &admit).and_then(|(uses, def)| {
+                // `this` itself may only be read through or moved.
+                let on_this = matches!(*i, Instr::Move { .. } | Instr::GetProp { .. } | Instr::MakeArrow { .. });
+                if !regs(&uses) || def.is_some_and(|d| d == 0 || d >= c.reg_count) || (uses.contains(&0) && !on_this) {
+                    return None;
+                }
+                let (_, target) = flow(i, ip);
+                if target.is_some_and(|t| t <= ip || t >= n) {
+                    return None;
+                }
+                match *i {
+                    Instr::New { .. } if callee.new_empty_colls.contains_key(&ip) => Some(0),
+                    Instr::New { .. } => {
+                        let site = callee.news.get(&ip).filter(|_| depth <= 1)?;
+                        new_ops(site.plan, kind.top, math, has_bool_fn, has_str_from_char, callees, depth + 1, stack)
+                    }
+                    Instr::Call { .. } | Instr::CallWithThis { .. } | Instr::CallMethod { .. }
+                        if callee.sites.contains_key(&ip) =>
+                    {
+                        let site = callee.sites[&ip];
+                        let sub = site.single_fid()?;
+                        inlinable_ops(
+                            callees.get(&sub)?, sub, site.method(), true, math, has_bool_fn, has_str_from_char,
+                            callees, depth + 1, stack,
+                        )
+                    }
+                    Instr::Call { .. } | Instr::CallWithThis { .. } => None,
+                    _ => Some(0),
+                }
+            }),
+        };
+        match cost {
+            Some(k) => total += k,
+            None => {
+                if crate::jitlog_enabled() {
+                    eprintln!("[new] fn{fid}@{ip} not built in line: {i:?}");
+                }
+                ok = false;
+                break;
+            }
+        }
+    }
+    stack.pop();
+    ok.then_some(total)
+}
+
+/// Whether an array of `argc` elements comes from the ready ones.
+fn inlined_array_ok(argc: u16) -> bool {
+    argc as usize <= crate::heap::READY_ARRAY_CAP
+        && crate::heap::ready_objects_enabled()
+        && crate::heap::array_layout().is_some()
+}
+
+/// Whether `{}` with room for `hint` values comes from the ready objects.
+fn inlined_object_ok(hint: u16) -> bool {
+    crate::heap::ready_objects_enabled() && crate::heap::val_slab_class((hint as usize).max(1)).is_some()
 }
 
 /// Where the store at `ip` of an inlined body puts its value in a receiver
@@ -3760,6 +4083,7 @@ fn setter_ops(
         has_bool_fn: false,
         has_str_from_char: false,
         plain_closures: None,
+        news: None,
     };
     let regs = |rs: &[u16]| rs.iter().all(|&r| r < c.reg_count);
     let mut ops = 0;
@@ -4182,6 +4506,7 @@ fn counter_path(
         has_bool_fn: false,
         has_str_from_char: false,
         plain_closures: None,
+        news: None,
     };
     let mut leader = vec![false; c.code.len()];
     leader[0] = true;
@@ -4367,6 +4692,7 @@ fn partial_inline_cold(
         has_bool_fn,
         has_str_from_char,
         plain_closures: Some(&callee.plain_closures),
+        news: None,
     };
     // The blocks, as `inline_cfg` cuts them.
     let mut leader = vec![false; n];
@@ -4649,6 +4975,7 @@ fn callee_reads_this(callee: &super::OptCallee, math: Option<&MathIntrinsicGuard
         has_bool_fn: true,
         has_str_from_char: true,
         plain_closures: Some(&callee.plain_closures),
+        news: None,
     };
     c.code
         .iter()
@@ -4823,7 +5150,7 @@ fn inline_sim(
                 path.push(ip);
                 return Some((Rep::Tagged, path));
             }
-            Instr::Call { .. } | Instr::CallWithThis { .. } | Instr::CallMethod { .. } => return None,
+            Instr::Call { .. } | Instr::CallWithThis { .. } | Instr::CallMethod { .. } | Instr::Throw { .. } => return None,
             Instr::Jump { target } => {
                 if target as usize <= ip {
                     return None;
@@ -5157,6 +5484,11 @@ struct Fn<'a> {
     proto_getters: Option<&'a super::super::ProtoPolyPlan>,
     /// Zero-arg `new Map()` / `new Set()` sites (`ip -> (ctor_bits, is_set)`).
     new_empty_colls: Option<&'a FxHashMap<usize, (u64, bool)>>,
+    /// The constructions to build in line.
+    news: &'a FxHashMap<usize, super::NewSite>,
+    /// Which level of `Builder::virts`' entry this body constructs, for a
+    /// constructor: (the entry, the level).
+    ctor: Option<(usize, usize)>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
     super_ctors: Option<&'a FxHashMap<usize, &'static super::super::SuperCtorPlan>>,
     /// Pure property-append (`AddWay`) `SetProp` sites (top-level only).
@@ -5373,6 +5705,7 @@ pub(crate) fn admits(p: &FuncProto, const_strs: &FxHashMap<u32, u64>, math: Opti
         has_bool_fn: false,
         has_str_from_char: false,
         plain_closures: None,
+        news: None,
     };
     let nregs = p.reg_count as usize;
     p.code.iter().enumerate().all(|(ip, i)| {
@@ -5407,12 +5740,33 @@ fn field_callback(code: &[Instr], ip: usize, inputs: &Inputs, seen: &[(u16, u32,
 pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func> {
     // A partially inlined callee is new ground for the builder: should a
     // body with one decline, it is built again as it was before them.
-    let partial_used = std::cell::Cell::new(false);
-    let first = build_with(p, func_id, inputs, Some(&partial_used));
-    if first.is_none() && partial_used.get() {
-        return build_with(p, func_id, inputs, None);
+    // So is a construction in line: one that cannot be built is turned off
+    // (`NewSite::off`), and after a few, all of them.
+    let turned_off = || {
+        let all = inputs.news.values().chain(inputs.callees.values().flat_map(|c| c.news.values()));
+        all.filter(|n| n.off.get()).count()
+    };
+    let mut off = turned_off();
+    let mut tries = 0;
+    loop {
+        let partial_used = std::cell::Cell::new(false);
+        let news = tries < 4;
+        let built = build_with(p, func_id, inputs, Some(&partial_used), news);
+        if built.is_some() {
+            return built;
+        }
+        let now = turned_off();
+        if now == off {
+            return if partial_used.get() { build_with(p, func_id, inputs, None, news) } else { None };
+        }
+        off = now;
+        tries += 1;
+        if tries == 4 {
+            let all = inputs.news.values().chain(inputs.callees.values().flat_map(|c| c.news.values()));
+            all.for_each(|n| n.off.set(true));
+            off = turned_off();
+        }
     }
-    first
 }
 
 /// [`build`], making partial inline plans when `partial` is given (set when
@@ -5422,6 +5776,7 @@ fn build_with(
     func_id: u32,
     inputs: &Inputs,
     partial: Option<&std::cell::Cell<bool>>,
+    news: bool,
 ) -> Option<Func> {
     let code = &p.code;
     let n = code.len();
@@ -5456,6 +5811,7 @@ fn build_with(
         has_bool_fn,
         has_str_from_char,
         plain_closures: None,
+        news: None,
     };
     let mut ud = Vec::with_capacity(n);
     // The ops of a loop's function this tier does not build: the loop leaves
@@ -5549,6 +5905,23 @@ fn build_with(
         }
         false
     };
+    // The constructions built in line, from the same budget.
+    let mut new_at = rustc_hash::FxHashSet::default();
+    if news && !all_generic {
+        let mut sites: Vec<(usize, &super::NewSite)> =
+            inputs.news.iter().filter(|(ip, _)| span.contains(ip)).map(|(&ip, n)| (ip, n)).collect();
+        sites.sort_unstable_by_key(|&(ip, _)| ip);
+        for (ip, n) in sites {
+            if n.off.get() || is_generic(inputs.generic, ip as u32) {
+                continue;
+            }
+            let cost = new_ops(n.plan, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack);
+            if let Some(cost) = cost.filter(|c| inline_budget + c <= MAX_INLINE_BUDGET) {
+                inline_budget += cost;
+                new_at.insert(ip);
+            }
+        }
+    }
     for (ip, site) in site_ips {
         let deopted = is_generic(inputs.generic, ip as u32);
         let deopted_fid = inputs
@@ -6653,6 +7026,12 @@ fn build_with(
         proto_poly_plans: Vec::new(),
         super_lanes: Vec::new(),
         recv_shape: None,
+        class_values: inputs.class_values,
+        class_epoch: inputs.class_epoch,
+        new_at,
+        virts: Vec::new(),
+        ctor_next: None,
+        new_failed: false,
     };
     // Identify shaped GetProp/SetProp sites that share `(obj, shape)` with at
     // least one other shaped access in the same basic block before a call/reshape
@@ -6837,6 +7216,8 @@ fn build_with(
         proto_data: Some(inputs.proto_data),
         proto_getters: None,
         new_empty_colls: Some(inputs.new_empty_colls),
+        news: inputs.news,
+        ctor: None,
         super_ctors: Some(inputs.super_ctors),
         add_sets: Some(inputs.add_sets),
         slow_global_loads: Some(inputs.slow_global_loads),
@@ -7650,6 +8031,126 @@ fn bigint_sites(
     out
 }
 
+/// [`translate`] of an op on an instance under construction (`Builder::virts`),
+/// or of one only a constructor holds. `None`: any other op. `Some(None)`: one
+/// that cannot be built, as there.
+fn translate_virt(
+    b: &mut Builder,
+    f: &Fn,
+    ip: usize,
+    ins: &Instr,
+    defs: &mut [V],
+    fs: &mut FsCtx,
+) -> Option<Option<Flow>> {
+    let virt = |b: &Builder, v: V| b.virts.iter().rposition(|x| x.this == v);
+    let next = Some(Some(Flow::Next));
+    match *ins {
+        Instr::SetProp { obj, name, val, .. } | Instr::DefineField { obj, name, val } => {
+            let Some(k) = virt(b, defs[obj as usize]) else {
+                return Some(None);
+            };
+            if is_private(f.p, name) {
+                return Some(None);
+            }
+            let key = &f.p.string_constants[name as usize];
+            let v = defs[val as usize];
+            let fields = &mut b.virts[k].fields;
+            match fields.iter_mut().find(|(have, _)| have == key) {
+                Some(field) => field.1 = v,
+                None => fields.push((key.clone(), v)),
+            }
+            next
+        }
+        Instr::GetProp { dst, obj, name } => {
+            let k = virt(b, defs[obj as usize])?;
+            let key = &f.p.string_constants[name as usize];
+            let Some(&(_, v)) = b.virts[k].fields.iter().find(|(have, _)| have == key) else {
+                return Some(None);
+            };
+            defs[dst as usize] = v;
+            next
+        }
+        Instr::CallMethod { dst, obj, name, arg_base, argc } => {
+            let k = virt(b, defs[obj as usize])?;
+            let key = &f.p.string_constants[name as usize];
+            let method = |v: &Virt| {
+                let own = v.fields.iter().any(|(have, _)| have == key);
+                v.plan.methods.iter().find(|(have, _)| have == key && !own).map(|m| m.1)
+            };
+            let Some((body, callee)) = method(&b.virts[k]).and_then(|m| Some((m, f.callees.get(&m.fid)?))) else {
+                return Some(None);
+            };
+            let s = fs.id(b, defs);
+            let args: Vec<V> = (0..argc).map(|a| defs[(arg_base + a) as usize]).collect();
+            let value = b.konst(Op::ConstTagged(body.bits), Rep::Tagged);
+            let blame = f.i32_spec_for_inline(ip);
+            let depth = f.inline_depth + 1;
+            let this = defs[obj as usize];
+            match b.inline_call(callee, body.fid, Some(value), this, &args, s, blame, f.callees, depth, None) {
+                Some(v) => defs[dst as usize] = v,
+                None => return Some(None),
+            }
+            next
+        }
+        Instr::ThisCheck { src } if virt(b, defs[src as usize]).is_some() => next,
+        Instr::SuperCtorFetch { dst, .. } if f.ctor.is_some() => {
+            defs[dst as usize] = b.konst(Op::ConstTagged(Value::UNDEFINED.bits()), Rep::Tagged);
+            next
+        }
+        Instr::SuperCtor { arg_base, argc, .. } => {
+            let (k, level) = f.ctor?;
+            let (this, plan) = (b.virts[k].this, b.virts[k].plan);
+            // The second `super(...)` of one construction throws.
+            if defs[0] != b.virts[k].unmade {
+                return Some(None);
+            }
+            let s = fs.id(b, defs);
+            let args: Vec<V> = (0..argc).map(|a| defs[(arg_base + a) as usize]).collect();
+            let blame = f.i32_spec_for_inline(ip);
+            let made = b.construct_level(k, level + 1, &args, s, blame, f.callees, f.inline_depth - 1).and_then(|()| {
+                let Some(fields) = plan.levels[level].fields else { return Some(()) };
+                b.construct_body(k, None, fields, this, &[], s, blame, f.callees, f.inline_depth - 1)
+            });
+            if made.is_none() {
+                return Some(None);
+            }
+            defs[0] = this;
+            next
+        }
+        Instr::LoadNewTarget { dst } => {
+            let (k, _) = f.ctor?;
+            let bits = b.virts[k].plan.lane.callee_bits;
+            defs[dst as usize] = b.konst(Op::ConstTagged(bits), Rep::Tagged);
+            next
+        }
+        // A constructor leaves with its instance made.
+        Instr::ReturnUndefined if f.ctor.is_some_and(|(k, _)| defs[0] != b.virts[k].this) => Some(None),
+        Instr::Return { .. } if f.ctor.is_some() => Some(None),
+        Instr::StoreGlobal { idx, src } | Instr::StoreGlobalStrict { idx, src } | Instr::StoreGlobalResolved { idx, src } => {
+            if !b.virts[0].top {
+                return Some(None);
+            }
+            let v = b.tagged(defs[src as usize]);
+            let s = fs.id(b, defs);
+            b.push_out(Op::GuardGlobalSet(idx), Rep::Void, Some(s));
+            let stores = &mut b.virts[0].stores;
+            match stores.iter_mut().find(|(have, _)| *have == idx) {
+                Some(store) => store.1 = v,
+                None => stores.push((idx, v)),
+            }
+            next
+        }
+        Instr::LoadGlobal { dst, idx } | Instr::LoadGlobalOrUndefined { dst, idx } => {
+            let &(_, v) = b.virts[0].stores.iter().find(|(have, _)| *have == idx)?;
+            defs[dst as usize] = v;
+            next
+        }
+        // Nothing else outside the instance is written.
+        Instr::UpvalSet { .. } | Instr::SetIndex { .. } => Some(None),
+        _ => None,
+    }
+}
+
 /// One op of `f` at `ip` into the current block. `inline`: the call site's
 /// callee(s), inlined. `None` when the op is not one Tier O builds.
 fn translate(
@@ -7680,6 +8181,11 @@ fn translate(
             let s = fs.id(b, defs);
             defs[dst as usize] = b.push_out(Op::BigBin(op, x, y), Rep::Tagged, Some(s));
             return Some(Flow::Next);
+        }
+    }
+    if !b.virts.is_empty() {
+        if let Some(flow) = translate_virt(b, f, ip, ins, defs, fs) {
+            return flow;
         }
     }
     match *ins {
@@ -7863,6 +8369,20 @@ fn translate(
         } => {
             let s = fs.id(b, defs);
             let packed = ((callee as u64) << 16) | arg_base as u64;
+            if let Some(site) = f.news.get(&ip).filter(|_| !f.is_top || b.new_at.contains(&ip)) {
+                let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                match b.inline_new(f, ip, site.plan, defs[callee as usize], &args, s, packed) {
+                    Some(v) => defs[dst as usize] = v,
+                    None => {
+                        // The innermost one that failed is the one to blame.
+                        if !std::mem::replace(&mut b.new_failed, true) {
+                            site.off.set(true);
+                        }
+                        return None;
+                    }
+                }
+                return Some(Flow::Next);
+            }
             let op = match f.new_lanes.and_then(|m| m.get(&ip)) {
                 Some(&lane) => Op::NewLane {
                     lane,
@@ -7878,6 +8398,7 @@ fn translate(
                         callee: b.tagged(defs[callee as usize]),
                         ctor_bits,
                         is_set,
+                        inlined: !f.is_top,
                         ip: ip as u32,
                         packed,
                     },
@@ -8166,8 +8687,7 @@ fn translate(
             let s = fs.id(b, defs);
             let window = u64::from(f.p.reg_count.max(1));
             let a = window << 32 | (arg_base as u64) << 16 | argc as u64;
-            let op = if f.is_top
-                && (argc as usize) <= crate::heap::READY_ARRAY_CAP
+            let op = if (argc as usize) <= crate::heap::READY_ARRAY_CAP
                 && (arg_base as usize + argc as usize) <= f.p.reg_count as usize
             {
                 let vals: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
@@ -8176,6 +8696,7 @@ fn translate(
                     ip: ip as u32,
                     a,
                     b: 0,
+                    inlined: !f.is_top,
                 }
             } else {
                 Op::AllocOut {
@@ -9983,7 +10504,7 @@ fn translate(
                     child: plan.child,
                     this_reg: remapped_this,
                     parent_upval_count: 0,
-                    is_vals: true,
+                    is_vals: plan.is_vals,
                     upvalues: remapped_upvals,
                 });
                 defs[dst as usize] = b.push_out(
@@ -10021,7 +10542,7 @@ fn translate(
         }
         Instr::NewObject { dst, hint } => {
             let s = fs.id(b, defs);
-            defs[dst as usize] = b.push_out(Op::NewObject { hint, ip: ip as u32 }, Rep::Tagged, Some(s));
+            defs[dst as usize] = b.push_out(Op::NewObject { hint, ip: ip as u32, inlined: !f.is_top }, Rep::Tagged, Some(s));
         }
         Instr::NewPlannedObject { dst, plan } => {
             let s = fs.id(b, defs);
@@ -10985,6 +11506,36 @@ struct Builder<'a> {
     super_lanes: Vec<super::super::SuperLane>,
     /// The receiver of the setter being inlined and its shape.
     recv_shape: Option<(V, u32)>,
+    /// `Inputs::class_values` and `class_epoch`, for inlined callees.
+    class_values: &'a FxHashMap<u32, u64>,
+    class_epoch: u32,
+    /// The top level's `New`s to build in line.
+    new_at: rustc_hash::FxHashSet<usize>,
+    /// The instances under construction, innermost last.
+    virts: Vec<Virt>,
+    /// `Fn::ctor` of the next body inlined.
+    ctor_next: Option<(usize, usize)>,
+    /// A construction could not be built: the body is built again.
+    new_failed: bool,
+}
+
+/// An instance under construction in line: no object yet, its fields values.
+#[derive(Clone)]
+struct Virt {
+    plan: &'static super::super::CtorInline,
+    /// What a register holding the instance holds: read by no op.
+    this: V,
+    /// What `this` is before a derived constructor's `super(...)`: likewise.
+    unmade: V,
+    /// The fields stored so far, in order.
+    fields: Vec<(String, V)>,
+    /// The `New` is the compiled function's own, not one inside a function
+    /// inlined there: what follows it never runs it again.
+    top: bool,
+    /// Global slots the bodies wrote, and their values: nothing may be written
+    /// until the instance is made, when no guard is left to fail. Those of
+    /// the constructions inside this one are here too.
+    stores: Vec<(u32, V)>,
 }
 
 impl Builder<'_> {
@@ -11278,6 +11829,214 @@ impl Builder<'_> {
             reps[1 + k] = self.rep(a);
         }
         inline_sim(callee, reps, args.len(), self.const_globals).map(|(_, path)| path)
+    }
+
+    /// The construction `plan` of the `New` at `ip`, in line: the finished
+    /// instance. Nothing before `Op::NewInst` can be seen from outside, so
+    /// every guard takes the `New`'s frame state and runs it again as a call.
+    #[allow(clippy::too_many_arguments)]
+    fn inline_new(
+        &mut self,
+        f: &Fn,
+        ip: usize,
+        plan: &'static super::super::CtorInline,
+        callee: V,
+        args: &[V],
+        s: u32,
+        packed: u64,
+    ) -> Option<V> {
+        let lane = &plan.lane;
+        let known = match self.insts[callee as usize].op {
+            Op::ClassConst { bits, .. } | Op::ConstTagged(bits) => Some(bits),
+            _ => None,
+        };
+        let callee = match known {
+            Some(bits) if bits == lane.callee_bits => None,
+            Some(_) => return None,
+            None => Some(self.tagged(callee)),
+        };
+        self.push_out(Op::GuardNew { callee, plan: lane }, Rep::Void, Some(s));
+        let first = self.insts.len();
+        // Two values of their own that stand for the instance: never placed
+        // in a block, so whatever reads one was not built for it.
+        let stand_in = |b: &mut Self| b.push(Op::Unmade, Rep::Tagged, None);
+        let unmade = stand_in(self);
+        // An instance some value of its own holds (`new Child(this)`, an
+        // arrow) is made first, and its fields filled in at the end.
+        let early = construction_keeps_this(plan, f.callees);
+        let made = |vals, inlined| Op::NewInst { vals, plan: lane, inlined, ip: ip as u32, packed, argc: args.len() as u16 };
+        let this = if early {
+            let undefined = self.konst(Op::ConstTagged(Value::UNDEFINED.bits()), Rep::Tagged);
+            self.push_out(made(vec![undefined; lane.names.len()], true), Rep::Tagged, Some(s))
+        } else {
+            stand_in(self)
+        };
+        let k = self.virts.len();
+        self.virts.push(Virt { plan, this, unmade, fields: Vec::new(), top: f.is_top, stores: Vec::new() });
+        self.construct_level(k, 0, args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth)?;
+        debug_assert_eq!(self.virts.len(), k + 1);
+        let virt = self.virts.pop()?;
+        if !virt.fields.iter().map(|(key, _)| key).eq(&lane.names) {
+            return None;
+        }
+        let vals: Vec<V> = virt.fields.iter().map(|&(_, v)| v).collect();
+        let stored = || vals.iter().copied().chain(virt.stores.iter().map(|&(_, v)| v));
+        if stored().any(|v| v == unmade || (!early && v == this)) || !self.construction_kept(first, this, unmade, early) {
+            return None;
+        }
+        self.inlined += 1;
+        let this = if early {
+            self.emit(Op::InitInst { obj: this, vals }, Rep::Void);
+            this
+        } else {
+            // With a write to come, the `New` cannot run as a call here.
+            self.push_out(made(vals, !f.is_top || !virt.stores.is_empty()), Rep::Tagged, Some(s))
+        };
+        for (idx, v) in virt.stores {
+            self.push_out(Op::StoreGlobal(idx, v), Rep::Void, None);
+        }
+        Some(this)
+    }
+
+    /// Whether nothing made since `first` read the instance under
+    /// construction. `early`: it is an object already, without its values, so
+    /// it may be stored in what the construction allocates, and nothing may
+    /// be read from any of that.
+    fn construction_kept(&self, first: usize, this: V, unmade: V, early: bool) -> bool {
+        let mut held = vec![this];
+        let mut ok = true;
+        for (at, i) in self.insts.iter().enumerate().skip(first) {
+            let stores = matches!(
+                i.op,
+                Op::NewInst { .. }
+                    | Op::InitInst { .. }
+                    | Op::Literal { .. }
+                    | Op::NewArrayLit { .. }
+                    | Op::MakeClosure { .. }
+            );
+            let mut reads = |u: V| ok &= u != unmade && (!held.contains(&u) || (early && stores));
+            i.op.for_each_operand(&mut reads);
+            if let Op::Phi(from) = &i.op {
+                from.iter().copied().for_each(&mut reads);
+            }
+            if early && stores {
+                held.push(at as V);
+            }
+        }
+        ok
+    }
+
+    /// Level `at` of the construction `self.virts[k]`, and the levels it
+    /// constructs.
+    #[allow(clippy::too_many_arguments)]
+    fn construct_level(
+        &mut self,
+        k: usize,
+        at: usize,
+        args: &[V],
+        s: u32,
+        blame: Option<u32>,
+        callees: &FxHashMap<u32, super::OptCallee>,
+        depth: u8,
+    ) -> Option<()> {
+        let level = self.virts[k].plan.levels.get(at)?;
+        let base = at + 1 == self.virts[k].plan.levels.len();
+        if !level.derived && !base {
+            // No constructor written: the parent's with the same arguments,
+            // then this class's fields.
+            self.construct_level(k, at + 1, args, s, blame, callees, depth)?;
+        }
+        let Some(body) = level.body else {
+            return Some(());
+        };
+        let this = if level.derived { self.virts[k].unmade } else { self.virts[k].this };
+        let args = if level.written { args } else { &[] };
+        let ctor = level.written.then_some((k, at));
+        self.construct_body(k, ctor, body, this, args, s, blame, callees, depth)
+    }
+
+    /// One body of the construction `self.virts[k]`.
+    #[allow(clippy::too_many_arguments)]
+    fn construct_body(
+        &mut self,
+        k: usize,
+        ctor: Option<(usize, usize)>,
+        body: super::super::CtorBody,
+        this: V,
+        args: &[V],
+        s: u32,
+        blame: Option<u32>,
+        callees: &FxHashMap<u32, super::OptCallee>,
+        depth: u8,
+    ) -> Option<()> {
+        let callee = callees.get(&body.fid)?;
+        let value = self.konst(Op::ConstTagged(body.bits), Rep::Tagged);
+        self.ctor_next = ctor;
+        self.inline_call(callee, body.fid, Some(value), this, args, s, blame, callees, depth + 1, None)?;
+        (self.virts.len() == k + 1).then_some(())
+    }
+
+    /// The value `ins` join to, each from the end of its block, at the head
+    /// of the current one: a phi, widened as needed, unless all are one.
+    fn join(&mut self, ins: &[(B, V)]) -> V {
+        let first = ins[0].1;
+        if ins.iter().all(|&(_, v)| v == first) {
+            return first;
+        }
+        let want = ins.iter().fold(self.rep(first), |r, &(_, v)| Rep::join(r, self.rep(v)));
+        let mut from = Vec::with_capacity(ins.len());
+        for &(at, v) in ins {
+            let op = match (self.rep(v), want) {
+                (have, want) if have == want => {
+                    from.push(v);
+                    continue;
+                }
+                (Rep::I32, Rep::F64) => Op::I32ToF64(v),
+                (_, Rep::Tagged) => Op::Box(v),
+                (have, want) => unreachable!("an inlined phi only widens: {have:?} to {want:?}"),
+            };
+            let conv = self.push(op, want, None);
+            self.insts[conv as usize].block = at;
+            self.blocks[at as usize].insts.push(conv);
+            from.push(conv);
+        }
+        self.push_out(Op::Phi(from), want, None)
+    }
+
+    /// The instances under construction where `ins` meet: each has the same
+    /// fields on every way in, or the construction is not built in line.
+    fn join_virts(&mut self, ins: &[(B, &[Virt])]) -> Option<()> {
+        let mut out = ins.first()?.1.to_vec();
+        for (k, virt) in out.iter_mut().enumerate() {
+            for (n, field) in virt.fields.iter_mut().enumerate() {
+                let mut vals = Vec::with_capacity(ins.len());
+                for &(at, virts) in ins {
+                    let from = virts.get(k)?.fields.get(n)?;
+                    if from.0 != field.0 {
+                        return None;
+                    }
+                    vals.push((at, from.1));
+                }
+                field.1 = self.join(&vals);
+            }
+            for (n, store) in virt.stores.iter_mut().enumerate() {
+                let mut vals = Vec::with_capacity(ins.len());
+                for &(at, virts) in ins {
+                    let from = virts.get(k)?.stores.get(n)?;
+                    if from.0 != store.0 {
+                        return None;
+                    }
+                    vals.push((at, from.1));
+                }
+                store.1 = self.join(&vals);
+            }
+            let same = |v: &Virt| v.fields.len() == virt.fields.len() && v.stores.len() == virt.stores.len();
+            if !ins.iter().all(|(_, virts)| same(&virts[k])) {
+                return None;
+            }
+        }
+        self.virts = out;
+        Some(())
     }
 
     fn inline_tail_op(&self, fid: u32, callee_v: V, this_v: V, args: &[V], fs: u32) -> Op {
@@ -11951,7 +12710,7 @@ impl Builder<'_> {
             new_lanes: None,
             ta_regs: &[],
             ta_kinds: &callee_info.ta_kinds,
-            class_values: None,
+            class_values: Some((self.class_values, self.class_epoch)),
             super_parents: None,
             poly: Some(&callee_info.poly),
             const_props: Some(&callee_info.const_props),
@@ -11962,7 +12721,9 @@ impl Builder<'_> {
             proto_data: None,
             proto_getters: (depth == 1 && !callee_info.proto_getters.is_empty())
                 .then_some(&callee_info.proto_getters),
-            new_empty_colls: None,
+            new_empty_colls: Some(&callee_info.new_empty_colls),
+            news: &callee_info.news,
+            ctor: self.ctor_next.take(),
             super_ctors: None,
             add_sets: None,
             const_key_texts: None,
@@ -12130,7 +12891,7 @@ impl Builder<'_> {
             new_lanes: None,
             ta_regs: &[],
             ta_kinds: &callee_info.ta_kinds,
-            class_values: None,
+            class_values: Some((self.class_values, self.class_epoch)),
             super_parents: None,
             poly: Some(&callee_info.poly),
             const_props: Some(&callee_info.const_props),
@@ -12141,7 +12902,9 @@ impl Builder<'_> {
             proto_data: None,
             proto_getters: (depth == 1 && !callee_info.proto_getters.is_empty())
                 .then_some(&callee_info.proto_getters),
-            new_empty_colls: None,
+            new_empty_colls: Some(&callee_info.new_empty_colls),
+            news: &callee_info.news,
+            ctor: self.ctor_next.take(),
             super_ctors: None,
             add_sets: None,
             const_key_texts: None,
@@ -12188,6 +12951,7 @@ impl Builder<'_> {
             Jump(usize),
             Branch { cond: V, t: usize, f: usize },
             Ret,
+            Exit,
         }
         let mut c_entry_ir: Vec<B> = vec![B::MAX; c_nb];
         let mut c_exit_ir: Vec<B> = vec![B::MAX; c_nb];
@@ -12198,6 +12962,10 @@ impl Builder<'_> {
         let mut c_exit_const_objs: Vec<Vec<(V, u32, u32)>> = vec![Vec::new(); c_nb];
         let mut c_exit_globals: Vec<Vec<(u32, V)>> = vec![Vec::new(); c_nb];
         let mut returns: Vec<(B, V)> = Vec::new();
+        // The instances under construction, at each block's end and return.
+        let in_new = !self.virts.is_empty();
+        let mut c_exit_virts: Vec<Vec<Virt>> = vec![Vec::new(); if in_new { c_nb } else { 0 }];
+        let mut ret_virts: Vec<Vec<Virt>> = Vec::new();
         // A counter trace has one hot successor per block, no merges.
         // Save the checked base and SSA value, never a mutable register.
         let defer_stores = partial_plan.is_some_and(|p| p.defer_stores);
@@ -12265,9 +13033,21 @@ impl Builder<'_> {
                         }
                     }
                 }
+                if in_new {
+                    let ins: Vec<(B, &[Virt])> =
+                        preds_cb.iter().map(|&p| (c_exit_ir[p], c_exit_virts[p].as_slice())).collect();
+                    self.join_virts(&ins)?;
+                }
             }
             let mut term: Option<InlineTerm> = None;
-            for ip in c_starts[cb]..c_end_of(cb) {
+            // A construction that throws does so in the call.
+            let leaves = in_new && matches!(code[c_end_of(cb) - 1], Instr::Throw { .. });
+            if leaves {
+                let ip = self.states[call_fs as usize].ip;
+                self.push_out(Op::BailOnly { ip }, Rep::Void, Some(call_fs));
+                term = Some(InlineTerm::Exit);
+            }
+            for ip in c_starts[cb]..if leaves { c_starts[cb] } else { c_end_of(cb) } {
                 if defer_stores {
                     match code[ip] {
                         Instr::SetProp { obj: 0, val, .. } => {
@@ -12323,6 +13103,9 @@ impl Builder<'_> {
                     }
                     Flow::Ret(rv) => {
                         returns.push((self.cur_block, rv));
+                        if in_new {
+                            ret_virts.push(self.virts.clone());
+                        }
                         term = Some(InlineTerm::Ret);
                     }
                     Flow::Exit => unreachable!("inlined callee has no exit"),
@@ -12334,6 +13117,9 @@ impl Builder<'_> {
             let iterm = term.unwrap_or_else(|| InlineTerm::Jump(c_block_of_ip(c_end_of(cb))));
             pending_c_terms.push((exit_id, iterm));
             c_exit_defs[cb] = c_defs;
+            if in_new {
+                c_exit_virts[cb] = self.virts.clone();
+            }
             c_exit_shapes[cb] = std::mem::take(&mut self.shape_memo);
             c_exit_atoms[cb] = std::mem::take(&mut self.atom_memo);
             c_exit_const_objs[cb] = std::mem::take(&mut self.const_obj_memo);
@@ -12383,6 +13169,7 @@ impl Builder<'_> {
                     (term, is_cold(t) || is_cold(f))
                 }
                 InlineTerm::Ret => (Term::Jump(cont_id), false),
+                InlineTerm::Exit => (Term::Exit, false),
             };
             self.blocks[exit_id as usize].term = term;
             if to_cold {
@@ -12422,6 +13209,14 @@ impl Builder<'_> {
         self.cur_preds = returns.iter().map(|&(pb, _)| pb).collect();
         if returns.is_empty() {
             return None;
+        }
+        if in_new {
+            if ret_virts.len() != returns.len() {
+                return None;
+            }
+            let ins: Vec<(B, &[Virt])> =
+                returns.iter().zip(&ret_virts).map(|(&(at, _), virts)| (at, virts.as_slice())).collect();
+            self.join_virts(&ins)?;
         }
         let ret_v = if returns.len() == 1 {
             returns[0].1

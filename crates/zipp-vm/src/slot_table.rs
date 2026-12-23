@@ -1362,6 +1362,21 @@ impl ProtoTable {
         Some(old)
     }
 
+    /// Root `proto` in the next minor collection, as an [`Self::insert`] of it
+    /// does. Compiled code that makes instances of it stores their entries
+    /// itself: from here on `proto` is one the collector knows, or old.
+    #[cfg(jit_native)]
+    pub(crate) fn note_fresh(&mut self, proto: u32) {
+        if !self.fresh_overflow && !self.fresh.contains(&proto) {
+            if self.fresh.len() < FRESH_MAX {
+                self.fresh.push(proto);
+            } else {
+                self.fresh_overflow = true;
+                self.fresh = Vec::new();
+            }
+        }
+    }
+
     /// The heap prototypes stored since [`Self::clear_fresh`], or `None` when
     /// that log overflowed and the whole table must be walked.
     #[inline]

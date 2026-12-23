@@ -79,6 +79,8 @@ mod boot;
 #[cfg(jit_native)]
 mod ctor_flat;
 #[cfg(jit_native)]
+pub(crate) mod ctor_inline;
+#[cfg(jit_native)]
 pub(crate) mod ctor_store;
 mod eval_prog;
 mod jit_calls;

@@ -4736,6 +4736,20 @@ impl<'p> Vm<'p> {
         )
     }
 
+    /// The intrinsic `Map` or `Set` (and whether it is `Set`) that the `new`
+    /// with no arguments at `ip` of `func_id` last named: its callee is the
+    /// global read just before it.
+    #[cfg(jit_native)]
+    fn new_empty_coll(&self, func_id: u32, ip: usize, callee: u16) -> Option<(u64, bool)> {
+        let prev = self.func(func_id as usize).code[ip.checked_sub(1)?];
+        let (Instr::LoadGlobal { dst, idx } | Instr::LoadGlobalOrUndefined { dst, idx }) = prev else {
+            return None;
+        };
+        let v = *self.globals.get(idx as usize).filter(|_| dst == callee)?;
+        let is = |ctor: u32| ctor != 0 && v == Value::heap(ctor);
+        (is(self.map_ctor) || is(self.set_ctor)).then(|| (v.bits(), !is(self.map_ctor)))
+    }
+
     /// The shapes of the object literals a compile may bake whole: those of
     /// `proto` and its callees, and the ones keyed by constants.
     #[cfg(jit_native)]
@@ -6411,6 +6425,13 @@ impl<'p> Vm<'p> {
             opt_callees.keyed_get = self.build_keyed_get_plan(func_id);
             opt_callees.keyed_set = self.build_keyed_set_plan(func_id);
             opt_callees.has_prop = self.build_has_prop_plan(func_id, const_strs);
+            for ip in 0..self.func(func_id as usize).code.len() {
+                if matches!(self.func(func_id as usize).code[ip], Instr::New { .. }) {
+                    if let Some(plan) = self.plan_ctor_inline(func_id, ip) {
+                        opt_callees.news.insert(ip, crate::codegen::NewSite::new(plan));
+                    }
+                }
+            }
             #[cfg(not(feature = "safe-sandbox"))]
             let es5_idx = self.build_es5_memo_index();
             let mut proto_root_bits: Vec<u64> = Vec::new();
@@ -6514,24 +6535,8 @@ impl<'p> Vm<'p> {
                     Instr::New {
                         callee, argc: 0, ..
                     } if ip > 0 => {
-                        let prev = self.func(func_id as usize).code[ip - 1];
-                        if let Instr::LoadGlobal { dst, idx }
-                        | Instr::LoadGlobalOrUndefined { dst, idx } = prev
-                        {
-                            if dst == callee {
-                                let gv = self.globals.get(idx as usize).copied();
-                                if self.map_ctor != 0 && gv == Some(Value::heap(self.map_ctor)) {
-                                    opt_callees
-                                        .new_empty_colls
-                                        .insert(ip, (Value::heap(self.map_ctor).bits(), false));
-                                } else if self.set_ctor != 0
-                                    && gv == Some(Value::heap(self.set_ctor))
-                                {
-                                    opt_callees
-                                        .new_empty_colls
-                                        .insert(ip, (Value::heap(self.set_ctor).bits(), true));
-                                }
-                            }
+                        if let Some(made) = self.new_empty_coll(func_id, ip, callee) {
+                            opt_callees.new_empty_colls.insert(ip, made);
                         }
                     }
                     _ => {}
@@ -6653,6 +6658,7 @@ impl<'p> Vm<'p> {
             .into_iter()
             .map(|fid| (fid, 0u8))
             .collect();
+            queue.extend(opt_callees.news.values().flat_map(|n| n.fids()).map(|fid| (fid, 0u8)));
             for bits in proto_root_bits {
                 if self.const_props_rooted_fns.insert(bits) {
                     self.jit_const_strings.push(Value::from_bits(bits));
@@ -6800,12 +6806,30 @@ impl<'p> Vm<'p> {
                     let mut c_poly = rustc_hash::FxHashMap::default();
                     #[cfg(not(feature = "safe-sandbox"))]
                     let mut c_addt = rustc_hash::FxHashSet::default();
+                    let mut c_news = rustc_hash::FxHashMap::default();
+                    let mut c_colls = rustc_hash::FxHashMap::default();
+                    for (cip, ins) in feedback.iter().enumerate() {
+                        if let Instr::New { callee, argc: 0, .. } = *ins {
+                            if let Some(made) = self.new_empty_coll(fid, cip, callee) {
+                                c_colls.insert(cip, made);
+                                continue;
+                            }
+                        }
+                        if depth <= 2 && matches!(ins, Instr::New { .. }) {
+                            if let Some(plan) = self.plan_ctor_inline(fid, cip) {
+                                let site = crate::codegen::NewSite::new(plan);
+                                queue.extend(site.fids().map(|b| (b, depth + 1)));
+                                c_news.insert(cip, site);
+                            }
+                        }
+                    }
                     #[cfg(not(feature = "safe-sandbox"))]
                     let c_arith_fb = self
                         .jit
                         .arith_fb
                         .get(fid as usize)
                         .and_then(|o| o.as_deref());
+                    let mut classes_known = true;
                     let mut has_call = dispatch.is_some();
                     let mut has_register_call = false;
                     let mut has_closure = false;
@@ -6867,13 +6891,22 @@ impl<'p> Vm<'p> {
                             Instr::MakeClosure { .. } | Instr::MakeArrow { .. } => {
                                 has_closure = true;
                             }
+                            Instr::LoadClassValue { class_id, .. } => {
+                                match self.class_value_fixed(*class_id) {
+                                    Some(v) => {
+                                        opt_callees.class_values.insert(*class_id, v.bits());
+                                    }
+                                    None => classes_known = false,
+                                }
+                            }
                             _ => {}
                         }
                     }
                     let c_plain_closures = if has_closure && crate::codegen::opt_closure_inline_enabled() {
                         let mut plan = self.build_callable_make_plan(fid).plain_closures;
                         plan.retain(|_, p| {
-                            p.is_vals && p.upvalues.len() <= crate::heap::INLINE_VAL_UPVALS_CAP
+                            (p.is_vals || p.upvalues.is_empty())
+                                && p.upvalues.len() <= crate::heap::INLINE_VAL_UPVALS_CAP
                         });
                         plan
                     } else {
@@ -6981,6 +7014,9 @@ impl<'p> Vm<'p> {
                             has_prop: c_has_prop,
                             proto_getters: c_proto_getters,
                             sites: c_sites,
+                            news: c_news,
+                            new_empty_colls: c_colls,
+                            classes_known,
                             ta_kinds: self.jit.ta_site_kinds(fid, &callee.code),
                             plain_closures: c_plain_closures,
                             #[cfg(not(feature = "safe-sandbox"))]

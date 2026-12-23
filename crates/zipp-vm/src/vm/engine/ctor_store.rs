@@ -306,7 +306,7 @@ env_off_switch! {
 /// A name a computed or exotic write could intercept: the store miss
 /// helper's exclusions (`jit_set_prop_miss`), plus the empty name and an
 /// escaped well-known symbol.
-fn store_key_ok(key: &str) -> bool {
+pub(super) fn store_key_ok(key: &str) -> bool {
     !(key.is_empty()
         || key == "__proto__"
         || key == "caller"
@@ -521,7 +521,7 @@ fn scan_compute_body(
 
 /// No heap index is ever `u32::MAX`, so a lookup of it in `proto_of` misses,
 /// as one for an instance not yet made does.
-const NO_INSTANCE: u32 = u32::MAX;
+pub(super) const NO_INSTANCE: u32 = u32::MAX;
 
 /// Sites [`Vm::note_new_site`] remembers, at first and at most. Direct-mapped,
 /// and doubled when two sites meet: a compile that finds another site in its
@@ -569,6 +569,18 @@ impl<'p> Vm<'p> {
             at = new_site_at(key, len);
         }
         self.new_sites[at] = (key, cv.bits(), self.heap.version_of(cv.heap_index()));
+    }
+
+    /// The callee [`Vm::note_new_site`] last saw at a `New`, and its slot's
+    /// version, if it is still that object.
+    #[cfg(jit_native)]
+    pub(super) fn noted_new_site(&self, func_id: u32, ip: usize) -> Option<(u64, u32)> {
+        if self.new_sites.is_empty() {
+            return None;
+        }
+        let key = ((func_id as u64) << 32) | ip as u64;
+        let (site, bits, ver) = self.new_sites[new_site_at(key, self.new_sites.len())];
+        (site == key && self.heap.version_of(Value::from_bits(bits).heap_index()) == ver).then_some((bits, ver))
     }
 
     /// Plan a lane for each `New` site of `func_id` whose constructor, as last
@@ -690,7 +702,7 @@ impl<'p> Vm<'p> {
     /// (`u32::MAX` for a plain function's) and its [[Prototype]] if it is a
     /// plain function's.
     #[cfg(jit_native)]
-    fn new_target(&mut self, bits: u64) -> Option<(u32, u32, Option<u32>)> {
+    pub(super) fn new_target(&mut self, bits: u64) -> Option<(u32, u32, Option<u32>)> {
         let cv = Value::from_bits(bits);
         let ci = cv.heap_index();
         if let HeapObj::Class(c) = self.heap.get(ci) {
@@ -756,7 +768,7 @@ impl<'p> Vm<'p> {
     /// The lane for `new` of `bits`, given the `vals` its instance holds under
     /// `keys`: the proof `ctor_store_new` would make for those names now.
     #[cfg(jit_native)]
-    fn new_lane_proved(
+    pub(super) fn new_lane_proved(
         &mut self,
         bits: u64,
         callee_ver: u32,

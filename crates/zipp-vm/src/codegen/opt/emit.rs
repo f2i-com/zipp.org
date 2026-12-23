@@ -1055,6 +1055,23 @@ enum ColdTask {
         packed: u64,
         ip: u32,
     },
+    /// The ready objects ran out (`crate::vm::jit_ready_more`): `retry` with
+    /// more, or `miss` when a collection is due or there are none.
+    ReadyMore {
+        lbl: DynamicLabel,
+        retry: DynamicLabel,
+        miss: DynamicLabel,
+        kind: u32,
+    },
+    /// `Op::NewInst` as the `New` it was.
+    NewInstSlow {
+        lbl: DynamicLabel,
+        join: DynamicLabel,
+        s: u32,
+        ip: u32,
+        packed: u64,
+        argc: u16,
+    },
     /// `Op::AddRun` with no proof at hand, or a stale one: back to
     /// `checked` with `r11` the proof, or to `lf`.
     AddRunProve {
@@ -1642,6 +1659,121 @@ impl Em<'_> {
         if self.uses_x5 {
             dynasm!(self.ops ; movdqu xmm5, [rsp + vs + 32]);
         }
+    }
+
+    /// `Op::NewInst`: a ready object with `vals` for its values and `plan`'s
+    /// keys, class and prototype, its bits in `rax`; or `miss`, with nothing
+    /// done and only scratch registers written.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn new_inst(&mut self, vals: &[V], plan: &crate::codegen::NewLanePlan, class: usize, miss: DynamicLabel) {
+        use crate::heap::{ReadyClass, ReadyObj};
+        use crate::vm::host_api::{
+            JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_PROTO_BLOOM_RAW_OFFSET, JIT_PROTO_COUNT_OFFSET,
+            JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET, JIT_READY_OFFSET,
+            JIT_SLOW_FLAGS_OFFSET, JIT_VAL_SLAB_OFFSET,
+        };
+        let next = (JIT_READY_OFFSET + class * std::mem::size_of::<ReadyClass>()) as i32;
+        let (retry, empty) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        self.deferred_cold.push(ColdTask::ReadyMore { lbl: empty, retry, miss, kind: class as u32 });
+        let mask = (crate::heap::JIT_SLOW_GC_STRESS | crate::heap::JIT_SLOW_OBJ_REALM) as i8;
+        dynasm!(self.ops
+            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], mask
+            ; jnz => miss
+        );
+        dynasm!(self.ops
+            ; => retry
+            ; mov rax, [rdi + next]
+            ; cmp rax, [rdi + next + 8]
+            ; je => empty
+            ; mov ecx, DWORD [rax + 16]
+        );
+        if plan.proto.is_some() {
+            dynasm!(self.ops
+                ; cmp rcx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+                ; jae => miss
+            );
+        }
+        dynasm!(self.ops
+            ; lea rdx, [rax + std::mem::size_of::<ReadyObj>() as i32]
+            ; mov [rdi + next], rdx
+        );
+        if let Some(proto) = plan.proto {
+            dynasm!(self.ops
+                ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+                ; mov r11, QWORD Value::heap(proto).bits() as i64
+                ; mov [r10 + rcx * 8], r11
+                ; inc QWORD [rdi + JIT_PROTO_COUNT_OFFSET as i32]
+            );
+            if crate::vm::gc_trace_side_bloom_enabled() {
+                dynasm!(self.ops
+                    ; mov r10, [rdi + JIT_PROTO_BLOOM_RAW_OFFSET as i32]
+                    ; mov edx, ecx
+                    ; shr edx, 10
+                    ; lea r10, [r10 + rdx * 8]
+                    ; mov edx, ecx
+                    ; shr edx, 4
+                    ; mov r11, [r10]
+                    ; bts r11, rdx
+                    ; mov [r10], r11
+                );
+            }
+        }
+        dynasm!(self.ops
+            ; mov rdx, [rax]
+            ; mov r11, [rax + 8]
+        );
+        let any_f64 = vals.iter().any(|&u| self.rep(u) == Rep::F64);
+        if any_f64 {
+            dynasm!(self.ops ; mov DWORD [rsp + 0], ecx);
+        }
+        for (k, &u) in vals.iter().enumerate() {
+            let src = match self.rep(u) {
+                Rep::Tagged => self.gpr(u, R10),
+                Rep::F64 => {
+                    let xu = self.xmm(u, X1);
+                    self.box_f64(xu, R10);
+                    R10
+                }
+                _ => {
+                    self.emit_d3_load_arg_non_f64(Some(u), R10);
+                    R10
+                }
+            };
+            self.emit_store_slot_disp(R11, (k as i32) * 8, src);
+        }
+        if any_f64 {
+            dynasm!(self.ops ; mov ecx, DWORD [rsp + 0]);
+        }
+        let l = crate::heap::ready_layout();
+        let n = vals.len() as i32;
+        let owner_disp = crate::heap::ready_owner_disp(n as usize);
+        dynasm!(self.ops
+            ; mov DWORD [rdx + l.shape], plan.shape as i32
+            ; mov r10, QWORD plan.keys as i64
+            ; mov [rdx + l.keys_all], r10
+            ; mov QWORD [rdx + l.keys_len], n
+            ; mov DWORD [rdx + l.attrs_len], n
+            ; mov r10, [rdi + JIT_VAL_SLAB_OFFSET as i32]
+            ; lea r10, [r10 + owner_disp]
+            ; mov [rdx + l.vals_owner_len], r10
+            ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; mov rax, rcx
+            ; shl rax, 4
+            ; mov DWORD [r10 + rax], plan.shape as i32
+        );
+        if let Some(class) = plan.class {
+            let (word, fid) = crate::heap::class_words(class);
+            dynasm!(self.ops
+                ; mov DWORD [r10 + rax + JIT_HOT_FID_OFF as i32], fid as i32
+                ; mov r10, QWORD word as i64
+                ; mov [rdx + l.class], r10
+            );
+        }
+        dynasm!(self.ops
+            ; mov r10, QWORD Value::heap(0).bits() as i64
+            ; mov rax, rcx
+            ; or rax, r10
+        );
     }
 
     /// Nursery store barrier that preserves volatile allocator registers
@@ -7117,8 +7249,8 @@ impl Em<'_> {
             } => {
                 let s = i.fs.expect("a literal has a frame state");
                 // The inlinee's staged registers do not exist in the caller.
-                // Decline before acquiring an object, just as D3 does. The
-                // original call can refill the pool on its normal path.
+                // Decline before acquiring an object, just as D3 does, unless
+                // the pool can have more (`ColdTask::ReadyMore`).
                 let literal_miss = self.d3_deopt_transient.or(self.d3_deopt).or_else(|| {
                     inlined.then(|| self.add_plain_bail(s, f.states[s as usize].ip))
                 });
@@ -7145,20 +7277,20 @@ impl Em<'_> {
                         let join = literal_miss.is_none().then(|| self.ops.new_dynamic_label());
                         // Pure prefix using ONLY `rax` before `miss` so live
                         // allocator regs remain intact for `write_state_full(s)`.
-                        let ready_mask: i8 = if literal_miss.is_some() {
-                            (crate::heap::JIT_SLOW_GC_REQUESTED
-                                | crate::heap::JIT_SLOW_GC_STRESS
-                                | crate::heap::JIT_SLOW_OBJ_REALM) as i8
-                        } else {
-                            (crate::heap::JIT_SLOW_GC_STRESS
-                                | crate::heap::JIT_SLOW_OBJ_REALM) as i8
-                        };
+                        let (retry, empty) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                        let empty = if literal_miss.is_some() { empty } else { miss };
+                        if literal_miss.is_some() {
+                            let kind = class as u32;
+                            self.deferred_cold.push(ColdTask::ReadyMore { lbl: empty, retry, miss, kind });
+                        }
+                        let ready_mask = (crate::heap::JIT_SLOW_GC_STRESS | crate::heap::JIT_SLOW_OBJ_REALM) as i8;
                         dynasm!(self.ops
                             ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], ready_mask
                             ; jnz => miss
+                            ; => retry
                             ; mov rax, [rdi + next_off]
                             ; cmp rax, [rdi + next_off + 8]
-                            ; je => miss
+                            ; je => empty
                             ; lea rcx, [rax + std::mem::size_of::<ReadyObj>() as i32]
                             ; mov [rdi + next_off], rcx
                             ; mov rdx, [rax]
@@ -7244,9 +7376,89 @@ impl Em<'_> {
                 dynasm!(self.ops ; mov Rq(d), rax);
                 self.done_gpr(d, st);
             }
-            Op::NewArrayLit { vals, ip, a, b } => {
-                let d3_miss = self.d3_deopt_transient.or(self.d3_deopt);
+            Op::Unmade => unreachable!("no built body reads an instance under construction"),
+            Op::GuardNew { callee, plan } => {
+                let stub = self.use_stub(fs);
+                if let Some(c) = callee {
+                    let rc = self.gpr(c, RDX);
+                    dynasm!(self.ops
+                        ; mov rax, QWORD plan.callee_bits as i64
+                        ; cmp Rq(rc), rax
+                        ; jne => stub
+                    );
+                }
+                let versions = crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32;
+                dynasm!(self.ops
+                    ; mov r11, [rdi + versions]
+                    ; cmp DWORD [r11 + (plan.callee_bits as u32 as i32) * 4], plan.callee_ver as i32
+                    ; jne => stub
+                    ; cmp DWORD [rdi + crate::vm::host_api::JIT_CLASS_PROTO_EPOCH_OFFSET as i32], plan.epoch as i32
+                    ; jne => stub
+                );
+                for &(slot, ver) in &plan.hops {
+                    dynasm!(self.ops
+                        ; cmp DWORD [r11 + (slot as i32) * 4], ver as i32
+                        ; jne => stub
+                    );
+                }
+            }
+            Op::InitInst { obj, vals } => {
+                // An object no collection and no program code has met since it
+                // was made: its values cell is its own, and no barrier.
+                let o = self.gpr(obj, RAX);
+                dynasm!(self.ops
+                    ; mov r11, [rdi + crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                    ; mov ecx, Rd(o)
+                    ; shl rcx, 4
+                    ; mov r11, [r11 + rcx + crate::vm::host_api::JIT_HOT_VALS_OFF as i32]
+                );
+                for (k, &u) in vals.iter().enumerate() {
+                    let src = match self.rep(u) {
+                        Rep::Tagged => self.gpr(u, R10),
+                        Rep::F64 => {
+                            let xu = self.xmm(u, X1);
+                            self.box_f64(xu, R10);
+                            R10
+                        }
+                        _ => {
+                            self.emit_d3_load_arg_non_f64(Some(u), R10);
+                            R10
+                        }
+                    };
+                    self.emit_store_slot_disp(R11, (k as i32) * 8, src);
+                }
+            }
+            Op::NewInst { vals, plan, inlined, ip, packed, argc } => {
+                let s = i.fs.expect("a `new` has a frame state");
+                // What cannot take a ready object: the call around it runs
+                // again, or this `new` runs as one.
+                let bail = self.d3_deopt_transient.or(self.d3_deopt).or_else(|| {
+                    inlined.then(|| self.add_plain_bail(s, f.states[s as usize].ip))
+                });
+                #[cfg(not(feature = "safe-sandbox"))]
+                if let Some(class) = crate::heap::val_slab_class(vals.len()) {
+                    let miss = bail.unwrap_or_else(|| self.ops.new_dynamic_label());
+                    self.new_inst(&vals, plan, class as usize, miss);
+                    if bail.is_none() {
+                        let join = self.ops.new_dynamic_label();
+                        dynasm!(self.ops ; => join);
+                        self.deferred_cold.push(ColdTask::NewInstSlow { lbl: miss, join, s, ip, packed, argc });
+                        self.invalidate_window_state(s);
+                    }
+                    let (d, st) = self.dst_gpr(v);
+                    dynasm!(self.ops ; mov Rq(d), rax);
+                    self.done_gpr(d, st);
+                    return;
+                }
+                let _ = (&vals, plan, ip, packed, argc);
+                let bail = bail.unwrap_or_else(|| self.add_plain_bail(s, f.states[s as usize].ip));
+                dynasm!(self.ops ; jmp => bail);
+            }
+            Op::NewArrayLit { vals, ip, a, b, inlined } => {
                 let s = i.fs.expect("an array literal has a frame state");
+                let d3_miss = self.d3_deopt_transient.or(self.d3_deopt).or_else(|| {
+                    inlined.then(|| self.add_plain_bail(s, f.states[s as usize].ip))
+                });
                 let argc = vals.len() as u16;
                 #[cfg(not(feature = "safe-sandbox"))]
                 if crate::heap::ready_objects_enabled()
@@ -7259,22 +7471,24 @@ impl Em<'_> {
                         };
                         let miss = d3_miss.unwrap_or_else(|| self.ops.new_dynamic_label());
                         let join = d3_miss.is_none().then(|| self.ops.new_dynamic_label());
-                        let ready_mask: i8 = if d3_miss.is_some() {
-                            (crate::heap::JIT_SLOW_GC_REQUESTED
-                                | crate::heap::JIT_SLOW_GC_STRESS
-                                | crate::heap::JIT_SLOW_OBJ_REALM) as i8
-                        } else {
-                            (crate::heap::JIT_SLOW_GC_STRESS
-                                | crate::heap::JIT_SLOW_OBJ_REALM) as i8
-                        };
+                        // Out of ready arrays, one that has no helper of its
+                        // own has more made (`ReadyMore`).
+                        let (retry, empty) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                        let empty = if d3_miss.is_some() { empty } else { miss };
+                        if d3_miss.is_some() {
+                            let kind = crate::heap::READY_ARRAYS_KIND;
+                            self.deferred_cold.push(ColdTask::ReadyMore { lbl: empty, retry, miss, kind });
+                        }
+                        let ready_mask = (crate::heap::JIT_SLOW_GC_STRESS | crate::heap::JIT_SLOW_OBJ_REALM) as i8;
                         // Pure prefix using ONLY `rax` before `miss` so live
                         // allocator regs remain intact for `write_state_full(s)`.
                         dynasm!(self.ops
                             ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], ready_mask
                             ; jnz => miss
+                            ; => retry
                             ; mov rax, [rdi + JIT_READY_ARRAYS_OFFSET as i32]
                             ; cmp rax, [rdi + JIT_READY_ARRAYS_OFFSET as i32 + 8]
-                            ; je => miss
+                            ; je => empty
                             ; lea rcx, [rax + 4]
                             ; mov [rdi + JIT_READY_ARRAYS_OFFSET as i32], rcx
                             ; mov ecx, DWORD [rax]
@@ -8231,11 +8445,16 @@ impl Em<'_> {
                 callee,
                 ctor_bits,
                 is_set,
+                inlined,
                 ip,
                 packed,
             } => {
                 let s = i.fs.expect("a `new` has a frame state");
-                let slow = self.ops.new_dynamic_label();
+                let slow = if inlined {
+                    self.add_plain_bail(s, f.states[s as usize].ip)
+                } else {
+                    self.ops.new_dynamic_label()
+                };
                 let done = self.ops.new_dynamic_label();
                 let rc = self.gpr(callee, RDX);
                 let nogc_helper = if is_set {
@@ -8255,15 +8474,17 @@ impl Em<'_> {
                     ; call rax
                     ; => done
                 );
-                self.deferred_cold.push(ColdTask::CallOutFallback {
-                    lbl: slow,
-                    join: done,
-                    write_s: Some(s),
-                    helper: crate::vm::jit_new_ic as *const () as u64,
-                    ip,
-                    packed,
-                    argc: 0,
-                });
+                if !inlined {
+                    self.deferred_cold.push(ColdTask::CallOutFallback {
+                        lbl: slow,
+                        join: done,
+                        write_s: Some(s),
+                        helper: crate::vm::jit_new_ic as *const () as u64,
+                        ip,
+                        packed,
+                        argc: 0,
+                    });
+                }
                 self.invalidate_window_state(s);
                 let (d, st) = self.dst_gpr(v);
                 dynasm!(self.ops ; mov Rq(d), rax);
@@ -8577,6 +8798,25 @@ impl Em<'_> {
                     }
                 }
                 self.done_gpr(d, st);
+            }
+            Op::GuardGlobalSet(idx) => {
+                let stub = self.use_stub(fs);
+                dynasm!(self.ops
+                    ; cmp BYTE [rdi + crate::vm::host_api::JIT_ROUTE_DIRTY_OFFSET as i32], 0
+                    ; jne => stub
+                    ; mov rax, [rdi + crate::vm::host_api::JIT_GLOBALS_RAW_OFFSET as i32]
+                    ; mov rcx, QWORD Value::UNINITIALIZED.bits() as i64
+                    ; cmp [rax + 8 * idx as i32], rcx
+                    ; je => stub
+                );
+            }
+            Op::StoreGlobal(idx, x) if fs.is_none() => {
+                // `GuardGlobalSet` has checked the slot.
+                let rx = self.gpr(x, RDX);
+                dynasm!(self.ops
+                    ; mov rax, [rdi + crate::vm::host_api::JIT_GLOBALS_RAW_OFFSET as i32]
+                    ; mov [rax + 8 * idx as i32], Rq(rx)
+                );
             }
             Op::StoreGlobal(idx, x) => {
                 let stub = self.use_stub(fs);
@@ -12553,16 +12793,19 @@ impl Em<'_> {
                         .expect("fast MakeClosure verified layout");
                     // Pure prefix: verify rare-state flags and ready slot availability
                     // before popping `ready_closures.next`.
-                    const CLOSURE_MASK: i8 = (crate::heap::JIT_SLOW_GC_REQUESTED
-                        | crate::heap::JIT_SLOW_GC_STRESS
+                    const CLOSURE_MASK: i8 = (crate::heap::JIT_SLOW_GC_STRESS
                         | crate::heap::JIT_SLOW_OBJ_REALM
                         | crate::heap::JIT_SLOW_EVAL_SCOPE) as i8;
+                    let (retry, empty) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                    let kind = crate::heap::READY_CLOSURES_KIND;
+                    self.deferred_cold.push(ColdTask::ReadyMore { lbl: empty, retry, miss, kind });
                     dynasm!(self.ops
                         ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], CLOSURE_MASK
                         ; jnz => miss
+                        ; => retry
                         ; mov r10, [rdi + JIT_READY_CLOSURES_OFFSET as i32]
                         ; cmp r10, [rdi + JIT_READY_CLOSURES_OFFSET as i32 + 8]
-                        ; je => miss
+                        ; je => empty
                     );
                     // Both refill and nursery recycling set this_val and this_mirror
                     // to undefined. Only an arrow capturing another value needs stores.
@@ -13256,9 +13499,11 @@ impl Em<'_> {
                 dynasm!(self.ops ; mov Rq(d), rax);
                 self.done_gpr(d, st);
             }
-            Op::NewObject { hint, ip } => {
-                let d3_miss = self.d3_deopt_transient.or(self.d3_deopt);
+            Op::NewObject { hint, ip, inlined } => {
                 let s = i.fs.expect("NewObject has a frame state");
+                let d3_miss = self.d3_deopt_transient.or(self.d3_deopt).or_else(|| {
+                    inlined.then(|| self.add_plain_bail(s, f.states[s as usize].ip))
+                });
                 #[cfg(not(feature = "safe-sandbox"))]
                 if crate::heap::ready_objects_enabled() {
                     if let Some(class) = crate::heap::val_slab_class((hint as usize).max(1)) {
@@ -13271,20 +13516,20 @@ impl Em<'_> {
                         let join = d3_miss.is_none().then(|| self.ops.new_dynamic_label());
                         // Pure prefix using ONLY `rax` before `miss` so live
                         // volatile SSA regs remain intact for `write_state_full(s)`.
-                        let ready_mask: i8 = if d3_miss.is_some() {
-                            (crate::heap::JIT_SLOW_GC_REQUESTED
-                                | crate::heap::JIT_SLOW_GC_STRESS
-                                | crate::heap::JIT_SLOW_OBJ_REALM) as i8
-                        } else {
-                            (crate::heap::JIT_SLOW_GC_STRESS | crate::heap::JIT_SLOW_OBJ_REALM)
-                                as i8
-                        };
+                        let (retry, empty) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                        let empty = if d3_miss.is_some() { empty } else { miss };
+                        if d3_miss.is_some() {
+                            let kind = class as u32;
+                            self.deferred_cold.push(ColdTask::ReadyMore { lbl: empty, retry, miss, kind });
+                        }
+                        let ready_mask = (crate::heap::JIT_SLOW_GC_STRESS | crate::heap::JIT_SLOW_OBJ_REALM) as i8;
                         dynasm!(self.ops
                             ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], ready_mask
                             ; jnz => miss
+                            ; => retry
                             ; mov rax, [rdi + next_off]
                             ; cmp rax, [rdi + next_off + 8]
-                            ; je => miss
+                            ; je => empty
                             ; lea rcx, [rax + std::mem::size_of::<ReadyObj>() as i32]
                             ; mov [rdi + next_off], rcx
                             ; mov eax, DWORD [rax + 16]
@@ -17508,6 +17753,33 @@ impl Em<'_> {
                     ; call rax
                 );
                 self.leave_on_sentinel(ip);
+                dynasm!(self.ops ; jmp => join);
+            }
+            ColdTask::ReadyMore { lbl, retry, miss, kind } => {
+                dynasm!(self.ops
+                    ; => lbl
+                    ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32],
+                        crate::heap::JIT_SLOW_GC_REQUESTED as i8
+                    ; jnz => miss
+                );
+                self.save_vol();
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; mov edx, kind as i32
+                    ; mov rax, QWORD crate::vm::jit_ready_more as *const () as i64
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops
+                    ; test eax, eax
+                    ; jz => miss
+                    ; jmp => retry
+                );
+            }
+            ColdTask::NewInstSlow { lbl, join, s, ip, packed, argc } => {
+                dynasm!(self.ops ; => lbl);
+                self.write_state_full(s);
+                self.call_written(crate::vm::jit_new_ic as *const () as u64, ip, packed, argc);
                 dynasm!(self.ops ; jmp => join);
             }
             ColdTask::NewLaneSlow {
@@ -23029,6 +23301,8 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         } => d3_literal_ok(*plan_ptr, *shape, *count),
         Op::NewArrayLit { vals, .. } => d3_new_array_lit_ok(vals.len()),
         Op::NewObject { hint, .. } => d3_new_object_ok(*hint),
+        Op::GuardNew { .. } | Op::InitInst { .. } => true,
+        Op::NewInst { vals, .. } => d3_new_object_ok(vals.len() as u16),
         Op::AddStrPure(..) => true,
         Op::AddT(a, b) => d3_add_t_ok(f, *a, *b),
         _ => false,
@@ -23055,6 +23329,7 @@ fn is_identity_eq_val(f: &Func, v: V) -> bool {
         Op::MakeClosure { .. }
         | Op::MakeFunc { .. }
         | Op::NewObject { .. }
+        | Op::NewInst { .. }
         | Op::NewArrayLit { .. }
         | Op::NewEmptyColl { .. }
         | Op::Literal { .. }
@@ -24180,7 +24455,9 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::CellSet { .. }
             | Op::MakeClosure { .. }
             | Op::Literal { .. }
+            | Op::NewInst { .. }
             | Op::NewArrayLit { .. }
+            | Op::NewObject { .. }
             | Op::LoadGlobalSlow { .. }
             | Op::LoadGlobalOrUndefSlow { .. }
             | Op::RegExpMethod { .. }
@@ -25115,7 +25392,9 @@ pub(crate) fn emit(
                     Op::MakeClosure { .. }
                         | Op::CellSet { .. }
                         | Op::Literal { .. }
+                        | Op::NewInst { .. }
                         | Op::NewArrayLit { .. }
+                        | Op::NewObject { .. }
                         | Op::AddT(..)
                         | Op::AddStrPure(..)
                 ) && d3_op_makes_call(f, op)

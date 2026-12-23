@@ -646,6 +646,8 @@ impl<'p> Vm<'p> {
             #[cfg(jit_native)]
             ctor_stores: rustc_hash::FxHashMap::default(),
             #[cfg(jit_native)]
+            ctor_inlines: rustc_hash::FxHashMap::default(),
+            #[cfg(jit_native)]
             ctor_store_last: Default::default(),
             #[cfg(jit_native)]
             ctor_framefree: Vec::new(),
