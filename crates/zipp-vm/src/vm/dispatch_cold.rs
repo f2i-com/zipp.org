@@ -41,6 +41,13 @@ env_off_switch! {
     fn main_const_fold_enabled() = "ZIPP_NO_MAIN_CONST_FOLD"
 }
 
+#[cfg(jit_native)]
+env_off_switch! {
+    /// The functions a script declares are constants to Tier O until something
+    /// writes their slots (`Vm::foldable_fn_global`).
+    fn fn_global_fold_enabled() = "ZIPP_NO_FN_GLOBAL_FOLD"
+}
+
 impl<'p> Vm<'p> {
     /// `ObjectRest`'s value (`let {a, ...rest} = src`) over the window at
     /// `base`: the interpreter's arm, and Tier C's (`jit_cold_op_ic`).
@@ -4511,6 +4518,11 @@ impl<'p> Vm<'p> {
         } else {
             self.jit_bigint_entry(func_id, base);
             self.note_ta_kinds(func_id, base, None);
+            let params = (self.func(func_id as usize).param_count as usize).min(63);
+            let ints = (1..=params)
+                .filter(|&r| self.regs.get(base + r).is_some_and(|v| v.is_int()))
+                .fold(0, |ints, r| ints | 1 << r);
+            self.jit.param_ints = (func_id, ints);
             self.jit_plan_body(func_id, base, yield_heads, None);
         }
     }
@@ -7004,14 +7016,22 @@ impl<'p> Vm<'p> {
             opt_callees.class_epoch = self.mi_class_epoch;
         }
         let main_consts = main_const_fold_enabled() && !self.program.const_globals.is_empty();
-        if !self.immutable_module_consts.is_empty() || main_consts {
+        let fn_globals = fn_global_fold_enabled();
+        if !self.immutable_module_consts.is_empty() || main_consts || fn_globals {
             let mut record_consts = |code: &[Instr]| {
                 for ins in code {
                     if let Instr::LoadGlobal { idx, .. } | Instr::LoadGlobalOrUndefined { idx, .. } = *ins {
-                        if !opt_callees.const_globals.contains_key(&idx)
-                            && (self.immutable_module_consts.contains(&idx) || (main_consts && self.main_const(idx)))
+                        if opt_callees.const_globals.contains_key(&idx) {
+                            continue;
+                        }
+                        let fixed = self.immutable_module_consts.contains(&idx)
+                            || (main_consts && self.main_const(idx));
+                        if (fixed || (fn_globals && self.foldable_fn_global(idx)))
                             && self.global_slot_directly_routable(idx)
                         {
+                            if !fixed {
+                                opt_callees.folded_globals.insert(idx);
+                            }
                             if let Some(v) = self.globals.get(idx as usize).copied() {
                                 if !v.is_uninitialized() {
                                     let bits = v.bits();
@@ -7049,6 +7069,9 @@ impl<'p> Vm<'p> {
             record_consts(&self.func(func_id as usize).code);
             for callee in opt_callees.bodies.values() {
                 record_consts(&callee.proto.code);
+            }
+            for &slot in &opt_callees.folded_globals {
+                self.fold_global(slot);
             }
         }
         if self.jit.opt_compiles_now(func_id) && crate::codegen::const_key_literal_enabled() {

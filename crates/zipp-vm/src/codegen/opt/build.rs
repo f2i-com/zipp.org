@@ -277,6 +277,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) arith_fb: Option<&'a [u8]>,
     /// `Jit::ta_site_kinds`.
     pub(crate) ta_kinds: &'a [u8],
+    /// `Env::param_ints`.
+    pub(crate) param_ints: u64,
     /// Statically proven plain closure plans (`CallableMakePlan::plain_closures`).
     pub(crate) plain_closures: &'a FxHashMap<usize, super::super::PlainClosurePlan>,
     /// Statically proven plain capture-free function plans (`CallableMakePlan::plain_makefunc`).
@@ -293,6 +295,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) opt_non_d3: &'a rustc_hash::FxHashSet<u32>,
     /// Immutable evaluated ES module `const` global values (`gidx -> Value bits`).
     pub(crate) const_globals: &'a FxHashMap<u32, u64>,
+    /// `OptCallees::folded_globals`.
+    pub(crate) folded_globals: &'a rustc_hash::FxHashSet<u32>,
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
     pub(crate) const_global_fids: &'a FxHashMap<u64, u32>,
     /// Folded `const_props` function `Value` bits rooted in `Vm::jit_const_strings`.
@@ -961,6 +965,10 @@ pub(crate) enum Op {
     },
     /// A global's slot; a binding in its TDZ fails.
     LoadGlobal(u32),
+    /// Fails once a global's route has changed while this code was running
+    /// (`Vm::jit_route_dirty`): what stands for a read of a slot whose value
+    /// is folded and may yet be written (`Inputs::folded_globals`).
+    RouteGuard,
     /// Non-directly-routable `LoadGlobal` via `jit_load_global_slow`; plain bail on decline.
     LoadGlobalSlow { idx: u32, ip: u32 },
     /// Non-directly-routable `LoadGlobalOrUndefined` via `jit_load_global_or_undef`; plain bail on decline.
@@ -1635,6 +1643,7 @@ impl Op {
             | Op::GuardSuper { .. }
             | Op::DvIntrinsic { .. }
             | Op::Random
+            | Op::RouteGuard
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { ref vals, .. } | Op::NewArrayLit { ref vals, .. } => {
                 for &u in vals {
@@ -1959,6 +1968,7 @@ impl Op {
             | Op::GuardSuper { .. }
             | Op::DvIntrinsic { .. }
             | Op::Random
+            | Op::RouteGuard
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { vals, .. } | Op::NewArrayLit { vals, .. } => {
                 for u in vals.iter_mut() {
@@ -2412,10 +2422,19 @@ impl FrameState {
     }
 }
 
+env_off_switch! {
+    /// A parameter that holds an int32 when its function is compiled is taken
+    /// for one (`Inputs::param_ints`).
+    fn param_int_enabled() = "ZIPP_NO_OPT_PARAM_INT"
+}
+
 /// The deopt site of the parameters unboxed at entry.
 pub(crate) const ENTRY_SITE: u32 = u32::MAX;
 /// In `Inputs::generic`: every site is generic (`Jit::note_opt_deopt`).
 pub(crate) const ALL_SITES: u32 = u32::MAX - 1;
+/// `ENTRY_SITE` where one of them is taken for an int32 (`Inputs::param_ints`):
+/// the next body takes them for Numbers.
+pub(crate) const ENTRY_INT_SITE: u32 = u32::MAX - 2;
 /// Bit set in `FrameState::why` on a monomorphic `Site::Call` `Op::GuardFid`
 /// so `Jit::note_opt_deopt` distinguishes a callee-identity mismatch (which
 /// downgrades to a non-deopting 1-arm `InlinePlan::Poly`) from an internal
@@ -2435,7 +2454,7 @@ pub(crate) const SPEC_ANY_BIT: u32 = 1 << 28;
 
 /// Whether the site `why` only has one of those to give up.
 pub(crate) fn widens(why: u32) -> bool {
-    why < GUARD_FID_BIT && why & (SPEC_I32_BIT | SPEC_ANY_BIT) != 0
+    why == ENTRY_INT_SITE || why < GUARD_FID_BIT && why & (SPEC_I32_BIT | SPEC_ANY_BIT) != 0
 }
 
 /// Whether `generic` (`Inputs::generic`) makes the site `ip` generic.
@@ -6333,14 +6352,37 @@ fn build_with(
     // loop paid the guard every iteration, and a loop variable seeded with
     // it merged a box with Numbers at its phi and was reboxed every
     // iteration.
-    let mut spec = vec![false; nregs];
+    // As an int32, if it holds one at the call that brought this compile and
+    // no arithmetic on it has met a double.
+    let mut spec = vec![Rep::Tagged; nregs];
+    let int_params = !is_generic(inputs.generic, ENTRY_INT_SITE) && param_int_enabled();
     let params = if osr.is_some() { 0 } else { p.param_count as usize };
     for r in 1..=params.min(nregs.saturating_sub(1)) {
         let r16 = r as u16;
         let mut numeric_read = false;
+        let mut int_read = false;
+        let mut double = false;
         let mut ok = true;
         for (ip, i) in code.iter().enumerate() {
             if ud[ip].0.contains(&r16) {
+                double |= inputs.arith_fb.and_then(|fb| fb.get(ip)).is_some_and(|b| b & super::super::ARITH_FB_DOUBLE != 0);
+                int_read |= matches!(
+                    i,
+                    Instr::Add { .. }
+                        | Instr::Sub { .. }
+                        | Instr::Mod { .. }
+                        | Instr::AddInt { .. }
+                        | Instr::Lt { .. }
+                        | Instr::Le { .. }
+                        | Instr::Gt { .. }
+                        | Instr::Ge { .. }
+                        | Instr::Eq { .. }
+                        | Instr::Ne { .. }
+                        | Instr::Bitwise { .. }
+                        | Instr::JumpIfNotLt { .. }
+                        | Instr::JumpIfNotLe { .. }
+                        | Instr::MathOp { op: crate::bytecode::MathFn::Imul | crate::bytecode::MathFn::Clz32, .. }
+                );
                 match *i {
                     Instr::Add { .. } if addt.contains(&ip) => ok = false,
                     _ if big.contains(&ip) => ok = false,
@@ -6401,10 +6443,14 @@ fn build_with(
                 }
             }
         }
-        spec[r] = ok
+        if ok
             && numeric_read
             && !is_generic(inputs.generic, ENTRY_SITE)
-            && live_before[0].as_ref().is_some_and(|l| l.get(r));
+            && live_before[0].as_ref().is_some_and(|l| l.get(r))
+        {
+            let int = int_params && int_read && !double && r < 64 && inputs.param_ints >> r & 1 != 0;
+            spec[r] = if int { Rep::I32 } else { Rep::F64 };
+        }
     }
 
     // ── representations ── each live register's at each block entry. An
@@ -6442,7 +6488,7 @@ fn build_with(
                 _ => Rep::Tagged,
             })
             .collect(),
-        None => (0..nregs).map(|r| if spec[r] { Rep::F64 } else { Rep::Tagged }).collect(),
+        None => spec.clone(),
     });
     let mut changed = true;
     while changed {
@@ -6599,6 +6645,7 @@ fn build_with(
         ta_count: 0,
         inlined_ta: FxHashMap::default(),
         const_globals: inputs.const_globals,
+        folded_globals: inputs.folded_globals,
         const_global_fids: inputs.const_global_fids,
         const_rooted_fns: inputs.const_rooted_fns,
         inlined_closures: Vec::new(),
@@ -6896,12 +6943,12 @@ fn build_with(
         // The speculated parameters are unboxed once at the true function
         // entry, not again when a loop returns to bytecode ip 0.
         let entry_live = live_before[0].as_ref().expect("the entry has liveness");
-        let unbox: Vec<usize> = (0..nregs).filter(|&r| spec[r]).collect();
+        let unbox: Vec<usize> = (0..nregs).filter(|&r| spec[r] != Rep::Tagged).collect();
         if !unbox.is_empty() {
             let s = b.states.len() as u32;
             b.states.push(FrameState {
                 ip: 0,
-                why: ENTRY_SITE,
+                why: if spec.contains(&Rep::I32) { ENTRY_INT_SITE } else { ENTRY_SITE },
                 regs: (0..nregs)
                     .filter(|&r| entry_live.get(r))
                     .map(|r| (r as u16, defs[r]))
@@ -6910,7 +6957,11 @@ fn build_with(
                 virt_closures: Vec::new(),
             });
             for r in unbox {
-                let c = b.push(Op::TaggedToF64(defs[r]), Rep::F64, Some(s));
+                let c = if spec[r] == Rep::I32 {
+                    b.push(Op::TaggedToI32Exact(defs[r]), Rep::I32, Some(s))
+                } else {
+                    b.push(Op::TaggedToF64(defs[r]), Rep::F64, Some(s))
+                };
                 insts.push(c);
                 defs[r] = c;
             }
@@ -7982,6 +8033,10 @@ fn translate(
         Instr::LoadUndefined { dst } => defs[dst as usize] = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged),
         Instr::LoadGlobal { dst, idx } => {
             if let Some(&bits) = f.const_globals.get(&idx) {
+                if b.folded_globals.contains(&idx) {
+                    let s = fs.id(b, defs);
+                    b.route_guard(s);
+                }
                 defs[dst as usize] = b.const_val(bits);
             } else {
                 let s = fs.id(b, defs);
@@ -9650,6 +9705,10 @@ fn translate(
         }
         Instr::LoadGlobalOrUndefined { dst, idx } => {
             if let Some(&bits) = f.const_globals.get(&idx) {
+                if b.folded_globals.contains(&idx) {
+                    let s = fs.id(b, defs);
+                    b.route_guard(s);
+                }
                 defs[dst as usize] = b.const_val(bits);
             } else {
                 let s = fs.id(b, defs);
@@ -10911,6 +10970,8 @@ struct Builder<'a> {
     lit_shapes: &'a super::super::LitShapes,
     /// Immutable evaluated ES module `const` global values (`gidx -> Value bits`).
     const_globals: &'a FxHashMap<u32, u64>,
+    /// `Inputs::folded_globals`.
+    folded_globals: &'a rustc_hash::FxHashSet<u32>,
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
     const_global_fids: &'a FxHashMap<u64, u32>,
     /// Folded `const_props` function `Value` bits rooted in `Vm::jit_const_strings`.
@@ -10946,6 +11007,15 @@ impl Builder<'_> {
         let ok = self.emit(Op::IsAtomOrPrim(x), Rep::Bool);
         self.atom_memo.push((x, ok));
         ok
+    }
+
+    /// `Op::RouteGuard`, once until the next op that may run other code.
+    fn route_guard(&mut self, fs: u32) {
+        const ROUTES: u32 = u32::MAX;
+        if !self.global_memo.iter().any(|&(i, _)| i == ROUTES) {
+            let v = self.push_out(Op::RouteGuard, Rep::Void, Some(fs));
+            self.global_memo.push((ROUTES, v));
+        }
     }
 
     fn load_global(&mut self, idx: u32, fs: u32) -> V {

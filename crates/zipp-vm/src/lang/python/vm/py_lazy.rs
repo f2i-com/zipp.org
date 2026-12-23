@@ -52,6 +52,7 @@ impl<'p> Vm<'p> {
                 installed_refs.push(&node.value);
             }
             for r in installed_refs {
+                self.note_code_stores(r);
                 self.install_func(r);
             }
             self.module_func_ranges.push((base, base + count, u32::MAX));
@@ -81,6 +82,7 @@ impl<'p> Vm<'p> {
                 return Err(Thrown(format!("ImportError: {name} is already installed")));
             }
             for f in functions.iter() {
+                self.note_code_stores(f);
                 self.install_func(f);
             }
             #[cfg(not(feature = "safe-sandbox"))]
@@ -113,6 +115,7 @@ impl<'p> Vm<'p> {
             installed_refs.push(&node.value);
         }
         for r in installed_refs {
+            self.note_code_stores(r);
             self.install_func(r);
         }
         self.module_func_ranges.push((base, base + count, u32::MAX));

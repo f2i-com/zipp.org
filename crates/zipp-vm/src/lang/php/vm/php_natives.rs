@@ -183,6 +183,7 @@ impl<'p> Vm<'p> {
         for f in protos {
             let node = self.eval_arena.funcs.push(self.eval_func_tail, f);
             self.eval_func_tail = Some(node);
+            self.note_code_stores(&node.value);
             self.install_func(&node.value);
         }
         let top_id = base_id + count - 1;

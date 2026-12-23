@@ -5453,6 +5453,8 @@ pub struct Jit {
     osr_gens: FxHashMap<u32, (u32, u32)>,
     osr_pending: u32,
     osr_planning: Option<u32>,
+    /// The function being planned and its `opt::Env::param_ints`.
+    pub(crate) param_ints: (u32, u64),
     /// Tier C bodies out of use until their function's next entry, the
     /// functions whose Tier O body the helper thread is making, and that
     /// thread (`Jit::opt_hand_over`).
@@ -6741,6 +6743,7 @@ impl Jit {
             ic_base,
             generic: self.osr_generic(func_id, head),
             ta_kinds: self.ta_site_kinds(func_id, &proto.code),
+            param_ints: 0,
             heap,
             arith_fb: self.arith_feedback(func_id).map(<[u8]>::to_vec),
             shared_stubs,
@@ -7241,6 +7244,7 @@ impl Jit {
                     ic_base,
                     generic: self.opt_feedback.get(&func_id).map(|fb| fb.generic.clone()),
                     ta_kinds: self.ta_site_kinds(func_id, &proto.code),
+                    param_ints: if self.param_ints.0 == func_id { self.param_ints.1 } else { 0 },
                     heap: opt_heap,
                     arith_fb: arith_fb_vec,
                     shared_stubs,

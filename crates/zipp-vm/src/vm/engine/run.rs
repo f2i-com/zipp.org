@@ -3611,6 +3611,45 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         if let Some(g) = self.global_gens.get_mut(slot as usize) {
             *g = g.wrapping_add(1);
         }
+        #[cfg(jit_native)]
+        if !self.folded_globals.is_empty() {
+            self.unfold_global(slot);
+        }
+    }
+
+    /// Whether `slot` holds a function that nothing has written over, and that
+    /// no installed bytecode can: a function declaration's, nearly always. A
+    /// Tier O body may then hold the function itself. `bump_global_gen` hears
+    /// of every write that could still come, and of new code that has one.
+    #[cfg(jit_native)]
+    pub(crate) fn foldable_fn_global(&self, slot: u32) -> bool {
+        slot < self.program.global_count
+            && !self.bytecode_stored_slots.contains(&slot)
+            && self.folded_globals.get(&slot).copied().unwrap_or(true)
+            && self.globals.get(slot as usize).is_some_and(|v| {
+                v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Func(_) | HeapObj::Closure { .. })
+            })
+    }
+
+    /// A Tier O body is being made that holds `slot`'s function. A running
+    /// one may call it after the slot has another, so it is kept for good.
+    #[cfg(jit_native)]
+    pub(crate) fn fold_global(&mut self, slot: u32) {
+        if self.folded_globals.insert(slot, true).is_none() {
+            self.jit_const_strings.push(self.globals[slot as usize]);
+        }
+    }
+
+    /// `slot` is written, or may be from now on: no body holds its function
+    /// after this, nor is one made that does.
+    #[cfg(jit_native)]
+    #[cold]
+    fn unfold_global(&mut self, slot: u32) {
+        if let Some(folded @ true) = self.folded_globals.get_mut(&slot) {
+            *folded = false;
+            self.note_global_route_change();
+            self.jit.opt_drop_bodies();
+        }
     }
 
     /// Bump the global-route epoch: some global slot no longer matches what compiled

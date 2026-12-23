@@ -236,7 +236,7 @@ pub(crate) fn schedule_join_loads(f: &mut Func) {
             || shape == crate::shape::EMPTY || shape == crate::shape::DICT
             || !b.insts[pos..b.insts.len() - 1].iter().all(|&v| matches!(
                 f.insts[v as usize].op, Op::GuardConstObj { .. } | Op::GuardFid { .. }
-                | Op::LoadGlobal(_) | Op::StringFromChar { inlined: true, .. }
+                | Op::LoadGlobal(_) | Op::RouteGuard | Op::StringFromChar { inlined: true, .. }
             ))
         {
             continue;
@@ -282,7 +282,7 @@ fn schedule_dispatch_loads(f: &mut Func) {
         let end = b.insts.len() - 2;
         let mut start = end;
         while start > 0 && matches!(f.insts[b.insts[start - 1] as usize].op,
-            Op::GuardFid { .. } | Op::GuardConstObj { .. } | Op::LoadGlobal(_)
+            Op::GuardFid { .. } | Op::GuardConstObj { .. } | Op::LoadGlobal(_) | Op::RouteGuard
             | Op::StringFromChar { inlined: true, .. })
         {
             start -= 1;
@@ -2211,7 +2211,7 @@ fn is_guard_licm_op(
     match op {
         Op::ArrGet { .. } => !loop_reshapes && !loop_stores_elem.arrays,
         Op::TaGet { .. } => !loop_reshapes && !loop_stores_elem.buffers,
-        Op::LoadGlobal(_) | Op::LoadGlobalOrUndef(_) => !loop_stores_global,
+        Op::LoadGlobal(_) | Op::LoadGlobalOrUndef(_) | Op::RouteGuard => !loop_stores_global,
         Op::GuardConstObj { .. }
         | Op::GuardClass { .. }
         | Op::ShapeVals { .. }
@@ -3483,6 +3483,15 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                         Some(Some(prev))
                     } else {
                         env.lengths.insert(obj, v);
+                        None
+                    }
+                }
+                // Kept with the slots, under a number that is none's.
+                Op::RouteGuard => {
+                    if env.globals.contains_key(&u32::MAX) {
+                        Some(None)
+                    } else {
+                        env.globals.insert(u32::MAX, v);
                         None
                     }
                 }
@@ -8130,6 +8139,7 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::GetIndex { inlined: true, .. }
             | Op::GetIndex { ta: Some(_), .. }
             | Op::LoadGlobal(_)
+            | Op::RouteGuard
             | Op::LoadGlobalOrUndef(_)
             | Op::CellGet { .. }
             | Op::UpvalGet(_)

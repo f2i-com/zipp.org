@@ -177,6 +177,28 @@ impl<'p> Vm<'p> {
         self.funcs.push(f);
     }
 
+    /// The code of `f` is about to be installed: a slot it stores to is no
+    /// longer one the program's scan proved store-free.
+    pub(crate) fn note_code_stores(&mut self, f: &crate::bytecode::FuncProto) {
+        #[cfg(jit_native)]
+        for ins in &f.code {
+            match *ins {
+                Instr::StoreGlobal { idx, .. }
+                | Instr::StoreGlobalStrict { idx, .. }
+                | Instr::StoreGlobalResolved { idx, .. }
+                | Instr::StoreGlobalDyn { idx, .. }
+                | Instr::EvalScopeSet { idx, .. } => {
+                    if self.bytecode_stored_slots.insert(idx) {
+                        self.bump_global_gen(idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        #[cfg(not(jit_native))]
+        let _ = f;
+    }
+
     /// Whether `func_id` belongs to a loader-installed ES module rather than
     /// to an ordinary `eval` / `new Function` program. Both kinds share the
     /// runtime function table, so every optimization that accepts immutable
@@ -515,6 +537,8 @@ impl<'p> Vm<'p> {
             globals,
             global_gens,
             bytecode_stored_slots,
+            #[cfg(jit_native)]
+            folded_globals: Default::default(),
             regs: RegisterFile::new(),
             frames: FrameStack::new(),
             #[cfg(feature = "instrument")]

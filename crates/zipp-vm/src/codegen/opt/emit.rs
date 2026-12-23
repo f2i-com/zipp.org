@@ -408,7 +408,7 @@ impl SlotCarry {
             | Op::HotVals(_) | Op::InBitmaskI(..) | Op::InRangeI(..)
             | Op::IsClassPoly { .. } | Op::IsProtoPoly { .. } | Op::LoadProtoSlot { .. }
             | Op::Length { pure_deopt: true, .. }
-            | Op::LoadGlobal(_) | Op::LoadSlot { .. } | Op::StrictEqBits(..)
+            | Op::LoadGlobal(_) | Op::RouteGuard | Op::LoadSlot { .. } | Op::StrictEqBits(..)
             | Op::StrictEqH(..) | Op::StringFromChar { inlined: true, .. }
             | Op::TaggedToI32Exact(_) | Op::TaggedTruthy(_)
             | Op::TruthyVals { .. } | Op::TryShapeVals { .. } => true,
@@ -4238,6 +4238,13 @@ impl Em<'_> {
                     ; => done
                 );
                 self.done_gpr(d, st);
+            }
+            Op::RouteGuard => {
+                let stub = self.use_stub(fs);
+                dynasm!(self.ops
+                    ; cmp BYTE [rdi + crate::vm::host_api::JIT_ROUTE_DIRTY_OFFSET as i32], 0
+                    ; jne => stub
+                );
             }
             Op::LoadGlobal(idx) => {
                 let stub = self.use_stub(fs);
@@ -22859,6 +22866,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::ImulI(..)
         | Op::ModF(..)
         | Op::MathGuard { .. }
+        | Op::RouteGuard
         | Op::GuardCallee { .. }
         | Op::GuardBits { .. }
         | Op::Random
@@ -24377,6 +24385,7 @@ fn compute_ta_hoist_plan(
                     | Op::ArrSet { .. }
                     | Op::Length { pure_deopt: true, .. }
                     | Op::MathGuard { .. }
+                    | Op::RouteGuard
                     | Op::GuardSuper { .. }
                     | Op::GuardCallee { .. }
                     | Op::MathF1(..)
@@ -25239,7 +25248,7 @@ pub(crate) fn emit(
         let d3_has_globals = d3_live_any(&|op| {
             matches!(
                 op,
-                Op::LoadGlobal(_) | Op::LoadGlobalOrUndef(_) | Op::MathGuard { recv: None, .. }
+                Op::LoadGlobal(_) | Op::LoadGlobalOrUndef(_) | Op::RouteGuard | Op::MathGuard { recv: None, .. }
             )
         });
         let mut d3_uses = vec![0u32; f.insts.len()];
@@ -25602,6 +25611,15 @@ pub(crate) fn emit(
                 dynasm!(ops
                     ; cmp BYTE [rdi + JIT_ROUTE_DIRTY_OFFSET as i32], 0
                     ; jne => d3_deopt_pre_depth
+                );
+                if f.route_epoch < u32::MAX {
+                    // As they were when this was compiled, nearly always.
+                    dynasm!(ops
+                        ; cmp DWORD [rdi + JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], f.route_epoch as i32
+                        ; je => d3_route_ok
+                    );
+                }
+                dynasm!(ops
                     ; mov r11, [rdi + crate::vm::host_api::JIT_CROSS_TABLE_RAW_OFFSET as i32]
                     ; mov eax, DWORD [r11 + off]
                     ; test eax, crate::codegen::CROSS_DYN_NO_GLOBALS as i32

@@ -180,6 +180,10 @@ pub(crate) struct OptCallees<'a> {
     /// Permanently immutable, initialized ES module global slots
     /// (`global_idx -> Value bits`) folded to constants in Tier O.
     pub(crate) const_globals: FxHashMap<u32, u64>,
+    /// Those of them something may still write (`Vm::foldable_fn_global`):
+    /// each read has a guard (`Op::RouteGuard`), and the write that comes
+    /// takes every body out of use.
+    pub(crate) folded_globals: rustc_hash::FxHashSet<u32>,
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures
     /// (`Value bits -> fid`), allowing zero-instruction `GuardFid` and direct D3 dispatch.
     pub(crate) const_global_fids: FxHashMap<u64, u32>,
@@ -1421,6 +1425,9 @@ pub(crate) struct Env {
     pub(crate) generic: Option<rustc_hash::FxHashSet<u32>>,
     /// `Jit::ta_site_kinds` of the function.
     pub(crate) ta_kinds: Vec<u8>,
+    /// The parameters (bit r: register r) that hold an int32 at the entry
+    /// this compile is made for.
+    pub(crate) param_ints: u64,
     /// The helpers Tier C's emitted cross-call lanes call.
     pub(crate) heap: super::HeapHelpers,
     /// Tier C per-IP arithmetic type feedback (`ARITH_FB_DOUBLE` / `ARITH_FB_OTHER`).
@@ -1574,6 +1581,7 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         generic,
         arith_fb: env.arith_fb.as_deref(),
         ta_kinds: &env.ta_kinds,
+        param_ints: env.param_ints,
         plain_closures: &plans.callable_make.plain_closures,
         plain_makefunc: &plans.callable_make.plain_makefunc,
         heap: &env.heap,
@@ -1583,6 +1591,7 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         class_read,
         opt_non_d3: &env.opt_non_d3,
         const_globals: &callees.const_globals,
+        folded_globals: &callees.folded_globals,
         const_global_fids: &callees.const_global_fids,
         const_rooted_fns: &callees.const_rooted_fns,
         const_identity_bits: &callees.const_identity_bits,
@@ -1876,8 +1885,9 @@ impl super::Jit {
         }
         let deopt_count = fb.deopts;
         fb.deopts = 0;
-        fb.rounds += 1;
         let sites = std::mem::take(&mut fb.sites);
+        // A guess at the parameters, made once: not a body that learned.
+        fb.rounds += u32::from(!sites.iter().all(|&s| s == build::ENTRY_INT_SITE));
         fb.generic.extend(sites.iter().copied());
         // A second body that deopted as often learned too slowly site by
         // site (a comparator's every compare met strings): every site.
@@ -2304,6 +2314,16 @@ impl super::Jit {
         let mem: Vec<u32> = self.mem_pending.keys().copied().collect();
         for func_id in mem {
             self.mem_forget(func_id);
+        }
+    }
+
+    /// A global that bodies hold the value of has another: take every Tier O
+    /// body out of use. One that is running fails its next `Op::RouteGuard`.
+    #[cold]
+    pub(crate) fn opt_drop_bodies(&mut self) {
+        self.opt_forget_all();
+        for func_id in self.opt_bodies.iter().copied().collect::<Vec<u32>>() {
+            self.evict_opt(func_id);
         }
     }
 

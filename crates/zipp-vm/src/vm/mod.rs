@@ -4883,6 +4883,10 @@ pub struct Vm<'p> {
     /// keying declines for members — fail-closed: a slot writable by bytecode
     /// could change without a `bump_global_gen`.
     bytecode_stored_slots: rustc_hash::FxHashSet<u32>,
+    /// The global slots whose function Tier O bodies have held as a constant
+    /// (`Vm::fold_global`), and whether any may still.
+    #[cfg(jit_native)]
+    folded_globals: rustc_hash::FxHashMap<u32, bool>,
     /// Global-slot indices that `CheckGlobalResolvable` (a strict `name = …` on
     /// a name this program never declares) found UNRESOLVABLE when the reference
     /// was created, i.e. before the RHS evaluated. PutValue's ReferenceError

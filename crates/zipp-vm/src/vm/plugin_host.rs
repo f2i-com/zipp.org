@@ -1010,6 +1010,7 @@ extern "C" fn host_vm_eval_zbc_funcs(
         for f in protos {
             let node = vm.eval_arena.funcs.push(vm.eval_func_tail, f);
             vm.eval_func_tail = Some(node);
+            vm.note_code_stores(&node.value);
             vm.install_func(&node.value);
         }
         let top_id = base_id + count - 1;

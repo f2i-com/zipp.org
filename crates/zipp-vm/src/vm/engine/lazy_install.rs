@@ -142,22 +142,7 @@ impl<'p> Vm<'p> {
             let node = self.eval_arena.funcs.push(self.eval_func_tail, f);
             self.eval_func_tail = Some(node);
             let r: &'p FuncProto = &node.value;
-            // As for eval code: a slot the new code stores to is no longer
-            // one the program's scan proved store-free.
-            for ins in &r.code {
-                match *ins {
-                    Instr::StoreGlobal { idx, .. }
-                    | Instr::StoreGlobalStrict { idx, .. }
-                    | Instr::StoreGlobalResolved { idx, .. }
-                    | Instr::StoreGlobalDyn { idx, .. }
-                    | Instr::EvalScopeSet { idx, .. } => {
-                        if self.bytecode_stored_slots.insert(idx) {
-                            self.bump_global_gen(idx);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            self.note_code_stores(r);
             let i = id as usize;
             if i < self.funcs.len() {
                 self.funcs[i] = r;
