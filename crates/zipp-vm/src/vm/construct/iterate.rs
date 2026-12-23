@@ -94,7 +94,7 @@ impl<'p> Vm<'p> {
         if src.is_heap() && src.heap_index() != ti {
             let si = src.heap_index();
             // Fetch both slots while the namespace and receiver guards run.
-            #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "safe-sandbox")))]
             if crate::heap::small_spread_enabled() {
                 self.heap.prefetch_slot(si);
                 self.heap.prefetch_slot(ti);

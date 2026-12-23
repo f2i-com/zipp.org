@@ -24326,7 +24326,7 @@ pub(crate) fn emit(
     };
     Some(Assembled {
         func_id: f.func_id,
-        bytes: crate::codegen::take_code(ops)?,
+        code: crate::codegen::take_code(ops)?,
         link: near.then_some((stub_calls, end)),
         d3: d3_offset.map(|(off, mask, tail)| (off, mask, tail, d3_kind == D3Kind::CommitTailMut)),
     })
@@ -24336,7 +24336,7 @@ pub(crate) fn emit(
 /// depends on the thread that made it.
 pub(crate) struct Assembled {
     func_id: u32,
-    bytes: Vec<u8>,
+    code: crate::codegen::Code,
     /// The calls to link once the code's address is known, and where the
     /// code ends if every one of them links directly.
     link: Option<(StubCalls, usize)>,
@@ -24354,9 +24354,9 @@ impl Assembled {
 
 /// Copy `a` to executable memory: the body, its D3 entry (0: none), the
 /// entry's argument mask and its switch-tail flag.
-pub(crate) fn publish(mut a: Assembled) -> Option<(JitFn, u64, u8, bool)> {
+pub(crate) fn publish(a: Assembled) -> Option<(JitFn, u64, u8, bool)> {
     let link = a.link;
-    let buf = crate::codegen::CodeBuf::from_bytes(&mut a.bytes, &|bytes, base| match &link {
+    let buf = crate::codegen::CodeBuf::from_code(a.code, &|bytes, base| match &link {
         Some((calls, end)) if calls.link(bytes, base) => *end,
         _ => bytes.len(),
     })?;

@@ -3114,11 +3114,11 @@ impl<'p> Vm<'p> {
         {
             let idx = v.heap_index();
             let not_htmldda = {
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(jit_native)]
                 {
                     idx > self.typeof_special_max || !self.is_htmldda_index(idx)
                 }
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(not(jit_native))]
                 {
                     !self.is_htmldda_index(idx)
                 }
@@ -3134,7 +3134,7 @@ impl<'p> Vm<'p> {
                 {
                     return true;
                 }
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(jit_native)]
                 if self.heap.arr_mirror_live(idx) {
                     return true;
                 }

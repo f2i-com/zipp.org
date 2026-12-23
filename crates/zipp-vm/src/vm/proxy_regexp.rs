@@ -314,7 +314,7 @@ fn utf16_len_of_utf8(bytes: &[u8]) -> usize {
     // A unit for every byte that is not a continuation byte, and one more
     // for every lead byte of a four-byte sequence (a surrogate pair).
     let mut units = 0usize;
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_mut))]
     let mut rest = bytes;
     #[cfg(target_arch = "x86_64")]
     {
@@ -349,6 +349,11 @@ fn utf16_len_of_utf8(bytes: &[u8]) -> usize {
                 rest = &rest[blocks * 16..];
             }
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        units += crate::heap::wtf8_units(rest);
+        rest = &[];
     }
     for &b in rest {
         units += ((b as i8) >= -0x40) as usize + (b >= 0xF0) as usize;
@@ -689,6 +694,18 @@ fn has_non_ascii_es_ws_or_a0(bytes: &[u8]) -> bool {
                 i += 16;
             }
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    while i + 16 <= len {
+        // The same five bytes, as one yes or no a block: a loop the compiler
+        // turns into vector compares.
+        let block: &[u8; 16] = bytes[i..i + 16].try_into().unwrap();
+        if block.iter().fold(false, |m, &b| m | (b == 0xA0) | (b == 0xEF) | (b.wrapping_sub(0xE1) <= 2))
+            && (i..i + 16).any(at)
+        {
+            return true;
+        }
+        i += 16;
     }
     while i < len {
         if bytes[i] >= 0x80 && at(i) {

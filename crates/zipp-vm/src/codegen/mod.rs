@@ -3915,6 +3915,7 @@ mod two_views {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod two_views {
     use core::ffi::{c_int, c_long, c_uint, c_void};
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     const SYS_MEMFD_CREATE: c_long = 279;
     const MFD_CLOEXEC: c_uint = 1;
@@ -3940,12 +3941,35 @@ mod two_views {
             if fd < 0 {
                 return None;
             }
-            let view = |prot| {
-                let p = mmap(core::ptr::null_mut(), size, prot, MAP_SHARED, fd, 0);
+            let view = |at: usize, prot| {
+                let p = mmap(at as *mut c_void, size, prot, MAP_SHARED, fd, 0);
                 (p != failed).then_some(p)
             };
+            // The code to run within reach of a direct call of the engine's
+            // own (128 MB): below the program, where nothing else is mapped.
+            // The system takes the address as a wish.
+            let run = |prot| {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let own = map as *const () as usize;
+                for _ in 0..6 {
+                    let at = match NEXT.load(Ordering::Relaxed) {
+                        0 => (own & !0xf_ffff).wrapping_sub(40 << 20),
+                        at => at,
+                    };
+                    if own.wrapping_sub(at) > 96 << 20 {
+                        break;
+                    }
+                    NEXT.store(at.wrapping_sub(size), Ordering::Relaxed);
+                    match view(at, prot) {
+                        Some(p) if own.abs_diff(p as usize) <= 96 << 20 => return Some(p),
+                        Some(p) => munmap(p, size),
+                        None => break,
+                    };
+                }
+                view(0, prot)
+            };
             let views = if ftruncate(fd, size as i64) == 0 {
-                (view(PROT_READ | PROT_WRITE), view(PROT_READ | PROT_EXEC))
+                (view(0, PROT_READ | PROT_WRITE), run(PROT_READ | PROT_EXEC))
             } else {
                 (None, None)
             };
@@ -4116,24 +4140,15 @@ pub(crate) enum CodeBuf {
 
 impl CodeBuf {
     #[cfg(target_arch = "aarch64")]
-    fn from_bytes(bytes: &mut [u8], _link: &dyn Fn(&mut [u8], usize) -> usize) -> Option<Self> {
-        if bytes.is_empty() {
-            return None;
-        }
-        a64::lower_body(bytes, |words, map| {
-            // SAFETY: plain words, little-endian like the instruction stream.
-            let code = unsafe {
-                core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 4)
-            };
-            let code = Self::publish_a64(code)?;
+    fn from_code(mut body: Code, _link: &dyn Fn(&mut [u8], usize) -> usize) -> Option<Self> {
+        let code = body.publish(|code, link| {
+            let code = Self::publish_a64(code, link)?;
             let at = code.as_ptr() as usize;
-            Some((
-                CodeBuf::A64 {
-                    code: Box::new(code),
-                    map: map.into_boxed_slice(),
-                },
-                at,
-            ))
+            Some((code, at))
+        })?;
+        Some(CodeBuf::A64 {
+            code: Box::new(code),
+            map: body.entries,
         })
     }
 
@@ -4141,16 +4156,18 @@ impl CodeBuf {
     /// other core fetch it from there. The only way ARM64 code is published;
     /// published code is never patched.
     #[cfg(target_arch = "aarch64")]
-    fn publish_a64(code: &mut [u8]) -> Option<Self> {
+    fn publish_a64(code: &mut [u8], link: &dyn Fn(&mut [u8], usize) -> usize) -> Option<Self> {
         // The slab flushes what it publishes. EL0 cache maintenance traps on Windows.
         #[cfg(any(windows, all(target_os = "linux", target_arch = "aarch64")))]
-        if let Some((slab, ptr, len)) = wx_slab::alloc_from_slab(code, &|b, _| b.len()) {
+        if let Some((slab, ptr, len)) = wx_slab::alloc_from_slab(code, link) {
             return Some(CodeBuf::Slab {
                 _slab: slab,
                 ptr,
                 len,
             });
         }
+        // The mapping's address is not known before the code is in it: none is in reach of 4.
+        link(code, 4);
         let mut mb = dynasmrt::mmap::MutableBuffer::new(code.len()).ok()?;
         mb.set_len(code.len());
         mb[..code.len()].copy_from_slice(code);
@@ -4171,7 +4188,8 @@ impl CodeBuf {
     /// must also work in an independent mapping, whose address is not known
     /// yet.
     #[cfg(not(target_arch = "aarch64"))]
-    fn from_bytes(bytes: &mut [u8], _link: &dyn Fn(&mut [u8], usize) -> usize) -> Option<Self> {
+    fn from_code(mut bytes: Code, _link: &dyn Fn(&mut [u8], usize) -> usize) -> Option<Self> {
+        let bytes = &mut bytes[..];
         if bytes.is_empty() {
             return None;
         }
@@ -4239,11 +4257,27 @@ impl core::ops::Deref for CodeBuf {
 }
 
 pub(crate) fn finalize_code(ops: X64Asm) -> Option<CodeBuf> {
-    CodeBuf::from_bytes(&mut take_code(ops)?, &|bytes, _| bytes.len())
+    CodeBuf::from_code(take_code(ops)?, &|bytes, _| bytes.len())
 }
 
-/// The finished bytes of `ops`, whose assembler this thread keeps.
-pub(crate) fn take_code(mut ops: X64Asm) -> Option<Vec<u8>> {
+/// A body's finished machine code, still in ordinary memory: nothing in it
+/// depends on the thread that made it.
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) type Code = Vec<u8>;
+#[cfg(target_arch = "aarch64")]
+pub(crate) type Code = a64::Body;
+
+/// The finished code of `ops`, whose assembler this thread keeps. On ARM64
+/// this is where it is translated, so on a helper thread's time when that made it.
+pub(crate) fn take_code(ops: X64Asm) -> Option<Code> {
+    let bytes = take_bytes(ops)?;
+    #[cfg(target_arch = "aarch64")]
+    return (!bytes.is_empty()).then(|| a64::lower_body(&bytes)).flatten();
+    #[cfg(not(target_arch = "aarch64"))]
+    Some(bytes)
+}
+
+fn take_bytes(mut ops: X64Asm) -> Option<Vec<u8>> {
     // take() resolves relocations, clears the labels and transfers the
     // bytes. Discard failed and unusually large assemblers outright.
     let bytes = ops.take().ok()?;
