@@ -972,6 +972,18 @@ env_off_switch! {
     fn opt_dv_intr_on() = "ZIPP_NO_OPT_DV_INTR"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_OPT_DV_LANE=1`: numeric DataView accessors through the helper
+    /// (`MethodIntr::DataView`) instead of compiled reads and writes
+    /// (`Op::DvGet`, `Op::DvSet`).
+    fn opt_dv_lane_on() = "ZIPP_NO_OPT_DV_LANE"
+}
+
+#[inline]
+pub(crate) fn opt_dv_lane_enabled() -> bool {
+    opt_dv_lane_on()
+}
+
 #[inline]
 pub(crate) fn opt_dv_intr_enabled() -> bool {
     opt_dv_intr_on()

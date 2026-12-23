@@ -416,6 +416,8 @@ impl SlotCarry {
 
 struct Em<'a> {
     slot_carry: Option<SlotCarry>,
+    /// The view whose window r10 holds, and where the code was when it did.
+    dv_r10: Option<(V, usize)>,
     ops: Asm,
     f: &'a Func,
     a: &'a Alloc,
@@ -590,6 +592,13 @@ enum ColdTask {
         packed: u64,
         lane: &'static super::super::AccLane,
         set: bool,
+    },
+    /// A `Vm::dv_windows` slot that does not hold `obj`: filled, or `stub`.
+    DvWindowFill {
+        lbl: DynamicLabel,
+        have: DynamicLabel,
+        obj: V,
+        stub: DynamicLabel,
     },
     TaggedToI32Prim {
         lbl: DynamicLabel,
@@ -2604,6 +2613,88 @@ impl Em<'_> {
                 );
             }
         }
+    }
+
+    /// r10 = the `Vm::dv_windows` slot holding the DataView in `ro` (`obj`),
+    /// filled first when it holds another or a stale one; `fs` for anything
+    /// no window describes. `whole`: prove the view pristine too, which a
+    /// `DvBase` just before has done. Clobbers rcx and r11.
+    fn dv_window(&mut self, ro: u8, obj: V, fs: Option<u32>, whole: bool) {
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        use crate::vm::host_api::{JIT_AB_DETACH_EPOCH_OFFSET, JIT_DV_WINDOWS_OFFSET, JIT_VERSIONS_RAW_OFFSET};
+        let stub = self.use_stub(fs);
+        let (lbl, have) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
+        {
+            let _ = (ro, whole);
+            dynasm!(self.ops ; jmp => lbl);
+        }
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        {
+            dynasm!(self.ops
+                ; mov ecx, Rd(ro)
+                ; and ecx, crate::vm::DV_WINDOWS as i32 - 1
+                ; shl ecx, 5
+                ; lea r10, [rdi + rcx + JIT_DV_WINDOWS_OFFSET as i32]
+                ; cmp Rq(ro), [r10]
+                ; jne => lbl
+                ; mov r11d, [r10 + 28]
+                ; cmp r11d, [rdi + JIT_AB_DETACH_EPOCH_OFFSET as i32]
+                ; jne => lbl
+            );
+            if whole {
+                dynasm!(self.ops
+                    ; mov ecx, Rd(ro)
+                    ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                    ; mov r11d, [r11 + rcx * 4]
+                    ; cmp r11d, [r10 + 24]
+                    ; jne => lbl
+                );
+            }
+        }
+        dynasm!(self.ops ; => have);
+        self.deferred_cold.push(ColdTask::DvWindowFill { lbl, have, obj, stub });
+    }
+
+    /// rax = `pos`, a byte position at which `kind`'s bytes fit in `len`;
+    /// `out` for any other. Clobbers rcx, r11, xmm0 and xmm1.
+    fn dv_position(&mut self, pos: V, len: V, kind: u8, out: DynamicLabel) {
+        self.index_to_rax(pos, out);
+        let rl = self.gpr(len, R11);
+        let size = crate::vm::native::TA_KINDS[kind as usize].1 as i32;
+        if size == 1 {
+            dynasm!(self.ops ; cmp rax, Rq(rl) ; jae => out);
+        } else {
+            dynasm!(self.ops ; lea rcx, [rax + size] ; cmp rcx, Rq(rl) ; ja => out);
+        }
+    }
+
+    /// The byte order `le` gives an access of `kind`, when known.
+    fn dv_little(&self, le: V, kind: u8) -> Option<bool> {
+        match self.f.insts[le as usize].op {
+            _ if kind < 3 => Some(true),
+            Op::ConstBool(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Reverse `kind`'s bytes in rcx (zero-extended, and left so) unless the
+    /// access is little-endian. Clobbers rdx.
+    fn dv_swap_rcx(&mut self, le: V, little: Option<bool>, kind: u8) {
+        if little == Some(true) {
+            return;
+        }
+        let kept = self.ops.new_dynamic_label();
+        if little.is_none() {
+            let rl = self.gpr(le, RDX);
+            dynasm!(self.ops ; test Rd(rl), Rd(rl) ; jnz => kept);
+        }
+        match kind {
+            3 | 4 => dynasm!(self.ops ; bswap ecx ; shr ecx, 16),
+            8 => dynasm!(self.ops ; bswap rcx),
+            _ => dynasm!(self.ops ; bswap ecx),
+        }
+        dynasm!(self.ops ; => kept);
     }
 
     /// Like `mirror_entry`, branching to `oob` when `ro` is a heap
@@ -9101,6 +9192,125 @@ impl Em<'_> {
                 }
                 self.done_gpr(d, st);
             }
+            Op::DvIntrinsic { slot } => {
+                let stub = self.use_stub(fs);
+                let dv = f.heap.expect("Tier O bodies have their helpers").dv;
+                let versions = crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32;
+                dynasm!(self.ops
+                    ; mov r11, [rdi + versions]
+                    ; cmp DWORD [r11 + dv.proto as i32 * 4], dv.ver as i32
+                    ; jne => stub
+                    ; mov r10, QWORD (dv.vals + 8 * u64::from(slot)) as i64
+                    ; mov r11, QWORD dv.bits[slot as usize] as i64
+                    ; cmp [r10], r11
+                    ; jne => stub
+                );
+            }
+            Op::DvBase(obj) => {
+                let ro = self.gpr(obj, RDX);
+                let (d, st) = self.dst_gpr(v);
+                self.dv_window(ro, obj, fs, true);
+                dynasm!(self.ops ; mov Rq(d), [r10 + 8]);
+                self.done_gpr(d, st);
+                self.dv_r10 = (d != R10).then(|| (obj, self.ops.offset().0));
+            }
+            Op::DvLen { obj, .. } => {
+                let (d, st) = self.dst_gpr(v);
+                // Right behind its `DvBase`, r10 still holds the slot.
+                if self.dv_r10.take() != Some((obj, self.ops.offset().0)) {
+                    let ro = self.gpr(obj, RDX);
+                    self.dv_window(ro, obj, fs, false);
+                }
+                dynasm!(self.ops ; mov Rq(d), [r10 + 16]);
+                self.done_gpr(d, st);
+            }
+            Op::DvGet { base, len, pos, le, kind, .. } => {
+                let stub = self.use_stub(fs);
+                self.dv_position(pos, len, kind, stub);
+                let rb = self.gpr(base, R10);
+                let little = self.dv_little(le, kind);
+                let int = i.rep == Rep::I32;
+                let (d, st) = if int { self.dst_gpr(v) } else { self.dst_xmm(v) };
+                match (little, kind) {
+                    (Some(true), 0) => dynasm!(self.ops ; movsx Rd(d), BYTE [Rq(rb) + rax]),
+                    (Some(true), 1) => dynasm!(self.ops ; movzx Rd(d), BYTE [Rq(rb) + rax]),
+                    (Some(true), 3) => dynasm!(self.ops ; movsx Rd(d), WORD [Rq(rb) + rax]),
+                    (Some(true), 4) => dynasm!(self.ops ; movzx Rd(d), WORD [Rq(rb) + rax]),
+                    (Some(true), 5) => dynasm!(self.ops ; mov Rd(d), DWORD [Rq(rb) + rax]),
+                    (Some(true), 7) => dynasm!(self.ops
+                        ; movss Rx(d), DWORD [Rq(rb) + rax]
+                        ; cvtss2sd Rx(d), Rx(d)
+                    ),
+                    (Some(true), 8) => dynasm!(self.ops ; movsd Rx(d), QWORD [Rq(rb) + rax]),
+                    _ => {
+                        match kind {
+                            3 | 4 => dynasm!(self.ops ; movzx ecx, WORD [Rq(rb) + rax]),
+                            8 => dynasm!(self.ops ; mov rcx, [Rq(rb) + rax]),
+                            _ => dynasm!(self.ops ; mov ecx, DWORD [Rq(rb) + rax]),
+                        }
+                        self.dv_swap_rcx(le, little, kind);
+                        match kind {
+                            3 => dynasm!(self.ops ; movsx Rd(d), cx),
+                            6 if int => dynasm!(self.ops
+                                ; test ecx, ecx
+                                ; js => stub
+                                ; mov Rd(d), ecx
+                            ),
+                            6 => dynasm!(self.ops
+                                ; xorps Rx(d), Rx(d)
+                                ; cvtsi2sd Rx(d), rcx
+                            ),
+                            7 => dynasm!(self.ops
+                                ; movd Rx(d), ecx
+                                ; cvtss2sd Rx(d), Rx(d)
+                            ),
+                            8 => dynasm!(self.ops ; movq Rx(d), rcx),
+                            _ => dynasm!(self.ops ; mov Rd(d), ecx),
+                        }
+                    }
+                }
+                if int {
+                    self.done_gpr(d, st);
+                } else {
+                    self.done_xmm(d, st);
+                }
+            }
+            Op::DvSet { base, len, pos, val, le, kind, .. } => {
+                let stub = self.use_stub(fs);
+                self.dv_position(pos, len, kind, stub);
+                let rb = self.gpr(base, R10);
+                let little = self.dv_little(le, kind);
+                match kind {
+                    7 => {
+                        let xv = self.xmm(val, X1);
+                        dynasm!(self.ops ; cvtsd2ss xmm0, Rx(xv));
+                        if little == Some(true) {
+                            dynasm!(self.ops ; movss DWORD [Rq(rb) + rax], xmm0);
+                            return;
+                        }
+                        dynasm!(self.ops ; movd ecx, xmm0);
+                    }
+                    8 => {
+                        let xv = self.xmm(val, X1);
+                        if little == Some(true) {
+                            dynasm!(self.ops ; movsd QWORD [Rq(rb) + rax], Rx(xv));
+                            return;
+                        }
+                        dynasm!(self.ops ; movq rcx, Rx(xv));
+                    }
+                    _ => {
+                        let rv = self.gpr(val, R11);
+                        dynasm!(self.ops ; mov ecx, Rd(rv));
+                    }
+                }
+                self.dv_swap_rcx(le, little, kind);
+                match kind {
+                    0 | 1 => dynasm!(self.ops ; mov BYTE [Rq(rb) + rax], cl),
+                    3 | 4 => dynasm!(self.ops ; mov WORD [Rq(rb) + rax], cx),
+                    8 => dynasm!(self.ops ; mov QWORD [Rq(rb) + rax], rcx),
+                    _ => dynasm!(self.ops ; mov DWORD [Rq(rb) + rax], ecx),
+                }
+            }
             Op::CharCodeStr(obj) | Op::GuardCharCodeStr(obj) => {
                 use crate::vm::host_api::{
                     JIT_HOT_MIRROR_RAW_OFFSET,
@@ -13901,6 +14111,32 @@ impl Em<'_> {
                     dynasm!(self.ops ; mov edx, Rd(ro));
                 }
                 self.emit_store_barrier_no_vol(done);
+            }
+            ColdTask::DvWindowFill { lbl, have, obj, stub } => {
+                dynasm!(self.ops ; => lbl);
+                #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
+                {
+                    let _ = (have, obj);
+                    dynasm!(self.ops ; jmp => stub);
+                }
+                #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+                {
+                    self.save_vol();
+                    let ro = self.gpr(obj, RDX);
+                    dynasm!(self.ops
+                        ; mov rdx, Rq(ro)
+                        ; mov rcx, rdi
+                        ; mov rax, QWORD crate::vm::jit_dv_window as *const () as i64
+                        ; call rax
+                    );
+                    self.restore_vol();
+                    dynasm!(self.ops
+                        ; mov r10, rax
+                        ; test rax, rax
+                        ; jnz => have
+                        ; jmp => stub
+                    );
+                }
             }
             ColdTask::CharCodeStrPin { lbl, done, obj, d, fail, guarded } => {
                 if !guarded {
@@ -21385,6 +21621,10 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::CharCodeStr(_)
         | Op::GuardCharCodeStr(_)
         | Op::CharCodeAt { .. }
+        | Op::DvIntrinsic { .. }
+        | Op::DvBase(_)
+        | Op::DvLen { .. }
+        | Op::DvGet { .. }
         | Op::StrCase { .. }
         | Op::GetIndex { .. }
         | Op::LoadGlobal(_)
@@ -22690,6 +22930,8 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::CharCodeStr(_)
             | Op::GuardCharCodeStr(_)
             | Op::CharCodeAt { .. }
+            | Op::DvBase(_)
+            | Op::DvLen { .. }
             | Op::GetIndex { .. }
             | Op::HasProp { .. }
         | Op::TryArrSearch { .. }
@@ -22836,6 +23078,11 @@ fn compute_ta_hoist_plan(
                     | Op::TypeOfIs { .. }
                     | Op::GuardCharCodeStr(_)
                     | Op::CharCodeAt { .. }
+                    | Op::DvIntrinsic { .. }
+                    | Op::DvBase(_)
+                    | Op::DvLen { .. }
+                    | Op::DvGet { .. }
+                    | Op::DvSet { .. }
                     | Op::Length { pure_deopt: true, .. }
                     | Op::MathGuard { .. }
                     | Op::GuardSuper { .. }
@@ -23215,6 +23462,7 @@ pub(crate) fn emit(
     }
     let mut em = Em {
         slot_carry,
+        dv_r10: None,
         ops,
         f,
         a,
@@ -24101,6 +24349,7 @@ pub(crate) fn emit(
             compute_ta_hoist_plan(f, &d3_alloc, d3_ta_base, Some(&d3_can_ret));
         let mut d3_em = Em {
             slot_carry: None,
+            dv_r10: None,
             ops,
             f,
             a: &d3_alloc,

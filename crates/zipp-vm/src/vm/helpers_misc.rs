@@ -15295,6 +15295,15 @@ pub(crate) extern "efiapi" fn jit_tierc_region_bail(
     }
 }
 
+/// The slot of `Vm::dv_windows` for the DataView `view_bits`, filled; null for
+/// anything a window cannot describe. Runs no user code and allocates nothing.
+#[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+pub(crate) extern "efiapi" fn jit_dv_window(vm: *mut core::ffi::c_void, view_bits: u64) -> *const crate::vm::DvWindow {
+    // SAFETY: the running compiled body holds no borrow of the VM.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    vm.dv_window_fill(Value::from_bits(view_bits))
+}
+
 /// Tier C's DataView accessor lane: `view.<name>(args…)` for the
 /// `DV_PROTO_METHODS` entry `packed & 0xff` with `packed >> 8` arguments at
 /// `args`, through the interpreter's pristine-DataView lanes (numeric

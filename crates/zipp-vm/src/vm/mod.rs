@@ -1175,6 +1175,32 @@ impl TaReadSlot {
     }
 }
 
+/// Slots of [`Vm::dv_windows`] (a power of two).
+#[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+pub(crate) const DV_WINDOWS: usize = 4;
+
+/// A DataView's bytes for compiled code (`Op::DvBase`, `Op::DvLen`): the view
+/// `bits` is pristine (its version is `ver`: no own property, the prototype it
+/// was made with), its length fixed, and its buffer neither resizable, shared
+/// nor immutable. Holds while `epoch == vm.ab_detach_epoch`, which every
+/// collection and every buffer detach or resize moves.
+#[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct DvWindow {
+    pub(crate) bits: u64,
+    pub(crate) ptr: *mut u8,
+    pub(crate) len: usize,
+    pub(crate) ver: u32,
+    pub(crate) epoch: u32,
+}
+
+#[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+impl DvWindow {
+    pub(crate) const EMPTY: DvWindow =
+        DvWindow { bits: 0, ptr: std::ptr::null_mut(), len: 0, ver: 0, epoch: 0 };
+}
+
 /// One cached fixed-length non-resizable non-shared DataView window, valid
 /// while `epoch == vm.ab_detach_epoch` and `vm.dv_tracking.is_empty()`.
 #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
@@ -4822,6 +4848,10 @@ pub struct Vm<'p> {
     /// guarded by `ab_detach_epoch` and `dv_tracking.is_empty()`.
     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
     pub(crate) dv_cache: DvCacheSlot,
+    /// The windows compiled DataView accesses read through, by the view's
+    /// heap index (`DV_WINDOWS`).
+    #[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+    pub(crate) dv_windows: [DvWindow; DV_WINDOWS],
     /// Set when `global_route_epoch` moves: a route changed while the native
     /// code now running was already past its entry check. A callback under a
     /// compiled loop that deletes a global, or puts a getter, a setter or

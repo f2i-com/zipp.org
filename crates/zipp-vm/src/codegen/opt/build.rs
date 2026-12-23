@@ -662,6 +662,22 @@ pub(crate) enum Op {
     /// `Rep::Raw` mirror word as `CharCodeStr` (which GVN reuses at the
     /// matching `CallWithThis`) and deopting on non-strings / patched proto.
     GuardCharCodeStr(V),
+    /// Deopts unless `%DataView.prototype%`'s accessor `slot`
+    /// (`native::DV_PROTO_METHODS`) is the boot one (`DvFacts`).
+    DvIntrinsic { slot: u8 },
+    /// The address of the DataView `obj`'s first byte, through its
+    /// `Vm::dv_windows` slot; deopts for anything a window cannot describe
+    /// (another object, a view with own properties, a resizable buffer).
+    DvBase(V),
+    /// The byte length of the view whose `DvBase` is `base`.
+    DvLen { obj: V, base: V },
+    /// A numeric accessor of the view `obj` (`base`, `len`: its `DvBase` and
+    /// `DvLen`) at byte `pos`, `le` a Bool; `kind` indexes `TA_KINDS`. Deopts
+    /// out of bounds, and for a Uint32 past i32 when the result is an i32.
+    /// `obj` stays an operand so that a collection keeps the buffer.
+    DvGet { obj: V, base: V, len: V, pos: V, le: V, kind: u8 },
+    /// The setter: `val` an i32 for an integer kind, else an f64.
+    DvSet { obj: V, base: V, len: V, pos: V, val: V, le: V, kind: u8 },
     /// Register-based flat-ASCII `str.charCodeAt(idx)` using pre-validated `ptr`
     /// from `Op::CharCodeStr(obj)`: inline zero-FFI byte load via `this_mirror`
     /// + `[ptr + idx]`, cold pure helper `jit_char_code_at`, deopt on decline.
@@ -1560,6 +1576,7 @@ impl Op {
             | Op::JumpFinally { .. }
             | Op::UpvalGet(_)
             | Op::GuardSuper { .. }
+            | Op::DvIntrinsic { .. }
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { ref vals, .. } | Op::NewArrayLit { ref vals, .. } => {
                 for &u in vals {
@@ -1708,6 +1725,7 @@ impl Op {
             | Op::StrCase { obj: a, .. }
             | Op::CharCodeStr(a)
             | Op::GuardCharCodeStr(a)
+            | Op::DvBase(a)
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -1792,6 +1810,20 @@ impl Op {
                 f(b);
                 f(c);
             }
+            Op::DvLen { obj: a, base: b } => {
+                f(a);
+                f(b);
+            }
+            Op::DvGet { obj: a, base: b, len: c, pos: d, le: e, .. } => {
+                for u in [a, b, c, d, e] {
+                    f(u);
+                }
+            }
+            Op::DvSet { obj: a, base: b, len: c, pos: d, val: x, le: e, .. } => {
+                for u in [a, b, c, d, x, e] {
+                    f(u);
+                }
+            }
             Op::ReturnFinally { v, ref lazy_iters, .. } => {
                 f(v);
                 for &u in lazy_iters {
@@ -1843,6 +1875,7 @@ impl Op {
             | Op::JumpFinally { .. }
             | Op::UpvalGet(_)
             | Op::GuardSuper { .. }
+            | Op::DvIntrinsic { .. }
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { vals, .. } | Op::NewArrayLit { vals, .. } => {
                 for u in vals.iter_mut() {
@@ -1996,6 +2029,7 @@ impl Op {
             | Op::StrCase { obj: a, .. }
             | Op::CharCodeStr(a)
             | Op::GuardCharCodeStr(a)
+            | Op::DvBase(a)
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -2081,6 +2115,20 @@ impl Op {
                 *a = f(*a);
                 *b = f(*b);
                 *c = f(*c);
+            }
+            Op::DvLen { obj: a, base: b } => {
+                *a = f(*a);
+                *b = f(*b);
+            }
+            Op::DvGet { obj: a, base: b, len: c, pos: d, le: e, .. } => {
+                for u in [a, b, c, d, e] {
+                    *u = f(*u);
+                }
+            }
+            Op::DvSet { obj: a, base: b, len: c, pos: d, val: x, le: e, .. } => {
+                for u in [a, b, c, d, x, e] {
+                    *u = f(*u);
+                }
             }
             Op::ReturnFinally { v, lazy_iters, .. } => {
                 *v = f(*v);
@@ -4917,6 +4965,8 @@ struct Fn<'a> {
     /// Cross-call / class-read plans & proven non-D3 fids (top-level only).
     cross_plan: Option<&'a super::CrossCallPlan>,
     class_read: Option<&'a super::ClassReadPlan>,
+    /// `dv_sites` of the top-level function (none in a callee).
+    dv_sites: Option<&'a FxHashMap<usize, u8>>,
     opt_non_d3: Option<&'a rustc_hash::FxHashSet<u32>>,
     /// Immutable evaluated ES module `const` global values (`gidx -> Value bits`).
     const_globals: &'a FxHashMap<u32, u64>,
@@ -4971,6 +5021,62 @@ impl Fn<'_> {
             .and_then(|fb| fb.get(ip).copied())
             .is_some_and(|b| b & super::super::ARITH_FB_DOUBLE != 0)
     }
+}
+
+/// The `TA_KINDS` index of each numeric DataView accessor, by its
+/// `DV_PROTO_METHODS` entry modulo 10.
+const DV_KINDS: [u8; 8] = [0, 1, 3, 4, 5, 6, 7, 8];
+
+/// What the DataView accessor `slot` answers; `spec`: a Uint32 is taken for
+/// an i32 behind a guard.
+fn dv_result_rep(slot: u8, spec: bool) -> Rep {
+    match slot {
+        5 if !spec => Rep::F64,
+        6 | 7 => Rep::F64,
+        0..=5 => Rep::I32,
+        _ => Rep::Tagged,
+    }
+}
+
+/// The sites of `p` compiled as numeric DataView accessors, by the name
+/// they call: a call (`view.getUint8(pos)`), or the read and the call of the
+/// split form. A site with other feedback (a class's own `getUint8`), or one
+/// that deopted, is not among them.
+fn dv_sites(p: &FuncProto, inputs: &Inputs, inlined: &FxHashMap<usize, InlinePlan>) -> FxHashMap<usize, u8> {
+    let mut m = FxHashMap::default();
+    if inputs.heap.dv.proto == 0 || !super::opt_dv_lane_enabled() {
+        return m;
+    }
+    for (ip, ins) in p.code.iter().enumerate() {
+        let (name, argc) = match *ins {
+            Instr::GetProp { name, .. } => (name, None),
+            Instr::CallMethod { name, argc, .. } | Instr::CallWithThis { name, argc, .. } => (name, Some(argc)),
+            _ => continue,
+        };
+        let Some(slot) = p.string_constants.get(name as usize).and_then(|k| crate::vm::typedarray::dataview_proto_slot(k))
+        else {
+            continue;
+        };
+        let ok = match slot {
+            0..=7 => argc.is_none_or(|n| (1..=2).contains(&n)),
+            10..=17 => argc.is_none_or(|n| (2..=3).contains(&n)),
+            _ => false,
+        };
+        if ok
+            && inputs.heap.dv.bits[slot] != 0
+            && !is_generic(inputs.generic, ip as u32)
+            && !inlined.contains_key(&ip)
+            && !inputs.class_read.contains_key(&ip)
+            && !inputs.poly_methods.contains_key(&ip)
+            && !inputs.poly.contains_key(&ip)
+            && !inputs.prop_shape.contains_key(&ip)
+            && !inputs.const_props.contains_key(&ip)
+            && inputs.cross_plan.get(&ip).is_none_or(|site| site.cross3.is_empty())
+        {
+            m.insert(ip, slot as u8);
+        }
+    }
+    m
 }
 
 /// Whether Tier O builds a body of `p`'s kind and size at all.
@@ -6091,6 +6197,7 @@ fn build_with(
 
     // ── representations ── each live register's at each block entry. An
     // inlined call's is its callee's result's, given its arguments'.
+    let dv_sites = dv_sites(p, inputs, &inline_at);
     let call_rep = |ip: usize, reps: &[Rep]| -> Rep {
         let Some(InlinePlan::Single(callee, site)) = inline_at.get(&ip) else {
             return Rep::Tagged;
@@ -6182,6 +6289,8 @@ fn build_with(
                     )
                 {
                     Some(Rep::I32)
+                } else if let (Some(&slot), Instr::CallMethod { .. }) = (dv_sites.get(&ip), &code[ip]) {
+                    Some(dv_result_rep(slot, !i32_off && !fb_dbl))
                 } else if (i32_off || fb_dbl)
                     && matches!(code[ip], Instr::Add { .. } | Instr::Sub { .. } | Instr::AddInt { .. })
                 {
@@ -6329,6 +6438,8 @@ fn build_with(
                         // Pure `Op::GuardCharCodeStr` never reshapes.
                         cca_regs.push(dst);
                         pushed_cca = true;
+                    } else if dv_sites.contains_key(&ip) {
+                        // Nor do `Op::DvIntrinsic` and `Op::DvBase`.
                     } else {
                         seen.clear();
                     }
@@ -6352,6 +6463,10 @@ fn build_with(
                         && p.string_constants.get(name as usize).is_some_and(|k| k == "charCodeAt") =>
                 {
                     // Pure `Op::CharCodeStr` + `Op::CharCodeAt` never reshapes.
+                    cca_regs.retain(|&r| r != dst);
+                }
+                // `Op::DvGet` and `Op::DvSet`: no property is touched.
+                Instr::CallMethod { dst, .. } | Instr::CallWithThis { dst, .. } if dv_sites.contains_key(&ip) => {
                     cca_regs.retain(|&r| r != dst);
                 }
                 Instr::CallWithThis { dst, callee, argc: 1, .. }
@@ -6473,6 +6588,7 @@ fn build_with(
         lit_shapes: inputs.lit_shapes,
         cross_plan: Some(inputs.cross_plan),
         class_read: Some(inputs.class_read),
+        dv_sites: Some(&dv_sites),
         opt_non_d3: Some(inputs.opt_non_d3),
         const_globals: inputs.const_globals,
         const_global_fids: inputs.const_global_fids,
@@ -8171,6 +8287,13 @@ fn translate(
                     Op::ConstTagged(f.heap.char_code_at_intrinsic_bits),
                     Rep::Tagged,
                 )
+            } else if let Some(&slot) = f.dv_sites.and_then(|m| m.get(&ip)) {
+                // The split form of `view.getUint8(pos)`: the read answers the
+                // boot accessor, and the call below knows it by its bits.
+                let o = b.tagged(defs[obj as usize]);
+                b.push_out(Op::DvIntrinsic { slot }, Rep::Void, Some(s));
+                b.push_out(Op::DvBase(o), Rep::Raw, Some(s));
+                b.konst(Op::ConstTagged(f.heap.dv.bits[slot as usize]), Rep::Tagged)
             } else if !f.is_top {
                 let o = b.tagged(defs[obj as usize]);
                 b.push_out(
@@ -8492,6 +8615,12 @@ fn translate(
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
                     b.inline_call(callee_info, fid, Some(cv), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
                 }
+                _ if f.dv_sites.is_some_and(|m| m.contains_key(&ip)) => {
+                    let slot = f.dv_sites.expect("checked")[&ip];
+                    b.push_out(Op::DvIntrinsic { slot }, Rep::Void, Some(s));
+                    let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                    b.dv_access(f, ip, slot, defs[obj as usize], &args, fs, defs)
+                }
                 _ if (!f.is_top || !f.generic.is_some_and(|g| g.contains(&ALL_SITES)))
                     && argc == 1
                     && f.p.string_constants.get(name as usize).is_some_and(|k| k == "charCodeAt") =>
@@ -8633,6 +8762,15 @@ fn translate(
                     let this = b.tagged(defs[this_v as usize]);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
                     b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1, partial)?
+                }
+                _ if f.dv_sites.and_then(|m| m.get(&ip)).is_some_and(|&slot| {
+                    matches!(b.insts[defs[callee as usize] as usize].op,
+                        Op::ConstTagged(bits) if bits == f.heap.dv.bits[slot as usize])
+                }) =>
+                {
+                    let slot = f.dv_sites.expect("checked")[&ip];
+                    let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                    b.dv_access(f, ip, slot, defs[this_v as usize], &args, fs, defs)
                 }
                 _ if (!f.is_top || !f.generic.is_some_and(|g| g.contains(&ALL_SITES)))
                     && argc == 1
@@ -11143,6 +11281,7 @@ impl Builder<'_> {
             lit_shapes,
             cross_plan: None,
             class_read: None,
+            dv_sites: None,
             opt_non_d3: None,
             const_globals,
             const_global_fids,
@@ -11319,6 +11458,7 @@ impl Builder<'_> {
             lit_shapes,
             cross_plan: None,
             class_read: None,
+            dv_sites: None,
             opt_non_d3: None,
             const_globals,
             const_global_fids,
@@ -11635,6 +11775,37 @@ impl Builder<'_> {
         let xf = self.f64(x, fs, defs);
         let yf = self.f64(y, fs, defs);
         self.emit(Op::CmpF(cmp, xf, yf), Rep::Bool)
+    }
+
+    /// The numeric DataView accessor `slot` on `view`, which `Op::DvBase`
+    /// proves pristine; the caller has proved the accessor. Every conversion
+    /// and check comes before a store, so each may resume at the call.
+    #[allow(clippy::too_many_arguments)]
+    fn dv_access(&mut self, f: &Fn, ip: usize, slot: u8, view: V, args: &[V], fs: &mut FsCtx, defs: &[V]) -> V {
+        let set = slot >= 10;
+        let kind = DV_KINDS[slot as usize % 10];
+        let obj = self.tagged(view);
+        let pos = self.index_key(args[0]);
+        let val = set.then(|| if kind < 7 { self.i32(args[1], fs, defs) } else { self.f64(args[1], fs, defs) });
+        let le = match args.get(1 + usize::from(set)) {
+            Some(&x) if kind > 2 => match self.insts[x as usize].op {
+                Op::ConstTagged(bits) if bits == Value::UNDEFINED.bits() => self.konst(Op::ConstBool(false), Rep::Bool),
+                _ => self.truthy(x, fs, defs),
+            },
+            _ => self.konst(Op::ConstBool(false), Rep::Bool),
+        };
+        let s = fs.id(self, defs);
+        let base = self.push_out(Op::DvBase(obj), Rep::Raw, Some(s));
+        let len = self.push_out(Op::DvLen { obj, base }, Rep::Raw, Some(s));
+        if let Some(val) = val {
+            self.push_out(Op::DvSet { obj, base, len, pos, val, le, kind }, Rep::Void, Some(s));
+            return self.konst(Op::ConstTagged(Value::UNDEFINED.bits()), Rep::Tagged);
+        }
+        // A Uint32 past i32 ends the speculation, not the lane.
+        let why = f.i32_spec_why(ip).filter(|_| kind == 6);
+        let rep = dv_result_rep(slot, why.is_some());
+        let s = why.map_or(s, |why| fs.id_why(self, defs, why));
+        self.push_out(Op::DvGet { obj, base, len, pos, le, kind }, rep, Some(s))
     }
 
     /// `v` as an element key: a Number as it is (an i32 or a double), any

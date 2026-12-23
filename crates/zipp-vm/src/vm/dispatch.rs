@@ -4760,6 +4760,7 @@ impl<'p> Vm<'p> {
                 .map(|name| self.str_proto_baseline.get(name).copied().unwrap_or(0)),
             str_substring_direct: crate::vm::helpers_misc::jit_str_substring_direct as *const () as usize,
             d3_str_slice_direct: crate::vm::helpers_misc::jit_d3_str_slice_direct as *const () as usize,
+            dv: self.dataview_jit_facts(),
             char_code_at_intrinsic_bits: self
                 .str_proto_baseline
                 .get("charCodeAt")

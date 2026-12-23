@@ -160,6 +160,19 @@ pub(crate) const JIT_CLASS_PROTO_EPOCH_OFFSET: usize =
 #[cfg(jit_native)]
 pub(crate) const JIT_AB_DETACH_EPOCH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, ab_detach_epoch);
+/// `Vm::dv_windows`, 32-byte slots by the low bits of the view's heap index.
+#[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+pub(crate) const JIT_DV_WINDOWS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, dv_windows);
+#[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+const _: () = {
+    use crate::vm::DvWindow;
+    assert!(core::mem::size_of::<DvWindow>() == 32);
+    assert!(core::mem::offset_of!(DvWindow, bits) == 0);
+    assert!(core::mem::offset_of!(DvWindow, ptr) == 8);
+    assert!(core::mem::offset_of!(DvWindow, len) == 16);
+    assert!(core::mem::offset_of!(DvWindow, ver) == 24);
+    assert!(core::mem::offset_of!(DvWindow, epoch) == 28);
+};
 /// Stable raw base pointer of `Vm::ta_read_cache` (`*const TaReadSlot`),
 /// probed directly by `<stub:keyed_get>`, `<stub:ta_fill_cache>`, and region
 /// TA pin prologues.

@@ -2143,7 +2143,8 @@ fn is_guard_licm_op(
         | Op::ShapeVals { .. }
         | Op::ClassConst { .. }
         | Op::Length { pure_deopt: true, .. } => !loop_reshapes,
-        Op::GuardCharCodeStr(_) | Op::GuardSuper { .. } => !loop_reshapes && !loop_stores_slot,
+        Op::GuardCharCodeStr(_) | Op::GuardSuper { .. } | Op::DvIntrinsic { .. } => !loop_reshapes && !loop_stores_slot,
+        Op::DvBase(_) | Op::DvLen { .. } => !loop_reshapes,
         Op::MathGuard { .. } => !loop_reshapes && !loop_stores_global,
         Op::GuardFid { .. }
         | Op::TaggedToF64(_)
@@ -2664,6 +2665,10 @@ struct GvnEnv {
     slots: FxHashMap<(V, u32), V>,
     char_code_strs: FxHashMap<V, V>,
     guard_char_code_strs: FxHashMap<V, V>,
+    /// `DvIntrinsic` accessors proved, `DvBase` and `DvLen` by their view.
+    dv_slots: Vec<u8>,
+    dv_bases: FxHashMap<V, V>,
+    dv_lens: FxHashMap<V, V>,
     // `priv_lanes`-proved private data fields: `(obj, brand, id) -> value`.
     priv_fields: FxHashMap<(V, u64, u32), V>,
 }
@@ -2681,7 +2686,8 @@ impl GvnEnv {
                     && !op.is_imm()
                     && !is_pure_licm_op(op, false)
                     && !is_guard_licm_op(op, false, false, false)
-                    && !matches!(op, Op::CharCodeAt { .. } | Op::AddIK(..) | Op::AddI(..) | Op::SubI(..) | Op::ModI(..))
+                    && !matches!(op, Op::CharCodeAt { .. } | Op::AddIK(..) | Op::AddI(..) | Op::SubI(..) | Op::ModI(..)
+                        | Op::DvGet { .. } | Op::DvSet { .. })
                 {
                     self.captures = [None; 2];
                 }
@@ -2713,6 +2719,9 @@ impl GvnEnv {
         self.slots.clear();
         self.char_code_strs.clear();
         self.guard_char_code_strs.clear();
+        self.dv_slots.clear();
+        self.dv_bases.clear();
+        self.dv_lens.clear();
         self.priv_fields.clear();
     }
 
@@ -2727,6 +2736,7 @@ impl GvnEnv {
         self.supers.clear();
         self.char_code_strs.clear();
         self.guard_char_code_strs.clear();
+        self.dv_slots.clear();
     }
 
     fn clear_priv(&mut self) {
@@ -3433,6 +3443,32 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                         Some(Some(prev))
                     } else {
                         env.char_code_strs.insert(obj, v);
+                        None
+                    }
+                }
+                Op::DvIntrinsic { slot } => {
+                    if env.dv_slots.contains(&slot) {
+                        Some(None)
+                    } else {
+                        env.dv_slots.push(slot);
+                        None
+                    }
+                }
+                Op::DvBase(obj) => {
+                    let obj = resolve(&subst, obj);
+                    if let Some(&prev) = env.dv_bases.get(&obj) {
+                        Some(Some(prev))
+                    } else {
+                        env.dv_bases.insert(obj, v);
+                        None
+                    }
+                }
+                Op::DvLen { obj, .. } => {
+                    let obj = resolve(&subst, obj);
+                    if let Some(&prev) = env.dv_lens.get(&obj) {
+                        Some(Some(prev))
+                    } else {
+                        env.dv_lens.insert(obj, v);
                         None
                     }
                 }
@@ -7881,6 +7917,11 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::CharCodeStr(_)
             | Op::GuardCharCodeStr(_)
             | Op::CharCodeAt { .. }
+            | Op::DvIntrinsic { .. }
+            | Op::DvBase(_)
+            | Op::DvLen { .. }
+            | Op::DvGet { .. }
+            | Op::DvSet { .. }
             | Op::AddI(..)
             | Op::SubI(..)
             | Op::ModI(..)

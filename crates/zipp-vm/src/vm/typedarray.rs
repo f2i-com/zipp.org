@@ -297,6 +297,60 @@ impl<'p> Vm<'p> {
         (bits != Value::UNDEFINED.bits()).then_some(bits)
     }
 
+    /// What compiled code proves the intrinsic DataView accessors with
+    /// (`codegen::DvFacts`); the default (nothing) when they cannot be.
+    #[cfg(jit_native)]
+    pub(crate) fn dataview_jit_facts(&self) -> crate::codegen::DvFacts {
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        if self.dataview_proto != 0
+            && self.dataview_proto_clean_ver != u32::MAX
+            && self.heap.version_of(self.dataview_proto) == self.dataview_proto_clean_ver
+            && !site_stats_on(self)
+        {
+            return crate::codegen::DvFacts {
+                proto: self.dataview_proto,
+                ver: self.dataview_proto_clean_ver,
+                vals: self.dataview_proto_vals_ptr as u64,
+                bits: std::array::from_fn(|slot| self.dataview_intrinsic_bits(slot).unwrap_or(0)),
+            };
+        }
+        crate::codegen::DvFacts::default()
+    }
+
+    /// Fill `view`'s slot of [`Vm::dv_windows`] and answer it; null when it is
+    /// no DataView a window can describe (see [`super::DvWindow`]).
+    #[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+    pub(crate) fn dv_window_fill(&mut self, view: Value) -> *const super::DvWindow {
+        let none = std::ptr::null();
+        if !view.is_heap() || !self.realm_global_objs.is_empty() {
+            return none;
+        }
+        let idx = view.heap_index();
+        let HeapObj::DataView { buffer, pristine_version, byte_offset, byte_length } = *self.heap.get(idx) else {
+            return none;
+        };
+        if self.heap.version_of(idx) != pristine_version
+            || self.dv_tracking.contains(&idx)
+            || self.ab_max.contains_key(&buffer)
+            || self.shared_buffers.contains(&buffer)
+            || self.immutable_buffers.contains(&buffer)
+        {
+            return none;
+        }
+        let epoch = self.ab_detach_epoch;
+        let HeapObj::ArrayBuffer { data, detached: false } = self.heap.get_mut(buffer) else {
+            return none;
+        };
+        if byte_offset.checked_add(byte_length).is_none_or(|end| end > data.len()) {
+            return none;
+        }
+        // SAFETY: `byte_offset` is at most `data.len()`.
+        let ptr = unsafe { data.as_mut_ptr().add(byte_offset) };
+        let slot = &mut self.dv_windows[idx as usize & (super::DV_WINDOWS - 1)];
+        *slot = super::DvWindow { bits: view.bits(), ptr, len: byte_length, ver: pristine_version, epoch };
+        slot
+    }
+
     pub(crate) fn as_array_buffer(&self, v: Value) -> Option<u32> {
         (v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::ArrayBuffer { .. }))
             .then(|| v.heap_index())

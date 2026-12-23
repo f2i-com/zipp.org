@@ -725,6 +725,8 @@ impl<'p> Vm<'p> {
             ta_read_cache_raw: 0,
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             dv_cache: DvCacheSlot::EMPTY,
+            #[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+            dv_windows: [DvWindow::EMPTY; DV_WINDOWS],
             jit_route_dirty: 0,
             jit_global_route_ok: Vec::new(),
             strict_unresolvable_globals: Vec::new(),

@@ -1223,6 +1223,18 @@ impl Vm<'_> {
         if self.str_split_intrinsic != 0 {
             root_idx!(self.str_split_intrinsic);
         }
+        // The same for the DataView accessors, proved by their bits alone.
+        for &bits in self
+            .dataview_numeric_getter_bits
+            .iter()
+            .chain(&self.dataview_numeric_setter_bits)
+            .chain(&self.dataview_bigint_bits)
+        {
+            let v = Value::from_bits(bits);
+            if v.is_heap() {
+                root_idx!(v.heap_index());
+            }
+        }
         for &i in &self.regexp_protocol_intrinsics {
             root_idx!(i);
         }

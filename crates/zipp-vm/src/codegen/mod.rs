@@ -2582,6 +2582,8 @@ pub struct HeapHelperAddrs {
     pub arr_index_of_intrinsic_bits: u64,
     pub arr_iter_witness: Option<ArrayIterWitnessSnap>,
     pub char_code_at_intrinsic_bits: u64,
+    /// The boot DataView accessors, for `Op::DvIntrinsic` and its kin.
+    pub dv: DvFacts,
     pub str_to_lower_intrinsic_bits: u64,
     pub str_to_upper_intrinsic_bits: u64,
     /// Compile-time `%String.prototype%` version + live data-slot pointers
@@ -2781,6 +2783,18 @@ env_off_switch! {
     fn concat_pure_append_enabled() = "ZIPP_NO_CONCAT_PURE_APPEND"
 }
 
+/// How compiled code proves `view.<accessor>` is the boot one: while
+/// `%DataView.prototype%` (`proto`, 0 for none) is at version `ver`, the values
+/// at `vals` are its own data properties, `native::DV_PROTO_METHODS`' first 20
+/// in order, and `bits` are what they were at boot (0 for none).
+#[derive(Clone, Copy, Default)]
+pub struct DvFacts {
+    pub proto: u32,
+    pub ver: u32,
+    pub vals: u64,
+    pub bits: [u64; 20],
+}
+
 impl HeapHelperAddrs {
     /// Bundle these helper addresses with the COMPILING function's id and the
     /// reserved inline-cache base into the codegen-internal `HeapHelpers`. Used
@@ -2821,6 +2835,7 @@ impl HeapHelperAddrs {
             arr_index_of_intrinsic_bits: self.arr_index_of_intrinsic_bits,
             arr_iter_witness: self.arr_iter_witness,
             char_code_at_intrinsic_bits: self.char_code_at_intrinsic_bits,
+            dv: self.dv,
             str_to_lower_intrinsic_bits: self.str_to_lower_intrinsic_bits,
             str_to_upper_intrinsic_bits: self.str_to_upper_intrinsic_bits,
             str_proto_ver: self.str_proto_ver,
