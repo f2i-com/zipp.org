@@ -303,6 +303,40 @@ env_off_switch! {
     fn pristine_lean_enabled() = "ZIPP_NO_PRISTINE_LEAN"
 }
 
+/// What a generator's compiled body did with a step (`Vm::gen_native_step`).
+#[cfg(jit_native)]
+pub(crate) enum GenNative {
+    /// Nothing was done: the interpreter runs the step.
+    NotRun,
+    /// It is suspended again, with this value.
+    Yield(Value),
+    /// It is suspended again in a `yield*`, with the inner iterator's own
+    /// result object.
+    Raw(Value),
+    /// It returned this value, and has completed.
+    Done(Value),
+    /// It left compiled code: its frame is on top, and its `ip` is where the
+    /// interpreter goes on, unless a throw is pending there.
+    Left,
+    /// It threw `pending_throw`, and has completed.
+    Threw,
+}
+
+/// A generator suspended in a `yield*` while the generator it delegates to is
+/// stepped in its stead (`Vm::gen_native_delegate`).
+#[cfg(jit_native)]
+#[derive(Clone, Copy)]
+pub(crate) struct GenDelegating {
+    /// The generator (heap index), marked running.
+    pub gen: u32,
+    /// Its `YieldDelegate`, where it is suspended.
+    pub yield_ip: u32,
+    /// Its `IterDelegate`, where the step is made.
+    pub step_ip: u32,
+    /// The frames below it, for a stack trace.
+    pub depth: u32,
+}
+
 /// The `done_dst` of a generator step `Vm::gen_enter_inline` runs for a
 /// `g.next(v)` call: the step's result object goes into the call's
 /// destination register (`value_dst`).
@@ -390,17 +424,17 @@ impl<'p> Vm<'p> {
     /// The length is taken from the live file rather than from `buf`, because a
     /// `finally` that runs between two suspension points can leave the window at
     /// a different height than the one that was restored.
-    #[inline]
-    fn repark_window(&mut self, mut buf: Vec<Value>, new_base: usize) -> Vec<Value> {
+    #[inline(always)]
+    fn repark_window(&mut self, buf: Vec<Value>, new_base: usize) -> Vec<Value> {
+        let mut buf = crate::vm::move_vec(buf);
         if !asyncstats::reuse_enabled() {
             return self.regs.split_off(new_base);
         }
         let want = self.regs.len() - new_base;
         asyncstats::repark(buf.capacity(), want);
-        buf.clear();
-        buf.extend_from_slice(&self.regs[new_base..]);
+        crate::vm::park_window(&mut buf, &self.regs[new_base..]);
         self.regs.truncate(new_base);
-        buf
+        crate::vm::settle_vec(buf)
     }
 
     /// OrdinaryCreateFromConstructor for generator `g` made by `gen_callee`:
@@ -495,14 +529,16 @@ impl<'p> Vm<'p> {
             && !counted
             && matches!(self.func(func_id as usize).code.first(), Some(Instr::GenStart))
         {
-            let g = self.heap.alloc(HeapObj::Generator(Box::new(crate::heap::GeneratorData {
-                func: func_id,
-                closure,
-                state: GenState::Suspended(0),
-                regs,
-                handlers: Vec::new(),
-                callee: gen_callee,
-            })));
+            let g = self.heap.alloc_built(|| {
+                HeapObj::Generator(Box::new(crate::heap::GeneratorData {
+                    func: func_id,
+                    closure,
+                    state: GenState::Suspended(0),
+                    regs: crate::vm::move_vec(regs),
+                    handlers: Vec::new(),
+                    callee: gen_callee,
+                }))
+            });
             self.gen_link_proto(g, gen_callee);
             return Ok(Value::heap(g));
         }
@@ -772,10 +808,18 @@ impl<'p> Vm<'p> {
     ) -> Result<Option<Value>, Thrown> {
         Ok(match self.gen_resume_step(idx, fid, closure, resume_ip, input)? {
             None => None,
-            Some(GenStep::Yield(y)) => Some(self.iter_result(y, false)),
-            Some(GenStep::Done(v)) => Some(self.iter_result(v, true)),
-            Some(GenStep::Raw(r)) => Some(r),
+            Some(step) => Some(self.gen_step_object(step)),
         })
+    }
+
+    /// A step as `next()` answers it: the iterator result object.
+    #[inline]
+    pub(crate) fn gen_step_object(&mut self, step: GenStep) -> Value {
+        match step {
+            GenStep::Yield(y) => self.iter_result(y, false),
+            GenStep::Done(v) => self.iter_result(v, true),
+            GenStep::Raw(r) => r,
+        }
     }
 
     /// Splice a suspended generator's saved register window back onto the live
@@ -794,6 +838,12 @@ impl<'p> Vm<'p> {
         resume_ip: usize,
         input: GenResumeMode,
     ) -> Result<Option<GenStep>, Thrown> {
+        #[cfg(jit_native)]
+        if let GenResumeMode::Next(v) = input {
+            if let Some(step) = self.gen_native_step_done(idx, v) {
+                return step.map(Some);
+            }
+        }
         let (saved, saved_handlers, gen_callee) = match self.heap.get_mut(idx) {
             HeapObj::Generator(g) => {
                 let crate::heap::GeneratorData {
@@ -921,6 +971,7 @@ impl<'p> Vm<'p> {
                             }
                             if (bail & crate::codegen::GEN_YIELD_BIT) != 0 {
                                 let yield_ip = (bail & !crate::codegen::GEN_YIELD_BIT) as usize;
+                                let raw = std::mem::replace(&mut self.pending_yield_raw, false);
                                 let f = self.frames.pop().unwrap();
                                 let back = self.repark_window(saved, new_base);
                                 if f.eval_scope != u32::MAX {
@@ -935,7 +986,7 @@ impl<'p> Vm<'p> {
                                     *regs = back;
                                     *handlers = f.handlers;
                                 }
-                                return Ok(Some(GenStep::Yield(val)));
+                                return Ok(Some(if raw { GenStep::Raw(val) } else { GenStep::Yield(val) }));
                             }
                             self.frames[stop].ip = bail as usize;
                             if let Some(e) = self.pending_throw.take() {
@@ -1013,6 +1064,19 @@ impl<'p> Vm<'p> {
                 }
             }
         };
+        self.gen_nested_end(idx, new_base, saved, outcome).map(Some)
+    }
+
+    /// The end of a generator's step run in a loop of its own (`outcome`),
+    /// its window at `new_base`: park it at the `yield` it reached, or
+    /// complete it. `saved` is the buffer its window was parked in.
+    fn gen_nested_end(
+        &mut self,
+        idx: u32,
+        new_base: usize,
+        saved: Vec<Value>,
+        outcome: Result<Value, Thrown>,
+    ) -> Result<GenStep, Thrown> {
         if let Some((y, yield_ip)) = self.pending_yield.take() {
             // Re-suspended at another yield: park the window AND the live handlers.
             let raw = std::mem::replace(&mut self.pending_yield_raw, false);
@@ -1036,9 +1100,9 @@ impl<'p> Vm<'p> {
             // object VERBATIM (spec GeneratorYield(innerResult)); a plain yield
             // wraps the value in a fresh `{value, done: false}`.
             if raw {
-                return Ok(Some(GenStep::Raw(y)));
+                return Ok(GenStep::Raw(y));
             }
-            return Ok(Some(GenStep::Yield(y)));
+            return Ok(GenStep::Yield(y));
         }
         match outcome {
             Ok(ret) => {
@@ -1051,7 +1115,7 @@ impl<'p> Vm<'p> {
                     Vec::new()
                 };
                 self.give_activation_regs(spare);
-                Ok(Some(GenStep::Done(ret)))
+                Ok(GenStep::Done(ret))
             }
             Err(t) => {
                 self.regs.truncate(new_base);
@@ -1066,6 +1130,562 @@ impl<'p> Vm<'p> {
                 self.give_activation_regs(spare);
                 Err(t)
             }
+        }
+    }
+
+    /// Step the suspended generator `idx` by its compiled body
+    /// (`next(sent)`): its window spliced onto the register file, the body
+    /// entered at its resume point, and the window parked again at the next
+    /// `yield`. A body with no handler ops runs with no frame of its own, as a
+    /// compiled function that a compiled caller calls does.
+    ///
+    /// `inline_to`: the step registers and kind of a frame that the running
+    /// loop is to go on with if the body leaves compiled code
+    /// (`gen_enter_inline`); `None` marks that frame for a loop of its own.
+    ///
+    /// The caller has polled the collector, or holds nothing outside a window.
+    #[cfg(jit_native)]
+    #[inline(always)]
+    pub(crate) fn gen_native_step(
+        &mut self,
+        idx: u32,
+        sent: Value,
+        inline_to: Option<(u16, u16, bool)>,
+    ) -> GenNative {
+        let HeapObj::Generator(g) = self.heap.get(idx) else {
+            return GenNative::NotRun;
+        };
+        let GenState::Suspended(resume_ip) = g.state else {
+            return GenNative::NotRun;
+        };
+        let dst = match self.func(g.func as usize).code.get(resume_ip) {
+            Some(&Instr::Yield { dst, .. }) => dst,
+            // The start, or past a step of a `yield*` that another generator
+            // has just completed (`gen_chain_unwind`).
+            Some(Instr::GenStart | Instr::IterDelegate { .. }) => u16::MAX,
+            Some(Instr::YieldDelegate { .. }) => return self.gen_native_delegate(idx, sent, inline_to),
+            _ => return GenNative::NotRun,
+        };
+        self.gen_native_run(idx, resume_ip, (dst, u16::MAX), sent, inline_to)
+    }
+
+    /// [`Self::gen_native_step`] of a generator suspended in a `yield*`.
+    ///
+    /// While the iterator it delegates to is itself a suspended generator with
+    /// the intrinsic `next`, all that its own body does with a step is to pass
+    /// `sent` in and the value out, so the innermost generator is stepped in
+    /// its stead, whatever the depth (a tree walked by a recursive `yield*`
+    /// resumed a body per level for each value). The generators in between
+    /// are marked running, as they are, and keep their parked windows: only
+    /// the delegation's own registers differ from what their bodies would
+    /// have left there, and those are written again before they are read.
+    #[cfg(jit_native)]
+    #[inline(never)]
+    fn gen_native_delegate(
+        &mut self,
+        idx: u32,
+        sent: Value,
+        inline_to: Option<(u16, u16, bool)>,
+    ) -> GenNative {
+        // A metered VM charges for the bodies in between.
+        if !self.jit_enabled || self.jit.metered() || !crate::codegen::js_gen_enabled() || self.at_call_cap() {
+            return GenNative::NotRun;
+        }
+        let start = self.gen_chain.len();
+        let depth = self.frames.len() as u32;
+        let mut cur = idx;
+        let found = loop {
+            let HeapObj::Generator(g) = self.heap.get(cur) else {
+                break None;
+            };
+            let GenState::Suspended(ip) = g.state else {
+                break None;
+            };
+            let code = &self.func(g.func as usize).code;
+            let (val_dst, mode_dst) = match code.get(ip) {
+                Some(&Instr::Yield { dst, .. }) => break Some((ip, (dst, u16::MAX))),
+                Some(Instr::GenStart) => break Some((ip, (u16::MAX, u16::MAX))),
+                Some(&Instr::YieldDelegate { val_dst, mode_dst, .. }) => (val_dst, mode_dst),
+                _ => break None,
+            };
+            // `YieldDelegate; Jump back; ..; IterDelegate`, as `yield*` compiles.
+            let step = match code.get(ip + 1) {
+                Some(&Instr::Jump { target }) => match code.get(target as usize) {
+                    Some(&Instr::IterDelegate { iter, .. }) => {
+                        g.regs.get(iter as usize).filter(|v| v.is_heap()).map(|v| (v.heap_index(), target))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            match step {
+                Some((inner, step_ip))
+                    if matches!(self.heap.get(inner), HeapObj::Generator(_))
+                        && self.gen_method_pristine(inner, "next") =>
+                {
+                    if let HeapObj::Generator(g) = self.heap.get_mut(cur) {
+                        g.state = GenState::Running;
+                    }
+                    self.gen_chain.push(GenDelegating { gen: cur, yield_ip: ip as u32, step_ip, depth });
+                    cur = inner;
+                }
+                // Some other iterator, which the body steps.
+                _ => break Some((ip, (val_dst, mode_dst))),
+            }
+        };
+        let direct = self.gen_chain.len() == start;
+        let step = match found {
+            Some((ip, dsts)) => {
+                self.gen_native_run(cur, ip, dsts, sent, if direct { inline_to } else { None })
+            }
+            None => GenNative::NotRun,
+        };
+        if direct {
+            return step;
+        }
+        if let GenNative::Yield(_) = step {
+            self.gen_chain_restore(start);
+            return step;
+        }
+        self.gen_chain_unwind(start, cur, sent, step)
+    }
+
+    /// Suspend the generators of `gen_chain` from `start` up again, each in
+    /// its `yield*`.
+    #[cfg(jit_native)]
+    #[inline]
+    fn gen_chain_restore(&mut self, start: usize) {
+        while self.gen_chain.len() > start {
+            let Some(d) = self.gen_chain.pop() else { break };
+            if let HeapObj::Generator(g) = self.heap.get_mut(d.gen) {
+                g.state = GenState::Suspended(d.yield_ip as usize);
+            }
+        }
+    }
+
+    /// The rest of [`Self::gen_native_delegate`] when the innermost generator
+    /// `cur` did not simply yield: `step` is what its native step did. A
+    /// generator that completes gives its value to the `yield*` it was
+    /// delegated from, and its throw is thrown there, so that body goes on; a
+    /// result object handed through is asked for `done` at each level.
+    #[cfg(jit_native)]
+    #[cold]
+    #[inline(never)]
+    fn gen_chain_unwind(&mut self, start: usize, cur: u32, sent: Value, step: GenNative) -> GenNative {
+        let mut r = match self.gen_native_result(cur, step) {
+            Some(r) => r,
+            // Not compiled, or completed by a caller of its own meanwhile.
+            None => match self.heap.get(cur) {
+                HeapObj::Generator(g) => match g.state {
+                    GenState::Suspended(ip) => {
+                        let (fid, closure) = (g.func, g.closure);
+                        self.gen_resume_step(cur, fid, closure, ip, GenResumeMode::Next(sent))
+                            .map(|s| s.unwrap_or(GenStep::Done(Value::UNDEFINED)))
+                    }
+                    GenState::Completed => Ok(GenStep::Done(Value::UNDEFINED)),
+                    GenState::Running => Err(Thrown::from_static("TypeError: generator is already running")),
+                },
+                _ => {
+                    self.gen_chain_restore(start);
+                    return GenNative::NotRun;
+                }
+            },
+        };
+        loop {
+            if let Ok(GenStep::Yield(v)) = r {
+                self.gen_chain_restore(start);
+                return GenNative::Yield(v);
+            }
+            if self.gen_chain.len() <= start {
+                return match r {
+                    Ok(GenStep::Yield(v)) => GenNative::Yield(v),
+                    Ok(GenStep::Raw(v)) => GenNative::Raw(v),
+                    Ok(GenStep::Done(v)) => GenNative::Done(v),
+                    Err(t) => {
+                        let e = self.take_thrown(&t.0);
+                        self.pending_throw = Some(e);
+                        GenNative::Threw
+                    }
+                };
+            }
+            let input = match r {
+                Ok(GenStep::Raw(v)) => match self.raw_step_complete(v) {
+                    Ok(None) => {
+                        // Still not done: this level hands it on.
+                        let top = self.gen_chain.len() - 1;
+                        self.gen_chain_restore(top);
+                        r = Ok(GenStep::Raw(v));
+                        continue;
+                    }
+                    Ok(Some(v)) => Ok(v),
+                    Err(t) => Err(self.take_thrown(&t.0)),
+                },
+                Ok(GenStep::Yield(v) | GenStep::Done(v)) => Ok(v),
+                Err(t) => Err(self.take_thrown(&t.0)),
+            };
+            let Some(d) = self.gen_chain.pop() else {
+                return GenNative::NotRun;
+            };
+            r = self.gen_delegate_done(d, input);
+        }
+    }
+
+    /// The step of `d`'s `yield*` is complete, with this value or throw: its
+    /// body goes on from there.
+    #[cfg(jit_native)]
+    fn gen_delegate_done(&mut self, d: GenDelegating, input: Result<Value, Value>) -> Result<GenStep, Thrown> {
+        let step_ip = d.step_ip as usize;
+        let HeapObj::Generator(g) = self.heap.get(d.gen) else {
+            return Ok(GenStep::Done(Value::UNDEFINED));
+        };
+        let (fid, closure) = (g.func, g.closure);
+        let mode = match input {
+            Ok(v) => {
+                if let Some(&Instr::IterDelegate { value_dst, done_dst, ret_dst, .. }) =
+                    self.func(fid as usize).code.get(step_ip)
+                {
+                    if let HeapObj::Generator(g) = self.heap.get_mut(d.gen) {
+                        g.regs[value_dst as usize] = v;
+                        g.regs[done_dst as usize] = Value::TRUE;
+                        g.regs[ret_dst as usize] = Value::FALSE;
+                    }
+                    self.heap.write_barrier(d.gen);
+                }
+                GenResumeMode::Next(Value::UNDEFINED)
+            }
+            Err(e) => GenResumeMode::Throw(e),
+        };
+        self.gen_resume_step(d.gen, fid, closure, step_ip, mode)
+            .map(|s| s.unwrap_or(GenStep::Done(Value::UNDEFINED)))
+    }
+
+    /// Run the compiled body of the suspended generator `idx` from past
+    /// `resume_ip` (see [`Self::gen_native_step`]). `dsts`: the registers that
+    /// take `sent` and, past a `yield*`, the mode (0, `next`).
+    #[cfg(jit_native)]
+    #[inline(always)]
+    fn gen_native_run(
+        &mut self,
+        idx: u32,
+        resume_ip: usize,
+        (dst, mode_dst): (u16, u16),
+        sent: Value,
+        inline_to: Option<(u16, u16, bool)>,
+    ) -> GenNative {
+        let HeapObj::Generator(g) = self.heap.get(idx) else {
+            return GenNative::NotRun;
+        };
+        let (fid, closure, callee, count) = (g.func, g.closure, g.callee, g.regs.len());
+        // No entry: not compiled, a Python body, or a metered VM.
+        let entry = self.jit.gen_entry(fid);
+        if entry == 0
+            || !self.jit_enabled
+            || self.jit_recurse_depth != 0
+            || self.at_call_cap()
+            || self.reentry_exhausted()
+        {
+            return GenNative::NotRun;
+        }
+        // One byte says that no realm, eval scope or collection is about.
+        if (self.heap.hot.jit_slow_flags & crate::heap::JIT_SLOW_CALL_MASK != 0
+            || self.global_route_epoch != 0
+            || !self.gen_args_obj.is_empty())
+            && !self.gen_native_admits(idx, fid)
+        {
+            return GenNative::NotRun;
+        }
+        let new_base = self.regs.len();
+        if self.regs_would_overflow(new_base + count) {
+            return GenNative::NotRun;
+        }
+        let framed = entry & crate::codegen::GEN_ENTRY_FRAMED != 0 || self.frames.is_empty();
+        if framed && self.frames.len() >= MAX_FRAMES {
+            return GenNative::NotRun;
+        }
+        let upvals_raw = self.resolve_upvals_raw(closure);
+        let callee_idx = if callee.is_heap() { callee.heap_index() } else { NO_CLOSURE };
+        let Some(token) = self.enter_tierc_activation(closure, callee_idx, !framed, upvals_raw) else {
+            return GenNative::NotRun;
+        };
+        if let HeapObj::Generator(g) = self.heap.get_mut(idx) {
+            g.state = GenState::Running;
+            self.regs.extend_from_slice(&g.regs);
+        }
+        self.bump_regs_hw(new_base + count);
+        if dst != u16::MAX {
+            self.regs[new_base + dst as usize] = sent;
+        }
+        if mode_dst != u16::MAX {
+            self.regs[new_base + mode_dst as usize] = Value::int(0);
+        }
+        if framed {
+            self.gen_native_frame(idx, new_base, resume_ip + 1, inline_to);
+        }
+        self.jit.hot.call_depth += 1;
+        let route = self.route_run_begin();
+        let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+        // SAFETY: the window is `count` registers, the body's own, in the
+        // pinned register file; a body is retired, never unmapped, while it
+        // runs, and every resume point is one of its entries.
+        let (bits, bail) = unsafe {
+            let regs_ptr = self.regs.as_mut_ptr().add(new_base) as *mut u64;
+            crate::codegen::run_entry_at(
+                entry & !crate::codegen::GEN_ENTRY_FRAMED,
+                regs_ptr,
+                vm_ptr,
+                resume_ip as u32 + 1,
+            )
+        };
+        self.route_run_end(route);
+        self.jit.hot.call_depth -= 1;
+        self.leave_tierc_activation(token);
+        let v = Value::from_bits(bits);
+        if bail & crate::codegen::GEN_YIELD_BIT == 0 || bail == crate::codegen::NO_BAIL {
+            return self.gen_native_ended(idx, new_base, bail, framed, inline_to, v);
+        }
+        if let HeapObj::Generator(g) = self.heap.get_mut(idx) {
+            g.state = GenState::Suspended((bail & !crate::codegen::GEN_YIELD_BIT) as usize);
+            crate::vm::park_window(&mut g.regs, &self.regs[new_base..]);
+            if framed {
+                if let Some(f) = self.frames.last_mut() {
+                    g.handlers = crate::vm::move_vec(std::mem::take(&mut f.handlers));
+                }
+                self.frames.truncate(self.frames.len() - 1);
+            }
+        }
+        self.regs.truncate(new_base);
+        // The parked window may hold young values.
+        self.heap.write_barrier(idx);
+        // A `yield*` may hand over the inner iterator's own result object.
+        if self.pending_yield_raw {
+            self.pending_yield_raw = false;
+            return GenNative::Raw(v);
+        }
+        GenNative::Yield(v)
+    }
+
+    /// [`Self::gen_native_step`]'s questions behind its quick test, asked in
+    /// full: whether generator `idx`, a call of `fid`, may run natively now.
+    #[cfg(jit_native)]
+    #[cold]
+    #[inline(never)]
+    fn gen_native_admits(&mut self, idx: u32, fid: u32) -> bool {
+        // Everything live is in a window or parked.
+        self.maybe_gc();
+        self.closure_eval_scope.is_empty()
+            && self.obj_realm.is_empty()
+            && self.realm_global_objs.is_empty()
+            && (self.gen_args_obj.is_empty() || !self.gen_args_obj.contains_key(&idx))
+            && (self.global_route_epoch == 0 || self.jit_globals_still_routable(fid))
+    }
+
+    /// The frame of generator `idx`'s step in the window at `new_base`, about
+    /// to run at `ip` (see [`Self::gen_native_step`]), with its parked
+    /// handlers.
+    #[cfg(jit_native)]
+    #[inline(never)]
+    fn gen_native_frame(
+        &mut self,
+        idx: u32,
+        new_base: usize,
+        ip: usize,
+        inline_to: Option<(u16, u16, bool)>,
+    ) {
+        let HeapObj::Generator(g) = self.heap.get_mut(idx) else {
+            return;
+        };
+        let (func, closure, callee) = (g.func, g.closure, g.callee);
+        let handlers = crate::vm::move_vec(std::mem::take(&mut g.handlers));
+        let (ret_dst, argc, super_done) = inline_to.unwrap_or((0, 0, false));
+        self.frames.push(Frame {
+            super_done,
+            args_obj: u32::MAX,
+            eval_scope: u32::MAX,
+            arg_win: u32::MAX,
+            argc,
+            is_eval: false,
+            construct_this: inline_to.is_some(),
+            gen: if inline_to.is_some() { idx } else { u32::MAX },
+            func,
+            base: new_base,
+            ip,
+            ret_dst,
+            closure,
+            handlers,
+            new_target: Value::UNDEFINED,
+            callee,
+        });
+    }
+
+    /// The end of a native step that did not reach a `yield`: the body
+    /// returned `v`, or left compiled code at `bail`.
+    #[cfg(jit_native)]
+    #[cold]
+    #[inline(never)]
+    fn gen_native_ended(
+        &mut self,
+        idx: u32,
+        new_base: usize,
+        bail: u32,
+        framed: bool,
+        inline_to: Option<(u16, u16, bool)>,
+        v: Value,
+    ) -> GenNative {
+        if bail != crate::codegen::NO_BAIL {
+            if framed {
+                if let Some(f) = self.frames.last_mut() {
+                    f.ip = bail as usize;
+                }
+            } else {
+                self.gen_native_frame(idx, new_base, bail as usize, inline_to);
+            }
+            return GenNative::Left;
+        }
+        if framed {
+            if let Some(mut f) = self.frames.pop() {
+                if f.handlers.capacity() != 0 {
+                    crate::vm::handler_pool::give(&mut self.handler_pool, std::mem::take(&mut f.handlers));
+                }
+            }
+        }
+        self.regs.truncate(new_base);
+        self.gen_complete(idx);
+        GenNative::Done(v)
+    }
+
+    /// [`Self::gen_native_step`] run to its end: if the body leaves compiled
+    /// code (a guard, or a throw its handlers may catch), the step finishes in
+    /// an interpreter loop of its own. `None`: nothing was done.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn gen_native_step_done(&mut self, idx: u32, sent: Value) -> Option<Result<GenStep, Thrown>> {
+        let step = self.gen_native_step(idx, sent, None);
+        self.gen_native_result(idx, step)
+    }
+
+    /// What `step`, a native step of generator `idx` that no running loop is
+    /// to go on with, comes to. `None`: nothing was done.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn gen_native_result(&mut self, idx: u32, step: GenNative) -> Option<Result<GenStep, Thrown>> {
+        Some(match step {
+            GenNative::NotRun => return None,
+            GenNative::Yield(v) => Ok(GenStep::Yield(v)),
+            GenNative::Raw(v) => Ok(GenStep::Raw(v)),
+            GenNative::Done(v) => Ok(GenStep::Done(v)),
+            GenNative::Left => self.gen_native_left(idx),
+            GenNative::Threw => Err(self.gen_native_threw()),
+        })
+    }
+
+    #[cfg(jit_native)]
+    #[cold]
+    #[inline(never)]
+    fn gen_native_threw(&mut self) -> Thrown {
+        let e = self.pending_throw.unwrap_or(Value::UNDEFINED);
+        Thrown(self.throw_message(e))
+    }
+
+    /// [`crate::vm::helpers_misc::jit_iter_delegate`] past its quick test:
+    /// the interpreter's `IterDelegate`, given what the native step it tried
+    /// did.
+    #[cfg(jit_native)]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn jit_iter_delegate_step(
+        &mut self,
+        base: usize,
+        [value_dst, done_dst, ret_dst]: [u16; 3],
+        it: Value,
+        mode: i32,
+        sent: Value,
+        native: GenNative,
+    ) -> u64 {
+        if matches!(native, GenNative::NotRun) && self.at_call_cap() {
+            self.osr_deopt_exempt = true;
+            return crate::codegen::SELF_CALL_DEOPT;
+        }
+        crate::vm::helpers_misc::catch_effectful_jit_u64(|| {
+            self.jit.hot.call_depth += 1;
+            let step = self.iter_delegate_any(it, mode, sent, native);
+            self.jit.hot.call_depth -= 1;
+            match step {
+                Ok((v, done, ret)) => {
+                    self.pending_yield_raw = !done && !ret && self.pending_yield_raw;
+                    self.set(base, value_dst, v);
+                    self.set(base, done_dst, Value::bool(done));
+                    self.set(base, ret_dst, Value::bool(ret));
+                    0
+                }
+                Err(t) => self.jit_thrown_to_sentinel(t),
+            }
+        })
+    }
+
+    /// One `yield*` step of any iterator: `(value, done, return)` as
+    /// `iter_delegate_step` answers it, with `pending_yield_raw` set when the
+    /// value is the iterator's own result object.
+    #[cfg(jit_native)]
+    fn iter_delegate_any(
+        &mut self,
+        it: Value,
+        mode: i32,
+        sent: Value,
+        native: GenNative,
+    ) -> Result<(Value, bool, bool), Thrown> {
+        let idx = if it.is_heap() { it.heap_index() } else { u32::MAX };
+        let step = match self.gen_native_result(idx, native) {
+            Some(step) => Some(step?),
+            None if mode == 0 => self.generator_delegate_step(it, sent)?,
+            None => None,
+        };
+        let (v, done, ret, raw) = match step {
+            Some(GenStep::Yield(y)) => (y, false, false, false),
+            Some(GenStep::Done(v)) => (v, true, false, false),
+            Some(GenStep::Raw(r)) => match self.raw_step_complete(r)? {
+                Some(v) => (v, true, false, false),
+                None => (r, false, false, true),
+            },
+            None => {
+                let (v, done, ret) = self.iter_delegate_step(it, mode, sent)?;
+                (v, done, ret, !done && !ret)
+            }
+        };
+        self.pending_yield_raw = raw;
+        Ok((v, done, ret))
+    }
+
+    #[cfg(jit_native)]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn gen_native_left(&mut self, idx: u32) -> Result<GenStep, Thrown> {
+        let stop = self.frames.len() - 1;
+        let new_base = self.frames[stop].base;
+        let outcome = match self.pending_throw.take() {
+            Some(e) if !self.unwind_to_handler(e, stop) => {
+                self.pending_throw = Some(e);
+                Err(Thrown(self.throw_message(e)))
+            }
+            _ => self.run_loop(stop),
+        };
+        let saved = match self.heap.get_mut(idx) {
+            HeapObj::Generator(g) => std::mem::take(&mut g.regs),
+            _ => Vec::new(),
+        };
+        self.gen_nested_end(idx, new_base, saved, outcome)
+    }
+
+    /// Whether a compiled loop should step generator `idx` itself: its body is
+    /// compiled, or still counts toward it. Otherwise the loop is better left
+    /// to the interpreter, which steps the body in its own loop.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn gen_native_worthwhile(&self, idx: u32) -> bool {
+        match self.heap.get(idx) {
+            HeapObj::Generator(g) => {
+                crate::codegen::js_gen_enabled() && self.jit.fn_state(g.func) != crate::codegen::FN_DEAD
+            }
+            _ => false,
         }
     }
 
@@ -1171,9 +1791,69 @@ impl<'p> Vm<'p> {
     /// (`unwind_to_handler`) completes the step, and the consumer continues
     /// past its instruction. A nested resume entered a dispatch loop per
     /// step and per level of a generator pipeline or a `yield*` chain.
-    /// `false`: nothing was done, and the nested path runs the step.
+    /// `false`: nothing was done, and the nested path runs the step. A body
+    /// that is compiled takes the step natively, and the consumer continues
+    /// at once.
     #[inline(never)]
     pub(crate) fn gen_enter_inline(
+        &mut self,
+        idx: u32,
+        caller_ip: usize,
+        value_dst: u16,
+        done_dst: u16,
+        sent: Value,
+        delegate: bool,
+    ) -> Result<bool, Thrown> {
+        #[cfg(jit_native)]
+        {
+            let top = self.frames.len() - 1;
+            match self.gen_native_step(idx, sent, Some((value_dst, done_dst, delegate))) {
+                GenNative::NotRun => {}
+                GenNative::Yield(v) => {
+                    self.frames[top].ip = caller_ip;
+                    self.gen_inline_deliver(value_dst, done_dst, delegate, v, false);
+                    return Ok(true);
+                }
+                GenNative::Done(v) => {
+                    self.frames[top].ip = caller_ip;
+                    self.gen_inline_deliver(value_dst, done_dst, delegate, v, true);
+                    return Ok(true);
+                }
+                GenNative::Raw(v) => {
+                    self.frames[top].ip = caller_ip;
+                    return self.gen_inline_deliver_raw(value_dst, done_dst, delegate, v).map(|()| true);
+                }
+                GenNative::Left => {
+                    self.frames[top].ip = caller_ip;
+                    return match self.pending_throw {
+                        Some(e) => Err(Thrown(self.throw_message(e))),
+                        None => Ok(true),
+                    };
+                }
+                GenNative::Threw => {
+                    self.frames[top].ip = caller_ip;
+                    return Err(self.gen_native_threw());
+                }
+            }
+        }
+        let entered = self.gen_enter_frame(idx, caller_ip, value_dst, done_dst, sent, delegate);
+        // Count the step toward compiling the body.
+        #[cfg(jit_native)]
+        if entered && self.jit_fused_ok() {
+            let (fid, base) = self.frames.last().map_or((0, 0), |f| (f.func, f.base));
+            if self.jit.fn_state(fid) == crate::codegen::FN_COLD
+                && self.jit_func_eligible(fid)
+                && self.jit.record_and_should_compile(fid)
+            {
+                self.jit_compile_on_entry(fid, base);
+            }
+        }
+        Ok(entered)
+    }
+
+    /// [`Self::gen_enter_inline`]'s frame, for a body the interpreter runs.
+    #[inline]
+    fn gen_enter_frame(
         &mut self,
         idx: u32,
         caller_ip: usize,
@@ -1377,12 +2057,30 @@ impl<'p> Vm<'p> {
     #[inline(never)]
     pub(crate) fn gen_yield_delegate_inline(&mut self, v: Value, yield_ip: usize, raw: bool) -> Result<(), Thrown> {
         let (value_dst, done_dst, delegate) = self.gen_park_inline(yield_ip);
+        if raw {
+            return self.gen_inline_deliver_raw(value_dst, done_dst, delegate, v);
+        }
+        self.gen_inline_deliver(value_dst, done_dst, delegate, v, false);
+        Ok(())
+    }
+
+    /// [`Self::gen_inline_deliver`] of a step that is not done and whose value
+    /// is `v`, an inner iterator's own result object (`gen_yield_delegate_inline`).
+    #[cold]
+    #[inline(never)]
+    fn gen_inline_deliver_raw(
+        &mut self,
+        value_dst: u16,
+        done_dst: u16,
+        delegate: bool,
+        v: Value,
+    ) -> Result<(), Thrown> {
         let top = self.frames.len() - 1;
         // The consumer's position is in its frame alone here, and a call a
         // compiled accessor makes records its own return position in the top
         // frame: keep it across the Gets.
         let ip = self.frames[top].ip;
-        if raw && !delegate {
+        if !delegate {
             // A `next()` call answers with the inner result object itself.
             if done_dst == GEN_STEP_OBJECT {
                 let base = self.frames[top].base;
@@ -1397,18 +2095,14 @@ impl<'p> Vm<'p> {
             self.frames[top].ip += 1;
             return Ok(());
         }
-        if raw {
-            let step = self.raw_step_complete(v);
-            self.frames[top].ip = ip;
-            if let Some(val) = step? {
-                self.gen_inline_deliver(value_dst, done_dst, delegate, val, true);
-                return Ok(());
-            }
+        let step = self.raw_step_complete(v);
+        self.frames[top].ip = ip;
+        if let Some(val) = step? {
+            self.gen_inline_deliver(value_dst, done_dst, delegate, val, true);
+            return Ok(());
         }
         self.gen_inline_deliver(value_dst, done_dst, delegate, v, false);
-        if delegate {
-            self.pending_yield_raw = raw;
-        }
+        self.pending_yield_raw = true;
         Ok(())
     }
 
@@ -1429,7 +2123,7 @@ impl<'p> Vm<'p> {
             *state = GenState::Suspended(yield_ip);
             let src = &self.regs[f.base..];
             if gen_fast_pipeline_enabled() && regs.len() == src.len() {
-                regs.copy_from_slice(src);
+                crate::vm::copy_window(regs, src);
             } else {
                 regs.clear();
                 regs.extend_from_slice(src);
@@ -1584,7 +2278,7 @@ impl<'p> Vm<'p> {
 
     /// Both constructors publish a fresh promise before it has subscribers.
     fn alloc_promise_state(&mut self, state: PromiseState, result: Value) -> u32 {
-        let promise = self.heap.alloc(HeapObj::Promise {
+        let promise = self.heap.alloc_built(|| HeapObj::Promise {
             state,
             result,
             reactions: Reactions::None,
@@ -2444,7 +3138,7 @@ impl<'p> Vm<'p> {
         }
         let idx = self
             .heap
-            .alloc(HeapObj::AsyncState(Box::new(AsyncStateData {
+            .alloc_built(|| HeapObj::AsyncState(Box::new(AsyncStateData {
                 func: func_id,
                 closure,
                 callee: gen_callee,
@@ -2452,7 +3146,7 @@ impl<'p> Vm<'p> {
                 // parked at ip 0 (which previously collided with this sentinel and made
                 // the resume re-run from the top).
                 state: GenState::Suspended(usize::MAX),
-                regs,
+                regs: crate::vm::move_vec(regs),
                 result,
                 handlers: Vec::new(),
             })));
@@ -3363,7 +4057,7 @@ impl<'p> Vm<'p> {
     fn promise_resolvers(&mut self, promise: u32) -> (u32, Value, Value) {
         let pair = self.new_resolver_pair();
         let mut alloc = |is_reject| {
-            Value::heap(self.heap.alloc(HeapObj::BoundResolver { promise, is_reject, pair }))
+            Value::heap(self.heap.alloc_built(|| HeapObj::BoundResolver { promise, is_reject, pair }))
         };
         (pair, alloc(false), alloc(true))
     }
@@ -4258,12 +4952,13 @@ impl<'p> Vm<'p> {
     fn drive_async_body(&mut self, idx: u32, input: Resume, allow_trampoline: bool) {
         let HeapObj::AsyncState(a) = self.heap.get_mut(idx) else { return };
         let GenState::Suspended(mut resume_ip) = a.state else { return };
-        let (fid, closure, result, callee) = (a.func, a.closure, a.result, a.callee);
+        let (fid, closure) = (crate::vm::read_alone(&a.func), crate::vm::read_alone(&a.closure));
+        let (result, callee) = (a.result, a.callee);
         a.state = GenState::Running;
         // While this activation runs, its window belongs to this invocation.
         // A suspension parks it back on the heap. Completion returns it to the pool.
-        let saved = std::mem::take(&mut a.regs);
-        let saved_handlers = std::mem::take(&mut a.handlers);
+        let saved = crate::vm::move_vec(std::mem::take(&mut a.regs));
+        let saved_handlers = crate::vm::move_vec(std::mem::take(&mut a.handlers));
         let reg_count = saved.len();
         let new_base = self.regs.len();
         if self.regs_would_overflow(new_base + reg_count) {
@@ -4323,7 +5018,7 @@ impl<'p> Vm<'p> {
             }
             // Position the resume point and deliver the awaited value/rejection.
             let outcome = if resume_ip == usize::MAX {
-                self.run_loop(stop)
+                self.async_run_body(stop, fid, new_base)
             } else {
                 match resume_input {
                     Resume::Value(v) | Resume::Return(v) => {
@@ -4331,7 +5026,7 @@ impl<'p> Vm<'p> {
                             self.regs[new_base + dst as usize] = v;
                         }
                         self.frames[stop].ip = resume_ip + 1;
-                        self.run_loop(stop)
+                        self.async_run_body(stop, fid, new_base)
                     }
                     Resume::Throw(e) => {
                         // Throw the rejection in at the await point. A caught
@@ -4374,8 +5069,8 @@ impl<'p> Vm<'p> {
             self.heap.write_barrier(idx);
             if let HeapObj::AsyncState(a) = self.heap.get_mut(idx) {
                 a.state = GenState::Suspended(await_ip);
-                a.regs = back;
-                a.handlers = handlers;
+                a.regs = crate::vm::move_vec(back);
+                a.handlers = crate::vm::move_vec(handlers);
             }
             // `await` of a primitive (`await null`): PromiseResolve makes a
             // fresh promise fulfilled with it, and PerformPromiseThen on that
@@ -4423,6 +5118,54 @@ impl<'p> Vm<'p> {
                 self.reject_thrown_job(result, e);
             }
         }
+    }
+
+    /// Run the async activation whose frame `stop`, a call of `fid`, is on top
+    /// with its window at `base`, from that frame's `ip`: by its compiled body
+    /// once there is one, else in the interpreter. As `run_loop(stop)` leaves
+    /// it, an `await` it stops at is in `pending_await`.
+    #[inline]
+    fn async_run_body(&mut self, stop: usize, fid: u32, base: usize) -> Result<Value, Thrown> {
+        #[cfg(jit_native)]
+        if self.jit_enabled
+            && self.jit_recurse_depth == 0
+            && self.jit.fn_state(fid) != crate::codegen::FN_DEAD
+            && !self.jit.metered()
+            && self.frames[stop].args_obj == u32::MAX
+            && crate::codegen::async_jit_enabled()
+            && !self.at_call_cap()
+            && self.jit_func_eligible(fid)
+        {
+            let ip = self.frames[stop].ip;
+            if let Some((v, bail)) = self.try_run_gen_jit(fid, ip as u32, base) {
+                if bail == crate::codegen::NO_BAIL {
+                    if let Some(mut f) = self.frames.pop() {
+                        if f.handlers.capacity() != 0 {
+                            crate::vm::handler_pool::give(&mut self.handler_pool, std::mem::take(&mut f.handlers));
+                        }
+                    }
+                    self.regs.truncate(base);
+                    return Ok(v);
+                }
+                if bail & crate::codegen::GEN_YIELD_BIT != 0 {
+                    let handlers = self.frames.pop().map(|f| f.handlers).unwrap_or_default();
+                    if let Some(p) = &mut self.pending_await {
+                        p.2 = handlers;
+                    }
+                    return Ok(v);
+                }
+                self.frames[stop].ip = bail as usize;
+                if let Some(e) = self.pending_throw.take() {
+                    if !self.unwind_to_handler(e, stop) {
+                        self.pending_throw = Some(e);
+                        return Err(Thrown(String::new()));
+                    }
+                }
+            }
+        }
+        #[cfg(not(jit_native))]
+        let _ = (fid, base);
+        self.run_loop(stop)
     }
 
     /// Run one microtask. A reaction's callback may be a JS function (re-enters
@@ -4631,7 +5374,11 @@ impl<'p> Vm<'p> {
         #[cfg(not(jit_native))]
         let mut numeric = None;
         let root_jobs = crate::vm::microtask_root_enabled();
-        while let Some(t) = self.microtasks.pop_front() {
+        while !self.microtasks.is_empty() {
+            let Some(t) = self.microtasks.front().map(Microtask::copied) else {
+                break;
+            };
+            drop(self.microtasks.pop_front());
             // The job leaves from the front: one fewer job from before the
             // last collection, if it was one (`microtasks_old`).
             self.microtasks_old = self.microtasks_old.saturating_sub(1);

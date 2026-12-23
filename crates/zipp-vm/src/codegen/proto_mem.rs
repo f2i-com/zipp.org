@@ -135,7 +135,8 @@ fn tierc_str_append_cursor_plan(
     random_fuse_covered: &[bool],
     meter: Option<crate::codegen::meter::Meter>,
 ) -> Option<TiercStrAppendCursorPlan> {
-    if !str_append_cursor_enabled() || meter.is_some() || proto.code.is_empty() {
+    // (A generator's loop can suspend with the cursor live.)
+    if !str_append_cursor_enabled() || meter.is_some() || proto.code.is_empty() || proto.is_generator || proto.is_async {
         return None;
     }
     let mut found = None;
@@ -891,11 +892,22 @@ pub(crate) fn mem_can_compile(proto: &FuncProto, const_strs: &FxHashMap<u32, u64
     }
     // A Python body (see `codegen::py`): the fused instructions and the
     // Python body ops are admitted here, and nowhere in a JavaScript body.
-    // Sync Python generators compile as multi-entry Tier-C bodies keyed on
-    // their resume IPs (`osr_heads`); JS/async generators remain interpreted.
+    // Sync generators compile as multi-entry Tier-C bodies keyed on their
+    // resume IPs (`osr_heads`), and async functions too, which are entered
+    // past each `await`. Async generators, and a body with a direct eval
+    // (whose scope is re-linked at each resume), remain interpreted.
     let py = has_py_ops(&proto.code);
-    let py_gen = proto.is_generator && !proto.is_async && py && proto.code.len() < 0x4000_0000;
-    if (proto.is_generator && !py_gen) || proto.is_async {
+    let gen_body = proto.is_generator
+        && !proto.is_async
+        && (py || (proto.eval_sites.is_empty() && crate::codegen::js_gen_enabled()))
+        && proto.code.len() < 0x4000_0000;
+    let async_body = proto.is_async
+        && !proto.is_generator
+        && !py
+        && proto.eval_sites.is_empty()
+        && crate::codegen::async_jit_enabled()
+        && proto.code.len() < 0x4000_0000;
+    if (proto.is_generator && !gen_body) || (proto.is_async && !async_body) {
         if crate::jitlog_enabled() {
             eprintln!("[tierC-reject] generator/async");
         }
@@ -982,7 +994,19 @@ pub(crate) fn mem_can_compile(proto: &FuncProto, const_strs: &FxHashMap<u32, u64
         if py && (py_op_edges(instr).is_some() || py_body_op(instr)) {
             continue;
         }
-        if py_gen && matches!(*instr, Instr::GenStart | Instr::Yield { .. }) {
+        if gen_body
+            && matches!(
+                *instr,
+                Instr::GenStart
+                    | Instr::Yield { .. }
+                    | Instr::GetIteratorObj { .. }
+                    | Instr::IterDelegate { .. }
+                    | Instr::YieldDelegate { .. }
+            )
+        {
+            continue;
+        }
+        if async_body && matches!(*instr, Instr::Await { .. }) {
             continue;
         }
         match *instr {
@@ -1517,7 +1541,12 @@ fn tierc_operands_in_bounds(instr: &Instr, reg_count: u16, code_len: usize) -> b
         Instr::Throw { src } => return reg(src),
         Instr::ArrayAppend { arr, val, .. } => return reg(arr) && reg(val),
         Instr::GenStart => return true,
-        Instr::Yield { dst, val } => return reg(dst) && reg(val),
+        Instr::Yield { dst, val } | Instr::Await { dst, val } => return reg(dst) && reg(val),
+        Instr::GetIteratorObj { dst, src } => return reg(dst) && reg(src),
+        Instr::IterDelegate { value_dst, done_dst, ret_dst, iter, mode, sent } => {
+            return [value_dst, done_dst, ret_dst, iter, mode, sent].into_iter().all(reg)
+        }
+        Instr::YieldDelegate { mode_dst, val_dst, val } => return reg(mode_dst) && reg(val_dst) && reg(val),
         _ => {}
     }
     match *instr {
@@ -3936,7 +3965,7 @@ pub(crate) fn compile_proto_mem(
     if !mem_can_compile(proto, const_strs) {
         return None;
     }
-    if proto.is_generator && meter.is_some() {
+    if (proto.is_generator || proto.is_async) && meter.is_some() {
         return None;
     }
     // These arms can exit before executing their bytecode (or their helper can
@@ -4024,12 +4053,26 @@ pub(crate) fn compile_proto_mem(
     // without executing its textual predecessor. Tier C admits no handler ops,
     // so ordinary jump targets are the complete non-fallthrough entry set.
     let mut targeted = vec![false; n];
-    // For a Python generator, every resume point (`0`, `GenStart + 1`, and
-    // every `Yield + 1` in bounds) is an external entry into the body.
-    let gen_resume_ips: Vec<u32> = if proto.is_generator {
+    // For a generator or an async function, every resume point (`0`,
+    // `Await + 1`, `GenStart + 1`, every
+    // `Yield + 1` and `YieldDelegate + 1`, and past an `IterDelegate` whose
+    // step was made without this body, `Vm::gen_native_delegate`) in bounds
+    // is an external entry into the body.
+    let resumes_past = |instr: &Instr| {
+        matches!(
+            *instr,
+            Instr::GenStart
+                | Instr::Yield { .. }
+                | Instr::YieldDelegate { .. }
+                | Instr::IterDelegate { .. }
+                | Instr::Await { .. }
+        )
+    };
+    let suspends = proto.is_generator || proto.is_async;
+    let gen_resume_ips: Vec<u32> = if suspends {
         let mut v = vec![0u32];
         for (ip, instr) in proto.code.iter().enumerate() {
-            if matches!(*instr, Instr::GenStart | Instr::Yield { .. }) && ip + 1 < n {
+            if resumes_past(instr) && ip + 1 < n {
                 v.push((ip + 1) as u32);
             }
         }
@@ -4864,7 +4907,7 @@ pub(crate) fn compile_proto_mem(
     // targets of backward `Jump`s, which are jump targets, so both caches
     // start empty there. None under a meter or in a Python body, and none
     // that is a yield head (which exits at once).
-    let osr_heads: Vec<u32> = if proto.is_generator {
+    let osr_heads: Vec<u32> = if suspends {
         gen_resume_ips.clone()
     } else if meter.is_some() || has_py_ops(&proto.code) || !crate::codegen::tierc_osr_enabled() {
         Vec::new()
@@ -4957,7 +5000,7 @@ pub(crate) fn compile_proto_mem(
             if yield_heads.contains(&(ip as u32)) {
                 mark(ip);
             }
-            if proto.is_generator && matches!(*instr, Instr::GenStart | Instr::Yield { .. }) {
+            if suspends && resumes_past(instr) {
                 mark(ip + 1);
             }
             if fuse_or.contains_key(&ip) {
@@ -11221,7 +11264,7 @@ pub(crate) fn compile_proto_mem(
             // RangeError contract as before admission). Below the cap the
             // guard is one load + one not-taken branch and the following
             // Call runs native.
-            Instr::GenStart if py => {
+            Instr::GenStart if proto.is_generator => {
                 // Suspend the generator at its GenStart marker (`alloc_generator`
                 // runs the prologue natively once compiled and parks the window).
                 let y_word = (ip as u32) | crate::codegen::GEN_YIELD_BIT;
@@ -11231,11 +11274,80 @@ pub(crate) fn compile_proto_mem(
                     ; jmp => clean_exit
                 );
             }
-            Instr::Yield { val, .. } if py => {
-                // Suspend the Python generator at `ip` with yielded value in
-                // `rax`; `gen_resume_step` sees `GEN_YIELD_BIT`, pops and parks
-                // the live frame's handlers + register window, and returns
-                // `GenStep::Yield(rax)`.
+            Instr::Await { dst, val } if proto.is_async => {
+                // `jit_await` answers a settled operand in place, writing
+                // `dst`; else it leaves the operand in `Vm::pending_await` and
+                // the body suspends at `ip`, as at a `Yield`.
+                let packed = ((dst as u64) << 48) | ((val as u64) << 32) | ip as u64;
+                let go_on = ops.new_dynamic_label();
+                let y_word = (ip as u32) | crate::codegen::GEN_YIELD_BIT;
+                dynasm!(ops
+                    ; mov rcx, rdi
+                    ; mov rdx, rbx
+                    ; mov r8, QWORD packed as i64
+                    ; mov rax, QWORD crate::vm::jit_await as *const () as usize as i64
+                    ; call rax
+                    ; .bytes crate::codegen::CMP_THREW
+                    ; je => bail
+                    ; test rax, rax
+                    ; je => go_on
+                    ; mov DWORD [rsi], y_word as i32
+                    ; mov rax, QWORD Value::UNDEFINED.bits() as i64
+                    ; jmp => clean_exit
+                    ; => go_on
+                );
+                if let Some((vb, icb)) = refetch {
+                    emit_refetch_pinned(&mut ops, vb, Some(icb));
+                }
+                emit_region_bail(&mut ops, ip, bail, epilogue);
+            }
+            Instr::GetIteratorObj { dst, .. } if proto.is_generator => {
+                let packed_fip = ((func_id as u64) << 32) | ip as u64;
+                emit_region_call_ic(
+                    &mut ops,
+                    ip,
+                    bail,
+                    epilogue,
+                    crate::vm::jit_cold_op_ic as *const () as usize,
+                    packed_fip,
+                    0,
+                    21,
+                    dst,
+                    refetch,
+                    None,
+                );
+            }
+            Instr::IterDelegate { value_dst, done_dst, ret_dst, iter, mode, sent } if proto.is_generator => {
+                // A step of `yield*`, which may run any code (`jit_iter_delegate`
+                // writes the three registers).
+                let packed = ((value_dst as u64) << 48)
+                    | ((done_dst as u64) << 32)
+                    | ((ret_dst as u64) << 16)
+                    | iter as u64;
+                let packed_in = mode as u32 | (sent as u32) << 16;
+                dynasm!(ops
+                    ; mov rcx, rdi
+                    ; mov rdx, rbx
+                    ; mov r8, QWORD packed as i64
+                    ; mov r9d, packed_in as i32
+                    ; mov rax, QWORD crate::vm::jit_iter_delegate as *const () as usize as i64
+                    ; call rax
+                    ; .bytes crate::codegen::CMP_DEOPT
+                    ; je => bail
+                    ; .bytes crate::codegen::CMP_THREW
+                    ; je => bail
+                );
+                if let Some((vb, icb)) = refetch {
+                    emit_refetch_pinned(&mut ops, vb, Some(icb));
+                }
+                emit_region_bail(&mut ops, ip, bail, epilogue);
+            }
+            Instr::Yield { val, .. } | Instr::YieldDelegate { val, .. } if proto.is_generator => {
+                // Suspend the generator at `ip` with the yielded value in
+                // `rax`; the resuming code (`gen_native_step`, or
+                // `gen_resume_step` for Python) sees `GEN_YIELD_BIT` and parks
+                // the register window and the frame's handlers. Every register
+                // is in the window: Tier C homes them in memory.
                 let y_word = (ip as u32) | crate::codegen::GEN_YIELD_BIT;
                 dynasm!(ops
                     ; mov DWORD [rsi], y_word as i32

@@ -24,6 +24,19 @@ pub(crate) struct GenNextProof {
     bits: u64,
 }
 
+/// The last proof that a generator's `@@iterator` is the intrinsic
+/// (`Vm::gen_iterator_pristine`): as [`GenNextProof`], with the object
+/// between the first prototype and the holder, %Iterator.prototype%.
+#[cfg(jit_native)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GenIterProof {
+    /// (heap index, version) of the generator's prototype, of the one after
+    /// it, and of the holder. No proof while the holder is 0.
+    chain: [(u32, u32); 3],
+    slot: u32,
+    bits: u64,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct IterProtoProof {
     proto: u32,
@@ -1378,6 +1391,49 @@ impl<'p> Vm<'p> {
             };
         }
         false
+    }
+
+    /// [`Self::gen_method_pristine`] of `@@iterator`, which every loop over a
+    /// generator asks as it starts, with a memo of its last proof.
+    #[cfg(jit_native)]
+    pub(crate) fn gen_iterator_pristine(&self, idx: u32) -> bool {
+        let first = match self.proto_of.get_copied(idx) {
+            Some(p) if p.is_heap() => p.heap_index(),
+            Some(_) => return false,
+            None => self.gen_proto,
+        };
+        let memo_cell = &self.gen_iter_memo[first as usize & 15];
+        let memo = memo_cell.get();
+        let own = !self.arr_props.is_empty() && self.arr_props.contains_key(&idx);
+        if memo.chain[2].0 != 0
+            && !own
+            && memo.chain[0].0 == first
+            && memo.chain.iter().all(|&(o, ver)| self.heap.version_of(o) == ver)
+            && matches!(self.heap.get(memo.chain[2].0), HeapObj::Object(m)
+                if m.val_get(memo.slot as usize).is_some_and(|v| v.bits() == memo.bits))
+        {
+            return true;
+        }
+        if !self.gen_method_pristine(idx, "@@iterator") {
+            return false;
+        }
+        let next = |o: u32| self.proto_of.get_copied(o).filter(|p| p.is_heap()).map(|p| p.heap_index());
+        if let Some(mid) = next(first) {
+            if let Some(holder) = next(mid) {
+                if let HeapObj::Object(m) = self.heap.get(holder) {
+                    // The proof above found it in one of the three.
+                    let nearer = |o: u32| matches!(self.heap.get(o), HeapObj::Object(m) if m.pos("@@iterator").is_some());
+                    if let (Some(slot), false) = (m.pos("@@iterator"), nearer(first) || nearer(mid)) {
+                        memo_cell.set(GenIterProof {
+                            chain: [first, mid, holder].map(|o| (o, self.heap.version_of(o))),
+                            slot: slot as u32,
+                            bits: m.val_at(slot).bits(),
+                        });
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// For-of's [`Vm::builtin_iter_pristine`] proof for an Array receiver

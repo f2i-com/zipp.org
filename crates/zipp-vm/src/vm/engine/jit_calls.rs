@@ -3234,6 +3234,16 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                     return SELF_CALL_DEOPT;
                 }
             },
+            21 => match self.func(func_id as usize).code.get(ip).copied() {
+                Some(Instr::GetIteratorObj { src, .. }) => {
+                    let s = self.get(base, src);
+                    self.get_iterator_direct(s)
+                }
+                _ => {
+                    self.jit.hot.call_depth -= 1;
+                    return SELF_CALL_DEOPT;
+                }
+            },
             19 => match self.func(func_id as usize).code.get(ip).copied() {
                 Some(Instr::Pow { a, b, .. }) => {
                     let va = self.get(base, a);
@@ -4078,6 +4088,25 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 let array_direct = true;
                 if recv.is_heap() {
                     match self.heap.get(recv.heap_index()) {
+                        // 0a. The step of a generator whose body is compiled.
+                        HeapObj::Generator(_)
+                            if key == "next"
+                                && self.realm_global_objs.is_empty()
+                                && self.gen_method_pristine(recv.heap_index(), "next") =>
+                        {
+                            let sent = if argc == 0 { Value::UNDEFINED } else { self.get(base, arg_base) };
+                            crate::vm::builtins::builtin_stats_count(self, recv, "next");
+                            let called = match self.gen_native_step_done(recv.heap_index(), sent) {
+                                Some(step) => step.map(|step| self.gen_step_object(step)),
+                                None => self
+                                    .generator_method(recv.heap_index(), "next", &[sent])
+                                    .map(|v| v.unwrap_or(Value::UNDEFINED)),
+                            };
+                            return match called {
+                                Ok(v) => v.bits(),
+                                Err(t) => self.jit_thrown_to_sentinel(t),
+                            };
+                        }
                         // 0. An Array method on a plain array, at a site that
                         //    has no lane of its own for it (a body compiled
                         //    before the receiver's kind was known, a receiver
@@ -4274,12 +4303,19 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 if let Some((fid, closure, callee)) = callable_method {
                     (fid, closure, recv, callee)
                 } else {
+            self.ic_suspending = Value::UNDEFINED;
             match self.ic_call_method(func_id, ip, recv, key) {
                 Some((fid, closure, callee)) => {
                     crate::vm::helpers_misc::warm_mega_method_memo(self, recv, func_id, name, key);
                     (fid, closure, recv, callee)
                 }
                 None => {
+                    // A generator or async method: the call only makes the
+                    // generator, or runs up to the first `await`.
+                    let suspending = self.ic_suspending;
+                    if !suspending.is_undefined() {
+                        return self.jit_start_suspending(suspending, recv, base, arg_base, argc);
+                    }
                     if let Some(callee) = crate::vm::helpers_misc::warm_mega_method_memo(
                         self, recv, func_id, name, key,
                     ) {
@@ -4423,6 +4459,9 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 None => {
                     if jit_call_log() {
                         eprintln!("[call] CALL MISS fn{func_id}@{ip}");
+                    }
+                    if self.is_suspending_fn(cv) {
+                        return self.jit_start_suspending(cv, explicit_this, base, arg_base, argc);
                     }
                     if !self.jit_native_like_callee(cv) {
                         return SELF_CALL_DEOPT;
@@ -4747,6 +4786,22 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             vm.call_value(prop, this_v, argv)
         });
         match called {
+            Ok(v) => v.bits(),
+            Err(t) => self.jit_thrown_to_sentinel(t),
+        }
+    }
+
+    /// A compiled call of a generator, async function or async generator
+    /// (`callee`), as the interpreter makes it (`start_suspending_call`).
+    #[cfg(jit_native)]
+    #[inline(never)]
+    fn jit_start_suspending(&mut self, callee: Value, this: Value, base: usize, arg_base: u16, argc: u16) -> u64 {
+        let (fid, closure) = match self.heap.get(callee.heap_index()) {
+            HeapObj::Func(fid) => (*fid, NO_CLOSURE),
+            HeapObj::Closure { func, .. } => (*func, callee.heap_index()),
+            _ => return crate::codegen::SELF_CALL_DEOPT,
+        };
+        match self.start_suspending_call(fid, closure, callee, this, base, arg_base, argc) {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
         }

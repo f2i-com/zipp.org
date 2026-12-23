@@ -1078,6 +1078,10 @@ pub const NO_BAIL: u32 = u32::MAX;
 /// yielded `Value` bits). Disjoint from `NO_BAIL` (`u32::MAX`) and normal bail
 /// IPs (`< 0x4000_0000`).
 pub const GEN_YIELD_BIT: u32 = 0x8000_0000;
+/// In a `Jit::gen_entries` entry (code is 16-aligned): the body acts on the
+/// top frame (its handlers, `new.target`), so it runs with one of its own.
+#[cfg(jit_native)]
+pub(crate) const GEN_ENTRY_FRAMED: usize = 1;
 
 /// Tag bits for an `Int` value, matching `value.rs` (`0x7FF9 << 48`). A boxed
 /// i32 is `INT_TAG | (i32 as u32 as u64)`.
@@ -1752,6 +1756,21 @@ env_off_switch!(
     /// natively by callers that store the count (`Jit::cross_areg`), and the
     /// optimizing tier compiles it. Off, each call sets up a frame.
     fn args_count_entry_enabled() = "ZIPP_NO_ARGS_COUNT_ENTRY"
+);
+
+env_off_switch!(
+    /// Tier C compiles the body of a JavaScript generator, entered at each of
+    /// its resume points, and compiled loops step such a generator natively
+    /// (`Vm::gen_native_step`). Off, every step is interpreted, and a loop over
+    /// a generator stays interpreted too.
+    fn js_gen_enabled() = "ZIPP_NO_JS_GEN_JIT"
+);
+
+env_off_switch!(
+    /// Tier C compiles the body of an async function, entered at its start and
+    /// past each of its `await`s (`Vm::async_run_body`). Off, async functions
+    /// are interpreted.
+    fn async_jit_enabled() = "ZIPP_NO_ASYNC_JIT"
 );
 
 env_off_switch!(
@@ -4305,6 +4324,28 @@ fn take_bytes(mut ops: X64Asm) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Enter a Tier C body with mid-call entries, whose code is at `entry`, at
+/// `ip` (`JitFn::run_at`, `Jit::gen_entries`).
+///
+/// # Safety
+/// As [`JitFn::run_at`], with `entry` the entry of a body still mapped.
+pub(crate) unsafe fn run_entry_at(
+    entry: usize,
+    regs: *mut u64,
+    vm: *mut core::ffi::c_void,
+    ip: u32,
+) -> (u64, u32) {
+    let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Jit);
+    #[cfg(target_arch = "aarch64")]
+let f = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(entry, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
+#[cfg(not(target_arch = "aarch64"))]
+let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
+        unsafe { mem::transmute(entry as *const u8) };
+    let mut bail: u32 = ip;
+    let r = f(regs, &mut bail as *mut u32, vm);
+    (r, bail)
+}
+
 /// One compiled native function plus the buffer backing it.
 pub struct JitFn {
     _buf: CodeBuf,
@@ -4350,15 +4391,8 @@ impl JitFn {
     /// As [`JitFn::run`]; `ip` is one of the body's `osr_heads`.
     pub(crate) unsafe fn run_at(&self, regs: *mut u64, vm: *mut core::ffi::c_void, ip: u32) -> (u64, u32) {
         debug_assert!(self.osr_head(ip));
-        let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Jit);
-        #[cfg(target_arch = "aarch64")]
-let f = |a0: *mut u64, a1: *mut u32, a2: *mut core::ffi::c_void| -> u64 { #[allow(unused_unsafe)] unsafe { crate::codegen::a64::enter(self.entry as usize, [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0, 0]) as u64 } };
-#[cfg(not(target_arch = "aarch64"))]
-let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
-            mem::transmute(self.entry);
-        let mut bail: u32 = ip;
-        let r = f(regs, &mut bail as *mut u32, vm);
-        (r, bail)
+        // SAFETY: the caller's.
+        unsafe { run_entry_at(self.entry as usize, regs, vm, ip) }
     }
 
     /// B237: the emitted buffer's address range, for the PC profiler's
@@ -5142,6 +5176,10 @@ pub struct Jit {
     /// bodies (`self_binding().is_none()`, non-generator/async, no markdown reducer).
     /// `0` means not directly callable via this table (must consult `compiled` / interpreter).
     fn_entries: Vec<usize>,
+    /// The entry of each compiled JavaScript generator body (0: none), for
+    /// `Vm::gen_native_step`; `GEN_ENTRY_FRAMED` is set in one that needs a
+    /// frame. Kept with `fn_entries`, which has 0 for a generator.
+    gen_entries: Vec<usize>,
     /// Arithmetic type feedback, per func_id one byte per ip (`arith_table`):
     /// [`ARITH_FB_DOUBLE`] once compiled generic code ran that `Add`/`Sub`/
     /// `Mul` on a double (`ArithFb`), [`ARITH_FB_OTHER`] once Tier C's
@@ -5887,6 +5925,7 @@ impl Jit {
         self.opt_forget_all();
         self.compiled.clear();
         self.fn_entries.clear();
+        self.gen_entries.clear();
         self.counts.clear();
         self.fn_has_region.clear();
         self.region_counts.clear();
@@ -5961,6 +6000,9 @@ impl Jit {
     pub(crate) fn set_fn_entry(&mut self, func_id: u32, entry: usize) {
         self.state_epoch = self.state_epoch.wrapping_add(1);
         let i = func_id as usize;
+        if let Some(e) = self.gen_entries.get_mut(i) {
+            *e = 0;
+        }
         if i >= self.fn_entries.len() {
             if entry == 0 {
                 return;
@@ -5968,6 +6010,24 @@ impl Jit {
             self.fn_entries.resize(i + 1, 0);
         }
         self.fn_entries[i] = entry;
+    }
+
+    /// See `gen_entries`.
+    #[cfg(jit_native)]
+    #[inline(always)]
+    pub(crate) fn gen_entry(&self, func_id: u32) -> usize {
+        self.gen_entries.get(func_id as usize).copied().unwrap_or(0)
+    }
+
+    /// `func_id`, a JavaScript generator, has a compiled body at `entry`.
+    #[cfg(jit_native)]
+    fn set_gen_entry(&mut self, func_id: u32, entry: usize, framed: bool) {
+        let i = func_id as usize;
+        if self.gen_entries.len() <= i {
+            self.gen_entries.resize(i + 1, 0);
+        }
+        debug_assert_eq!(entry & GEN_ENTRY_FRAMED, 0);
+        self.gen_entries[i] = entry | if framed { GEN_ENTRY_FRAMED } else { 0 };
     }
 
     #[inline(always)]
@@ -7242,6 +7302,11 @@ impl Jit {
         } else {
             0
         };
+        let gen_entry = if proto.is_generator && !has_py_ops(&proto.code) {
+            f.entry() as usize
+        } else {
+            0
+        };
         self.compiled.insert(func_id, f);
         if slow_global_loads.is_empty() {
             self.slow_global_loads.remove(&func_id);
@@ -7249,6 +7314,13 @@ impl Jit {
             self.slow_global_loads.insert(func_id, slow_global_loads);
         }
         self.set_fn_entry(func_id, f_entry);
+        if gen_entry != 0 {
+            let framed = proto_has_handler_ops(proto)
+                || proto.arguments_reg.is_some()
+                || proto_has_new_target(proto)
+                || self.needs_live_frame(proto);
+            self.set_gen_entry(func_id, gen_entry, framed);
+        }
         self.set_fn_state(func_id, FN_COMPILED);
         if let Some(a) = int_body {
             let (at, n) = a.code_span();
@@ -7264,6 +7336,7 @@ impl Jit {
         // arguments needs no object, and its entry says so (`cross_areg`).
         if (proto.arguments_reg.is_some() && !(proto.args_count_only && args_count_entry_enabled()))
             || proto.is_generator
+            || proto.is_async
             || self.needs_live_frame(proto)
             || proto_has_super_ctor(proto)
             || proto_has_new_target(proto)
@@ -7368,10 +7441,12 @@ impl Jit {
             return;
         }
         let entry = self.fn_entries.get(func_id as usize).copied().unwrap_or(0);
+        let gen_entry = self.gen_entry(func_id);
         let Some(f) = self.take_tier_c_body(func_id) else {
             return;
         };
         self.park_body(func_id, f, entry);
+        self.park_gen_entry(func_id, gen_entry);
         self.replan_at_entry(func_id);
         self.set_fn_state(func_id, FN_COLD);
         self.clear_cross_entry(func_id);

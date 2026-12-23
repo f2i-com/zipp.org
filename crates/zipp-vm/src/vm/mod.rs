@@ -958,6 +958,9 @@ impl FrameStack {
 
     #[inline]
     pub(crate) fn push(&mut self, frame: Frame) {
+        #[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
+        push_frame(&mut self.inner, frame);
+        #[cfg(any(feature = "safe-sandbox", target_arch = "wasm32"))]
         self.inner.push(frame);
         self.len = self.inner.len();
     }
@@ -1947,6 +1950,110 @@ pub(crate) struct Frame {
     gen: u32,
 }
 
+/// `v` taken apart and put together again: three words, each moved as one. A
+/// `Vec` moved whole is copied sixteen bytes at a time, and a load that wide of
+/// words just stored one by one waits for them to reach the cache.
+#[cfg(any(feature = "safe-sandbox", target_arch = "wasm32"))]
+#[inline(always)]
+pub(crate) fn move_vec<T>(v: Vec<T>) -> Vec<T> {
+    v
+}
+
+/// The `Vec` moved a word at a time.
+#[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
+#[inline(always)]
+pub(crate) fn move_vec<T>(v: Vec<T>) -> Vec<T> {
+    let mut v = std::mem::ManuallyDrop::new(v);
+    // SAFETY: the parts of a `Vec` that is not used again.
+    unsafe { Vec::from_raw_parts(v.as_mut_ptr(), v.len(), v.capacity()) }
+}
+
+/// [`move_vec`] of one that is still in the stores that made it, on the stack:
+/// its words are read back one by one, whatever the compiler makes of the move
+/// around it.
+#[inline(always)]
+pub(crate) fn settle_vec<T>(v: Vec<T>) -> Vec<T> {
+    #[cfg(any(feature = "safe-sandbox", target_arch = "wasm32"))]
+    return v;
+    #[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
+    {
+        const { assert!(std::mem::size_of::<Vec<T>>() == std::mem::size_of::<[usize; 3]>()) };
+        let v = std::mem::ManuallyDrop::new(v);
+        let p = std::ptr::from_ref(&v).cast::<std::mem::MaybeUninit<usize>>();
+        // SAFETY: the three words of a `Vec` that is not used again, each
+        // read once; together they are that `Vec`.
+        unsafe {
+            let words = [p.read_volatile(), p.add(1).read_volatile(), p.add(2).read_volatile()];
+            std::mem::transmute_copy::<[std::mem::MaybeUninit<usize>; 3], Vec<T>>(&words)
+        }
+    }
+}
+
+/// `field`, read on its own: neighbours written a moment ago by two stores
+/// are otherwise read by one wider load, which waits for both.
+#[inline(always)]
+pub(crate) fn read_alone(field: &u32) -> u32 {
+    #[cfg(any(feature = "safe-sandbox", target_arch = "wasm32"))]
+    return *field;
+    #[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
+    // SAFETY: a live, aligned `u32`.
+    unsafe {
+        std::ptr::read_volatile(field)
+    }
+}
+
+/// `frames.push(f)`, each field written in place (see [`move_vec`]): `push`
+/// builds the frame on the stack and copies it.
+#[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
+#[inline(always)]
+fn push_frame(frames: &mut Vec<Frame>, f: Frame) {
+    use std::ptr::addr_of_mut;
+    if frames.len() == frames.capacity() {
+        frames.reserve(1);
+    }
+    let Frame {
+        func,
+        base,
+        ip,
+        ret_dst,
+        closure,
+        handlers,
+        callee,
+        new_target,
+        eval_scope,
+        super_done,
+        args_obj,
+        arg_win,
+        argc,
+        is_eval,
+        construct_this,
+        gen,
+    } = f;
+    let n = frames.len();
+    // SAFETY: there is room for one more, every field of it is written, and
+    // nothing in between can unwind.
+    unsafe {
+        let p = frames.as_mut_ptr().add(n);
+        addr_of_mut!((*p).func).write(func);
+        addr_of_mut!((*p).base).write(base);
+        addr_of_mut!((*p).ip).write(ip);
+        addr_of_mut!((*p).ret_dst).write(ret_dst);
+        addr_of_mut!((*p).closure).write(closure);
+        addr_of_mut!((*p).handlers).write(move_vec(handlers));
+        addr_of_mut!((*p).callee).write(callee);
+        addr_of_mut!((*p).new_target).write(new_target);
+        addr_of_mut!((*p).eval_scope).write(eval_scope);
+        addr_of_mut!((*p).super_done).write(super_done);
+        addr_of_mut!((*p).args_obj).write(args_obj);
+        addr_of_mut!((*p).arg_win).write(arg_win);
+        addr_of_mut!((*p).argc).write(argc);
+        addr_of_mut!((*p).is_eval).write(is_eval);
+        addr_of_mut!((*p).construct_this).write(construct_this);
+        addr_of_mut!((*p).gen).write(gen);
+        frames.set_len(n + 1);
+    }
+}
+
 // `gen` fits the padding the other fields leave: every call pushes a Frame.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Frame>() == 88, "Frame grew");
@@ -2129,6 +2236,56 @@ pub(crate) enum Microtask {
     FinalizationCleanup {
         registry: u32,
     },
+}
+
+impl Microtask {
+    /// `self`, its fields read one by one. A job that is queued behind nothing
+    /// is taken as soon as it is made, and copied whole, sixteen bytes at a
+    /// time from the byte past its tag, it waited for its own stores (a tenth
+    /// of a loop of `await`s).
+    #[cfg(any(feature = "safe-sandbox", target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn copied(&self) -> Microtask {
+        self.clone()
+    }
+
+    /// [`Self::copied`], field by field.
+    #[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
+    #[inline(always)]
+    pub(crate) fn copied(&self) -> Microtask {
+        // SAFETY: a volatile read of a live, aligned `Copy` field.
+        fn get<T: Copy>(v: &T) -> T {
+            unsafe { std::ptr::read_volatile(v) }
+        }
+        match self {
+            Microtask::Reaction { callback, arg, dependent, kind, finally } => Microtask::Reaction {
+                callback: get(callback),
+                arg: get(arg),
+                dependent: get(dependent),
+                kind: *kind,
+                finally: *finally,
+            },
+            Microtask::AsyncResume { activation, input } => Microtask::AsyncResume {
+                activation: get(activation),
+                input: match input {
+                    Resume::Value(v) => Resume::Value(get(v)),
+                    Resume::Throw(v) => Resume::Throw(get(v)),
+                    Resume::Return(v) => Resume::Return(get(v)),
+                },
+            },
+            Microtask::CombinatorStep { combinator, index, arg } => {
+                Microtask::CombinatorStep { combinator: *combinator, index: *index, arg: get(arg) }
+            }
+            Microtask::ThenableJob { thenable, then, promise, resolve, reject } => Microtask::ThenableJob {
+                thenable: get(thenable),
+                then: get(then),
+                promise: *promise,
+                resolve: get(resolve),
+                reject: get(reject),
+            },
+            Microtask::FinalizationCleanup { registry } => Microtask::FinalizationCleanup { registry: *registry },
+        }
+    }
 }
 
 /// Native (built-in) function ids — the discriminant carried by `HeapObj::Native`.
@@ -2873,6 +3030,40 @@ unsafe fn fill_values(p: *mut Value, mut i: usize, end: usize, v: Value) {
     }
 }
 
+/// `src` into `dst` (of the same length): the copy of a suspended body's
+/// register window, in and out of the register file, a value at a time. The
+/// values were stored one by one a few nanoseconds earlier, and `memcpy`'s
+/// wide loads over such stores wait until every one of them has left the
+/// store buffer: a third of a generator's step. A large window (past what the
+/// store buffer holds) is copied in bulk.
+#[inline(always)]
+pub(crate) fn copy_window(dst: &mut [Value], src: &[Value]) {
+    #[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
+    if src.len() <= 64 && dst.len() == src.len() {
+        let (d, s) = (dst.as_mut_ptr(), src.as_ptr());
+        let mut i = 0;
+        while i < src.len() {
+            // SAFETY: `i` is below both lengths. The read is volatile so that
+            // the loop stays one: as a plain one it was made a `memcpy`.
+            unsafe { d.add(i).write(s.add(i).read_volatile()) };
+            i += 1;
+        }
+        return;
+    }
+    dst.copy_from_slice(src);
+}
+
+/// `src`, a suspended body's window, into the buffer it was resumed from.
+#[inline(always)]
+pub(crate) fn park_window(buf: &mut Vec<Value>, src: &[Value]) {
+    if buf.len() == src.len() {
+        copy_window(buf, src);
+    } else {
+        buf.clear();
+        buf.extend_from_slice(src);
+    }
+}
+
 #[cfg(not(feature = "safe-sandbox"))]
 #[repr(C)]
 pub(crate) struct RegisterFile {
@@ -3165,7 +3356,7 @@ impl RegisterFile {
         if n <= self.storage.len() - old_logical {
             // Fast path: backing storage already initialized and cannot
             // reallocate, so `ptr_mirror` is unchanged.
-            self.storage[old_logical..old_logical + n].copy_from_slice(values);
+            copy_window(&mut self.storage[old_logical..old_logical + n], values);
             self.logical_len = old_logical + n;
             return;
         }
@@ -5053,6 +5244,12 @@ pub struct Vm<'p> {
     /// flight (set by the call site just before alloc_generator /
     /// alloc_async / alloc_async_generator; consumed at their entry).
     pending_gen_callee: Value,
+    /// The generator or async method a method call site has just resolved to
+    /// (`ic_note_callee`), for the compiled call that asked
+    /// (`jit_region_call_impl`, which clears it first); undefined otherwise.
+    /// Read at once, so it holds nothing alive.
+    #[cfg(jit_native)]
+    ic_suspending: Value,
     /// AsyncGenerator heap index → the function value that created it.
     /// Resumes bind it as Frame.callee so LoadCallee (a named function
     /// expression's self-name) keeps the caller-visible identity across
@@ -5911,6 +6108,15 @@ pub struct Vm<'p> {
     /// rechecked on every use. A pipeline of generators steps several
     /// generator functions in turn, and one proof was the other's each time.
     gen_next_memo: [std::cell::Cell<construct::GenNextProof>; 16],
+    /// The same of a generator's `@@iterator` (`Vm::gen_iterator_pristine`).
+    #[cfg(jit_native)]
+    gen_iter_memo: [std::cell::Cell<construct::GenIterProof>; 16],
+    /// The generators suspended in a `yield*` whose innermost generator is
+    /// being stepped in their stead, outermost first
+    /// (`Vm::gen_native_delegate`). Each is reachable from the one before it,
+    /// and the first from whoever steps it.
+    #[cfg(jit_native)]
+    gen_chain: Vec<async_runtime::GenDelegating>,
     /// The same kind of memo for `builtin_iter_fast`'s holder half: per
     /// Array / Set / Map / String prototype, `(heap version + 1, slot)` of
     /// the own `@@iterator` data property last proven to be the default.

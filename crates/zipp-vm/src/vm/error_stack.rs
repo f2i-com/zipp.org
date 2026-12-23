@@ -170,6 +170,8 @@ impl<'p> Vm<'p> {
             return;
         }
         let mut kept = Kept { frames: [0; STACK_LIMIT], len: 0, skip };
+        #[cfg(jit_native)]
+        let mut delegating = self.gen_chain.len();
         for (i, f) in self.frames.iter().enumerate().rev() {
             let mut rec = encode(f);
             if let Some((depth, func, at)) = site {
@@ -179,6 +181,18 @@ impl<'p> Vm<'p> {
                     } else {
                         kept.push(at);
                     }
+                }
+            }
+            // The generators whose `yield*` the frames above this one stand
+            // in for: each called the `next` of the one before.
+            #[cfg(jit_native)]
+            while let Some(d) = delegating.checked_sub(1).and_then(|n| self.gen_chain.get(n)) {
+                if d.depth as usize != i + 1 {
+                    break;
+                }
+                delegating -= 1;
+                if let HeapObj::Generator(g) = self.heap.get(d.gen) {
+                    kept.push((g.func as u64) << 32 | (d.step_ip as u64 + 1));
                 }
             }
             kept.push(rec);

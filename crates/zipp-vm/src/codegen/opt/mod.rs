@@ -1697,6 +1697,8 @@ const POLL_ENTRIES: u32 = 32;
 pub(crate) struct ParkedBody {
     body: JitFn,
     entry: usize,
+    /// Of a JavaScript generator's body (`Jit::gen_entries`).
+    gen_entry: usize,
     rec: Option<super::CrossEntryRec>,
     cross: Option<super::CrossEntry>,
     wide_uninit: Option<Box<[u64]>>,
@@ -1987,6 +1989,7 @@ impl super::Jit {
         let parked = ParkedBody {
             body,
             entry,
+            gen_entry: 0,
             rec: self.cross_table.get(i).copied(),
             cross: self.cross_entries.get_mut(i).map(|e| (e.0, e.1, e.2.take(), e.3.take())),
             wide_uninit: self.cross_wide_uninit.get_mut(i).and_then(Option::take),
@@ -1995,6 +1998,13 @@ impl super::Jit {
             opt,
         };
         self.opt_parked.insert(func_id, parked);
+    }
+
+    /// The generator entry of the body [`Self::park_body`] has just parked.
+    pub(super) fn park_gen_entry(&mut self, func_id: u32, gen_entry: usize) {
+        if let Some(p) = self.opt_parked.get_mut(&func_id) {
+            p.gen_entry = gen_entry;
+        }
     }
 
     /// Undo `park_body`, if `func_id` has a parked body: `clear_cross_entry`
@@ -2006,6 +2016,9 @@ impl super::Jit {
         let i = func_id as usize;
         self.compiled.insert(func_id, p.body);
         self.set_fn_entry(func_id, p.entry);
+        if let Some(to) = self.gen_entries.get_mut(i) {
+            *to = p.gen_entry;
+        }
         self.set_fn_state(func_id, super::FN_COMPILED);
         if let (Some(to), Some(from)) = (self.cross_table.get_mut(i), p.rec) {
             // Only the entry's own recompile changes the generation.
