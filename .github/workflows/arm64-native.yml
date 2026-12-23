@@ -6,6 +6,8 @@ name: ARM64 native JIT
 #   gh workflow run arm64-native.yml --ref BRANCH -f speed=true
 # Every native test and Test262 on ARM64 Linux with the JIT on:
 #   gh workflow run arm64-native.yml --ref BRANCH -f full=true
+# Two commits built as releases are, next to Node, and where the time goes:
+#   gh workflow run arm64-native.yml --ref BRANCH -f compare=SHA -f profile=true
 on:
   workflow_dispatch:
     inputs:
@@ -25,11 +27,15 @@ on:
         description: Profile the three applications with perf on ARM64 Linux, instead of the tests
         type: boolean
         default: false
+      compare:
+        description: Measure this commit against that one (a full SHA) and Node on ARM64 Linux, instead of the tests
+        type: string
+        default: ""
 
 jobs:
   native-arm64:
     name: ${{ matrix.os }}
-    if: ${{ !inputs.speed && !inputs.full && !inputs.profile }}
+    if: ${{ !inputs.speed && !inputs.full && !inputs.profile && inputs.compare == '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -310,22 +316,123 @@ jobs:
           cargo test --locked -p zipp-vm --features jit-a64 --lib a64_ -- --nocapture --test-threads=1
           cargo test --locked -p zipp-vm --features jit-a64 --lib
 
-  # Where the time goes on ARM64: the published download next to Node, then a
-  # profile-guided build with symbols under perf. For a person to read.
-  profile:
-    name: Profile (${{ matrix.os }})
-    if: inputs.profile
+  # The release's profile-guided build with symbols, for the two jobs after it.
+  pgo-build:
+    name: Build as released (${{ matrix.side }})
+    if: ${{ inputs.profile || inputs.compare != '' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+        side: ${{ fromJSON(inputs.compare != '' && '["this","before"]' || '["this"]') }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
       CARGO_INCREMENTAL: "0"
       RUSTUP_TOOLCHAIN: "1.92.0"
+      SIDE_REF: ${{ matrix.side == 'before' && inputs.compare || github.sha }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SIDE_REF }}
+          persist-credentials: false
+      - name: Build with symbols
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.92.0 --profile minimal --component llvm-tools --no-self-update
+          export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only ZIPP_CLI_FEATURES="wasm-jit,jit-a64"
+          t=aarch64-unknown-linux-gnu
+          bash tools/release/pgo-build.sh $t
+          cargo build --locked --release --target $t -p zipp-plugin-node
+          mkdir -p out/plugins
+          cp target/$t/release/zipp out/
+          cp target/$t/release/libzipp_plugin_node.so out/plugins/
+          out/zipp plugin manifest out/plugins > out/plugins/plugins.sha256
+          out/zipp --version
+          tar czf "$RUNNER_TEMP/${{ matrix.side }}.tar.gz" -C out .
+      - name: Keep the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgo-${{ matrix.side }}
+          path: ${{ runner.temp }}/${{ matrix.side }}.tar.gz
+          retention-days: 7
+
+  # This commit, the other one and Node by turns on one machine.
+  compare:
+    name: Compare (ubuntu-24.04-arm)
+    if: ${{ inputs.compare != '' }}
+    needs: pgo-build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.19.0
+      - name: Fetch the builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pgo-*
+          path: pgo
+          merge-multiple: true
+      - name: The applications
+        run: |
+          set -euo pipefail
+          npm ci --prefix bench/apps
+          lscpu | grep -E "Model name|^CPU\(s\)"
+          for side in this before; do mkdir -p "cmp/$side"; tar xzf "pgo/$side.tar.gz" -C "cmp/$side"; "cmp/$side/zipp" --version | sed -n 1,2p; done
+          for round in 1 2; do for app in linkedom defuddle webforai; do
+            python3 bench/apps/bench.py --zipp before=cmp/before/zipp --zipp this=cmp/this/zipp --kinds "$app" \
+              --reps 8 --iters 30 --mask 0 --verify-output --json "cmp/apps-$app-$round.json"
+          done; done
+      - name: Translation counters
+        if: ${{ !cancelled() }}
+        run: |
+          set -uo pipefail
+          cd bench/apps; export ZIPP_CACHE_DIR= ZIPP_A64_STATS=1
+          for app in linkedom defuddle webforai; do for side in before this; do
+            echo "$app $side: $("../../cmp/$side/zipp" run run.mjs "$app" 15 2>&1 >/dev/null | grep -F "[a64]" || true)"
+          done; done
+      - name: The other programs
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          for suite in real13 hostile17 expansion micro5; do for side in before this; do
+            python3 bench/comparison/run_native.py --zipp "cmp/$side/zipp" --engines node,zipp-jit --suite "$suite" \
+              --skip-unsupported --reps 5 --bootstrap-samples 200 --json "cmp/$suite-$side.json" 2>&1 | tail -45
+          done; done
+          true
+      - name: Keep the observations
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compare-ubuntu-24.04-arm
+          path: cmp/*.json
+          if-no-files-found: ignore
+
+  # Where the time goes on ARM64: the published download next to Node, then
+  # this commit's build under perf. For a person to read.
+  profile:
+    name: Profile (${{ matrix.os }})
+    if: inputs.profile
+    needs: pgo-build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check out source
@@ -356,19 +463,16 @@ jobs:
           for app in linkedom defuddle webforai; do
             python3 bench/apps/bench.py --zipp pub=prof/pub/zipp --kinds "$app" --reps 8 --iters 20 --mask 0 --json "prof/pub-$app.json"
           done
-      - name: Build with symbols
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.92.0 --profile minimal --component llvm-tools --no-self-update
-          export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only ZIPP_CLI_FEATURES="wasm-jit,jit-a64"
-          bash tools/release/pgo-build.sh aarch64-unknown-linux-gnu
-          mkdir -p prof/this/plugins
-          cp target/aarch64-unknown-linux-gnu/release/zipp prof/this/
-          cp prof/pub/plugins/* prof/this/plugins/
-          prof/this/zipp --version
+      - name: Fetch the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pgo-this
+          path: pgo
       - name: Profile
         run: |
-          set -uo pipefail
+          # a counter the machine lacks must not end the step
+          set +e -uo pipefail
+          mkdir -p prof/this; tar xzf pgo/this.tar.gz -C prof/this; prof/this/zipp --version
           export ZIPP_CACHE_DIR= ZIPP_PERF_MAP=1
           cd bench/apps; P=$PWD/../../prof
           perf list hw cache 2>/dev/null | head -40
