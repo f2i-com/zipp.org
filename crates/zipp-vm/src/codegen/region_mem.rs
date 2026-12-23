@@ -2595,6 +2595,7 @@ pub(crate) fn compile_region_mem(
                     }
                 });
                 deferred_prop_cold.push(RegionDeferredPropCold::Set {
+                    is_length: proto.string_constants.get(name as usize).is_some_and(|k| k == "length"),
                     miss_lbl,
                     method_write_cont,
                     cont,
@@ -6271,6 +6272,8 @@ enum RegionDeferredPropCold {
         packed_fip: u64,
     },
     Set {
+        /// The write may cut a pinned array short.
+        is_length: bool,
         miss_lbl: dynasmrt::DynamicLabel,
         method_write_cont: dynasmrt::DynamicLabel,
         cont: dynasmrt::DynamicLabel,
@@ -6424,6 +6427,7 @@ fn emit_region_deferred_prop_cold(
             dynasm!(ops ; jmp => cont);
         }
         RegionDeferredPropCold::Set {
+            is_length,
             miss_lbl,
             method_write_cont,
             cont,
@@ -6439,6 +6443,10 @@ fn emit_region_deferred_prop_cold(
             packed,
             packed_fip,
         } => {
+            // The miss helper stores a plain array's `length` itself
+            // (`truncate_plain_array`): the pins read it again.
+            let refetch = ops.new_dynamic_label();
+            let written = if is_length && ta_refetch.is_some() { refetch } else { method_write_cont };
             dynasm!(ops ; => miss_lbl);
             if let Some(stub) = mega_target {
                 dynasm!(ops
@@ -6465,7 +6473,7 @@ fn emit_region_deferred_prop_cold(
                 ; je => bail
                 ; mov r10, QWORD PROP_VIA_IC as i64
                 ; cmp rax, r10
-                ; jne => method_write_cont
+                ; jne => written
                 ; mov rcx, rdi
                 ; mov rdx, rbx
                 ; mov r8, QWORD packed_fip as i64
@@ -6493,6 +6501,7 @@ fn emit_region_deferred_prop_cold(
             if let Some(join) = acc_lane_join {
                 dynasm!(ops ; => join);
             }
+            dynasm!(ops ; => refetch);
             emit_refetch_pinned(ops, heap.versions_base, Some(heap.ic_base));
             if let Some((snap, plan, cache)) = ta_refetch {
                 emit_cross_refetch_ta(ops, snap, plan, cache);
