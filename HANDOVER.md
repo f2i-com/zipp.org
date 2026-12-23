@@ -11,23 +11,24 @@ are in [the archive](docs/archive/HANDOFF-round88.md).
 ## Where things stand
 
 Windows x86-64, lower quartile in milliseconds over 64 (LinkeDOM) or 32 processes
-per engine, profile-guided build of `8add0d6f` against v0.0.51:
+per engine, release build of `5df71f23` (v0.0.52) against v0.0.51:
 
 | App | Warm v0.0.51 / now / Node | First v0.0.51 / now / Node |
 | --- | --- | --- |
-| LinkeDOM | 0.92 / 0.96 / 1.12 | 9.1 / 9.0 / 7.5 |
-| Defuddle | 26.4 / 26.5 / 24.5 | 94.8 / 95.9 / 88.5 |
-| WebforAI | 21.7 / 21.7 / 25.4 | 105.9 / 87.3 / 87.8 |
+| LinkeDOM | 0.91 / 0.88 / 0.92 | 9.1 / 8.0 / 5.7 |
+| Defuddle | 25.5 / 23.4 / 23.5 | 92.6 / 77.1 / 87.8 |
+| WebforAI | 20.0 / 18.6 / 24.1 | 101.0 / 73.3 / 84.1 |
 
 Over 132 programs the time is level with v0.0.51, and 28% less than Node's
 (measured on the build of `4e7def32`). Other work on the computer moved single
 comparisons by up to 15%: compare Node's own times between runs before you trust
 a difference.
 
-Linux ARM64, GitHub runner, plain build of `8add0d6f`, warm JIT off / on / Node:
-LinkeDOM 10.1 / 2.2 / 1.3, Defuddle 190 / 56 / 32, WebforAI 114 / 51 / 34. With
-the JIT off, warm LinkeDOM is 21% and Defuddle 5% slower there than at
-`f4607af9`. Nobody has looked into that yet.
+Linux ARM64, GitHub runner, plain build of `f6dbf472`, warm JIT off / on / Node:
+LinkeDOM 15.3 / 2.8 / 2.2, Defuddle 300 / 80 / 48, WebforAI 161 / 66 / 48. Runners
+differ by half between runs, so compare only within one. With the JIT off, warm
+LinkeDOM is about a quarter slower there than at `f4607af9`. Nobody has looked
+into that yet.
 
 ## What Round 89 changed
 
@@ -44,6 +45,16 @@ the JIT off, warm LinkeDOM is 21% and Defuddle 5% slower there than at
   a body is translated when it is published. A new `call rax` or `jmp rax` that
   targets compiled code must be marked with `mark_body`; `ZIPP_A64_CHECK=1` finds
   a missing mark. See [the reference](docs/REFERENCE.md#arm64).
+- **Helper threads.** Tier O and Tier C make their code on helper threads.
+  `ZIPP_NO_OPT_THREAD=1` and `ZIPP_NO_MEM_THREAD=1` turn that off. `ZIPP_JITLOG=1`
+  does too, unless `ZIPP_OPT_THREAD=1` is set. A test that counts compiled calls
+  has to turn it off.
+- **`o[k]` that runs program code** (`note_index_bail`, `jit_index_bail`). After four
+  bails a Tier C body is remade with a call behind the fast path. Arrays under a
+  number key do not count, or the reducers below are never reached.
+- **Declared stacks.** A host that does not call `set_native_stack_bytes` has only
+  the depth limit, and endless recursion can overflow a small thread. Tests that
+  recurse declare 64 MB.
 - **Tables that compiled code indexes** need the same size on every processor: the
   emitted probe checks no bound. One was smaller on ARM64 and was read past its
   end. Tie the size to the shift with a `const` assertion.
@@ -54,10 +65,10 @@ the JIT off, warm LinkeDOM is 21% and Defuddle 5% slower there than at
 
 ## Next, in order
 
-1. **Defuddle.** Its short-lived objects and closures, mainly css-what's
-   `parseSelector`, and `toMarkdown` (Domino and Turndown).
-2. **First calls.** LinkeDOM and Defuddle are behind Node on the first call. Compiling
-   Tier O off the main thread is untried.
+1. **Defuddle.** Warm calls are only level with Node. Look at its short-lived objects
+   and closures, mainly css-what's `parseSelector`, and `toMarkdown` (Domino and
+   Turndown).
+2. **First calls.** LinkeDOM's first call is behind Node.
 3. **ARM64 first calls.** Translating the code costs 13 ms in LinkeDOM's first
    run and 51 ms in Defuddle's (`ZIPP_A64_STATS=1`), so LinkeDOM's first call is
    slower than in the interpreter. Translate less, or later. Regular expressions
@@ -66,9 +77,8 @@ the JIT off, warm LinkeDOM is 21% and Defuddle 5% slower there than at
 4. **Languages.** PHP `BigInt` paths in the JIT, PHP start-up, inline leaf calls
    in Python, and `bench/rust` before and after the Rust changes.
 5. **Wasm.** Superinstructions in the metered interpreter.
-6. **Small slowdowns.** LinkeDOM's warm calls take about 4% longer than in v0.0.51
-   (95% range 1% to 6%), `hostile17/async-lived` about 12% and
-   `expansion/class-features` 3 to 8%.
+6. **Small slowdowns.** `hostile17/async-lived` takes about 12% longer than in v0.0.51
+   and `expansion/class-features` 3 to 8%.
 
 ## Do not repeat
 
@@ -116,6 +126,7 @@ Before a commit that touches the engine:
 ```powershell
 $env:RUST_MIN_STACK = '16777216'
 cargo test -p zipp-vm
+cargo test -p zipp-regress --features utf16,rx-jit   # after a regex change
 $env:ZIPP_OPT_DEOPT_EVERY = '7'; cargo test -p zipp-vm --test wave34_fast_paths; Remove-Item Env:ZIPP_OPT_DEOPT_EVERY
 $env:ZIPP_GC_STRESS = '1'; cargo test -p zipp-vm --test wave34_fast_paths; Remove-Item Env:ZIPP_GC_STRESS
 cargo check -p zipp-vm --no-default-features --features safe-sandbox
