@@ -94,9 +94,24 @@ trees: 20440 RangeError 501 0
 mixed: 12026000 hi1999a,nt | hi1999a,nt,subS | hi1999a,nt | hi1999a,nt,kidK | hi9a,nt | hi1999a,ntS | hi1999a,nt,kid
 not constructors: 1333334 TypeError"##;
 
+/// `program`'s outcome on a thread that declares its stack, as a host whose
+/// programs may recurse without end must (`set_native_stack_bytes`).
+fn run(program: &'static str) -> zipp_vm::Outcome {
+    const STACK: usize = 64 << 20;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            zipp_vm::set_native_stack_bytes(STACK);
+            zipp_vm::run(program).expect("source compiles")
+        })
+        .expect("thread")
+        .join()
+        .expect("no panic")
+}
+
 #[test]
 fn new_plain_function_stub_answer_as_node() {
-    let out = zipp_vm::run(PROGRAM).expect("source compiles");
+    let out = run(PROGRAM);
     assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
     let got: Vec<String> = out.output.iter().flat_map(|l| l.lines().map(str::to_string)).collect();
     for (i, want) in EXPECTED.lines().enumerate() {

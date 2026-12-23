@@ -49,9 +49,24 @@ object: 573375 [object Arguments]both
 loops: 4000,12000,8000x;4000,12000,8000x;4000,12000,8000x;4000,12000,8000x;4000,12000,8000x;4000,12000,8000x;4000,12000,8000x;4000,12000,8000x;4000,12000,8000x;4000,12000,8000x;4000,12000,8000x;4000,12000,8000x; 54261
 async: 2,2,2,2,2,2"##;
 
+/// `program`'s outcome on a thread that declares its stack, as a host whose
+/// programs may recurse without end must (`set_native_stack_bytes`).
+fn run(program: &'static str) -> zipp_vm::Outcome {
+    const STACK: usize = 64 << 20;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            zipp_vm::set_native_stack_bytes(STACK);
+            zipp_vm::run(program).expect("source compiles")
+        })
+        .expect("thread")
+        .join()
+        .expect("no panic")
+}
+
 #[test]
 fn args_count_entry_answer_as_node() {
-    let out = zipp_vm::run(PROGRAM).expect("source compiles");
+    let out = run(PROGRAM);
     assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
     let got: Vec<String> = out.output.iter().flat_map(|l| l.lines().map(str::to_string)).collect();
     for (i, want) in EXPECTED.lines().enumerate() {
