@@ -479,9 +479,35 @@ impl UnitFilter {
     }
 }
 
+/// The first unit equal to one of `ns`, eight at a time.
+#[cfg(all(feature = "utf16", target_arch = "aarch64", not(feature = "prohibit-unsafe")))]
+#[inline(always)]
+fn find_u16_neon<const N: usize>(ns: [u16; N], units: &[u16]) -> Option<usize> {
+    use core::arch::aarch64::*;
+    let mut off = 0usize;
+    // SAFETY: NEON is part of ARM64; every load is of eight units in `units`.
+    unsafe {
+        let n = ns.map(|u| vdupq_n_u16(u));
+        while off + 8 <= units.len() {
+            let v = vld1q_u16(units.as_ptr().add(off));
+            let hit = n.iter().fold(vdupq_n_u16(0), |m, &n| vorrq_u16(m, vceqq_u16(v, n)));
+            let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vmovn_u16(hit)));
+            if mask != 0 {
+                return Some(off + (mask.trailing_zeros() / 8) as usize);
+            }
+            off += 8;
+        }
+    }
+    units[off..].iter().position(|u| ns.contains(u)).map(|at| off + at)
+}
+
 #[cfg(feature = "utf16")]
 #[inline]
 fn find_u16_1(n0: u16, units: &[u16]) -> Option<usize> {
+    #[cfg(all(target_arch = "aarch64", not(feature = "prohibit-unsafe")))]
+    if units.len() >= 8 {
+        return find_u16_neon([n0], units);
+    }
     #[cfg(all(target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
     {
         if units.len() >= 8 {
@@ -515,6 +541,10 @@ fn find_u16_1(n0: u16, units: &[u16]) -> Option<usize> {
 #[cfg(feature = "utf16")]
 #[inline]
 fn find_u16_2(n0: u16, n1: u16, units: &[u16]) -> Option<usize> {
+    #[cfg(all(target_arch = "aarch64", not(feature = "prohibit-unsafe")))]
+    if units.len() >= 8 {
+        return find_u16_neon([n0, n1], units);
+    }
     #[cfg(all(target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
     {
         if units.len() >= 8 {
@@ -551,6 +581,10 @@ fn find_u16_2(n0: u16, n1: u16, units: &[u16]) -> Option<usize> {
 #[cfg(feature = "utf16")]
 #[inline]
 fn find_u16_3(n0: u16, n1: u16, n2: u16, units: &[u16]) -> Option<usize> {
+    #[cfg(all(target_arch = "aarch64", not(feature = "prohibit-unsafe")))]
+    if units.len() >= 8 {
+        return find_u16_neon([n0, n1, n2], units);
+    }
     #[cfg(all(target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
     {
         if units.len() >= 8 {
@@ -591,6 +625,10 @@ fn find_u16_3(n0: u16, n1: u16, n2: u16, units: &[u16]) -> Option<usize> {
 #[cfg(feature = "utf16")]
 #[inline]
 fn find_u16_4(ns: [u16; 4], units: &[u16]) -> Option<usize> {
+    #[cfg(all(target_arch = "aarch64", not(feature = "prohibit-unsafe")))]
+    if units.len() >= 8 {
+        return find_u16_neon(ns, units);
+    }
     #[cfg(all(target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
     {
         if units.len() >= 8 {
@@ -835,5 +873,41 @@ pub fn predicate_for_re(re: &ir::Regex) -> StartPredicate {
             p.resolve_to_insn()
         }
         Pred::Empty | Pred::Optional(_) => StartPredicate::Arbitrary,
+    }
+}
+
+#[cfg(all(test, feature = "utf16"))]
+mod unit_search_tests {
+    use super::{find_u16_1, find_u16_2, find_u16_3, find_u16_4};
+
+    /// The block searches against a unit at a time: every length to 40, few
+    /// enough distinct units that hits fall everywhere, and units that share
+    /// a byte with the ones looked for.
+    #[test]
+    fn unit_searches_find_what_a_unit_loop_finds() {
+        let units = [0u16, 0x41, 0x4100, 0x4141, 0xD83D, 0xDE00, 0xFFFF, 0x2028];
+        let mut x = 0x2545_F491u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            units[(x >> 9) as usize % units.len()]
+        };
+        for round in 0..600 {
+            let ns = [next(), next(), next(), next()];
+            for len in 0..=40 {
+                let mut hay: [u16; 40] = core::array::from_fn(|_| next());
+                if round % 2 == 0 {
+                    hay.fill(0x5A5A);
+                    hay[(round / 2 + len) % 40] = ns[round % 4];
+                }
+                let hay = &hay[..len];
+                let want = |k: usize| hay.iter().position(|u| ns[..k].contains(u));
+                assert_eq!(find_u16_1(ns[0], hay), want(1), "{ns:x?} {hay:x?}");
+                assert_eq!(find_u16_2(ns[0], ns[1], hay), want(2), "{ns:x?} {hay:x?}");
+                assert_eq!(find_u16_3(ns[0], ns[1], ns[2], hay), want(3), "{ns:x?} {hay:x?}");
+                assert_eq!(find_u16_4(ns, hay), want(4), "{ns:x?} {hay:x?}");
+            }
+        }
     }
 }

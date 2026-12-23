@@ -11409,7 +11409,7 @@ pub(crate) fn compile_proto_mem(
     };
     deferred_bails.flush(&mut ops);
     Some(MemCode {
-        bytes: crate::codegen::take_code(ops)?,
+        code: crate::codegen::take_code(ops)?,
         osr_heads: osr_heads.into_boxed_slice(),
         op_offsets,
     })
@@ -11418,7 +11418,7 @@ pub(crate) fn compile_proto_mem(
 /// A finished Tier C body, not yet in executable memory.
 #[cfg(jit_native)]
 pub(crate) struct MemCode {
-    bytes: Vec<u8>,
+    code: crate::codegen::Code,
     osr_heads: Box<[u32]>,
     op_offsets: Vec<(usize, usize)>,
 }
@@ -11426,8 +11426,8 @@ pub(crate) struct MemCode {
 #[cfg(jit_native)]
 impl MemCode {
     /// Copy the body to executable memory, on the VM's thread.
-    pub(crate) fn publish(mut self, func_id: u32, proto: &FuncProto) -> Option<JitFn> {
-        let buf = crate::codegen::CodeBuf::from_bytes(&mut self.bytes, &|bytes, _| bytes.len())?;
+    pub(crate) fn publish(self, func_id: u32, proto: &FuncProto) -> Option<JitFn> {
+        let buf = crate::codegen::CodeBuf::from_code(self.code, &|bytes, _| bytes.len())?;
         let entry = buf.ptr(dynasmrt::AssemblyOffset(0));
         if !self.op_offsets.is_empty() {
             write_op_offsets(func_id, entry as u64, &proto.code, &self.op_offsets);

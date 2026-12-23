@@ -673,8 +673,8 @@ env_off_switch! {
 
 /// A hint that the cache line at `p` is about to be read. A prefetch reads
 /// nothing architecturally and cannot fault, so any address will do. Written
-/// with SSE on x86_64 (baseline; not in the safe-sandbox profile, which has
-/// no unsafe code); nothing elsewhere.
+/// with SSE on x86_64 and PRFM on ARM64 (both baseline; not in the
+/// safe-sandbox profile, which has no unsafe code); nothing elsewhere.
 #[inline(always)]
 pub(crate) fn prefetch_line<T>(p: *const T) {
     #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
@@ -682,7 +682,12 @@ pub(crate) fn prefetch_line<T>(p: *const T) {
     unsafe {
         std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p.cast::<i8>());
     }
-    #[cfg(not(all(target_arch = "x86_64", not(feature = "safe-sandbox"))))]
+    #[cfg(all(target_arch = "aarch64", not(feature = "safe-sandbox")))]
+    // SAFETY: PRFM is a hint with no architectural effect.
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{}]", in(reg) p, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "safe-sandbox"))))]
     let _ = p;
 }
 
@@ -3600,18 +3605,18 @@ env_off_switch! {
 env_off_switch! {
     /// `ZIPP_NO_READY_MAP_PREFETCH=1` restores the earlier lookahead and
     /// partial-map hints in young sweep and ready-object refill.
-    #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "safe-sandbox")))]
     fn ready_map_prefetch_enabled() = "ZIPP_NO_READY_MAP_PREFETCH"
 }
 
-#[cfg(all(not(target_arch = "x86_64"), not(feature = "safe-sandbox")))]
+#[cfg(all(not(any(target_arch = "x86_64", target_arch = "aarch64")), not(feature = "safe-sandbox")))]
 const fn ready_map_prefetch_enabled() -> bool {
     false
 }
 
 env_off_switch! {
     /// Retain the shorter slot and map lookahead for large minor collections.
-    #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "safe-sandbox")))]
     fn sweep_pipeline_enabled() = "ZIPP_NO_SWEEP_PIPELINE"
 }
 
@@ -7493,7 +7498,14 @@ pub fn wtf8_units(b: &[u8]) -> usize {
         }
         total + scalar(blocks.remainder())
     }
-    #[cfg(not(all(target_arch = "x86_64", not(feature = "safe-sandbox"))))]
+    // A byte's worth of counts at a time, which the compiler keeps in byte
+    // lanes; summed straight into a `usize` it widened every byte to eight.
+    #[cfg(all(target_arch = "aarch64", not(feature = "safe-sandbox")))]
+    return b
+        .chunks(127)
+        .map(|c| c.iter().fold(0u8, |n, &x| n + ((x & 0xC0) != 0x80) as u8 + (x >= 0xF0) as u8) as usize)
+        .sum();
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "safe-sandbox"))))]
     scalar(b)
 }
 
@@ -9900,9 +9912,17 @@ impl RegExpAsciiPlan {
         tbl
     }
 
+    /// Whether the searches may classify sixteen bytes at a time: SSSE3 on
+    /// x86-64, and NEON, which every ARM64 processor has.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn has_blocks() -> bool {
+        true
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn has_ssse3() -> bool {
+    fn has_blocks() -> bool {
         use std::sync::atomic::{AtomicU8, Ordering};
         static CACHE: AtomicU8 = AtomicU8::new(0);
         match CACHE.load(Ordering::Relaxed) {
@@ -9934,7 +9954,7 @@ impl RegExpAsciiPlan {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "ssse3")]
-    unsafe fn find_lut_ssse3(tbl: &[u8; 16], hay: &[u8], start: usize) -> Option<usize> {
+    unsafe fn find_lut_blocks(tbl: &[u8; 16], hay: &[u8], start: usize) -> Option<usize> {
         use std::arch::x86_64::*;
         const BIT_LO: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
         let tbl_v = _mm_loadu_si128(tbl.as_ptr() as *const __m128i);
@@ -9959,7 +9979,7 @@ impl RegExpAsciiPlan {
     }
 
     /// Find the first byte at or after `start` in all-ASCII `hay` matching `lut`,
-    /// using an inline short-gap scalar check followed by 16-byte SSSE3 `pshufb`.
+    /// using an inline short-gap scalar check followed by 16-byte table lookups.
     #[inline]
     fn find_first_in_lut(lut: [u64; 2], tbl: &[u8; 16], hay: &[u8], start: usize) -> Option<usize> {
         let len = hay.len();
@@ -9972,15 +9992,15 @@ impl RegExpAsciiPlan {
             }
             i += 1;
         }
-        #[cfg(target_arch = "x86_64")]
-        if len - i >= 16 && Self::has_ssse3() {
-            // SAFETY: SSSE3 checked above; `i <= len`.
-            if let Some(hit) = unsafe { Self::find_lut_ssse3(tbl, hay, i) } {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if len - i >= 16 && Self::has_blocks() {
+            // SAFETY: the feature is checked above; `i <= len`.
+            if let Some(hit) = unsafe { Self::find_lut_blocks(tbl, hay, i) } {
                 return Some(hit);
             }
             i = i + ((len - i) & !15);
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = tbl;
         while i < len {
             if Self::lut_has(lut, hay[i]) {
@@ -10379,9 +10399,9 @@ impl RegExpAsciiPlan {
     /// they were three cycles each (the class test and two branches), most
     /// of what finding a separator cost. The attempt stays a byte at a
     /// time, a separator being one to three of them.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "ssse3")]
-    unsafe fn lead_run_each_ssse3<F: FnMut(usize, usize)>(
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
+    unsafe fn lead_run_each_blocks<F: FnMut(usize, usize)>(
         lead_lut: [u64; 2],
         steps: &[DetStep],
         first_lut: [u64; 2],
@@ -10394,7 +10414,7 @@ impl RegExpAsciiPlan {
         let (mut cur, mut floor) = (0usize, 0usize);
         while cur < len {
             // SAFETY: the caller's feature check covers this call.
-            let Some(at) = (unsafe { Self::first_in_class_ssse3(first_tbl, first_lut, hay, cur) }) else {
+            let Some(at) = (unsafe { Self::first_in_class_blocks(first_tbl, first_lut, hay, cur) }) else {
                 return;
             };
             match Self::det_seq_at_inl(steps, hay, at, false) {
@@ -10433,11 +10453,11 @@ impl RegExpAsciiPlan {
             single_first,
         } = self
         {
-            #[cfg(target_arch = "x86_64")]
-            if Self::has_ssse3() {
-                // SAFETY: SSSE3 checked above.
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if Self::has_blocks() {
+                // SAFETY: the feature is checked above.
                 unsafe {
-                    Self::det_seq_each_ssse3(steps, *anchor_end, *first_lut, first_tbl, *single_first, hay, &mut f)
+                    Self::det_seq_each_blocks(steps, *anchor_end, *first_lut, first_tbl, *single_first, hay, &mut f)
                 };
                 return true;
             }
@@ -10472,10 +10492,10 @@ impl RegExpAsciiPlan {
             single_first,
         } = self
         {
-            #[cfg(target_arch = "x86_64")]
-            if Self::has_ssse3() {
-                // SAFETY: SSSE3 checked above.
-                unsafe { Self::lead_run_each_ssse3(*lead_lut, steps, *first_lut, first_tbl, hay, &mut f) };
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if Self::has_blocks() {
+                // SAFETY: the feature is checked above.
+                unsafe { Self::lead_run_each_blocks(*lead_lut, steps, *first_lut, first_tbl, hay, &mut f) };
                 return true;
             }
             // A match is never empty: the sequence starts with a byte.
@@ -10512,6 +10532,75 @@ impl RegExpAsciiPlan {
         Self::det_seq_at_inl(steps, hay, st, anchor_end)
     }
 
+    /// Sixteen bytes at `p` against `tbl`'s class: four bits a byte, all set
+    /// where the byte is in the class (`in_class`) or where it is not.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn class_nibbles(tbl: &[u8; 16], p: *const u8, in_class: bool) -> u64 {
+        use std::arch::aarch64::*;
+        const BIT_LO: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+        // SAFETY: the caller's sixteen bytes; NEON is part of ARM64.
+        unsafe {
+            let v = vld1q_u8(p);
+            let row = vqtbl1q_u8(vld1q_u8(tbl.as_ptr()), vandq_u8(v, vdupq_n_u8(0x0F)));
+            let bit = vqtbl1q_u8(vld1q_u8(BIT_LO.as_ptr()), vshrq_n_u8::<4>(v));
+            let m = if in_class { vtstq_u8(row, bit) } else { vceqzq_u8(vandq_u8(row, bit)) };
+            vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(m))))
+        }
+    }
+
+    /// The first byte of `tbl`'s class in the whole blocks from `start` on.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn find_lut_blocks(tbl: &[u8; 16], hay: &[u8], start: usize) -> Option<usize> {
+        let mut i = start;
+        while i + 16 <= hay.len() {
+            // SAFETY: the sixteen bytes end at or before `hay.len()`.
+            let m = unsafe { Self::class_nibbles(tbl, hay.as_ptr().add(i), true) };
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() / 4) as usize);
+            }
+            i += 16;
+        }
+        None
+    }
+
+    /// The first byte of `tbl`'s class at or after `i`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn first_in_class_blocks(tbl: &[u8; 16], lut: [u64; 2], hay: &[u8], i: usize) -> Option<usize> {
+        // SAFETY: the callee reads whole blocks inside `hay`.
+        if let Some(at) = unsafe { Self::find_lut_blocks(tbl, hay, i) } {
+            return Some(at);
+        }
+        let mut i = i + (hay.len().saturating_sub(i) & !15);
+        while i < hay.len() {
+            if Self::lut_has(lut, hay[i]) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Where the run of `tbl`'s class that starts at `i` ends, `lim` at most.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn run_end_blocks(tbl: &[u8; 16], lut: [u64; 2], hay: &[u8], mut i: usize, lim: usize) -> usize {
+        while i < lim && i + 16 <= hay.len() {
+            // SAFETY: the sixteen bytes end at or before `hay.len()`.
+            let out = unsafe { Self::class_nibbles(tbl, hay.as_ptr().add(i), false) };
+            if out != 0 {
+                return (i + (out.trailing_zeros() / 4) as usize).min(lim);
+            }
+            i += 16;
+        }
+        while i < lim && Self::lut_has(lut, hay[i]) {
+            i += 1;
+        }
+        i.min(lim)
+    }
+
     /// Where the run of `tbl`'s class that starts at `i` ends, `lim` at most.
     ///
     /// Sixteen bytes are classified at once and the run's end is the first
@@ -10520,7 +10609,7 @@ impl RegExpAsciiPlan {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "ssse3")]
     #[inline]
-    unsafe fn run_end_ssse3(tbl: &[u8; 16], lut: [u64; 2], hay: &[u8], mut i: usize, lim: usize) -> usize {
+    unsafe fn run_end_blocks(tbl: &[u8; 16], lut: [u64; 2], hay: &[u8], mut i: usize, lim: usize) -> usize {
         use std::arch::x86_64::*;
         const BIT_LO: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
         let len = hay.len();
@@ -10553,7 +10642,7 @@ impl RegExpAsciiPlan {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "ssse3")]
     #[inline]
-    unsafe fn first_in_class_ssse3(tbl: &[u8; 16], lut: [u64; 2], hay: &[u8], mut i: usize) -> Option<usize> {
+    unsafe fn first_in_class_blocks(tbl: &[u8; 16], lut: [u64; 2], hay: &[u8], mut i: usize) -> Option<usize> {
         use std::arch::x86_64::*;
         const BIT_LO: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
         let len = hay.len();
@@ -10585,7 +10674,7 @@ impl RegExpAsciiPlan {
         None
     }
 
-    /// [`Self::first_in_class_ssse3`], thirty-two bytes at a time while they
+    /// [`Self::first_in_class_blocks`], thirty-two bytes at a time while they
     /// last: the gap between two numbers in source text is longer than
     /// sixteen bytes about as often as not, and each extra trip round the
     /// block loop is a branch the predictor cannot learn.
@@ -10614,11 +10703,11 @@ impl RegExpAsciiPlan {
                 }
                 i += 32;
             }
-            Self::first_in_class_ssse3(tbl, lut, hay, i)
+            Self::first_in_class_blocks(tbl, lut, hay, i)
         }
     }
 
-    /// [`Self::det_seq_find_ssse3`] with the wider first-byte search.
+    /// [`Self::det_seq_find_blocks`] with the wider first-byte search.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn det_seq_find_avx2(
@@ -10642,7 +10731,7 @@ impl RegExpAsciiPlan {
             let Some(st) = first else {
                 return Self::NO_SPAN;
             };
-            if let Some(en) = unsafe { Self::det_seq_at_ssse3(steps, hay, st, anchor_end) } {
+            if let Some(en) = unsafe { Self::det_seq_at_blocks(steps, hay, st, anchor_end) } {
                 return (st, en);
             }
             cur = st + 1;
@@ -10651,10 +10740,10 @@ impl RegExpAsciiPlan {
     }
 
     /// [`Self::det_seq_at_inl`] with its runs measured a block at a time.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "ssse3")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
     #[inline]
-    unsafe fn det_seq_at_ssse3(steps: &[DetStep], hay: &[u8], st: usize, anchor_end: bool) -> Option<usize> {
+    unsafe fn det_seq_at_blocks(steps: &[DetStep], hay: &[u8], st: usize, anchor_end: bool) -> Option<usize> {
         let len = hay.len();
         let mut i = st;
         for step in steps.iter() {
@@ -10662,7 +10751,7 @@ impl RegExpAsciiPlan {
                 DetStep::Class { lut, tbl, min, max } => {
                     let lim = i.saturating_add(*max as usize).min(len);
                     // SAFETY: the caller's feature check covers this call.
-                    let end = unsafe { Self::run_end_ssse3(tbl, *lut, hay, i, lim) };
+                    let end = unsafe { Self::run_end_blocks(tbl, *lut, hay, i, lim) };
                     if end - i < *min as usize {
                         return None;
                     }
@@ -10675,7 +10764,7 @@ impl RegExpAsciiPlan {
                         if after_sep + min_u <= len {
                             let lim = after_sep.saturating_add(*max as usize).min(len);
                             // SAFETY: as above.
-                            let j = unsafe { Self::run_end_ssse3(tbl, *lut, hay, after_sep, lim) };
+                            let j = unsafe { Self::run_end_blocks(tbl, *lut, hay, after_sep, lim) };
                             if j - after_sep >= min_u {
                                 i = j;
                             }
@@ -10691,9 +10780,9 @@ impl RegExpAsciiPlan {
     }
 
     /// [`Self::det_seq_find`] a block at a time.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "ssse3")]
-    unsafe fn det_seq_find_ssse3(
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
+    unsafe fn det_seq_find_blocks(
         steps: &[DetStep],
         anchor_end: bool,
         first_lut: [u64; 2],
@@ -10709,12 +10798,12 @@ impl RegExpAsciiPlan {
                 memchr::memchr(b0, &hay[cur..]).map(|rel| cur + rel)
             } else {
                 // SAFETY: the caller's feature check covers these calls.
-                unsafe { Self::first_in_class_ssse3(first_tbl, first_lut, hay, cur) }
+                unsafe { Self::first_in_class_blocks(first_tbl, first_lut, hay, cur) }
             };
             let Some(st) = first else {
                 return Self::NO_SPAN;
             };
-            if let Some(en) = unsafe { Self::det_seq_at_ssse3(steps, hay, st, anchor_end) } {
+            if let Some(en) = unsafe { Self::det_seq_at_blocks(steps, hay, st, anchor_end) } {
                 return (st, en);
             }
             cur = st + 1;
@@ -10723,9 +10812,9 @@ impl RegExpAsciiPlan {
     }
 
     /// The `DetSeq` loop of [`Self::for_each_match`] a block at a time.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "ssse3")]
-    unsafe fn det_seq_each_ssse3<F: FnMut(usize, usize)>(
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
+    unsafe fn det_seq_each_blocks<F: FnMut(usize, usize)>(
         steps: &[DetStep],
         anchor_end: bool,
         first_lut: [u64; 2],
@@ -10744,12 +10833,12 @@ impl RegExpAsciiPlan {
                 }
             } else {
                 // SAFETY: the caller's feature check covers these calls.
-                match unsafe { Self::first_in_class_ssse3(first_tbl, first_lut, hay, cur) } {
+                match unsafe { Self::first_in_class_blocks(first_tbl, first_lut, hay, cur) } {
                     Some(st) => st,
                     None => return,
                 }
             };
-            match unsafe { Self::det_seq_at_ssse3(steps, hay, st, anchor_end) } {
+            match unsafe { Self::det_seq_at_blocks(steps, hay, st, anchor_end) } {
                 Some(en) => {
                     f(st, en);
                     cur = if en == st { st + 1 } else { en };
@@ -10772,17 +10861,18 @@ impl RegExpAsciiPlan {
         hay: &[u8],
         pos: usize,
     ) -> Option<(usize, usize)> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             // SAFETY: each call follows its feature check.
+            #[cfg(target_arch = "x86_64")]
             if Self::has_avx2() {
                 return Self::pair_span(unsafe {
                     Self::det_seq_find_avx2(steps, anchor_end, first_lut, first_tbl, single_first, hay, pos)
                 });
             }
-            if Self::has_ssse3() {
+            if Self::has_blocks() {
                 return Self::pair_span(unsafe {
-                    Self::det_seq_find_ssse3(steps, anchor_end, first_lut, first_tbl, single_first, hay, pos)
+                    Self::det_seq_find_blocks(steps, anchor_end, first_lut, first_tbl, single_first, hay, pos)
                 });
             }
         }
@@ -15693,9 +15783,9 @@ impl Heap {
             atoms_words: 0,
             #[cfg(feature = "jit")]
             this_mirror: {
-                #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+                #[cfg_attr(not(jit_native), allow(unused_mut))]
                 let mut tm = vec![Value::UNDEFINED.bits(); versions.len()];
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(jit_native)]
                 {
                     for b in 0..128usize {
                         tm[b] = 1;
@@ -15708,9 +15798,9 @@ impl Heap {
             },
             #[cfg(feature = "jit")]
             upvals_mirror: {
-                #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+                #[cfg_attr(not(jit_native), allow(unused_mut))]
                 let mut um = vec![0u64; versions.len()];
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(jit_native)]
                 {
                     for b in 0..128usize {
                         um[b] = STR_MIRROR_INLINE_BIT | (b as u64);
@@ -21118,9 +21208,9 @@ impl Heap {
             // the slot 48 iterations before chasing its pointer, then the
             // map another 32 before ready_reset. Keep the same hints and
             // sweep order, and the shorter lead on small collections.
-            #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "safe-sandbox")))]
             let wide = log.len() >= NURSERY_YOUNG_BUDGET && sweep_pipeline_enabled();
-            #[cfg(any(not(target_arch = "x86_64"), feature = "safe-sandbox"))]
+            #[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), feature = "safe-sandbox"))]
             let wide = false;
             if wide { (80, 32) } else { (40, 16) }
         } else {
@@ -21147,10 +21237,10 @@ impl Heap {
                 #[cfg(not(feature = "safe-sandbox"))]
                 let prefetch_payload = {
                     debug_assert!(near < n_objs);
-                    // Most young slots die. The early x64 sweep can fetch the
+                    // Most young slots die. The early native sweep can fetch the
                     // payload immediately and read the mark once at the slot.
                     // SAFETY: every young-log entry is `< n_objs <= marks.len()`.
-                    (cfg!(target_arch = "x86_64") && early_pf)
+                    (cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) && early_pf)
                         || unsafe { !*marks.get_unchecked(near) }
                 };
                 #[cfg(feature = "safe-sandbox")]
@@ -21917,11 +22007,11 @@ impl Heap {
                 #[cfg(feature = "jit")]
                 {
                     let arr = {
-                        #[cfg(target_arch = "x86_64")]
+                        #[cfg(jit_native)]
                         {
                             self.charged_slot_bytes(&self.arr_mirror)
                         }
-                        #[cfg(not(target_arch = "x86_64"))]
+                        #[cfg(not(jit_native))]
                         {
                             0
                         }
@@ -29407,6 +29497,54 @@ mod birth_payload_tests {
         assert!(matches!(numbers, Filter::ClassBeforeByte(..)));
         assert!(!numbers.may_match(b"A. B. 5x.", 0, false));
         assert!(numbers.may_match(b"A. B 42.", 3, true));
+    }
+
+    /// The plans' block searches against the regex engine, on subjects long
+    /// enough to have blocks: every match of a global search, and the first
+    /// from every offset.
+    #[test]
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn ascii_plan_block_searches_agree_with_the_engine() {
+        let pats = [r"[a-z_$][\w$]*", r"\d+(?:\.\d+)?", r"[\s,]+", r"\s*[;,]", r"#[\da-f]{3,6}", r"[^ -~]+", r"[A-Z][a-z]{1,20}"];
+        let alphabets: [&[u8]; 4] = [b"abcxyz_$019", b"0123456789.. ,;#af", b"  \t\n,;aB", b"ABCDabcdefghijklmnop \x01\x7f"];
+        let mut x = 0x1F12_3BB5u32;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 8) as usize % n
+        };
+        let mut plans = 0;
+        for pat in pats {
+            let re = regress::Regex::with_flags(pat, "g").expect("valid regex");
+            let plan = RegExpAsciiPlan::compile(pat, "g");
+            plans += !matches!(plan, RegExpAsciiPlan::None) as u32;
+            for round in 0..160 {
+                let from = alphabets[round % 4];
+                // Runs of one byte class, some longer than a block.
+                let mut hay = String::new();
+                while hay.len() < 90 {
+                    let b = from[next(from.len())] as char;
+                    let run = if next(4) == 0 { 1 + next(37) } else { 1 };
+                    hay.extend(std::iter::repeat_n(b, run));
+                }
+                hay.truncate(next(91));
+                let want: Vec<_> = re.find_iter(&hay).map(|m| (m.start(), m.end())).collect();
+                let mut got = Vec::new();
+                if plan.for_each_match(hay.as_bytes(), |a, b| got.push((a, b))) {
+                    assert_eq!(got, want, "/{pat}/g on {hay:?}");
+                }
+                for pos in 0..=hay.len() {
+                    let want = re.find_from(&hay, pos).next().map(|m| (m.start(), m.end()));
+                    match plan.find_next_checked(hay.as_bytes(), pos, false) {
+                        AsciiPlanMatch::Found(a, b) => assert_eq!(Some((a, b)), want, "/{pat}/ on {hay:?} from {pos}"),
+                        AsciiPlanMatch::Miss => assert_eq!(None, want, "/{pat}/ on {hay:?} from {pos}"),
+                        AsciiPlanMatch::Fallback => {}
+                    }
+                }
+            }
+        }
+        assert!(plans >= 5, "{plans} of the patterns have a plan");
     }
 
     #[cfg(not(feature = "safe-sandbox"))]

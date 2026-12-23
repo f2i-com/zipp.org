@@ -232,14 +232,15 @@ impl Value {
             // Wasm's saturating cast cannot trap. An exact round trip rejects
             // clamped values, fractions and NaNs. Comparing bits also keeps
             // -0 separate from the +0 produced by converting integer zero.
-            #[cfg(target_arch = "wasm32")]
+            // ARM64's conversion saturates in one instruction the same way.
+            #[cfg(any(target_arch = "wasm32", target_arch = "aarch64"))]
             {
                 let i = n as i32;
                 if (i as f64).to_bits() == n.to_bits() {
                     return Value::int(i);
                 }
             }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "wasm32")))]
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "wasm32", target_arch = "aarch64")))]
             if n >= i32::MIN as f64 && n <= i32::MAX as f64 {
                 let i = n as i32;
                 if i as f64 == n && !(i == 0 && n.is_sign_negative()) {

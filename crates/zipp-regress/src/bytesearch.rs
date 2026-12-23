@@ -138,12 +138,55 @@ impl SmallArraySet for [u8; 4] {
                 return unsafe { find_in_4_sse2(self, rhs) };
             }
         }
+        #[cfg(all(target_arch = "aarch64", not(feature = "prohibit-unsafe")))]
+        if rhs.len() >= 16 {
+            use core::arch::aarch64::*;
+            // SAFETY: NEON is part of ARM64; there are sixteen bytes to read.
+            return unsafe {
+                let n = self.map(|b| vdupq_n_u8(b));
+                find_block(rhs, |v| {
+                    vorrq_u8(
+                        vorrq_u8(vceqq_u8(v, n[0]), vceqq_u8(v, n[1])),
+                        vorrq_u8(vceqq_u8(v, n[2]), vceqq_u8(v, n[3])),
+                    )
+                })
+            };
+        }
         for (idx, &byte) in rhs.iter().enumerate() {
             if self.contains(byte) {
                 return Some(idx);
             }
         }
         None
+    }
+}
+
+/// The first byte `hit` marks (0xFF in its lane), sixteen at a time; the last
+/// block ends with `bytes` and may repeat some already looked at.
+/// # Safety
+/// `bytes` has at least sixteen bytes.
+#[cfg(all(target_arch = "aarch64", not(feature = "prohibit-unsafe")))]
+#[inline(always)]
+pub(crate) unsafe fn find_block(
+    bytes: &[u8],
+    hit: impl Fn(core::arch::aarch64::uint8x16_t) -> core::arch::aarch64::uint8x16_t,
+) -> Option<usize> {
+    use core::arch::aarch64::*;
+    let mut off = 0usize;
+    loop {
+        // Four bits of the mask a byte.
+        let mask = unsafe {
+            let m = hit(vld1q_u8(bytes.as_ptr().add(off)));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(m))))
+        };
+        if mask != 0 {
+            return Some(off + (mask.trailing_zeros() / 4) as usize);
+        }
+        off += 16;
+        if off >= bytes.len() {
+            return None;
+        }
+        off = off.min(bytes.len() - 16);
     }
 }
 
@@ -593,6 +636,25 @@ impl ByteSearcher for ByteBitmap {
                 }
             }
         }
+        #[cfg(all(target_arch = "aarch64", not(feature = "prohibit-unsafe")))]
+        if bytes.len() >= 16 {
+            use core::arch::aarch64::*;
+            const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+            // SAFETY: NEON is part of ARM64; the tables are 32 and 16 bytes
+            // and there are sixteen bytes to read.
+            return unsafe {
+                let rows = uint8x16x2_t(vld1q_u8(self.0.as_ptr()), vld1q_u8(self.0.as_ptr().add(16)));
+                let bits = vld1q_u8(BIT.as_ptr());
+                find_block(bytes, |v| {
+                    // The row: the low four bits, and the top one above them.
+                    let at = vorrq_u8(
+                        vandq_u8(v, vdupq_n_u8(0x0F)),
+                        vandq_u8(vshrq_n_u8::<3>(v), vdupq_n_u8(0x10)),
+                    );
+                    vtstq_u8(vqtbl2q_u8(rows, at), vqtbl1q_u8(bits, vshrq_n_u8::<4>(v)))
+                })
+            };
+        }
         self.scalar_find_in(bytes)
     }
 }
@@ -632,6 +694,37 @@ mod tests {
             bm.set(b)
         }
         bm
+    }
+
+    /// The block searches against a byte at a time: every length to 70, every
+    /// position, bytes over the whole range.
+    #[test]
+    fn block_searches_find_what_a_byte_loop_finds() {
+        let mut x = 0x9E37_79B9u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 11) as u8
+        };
+        for round in 0..400 {
+            let four = [next(), next(), next(), next()];
+            let ascii = round % 2 == 0;
+            let members: [u8; 9] = core::array::from_fn(|_| if ascii { next() & 0x7F } else { next() });
+            let bm = make_bitmap(&members);
+            for len in 0..=70 {
+                let mut hay: [u8; 70] = core::array::from_fn(|_| next());
+                if round % 3 == 0 {
+                    // One hit, or none at all.
+                    let miss = (0..=255u8).find(|b| !four.contains(*b) && !bm.contains(*b)).unwrap();
+                    hay.fill(miss);
+                    hay[next() as usize % 70] = if round % 2 == 0 { four[round % 4] } else { members[round % 9] };
+                }
+                let hay = &hay[..len];
+                assert_eq!(four.find_in(hay), hay.iter().position(|&b| four.contains(b)), "{four:?} {hay:?}");
+                assert_eq!(bm.find_in(hay), hay.iter().position(|&b| bm.contains(b)), "{members:?} {hay:?}");
+            }
+        }
     }
 
     #[test]

@@ -10,10 +10,13 @@
 //!   rcx rdx r8 r9 -> x0..x3 (win64 and AAPCS64 argument order agree)
 //!   rax r10 r11   -> x8 x9 x10
 //!   rbx rbp rsi rdi r12..r15 -> x19..x26 (callee-saved on both sides)
-//!   rsp -> x28, a plain register: `sp` is kept 16-aligned at least 16 bytes
-//!   under it, so an 8-byte push never misaligns `sp` nor writes below it.
+//!   rsp -> x28, a plain register: `sp` is kept 16 bytes under it, so an
+//!   8-byte push never writes below it. As on x86-64, rsp is a multiple of 16
+//!   where a helper is called, and so is `sp`: the processor checks it at
+//!   every access through `sp`, which only the helpers make.
 //!   xmm0..5 -> v0..v5, xmm6..13 -> v8..v15, xmm14/15 -> v16/v17
 //!   x13..x17, v31 are the lowering's scratch. x18 is never touched.
+//!   x27 and x29 hold the tags of a heap value and an int, for the compares.
 //!
 //! A body is entered from Rust only through [`enter`], and leaves to Rust
 //! helpers through `native_call`. Between bodies the return address is in
@@ -485,6 +488,9 @@ const T1: u32 = 17; // values
 const T2: u32 = 15;
 const T3: u32 = 14;
 const VT: u32 = 31;
+/// Held by every body: `enter_stub` sets them, and helpers preserve them.
+const TAG_HEAP: (u32, u64) = (27, 0x7ffd);
+const TAG_INT: (u32, u64) = (29, 0x7ff9);
 const GP: [u32; 16] = [8, 0, 1, 19, XS, 20, 21, 22, 2, 3, 9, 10, 23, 24, 25, 26];
 const FP: [u32; 16] = [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
 fn g(r: u8) -> u32 { GP[r as usize & 15] }
@@ -523,6 +529,7 @@ enum Ad { Off(u32, u32), Un(u32, i32), Reg(u32, u32, u32) }
 struct T {
     o: Vec<u32>,
     fix: Vec<(u32, u32, u8)>, // (at, index of the x86 target, 0 b/bl, 1 cond19, 2 adr)
+    far: Vec<(u32, u64)>,     // (at, address): a b or bl out of the body
 }
 impl T {
     /// `lower` runs with at least [`ROOM`] words free and writes far fewer per instruction.
@@ -637,13 +644,18 @@ impl T {
             Ad::Reg(b, x, s) => 0x38206800 | x << 16 | s << 12 | b << 5,
         });
     }
-    fn set_sp(&mut self) {
-        // sp = (x28 - 16) & -16
-        self.addi(2, true, T2, XS, 16);
-        self.e(0x927cec00 | T2 << 5 | SP);
+    /// sp = x28 - `under`: 16, or 24 where rsp is 8 past a multiple of 16.
+    fn set_sp_under(&mut self, under: u32) { self.e(0xd1000000 | under << 10 | XS << 5 | SP); }
+    fn set_sp(&mut self) { self.set_sp_under(16); }
+    /// A `b` or `bl` to an address outside the body, linked when it is published.
+    fn far(&mut self, op: u32, to: u64) { self.far.push((self.o.len() as u32, to)); self.e(op); }
+    /// Two neighbours of `1 << lg` bytes, 4 or 8; `off` is the lower one's.
+    fn pair(&mut self, lg: u32, load: bool, vec: bool, a: u32, b: u32, base: u32, off: i32) {
+        self.e(if vec { 0x6d000000 } else if lg == 3 { 0xa9000000 } else { 0x29000000 } | (load as u32) << 22 | ((off >> lg) as u32 & 0x7f) << 15 | b << 10 | base << 5 | a);
     }
     fn ldp(&mut self, load: bool, a: u32, b: u32, base: u32, off: i32) { self.e(0xa9000000 | (load as u32) << 22 | ((off >> 3) as u32 & 0x7f) << 15 | b << 10 | base << 5 | a); }
-    fn ret(&mut self) { self.e(0xf8408400 | XS << 5 | 30); self.e(0xd65f03c0); }
+    /// The caller goes on with `sp` where its own rsp wants it, whatever this body left.
+    fn ret(&mut self) { self.e(0xf8408400 | XS << 5 | 30); self.set_sp(); self.e(0xd65f03c0); }
 }
 
 fn lg(sz: u8) -> u32 { sz.trailing_zeros() }
@@ -651,6 +663,33 @@ fn lg(sz: u8) -> u32 { sz.trailing_zeros() }
 const ROOM: usize = 128;
 
 pub struct Out { pub code: Vec<u32>, pub map: Vec<(u32, u32)>, pub x86_insns: usize }
+
+/// A translated body, still in ordinary memory: nothing in it depends on the
+/// thread that made it or, before [`link`], on where it will run.
+pub struct Body {
+    /// The code, then a way to each address of `far` for a caller out of its reach.
+    pub words: Vec<u32>,
+    /// Where the code ends.
+    end: u32,
+    /// (at, address, its way) of every branch out of the body.
+    far: Box<[(u32, u64, u32)]>,
+    pub entries: Box<[(u32, u32)]>,
+    /// The x86-64 bytes and every instruction's place, where asked for.
+    kept: Option<(Vec<u8>, Vec<(u32, u32)>)>,
+}
+
+/// Point `words`'s branches out of the body at their targets, for a body at
+/// `base`; how many words to keep.
+pub fn link(words: &mut [u32], end: u32, far: &[(u32, u64, u32)], base: usize) -> usize {
+    let mut n = end as usize;
+    for &(at, to, way) in far {
+        let d = (to as i64).wrapping_sub(base as i64 + 4 * at as i64);
+        let d = if d & 3 == 0 && (-(1 << 27)..1 << 27).contains(&d) { (d >> 2) as u32 } else { n = words.len(); way - at };
+        let w = &mut words[at as usize];
+        *w = *w & 0xfc00_0000 | d & 0x03ff_ffff;
+    }
+    n
+}
 
 /// The buffers of one translation, kept between bodies.
 #[derive(Default)]
@@ -671,6 +710,7 @@ pub struct Scratch {
     pos: Vec<u32>,
     pub o: Vec<u32>,
     fix: Vec<(u32, u32, u8)>,
+    far: Vec<(u32, u64)>,
 }
 
 /// Where two flag producers meet, equality and sign mean the same after any of the integer ones.
@@ -770,18 +810,19 @@ impl Scratch {
         self.pos.resize(n + 1, 0);
         let (need, before, kin, pos) = (&self.need[..], &self.before[..], &mut self.kin[..], &mut self.pos[..]);
         let (target, table) = (&self.target[..], &self.table[..]);
-        let mut t = T { o: std::mem::take(&mut self.o), fix: std::mem::take(&mut self.fix) };
+        let mut t = T { o: std::mem::take(&mut self.o), fix: std::mem::take(&mut self.fix), far: std::mem::take(&mut self.far) };
         let r = (|| -> Res<()> {
             loop {
                 t.o.clear();
                 t.fix.clear();
+                t.far.clear();
                 t.o.reserve(n * 3 / 2 + ROOM);
                 let (mut k, mut fall, mut redo) = (0, F::None, false);
                 while k < n {
                     if t.o.capacity() - t.o.len() < ROOM { t.o.reserve(n / 2 + ROOM); }
                     pos[k] = t.o.len() as u32;
                     if before[k] != 0 { kin[k] = join(kin[k], fall, before[k]); }
-                    let adv = lower(&mut t, ins, k, need[k], kin[k], need, target, table, pos, stack_args, hi_x).map_err(|e| why(e, ins, k, need[k], kin[k], target))?;
+                    let adv = lower(&mut t, ins, k, need[k], kin[k], None, need, target, table, pos, stack_args, hi_x).map_err(|e| why(e, ins, k, need[k], kin[k], target))?;
                     for q in k..k + adv {
                         let i = &ins[q];
                         if q > k && before[q] != 0 { kin[q] = join(kin[q], fall, before[q]); }
@@ -800,7 +841,7 @@ impl Scratch {
                 if !redo { return Ok(()); }
             }
         })();
-        (self.o, self.fix) = (t.o, t.fix);
+        (self.o, self.fix, self.far) = (t.o, t.fix, t.far);
         r?;
         pos[n] = self.o.len() as u32;
         if self.o.len() > (1 << 18) - 16 { return Err("body too large for b.cond".into()); }
@@ -809,6 +850,27 @@ impl Scratch {
             self.o[a as usize] |= if kind == 0 { d as u32 & 0x03ff_ffff } else { (d as u32 & 0x7ffff) << 5 }; // adr: word-aligned, immlo = 0
         }
         Ok(n)
+    }
+
+    /// [`Scratch::run`]'s result, for publishing.
+    pub fn body(&mut self) -> Body {
+        let end = self.o.len() as u32;
+        let mut ways: Vec<(u64, u32)> = Vec::new();
+        let mut far = Vec::with_capacity(self.far.len());
+        for &(at, to) in &self.far {
+            let way = match ways.iter().find(|w| w.0 == to) {
+                Some(w) => w.1,
+                None => { ways.push((to, end + 5 * ways.len() as u32)); ways.last().unwrap().1 }
+            };
+            far.push((at, to, way));
+        }
+        let mut words = Vec::with_capacity(self.o.len() + 5 * ways.len());
+        words.extend_from_slice(&self.o);
+        for &(to, _) in &ways {
+            for k in 0..4 { words.push(if k == 0 { 0xd2800000 } else { 0xf2800000 } | k << 21 | ((to >> (16 * k)) as u32 & 0xffff) << 5 | T0); }
+            words.push(0xd61f0000 | T0 << 5);
+        }
+        Body { words, end, far: far.into_boxed_slice(), entries: self.entries().into_boxed_slice(), kept: None }
     }
 
     /// (x86 offset, A64 word) of every instruction code outside the body may enter at:
@@ -841,11 +903,14 @@ fn why(e: E, ins: &[I], k: usize, nd: u8, kind: F, target: &[bool]) -> E {
 pub fn translate(c: &[u8]) -> Res<Out> {
     let mut s = Scratch::default();
     let n = s.run(c)?;
-    Ok(Out { map: s.full_map(), x86_insns: n, code: s.o })
+    let mut b = s.body();
+    // no address is in reach of a body at 1
+    link(&mut b.words, b.end, &b.far, 1);
+    Ok(Out { map: s.full_map(), x86_insns: n, code: b.words })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lower(t: &mut T, ins: &[I], k: usize, nd: u8, fk: F, need: &[u8], target: &[bool], table: &[bool], pos: &mut [u32], stack_args: bool, hi_x: bool) -> Res<usize> {
+fn lower(t: &mut T, ins: &[I], k: usize, nd: u8, fk: F, from: Option<u32>, need: &[u8], target: &[bool], table: &[bool], pos: &mut [u32], stack_args: bool, hi_x: bool) -> Res<usize> {
     let i = ins[k];
     let sf = i.sz == 8;
     let l = lg(i.sz.min(16));
@@ -853,18 +918,48 @@ fn lower(t: &mut T, ins: &[I], k: usize, nd: u8, fk: F, need: &[u8], target: &[b
     let bits = i.sz as u32 * 8;
     let next = |q: usize| ins.get(k + q).filter(|_| (1..=q).all(|z| !target[k + z]));
     // the rm operand's value in a register (small ones zero-extended when from memory)
+    // `from`: the register to take the first operand from, when a move into the destination was folded in
     macro_rules! rmv { ($tmp:expr) => { match i.rm { Rm::R(r) => g(r), m => { let a = t.addr(m, l)?; t.ls(l, 1, false, $tmp, a); $tmp } } }; }
     match i.k {
         K::Nop => {}
         K::Ud => t.e(0xd4200000),
         K::Pref => { let a = t.addr(i.rm, 3)?; match a { Ad::Off(b, d) => t.e(0xf9800000 | d << 10 | b << 5), Ad::Un(b, d) => t.e(0xf8800000 | (d as u32 & 0x1ff) << 12 | b << 5), Ad::Reg(b, x, s) => t.e(0xf8a06800 | x << 16 | s << 12 | b << 5) } }
         // ── moves ──
-        K::MovRI => t.movi(g(i.r), i.imm as u64, i.sz == 8),
+        K::MovRI => {
+            // the address of a helper and the call of it: `bl`
+            if let (0, Some(x)) = (i.r, next(1)) {
+                if matches!(x.k, K::CallR | K::JmpR) && x.rm == Rm::R(0) && x.imm == 0 {
+                    if need[k + 1] != 0 { return Err("flags of a helper".into()); }
+                    if check_on() { check_target(i.imm as usize, false)?; t.movi(g(0), i.imm as u64, true); check_site(t, ins, k + 1, 0, false, x.k == K::JmpR)?; }
+                    pos[k + 1] = t.o.len() as u32;
+                    native_call(t, Err(i.imm as u64), stack_args, hi_x, x.k == K::JmpR);
+                    return Ok(2);
+                }
+            }
+            t.movi(g(i.r), i.imm as u64, i.sz == 8)
+        }
         K::Mov | K::MovM if matches!(i.rm, Rm::R(_)) => {
             let Rm::R(m) = i.rm else { unreachable!() };
             let (d, s) = if i.k == K::Mov { (i.r, m) } else { (m, i.r) };
+            // `mov d, s ; op d, x` is one `op d, s, x`
+            if let Some(x) = next(1).filter(|x| !small && d != 4 && x.sz >= 4 && x.sz <= i.sz && takes_from(x, d)) {
+                pos[k + 1] = t.o.len() as u32;
+                let _ = x;
+                return Ok(1 + lower(t, ins, k + 1, need[k + 1], F::None, Some(g(s)), need, target, table, pos, stack_args, hi_x)?);
+            }
             if small { t.bfi_low(g(d), g(s), bits); } else { t.mov(sf, g(d), g(s)); }
             if d == 4 { t.set_sp(); }
+        }
+        // two neighbours at once
+        K::Mov | K::MovM | K::FLoad | K::FStore if next(1).is_some_and(|x| neighbours(&i, x)) => {
+            let (x, Rm::M { b, d, .. }) = (ins[k + 1], i.rm) else { unreachable!() };
+            let Rm::M { d: d2, .. } = x.rm else { unreachable!() };
+            let vec = matches!(i.k, K::FLoad | K::FStore);
+            let reg = |q: u8| if vec { v(q) } else { g(q) };
+            let (lo, hi) = if d < d2 { (reg(i.r), reg(x.r)) } else { (reg(x.r), reg(i.r)) };
+            t.pair(l, matches!(i.k, K::Mov | K::FLoad), vec, lo, hi, g(b), d.min(d2));
+            pos[k + 1] = t.o.len() as u32;
+            return Ok(2);
         }
         K::Mov => { let a = t.addr(i.rm, l)?; if small { t.ls(l, 1, false, T1, a); t.bfi_low(g(i.r), T1, bits); } else { t.ls(l, 1, false, g(i.r), a); } if i.r == 4 { t.set_sp(); } }
         K::MovM => { let a = t.addr(i.rm, l)?; t.ls(l, 0, false, g(i.r), a); }
@@ -969,17 +1064,15 @@ fn lower(t: &mut T, ins: &[I], k: usize, nd: u8, fk: F, need: &[u8], target: &[b
             if check_on() { check_site(t, ins, k, x, body, tail)?; }
             if !body {
                 if nd != 0 { return Err("flags of a helper".into()); }
-                native_call(t, r, stack_args || tail, hi_x, if tail { 40 } else { 32 });
-                if tail { t.ret(); }
+                native_call(t, Ok(r), stack_args, hi_x, tail);
             }
             else if tail { t.e(0xd61f0000 | r << 5); }
             else { t.e(0x10000000 | 3 << 5 | T1); push_ret(t); t.e(0xd63f0000 | r << 5); }
         }
         // `jmp [rip]` over an inline address: the way to a shared stub
         K::JmpLit => {
-            t.movi(T0, i.imm as u64, true);
             if check_on() { check_target(i.imm as usize, true)?; }
-            t.e(0xd61f0000 | T0 << 5);
+            t.far(0x14000000, i.imm as u64);
         }
         // ── integer arithmetic ──
         K::Test | K::TestI => {
@@ -1019,6 +1112,7 @@ fn lower(t: &mut T, ins: &[I], k: usize, nd: u8, fk: F, need: &[u8], target: &[b
             let rmr = match i.rm { Rm::R(r) => g(r), m => { let a = t.addr(m, l)?; ad = Some(a); t.ls(l, 1, false, T1, a); T1 } };
             // left operand, right operand, destination
             let (a, b, d) = if to_reg { (g(i.r), rmr, g(i.r)) } else { (rmr, g(i.r), rmr) };
+            let a = from.unwrap_or(a);
             if small {
                 let m: u64 = if i.sz == 1 { 0xff } else { 0xffff };
                 let sh = 32 - bits;
@@ -1057,13 +1151,17 @@ fn lower(t: &mut T, ins: &[I], k: usize, nd: u8, fk: F, need: &[u8], target: &[b
                 7 => match imm {
                     Some(v) => {
                         if v == 0 && nd == Z { if let Some(x) = next(1) { if let K::Jcc(c @ (4 | 5)) = x.k { if need[k + 1] == 0 { pos[k + 1] = t.o.len() as u32; t.cb(c == 5, sf, a, x.imm as u32); return Ok(2); } } } }
-                        t.addi(3, sf, ZR, a, v)
+                        // the tag tests
+                        match [TAG_HEAP, TAG_INT].iter().find(|c| c.1 as i64 == v) {
+                            Some(c) => t.addsub(3, sf, ZR, a, c.0, 0),
+                            None => t.addi(3, sf, ZR, a, v),
+                        }
                     }
                     None => t.addsub(3, sf, ZR, a, b, 0),
                 },
                 0 | 5 => {
                     let o = (op == 5) as u32 * 2 + fl as u32;
-                    match imm { Some(v) => t.addi(o, sf, d, a, v), None => t.addsub(o, sf, d, a, b, 0) }
+                    match imm { Some(v) if v as u64 == TAG_INT.1 => t.addsub(o, sf, d, a, TAG_INT.0, 0), Some(v) => t.addi(o, sf, d, a, v), None => t.addsub(o, sf, d, a, b, 0) }
                 }
                 _ => {
                     let o = match op { 1 => 1, 4 => if fl { 3 } else { 0 }, _ => 2 };
@@ -1080,11 +1178,11 @@ fn lower(t: &mut T, ins: &[I], k: usize, nd: u8, fk: F, need: &[u8], target: &[b
         K::Inc | K::Dec | K::Neg | K::Not => {
             if small { return Err("small inc".into()); }
             let (ad, r) = match i.rm { Rm::R(r) => (None, g(r)), m => { let a = t.addr(m, l)?; t.ls(l, 1, false, T1, a); (Some(a), T1) } };
-            let fl = (nd != 0) as u32;
+            let (fl, a) = ((nd != 0) as u32, from.unwrap_or(r));
             match i.k {
-                K::Inc => t.addi(fl, sf, r, r, 1), K::Dec => t.addi(2 + fl, sf, r, r, 1),
-                K::Neg => t.addsub(2 + fl, sf, r, ZR, r, 0),
-                _ => t.e(0x2a200000 | T::sf(sf) | r << 16 | ZR << 5 | r),
+                K::Inc => t.addi(fl, sf, r, a, 1), K::Dec => t.addi(2 + fl, sf, r, a, 1),
+                K::Neg => t.addsub(2 + fl, sf, r, ZR, a, 0),
+                _ => t.e(0x2a200000 | T::sf(sf) | a << 16 | ZR << 5 | r),
             }
             if let Some(a) = ad { t.ls(l, 0, false, r, a); }
         }
@@ -1101,9 +1199,10 @@ fn lower(t: &mut T, ins: &[I], k: usize, nd: u8, fk: F, need: &[u8], target: &[b
             let (ad, r) = match i.rm { Rm::R(r) => (None, g(r)), m => { let a = t.addr(m, l)?; t.ls(l, 1, false, T1, a); (Some(a), T1) } };
             if c == 0 { if nd != 0 { return Err("shift by 0".into()); } if !sf { t.mov(false, r, r); } }
             else {
-                if nd == C { let bit = if op == 4 { bits - c } else { c - 1 }; t.logici(3, sf, ZR, r, 1u64 << bit); }
+                let a = from.unwrap_or(r);
+                if nd == C { let bit = if op == 4 { bits - c } else { c - 1 }; t.logici(3, sf, ZR, a, 1u64 << bit); }
                 match op {
-                    4 | 6 => t.lsli(sf, r, r, c), 5 => t.lsri(sf, r, r, c), 7 => t.asri(sf, r, r, c),
+                    4 | 6 => t.lsli(sf, r, a, c), 5 => t.lsri(sf, r, a, c), 7 => t.asri(sf, r, a, c),
                     0 | 1 => { let c = if op == 0 { bits - c } else { c }; t.e(if sf { 0x93c00000 } else { 0x13800000 } | r << 16 | c << 10 | r << 5 | r); }
                     _ => return Err("rcl".into()),
                 }
@@ -1124,7 +1223,7 @@ fn lower(t: &mut T, ins: &[I], k: usize, nd: u8, fk: F, need: &[u8], target: &[b
         K::Imul | K::ImulI => {
             if small { return Err("imul16".into()); }
             let s = rmv!(T1);
-            let (a, b) = if i.k == K::ImulI { t.movi(T2, i.imm as u64, sf); (s, T2) } else { (g(i.r), s) };
+            let (a, b) = if i.k == K::ImulI { t.movi(T2, i.imm as u64, sf); (s, T2) } else { (from.unwrap_or(g(i.r)), s) };
             let d = g(i.r);
             if nd == 0 { t.e(0x1b007c00 | T::sf(sf) | b << 16 | a << 5 | d); }
             else if !sf { t.e(0x9b207c00 | b << 16 | a << 5 | T1); t.mov(false, d, T1); t.e(0xeb20c01f | T1 << 16 | T1 << 5); }
@@ -1301,12 +1400,36 @@ fn pops(t: &mut T, ins: &[I], k: usize, base: i64, skip: usize, target: &[bool],
 
 fn push_ret(t: &mut T) { t.e(0xf81f8c00 | XS << 5 | T1); }
 
-fn native_call(t: &mut T, r: u32, args: bool, hi_x: bool, off: i32) {
-    if args { t.ldp(true, 4, 5, XS, off); }
+/// Whether `x` overwrites register `d`, whole, with a function of it that its other operand has no part in.
+fn takes_from(x: &I, d: u8) -> bool {
+    let other = |rm: Rm| match rm { Rm::R(r) => r != d, Rm::M { b, x, .. } => b != d && x != d, Rm::Rip(_) => false };
+    match x.k {
+        K::Alu(0 | 1 | 4 | 5 | 6) | K::Imul => x.r == d && other(x.rm),
+        K::AluM(0 | 1 | 4 | 5 | 6) => x.rm == Rm::R(d) && x.r != d,
+        K::AluI(0 | 1 | 4 | 5 | 6) | K::Neg | K::Not | K::Inc | K::Dec => x.rm == Rm::R(d),
+        K::ShiftI(4 | 5 | 7) => x.rm == Rm::R(d) && x.imm != 0,
+        _ => false,
+    }
+}
+
+/// Two loads or two stores of neighbouring words that one instruction can make.
+fn neighbours(i: &I, x: &I) -> bool {
+    let (Rm::M { b, x: NONE, d, .. }, Rm::M { b: b2, x: NONE, d: d2, .. }) = (i.rm, x.rm) else { return false };
+    let sz = i.sz as i32;
+    let vec = matches!(i.k, K::FLoad | K::FStore);
+    x.k == i.k && x.sz == i.sz && b == b2 && b != NONE && (sz == 8 || sz == 4 && !vec) && (d - d2).abs() == sz && d % sz == 0 && (-64 * sz..64 * sz).contains(&d.min(d2))
+        && match i.k { K::Mov => i.r != b && i.r != x.r && i.r != 4 && x.r != 4, K::FLoad => i.r != x.r, _ => true }
+}
+
+/// Call a helper: its address (`Err`), or the register that holds it. A jump to one is a call and a return.
+fn native_call(t: &mut T, to: Result<u32, u64>, args: bool, hi_x: bool, tail: bool) {
+    if tail { t.set_sp_under(24); }
+    if args || tail { t.ldp(true, 4, 5, XS, if tail { 40 } else { 32 }); }
     if hi_x { t.e(0xad000000 | 1 << 23 | (0x7f & (-2i32 as u32)) << 15 | 17 << 10 | SP << 5 | 16); } // stp q16,q17,[sp,#-32]!
-    t.e(0xd63f0000 | r << 5);
+    match to { Ok(r) => t.e(0xd63f0000 | r << 5), Err(at) => t.far(0x94000000, at) }
     if hi_x { t.e(0xac400000 | 1 << 23 | 2 << 15 | 17 << 10 | SP << 5 | 16); } // ldp q16,q17,[sp],#32
     t.mov(true, g(0), 0);
+    if tail { t.ret(); }
 }
 
 // ── switches and counters ──
@@ -1345,7 +1468,7 @@ fn dump_on() -> bool { static L: std::sync::OnceLock<bool> = std::sync::OnceLock
 fn check_on() -> bool { static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&L, "ZIPP_A64_CHECK") }
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-/// bodies, declined, x86 instructions, x86 bytes, A64 instructions, ns translating, ns publishing, passes repeated
+/// bodies, declined, x86 instructions, x86 bytes, A64 instructions, ns translating, ns publishing, ns translating on a helper thread
 static ST: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 fn count(k: usize, n: u64) { ST[k].fetch_add(n, Relaxed); }
 /// Bodies compiled so far in this process.
@@ -1356,8 +1479,8 @@ pub fn stats() -> String {
     let s: Vec<u64> = ST.iter().map(|x| x.load(Relaxed)).collect();
     let per = |ns: u64| ns as f64 / s[2].max(1) as f64;
     format!(
-        "[a64] bodies {} declined {} x86_insns {} x86_bytes {} a64_insns {} translate_ms {:.3} ({:.1} ns/insn) publish_ms {:.3} ({:.1} us/body)",
-        s[0], s[1], s[2], s[3], s[4], s[5] as f64 / 1e6, per(s[5]), s[6] as f64 / 1e6, s[6] as f64 / 1e3 / s[0].max(1) as f64
+        "[a64] bodies {} declined {} x86_insns {} x86_bytes {} a64_insns {} translate_ms {:.3} ({:.1} ns/insn; {:.3} on helper threads) publish_ms {:.3} ({:.1} us/body)",
+        s[0], s[1], s[2], s[3], s[4], s[5] as f64 / 1e6, per(s[5]), s[7] as f64 / 1e6, s[6] as f64 / 1e6, s[6] as f64 / 1e3 / s[0].max(1) as f64
     )
 }
 
@@ -1366,27 +1489,22 @@ thread_local! {
     static SCRATCH: std::cell::Cell<Option<Box<Scratch>>> = const { std::cell::Cell::new(None) };
 }
 
-/// Translate `x86` and hand the words and the entry map to `publish`.
-pub fn lower_body<R>(x86: &[u8], publish: impl FnOnce(&mut Vec<u32>, Vec<(u32, u32)>) -> Option<(R, usize)>) -> Option<R> {
+/// Translate `x86`, on any thread. `None`: declined.
+pub fn lower_body(x86: &[u8]) -> Option<Body> {
     if log_on() || dump_on() { debug_dump(x86); }
-    let timed = stats_on();
-    let t0 = timed.then(std::time::Instant::now);
+    let t0 = stats_on().then(std::time::Instant::now);
     let mut s = SCRATCH.try_with(|s| s.take()).ok().flatten().unwrap_or_default();
     let r = match s.run(x86) {
         Ok(n) => {
-            let map = s.entries();
-            let t1 = timed.then(std::time::Instant::now);
-            let words = s.o.len();
-            let kept = code_on().then(|| s.o.clone());
-            let r = publish(&mut s.o, map);
-            if let (Some(t0), Some(t1)) = (t0, t1) { count(5, (t1 - t0).as_nanos() as u64); count(6, t1.elapsed().as_nanos() as u64); }
-            count(0, 1); count(2, n as u64); count(3, x86.len() as u64); count(4, words as u64);
-            r.map(|(r, at)| {
-                if let Some(w) = &kept { dump_code(at, x86, w, &s.full_map()); }
-                if check_on() || log_on() { register(at, words * 4); }
-                if log_on() { eprintln!("[a64] ok {} insns {} bytes -> {words} insns at {at:#x}", n, x86.len()); }
-                r
-            })
+            let mut b = s.body();
+            if let Some(t0) = t0 {
+                let ns = t0.elapsed().as_nanos() as u64;
+                count(5, ns);
+                if std::thread::current().name() == Some("zipp-jit") { count(7, ns); }
+            }
+            if code_on() || log_on() { b.kept = Some((x86.to_vec(), s.full_map())); }
+            count(0, 1); count(2, n as u64); count(3, x86.len() as u64); count(4, b.end as u64);
+            Some(b)
         }
         Err(e) => {
             count(1, 1);
@@ -1401,6 +1519,31 @@ pub fn lower_body<R>(x86: &[u8], publish: impl FnOnce(&mut Vec<u32>, Vec<(u32, u
     };
     let _ = SCRATCH.try_with(|c| c.set(Some(s)));
     r
+}
+
+impl Body {
+    /// Hand the code to `copy`, which puts it where it will run and has [`link`]
+    /// called with that address; where that is.
+    pub fn publish<R>(&mut self, copy: impl FnOnce(&mut [u8], &dyn Fn(&mut [u8], usize) -> usize) -> Option<(R, usize)>) -> Option<R> {
+        let t0 = stats_on().then(std::time::Instant::now);
+        let (end, far) = (self.end, &self.far);
+        let len = std::cell::Cell::new(0);
+        // SAFETY (both): the words as bytes, little-endian like the instruction
+        // stream, and back again; `copy` passes on the slice it was given.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.words.len() * 4) };
+        let (r, at) = copy(bytes, &|b, base| {
+            debug_assert!(b.as_ptr() as usize % 4 == 0 && base % 4 == 0);
+            len.set(4 * link(unsafe { core::slice::from_raw_parts_mut(b.as_mut_ptr().cast::<u32>(), b.len() / 4) }, end, far, base));
+            len.get()
+        })?;
+        if let Some(t0) = t0 { count(6, t0.elapsed().as_nanos() as u64); }
+        if check_on() || log_on() { register(at, len.get()); }
+        if let Some((x86, map)) = &self.kept {
+            if code_on() { dump_code(at, x86, &self.words[..end as usize], map); }
+            if log_on() { eprintln!("[a64] ok {} insns {} bytes -> {} insns at {at:#x}", map.len() - 1, x86.len(), len.get() / 4); }
+        }
+        Some(r)
+    }
 }
 
 /// `ZIPP_A64_DUMP=file` appends every body's x86 bytes (length first) for the offline tools.
@@ -1444,7 +1587,7 @@ fn check_site(t: &mut T, ins: &[I], k: usize, x: u8, body: bool, tail: bool) -> 
     #[cfg(target_arch = "aarch64")]
     if !local {
         t.mov(true, T0, g(x));
-        t.movi(T1, (ins[k].off as u64) << 1 | body as u64, true);
+        t.movi(T1, (ins[k].off as u64) << 2 | (tail as u64) << 1 | body as u64, true);
         t.movi(T3, chk_stub as *const () as u64, true);
         t.e(0xd63f0000 | T3 << 5);
     }
@@ -1453,18 +1596,25 @@ fn check_site(t: &mut T, ins: &[I], k: usize, x: u8, body: bool, tail: bool) -> 
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn check_call(target: usize, site: u64) {
+extern "C" fn check_call(target: usize, site: u64, sp: usize, rsp: usize) {
+    // a helper is called with rsp and sp multiples of 16; before a jump to one rsp is 8 past it
+    if site & 1 == 0 && !(rsp % 16 == 0 && sp == rsp - 16 || rsp % 16 == 8 && site & 2 != 0) {
+        eprintln!("[a64] STACK: at x86 offset {:#x} a helper is called with rsp {rsp:#x} and sp {sp:#x}", site >> 2);
+        std::process::abort();
+    }
     if is_jit(target) != (site & 1 != 0) {
-        eprintln!("[a64] MARK: the site at x86 offset {:#x} is marked {} but calls {target:#x}, which is {}", site >> 1, if site & 1 != 0 { "body" } else { "helper" }, if is_jit(target) { "a body" } else { "not one" });
+        eprintln!("[a64] MARK: the site at x86 offset {:#x} is marked {} but calls {target:#x}, which is {}", site >> 2, if site & 1 != 0 { "body" } else { "helper" }, if is_jit(target) { "a body" } else { "not one" });
         std::process::abort();
     }
 }
 
-/// Called by checked code with the target in x16 and the site in x17: keeps every register and the flags.
+/// Called by checked code with the target in x16 and the site in x17: keeps every register but x15 and the flags.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 unsafe extern "C" fn chk_stub() {
     core::arch::naked_asm!(
+        "mov x15, sp",
+        "and sp, x15, #-16",
         "stp x29, x30, [sp, #-16]!",
         "mov x29, sp",
         "sub sp, sp, #672",
@@ -1474,8 +1624,11 @@ unsafe extern "C" fn chk_stub() {
         "stp q0, q1, [sp, #160]", "stp q2, q3, [sp, #192]", "stp q4, q5, [sp, #224]", "stp q6, q7, [sp, #256]",
         "stp q8, q9, [sp, #288]", "stp q10, q11, [sp, #320]", "stp q12, q13, [sp, #352]", "stp q14, q15, [sp, #384]",
         "stp q16, q17, [sp, #416]", "stp q18, q19, [sp, #448]", "stp q30, q31, [sp, #480]",
+        "str x15, [sp, #152]",
         "mov x0, x16",
         "mov x1, x17",
+        "mov x2, x15",
+        "mov x3, x28",
         "bl {check}",
         "ldp q0, q1, [sp, #160]", "ldp q2, q3, [sp, #192]", "ldp q4, q5, [sp, #224]", "ldp q6, q7, [sp, #256]",
         "ldp q8, q9, [sp, #288]", "ldp q10, q11, [sp, #320]", "ldp q12, q13, [sp, #352]", "ldp q14, q15, [sp, #384]",
@@ -1484,8 +1637,10 @@ unsafe extern "C" fn chk_stub() {
         "ldp x0, x1, [sp, #0]", "ldp x2, x3, [sp, #16]", "ldp x4, x5, [sp, #32]", "ldp x6, x7, [sp, #48]",
         "ldp x8, x9, [sp, #64]", "ldp x10, x11, [sp, #80]", "ldp x12, x13, [sp, #96]", "ldp x14, x15, [sp, #112]",
         "ldp x16, x17, [sp, #128]",
+        "ldr x15, [sp, #152]",
         "mov sp, x29",
         "ldp x29, x30, [sp], #16",
+        "mov sp, x15",
         "ret",
         check = sym check_call,
     )
@@ -1499,10 +1654,11 @@ unsafe extern "C" fn chk_stub() {
 unsafe extern "C" fn enter_stub(entry: usize, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
     core::arch::naked_asm!(
         "stp x29, x30, [sp, #-48]!",
-        "mov x29, sp",
-        "str x28, [sp, #16]",
+        "stp x27, x28, [sp, #16]",
         "sub x28, sp, #80",
-        "sub sp, x28, #32",
+        "sub sp, x28, #16",
+        "mov x27, #0x7ffd",
+        "mov x29, #0x7ff9",
         "stp x5, x6, [x28, #32]",
         "str x7, [x28, #48]",
         "mov x16, x0",
@@ -1515,8 +1671,8 @@ unsafe extern "C" fn enter_stub(entry: usize, a: u64, b: u64, c: u64, d: u64, e:
         "blr x16",
         "2:",
         "mov x0, x8",
-        "mov sp, x29",
-        "ldr x28, [sp, #16]",
+        "add sp, x28, #80",
+        "ldp x27, x28, [sp, #16]",
         "ldp x29, x30, [sp], #48",
         "ret",
     )
