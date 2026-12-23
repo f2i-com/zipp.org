@@ -1782,6 +1782,37 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// [`Self::ic_note_miss`] for a call site whose callee, `callee`, its
+    /// cache does not hold. A generator or async function is not a miss: a
+    /// compiled loop makes that call itself (`jit_start_suspending`), so it
+    /// does not count toward the gate that leaves a loop interpreted. A
+    /// method found to be one is left in `ic_suspending` for it.
+    fn ic_note_callee(&mut self, func_id: u32, ip: usize, callee: Value) {
+        #[cfg(jit_native)]
+        if self.is_suspending_fn(callee) {
+            self.ic_suspending = callee;
+            return;
+        }
+        let _ = callee;
+        self.ic_note_miss(func_id, ip);
+    }
+
+    /// Whether `v` is a generator, async function or async generator of the
+    /// program.
+    #[cfg(jit_native)]
+    pub(crate) fn is_suspending_fn(&self, v: Value) -> bool {
+        if !v.is_heap() {
+            return false;
+        }
+        let fid = match self.heap.get(v.heap_index()) {
+            HeapObj::Func(id) => *id,
+            HeapObj::Closure { func, .. } => *func,
+            _ => return false,
+        };
+        let p = self.func(fid as usize);
+        p.is_generator || p.is_async
+    }
+
     /// What [`Self::ic_call`] leaves at a `Call` site for a callee its cache
     /// never holds (a native function, a built-in constructor called as a
     /// function): one more miss, up to the limit that disables the site. The
@@ -6245,7 +6276,7 @@ impl<'p> Vm<'p> {
                         Some((fid, closure, v))
                     }
                     None => {
-                        self.ic_note_miss(func_id, ip);
+                        self.ic_note_callee(func_id, ip, v);
                         None
                     }
                 }
@@ -6272,7 +6303,7 @@ impl<'p> Vm<'p> {
                     Some((fid, closure, callee))
                 }
                 None => {
-                    self.ic_note_miss(func_id, ip);
+                    self.ic_note_callee(func_id, ip, callee);
                     None
                 }
             },
@@ -6308,7 +6339,7 @@ impl<'p> Vm<'p> {
                         Some((fid, closure, v))
                     }
                     None => {
-                        self.ic_note_miss(func_id, ip);
+                        self.ic_note_callee(func_id, ip, v);
                         None
                     }
                 }
@@ -6345,7 +6376,7 @@ impl<'p> Vm<'p> {
                         Some((fid, closure, v))
                     }
                     None => {
-                        self.ic_note_miss(func_id, ip);
+                        self.ic_note_callee(func_id, ip, v);
                         None
                     }
                 }
@@ -7856,7 +7887,7 @@ impl<'p> Vm<'p> {
                 })
             }
             None => {
-                self.ic_note_miss(func_id, ip);
+                self.ic_note_callee(func_id, ip, callee);
                 None
             }
         }

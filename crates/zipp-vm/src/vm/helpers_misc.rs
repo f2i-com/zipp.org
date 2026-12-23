@@ -20934,6 +20934,159 @@ env_off_switch! {
     fn iter_cross_enabled() = "ZIPP_NO_ITER_CROSS"
 }
 
+/// The generator steps of [`jit_iter_next`] that did not simply yield: the
+/// body returned or left compiled code (`step`), or did not run at all.
+#[cfg(jit_native)]
+#[cold]
+#[inline(never)]
+fn jit_iter_next_gen(
+    vm: &mut Vm,
+    regs: *mut u64,
+    idx: u32,
+    value_dst: u16,
+    done_dst: u16,
+    step: crate::vm::async_runtime::GenNative,
+) -> u64 {
+    use crate::vm::async_runtime::{GenNative, GenStep};
+    // The interpreter steps a generator as a frame of its own loop
+    // (`gen_enter_inline`), and from here each step it interprets copies the
+    // window in and out, which cost a loop more than compiling it saved (11%
+    // of class-features' cycles). A loop over one whose body does not compile
+    // bails and stays interpreted.
+    if matches!(step, GenNative::NotRun)
+        && (vm.jit_complete_declines() || vm.at_call_cap() || !vm.gen_native_worthwhile(idx))
+    {
+        iterstats::deopt();
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    catch_effectful_jit_u64(|| {
+        let step = match vm.gen_native_result(idx, step) {
+            Some(step) => step,
+            None => vm.generator_next_step(idx).map(|s| s.unwrap_or(GenStep::Done(Value::UNDEFINED))),
+        };
+        let (v, done) = match step {
+            Ok(GenStep::Yield(v)) => (v, false),
+            Ok(GenStep::Done(v)) => (v, true),
+            // A `yield*` hands over the inner iterator's own result.
+            Ok(GenStep::Raw(r)) => {
+                // SAFETY: `regs` is the caller's window, inside `vm.regs`' buffer.
+                let base = unsafe { (regs as *const u64).offset_from(vm.regs.as_ptr() as *const u64) } as usize;
+                return match vm.iter_step_result(base, r, value_dst, done_dst) {
+                    Ok(()) => 0,
+                    Err(t) => vm.jit_thrown_to_sentinel(t),
+                };
+            }
+            Err(t) => return vm.jit_thrown_to_sentinel(t),
+        };
+        // SAFETY: the two registers index inside the caller's window.
+        unsafe {
+            *regs.add(value_dst as usize) = v.bits();
+            *regs.add(done_dst as usize) = Value::bool(done).bits();
+        }
+        iterstats::native_step();
+        0
+    })
+}
+
+/// Helper for `Await` in a compiled async function (`Vm::async_run_body`):
+/// the interpreter's arm. Returns 0 with the operand's settled value in `dst`,
+/// 1 with the operand in `Vm::pending_await` when the body has to suspend, or
+/// `CALL_THREW`.
+///
+/// `packed`: `dst`, `val` (half-words from the top) and the op's index.
+///
+/// # Safety
+/// As [`jit_iter_next`].
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_await(vm: *mut core::ffi::c_void, regs: *mut u64, packed: u64) -> u64 {
+    // SAFETY: as documented; both registers index inside the window.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let dst = (packed >> 48) as usize;
+    let val = (packed >> 32) as usize & 0xFFFF;
+    // Everything live is in a window or parked.
+    vm.maybe_gc();
+    let v = Value::from_bits(unsafe { *regs.add(val) });
+    let awaited = if v.is_heap()
+        && !vm.promise_plain_unobservable(v.heap_index())
+        && matches!(vm.heap.get(v.heap_index()), HeapObj::Promise { .. })
+    {
+        let mut out = Err(());
+        let r = catch_effectful_jit_u64(|| {
+            let intrinsic = vm.promise_ctor_value();
+            match vm.promise_resolve_with(intrinsic, v) {
+                Ok(p) => {
+                    out = Ok(p);
+                    0
+                }
+                Err(t) => vm.jit_thrown_to_sentinel(t),
+            }
+        });
+        match out {
+            Ok(p) => p,
+            Err(()) => return r,
+        }
+    } else {
+        v
+    };
+    if let Some(r) = vm.await_continue_in_place(vm.frames.len().wrapping_sub(1), awaited) {
+        // SAFETY: as above.
+        unsafe { *regs.add(dst) = r.bits() };
+        return 0;
+    }
+    vm.pending_await = Some((awaited, packed as u32 as usize, Vec::new()));
+    1
+}
+
+/// Helper for `IterDelegate`, a step of a compiled generator's `yield*`: a
+/// `next` step into a generator with the intrinsic `next` whose body is
+/// compiled too, else the interpreter's arm (`Vm::jit_iter_delegate_step`).
+/// Writes the three result registers and returns 0, or `CALL_THREW`, or
+/// `SELF_CALL_DEOPT` with nothing done.
+///
+/// `packed`: the value, done, return and iterator registers, from the high
+/// half-word down; `packed_in`: the mode's register, and `sent`'s above it.
+///
+/// # Safety
+/// As [`jit_iter_next`].
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_delegate(
+    vm: *mut core::ffi::c_void,
+    regs: *mut u64,
+    packed: u64,
+    packed_in: u32,
+) -> u64 {
+    // SAFETY: as documented; every register indexes inside the window.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    // Everything live is in a window or parked.
+    vm.maybe_gc();
+    let reg = |shift: u32| ((packed >> shift) & 0xFFFF) as usize;
+    let read = |r: usize| Value::from_bits(unsafe { *regs.add(r) });
+    let it = read(reg(0));
+    let sent = read((packed_in >> 16) as usize);
+    let next = read((packed_in & 0xFFFF) as usize).as_int() == 0;
+    let mut step = crate::vm::async_runtime::GenNative::NotRun;
+    if next
+        && it.is_heap()
+        && matches!(vm.heap.get(it.heap_index()), HeapObj::Generator(_))
+        && vm.gen_method_pristine(it.heap_index(), "next")
+    {
+        step = vm.gen_native_step(it.heap_index(), sent, None);
+        if let crate::vm::async_runtime::GenNative::Yield(v) = step {
+            // SAFETY: as above.
+            unsafe {
+                *regs.add(reg(48)) = v.bits();
+                *regs.add(reg(32)) = Value::FALSE.bits();
+                *regs.add(reg(16)) = Value::FALSE.bits();
+            }
+            return 0;
+        }
+    }
+    let mode = read((packed_in & 0xFFFF) as usize).as_int();
+    // SAFETY: the window lies in `vm.regs`' buffer.
+    let base = unsafe { (regs as *const u64).offset_from(vm.regs.as_ptr() as *const u64) } as usize;
+    vm.jit_iter_delegate_step(base, [reg(48) as u16, reg(32) as u16, reg(16) as u16], it, mode, sent, step)
+}
+
 /// Win64 helper for a region `IterNext` — the for-of step over an iterator the
 /// engine can drive INTRINSICALLY: a %RegExpStringIterator% (`s.matchAll(re)`),
 /// a live %ArrayIterator% (`a.values()`/`keys()`/`entries()`), or a Map/Set/
@@ -20982,6 +21135,49 @@ pub(crate) extern "efiapi" fn jit_iter_next(
     idx_reg: u32,
 ) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
+    // ── a generator with the intrinsic `next` ── (`IterPrime` left the
+    // register undefined; without one there is no such register). Each kind
+    // has a function of its own: this one keeps no state across the call.
+    let next_reg = ((packed >> 32) & 0xFFFF) as usize;
+    if next_reg != u16::MAX as usize {
+        // SAFETY: as documented.
+        let (it, next) = unsafe { (Value::from_bits(*regs.add((packed >> 48) as usize)), *regs.add(next_reg)) };
+        if it.is_heap()
+            && next == Value::UNDEFINED.bits()
+            && matches!(vm.heap.get(it.heap_index()), HeapObj::Generator(_))
+        {
+            return jit_iter_next_generator(vm, regs, packed, it.heap_index());
+        }
+    }
+    jit_iter_next_builtin(vm, regs, packed, idx_reg)
+}
+
+/// [`jit_iter_next`] of generator `idx`, whose `next` is the intrinsic.
+#[cfg(jit_native)]
+#[inline(never)]
+fn jit_iter_next_generator(vm: &mut Vm, regs: *mut u64, packed: u64, idx: u32) -> u64 {
+    use crate::vm::async_runtime::GenNative;
+    // As `jit_iter_next_builtin`: everything live is in a window or parked.
+    vm.maybe_gc();
+    let (value_dst, done_dst) = ((packed >> 16) as u16, packed as u16);
+    match vm.gen_native_step(idx, Value::UNDEFINED, None) {
+        GenNative::Yield(v) => {
+            // SAFETY: the two registers index inside the caller's window.
+            unsafe {
+                *regs.add(value_dst as usize) = v.bits();
+                *regs.add(done_dst as usize) = Value::bool(false).bits();
+            }
+            iterstats::native_step();
+            0
+        }
+        step => jit_iter_next_gen(vm, regs, idx, value_dst, done_dst, step),
+    }
+}
+
+/// [`jit_iter_next`] of every other iterator.
+#[cfg(jit_native)]
+#[inline(never)]
+fn jit_iter_next_builtin(vm: &mut Vm, regs: *mut u64, packed: u64, idx_reg: u32) -> u64 {
     // The region loop's safe point (see above) — everything live is in
     // `vm.regs`, which the GC traces.
     vm.maybe_gc();
@@ -21006,13 +21202,13 @@ pub(crate) extern "efiapi" fn jit_iter_next(
         iterstats::deopt();
         return crate::codegen::SELF_CALL_DEOPT;
     }
+    let it_heap_idx = it.heap_index();
     // ── plain dense Array positional walk ── the interpreter arm's FIRST fast
     // path, mirrored check-for-check (virtual length via `array_js_len`,
     // element overlays, a HOLE → the generic path, i.e. deopt here). On a hit
     // it advances the `idx` cursor register exactly as the interpreter does;
     // on exhaustion it writes ONLY done (the interpreter's `Some(None)` arm
     // leaves value_dst untouched).
-    let it_heap_idx = it.heap_index();
     if (vm.array_js_len.is_empty() || !vm.array_js_len.contains_key(&it_heap_idx))
         && !vm.array_elements_overlaid(it_heap_idx)
     {
@@ -21196,14 +21392,6 @@ pub(crate) extern "efiapi" fn jit_iter_next(
     // frame and its deferred `finally` handlers first.
     if vm.frames.last().is_none_or(|f| f.base != base) {
         vm.osr_deopt_exempt = true;
-        iterstats::deopt();
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
-    // A generator is the exception: the interpreter steps one as a frame of its
-    // own loop (`gen_enter_inline`), and from here each step copies its window
-    // in and out, which cost a loop more than compiling it saved (11% of
-    // class-features' cycles). Such a loop bails and stays interpreted.
-    if vm.iter_generator_direct(base, it, next_reg as u16) {
         iterstats::deopt();
         return crate::codegen::SELF_CALL_DEOPT;
     }

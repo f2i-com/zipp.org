@@ -1517,6 +1517,9 @@ impl<K: Eq + std::hash::Hash, V> YoungTrackMap<K, V> {
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn remove(&mut self, k: &K) -> Option<V> {
+        if self.map.is_empty() {
+            return None;
+        }
         self.map.remove(k)
     }
 

@@ -50,6 +50,15 @@ pub(crate) extern "efiapi" fn jit_get_iterator(vm: *mut core::ffi::c_void, v_bit
         // Fast identity iterables: Array, Set, Map, String (`builtin_iter_fast`),
         // and pristine `RegExpStringIterator` (`s.matchAll(re)`).
         if vm.realm_global_objs.is_empty() {
+            // A generator is its own iterator while its `@@iterator` is the
+            // intrinsic.
+            if matches!(vm.heap.get(idx), HeapObj::Generator(_)) {
+                return if crate::codegen::js_gen_enabled() && vm.gen_iterator_pristine(idx) {
+                    v_bits
+                } else {
+                    crate::codegen::SELF_CALL_DEOPT
+                };
+            }
             return if vm.builtin_iter_fast(v, true) || vm.regexp_string_iter_jit_fast_ok(v) {
                 v_bits
             } else {
@@ -116,6 +125,12 @@ pub(crate) extern "efiapi" fn jit_iter_prime(vm: *mut core::ffi::c_void, it_bits
                 | HeapObj::Proxy { .. }
                 | HeapObj::IterHelper(_)
                 | HeapObj::Intl { .. } => {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                }
+                // `undefined` says that the step is the intrinsic `next`, so a
+                // replaced one is read. (It was ignored here: a loop compiled
+                // for other iterables stepped such a generator directly.)
+                HeapObj::Generator(_) if !vm.gen_method_pristine(it.heap_index(), "next") => {
                     return crate::codegen::SELF_CALL_DEOPT;
                 }
                 _ => {}

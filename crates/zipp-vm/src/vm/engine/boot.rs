@@ -914,6 +914,8 @@ impl<'p> Vm<'p> {
             #[cfg(not(feature = "wasm-no-fs-loader"))]
             typed_module_cache: std::collections::HashMap::new(),
             pending_gen_callee: Value::UNDEFINED,
+            #[cfg(jit_native)]
+            ic_suspending: Value::UNDEFINED,
             gen_callee: crate::slot_table::SlotTable::default(),
             eval_script_gdi: false,
             eval_cjs_module: false,
@@ -1143,6 +1145,10 @@ impl<'p> Vm<'p> {
             default_ta_iter: Value::UNDEFINED,
             iter_proto_memo: Default::default(),
             gen_next_memo: Default::default(),
+            #[cfg(jit_native)]
+            gen_iter_memo: Default::default(),
+            #[cfg(jit_native)]
+            gen_chain: Vec::new(),
             iter_method_memo: Default::default(),
             #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
             array_iter_witness: Default::default(),

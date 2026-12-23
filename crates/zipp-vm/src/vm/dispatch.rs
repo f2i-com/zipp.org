@@ -4001,7 +4001,7 @@ impl<'p> Vm<'p> {
                                             done_dst,
                                             Value::UNDEFINED,
                                             false,
-                                        )
+                                        )?
                                     {
                                         break;
                                     }
@@ -4059,7 +4059,7 @@ impl<'p> Vm<'p> {
                         // A generator's step runs as a frame of this loop; its
                         // yield or return completes this instruction.
                         if self.iter_generator_direct(base, it, next)
-                            && self.gen_enter_inline(it.heap_index(), ip, value_dst, done_dst, Value::UNDEFINED, false)
+                            && self.gen_enter_inline(it.heap_index(), ip, value_dst, done_dst, Value::UNDEFINED, false)?
                         {
                             break;
                         }

@@ -19454,6 +19454,32 @@ impl Heap {
         }
     }
 
+    /// [`Heap::alloc`] of an object that `build` makes: one with a cleared
+    /// mirror (not a string, a function or anything else `alloc` names), whose
+    /// slot is all or nearly all of its memory. It is built in the slot it is
+    /// to live in, for the reason [`Heap::reuse_slot_write_array`] gives:
+    /// made on the stack and copied, each promise waited for its own stores (a
+    /// seventh of a loop of `await`s).
+    #[inline(always)]
+    pub(crate) fn alloc_built(&mut self, build: impl FnOnce() -> HeapObj) -> u32 {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if self.thin_alloc && !self.payload_accounting_enabled() && ALLOCATOR_REPORTS.load(Ordering::Relaxed) {
+            if let Some(idx) = self.pop_free() {
+                #[cfg(feature = "jit")]
+                debug_assert_eq!(
+                    self.hot_mirror[idx as usize],
+                    HotMirror::CLEAR,
+                    "free_slot leaves a recycled slot's mirror cleared"
+                );
+                self.reuse_slot_begin();
+                self.reuse_slot_write(idx, build());
+                self.reuse_slot_stamp(idx);
+                return idx;
+            }
+        }
+        self.alloc(build())
+    }
+
     /// B257: allocate a dense array with its mirror settled by construction.
     /// An `Array` owns no mirror line — `refresh_mirror`'s arm for it writes
     /// `CLEAR`, which is what `free_slot` already left in a recycled slot —

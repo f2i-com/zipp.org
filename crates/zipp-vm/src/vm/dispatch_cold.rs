@@ -2557,7 +2557,7 @@ impl<'p> Vm<'p> {
                     if iter_v.is_heap()
                         && matches!(self.heap.get(iter_v.heap_index()), HeapObj::Generator(_))
                         && self.gen_method_pristine(iter_v.heap_index(), "next")
-                        && self.gen_enter_inline(iter_v.heap_index(), ip, value_dst, done_dst, sent_v, true)
+                        && self.gen_enter_inline(iter_v.heap_index(), ip, value_dst, done_dst, sent_v, true)?
                     {
                         return Ok(ColdFlow::Frame);
                     }
@@ -5021,7 +5021,7 @@ impl<'p> Vm<'p> {
     /// call_value_regs, so reentrant calls cannot invalidate the slice.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn start_suspending_call(
+    pub(crate) fn start_suspending_call(
         &mut self,
         fid: u32,
         closure: u32,
@@ -5771,7 +5771,7 @@ impl<'p> Vm<'p> {
                 super::async_runtime::GEN_STEP_OBJECT,
                 sent,
                 false,
-            ) {
+            )? {
                 return Ok(ColdFlow::Frame);
             }
             if let Some(result) = self.generator_method(recv.heap_index(), "next", &[sent])? {

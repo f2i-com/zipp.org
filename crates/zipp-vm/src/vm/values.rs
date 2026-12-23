@@ -3153,7 +3153,16 @@ impl<'p> Vm<'p> {
     /// register window again for this resumption. While suspended, the
     /// liveness check in `args_mapped_get`/`_set` fails and the dense store
     /// (the escape snapshot) answers instead.
+    #[inline]
     pub(crate) fn relink_mapped_args(&mut self, state_idx: u32, frame_idx: usize, base: usize) {
+        if !self.gen_args_obj.is_empty() {
+            self.relink_mapped_args_of(state_idx, frame_idx, base);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn relink_mapped_args_of(&mut self, state_idx: u32, frame_idx: usize, base: usize) {
         let Some(&aidx) = self.gen_args_obj.get(&state_idx) else {
             return;
         };
