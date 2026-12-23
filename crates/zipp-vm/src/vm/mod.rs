@@ -2845,7 +2845,25 @@ unsafe fn fill_values(p: *mut Value, mut i: usize, end: usize, v: Value) {
             p.add(i).write(v);
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the caller's range; NEON is part of ARM64.
+    unsafe {
+        use std::arch::aarch64::{vdupq_n_u64, vst1q_u64};
+        let pair = vdupq_n_u64(v.bits());
+        while i + 4 <= end {
+            vst1q_u64(p.add(i).cast::<u64>(), pair);
+            vst1q_u64(p.add(i + 2).cast::<u64>(), pair);
+            i += 4;
+        }
+        if i + 2 <= end {
+            vst1q_u64(p.add(i).cast::<u64>(), pair);
+            i += 2;
+        }
+        if i < end {
+            p.add(i).write(v);
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     // SAFETY: the caller's range.
     unsafe {
         while i < end {

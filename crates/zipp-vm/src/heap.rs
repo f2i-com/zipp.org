@@ -12615,6 +12615,37 @@ pub(crate) fn regex_find_byte(byte: u8, hay: &[u8]) -> Option<usize> {
             return (hits != 0).then(|| head + hits.trailing_zeros() as usize);
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if (8..=256).contains(&hay.len()) {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is part of ARM64. Every load is inside the slice, and
+        // one that overlaps an earlier one only repeats bytes that missed.
+        unsafe {
+            let p = hay.as_ptr();
+            let mask = |m: uint8x16_t| vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(m))));
+            if hay.len() < 16 {
+                let tail = hay.len() - 8;
+                let pair = vcombine_u8(vld1_u8(p), vld1_u8(p.add(tail)));
+                let hits = mask(vceqq_u8(pair, vdupq_n_u8(byte)));
+                return (hits != 0).then(|| {
+                    let i = (hits.trailing_zeros() / 4) as usize;
+                    if i < 8 { i } else { i - 8 + tail }
+                });
+            }
+            let mut pos = 0;
+            loop {
+                let hits = mask(vceqq_u8(vld1q_u8(p.add(pos)), vdupq_n_u8(byte)));
+                if hits != 0 {
+                    return Some(pos + (hits.trailing_zeros() / 4) as usize);
+                }
+                pos += 16;
+                if pos >= hay.len() {
+                    return None;
+                }
+                pos = pos.min(hay.len() - 16);
+            }
+        }
+    }
     memchr::memchr(byte, hay)
 }
 
@@ -15254,6 +15285,21 @@ fn fill_nonyoung(gen: &[u8], marks: &mut Vec<bool>) {
                 let g = _mm_and_si128(_mm_loadu_si128(from.add(i).cast::<__m128i>()), state);
                 _mm_storeu_si128(to.add(i).cast::<__m128i>(), _mm_min_epu8(g, one));
                 i += 16;
+            }
+            marks.set_len(whole);
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", not(feature = "safe-sandbox")))]
+    {
+        use std::arch::aarch64::{vandq_u8, vdupq_n_u8, vld1q_u8, vminq_u8, vst1q_u8};
+        marks.reserve(gen.len());
+        let whole = gen.len() & !15;
+        // SAFETY: as above, with NEON, which is part of ARM64.
+        unsafe {
+            let to = marks.as_mut_ptr().cast::<u8>();
+            for i in (0..whole).step_by(16) {
+                let g = vandq_u8(vld1q_u8(gen.as_ptr().add(i)), vdupq_n_u8(GEN_STATE));
+                vst1q_u8(to.add(i), vminq_u8(g, vdupq_n_u8(1)));
             }
             marks.set_len(whole);
         }
