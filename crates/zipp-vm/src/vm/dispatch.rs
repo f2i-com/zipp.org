@@ -5730,6 +5730,10 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             S::PerformanceNow => {
                 Value::num(crate::vm::clock::now_mono_ms() - self.start_mono_ms)
             }
+            S::ObjectHasOwn => self.object_has_own(args)?,
+            S::ReflectGet => self.reflect_get(args)?,
+            S::ReflectSet => self.reflect_set(args)?,
+            S::ReflectHas => self.reflect_has(args)?,
             S::ObjectGetOwnPropertyDescriptor => {
                 self.require_object_coercible(a0)?; // ToObject(O)
                 let o = self.to_object(a0)?;

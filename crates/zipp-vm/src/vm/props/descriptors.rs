@@ -1638,11 +1638,11 @@ impl<'p> Vm<'p> {
     }
 
     /// SetIntegrityLevel's per-key walk for a Proxy `proxy`, after a successful
-    /// [[PreventExtensions]]: O.[[OwnPropertyKeys]](), then for each key whose
-    /// [[GetOwnProperty]] is not undefined, DefinePropertyOrThrow a PARTIAL
-    /// integrity descriptor — `{configurable:false}` for an accessor or under
-    /// `seal`, `{configurable:false, writable:false}` for a data property under
-    /// `freeze`. Drives the proxy ownKeys / getOwnPropertyDescriptor /
+    /// [[PreventExtensions]]: O.[[OwnPropertyKeys]](), then for each key
+    /// DefinePropertyOrThrow a PARTIAL integrity descriptor. `seal` defines
+    /// `{configurable:false}` without reading the property (7.3.15 step 5);
+    /// `freeze` reads it, skips an absent one, and adds `writable:false` for
+    /// a data property. Drives the proxy ownKeys / getOwnPropertyDescriptor /
     /// defineProperty traps (in spec key order) via the existing helpers.
     pub(crate) fn proxy_set_integrity(&mut self, proxy: Value, freeze: bool) -> Result<(), Thrown> {
         // The keys Vec holds un-rooted Values across the trap re-entries.
@@ -1653,6 +1653,10 @@ impl<'p> Vm<'p> {
         };
         for kv in keys {
             let key = self.key_of(kv);
+            if !freeze {
+                self.define_property_record(proxy, &key, &(None, None, None, None, None, Some(false)))?;
+                continue;
+            }
             let cur = self.proxy_gopd(proxy, &key)?;
             if let Some(desc) = cur {
                 if desc == Value::UNDEFINED {
@@ -1660,7 +1664,7 @@ impl<'p> Vm<'p> {
                 }
                 let is_accessor =
                     self.has_own_property(desc, "get") || self.has_own_property(desc, "set");
-                let wr = (freeze && !is_accessor).then_some(false);
+                let wr = (!is_accessor).then_some(false);
                 self.define_property_record(proxy, &key, &(None, None, None, wr, None, Some(false)))?;
             }
         }

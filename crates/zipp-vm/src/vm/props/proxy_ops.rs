@@ -53,6 +53,12 @@ fn trap_front_index(shape: u32, trap: u32) -> usize {
     (shape.wrapping_mul(13).wrapping_add(trap) as usize) & (TRAP_FRONT_SLOTS - 1)
 }
 
+/// Why a Proxy's target must keep an own property a trap reports as gone.
+pub(crate) enum TargetKeeps {
+    NonConfigurable,
+    NonExtensible,
+}
+
 impl<'p> Vm<'p> {
     /// Own ENUMERABLE keys / values / [k,v] entries of `obj` as an array (the
     /// shared core of `Object.keys`/`values`/`entries`).
@@ -61,6 +67,8 @@ impl<'p> Vm<'p> {
     /// reduced to `(is_data, value, writable, has_getter, has_setter)`. Returns
     /// `None` when the target has no own property OR the property is configurable
     /// (in which case no invariant applies and the trap result stands).
+    /// `keep` is the caller's value to compare, rooted while a Proxy target's
+    /// own trap runs.
     ///
     /// Inlined with its first answer: an ordinary target whose every own
     /// property is a configurable data property (`plain_target_desc`'s
@@ -72,11 +80,32 @@ impl<'p> Vm<'p> {
         &mut self,
         target: Value,
         key: &str,
+        keep: Value,
     ) -> Result<Option<(bool, Value, bool, bool, bool)>, Thrown> {
         if self.target_props_all_configurable(target) {
             return Ok(None);
         }
-        self.proxy_target_desc_full(target, key)
+        self.proxy_target_desc_full(target, key, keep)
+    }
+
+    /// `? target.[[GetOwnProperty]](P)` as a complete descriptor object, or
+    /// undefined, for the rules a trap's answer must keep. A target that is
+    /// itself a Proxy answers through its own trap, which is user code: the
+    /// caller's `target` (its Proxy may have been revoked meanwhile) and
+    /// `keep`, the value the rule compares, stay rooted across it.
+    pub(crate) fn target_own_descriptor(
+        &mut self,
+        target: Value,
+        key: &str,
+        keep: Value,
+    ) -> Result<Value, Thrown> {
+        if target.is_heap() && self.proxy_parts(target.heap_index()).is_some() {
+            let desc = self.with_host_roots(&[target, keep], |vm| {
+                vm.with_native_recursion_guard(|vm| vm.proxy_gopd(target, key))
+            })?;
+            return Ok(desc.unwrap_or(Value::UNDEFINED));
+        }
+        Ok(self.object_get_own_property_descriptor(target, key))
     }
 
     /// Whether `target` is an ordinary object whose own properties all live
@@ -97,17 +126,49 @@ impl<'p> Vm<'p> {
         matches!(self.heap.get(idx), HeapObj::Object(m) if !m.is_ctor && !m.may_deviate_attrs())
     }
 
+    /// The rule shared by a `deleteProperty` trap that reports success and a
+    /// `has` trap that reports absence (10.5.10 steps 10-14, 10.5.7 step 9):
+    /// `key` may be gone when `target` has no such own property, or a
+    /// configurable one while extensible (`None`). Otherwise what forbids it.
+    pub(crate) fn proxy_target_must_keep(
+        &mut self,
+        target: Value,
+        key: &str,
+    ) -> Result<Option<TargetKeeps>, Thrown> {
+        if self.target_props_all_configurable(target)
+            && matches!(self.heap.get(target.heap_index()), HeapObj::Object(m) if m.extensible)
+        {
+            return Ok(None);
+        }
+        // Rooted throughout: a trap may have revoked the Proxy that held it.
+        self.with_host_roots(&[target], |vm| {
+            let desc = vm.target_own_descriptor(target, key, Value::UNDEFINED)?;
+            if desc == Value::UNDEFINED {
+                return Ok(None);
+            }
+            let cfg = vm.get_prop(desc, "configurable")?;
+            Ok(if !vm.truthy(cfg) {
+                Some(TargetKeeps::NonConfigurable)
+            } else if !vm.is_extensible(target)? {
+                Some(TargetKeeps::NonExtensible)
+            } else {
+                None
+            })
+        })
+    }
+
     /// [`Self::proxy_target_desc`]'s every other case, out of line.
     #[inline(never)]
     fn proxy_target_desc_full(
         &mut self,
         target: Value,
         key: &str,
+        keep: Value,
     ) -> Result<Option<(bool, Value, bool, bool, bool)>, Thrown> {
         if let Some(reduced) = self.plain_target_desc(target, key) {
             return Ok(reduced);
         }
-        let desc = self.object_get_own_property_descriptor(target, key);
+        let desc = self.target_own_descriptor(target, key, keep)?;
         if desc == Value::UNDEFINED {
             return Ok(None);
         }
@@ -612,7 +673,10 @@ impl<'p> Vm<'p> {
                 // The key strings live only in `items` while a Proxy target's
                 // isExtensible / ownKeys traps run below; the caller receives
                 // them after the scope closes, with no safe point in between.
-                self.with_host_roots(&items, |vm| vm.proxy_own_keys_validate(target, &items))?;
+                self.with_host_roots(&items, |vm| {
+                    vm.push_host_root(target);
+                    vm.proxy_own_keys_validate(target, &items)
+                })?;
                 Ok(Some(items))
             }
             None => {
@@ -661,6 +725,8 @@ impl<'p> Vm<'p> {
         let extensible = self.with_native_recursion_guard(|vm| vm.is_extensible(target))?;
         let tkeys_v = self.with_native_recursion_guard(|vm| vm.object_own_keys(target))?;
         let tkeys = self.array_snapshot(tkeys_v.heap_index());
+        // A Proxy target's own traps run between the reads below.
+        self.push_host_root(tkeys_v);
         let (mut config, mut nonconfig): (Vec<String>, Vec<String>) =
             (Vec::new(), Vec::new());
         for tk in &tkeys {
@@ -672,14 +738,7 @@ impl<'p> Vm<'p> {
                 format!("s:{}", self.display(*tk))
             };
             let ks = self.key_of(*tk);
-            let desc = self.object_get_own_property_descriptor(target, &ks);
-            let cfg = if desc.is_undefined() {
-                true
-            } else {
-                let c = self.get_prop(desc, "configurable")?;
-                self.truthy(c)
-            };
-            if cfg {
+            if self.proxy_target_desc(target, &ks, Value::UNDEFINED)?.is_none() {
                 config.push(id);
             } else {
                 nonconfig.push(id);

@@ -94,6 +94,11 @@ fn run_child(env: &[(&str, &str)]) -> Output {
     cmd.output().expect("pool-sort child runs")
 }
 
+/// Whether the run proof ordered at least one pool of each kind.
+fn proves_both(stats: &SortStats) -> bool {
+    stats.obj_run > 0 && stats.arr_run > 0
+}
+
 fn assert_child(label: &str, out: &Output) -> (String, String) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -168,7 +173,15 @@ fn run_sort_matches_full_sort_and_proves_both_pool_routes() {
         settings.extend_from_slice(extra);
         run_child(&settings)
     };
-    let (run_stdout, run_stderr) = assert_child("run sort", &both_pools(&[]));
+    // A pool qualifies for the run proof only when the system allocator hands
+    // its blocks out in ascending addresses, which one process in twenty or
+    // so does not see for the arrays. The counters need one that does; what
+    // the program prints must be right in every one.
+    let mut runs = vec![assert_child("run sort", &both_pools(&[]))];
+    while runs.len() < 8 && !proves_both(&sort_stats(&runs[runs.len() - 1].1)) {
+        runs.push(assert_child("run sort", &both_pools(&[])));
+    }
+    let (run_stdout, run_stderr) = runs.pop().expect("at least one run");
     let (fallback_stdout, fallback_stderr) = assert_child(
         "full-sort fallback",
         &both_pools(&[("ZIPP_NO_OBJ_POOL_RUN_SORT", "1")]),
@@ -179,13 +192,16 @@ fn run_sort_matches_full_sort_and_proves_both_pool_routes() {
     );
 
     let expected = js_output(&run_stdout);
+    for (stdout, _) in &runs {
+        assert_eq!(js_output(stdout), expected);
+    }
     assert_eq!(js_output(&nursery_stdout), expected);
     assert_eq!(js_output(&fallback_stdout), expected);
     assert_eq!(js_output(&unsorted_stdout), expected);
 
     let enabled = sort_stats(&run_stderr);
     assert!(
-        enabled.obj_run > 0 && enabled.arr_run > 0,
+        proves_both(&enabled),
         "the survival-shaped workload did not exercise both run proofs: {enabled:?}"
     );
 

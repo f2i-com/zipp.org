@@ -3841,6 +3841,15 @@ pub enum StaticFn {
     ObjectDefineProperties,
     /// `performance.now()` — fractional ms since the VM started.
     PerformanceNow,
+    /// `Object.hasOwn(obj, key)`.
+    ObjectHasOwn,
+    /// `Reflect.get(target, key[, receiver])`, as a Proxy's `get` trap
+    /// forwards with.
+    ReflectGet,
+    /// `Reflect.set(target, key, value[, receiver])` — whether it was stored.
+    ReflectSet,
+    /// `Reflect.has(target, key)`.
+    ReflectHas,
 }
 
 impl StaticFn {
@@ -3869,6 +3878,10 @@ impl StaticFn {
             ("Object", "create") => StaticFn::ObjectCreate,
             ("Object", "defineProperties") => StaticFn::ObjectDefineProperties,
             ("performance", "now") => StaticFn::PerformanceNow,
+            ("Object", "hasOwn") => StaticFn::ObjectHasOwn,
+            ("Reflect", "get") => StaticFn::ReflectGet,
+            ("Reflect", "set") => StaticFn::ReflectSet,
+            ("Reflect", "has") => StaticFn::ReflectHas,
             _ => return None,
         })
     }

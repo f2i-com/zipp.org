@@ -1,0 +1,420 @@
+obj get = 1 | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+obj getMissing = undefined | o.get:zz i.get:zz i.getOwnPropertyDescriptor:zz
+obj set = 5 | o.set:a i.set:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible i.getOwnPropertyDescriptor:a o.get:a i.get:a i.getOwnPropertyDescriptor:a
+obj setStrict = ok | o.set:a i.set:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible i.getOwnPropertyDescriptor:a
+obj add = ok | o.set:nw i.set:nw o.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw o.defineProperty:nw i.defineProperty:nw i.getOwnPropertyDescriptor:nw i.isExtensible i.getOwnPropertyDescriptor:nw
+obj has = true | o.has:a i.has:a
+obj hasMissing = false | o.has:zz i.has:zz i.getOwnPropertyDescriptor:zz
+obj del = true | o.deleteProperty:a i.deleteProperty:a i.getOwnPropertyDescriptor:a
+obj delMissing = true | o.deleteProperty:zz i.deleteProperty:zz i.getOwnPropertyDescriptor:zz
+obj keys = ["a","g"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.isExtensible
+obj names = ["a","g"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g
+obj own = 2 | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g
+obj entries = [["a",1],["g",2]] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.get:a i.get:a i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.isExtensible o.get:g i.get:g i.getOwnPropertyDescriptor:g
+obj spread = {"a":1,"g":2} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.get:a i.get:a i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.isExtensible o.get:g i.get:g i.getOwnPropertyDescriptor:g
+obj rest = {"g":2} | o.get:a i.get:a i.getOwnPropertyDescriptor:a o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g o.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.isExtensible o.get:g i.get:g i.getOwnPropertyDescriptor:g
+obj assign = {"a":1,"g":2} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.get:a i.get:a i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.isExtensible o.get:g i.get:g i.getOwnPropertyDescriptor:g
+obj assignTo = ok | o.set:a i.set:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible i.getOwnPropertyDescriptor:a o.set:q i.set:q o.getOwnPropertyDescriptor:q i.getOwnPropertyDescriptor:q i.getOwnPropertyDescriptor:q o.defineProperty:q i.defineProperty:q i.getOwnPropertyDescriptor:q i.isExtensible i.getOwnPropertyDescriptor:q
+obj gopd = {"value":1,"writable":true,"enumerable":true,"configurable":true} | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+obj gopds = ["a","g"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.isExtensible
+obj define = ok | o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible
+obj defineNew = ok | o.defineProperty:n i.defineProperty:n i.getOwnPropertyDescriptor:n i.isExtensible
+obj proto = false | o.getPrototypeOf i.getPrototypeOf i.isExtensible
+obj inst = true | o.getPrototypeOf i.getPrototypeOf i.isExtensible
+obj setProto = ok | o.setPrototypeOf i.setPrototypeOf i.isExtensible
+obj ext = true | o.isExtensible i.isExtensible i.isExtensible
+obj prevent = ok | o.preventExtensions i.preventExtensions i.isExtensible
+obj freeze = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible o.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.isExtensible o.defineProperty:g i.defineProperty:g i.getOwnPropertyDescriptor:g i.isExtensible
+obj seal = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible o.defineProperty:g i.defineProperty:g i.getOwnPropertyDescriptor:g i.isExtensible
+obj isFrozen = false | o.isExtensible i.isExtensible i.isExtensible
+obj isSealed = false | o.isExtensible i.isExtensible i.isExtensible
+obj hasOwn = true | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+obj hop = true | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+obj pie = true | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+obj json = {"a":1,"g":2} | o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.isExtensible o.get:a i.get:a i.getOwnPropertyDescriptor:a o.get:g i.get:g i.getOwnPropertyDescriptor:g
+obj str = [object Object] | o.get:@Symbol.toStringTag i.get:@Symbol.toStringTag i.getOwnPropertyDescriptor:@Symbol.toStringTag
+obj call = TypeError | 
+obj construct = TypeError | 
+obj typeof_ = object | 
+obj isArray = false | 
+obj child = 1 | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+obj childSet = ["a"] | o.set:a i.set:a i.getOwnPropertyDescriptor:a
+obj childHas = true | o.has:a i.has:a
+obj rget = 1 | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+obj rset = true{"a":3} | o.set:a i.set:a i.getOwnPropertyDescriptor:a
+obj sort = TypeError | o.get:sort i.get:sort i.getOwnPropertyDescriptor:sort
+obj push = TypeError | o.get:push i.get:push i.getOwnPropertyDescriptor:push
+obj slice = TypeError | o.get:slice i.get:slice i.getOwnPropertyDescriptor:slice
+obj concat = [0,{"a":1,"g":2}] | o.get:@Symbol.isConcatSpreadable i.get:@Symbol.isConcatSpreadable i.getOwnPropertyDescriptor:@Symbol.isConcatSpreadable o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:g o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.getOwnPropertyDescriptor:g i.isExtensible o.get:a i.get:a i.getOwnPropertyDescriptor:a o.get:g i.get:g i.getOwnPropertyDescriptor:g
+obj from = [] | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator o.get:length i.get:length i.getOwnPropertyDescriptor:length
+obj spreadArr = TypeError | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator
+obj len = 1 | o.set:length i.set:length o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length o.defineProperty:length i.defineProperty:length i.getOwnPropertyDescriptor:length i.isExtensible i.getOwnPropertyDescriptor:length o.get:length i.get:length i.getOwnPropertyDescriptor:length
+obj map = TypeError | o.get:map i.get:map i.getOwnPropertyDescriptor:map
+obj indexOf = TypeError | o.get:indexOf i.get:indexOf i.getOwnPropertyDescriptor:indexOf
+obj includes = TypeError | o.get:includes i.get:includes i.getOwnPropertyDescriptor:includes
+obj join = TypeError | o.get:join i.get:join i.getOwnPropertyDescriptor:join
+obj reverse = TypeError | o.get:reverse i.get:reverse i.getOwnPropertyDescriptor:reverse
+obj splice = TypeError | o.get:splice i.get:splice i.getOwnPropertyDescriptor:splice
+obj at = TypeError | o.get:at i.get:at i.getOwnPropertyDescriptor:at
+nonconf get = 1 | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+nonconf getMissing = undefined | o.get:zz i.get:zz i.getOwnPropertyDescriptor:zz
+nonconf set = 1 | o.set:a i.set:a o.get:a i.get:a i.getOwnPropertyDescriptor:a
+nonconf setStrict = TypeError | o.set:a i.set:a
+nonconf add = ok | o.set:nw i.set:nw o.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw o.defineProperty:nw i.defineProperty:nw i.getOwnPropertyDescriptor:nw i.isExtensible i.getOwnPropertyDescriptor:nw
+nonconf has = true | o.has:a i.has:a
+nonconf hasMissing = false | o.has:zz i.has:zz i.getOwnPropertyDescriptor:zz
+nonconf del = false | o.deleteProperty:a i.deleteProperty:a
+nonconf delMissing = true | o.deleteProperty:zz i.deleteProperty:zz i.getOwnPropertyDescriptor:zz
+nonconf keys = [] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf names = ["a"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a
+nonconf own = 1 | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a
+nonconf entries = [] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf spread = {} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf rest = {} | o.get:a i.get:a i.getOwnPropertyDescriptor:a o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a
+nonconf assign = {} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf assignTo = TypeError | o.set:a i.set:a
+nonconf gopd = {"value":1,"writable":false,"enumerable":false,"configurable":false} | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf gopds = ["a"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf define = ok | o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf defineNew = ok | o.defineProperty:n i.defineProperty:n i.getOwnPropertyDescriptor:n i.isExtensible
+nonconf proto = false | o.getPrototypeOf i.getPrototypeOf i.isExtensible
+nonconf inst = true | o.getPrototypeOf i.getPrototypeOf i.isExtensible
+nonconf setProto = ok | o.setPrototypeOf i.setPrototypeOf i.isExtensible
+nonconf ext = true | o.isExtensible i.isExtensible i.isExtensible
+nonconf prevent = ok | o.preventExtensions i.preventExtensions i.isExtensible
+nonconf freeze = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf seal = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf isFrozen = false | o.isExtensible i.isExtensible i.isExtensible
+nonconf isSealed = false | o.isExtensible i.isExtensible i.isExtensible
+nonconf hasOwn = true | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf hop = true | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf pie = false | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf json = {} | o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf str = [object Object] | o.get:@Symbol.toStringTag i.get:@Symbol.toStringTag i.getOwnPropertyDescriptor:@Symbol.toStringTag
+nonconf call = TypeError | 
+nonconf construct = TypeError | 
+nonconf typeof_ = object | 
+nonconf isArray = false | 
+nonconf child = 1 | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+nonconf childSet = [] | o.set:a i.set:a
+nonconf childHas = true | o.has:a i.has:a
+nonconf rget = 1 | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+nonconf rset = false{} | o.set:a i.set:a
+nonconf sort = TypeError | o.get:sort i.get:sort i.getOwnPropertyDescriptor:sort
+nonconf push = TypeError | o.get:push i.get:push i.getOwnPropertyDescriptor:push
+nonconf slice = TypeError | o.get:slice i.get:slice i.getOwnPropertyDescriptor:slice
+nonconf concat = [0,{}] | o.get:@Symbol.isConcatSpreadable i.get:@Symbol.isConcatSpreadable i.getOwnPropertyDescriptor:@Symbol.isConcatSpreadable o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+nonconf from = [] | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator o.get:length i.get:length i.getOwnPropertyDescriptor:length
+nonconf spreadArr = TypeError | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator
+nonconf len = 1 | o.set:length i.set:length o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length o.defineProperty:length i.defineProperty:length i.getOwnPropertyDescriptor:length i.isExtensible i.getOwnPropertyDescriptor:length o.get:length i.get:length i.getOwnPropertyDescriptor:length
+nonconf map = TypeError | o.get:map i.get:map i.getOwnPropertyDescriptor:map
+nonconf indexOf = TypeError | o.get:indexOf i.get:indexOf i.getOwnPropertyDescriptor:indexOf
+nonconf includes = TypeError | o.get:includes i.get:includes i.getOwnPropertyDescriptor:includes
+nonconf join = TypeError | o.get:join i.get:join i.getOwnPropertyDescriptor:join
+nonconf reverse = TypeError | o.get:reverse i.get:reverse i.getOwnPropertyDescriptor:reverse
+nonconf splice = TypeError | o.get:splice i.get:splice i.getOwnPropertyDescriptor:splice
+nonconf at = TypeError | o.get:at i.get:at i.getOwnPropertyDescriptor:at
+frozen get = 1 | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+frozen getMissing = undefined | o.get:zz i.get:zz i.getOwnPropertyDescriptor:zz
+frozen set = 1 | o.set:a i.set:a o.get:a i.get:a i.getOwnPropertyDescriptor:a
+frozen setStrict = TypeError | o.set:a i.set:a
+frozen add = ok | o.set:nw i.set:nw o.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw o.defineProperty:nw i.defineProperty:nw
+frozen has = true | o.has:a i.has:a
+frozen hasMissing = false | o.has:zz i.has:zz i.getOwnPropertyDescriptor:zz
+frozen del = false | o.deleteProperty:a i.deleteProperty:a
+frozen delMissing = true | o.deleteProperty:zz i.deleteProperty:zz i.getOwnPropertyDescriptor:zz
+frozen keys = ["a"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+frozen names = ["a"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a
+frozen own = 1 | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a
+frozen entries = [["a",1]] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.get:a i.get:a i.getOwnPropertyDescriptor:a
+frozen spread = {"a":1} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.get:a i.get:a i.getOwnPropertyDescriptor:a
+frozen rest = {} | o.get:a i.get:a i.getOwnPropertyDescriptor:a o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a
+frozen assign = {"a":1} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.get:a i.get:a i.getOwnPropertyDescriptor:a
+frozen assignTo = TypeError | o.set:a i.set:a
+frozen gopd = {"value":1,"writable":false,"enumerable":true,"configurable":false} | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+frozen gopds = ["a"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+frozen define = ok | o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible
+frozen defineNew = TypeError | o.defineProperty:n i.defineProperty:n
+frozen proto = false | o.getPrototypeOf i.getPrototypeOf i.isExtensible i.getPrototypeOf
+frozen inst = true | o.getPrototypeOf i.getPrototypeOf i.isExtensible i.getPrototypeOf
+frozen setProto = TypeError | o.setPrototypeOf i.setPrototypeOf
+frozen ext = false | o.isExtensible i.isExtensible i.isExtensible
+frozen prevent = ok | o.preventExtensions i.preventExtensions i.isExtensible
+frozen freeze = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible
+frozen seal = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible
+frozen isFrozen = true | o.isExtensible i.isExtensible i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+frozen isSealed = true | o.isExtensible i.isExtensible i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+frozen hasOwn = true | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+frozen hop = true | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+frozen pie = true | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+frozen json = {"a":1} | o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.get:a i.get:a i.getOwnPropertyDescriptor:a
+frozen str = [object Object] | o.get:@Symbol.toStringTag i.get:@Symbol.toStringTag i.getOwnPropertyDescriptor:@Symbol.toStringTag
+frozen call = TypeError | 
+frozen construct = TypeError | 
+frozen typeof_ = object | 
+frozen isArray = false | 
+frozen child = 1 | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+frozen childSet = [] | o.set:a i.set:a
+frozen childHas = true | o.has:a i.has:a
+frozen rget = 1 | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+frozen rset = false{} | o.set:a i.set:a
+frozen sort = TypeError | o.get:sort i.get:sort i.getOwnPropertyDescriptor:sort
+frozen push = TypeError | o.get:push i.get:push i.getOwnPropertyDescriptor:push
+frozen slice = TypeError | o.get:slice i.get:slice i.getOwnPropertyDescriptor:slice
+frozen concat = [0,{"a":1}] | o.get:@Symbol.isConcatSpreadable i.get:@Symbol.isConcatSpreadable i.getOwnPropertyDescriptor:@Symbol.isConcatSpreadable o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.get:a i.get:a i.getOwnPropertyDescriptor:a
+frozen from = [] | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator o.get:length i.get:length i.getOwnPropertyDescriptor:length
+frozen spreadArr = TypeError | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator
+frozen len = undefined | o.set:length i.set:length o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length o.defineProperty:length i.defineProperty:length o.get:length i.get:length i.getOwnPropertyDescriptor:length
+frozen map = TypeError | o.get:map i.get:map i.getOwnPropertyDescriptor:map
+frozen indexOf = TypeError | o.get:indexOf i.get:indexOf i.getOwnPropertyDescriptor:indexOf
+frozen includes = TypeError | o.get:includes i.get:includes i.getOwnPropertyDescriptor:includes
+frozen join = TypeError | o.get:join i.get:join i.getOwnPropertyDescriptor:join
+frozen reverse = TypeError | o.get:reverse i.get:reverse i.getOwnPropertyDescriptor:reverse
+frozen splice = TypeError | o.get:splice i.get:splice i.getOwnPropertyDescriptor:splice
+frozen at = TypeError | o.get:at i.get:at i.getOwnPropertyDescriptor:at
+arr get = undefined | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+arr getMissing = undefined | o.get:zz i.get:zz i.getOwnPropertyDescriptor:zz
+arr set = 5 | o.set:a i.set:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible i.getOwnPropertyDescriptor:a o.get:a i.get:a i.getOwnPropertyDescriptor:a
+arr setStrict = ok | o.set:a i.set:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible i.getOwnPropertyDescriptor:a
+arr add = ok | o.set:nw i.set:nw o.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw o.defineProperty:nw i.defineProperty:nw i.getOwnPropertyDescriptor:nw i.isExtensible i.getOwnPropertyDescriptor:nw
+arr has = false | o.has:a i.has:a i.getOwnPropertyDescriptor:a
+arr hasMissing = false | o.has:zz i.has:zz i.getOwnPropertyDescriptor:zz
+arr del = true | o.deleteProperty:a i.deleteProperty:a i.getOwnPropertyDescriptor:a
+arr delMissing = true | o.deleteProperty:zz i.deleteProperty:zz i.getOwnPropertyDescriptor:zz
+arr keys = ["0","1","2"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:length o.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.isExtensible o.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.isExtensible o.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.isExtensible o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible
+arr names = ["0","1","2","length"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:length
+arr own = 4 | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:length
+arr entries = [["0",3],["1",1],["2",2]] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:length o.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.isExtensible o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.isExtensible o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.isExtensible o.get:2 i.get:2 i.getOwnPropertyDescriptor:2 o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible
+arr spread = {"0":3,"1":1,"2":2} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:length o.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.isExtensible o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.isExtensible o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.isExtensible o.get:2 i.get:2 i.getOwnPropertyDescriptor:2 o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible
+arr rest = {"0":3,"1":1,"2":2} | o.get:a i.get:a i.getOwnPropertyDescriptor:a o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:length o.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.isExtensible o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.isExtensible o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.isExtensible o.get:2 i.get:2 i.getOwnPropertyDescriptor:2 o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible
+arr assign = {"0":3,"1":1,"2":2} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:length o.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.isExtensible o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.isExtensible o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.isExtensible o.get:2 i.get:2 i.getOwnPropertyDescriptor:2 o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible
+arr assignTo = ok | o.set:a i.set:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible i.getOwnPropertyDescriptor:a o.set:q i.set:q o.getOwnPropertyDescriptor:q i.getOwnPropertyDescriptor:q i.getOwnPropertyDescriptor:q o.defineProperty:q i.defineProperty:q i.getOwnPropertyDescriptor:q i.isExtensible i.getOwnPropertyDescriptor:q
+arr gopd = undefined | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a
+arr gopds = ["0","1","2","length"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:length o.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.isExtensible o.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.isExtensible o.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.isExtensible o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible
+arr define = ok | o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible
+arr defineNew = ok | o.defineProperty:n i.defineProperty:n i.getOwnPropertyDescriptor:n i.isExtensible
+arr proto = false | o.getPrototypeOf i.getPrototypeOf i.isExtensible
+arr inst = true | o.getPrototypeOf i.getPrototypeOf i.isExtensible
+arr setProto = ok | o.setPrototypeOf i.setPrototypeOf i.isExtensible
+arr ext = true | o.isExtensible i.isExtensible i.isExtensible
+arr prevent = ok | o.preventExtensions i.preventExtensions i.isExtensible
+arr freeze = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:length o.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.isExtensible o.defineProperty:0 i.defineProperty:0 i.getOwnPropertyDescriptor:0 i.isExtensible o.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.isExtensible o.defineProperty:1 i.defineProperty:1 i.getOwnPropertyDescriptor:1 i.isExtensible o.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.isExtensible o.defineProperty:2 i.defineProperty:2 i.getOwnPropertyDescriptor:2 i.isExtensible o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible o.defineProperty:length i.defineProperty:length i.getOwnPropertyDescriptor:length i.isExtensible
+arr seal = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:length o.defineProperty:0 i.defineProperty:0 i.getOwnPropertyDescriptor:0 i.isExtensible o.defineProperty:1 i.defineProperty:1 i.getOwnPropertyDescriptor:1 i.isExtensible o.defineProperty:2 i.defineProperty:2 i.getOwnPropertyDescriptor:2 i.isExtensible o.defineProperty:length i.defineProperty:length i.getOwnPropertyDescriptor:length i.isExtensible
+arr isFrozen = false | o.isExtensible i.isExtensible i.isExtensible
+arr isSealed = false | o.isExtensible i.isExtensible i.isExtensible
+arr hasOwn = false | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a
+arr hop = false | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a
+arr pie = false | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a
+arr json = [3,1,2] | o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2
+arr str = [object Array] | o.get:@Symbol.toStringTag i.get:@Symbol.toStringTag i.getOwnPropertyDescriptor:@Symbol.toStringTag
+arr call = TypeError | 
+arr construct = TypeError | 
+arr typeof_ = object | 
+arr isArray = true | 
+arr child = undefined | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+arr childSet = ["a"] | o.set:a i.set:a i.getOwnPropertyDescriptor:a
+arr childHas = false | o.has:a i.has:a i.getOwnPropertyDescriptor:a
+arr rget = undefined | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+arr rset = true{"a":3} | o.set:a i.set:a i.getOwnPropertyDescriptor:a
+arr sort = [1,2,3] | o.get:sort i.get:sort i.getOwnPropertyDescriptor:sort o.get:length i.get:length i.getOwnPropertyDescriptor:length o.has:0 i.has:0 o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.has:1 i.has:1 o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.has:2 i.has:2 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2 o.set:0 i.set:0 o.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.isExtensible o.defineProperty:0 i.defineProperty:0 i.getOwnPropertyDescriptor:0 i.isExtensible i.getOwnPropertyDescriptor:0 o.set:1 i.set:1 o.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.isExtensible o.defineProperty:1 i.defineProperty:1 i.getOwnPropertyDescriptor:1 i.isExtensible i.getOwnPropertyDescriptor:1 o.set:2 i.set:2 o.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.isExtensible o.defineProperty:2 i.defineProperty:2 i.getOwnPropertyDescriptor:2 i.isExtensible i.getOwnPropertyDescriptor:2 o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2
+arr push = 4 | o.get:push i.get:push i.getOwnPropertyDescriptor:push o.get:length i.get:length i.getOwnPropertyDescriptor:length o.set:3 i.set:3 o.getOwnPropertyDescriptor:3 i.getOwnPropertyDescriptor:3 i.getOwnPropertyDescriptor:3 o.defineProperty:3 i.defineProperty:3 i.getOwnPropertyDescriptor:3 i.isExtensible i.getOwnPropertyDescriptor:3 o.set:length i.set:length o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible o.defineProperty:length i.defineProperty:length i.getOwnPropertyDescriptor:length i.isExtensible i.getOwnPropertyDescriptor:length
+arr slice = [1,2] | o.get:slice i.get:slice i.getOwnPropertyDescriptor:slice o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:constructor i.get:constructor i.getOwnPropertyDescriptor:constructor o.has:1 i.has:1 o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.has:2 i.has:2 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2
+arr concat = [0,3,1,2] | o.get:@Symbol.isConcatSpreadable i.get:@Symbol.isConcatSpreadable i.getOwnPropertyDescriptor:@Symbol.isConcatSpreadable o.get:length i.get:length i.getOwnPropertyDescriptor:length o.has:0 i.has:0 o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.has:1 i.has:1 o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.has:2 i.has:2 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2
+arr from = [3,1,2] | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:2 i.get:2 i.getOwnPropertyDescriptor:2 o.get:length i.get:length i.getOwnPropertyDescriptor:length
+arr spreadArr = [3,1,2] | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:2 i.get:2 i.getOwnPropertyDescriptor:2 o.get:length i.get:length i.getOwnPropertyDescriptor:length
+arr len = 1 | o.set:length i.set:length o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible o.defineProperty:length i.defineProperty:length i.getOwnPropertyDescriptor:length i.isExtensible i.getOwnPropertyDescriptor:length o.get:length i.get:length i.getOwnPropertyDescriptor:length
+arr map = [6,2,4] | o.get:map i.get:map i.getOwnPropertyDescriptor:map o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:constructor i.get:constructor i.getOwnPropertyDescriptor:constructor o.has:0 i.has:0 o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.has:1 i.has:1 o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.has:2 i.has:2 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2
+arr indexOf = 2 | o.get:indexOf i.get:indexOf i.getOwnPropertyDescriptor:indexOf o.get:length i.get:length i.getOwnPropertyDescriptor:length o.has:0 i.has:0 o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.has:1 i.has:1 o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.has:2 i.has:2 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2
+arr includes = true | o.get:includes i.get:includes i.getOwnPropertyDescriptor:includes o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2
+arr join = 3-1-2 | o.get:join i.get:join i.getOwnPropertyDescriptor:join o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2
+arr reverse = [2,1,3] | o.get:reverse i.get:reverse i.getOwnPropertyDescriptor:reverse o.get:length i.get:length i.getOwnPropertyDescriptor:length o.has:0 i.has:0 o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.has:2 i.has:2 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2 o.set:0 i.set:0 o.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.getOwnPropertyDescriptor:0 i.isExtensible o.defineProperty:0 i.defineProperty:0 i.getOwnPropertyDescriptor:0 i.isExtensible i.getOwnPropertyDescriptor:0 o.set:2 i.set:2 o.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.getOwnPropertyDescriptor:2 i.isExtensible o.defineProperty:2 i.defineProperty:2 i.getOwnPropertyDescriptor:2 i.isExtensible i.getOwnPropertyDescriptor:2 o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:0 i.get:0 i.getOwnPropertyDescriptor:0 o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2
+arr splice = [1] | o.get:splice i.get:splice i.getOwnPropertyDescriptor:splice o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:constructor i.get:constructor i.getOwnPropertyDescriptor:constructor o.has:1 i.has:1 o.get:1 i.get:1 i.getOwnPropertyDescriptor:1 o.has:2 i.has:2 o.get:2 i.get:2 i.getOwnPropertyDescriptor:2 o.set:1 i.set:1 o.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.getOwnPropertyDescriptor:1 i.isExtensible o.defineProperty:1 i.defineProperty:1 i.getOwnPropertyDescriptor:1 i.isExtensible i.getOwnPropertyDescriptor:1 o.deleteProperty:2 i.deleteProperty:2 i.getOwnPropertyDescriptor:2 o.set:length i.set:length o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible o.defineProperty:length i.defineProperty:length i.getOwnPropertyDescriptor:length i.isExtensible i.getOwnPropertyDescriptor:length
+arr at = 2 | o.get:at i.get:at i.getOwnPropertyDescriptor:at o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:2 i.get:2 i.getOwnPropertyDescriptor:2
+fn get = undefined | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+fn getMissing = undefined | o.get:zz i.get:zz i.getOwnPropertyDescriptor:zz
+fn set = 5 | o.set:a i.set:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible i.getOwnPropertyDescriptor:a o.get:a i.get:a i.getOwnPropertyDescriptor:a
+fn setStrict = ok | o.set:a i.set:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible i.getOwnPropertyDescriptor:a
+fn add = ok | o.set:nw i.set:nw o.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw o.defineProperty:nw i.defineProperty:nw i.getOwnPropertyDescriptor:nw i.isExtensible i.getOwnPropertyDescriptor:nw
+fn has = false | o.has:a i.has:a i.getOwnPropertyDescriptor:a
+fn hasMissing = false | o.has:zz i.has:zz i.getOwnPropertyDescriptor:zz
+fn del = true | o.deleteProperty:a i.deleteProperty:a i.getOwnPropertyDescriptor:a
+fn delMissing = true | o.deleteProperty:zz i.deleteProperty:zz i.getOwnPropertyDescriptor:zz
+fn keys = [] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:prototype o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible o.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.isExtensible o.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.isExtensible o.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.isExtensible o.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.isExtensible
+fn names = ["length","name","arguments","caller","prototype"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:prototype
+fn own = 5 | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:prototype
+fn entries = [] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:prototype o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible o.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.isExtensible o.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.isExtensible o.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.isExtensible o.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.isExtensible
+fn spread = {} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:prototype o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible o.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.isExtensible o.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.isExtensible o.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.isExtensible o.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.isExtensible
+fn rest = {} | o.get:a i.get:a i.getOwnPropertyDescriptor:a o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:prototype o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible o.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.isExtensible o.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.isExtensible o.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.isExtensible o.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.isExtensible
+fn assign = {} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:prototype o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible o.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.isExtensible o.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.isExtensible o.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.isExtensible o.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.isExtensible
+fn assignTo = ok | o.set:a i.set:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible i.getOwnPropertyDescriptor:a o.set:q i.set:q o.getOwnPropertyDescriptor:q i.getOwnPropertyDescriptor:q i.getOwnPropertyDescriptor:q o.defineProperty:q i.defineProperty:q i.getOwnPropertyDescriptor:q i.isExtensible i.getOwnPropertyDescriptor:q
+fn gopd = undefined | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a
+fn gopds = ["length","name","arguments","caller","prototype"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:prototype o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible o.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.isExtensible o.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.isExtensible o.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.isExtensible o.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.isExtensible
+fn define = ok | o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible
+fn defineNew = ok | o.defineProperty:n i.defineProperty:n i.getOwnPropertyDescriptor:n i.isExtensible
+fn proto = false | o.getPrototypeOf i.getPrototypeOf i.isExtensible
+fn inst = true | o.getPrototypeOf i.getPrototypeOf i.isExtensible
+fn setProto = ok | o.setPrototypeOf i.setPrototypeOf i.isExtensible
+fn ext = true | o.isExtensible i.isExtensible i.isExtensible
+fn prevent = ok | o.preventExtensions i.preventExtensions i.isExtensible
+fn freeze = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:prototype o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.isExtensible o.defineProperty:length i.defineProperty:length i.getOwnPropertyDescriptor:length i.isExtensible o.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:name i.isExtensible o.defineProperty:name i.defineProperty:name i.getOwnPropertyDescriptor:name i.isExtensible o.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:arguments i.isExtensible o.defineProperty:arguments i.defineProperty:arguments i.getOwnPropertyDescriptor:arguments i.isExtensible o.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:caller i.isExtensible o.defineProperty:caller i.defineProperty:caller i.getOwnPropertyDescriptor:caller i.isExtensible o.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.getOwnPropertyDescriptor:prototype i.isExtensible o.defineProperty:prototype i.defineProperty:prototype i.getOwnPropertyDescriptor:prototype i.isExtensible
+fn seal = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:name i.getOwnPropertyDescriptor:arguments i.getOwnPropertyDescriptor:caller i.getOwnPropertyDescriptor:prototype o.defineProperty:length i.defineProperty:length i.getOwnPropertyDescriptor:length i.isExtensible o.defineProperty:name i.defineProperty:name i.getOwnPropertyDescriptor:name i.isExtensible o.defineProperty:arguments i.defineProperty:arguments i.getOwnPropertyDescriptor:arguments i.isExtensible o.defineProperty:caller i.defineProperty:caller i.getOwnPropertyDescriptor:caller i.isExtensible o.defineProperty:prototype i.defineProperty:prototype i.getOwnPropertyDescriptor:prototype i.isExtensible
+fn isFrozen = false | o.isExtensible i.isExtensible i.isExtensible
+fn isSealed = false | o.isExtensible i.isExtensible i.isExtensible
+fn hasOwn = false | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a
+fn hop = false | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a
+fn pie = false | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a
+fn json = undefined | o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON
+fn str = [object Function] | o.get:@Symbol.toStringTag i.get:@Symbol.toStringTag i.getOwnPropertyDescriptor:@Symbol.toStringTag
+fn call = 4 | o.apply i.apply
+fn construct = object | o.construct i.construct o.get:prototype i.get:prototype i.getOwnPropertyDescriptor:prototype
+fn typeof_ = function | 
+fn isArray = false | 
+fn child = undefined | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+fn childSet = ["a"] | o.set:a i.set:a i.getOwnPropertyDescriptor:a
+fn childHas = false | o.has:a i.has:a i.getOwnPropertyDescriptor:a
+fn rget = undefined | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+fn rset = true{"a":3} | o.set:a i.set:a i.getOwnPropertyDescriptor:a
+fn sort = TypeError | o.get:sort i.get:sort i.getOwnPropertyDescriptor:sort
+fn push = TypeError | o.get:push i.get:push i.getOwnPropertyDescriptor:push
+fn slice = TypeError | o.get:slice i.get:slice i.getOwnPropertyDescriptor:slice
+fn concat = [0,null] | o.get:@Symbol.isConcatSpreadable i.get:@Symbol.isConcatSpreadable i.getOwnPropertyDescriptor:@Symbol.isConcatSpreadable o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON
+fn from = [null] | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator o.get:length i.get:length i.getOwnPropertyDescriptor:length o.get:0 i.get:0 i.getOwnPropertyDescriptor:0
+fn spreadArr = TypeError | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator
+fn len = 1 | o.set:length i.set:length o.get:length i.get:length i.getOwnPropertyDescriptor:length
+fn map = TypeError | o.get:map i.get:map i.getOwnPropertyDescriptor:map
+fn indexOf = TypeError | o.get:indexOf i.get:indexOf i.getOwnPropertyDescriptor:indexOf
+fn includes = TypeError | o.get:includes i.get:includes i.getOwnPropertyDescriptor:includes
+fn join = TypeError | o.get:join i.get:join i.getOwnPropertyDescriptor:join
+fn reverse = TypeError | o.get:reverse i.get:reverse i.getOwnPropertyDescriptor:reverse
+fn splice = TypeError | o.get:splice i.get:splice i.getOwnPropertyDescriptor:splice
+fn at = TypeError | o.get:at i.get:at i.getOwnPropertyDescriptor:at
+acc get = undefined | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+acc getMissing = undefined | o.get:zz i.get:zz i.getOwnPropertyDescriptor:zz
+acc set = undefined | o.set:a i.set:a o.get:a i.get:a i.getOwnPropertyDescriptor:a
+acc setStrict = TypeError | o.set:a i.set:a
+acc add = ok | o.set:nw i.set:nw o.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw i.getOwnPropertyDescriptor:nw o.defineProperty:nw i.defineProperty:nw i.getOwnPropertyDescriptor:nw i.isExtensible i.getOwnPropertyDescriptor:nw
+acc has = true | o.has:a i.has:a
+acc hasMissing = false | o.has:zz i.has:zz i.getOwnPropertyDescriptor:zz
+acc del = false | o.deleteProperty:a i.deleteProperty:a
+acc delMissing = true | o.deleteProperty:zz i.deleteProperty:zz i.getOwnPropertyDescriptor:zz
+acc keys = [] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc names = ["a"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a
+acc own = 1 | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a
+acc entries = [] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc spread = {} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc rest = {} | o.get:a i.get:a i.getOwnPropertyDescriptor:a o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a
+acc assign = {} | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc assignTo = TypeError | o.set:a i.set:a
+acc gopd = {"enumerable":false,"configurable":false} | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc gopds = ["a"] | o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc define = TypeError | o.defineProperty:a i.defineProperty:a
+acc defineNew = ok | o.defineProperty:n i.defineProperty:n i.getOwnPropertyDescriptor:n i.isExtensible
+acc proto = false | o.getPrototypeOf i.getPrototypeOf i.isExtensible
+acc inst = true | o.getPrototypeOf i.getPrototypeOf i.isExtensible
+acc setProto = ok | o.setPrototypeOf i.setPrototypeOf i.isExtensible
+acc ext = true | o.isExtensible i.isExtensible i.isExtensible
+acc prevent = ok | o.preventExtensions i.preventExtensions i.isExtensible
+acc freeze = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc seal = ok | o.preventExtensions i.preventExtensions i.isExtensible o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.defineProperty:a i.defineProperty:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc isFrozen = false | o.isExtensible i.isExtensible i.isExtensible
+acc isSealed = false | o.isExtensible i.isExtensible i.isExtensible
+acc hasOwn = true | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc hop = true | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc pie = false | o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc json = {} | o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc str = [object Object] | o.get:@Symbol.toStringTag i.get:@Symbol.toStringTag i.getOwnPropertyDescriptor:@Symbol.toStringTag
+acc call = TypeError | 
+acc construct = TypeError | 
+acc typeof_ = object | 
+acc isArray = false | 
+acc child = undefined | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+acc childSet = [] | o.set:a i.set:a
+acc childHas = true | o.has:a i.has:a
+acc rget = undefined | o.get:a i.get:a i.getOwnPropertyDescriptor:a
+acc rset = false{} | o.set:a i.set:a
+acc sort = TypeError | o.get:sort i.get:sort i.getOwnPropertyDescriptor:sort
+acc push = TypeError | o.get:push i.get:push i.getOwnPropertyDescriptor:push
+acc slice = TypeError | o.get:slice i.get:slice i.getOwnPropertyDescriptor:slice
+acc concat = [0,{}] | o.get:@Symbol.isConcatSpreadable i.get:@Symbol.isConcatSpreadable i.getOwnPropertyDescriptor:@Symbol.isConcatSpreadable o.get:toJSON i.get:toJSON i.getOwnPropertyDescriptor:toJSON o.ownKeys i.ownKeys i.isExtensible i.ownKeys i.getOwnPropertyDescriptor:a o.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.getOwnPropertyDescriptor:a i.isExtensible
+acc from = [] | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator o.get:length i.get:length i.getOwnPropertyDescriptor:length
+acc spreadArr = TypeError | o.get:@Symbol.iterator i.get:@Symbol.iterator i.getOwnPropertyDescriptor:@Symbol.iterator
+acc len = 1 | o.set:length i.set:length o.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length i.getOwnPropertyDescriptor:length o.defineProperty:length i.defineProperty:length i.getOwnPropertyDescriptor:length i.isExtensible i.getOwnPropertyDescriptor:length o.get:length i.get:length i.getOwnPropertyDescriptor:length
+acc map = TypeError | o.get:map i.get:map i.getOwnPropertyDescriptor:map
+acc indexOf = TypeError | o.get:indexOf i.get:indexOf i.getOwnPropertyDescriptor:indexOf
+acc includes = TypeError | o.get:includes i.get:includes i.getOwnPropertyDescriptor:includes
+acc join = TypeError | o.get:join i.get:join i.getOwnPropertyDescriptor:join
+acc reverse = TypeError | o.get:reverse i.get:reverse i.getOwnPropertyDescriptor:reverse
+acc splice = TypeError | o.get:splice i.get:splice i.getOwnPropertyDescriptor:splice
+acc at = TypeError | o.get:at i.get:at i.getOwnPropertyDescriptor:at
+get a TypeError false true false ["c"] {"value":1,"writable":false,"enumerable":false,"configurable":false} false false true true
+get w 5 true true false ["c"] {"value":2,"writable":true,"enumerable":false,"configurable":false} true false true true
+get n TypeError true true false ["c"] {"enumerable":false,"configurable":false} false false true true
+get s 5 false true false ["c"] {"enumerable":false,"configurable":false} false false true true
+get c 5 true true true [] undefined true false true true
+get zz 5 true true true ["c"] undefined true false true true
+getOk a 1 false true false ["c"] {"value":1,"writable":false,"enumerable":false,"configurable":false} false false true true
+getOk w 1 true true false ["c"] {"value":2,"writable":true,"enumerable":false,"configurable":false} true false true true
+getOk n undefined true true false ["c"] {"enumerable":false,"configurable":false} false false true true
+getOk s 1 false true false ["c"] {"enumerable":false,"configurable":false} false false true true
+getOk c 1 true true true [] undefined true false true true
+getOk zz undefined true true true ["c"] undefined true false true true
+set a 1 TypeError true false ["c"] {"value":1,"writable":false,"enumerable":false,"configurable":false} false false true true
+set w 1 true true false ["c"] {"value":1,"writable":true,"enumerable":false,"configurable":false} true false true true
+set n undefined true true false ["c"] {"enumerable":false,"configurable":false} false false true true
+set s 1 TypeError true false ["c"] {"enumerable":false,"configurable":false} false false true true
+set c 1 true true true [] undefined true false true true
+set zz undefined true false true ["c"] undefined true false true true
+has a 1 false TypeError false ["c"] {"value":1,"writable":false,"enumerable":false,"configurable":false} false false true true
+has w 1 true TypeError false ["c"] {"value":2,"writable":true,"enumerable":false,"configurable":false} true false true true
+has n undefined true TypeError false ["c"] {"enumerable":false,"configurable":false} false false true true
+has s 1 false TypeError false ["c"] {"enumerable":false,"configurable":false} false false true true
+has c 1 true false true [] undefined true false true true
+has zz undefined true false true ["c"] undefined true false true true
+del a 1 false true TypeError ["c"] {"value":1,"writable":false,"enumerable":false,"configurable":false} false false true true
+del w 1 true true TypeError ["c"] {"value":2,"writable":true,"enumerable":false,"configurable":false} true false true true
+del n undefined true true TypeError ["c"] {"enumerable":false,"configurable":false} false false true true
+del s 1 false true TypeError ["c"] {"enumerable":false,"configurable":false} false false true true
+del c 1 true true true ["c"] {"value":2,"writable":true,"enumerable":true,"configurable":true} true false true true
+del zz undefined true true true ["c","zz"] {"value":2,"writable":true,"enumerable":true,"configurable":true} true false true true
+keys a 1 false true false TypeError {"value":1,"writable":false,"enumerable":false,"configurable":false} false false true true
+keys w 1 true true false TypeError {"value":2,"writable":true,"enumerable":false,"configurable":false} true false true true
+keys n undefined true true false TypeError {"enumerable":false,"configurable":false} false false true true
+keys s 1 false true false TypeError {"enumerable":false,"configurable":false} false false true true
+keys c 1 true true true TypeError undefined true false true true
+keys zz undefined true true true TypeError undefined true false true true
+gopd a 1 false true false TypeError TypeError false false true true
+gopd w 1 TypeError true false TypeError TypeError true false true true
+gopd n undefined true true false TypeError TypeError false false true true
+gopd s 1 false true false TypeError TypeError false false true true
+gopd c 1 true true true TypeError undefined true false true true
+gopd zz undefined true true true TypeError undefined true false true true
+gopdConf a 1 false true false TypeError TypeError false false true true
+gopdConf w 1 TypeError true false TypeError TypeError true false true true
+gopdConf n undefined true true false TypeError TypeError false false true true
+gopdConf s 1 false true false TypeError TypeError false false true true
+gopdConf c 1 false true true TypeError {"value":1,"writable":false,"enumerable":false,"configurable":true} true false true true
+gopdConf zz undefined false false true TypeError {"value":1,"writable":false,"enumerable":false,"configurable":true} true false true true
+def a 1 false true false ["c"] {"value":1,"writable":false,"enumerable":false,"configurable":false} TypeError false true true
+def w 1 true true false ["c"] {"value":1,"writable":true,"enumerable":false,"configurable":false} true false true true
+def n undefined true true false ["c"] {"enumerable":false,"configurable":false} TypeError false true true
+def s 1 false true false ["c"] {"enumerable":false,"configurable":false} TypeError false true true
+def c 1 true true true [] undefined TypeError false true true
+def zz undefined true false true ["c"] undefined TypeError false true true
+proto a 1 false true false ["c"] {"value":1,"writable":false,"enumerable":false,"configurable":false} false true true true
+proto w 1 true true false ["c"] {"value":2,"writable":true,"enumerable":false,"configurable":false} true true true true
+proto n undefined true true false ["c"] {"enumerable":false,"configurable":false} false true true true
+proto s 1 false true false ["c"] {"enumerable":false,"configurable":false} false true true true
+proto c 1 true true true [] undefined true true true true
+proto zz undefined true true true ["c"] undefined true true true true
+ext a 1 false true false ["c"] {"value":1,"writable":false,"enumerable":false,"configurable":false} false false TypeError true
+ext w 1 true true false ["c"] {"value":2,"writable":true,"enumerable":false,"configurable":false} true false TypeError true
+ext n undefined true true false ["c"] {"enumerable":false,"configurable":false} false false TypeError true
+ext s 1 false true false ["c"] {"enumerable":false,"configurable":false} false false TypeError true
+ext c 1 true true true [] undefined true false TypeError true
+ext zz undefined true true true ["c"] undefined true false TypeError true
+pe a 1 false true false ["c"] {"value":1,"writable":false,"enumerable":false,"configurable":false} false false true TypeError
+pe w 1 true true false ["c"] {"value":2,"writable":true,"enumerable":false,"configurable":false} true false true TypeError
+pe n undefined true true false ["c"] {"enumerable":false,"configurable":false} false false true TypeError
+pe s 1 false true false ["c"] {"enumerable":false,"configurable":false} false false true TypeError
+pe c 1 true true true [] undefined true false true TypeError
+pe zz undefined true true true ["c"] undefined true false true TypeError

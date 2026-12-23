@@ -96,6 +96,87 @@ impl GroupByWalk {
 }
 
 impl<'p> Vm<'p> {
+    // `Object.hasOwn` and the three `Reflect` functions a Proxy's traps
+    // forward with, for `call_native` and for the `StaticFn` instruction.
+
+    /// `Object.hasOwn(obj, key)`.
+    pub(crate) fn object_has_own(&mut self, args: &[Value]) -> Result<Value, Thrown> {
+        let o = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let p = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        // hasOwnProperty's fast paths: both take an object `o`, for
+        // which ToObject cannot throw, and a key whose ToPropertyKey
+        // runs no code.
+        if let Some(b) = self.has_own_index_fast(o, p) {
+            return Ok(Value::bool(b));
+        }
+        if p.is_heap() {
+            self.heap.flatten(p.heap_index());
+        }
+        if let Some(b) = self.has_own_str_fast(o, p) {
+            return Ok(Value::bool(b));
+        }
+        self.require_object_coercible(o)?; // ToObject(O): null/undefined throw
+        let k = self.to_property_key(p)?;
+        Ok(Value::bool(self.has_own_property_dyn(o, &k)?))
+    }
+
+    /// `Reflect.get(target, key[, receiver])`.
+    pub(crate) fn reflect_get(&mut self, args: &[Value]) -> Result<Value, Thrown> {
+        let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let a1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        if !self.is_object_value(a0) {
+            return Err(Thrown::from_static("TypeError: Reflect.get called on non-object"));
+        }
+        // Reflect.get(target, key, receiver?): an explicit receiver is the
+        // `this` for an accessor getter (else the target). Use the index
+        // path when there's no distinct receiver (it also reads array
+        // elements for numeric keys).
+        let receiver = args.get(2).copied().unwrap_or(a0);
+        Ok(if receiver == a0 {
+            self.get_index(a0, a1)?
+        } else if let Some(found) = self.plain_chain_get(a0, a1) {
+            match found {
+                crate::vm::values::PlainGet::Data(v) => v,
+                crate::vm::values::PlainGet::Getter(g) if g != Value::UNDEFINED => {
+                    self.call_value(g, receiver, &[])?
+                }
+                _ => Value::UNDEFINED,
+            }
+        } else {
+            let key = self.to_property_key(a1)?;
+            self.get_member(a0, &key, receiver)?
+        })
+    }
+
+    /// `Reflect.set(target, key, value[, receiver])`.
+    pub(crate) fn reflect_set(&mut self, args: &[Value]) -> Result<Value, Thrown> {
+        let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let a1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        if !self.is_object_value(a0) {
+            return Err(Thrown::from_static("TypeError: Reflect.set called on non-object"));
+        }
+        let value = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+        // ToPropertyKey once (an object key may have a side-effecting
+        // toString); reuse the coerced key Value for set_index so it isn't
+        // coerced a second time.
+        let receiver = args.get(3).copied().unwrap_or(a0);
+        let kv = self.coerce_index_key(a1)?;
+        Ok(Value::bool(self.ordinary_set_with_receiver(a0, kv, value, receiver)?))
+    }
+
+    /// `Reflect.has(target, key)`.
+    pub(crate) fn reflect_has(&mut self, args: &[Value]) -> Result<Value, Thrown> {
+        let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let a1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        if !self.is_object_value(a0) {
+            return Err(Thrown::from_static("TypeError: Reflect.has called on non-object"));
+        }
+        let kv = self.coerce_index_key(a1)?;
+        Ok(Value::bool(self.has_property_dyn(a0, kv)?))
+    }
+}
+
+impl<'p> Vm<'p> {
 
     /// IteratorToList with a PRE-FETCHED @@iterator method (the observable
     /// trace: no second @@iterator get; `next` fetched once and cached; per
@@ -245,7 +326,7 @@ impl<'p> Vm<'p> {
     /// `o` and the receiver's own descriptor is the same one, so the write
     /// is a store into its slot. The general path spelled `k` as a fresh
     /// String first. `None` for anything else.
-    fn reflect_set_present_fast(&mut self, o: Value, kv: Value, value: Value, receiver: Value) -> Option<bool> {
+    pub(crate) fn reflect_set_present_fast(&mut self, o: Value, kv: Value, value: Value, receiver: Value) -> Option<bool> {
         if !o.is_heap() || !kv.is_heap() || !self.deferred_ns_state.is_empty() {
             return None;
         }
@@ -3030,7 +3111,11 @@ impl<'p> Vm<'p> {
             GLOBAL_PRINT | CONSOLE_LOG | CONSOLE_INFO | CONSOLE_DEBUG | CONSOLE_WARN
             | CONSOLE_ERROR => {
                 // Inspect each argument into one bounded buffer, append one line.
-                let line = self.inspect_line(args.len(), |i| args[i]);
+                let line = if id == GLOBAL_PRINT {
+                    self.inspect_line(args.len(), |i| args[i])
+                } else {
+                    self.console_line(args)?
+                };
                 #[cfg(feature = "instrument")]
                 self.instrument_output_line(&line)
                     .map_err(|msg| Thrown(msg.into()))?;
@@ -3153,25 +3238,7 @@ impl<'p> Vm<'p> {
                 let b = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 Value::bool(self.same_value(a, b))
             }
-            OBJ_HAS_OWN => {
-                let o = args.first().copied().unwrap_or(Value::UNDEFINED);
-                let p = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-                // hasOwnProperty's fast paths: both take an object `o`, for
-                // which ToObject cannot throw, and a key whose ToPropertyKey
-                // runs no code.
-                if let Some(b) = self.has_own_index_fast(o, p) {
-                    return Ok(Value::bool(b));
-                }
-                if p.is_heap() {
-                    self.heap.flatten(p.heap_index());
-                }
-                if let Some(b) = self.has_own_str_fast(o, p) {
-                    return Ok(Value::bool(b));
-                }
-                self.require_object_coercible(o)?; // ToObject(O): null/undefined throw
-                let k = self.to_property_key(p)?;
-                Value::bool(self.has_own_property_dyn(o, &k)?)
-            }
+            OBJ_HAS_OWN => self.object_has_own(args)?,
             OBJ_SET_PROTO_OF => {
                 let o = args.first().copied().unwrap_or(Value::UNDEFINED);
                 let proto = args.get(1).copied().unwrap_or(Value::UNDEFINED);
@@ -3340,49 +3407,9 @@ impl<'p> Vm<'p> {
                     vm.construct_with_newtarget(target, &arg_vec, new_target)
                 })?
             }
-            REFLECT_GET => {
-                if !self.is_object_value(a0) {
-                    return Err(Thrown::from_static("TypeError: Reflect.get called on non-object"));
-                }
-                // Reflect.get(target, key, receiver?): an explicit receiver is the
-                // `this` for an accessor getter (else the target). Use the index
-                // path when there's no distinct receiver (it also reads array
-                // elements for numeric keys).
-                let receiver = args.get(2).copied().unwrap_or(a0);
-                if receiver == a0 {
-                    self.get_index(a0, a1)?
-                } else if let Some(found) = self.plain_chain_get(a0, a1) {
-                    match found {
-                        crate::vm::values::PlainGet::Data(v) => v,
-                        crate::vm::values::PlainGet::Getter(g) if g != Value::UNDEFINED => {
-                            self.call_value(g, receiver, &[])?
-                        }
-                        _ => Value::UNDEFINED,
-                    }
-                } else {
-                    let key = self.to_property_key(a1)?;
-                    self.get_member(a0, &key, receiver)?
-                }
-            }
-            REFLECT_SET => {
-                if !self.is_object_value(a0) {
-                    return Err(Thrown::from_static("TypeError: Reflect.set called on non-object"));
-                }
-                let value = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-                // ToPropertyKey once (an object key may have a side-effecting
-                // toString); reuse the coerced key Value for set_index so it isn't
-                // coerced a second time.
-                let receiver = args.get(3).copied().unwrap_or(a0);
-                let kv = self.coerce_index_key(a1)?;
-                Value::bool(self.ordinary_set_with_receiver(a0, kv, value, receiver)?)
-            }
-            REFLECT_HAS => {
-                if !self.is_object_value(a0) {
-                    return Err(Thrown::from_static("TypeError: Reflect.has called on non-object"));
-                }
-                let kv = self.coerce_index_key(a1)?;
-                Value::bool(self.has_property_dyn(a0, kv)?)
-            }
+            REFLECT_GET => self.reflect_get(args)?,
+            REFLECT_SET => self.reflect_set(args)?,
+            REFLECT_HAS => self.reflect_has(args)?,
             REFLECT_DELETE => {
                 if !self.is_object_value(a0) {
                     return Err(Thrown::from_static(

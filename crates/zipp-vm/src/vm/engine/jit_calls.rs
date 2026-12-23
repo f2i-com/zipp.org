@@ -2049,6 +2049,71 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         }
     }
 
+    /// The three `Reflect` functions and `Object.hasOwn` on an ordinary
+    /// object with a string key: nothing is allocated and no code runs but
+    /// the getter `Reflect.get` finds, so no safe point and no argument
+    /// list. `None` (nothing done) leaves it to the shared implementation.
+    #[cfg(jit_native)]
+    #[inline]
+    fn static_property_fn_quick(
+        &mut self,
+        op: crate::bytecode::StaticFn,
+        base: usize,
+        arg_base: u16,
+        argc: u16,
+    ) -> Option<Result<Value, Thrown>> {
+        use crate::bytecode::StaticFn as S;
+        if argc < 2 {
+            return None;
+        }
+        let (o, k) = (self.get(base, arg_base), self.get(base, arg_base + 1));
+        if !o.is_heap() || !k.is_heap() {
+            return None;
+        }
+        let (oi, ki) = (o.heap_index(), k.heap_index());
+        let v = match op {
+            S::ReflectGet => {
+                let HeapObj::Object(_) = self.heap.get(oi) else {
+                    return None;
+                };
+                // `get_index`'s remembered own slots, for the objects it
+                // consults them for. A data property ignores the receiver.
+                if !(oi == self.global_this && self.global_this != 0)
+                    && self.module_namespaces.is_empty()
+                    && self.deferred_ns_state.is_empty()
+                {
+                    if let Some(v) = self.keyed_memo_get(oi, ki) {
+                        return Some(Ok(v));
+                    }
+                }
+                use crate::vm::values::PlainGet;
+                match self.plain_chain_get(o, k)? {
+                    PlainGet::Data(v) => Some(v),
+                    PlainGet::Getter(g) if g != Value::UNDEFINED => {
+                        let receiver = if argc > 2 { self.get(base, arg_base + 2) } else { o };
+                        self.jit.hot.call_depth += 1;
+                        let r = self.call_value(g, receiver, &[]);
+                        self.jit.hot.call_depth -= 1;
+                        return Some(r);
+                    }
+                    PlainGet::Getter(_) | PlainGet::Absent => Some(Value::UNDEFINED),
+                }
+            }
+            S::ReflectHas => match self.heap.get(oi) {
+                HeapObj::Object(_) => self.plain_string_key_has_memo(oi, k).map(Value::bool),
+                _ => None,
+            },
+            S::ReflectSet if argc >= 3 => {
+                let value = self.get(base, arg_base + 2);
+                let receiver = if argc > 3 { self.get(base, arg_base + 3) } else { o };
+                self.reflect_set_present_fast(o, k, value, receiver).map(Value::bool)
+            }
+            S::ObjectHasOwn => self.has_own_str_fast(o, k).map(Value::bool),
+            _ => None,
+        };
+        v.map(Ok)
+    }
+
     /// The implementation behind [`jit_static_fn_ic`]: the interpreter's
     /// `StaticFn` arm for the instruction at `packed_fip` — the intrinsic
     /// when the callee and receiver captured before the arguments are still
@@ -2082,6 +2147,18 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         let base = unsafe { caller_base_ptr.offset_from(regs_base) } as usize;
         let callee = self.get(base, callee);
         let this_v = self.get(base, this_v);
+        {
+            use crate::bytecode::StaticFn as S;
+            if matches!(op, S::ReflectGet | S::ReflectSet | S::ReflectHas | S::ObjectHasOwn)
+                && self.static_fn_is_intrinsic(op, callee, this_v)
+            {
+                match self.static_property_fn_quick(op, base, arg_base, argc) {
+                    Some(Ok(v)) => return v.bits(),
+                    Some(Err(t)) => return self.jit_thrown_to_sentinel(t),
+                    None => {}
+                }
+            }
+        }
         if argc == 1 && self.static_fn_is_intrinsic(op, callee, this_v) {
             use crate::bytecode::StaticFn as S;
             let a0 = self.get(base, arg_base);

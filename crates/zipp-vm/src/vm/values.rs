@@ -2484,14 +2484,10 @@ impl<'p> Vm<'p> {
                     // property non-configurable, or the target is non-extensible.
                     if !present && !self.proxy_has_false_unconstrained(target, key) {
                         let ks = self.key_of(key);
-                        let desc = self.object_get_own_property_descriptor(target, &ks);
-                        if desc != Value::UNDEFINED {
-                            let cfg = self.get_prop(desc, "configurable")?;
-                            if !self.truthy(cfg) || !self.is_extensible(target)? {
-                                return Err(Thrown::from_static(
-                                    "TypeError: proxy 'has' returned false for a non-configurable / non-extensible-target own property",
-                                ));
-                            }
+                        if self.proxy_target_must_keep(target, &ks)?.is_some() {
+                            return Err(Thrown::from_static(
+                                "TypeError: proxy 'has' returned false for a non-configurable / non-extensible-target own property",
+                            ));
                         }
                     }
                     Ok(present)

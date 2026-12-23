@@ -21478,6 +21478,10 @@ fn static_fn_intrinsic(op: crate::bytecode::StaticFn) -> (&'static str, u16) {
         S::ObjectCreate => ("Object", native::OBJ_CREATE),
         S::ObjectDefineProperties => ("Object", native::OBJ_DEFINE_PROPERTIES),
         S::PerformanceNow => ("performance", native::PERFORMANCE_NOW),
+        S::ObjectHasOwn => ("Object", native::OBJ_HAS_OWN),
+        S::ReflectGet => ("Reflect", native::REFLECT_GET),
+        S::ReflectSet => ("Reflect", native::REFLECT_SET),
+        S::ReflectHas => ("Reflect", native::REFLECT_HAS),
     }
 }
 
@@ -21666,10 +21670,12 @@ impl<'p> Vm<'p> {
             | S::ObjectDefineProperties
             | S::ObjectGetOwnPropertyDescriptor
             | S::ObjectGetOwnPropertyNames
-            | S::ObjectGetPrototypeOf => 2,
+            | S::ObjectGetPrototypeOf
+            | S::ObjectHasOwn => 2,
             S::ArrayOf => 3,
             S::StringFromCharCode | S::StringFromCodePoint => 7,
             S::PerformanceNow => 8,
+            S::ReflectGet | S::ReflectSet | S::ReflectHas => 6,
         };
         debug_assert_eq!(builtin_ns_index(namespace), Some(ns));
         self.native_on_intrinsic_receiver(self.builtin_ns_slots[ns], native_id, callee, this_v)

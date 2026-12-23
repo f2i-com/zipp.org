@@ -2048,7 +2048,7 @@ impl<'p> Vm<'p> {
                 // non-configurable accessor with no getter must report
                 // undefined.
                 if let Some((is_data, value, writable, has_get, _)) =
-                    self.proxy_target_desc(target, key)?
+                    self.proxy_target_desc(target, key, r)?
                 {
                     if is_data && !writable && !self.same_value(r, value) {
                         return Err(Thrown::from_static("TypeError: 'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value"));

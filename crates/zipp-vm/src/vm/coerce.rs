@@ -967,6 +967,11 @@ const INSPECT_MAX_DEPTH: usize = 16;
 const INSPECT_MAX_NODES: usize = 1_024;
 const INSPECT_MAX_BYTES: usize = 64 * 1024;
 const INSPECT_TRUNCATION_MARKER: &str = "...";
+/// The longest line [`Vm::inspect_line`] builds from text a program passes
+/// as it is, where nothing bounds that text (`Vm::console_text_whole`): the
+/// longest string V8 makes. Many arguments naming one long string would
+/// otherwise ask for any amount of memory.
+const INSPECT_WHOLE_MAX_BYTES: usize = 1 << 29;
 
 /// `display` is used by a number of read-only coercion and diagnostic paths.
 /// It cannot be allowed to recursively allocate one `String` per array element:
@@ -1064,6 +1069,9 @@ impl std::fmt::Write for DisplayBuffer {
 
 struct InspectBuffer {
     out: String,
+    /// Bytes of `out` written whole (`push_whole`), which the display limit
+    /// does not count.
+    whole: usize,
     nodes: usize,
     active: Vec<u32>,
     truncated: bool,
@@ -1073,6 +1081,7 @@ impl InspectBuffer {
     fn new() -> Self {
         Self {
             out: String::with_capacity(256),
+            whole: 0,
             nodes: 0,
             active: Vec::with_capacity(INSPECT_MAX_DEPTH),
             truncated: false,
@@ -1096,7 +1105,7 @@ impl InspectBuffer {
         }
         // Always retain room for a marker if this write discovers truncation.
         let payload_limit = INSPECT_MAX_BYTES.saturating_sub(INSPECT_TRUNCATION_MARKER.len());
-        let available = payload_limit.saturating_sub(self.out.len());
+        let available = payload_limit.saturating_sub(self.out.len() - self.whole);
         if text.len() <= available {
             self.out.push_str(text);
             return true;
@@ -1116,9 +1125,43 @@ impl InspectBuffer {
         self.push_str(ch.encode_utf8(&mut bytes))
     }
 
+    /// Append text a program passed as it is, outside the display limit.
+    fn push_whole(&mut self, text: &str) -> bool {
+        if self.truncated
+            || text.len() > INSPECT_WHOLE_MAX_BYTES.saturating_sub(self.out.len())
+            || self.out.try_reserve(text.len()).is_err()
+        {
+            self.truncated = true;
+            return false;
+        }
+        self.out.push_str(text);
+        self.whole += text.len();
+        true
+    }
+
+    /// A number as the console shows it: negative zero keeps its sign, which
+    /// ToString drops.
+    fn push_number(&mut self, n: f64) -> bool {
+        if n == 0.0 && n.is_sign_negative() {
+            self.push_str("-0")
+        } else {
+            self.push_str(&fmt_f64(n))
+        }
+    }
+
+    fn push_text(&mut self, whole: bool, text: &str) -> bool {
+        if whole {
+            self.push_whole(text)
+        } else {
+            self.push_str(text)
+        }
+    }
+
     fn finish(mut self) -> String {
         if self.truncated {
-            debug_assert!(self.out.len() + INSPECT_TRUNCATION_MARKER.len() <= INSPECT_MAX_BYTES);
+            debug_assert!(
+                self.out.len() - self.whole + INSPECT_TRUNCATION_MARKER.len() <= INSPECT_MAX_BYTES
+            );
             self.out.push_str(INSPECT_TRUNCATION_MARKER);
         }
         self.out
@@ -3790,21 +3833,201 @@ impl<'p> Vm<'p> {
     /// cap is insufficient: thousands of individually small arguments followed
     /// by `Vec<String>::join` can otherwise allocate far beyond the output
     /// meter before that meter sees the finished line.
+    ///
+    /// Text and other primitives passed as arguments themselves are the
+    /// program's output, not a display of a value graph: where no embedder
+    /// bounds the program (`console_text_whole`) they are written whole.
     pub(crate) fn inspect_line<F>(&self, count: usize, mut value_at: F) -> String
     where
         F: FnMut(usize) -> Value,
     {
         let mut out = InspectBuffer::new();
+        let whole = self.console_text_whole();
         for i in 0..count {
-            if i != 0 && !out.push_char(' ') {
-                break;
+            if i != 0 {
+                out.push_text(whole, " ");
             }
-            self.inspect_value_into(&mut out, value_at(i), false, 0);
+            self.console_value_into(&mut out, whole, value_at(i));
             if out.truncated {
                 break;
             }
         }
         out.finish()
+    }
+
+    /// One argument of a console call as it prints there: text as it is.
+    fn console_value_into(&self, out: &mut InspectBuffer, whole: bool, v: Value) {
+        if out.truncated || (whole && (self.primitive_whole_into(out, v) || out.truncated)) {
+            return;
+        }
+        self.inspect_value_into(out, v, false, 0);
+    }
+
+    /// The line `console.log(...args)` and its siblings print: a first
+    /// argument holding format specifiers takes the arguments after it, as
+    /// in Node's `util.format` (`%s %d %i %f %j %o %O %c %%`), and the rest
+    /// follow it. `%d`, `%i`, `%f`, `%j` and `%s` convert, which can run the
+    /// program's code and throw.
+    pub(crate) fn console_line(&mut self, args: &[Value]) -> Result<String, Thrown> {
+        let first = args.first().copied().unwrap_or(Value::UNDEFINED);
+        if args.len() < 2 || !first.is_heap() || !self.heap.is_str_like(first.heap_index()) {
+            return Ok(self.inspect_line(args.len(), |i| args[i]));
+        }
+        self.heap.flatten(first.heap_index());
+        let format = match self.heap.str_cow(first.heap_index()) {
+            Some(text) if text.as_bytes().contains(&b'%') => text.into_owned(),
+            _ => return Ok(self.inspect_line(args.len(), |i| args[i])),
+        };
+        self.charge_native_work(format.len() as u64 / 8)?;
+        let whole = self.console_text_whole();
+        let mut out = InspectBuffer::new();
+        let (bytes, mut next, mut last, mut i) = (format.as_bytes(), 1, 0, 0);
+        while i + 1 < bytes.len() && !out.truncated {
+            if bytes[i] != b'%' {
+                i += 1;
+                continue;
+            }
+            let spec = bytes[i + 1];
+            i += 2;
+            if spec == b'%' {
+                out.push_text(whole, &format[last..i - 1]);
+                last = i;
+            } else if next < args.len() && b"sdifjoOc".contains(&spec) {
+                out.push_text(whole, &format[last..i - 2]);
+                last = i;
+                self.console_specifier_into(&mut out, whole, spec, args[next])?;
+                next += 1;
+            }
+        }
+        out.push_text(whole, &format[last..]);
+        for &v in &args[next..] {
+            out.push_text(whole, " ");
+            self.console_value_into(&mut out, whole, v);
+            if out.truncated {
+                break;
+            }
+        }
+        Ok(out.finish())
+    }
+
+    /// One specifier of [`Vm::console_line`], applied to its argument.
+    fn console_specifier_into(
+        &mut self,
+        out: &mut InspectBuffer,
+        whole: bool,
+        spec: u8,
+        v: Value,
+    ) -> Result<(), Thrown> {
+        let symbol = v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Symbol { .. });
+        let number = match spec {
+            b'c' => return Ok(()),
+            b's' if self.console_text_by_code(v)? => {
+                let text = self.to_js_string(v)?;
+                out.push_text(whole, &text);
+                return Ok(());
+            }
+            b's' => {
+                self.console_value_into(out, whole, v);
+                return Ok(());
+            }
+            b'o' | b'O' => {
+                self.inspect_value_into(out, v, true, 0);
+                return Ok(());
+            }
+            b'j' => {
+                let text = match self.call_native(native::JSON_STRINGIFY, Value::UNDEFINED, &[v]) {
+                    Ok(text) => text,
+                    Err(t) if self.pending_throw.is_none() && t.0.contains("circular structure") => {
+                        out.push_text(whole, "[Circular]");
+                        return Ok(());
+                    }
+                    Err(t) => return Err(t),
+                };
+                self.console_value_into(out, whole, text);
+                return Ok(());
+            }
+            _ if symbol => f64::NAN,
+            b'f' => parse_float(&self.to_js_string(v)?),
+            _ if self.is_bigint_prim(v) => {
+                self.console_value_into(out, whole, v);
+                return Ok(());
+            }
+            b'i' => parse_int(&self.to_js_string(v)?, 0),
+            _ => self.to_number_coerce(v)?,
+        };
+        self.console_value_into(out, whole, Value::num(number));
+        Ok(())
+    }
+
+    /// Whether `%s` converts `v` with ToString: a function (its source), or
+    /// an object whose `Symbol.toPrimitive` or `toString` is the program's.
+    /// Any other object is displayed, a Proxy without asking its traps.
+    fn console_text_by_code(&mut self, v: Value) -> Result<bool, Thrown> {
+        if !self.is_object_value(v) || self.proxy_parts(v.heap_index()).is_some() {
+            return Ok(false);
+        }
+        if self.is_callable(v) {
+            return Ok(true);
+        }
+        for name in ["@@toPrimitive", "toString"] {
+            let f = self.get_prop(v, name)?;
+            if self.is_callable(f)
+                && !matches!(self.heap.get(f.heap_index()), HeapObj::Native(_) | HeapObj::NativeClosure { .. })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether console text is written whole: not in a sandbox build, nor
+    /// under a memory or output ceiling an embedder set.
+    fn console_text_whole(&self) -> bool {
+        #[cfg(feature = "safe-sandbox")]
+        return false;
+        #[cfg(all(feature = "instrument", not(feature = "safe-sandbox")))]
+        return self
+            .instr_rec
+            .as_ref()
+            .map_or(true, |rec| rec.output_limit == usize::MAX && rec.heap_limit == usize::MAX);
+        #[cfg(not(any(feature = "instrument", feature = "safe-sandbox")))]
+        true
+    }
+
+    /// Append `v` whole if it is a string, number, boolean, null or
+    /// undefined. `false` when it is anything else (nothing written), or the
+    /// line reached its end (`out.truncated`).
+    fn primitive_whole_into(&self, out: &mut InspectBuffer, v: Value) -> bool {
+        if !v.is_heap() {
+            let mut one = InspectBuffer::new();
+            self.inspect_value_into(&mut one, v, false, 0);
+            return out.push_whole(&one.out);
+        }
+        // A rope's parts in order, as in `inspect_string_into`.
+        let mut stack = vec![v.heap_index()];
+        if !self.heap.is_str_like(stack[0]) {
+            return false;
+        }
+        while let Some(part) = stack.pop() {
+            let ok = match self.heap.get(part) {
+                HeapObj::Str(s) if s.is_wellformed() => out.push_whole(s.as_str_wf()),
+                HeapObj::Str(s) => out.push_whole(
+                    &crate::heap::wtf8_code_points(s.as_bytes())
+                        .map(|cp| char::from_u32(cp).unwrap_or('\u{FFFD}'))
+                        .collect::<String>(),
+                ),
+                HeapObj::Cons { left, right, .. } => {
+                    stack.push(*right);
+                    stack.push(*left);
+                    true
+                }
+                _ => true,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 
     fn inspect_string_into(&self, out: &mut InspectBuffer, idx: u32) {
@@ -3867,7 +4090,7 @@ impl<'p> Vm<'p> {
             return;
         }
         if v.is_double() {
-            out.push_str(&fmt_f64(v.as_f64()));
+            out.push_number(v.as_f64());
             return;
         }
         if v.is_bool() {
@@ -5201,13 +5424,19 @@ mod inspect_bounds_tests {
         assert!(output[1].len() < INSPECT_MAX_BYTES);
     }
 
+    /// What an embedder's ceiling keeps: every line within the display limit.
+    #[cfg(feature = "instrument")]
     #[test]
     fn byte_limit_keeps_utf8_valid_and_reserves_one_marker() {
-        let output = run_ok(
-            "console.log('\u{e9}'.repeat(70000));\n\
+        let src = "console.log('\u{e9}'.repeat(70000));\n\
              console.log('x'.repeat(40000), 'y'.repeat(40000));\n\
-             const indirect = print; indirect(...Array(5000).fill('z'));",
-        );
+             const indirect = print; indirect(...Array(5000).fill('z'));";
+        let mut state = crate::embed::compile_script(src).expect("source compiles");
+        state.set_limits(1_000_000, None);
+        state.set_output_limit(1 << 24);
+        state.run_init().expect("the script completes");
+        let output: Vec<String> = state.take_output();
+        assert_eq!(output.len(), 3);
         let unicode = &output[0];
         assert!(unicode.len() <= INSPECT_MAX_BYTES);
         assert!(unicode.ends_with(INSPECT_TRUNCATION_MARKER));
@@ -5218,6 +5447,34 @@ mod inspect_bounds_tests {
             assert!(line.len() <= INSPECT_MAX_BYTES, "{}", line.len());
             assert!(line.ends_with(INSPECT_TRUNCATION_MARKER));
         }
+    }
+
+    /// Text and primitives passed as arguments are written whole where
+    /// nothing bounds the program; an object beside them keeps its limits.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn console_text_is_written_whole() {
+        let output = run_ok(
+            r#"
+            console.log("\u00e9".repeat(70000));
+            let rope = ""; for (let i = 0; i < 30000; i++) rope += "line " + i + ";";
+            console.log(rope);
+            console.log(...Array(3000).fill(7));
+            console.log("head", "y".repeat(70000), 5, null, undefined, true, "tail");
+            console.log("x".repeat(70000), new Uint8Array(5000), "after");
+            console.log("\ud800" + "u".repeat(70000));
+            console.log("a", [1, "b"], 2n, Symbol("s"), "c");
+            "#,
+        );
+        assert_eq!(output[0], "\u{e9}".repeat(70000));
+        assert_eq!(output[1], (0..30000).map(|i| format!("line {i};")).collect::<String>());
+        assert_eq!(output[2], vec!["7"; 3000].join(" "));
+        assert_eq!(output[3], format!("head {} 5 null undefined true tail", "y".repeat(70000)));
+        let shown = output[4].strip_prefix(&"x".repeat(70000)).expect("the text, whole");
+        assert!(shown.starts_with(" Uint8Array(5000) [ 0, 0, "), "{shown}");
+        assert!(shown.ends_with(INSPECT_TRUNCATION_MARKER) && shown.len() < INSPECT_MAX_BYTES);
+        assert_eq!(output[5], format!("\u{fffd}{}", "u".repeat(70000)));
+        assert_eq!(output[6], "a [ 1, 'b' ] 2n Symbol(s) c");
     }
 }
 

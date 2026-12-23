@@ -1,0 +1,19 @@
+kinds of key: 33686960 236067
+receivers: 115592 8 4
+not objects: TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,false,TypeError,TypeError,TypeError,true,TypeError,TypeError,TypeError,false,TypeError,TypeError,TypeError,false,
+missing arguments: 36000 TypeError TypeError TypeError TypeError
+set without value: undefined undefined undefined undefined
+keys with code: 9000 12000 ghosghosg
+key throws: RangeError:RangeError: no TypeError TypeError
+proxies: 9015000 27000,6002,12000,42001,6000 own 2999
+arrays: 422604 5,183,7 true 1,2,,,,,x true 7 false true 1
+refused: 300000000
+replaced while called: 3000 300000 true
+replaced: 3
+deleted: TypeError
+hasOwn replaced: q false
+getter: got 60 1
+shadowed: 45000
+other spellings: 57000
+deep: 6000
+endless: RangeError

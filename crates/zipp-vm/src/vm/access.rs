@@ -298,17 +298,12 @@ impl<'p> Vm<'p> {
                         // Invariant: a deletion reported successful must be allowed
                         // by the target — the property must not be non-configurable,
                         // and (if it exists) the target must be extensible.
-                        let desc = self.object_get_own_property_descriptor(target, key);
-                        if desc != Value::UNDEFINED {
-                            let cfg = self.get_prop(desc, "configurable")?;
-                            if !self.truthy(cfg) {
-                                return Err(Thrown::from_static("TypeError: 'deleteProperty' on proxy: trap returned truish for property which is non-configurable in the proxy target"));
-                            }
-                            if !self.is_extensible(target)? {
-                                return Err(Thrown::from_static("TypeError: 'deleteProperty' on proxy: trap returned truish for property but the proxy target is non-extensible"));
-                            }
+                        use crate::vm::props::proxy_ops::TargetKeeps;
+                        match self.proxy_target_must_keep(target, key)? {
+                            None => Ok(Value::bool(true)),
+                            Some(TargetKeeps::NonConfigurable) => Err(Thrown::from_static("TypeError: 'deleteProperty' on proxy: trap returned truish for property which is non-configurable in the proxy target")),
+                            Some(TargetKeeps::NonExtensible) => Err(Thrown::from_static("TypeError: 'deleteProperty' on proxy: trap returned truish for property but the proxy target is non-extensible")),
                         }
-                        Ok(Value::bool(true))
                     }
                     // No deleteProperty trap: forward to the target's [[Delete]] —
                     // re-enter the proxy-aware path so a Proxy target's own trap fires.
@@ -924,7 +919,7 @@ impl<'p> Vm<'p> {
         // Same post-invariants as set_prop's proxy branch: a non-configurable,
         // non-writable target data property can't be reported set to a different
         // value; a non-configurable accessor with no setter can't be set at all.
-        if let Some((is_data, value, writable, _, has_set)) = self.proxy_target_desc(target, key)? {
+        if let Some((is_data, value, writable, _, has_set)) = self.proxy_target_desc(target, key, val)? {
             if is_data && !writable && !self.same_value(val, value) {
                 return Err(Thrown::join3("TypeError: 'set' on proxy: trap returned truish for property '", &*key, "' which exists in the proxy target as a non-configurable and non-writable data property with a different value"));
             }
@@ -1346,7 +1341,7 @@ impl<'p> Vm<'p> {
                 // property can't be reported set to a different value; a
                 // non-configurable accessor with no setter can't be set at all.
                 if let Some((is_data, value, writable, _, has_set)) =
-                    self.proxy_target_desc(target, key)?
+                    self.proxy_target_desc(target, key, val)?
                 {
                     if is_data && !writable && !self.same_value(val, value) {
                         return Err(Thrown::join3("TypeError: 'set' on proxy: trap returned truish for property '", &*key, "' which exists in the proxy target as a non-configurable and non-writable data property with a different value"));

@@ -24,7 +24,7 @@ mod define;
 mod descriptors;
 mod enumerate;
 mod member;
-mod proxy_ops;
+pub(crate) mod proxy_ops;
 
 pub(crate) use enumerate::{KeyValueFront, KEY_VALUE_FRONT_SLOTS};
 pub(crate) use proxy_ops::{TrapFront, TRAP_FRONT_SLOTS};
