@@ -154,17 +154,26 @@ impl Walk {
                 if quant.max == Some(0) {
                     return at;
                 }
+                // The body is walked once: walked again for the last iteration,
+                // `d` nested loops would take 2^d walks of the innermost.
+                let outside = core::mem::replace(&mut self.reach, 0);
                 let first = self.node(loopee, at);
+                let inside = self.reach;
+                self.reach = outside.max(inside);
                 let step = first.zip(at).map(|(end, at)| end - at);
                 if step == Some(0) || quant.max == Some(1) {
                     return first;
                 }
-                // The start of the last iteration.
-                let last = quant.max.and_then(|max| {
-                    let before = u32::try_from(max - 1).ok()?.checked_mul(step?)?;
-                    at?.checked_add(before)
-                });
-                self.node(loopee, last)
+                // How far the last iteration begins after the first. It reads
+                // what the first does, that much further on.
+                let shift = quant
+                    .max
+                    .and_then(|max| u32::try_from(max - 1).ok()?.checked_mul(step?));
+                if inside != 0 {
+                    let last = shift.map_or(u32::MAX, |by| inside.saturating_add(by));
+                    self.reach = self.reach.max(last);
+                }
+                first?.checked_add(shift?)
             }
             _ => {
                 self.back = true;
@@ -253,6 +262,9 @@ mod tests {
             ("(?:(\\/)?([a-z]+)>)|[\\s\\S]", "", (1, false, false)),
             ("a.{0,2}b", "", (3, false, false)),
             ("ab[^c]", "", (3, false, false)),
+            ("(?:[^a]b){3}", "", (5, false, false)),
+            ("(?:a(?:b[^a]){2}){3}c", "", (15, false, false)),
+            ("[^a](?:bc)*", "", (1, false, false)),
             ("\u{e9}?a", "", (1, false, false)),
             ("k", "iu", (1, false, false)),
             ("(?=[^a])[a-z]", "", (1, false, false)),
