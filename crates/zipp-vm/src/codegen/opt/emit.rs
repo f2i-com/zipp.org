@@ -2586,7 +2586,11 @@ impl Em<'_> {
                     ; ucomisd xmm0, Rx(xk)
                     ; jne => slow
                     ; jp => slow
-                    ; mov eax, eax
+                    // The callers index with 32 bits: a double past them (or
+                    // negative) is no element, not the element at its low half.
+                    ; mov ecx, eax
+                    ; cmp rcx, rax
+                    ; jne => slow
                 );
             }
             _ => {
