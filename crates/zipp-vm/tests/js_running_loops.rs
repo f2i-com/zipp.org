@@ -11,12 +11,27 @@ const SRC: &str = include_str!("js_running_loops.js");
 const EXPECTED: &str = include_str!("js_running_loops.expected");
 const CHILD: &str = "ZIPP_JS_RUNNING_LOOPS_CHILD";
 
+/// `src` on a thread that declares its stack: a debug build's frames are large.
+fn run(src: &str) -> zipp_vm::Outcome {
+    const STACK: usize = 256 << 20;
+    let src = src.to_string();
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            zipp_vm::set_native_stack_bytes(STACK);
+            zipp_vm::run(&src).expect("source compiles")
+        })
+        .expect("thread")
+        .join()
+        .expect("no panic")
+}
+
 #[test]
 fn child() {
     if std::env::var_os(CHILD).is_none() {
         return;
     }
-    let out = zipp_vm::run(SRC).expect("source compiles");
+    let out = run(SRC);
     assert!(out.error.is_none(), "{:?}", out.error);
     let got = out.output.join("\n");
     for (got, want) in got.lines().zip(EXPECTED.lines()) {
@@ -41,6 +56,10 @@ fn every_mode_prints_what_node_prints() {
         &[("ZIPP_GC_STRESS", "1"), ("ZIPP_JIT_THRESHOLD", "1")],
     ];
     for mode in modes {
+        // A debug build takes minutes over this one.
+        if cfg!(debug_assertions) && mode.iter().any(|v| v.0 == "ZIPP_GC_STRESS") {
+            continue;
+        }
         let out = std::process::Command::new(&exe)
             .args(["child", "--exact", "--nocapture"])
             .env(CHILD, "1")

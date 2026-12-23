@@ -257,13 +257,14 @@ console.log("module-rec:" + sum);
     /// as a getter afterwards, is proved for the new epoch by the runtime's
     /// entry into it, which must leave its call record saying so: the native
     /// call stub declines a record of another epoch, and nothing else on a
-    /// getter's path brought it up to date.
+    /// getter's path brought it up to date. (A strict loop that adds to a
+    /// global is kept out of the optimizing tier: that inlines the getter.)
     #[test]
     fn a_getter_entered_from_the_runtime_has_its_route_epoch_refreshed() {
         if !crate::native_tier_on() {
             return;
         }
-        let source = "var g = 1, other = 1;             var V = Symbol('v'); class Attr { constructor(v) { this[V] = v; } get value() { return this[V] + g; } }             class Wide extends Attr { constructor(v) { super(v); this.w = 1; } }             var nodes = []; for (var i = 0; i < 64; i++) nodes.push(i & 1 ? new Attr(i) : new Wide(i));             function sum(n) { var s = 0; for (var i = 0; i < n; i++) s += nodes[i & 63].value; return s; }             var first = sum(20000);             Object.defineProperty(globalThis, 'other', { value: 2 });             console.log(first, sum(20000), other);";
+        let source = "'use strict'; var g = 1, other = 1, total;             var V = Symbol('v'); class Attr { constructor(v) { this[V] = v; } get value() { return this[V] + g; } }             class Wide extends Attr { constructor(v) { super(v); this.w = 1; } }             var nodes = []; for (var i = 0; i < 64; i++) nodes.push(i & 1 ? new Attr(i) : new Wide(i));             function sum(n) { total = 0; for (var i = 0; i < n; i++) total += nodes[i & 63].value; return total; }             var first = sum(20000);             Object.defineProperty(globalThis, 'other', { value: 2 });             console.log(first, sum(20000), other);";
         let ast = crate::front::parse_script(source).expect("script parses");
         let program = crate::compile::compile_main_program(&ast, source).expect("script compiles");
         let mut vm = Vm::new(&program);
