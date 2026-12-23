@@ -1162,8 +1162,7 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
     /// or the arm could run user code: not a plain Array, the method shadowed
     /// or replaced, any side table (attribute overrides, frozen, sealed,
     /// non-extensible), an arguments object, a virtual or non-writable
-    /// length, an indexed or replaced prototype, a second realm, a hole in the
-    /// first slot for `shift` (its Get reads through the prototype), for
+    /// length, an indexed or replaced prototype, a second realm, for
     /// `splice` a start or count that is not a Number or `undefined`
     /// (ToIntegerOrInfinity would run `valueOf`) or a non-default species,
     /// and for `fill` such a start or end. With those excluded the arm cannot
@@ -1185,12 +1184,10 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
             return None;
         }
         let idx = arr.heap_index();
-        let first_hole = match self.heap.get(idx) {
-            HeapObj::Array(items) => items.first().is_some_and(|v| v.is_hole()),
-            _ => return None,
-        };
-        if (op == 0 && first_hole)
-            || !self.realm_global_objs.is_empty()
+        if !matches!(self.heap.get(idx), HeapObj::Array(_)) {
+            return None;
+        }
+        if !self.realm_global_objs.is_empty()
             || self.arr_props.contains_key(&idx)
             || self.array_js_len.contains_key(&idx)
             || self.array_length_nonwritable.contains(&idx)
@@ -1221,7 +1218,7 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         // `shift` and `unshift` are `array_method`'s dense arms, written out:
         // every question it asks of the name before them (a non-Array or
         // virtual receiver, a frozen, sealed or non-extensible one, a fixed
-        // length, a first-slot hole, a side table, an indexed or replaced
+        // length, a side table, an indexed or replaced
         // prototype) is declined above. A parser's tag stack is unshifted and
         // shifted once an element.
         //
@@ -1235,7 +1232,11 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         if op == 0 && arr_mutate_direct_enabled() {
             self.charge_array_move(idx);
             let value = match self.heap.get_mut(idx) {
-                HeapObj::Array(items) if !items.is_empty() => items.remove(0),
+                HeapObj::Array(items) if !items.is_empty() => match items.remove(0) {
+                    // No prototype has an index to answer for it.
+                    v if v.is_hole() => Value::UNDEFINED,
+                    v => v,
+                },
                 _ => Value::UNDEFINED,
             };
             // Shifting can remove the old last index (and move holes).
@@ -4912,7 +4913,10 @@ let kernel: extern "efiapi" fn(
         // the array's own storage, Get defers to the prototype chain — a prototype
         // accessor there can run arbitrary code (e.g. freeze the array mid-operation),
         // which the fast Vec path would miss. Route such cases to the abstract path.
-        if name == "pop" || name == "shift" {
+        // With no index anywhere on the chain the Get is `undefined`: a queue
+        // that starts with a hole moved every element one spec step at a time,
+        // 140 ns each.
+        if (name == "pop" || name == "shift") && (self.array_proto_has_index || self.proto_of.contains_key(&idx)) {
             if let HeapObj::Array(items) = self.heap.get(idx) {
                 let probe = if name == "pop" {
                     items.len().checked_sub(1)
@@ -4973,7 +4977,7 @@ let kernel: extern "efiapi" fn(
             }
             "pop" => {
                 let value = match self.heap.get_mut(idx) {
-                    HeapObj::Array(items) => items.pop().unwrap_or(Value::UNDEFINED),
+                    HeapObj::Array(items) => items.pop().filter(|v| !v.is_hole()).unwrap_or(Value::UNDEFINED),
                     _ => Value::UNDEFINED,
                 };
                 // ForInKeys snapshots the keyset. A pop can remove its last
@@ -4984,7 +4988,10 @@ let kernel: extern "efiapi" fn(
             "shift" => {
                 self.charge_array_move(idx);
                 let value = match self.heap.get_mut(idx) {
-                    HeapObj::Array(items) if !items.is_empty() => items.remove(0),
+                    HeapObj::Array(items) if !items.is_empty() => match items.remove(0) {
+                        v if v.is_hole() => Value::UNDEFINED,
+                        v => v,
+                    },
                     _ => Value::UNDEFINED,
                 };
                 // Shifting can remove the old last index (and move holes).

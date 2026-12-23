@@ -7385,8 +7385,7 @@ pub(crate) fn arr_mutate_op(key: &str, argc: u16) -> Option<u8> {
 /// anything else or the arm could run user code: [`jit_array_pop`]'s
 /// declines (not a plain Array, the method shadowed or replaced, any side
 /// table, a virtual or non-writable length, an indexed or replaced
-/// prototype), an arguments object or a second realm, a hole in the first
-/// slot for `shift` (its Get reads through the prototype), for `splice` a
+/// prototype), an arguments object or a second realm, for `splice` a
 /// start or count that is not a Number or `undefined` (ToIntegerOrInfinity
 /// would run `valueOf`) or a non-default species, and for `fill` such a start
 /// or end. With those excluded the
