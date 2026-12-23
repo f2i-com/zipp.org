@@ -16148,6 +16148,13 @@ impl Heap {
         self.arr_mirror[idx as usize][0] != 0
     }
 
+    /// The entry of slot `idx`, null unless it is live.
+    #[cfg(jit_native)]
+    pub(crate) fn arr_mirror_entry(&self, idx: u32) -> *const [u64; 2] {
+        let e = &self.arr_mirror[idx as usize];
+        if e[0] != 0 { e } else { std::ptr::null() }
+    }
+
     /// Read dense present element `i` directly through `arr_mirror` when live
     /// (zero `Heap::objs` deref, zero side-table checks).
     #[cfg(all(jit_native, not(feature = "safe-sandbox")))]

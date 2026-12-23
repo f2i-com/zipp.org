@@ -2137,13 +2137,80 @@ fn is_pure_licm_op(op: &Op, loop_stores_slot: bool) -> bool {
     }
 }
 
+/// The element stores of a loop or function that move nothing.
+#[derive(Clone, Copy, Default)]
+struct ElemStores {
+    /// To plain Arrays.
+    arrays: bool,
+    /// To buffers, through typed arrays and DataViews.
+    buffers: bool,
+}
+
+impl ElemStores {
+    fn note(&mut self, op: &Op) {
+        self.arrays |= matches!(op, Op::ArrSet { .. });
+        self.buffers |= matches!(op, Op::TaSet { .. } | Op::DvSet { .. });
+    }
+}
+
+/// Whether `v` is a read of the one shape its site has met that a call answers
+/// for any other: `guard_loop_reads` may guard it instead.
+fn guardable_read(f: &Func, v: V, generic: Option<&FxHashSet<u32>>) -> bool {
+    let inst = &f.insts[v as usize];
+    let Op::GetPropShape { shape, slow: PropSlow::Top { ip, .. }, .. } = inst.op else {
+        return false;
+    };
+    let known = |s: u32| generic.is_some_and(|g| g.contains(&s));
+    shape != crate::shape::DICT
+        && shape != crate::shape::EMPTY
+        && inst.fs.is_some_and(|fs| f.states[fs as usize].ip == ip)
+        && !known(ip)
+        && !known(ip | super::build::SPEC_ANY_BIT)
+        && !known(super::build::ALL_SITES)
+}
+
+env_off_switch! {
+    fn guard_loop_reads_enabled() = "ZIPP_NO_OPT_GUARD_LOOP_READS"
+}
+
+/// `reads` (`guardable_read`) as guards at their own bytecode, which deopt for
+/// another shape: nothing else in their loop can run user code, so that what
+/// the loop goes by (its arrays' addresses, its globals) holds throughout.
+fn guard_loop_reads(f: &mut Func, reads: &[(usize, V)]) {
+    for &(b, v) in reads {
+        let read = &f.insts[v as usize];
+        let (Op::GetPropShape { obj, shape, slot, slow: PropSlow::Top { ip, .. } }, Some(fs)) = (&read.op, read.fs)
+        else {
+            continue;
+        };
+        let (obj, shape, slot, why) = (*obj, *shape, *slot, *ip | super::build::SPEC_ANY_BIT);
+        let mut state = f.states[fs as usize].clone();
+        state.why = why;
+        f.states.push(state);
+        let vals = f.insts.len() as V;
+        f.insts.push(Inst {
+            op: Op::ShapeVals { obj, shape },
+            rep: Rep::Raw,
+            fs: Some(f.states.len() as u32 - 1),
+            block: b as B,
+        });
+        let pos = f.blocks[b].insts.iter().position(|&u| u == v).expect("the read is in its block");
+        f.blocks[b].insts.insert(pos, vals);
+        f.insts[v as usize].op = Op::LoadSlot { vals, slot };
+        f.insts[v as usize].fs = None;
+    }
+}
+
 fn is_guard_licm_op(
     op: &Op,
     loop_reshapes: bool,
     loop_stores_global: bool,
     loop_stores_slot: bool,
+    loop_stores_elem: ElemStores,
 ) -> bool {
     match op {
+        Op::ArrGet { .. } => !loop_reshapes && !loop_stores_elem.arrays,
+        Op::TaGet { .. } => !loop_reshapes && !loop_stores_elem.buffers,
         Op::LoadGlobal(_) | Op::LoadGlobalOrUndef(_) => !loop_stores_global,
         Op::GuardConstObj { .. }
         | Op::GuardClass { .. }
@@ -2151,7 +2218,9 @@ fn is_guard_licm_op(
         | Op::ClassConst { .. }
         | Op::Length { pure_deopt: true, .. } => !loop_reshapes,
         Op::GuardCharCodeStr(_) | Op::GuardSuper { .. } | Op::DvIntrinsic { .. } => !loop_reshapes && !loop_stores_slot,
-        Op::DvBase(_) | Op::DvLen { .. } | Op::TaBase { .. } | Op::TaLen { .. } => !loop_reshapes,
+        Op::DvBase(_) | Op::DvLen { .. } | Op::TaBase { .. } | Op::TaLen { .. } | Op::ArrBase(_) | Op::ArrLen { .. } => {
+            !loop_reshapes
+        }
         Op::MathGuard { .. } => !loop_reshapes && !loop_stores_global,
         Op::GuardFid { .. }
         | Op::TaggedToF64(_)
@@ -2240,13 +2309,20 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
         let mut loop_reshapes = false;
         let mut loop_stores_global = false;
         let mut loop_stores_slot = false;
+        let mut loop_stores_elem = ElemStores::default();
+        let mut reads: Vec<(usize, V)> = Vec::new();
         for b in 0..f.blocks.len() {
             if !loops[li].body[b] {
                 continue;
             }
             for &v in &f.blocks[b].insts {
                 let op = &f.insts[v as usize].op;
+                loop_stores_elem.note(op);
                 if op.may_reshape() {
+                    if guard_loop_reads_enabled() && guardable_read(f, v, generic) {
+                        reads.push((b, v));
+                        continue;
+                    }
                     loop_reshapes = true;
                     loop_stores_global = true;
                     loop_stores_slot = true;
@@ -2277,54 +2353,41 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
                     .all(|(_, _, caps)| caps.iter().all(|&(_, u)| val_ok_at_pre(u)))
         });
 
+        if !loop_reshapes && !reads.is_empty() {
+            // Worth it when something in the loop may then leave it.
+            let outside = |u: V| !loops[li].body[f.insts[u as usize].block as usize];
+            let leaves = |b: usize| {
+                f.blocks[b].insts.iter().any(|&v| {
+                    let inst = &f.insts[v as usize];
+                    let mut fixed = matches!(inst.op, Op::GetPropShape { .. })
+                        || (inst.fs.is_some()
+                            && !is_guard_licm_op(&inst.op, true, true, true, ElemStores { arrays: true, buffers: true })
+                            && is_guard_licm_op(
+                                &inst.op,
+                                false,
+                                loop_stores_global,
+                                loop_stores_slot,
+                                loop_stores_elem,
+                            ));
+                    inst.op.for_each_operand(|u| fixed &= outside(u));
+                    fixed
+                })
+            };
+            if entry_ok && (0..f.blocks.len()).any(|b| loops[li].dom_all_latches[b] && leaves(b)) {
+                guard_loop_reads(f, &reads);
+            } else {
+                loop_reshapes = true;
+                loop_stores_global = true;
+                loop_stores_slot = true;
+            }
+        }
+
         // Fixpoint selection of invariant instructions from always-executed blocks.
         let mut hoisted: Vec<(usize, V)> = Vec::new();
         let mut hoisted_set: FxHashSet<V> = FxHashSet::default();
         let mut changed = true;
         while changed {
             changed = false;
-            // Split loop-invariant monomorphic top-level `GetPropShape` reads in
-            // always-executed blocks into `ShapeVals` + `LoadSlot` when the loop
-            // neither reshapes nor writes object slots, so LICM hoists both into
-            // the preheader (e.g. `table.values` inside inner TypedArray loops).
-            if !loop_reshapes && !loop_stores_slot && entry_ok {
-                for b in 0..f.blocks.len() {
-                    if !loops[li].dom_all_latches[b] {
-                        continue;
-                    }
-                    let mut split_pos = Vec::new();
-                    for (pos, &v) in f.blocks[b].insts.iter().enumerate() {
-                        if hoisted_set.contains(&v) {
-                            continue;
-                        }
-                        let inst = &f.insts[v as usize];
-                        if let Op::GetPropShape {
-                            obj,
-                            shape,
-                            slow: PropSlow::Top { ip, .. },
-                            ..
-                        } = inst.op
-                        {
-                            let obj_b = f.insts[obj as usize].block as usize;
-                            let obj_inv = !loops[li].body[obj_b] || hoisted_set.contains(&obj);
-                            if obj_inv
-                                && shape != crate::shape::DICT
-                                && shape != crate::shape::EMPTY
-                                && inst.fs.is_some_and(|fs| f.states[fs as usize].ip == ip)
-                                && generic.is_none_or(|g| {
-                                    !g.contains(&ip) && !g.contains(&super::build::ALL_SITES)
-                                })
-                            {
-                                split_pos.push(pos);
-                            }
-                        }
-                    }
-                    for pos in split_pos.into_iter().rev() {
-                        guard_slot_read(f, b, pos, generic);
-                        changed = true;
-                    }
-                }
-            }
             for b in 0..f.blocks.len() {
                 if !loops[li].dom_all_latches[b] {
                     continue;
@@ -2362,6 +2425,7 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
                                 loop_reshapes,
                                 loop_stores_global,
                                 loop_stores_slot,
+                                loop_stores_elem,
                             )
                     };
                     if !eligible {
@@ -2679,6 +2743,12 @@ struct GvnEnv {
     /// `TaBase` and `TaLen` by their array and kind.
     ta_bases: FxHashMap<(V, u8), V>,
     ta_lens: FxHashMap<(V, u8), V>,
+    /// `ArrBase` and `ArrLen` by their array.
+    arr_bases: FxHashMap<V, V>,
+    arr_lens: FxHashMap<V, V>,
+    /// `ArrGet` and `TaGet` by their address (one array's, of one kind), key
+    /// and representation.
+    elems: FxHashMap<(V, V, Rep), V>,
     // `priv_lanes`-proved private data fields: `(obj, brand, id) -> value`.
     priv_fields: FxHashMap<(V, u64, u32), V>,
 }
@@ -2695,9 +2765,10 @@ impl GvnEnv {
                 if self.captures[0].is_some()
                     && !op.is_imm()
                     && !is_pure_licm_op(op, false)
-                    && !is_guard_licm_op(op, false, false, false)
+                    && !is_guard_licm_op(op, false, false, false, ElemStores::default())
                     && !matches!(op, Op::CharCodeAt { .. } | Op::AddIK(..) | Op::AddI(..) | Op::SubI(..) | Op::ModI(..)
-                        | Op::DvGet { .. } | Op::DvSet { .. } | Op::TaGet { .. } | Op::TaSet { .. })
+                        | Op::DvGet { .. } | Op::DvSet { .. } | Op::TaGet { .. } | Op::TaSet { .. }
+                        | Op::ArrGet { .. } | Op::ArrSet { .. })
                 {
                     self.captures = [None; 2];
                 }
@@ -2734,6 +2805,9 @@ impl GvnEnv {
         self.dv_lens.clear();
         self.ta_bases.clear();
         self.ta_lens.clear();
+        self.arr_bases.clear();
+        self.arr_lens.clear();
+        self.elems.clear();
         self.priv_fields.clear();
     }
 
@@ -3013,6 +3087,13 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
     let mut blk_stores_global = vec![false; nb];
     let mut blk_stores_slot = vec![false; nb];
     let mut blk_stores_priv = vec![false; nb];
+    let elem_stores = {
+        let mut s = ElemStores::default();
+        for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+            s.note(&f.insts[v as usize].op);
+        }
+        s.arrays || s.buffers
+    };
     for b in 0..nb {
         for &v in &f.blocks[b].insts {
             let op = &f.insts[v as usize].op;
@@ -3484,6 +3565,29 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                         None
                     }
                 }
+                Op::ArrGet { base, key, .. } | Op::TaGet { base, key, .. } => {
+                    let key = (resolve(&subst, base), resolve(&subst, key), f.insts[v as usize].rep);
+                    if let Some(&prev) = env.elems.get(&key) {
+                        Some(Some(prev))
+                    } else {
+                        env.elems.insert(key, v);
+                        None
+                    }
+                }
+                Op::ArrSet { .. } | Op::TaSet { .. } | Op::DvSet { .. } => {
+                    env.elems.clear();
+                    None
+                }
+                Op::ArrBase(obj) | Op::ArrLen { obj, .. } => {
+                    let obj = resolve(&subst, obj);
+                    let seen = if matches!(op, Op::ArrBase(_)) { &mut env.arr_bases } else { &mut env.arr_lens };
+                    if let Some(&prev) = seen.get(&obj) {
+                        Some(Some(prev))
+                    } else {
+                        seen.insert(obj, v);
+                        None
+                    }
+                }
                 Op::TaBase { obj, kind } | Op::TaLen { obj, kind, .. } => {
                     let key = (resolve(&subst, obj), kind);
                     let seen = if matches!(op, Op::TaBase { .. }) { &mut env.ta_bases } else { &mut env.ta_lens };
@@ -3628,6 +3732,9 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                 &blk_stores_slot,
                 &blk_stores_priv,
             );
+            if elem_stores {
+                child_env.elems.clear();
+            }
             if r {
                 child_env.clear_reshape();
             } else {
@@ -7991,6 +8098,10 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::TaLen { .. }
             | Op::TaGet { .. }
             | Op::TaSet { .. }
+            | Op::ArrBase(_)
+            | Op::ArrLen { .. }
+            | Op::ArrGet { .. }
+            | Op::ArrSet { .. }
             | Op::AddI(..)
             | Op::SubI(..)
             | Op::ModI(..)

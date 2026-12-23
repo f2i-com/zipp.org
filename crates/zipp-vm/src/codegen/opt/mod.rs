@@ -1881,7 +1881,7 @@ impl super::Jit {
         fb.generic.extend(sites.iter().copied());
         // A second body that deopted as often learned too slowly site by
         // site (a comparator's every compare met strings): every site.
-        if fb.rounds >= 2 {
+        if fb.rounds >= 2 && !sites.iter().all(|&s| build::widens(s)) {
             fb.generic.insert(build::ALL_SITES);
         }
         let round = fb.rounds;

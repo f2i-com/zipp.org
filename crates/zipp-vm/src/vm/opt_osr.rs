@@ -27,6 +27,12 @@ pub(crate) extern "efiapi" fn jit_osr_poll(vm: *mut core::ffi::c_void, func_id: 
     leave as u64
 }
 
+env_off_switch! {
+    /// A loop around one that has a body of its own goes to Tier O with no
+    /// region first (`Vm::osr_direct_loop`).
+    fn osr_around_enabled() = "ZIPP_NO_OPT_OSR_AROUND"
+}
+
 impl Vm<'_> {
     fn osr_poll(&mut self, func_id: u32, start: u32, at: u32) -> bool {
         self.jit.opt_poll();
@@ -64,10 +70,19 @@ impl Vm<'_> {
 
     /// The loop `head..=end` of the top frame's `func_id` came round often
     /// enough for a body, and is one Tier O serves better than any region: one
-    /// of plain ops over typed arrays whose kinds the frame shows, or around
-    /// such a loop. `None` for any other; else where the interpreter goes on,
-    /// if the body ran.
+    /// of plain ops over arrays whose elements the frame shows, or around such
+    /// a loop, or around any that has its own body: a region would run that
+    /// loop's code again in its own tier. `None` for any other; else where the
+    /// interpreter goes on, if the body ran.
     pub(crate) fn osr_direct_loop(&mut self, func_id: u32, head: u32, end: usize, base: usize) -> Option<Option<usize>> {
+        let ran = self.osr_direct_loop_in(func_id, head, end, base);
+        if ran.is_none() {
+            self.jit.osr_yield_short(func_id, head, end as u32);
+        }
+        ran
+    }
+
+    fn osr_direct_loop_in(&mut self, func_id: u32, head: u32, end: usize, base: usize) -> Option<Option<usize>> {
         self.jit.opt_poll();
         match self.jit.osr_state(func_id, head) {
             OsrState::Off => return None,
@@ -89,10 +104,19 @@ impl Vm<'_> {
                     )
                 });
                 let element = |i: &Instr| matches!(i, Instr::GetIndex { .. } | Instr::SetIndex { .. });
-                if stores || !code.iter().any(element) {
-                    return None;
+                let inner = |state| osr_around_enabled() && self.jit.osr_encloses(func_id, head, end as u32, state);
+                if inner(OsrState::Pending) {
+                    // Asked again when the inner loop's body is there or is
+                    // not to be. No region takes a loop with one on its way,
+                    // and would not be asked for a second time.
+                    self.jit.region_defer(func_id, head);
+                    return Some(None);
                 }
-                if !self.jit.osr_encloses_direct(func_id, head, end as u32) {
+                if inner(OsrState::Ready) {
+                    // Its own inner loop has shown what this one's code meets.
+                } else if stores || !code.iter().any(element) {
+                    return None;
+                } else if !self.jit.osr_encloses_direct(func_id, head, end as u32) {
                     if !code.iter().all(crate::codegen::plain_loop_op) {
                         return None;
                     }
@@ -100,6 +124,18 @@ impl Vm<'_> {
                     let p = self.func(func_id as usize);
                     let kinds = self.jit.ta_site_kinds(func_id, &p.code);
                     if (head as usize..=end).any(|ip| element(&p.code[ip]) && kinds.get(ip).is_none_or(|&k| k == 0)) {
+                        return None;
+                    }
+                    // A property of an Array's elements: a region finds their
+                    // shapes first.
+                    let any = crate::codegen::ELEM_ARRAY + 1;
+                    let reads_prop = |i: &Instr| match *i {
+                        Instr::GetProp { name, .. } => {
+                            p.string_constants.get(name as usize).is_none_or(|k| k != "length")
+                        }
+                        _ => false,
+                    };
+                    if kinds[head as usize..=end].contains(&any) && p.code[head as usize..=end].iter().any(reads_prop) {
                         return None;
                     }
                 }
@@ -202,7 +238,8 @@ impl Vm<'_> {
     /// element accesses by the values its frame at `base` holds now: those of
     /// the running loop `bounds`, or with none, at its entry, those of a
     /// parameter it never writes. A loop's array is one it does not write,
-    /// or writes last before the access, or reads from a global.
+    /// or writes last before the access, or reads from a global. A plain
+    /// Array counts in a loop, unless the write is one that appends to it.
     pub(crate) fn note_ta_kinds(&mut self, func_id: u32, base: usize, bounds: Option<(usize, usize)>) {
         if !crate::codegen::opt_ta_lane_enabled() {
             return;
@@ -216,16 +253,39 @@ impl Vm<'_> {
                 continue;
             };
             let writes = |k: &usize| crate::codegen::writes_reg(&code[*k]) == Some(obj);
-            let v = match (head..ip).rev().find(writes).map(|k| code[k]) {
-                Some(Instr::LoadGlobal { idx, .. }) => self.globals.get(idx as usize).copied(),
-                _ if (ip..=end).any(|k| writes(&k)) => None,
-                Some(_) if bounds.is_none() => None,
-                _ if bounds.is_none() && !(1..=proto.param_count).contains(&obj) => None,
-                _ => self.regs.get(base + obj as usize).copied(),
+            let v = match bounds {
+                Some(_) => self.loop_value(code, (head, end), base, ip, obj, 0),
+                None => match (0..ip).rev().find(writes).map(|k| code[k]) {
+                    Some(Instr::LoadGlobal { idx, .. }) => self.globals.get(idx as usize).copied(),
+                    None if !(ip..=end).any(|k| writes(&k)) && (1..=proto.param_count).contains(&obj) => {
+                        self.regs.get(base + obj as usize).copied()
+                    }
+                    _ => None,
+                },
             };
             if let Some(v) = v.filter(|v| v.is_heap()) {
-                if let HeapObj::TypedArray { kind: kind @ 0..=8, .. } = *self.heap.get(v.heap_index()) {
-                    seen.push((ip, kind));
+                match self.heap.get(v.heap_index()) {
+                    HeapObj::TypedArray { kind: kind @ 0..=8, .. } => seen.push((ip, *kind)),
+                    HeapObj::Array(items) if bounds.is_some() => {
+                        let appends = match *ins {
+                            Instr::SetIndex { key, .. } => self
+                                .loop_value(code, (head, end), base, ip, key, 0)
+                                // Past its end, or a hole of `new Array(n)`.
+                                .is_some_and(|k| !k.is_int() || items.get(k.as_int() as usize).is_none_or(|v| v.is_hole())),
+                            _ => false,
+                        };
+                        if !appends {
+                            // A few elements, from its start to its end.
+                            let kind = |v: &Value| match v {
+                                v if v.is_int() => crate::codegen::ELEM_INTS,
+                                v if v.is_number() => crate::codegen::ELEM_NUMS,
+                                _ => crate::codegen::ELEM_ARRAY,
+                            };
+                            let sample = items.iter().step_by(items.len() / 16 + 1).chain(items.last());
+                            seen.push((ip, sample.map(kind).max().unwrap_or(crate::codegen::ELEM_ARRAY)));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -233,6 +293,45 @@ impl Vm<'_> {
         for (ip, kind) in seen {
             self.jit.note_ta_kind(func_id, ip, len, kind);
         }
+    }
+
+    /// What register `r` holds at `at` in the loop `span`, going by the frame
+    /// at `base` as it stands at the loop's head: a value the loop leaves
+    /// alone, or puts there from a global or an element of such an Array, or
+    /// that nothing overwrites by the end of a turn.
+    fn loop_value(
+        &self,
+        code: &[Instr],
+        span: (usize, usize),
+        base: usize,
+        at: usize,
+        r: u16,
+        depth: u8,
+    ) -> Option<Value> {
+        let writes = |k: &usize| crate::codegen::writes_reg(&code[*k]) == Some(r);
+        let writer = (span.0..at).rev().find(writes);
+        match writer.map(|k| (k, code[k])) {
+            Some((_, Instr::LoadGlobal { idx, .. })) => self.globals.get(idx as usize).copied(),
+            Some((k, Instr::GetIndex { obj, key, .. })) if depth < 2 => {
+                let array = self.loop_value(code, span, base, k, obj, depth + 1).filter(|v| v.is_heap())?;
+                let HeapObj::Array(items) = self.heap.get(array.heap_index()) else {
+                    return None;
+                };
+                let i = self.loop_value(code, span, base, k, key, depth + 1).filter(|v| v.is_int());
+                items.get(i.map_or(0, |v| v.as_int() as usize)).or(items.first()).copied()
+            }
+            _ if (at..=span.1).any(|k| writes(&k)) && (writer.is_some() || !self.steps(code, span, at, r)) => None,
+            _ => self.regs.get(base + r as usize).copied(),
+        }
+    }
+
+    /// Whether the loop `span` writes `r` from `at` on only to step it by an
+    /// integer: at `at` it still holds what it does at the head.
+    fn steps(&self, code: &[Instr], span: (usize, usize), at: usize, r: u16) -> bool {
+        code[at..=span.1]
+            .iter()
+            .filter(|i| crate::codegen::writes_reg(i) == Some(r))
+            .all(|i| matches!(*i, Instr::AddInt { dst, a, .. } if dst == a))
     }
 
     /// Run the body of the loop headed at `head`, if it has one, over the top

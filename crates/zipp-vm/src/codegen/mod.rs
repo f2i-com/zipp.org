@@ -602,6 +602,13 @@ pub(crate) const BIG_LIT_BIT: u32 = 1 << 31;
 /// element kind: it met several kinds, or read past an array's end.
 pub(crate) const TA_FB_MIXED: u8 = 0xFF;
 
+/// In place of a typed array's kind: a plain Array whose elements the array
+/// mirror answers for (`Heap::arr_mirror`), by what a sample of them showed:
+/// ints, Numbers, or anything.
+pub(crate) const ELEM_INTS: u8 = 0x1D;
+pub(crate) const ELEM_NUMS: u8 = 0x1E;
+pub(crate) const ELEM_ARRAY: u8 = 0x1F;
+
 /// `arith_fb` bit: the op's double-only form met an operand that is not a
 /// number (`Jit::note_float_bail`).
 pub(crate) const ARITH_FB_OTHER: u8 = 2;
@@ -6982,8 +6989,11 @@ impl Jit {
     /// unless its site has noted one already.
     pub(crate) fn note_ta_kind(&mut self, func_id: u32, ip: usize, code_len: usize, kind: u8) {
         if self.arith_table(func_id, code_len) != 0 {
-            if let Some(b @ 0) = self.arith_fb[func_id as usize].as_mut().and_then(|t| t.get_mut(code_len + ip)) {
-                *b = kind + 1;
+            if let Some(b) = self.arith_fb[func_id as usize].as_mut().and_then(|t| t.get_mut(code_len + ip)) {
+                let arrays = ELEM_INTS + 1..=ELEM_ARRAY + 1;
+                if *b == 0 || (arrays.contains(b) && arrays.contains(&(kind + 1))) {
+                    *b = (*b).max(kind + 1);
+                }
             }
         }
     }
@@ -7000,12 +7010,14 @@ impl Jit {
         if kinds.iter().all(|&k| k == 0) || !opt::opt_ta_lane_enabled() {
             return Vec::new();
         }
+        // Not an Array's: a write there may be one that appends.
+        let shared = |k: u8| k != 0 && !(ELEM_INTS + 1..=ELEM_ARRAY + 1).contains(&k);
         let mut regs: Vec<(u16, u8)> = Vec::new();
         let sites = || code.iter().enumerate().filter_map(|(ip, i)| match *i {
             Instr::GetIndex { obj, .. } | Instr::SetIndex { obj, .. } => Some((ip, obj)),
             _ => None,
         });
-        for (ip, obj) in sites().filter(|&(ip, _)| kinds[ip] != 0) {
+        for (ip, obj) in sites().filter(|&(ip, _)| shared(kinds[ip])) {
             match regs.iter_mut().find(|r| r.0 == obj) {
                 Some(r) if r.1 != kinds[ip] => r.1 = TA_FB_MIXED,
                 Some(_) => {}

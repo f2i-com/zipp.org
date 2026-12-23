@@ -11,7 +11,7 @@
 //! inner one when it runs long without the outer coming round.
 
 use super::super::JitFn;
-use super::{build, emit, worker, Env, Job, Made, DEOPT_LIMIT, MAX_ROUNDS};
+use super::{build, emit, worker, Env, Job, Made, MAX_ROUNDS};
 use rustc_hash::FxHashSet;
 
 env_off_switch! {
@@ -65,6 +65,9 @@ pub(crate) struct OsrLoop {
     generic: FxHashSet<u32>,
     rounds: u32,
     short_runs: u32,
+    /// The runs of its body, and the cycles they took.
+    runs: u32,
+    ticks: u64,
     cross_retries: u32,
     /// What the body being made assumes of the function's global slots.
     slow_global_loads: FxHashSet<u32>,
@@ -131,6 +134,35 @@ impl super::super::Jit {
                 && l.end <= end
                 && (head, l.end) != (start, end)
         })
+    }
+
+    /// Whether a loop inside `start..=end` has a body in `state`.
+    pub(crate) fn osr_encloses(&self, func_id: u32, start: u32, end: u32, state: OsrState) -> bool {
+        self.osr_loops
+            .iter()
+            .any(|(&(f, head), l)| f == func_id && l.state == state && start <= head && l.end <= end && (head, l.end) != (start, end))
+    }
+
+    /// Tier O does not take the loop `start..=end`: bodies of loops inside it
+    /// that no region ran first, and that run for a few turns at a time, make
+    /// way for a region over the whole. With one of them in it the loop would
+    /// have none, and the interpreter's turns of it cost more than they save.
+    pub(crate) fn osr_yield_short(&mut self, func_id: u32, start: u32, end: u32) {
+        let short = |l: &OsrLoop| l.runs > 0 && l.ticks / u64::from(l.runs) < SHORT_RUN_CYCLES;
+        let heads: Vec<u32> = self
+            .osr_loops
+            .iter()
+            .filter(|(&(f, head), l)| {
+                f == func_id && l.direct && l.state == OsrState::Ready && start <= head && l.end <= end && (head, l.end) != (start, end) && short(l)
+            })
+            .map(|(k, _)| k.1)
+            .collect();
+        for head in heads {
+            if crate::jitlog_enabled() {
+                eprintln!("[jit] Tier O fn{func_id} loop at {head} OFF (short, in the loop at {start})");
+            }
+            self.osr_off(func_id, head);
+        }
     }
 
     pub(crate) fn osr_off(&mut self, func_id: u32, head: u32) {
@@ -258,6 +290,8 @@ impl super::super::Jit {
             return;
         };
         let l = self.osr_loops.get_mut(&(func_id, head)).expect("a loop with a body is known");
+        l.runs = l.runs.saturating_add(1);
+        l.ticks = l.ticks.saturating_add(ticks);
         if !(head..=l.end).contains(&ip) || ticks >= SHORT_RUN_CYCLES {
             l.short_runs = 0;
             return;
@@ -279,7 +313,8 @@ impl super::super::Jit {
         let l = self.osr_loops.get_mut(&(func_id, head)).expect("a loop with a body is known");
         l.deopts += 1;
         l.sites.insert(why);
-        let limit = if l.rounds == 0 && l.sites.len() == 1 { 16 } else { DEOPT_LIMIT };
+        // Before that many short runs take the body away with nothing learned.
+        let limit = if l.rounds == 0 && l.sites.len() == 1 { 16 } else { SHORT_RUNS - 8 };
         if l.deopts < limit {
             return;
         }
@@ -290,8 +325,13 @@ impl super::super::Jit {
             s.sort_unstable();
             eprintln!("[jit] Tier O fn{func_id} loop at {head} EVICTED ({} deopts, round {}, sites {s:?})", l.deopts, l.rounds);
         }
+        let widened = sites.iter().all(|&s| build::widens(s));
+        // The function's body has the same operations at the same places, and
+        // finds as much out only once a call.
+        let entry = |s: &u32| *s == build::ENTRY_SITE;
+        self.opt_feedback.entry(func_id).or_default().generic.extend(sites.iter().copied().filter(|s| !entry(s)));
         l.generic.extend(sites);
-        if l.rounds >= 2 {
+        if l.rounds >= 2 && !widened {
             l.generic.insert(build::ALL_SITES);
         }
         let to = if l.rounds >= MAX_ROUNDS { OsrState::Off } else { OsrState::Idle };

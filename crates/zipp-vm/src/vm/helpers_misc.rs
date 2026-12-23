@@ -2114,7 +2114,7 @@ pub(crate) unsafe extern "efiapi" fn jit_opt_deopt(
         let raw_ip = if ip == u32::MAX {
             ip
         } else {
-            ip & !((1u32 << 30) | (1u32 << 29))
+            ip & !((1u32 << 30) | (1u32 << 29) | (1u32 << 28))
         };
         let tag = if ip != u32::MAX && (ip & (1u32 << 30)) != 0 {
             " (GuardFid)"
@@ -15306,6 +15306,33 @@ pub(crate) extern "efiapi" fn jit_tierc_region_bail(
     } else {
         NOT_RUN
     }
+}
+
+/// The array mirror entry of `bits`, settled; null unless it is an Array whose
+/// elements an entry can answer for. Runs no user code, allocates nothing.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_arr_entry(vm: *mut core::ffi::c_void, bits: u64) -> *const [u64; 2] {
+    // SAFETY: the running compiled body holds no borrow of the VM.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let v = Value::from_bits(bits);
+    if !v.is_heap() || !matches!(vm.heap.get(v.heap_index()), HeapObj::Array(_)) {
+        return core::ptr::null();
+    }
+    let idx = v.heap_index();
+    if vm.arr_props.is_empty() || !vm.arr_props.contains_key(&idx) {
+        settle_arr_mirror_after_store(vm, idx);
+    }
+    vm.heap.arr_mirror_entry(idx)
+}
+
+/// Whether index `i` of the Array `bits`, past its end or a hole, reads as
+/// `undefined`: no prototype has an index. Runs no user code.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_arr_no_element(vm: *mut core::ffi::c_void, bits: u64, i: u64) -> u32 {
+    // SAFETY: a view for reading; the compiled body holds no borrow of the VM.
+    let vm = unsafe { &*(vm as *const Vm) };
+    // A negative i32 comes as an index no Array has.
+    (i < 1 << 31 && vm.hole_index_absent(Value::from_bits(bits).heap_index(), i as usize)) as u32
 }
 
 /// The slot of `Vm::ta_read_cache` for the typed array `bits`, filled; null

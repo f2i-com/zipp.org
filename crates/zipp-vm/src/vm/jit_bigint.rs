@@ -200,7 +200,7 @@ impl Vm<'_> {
         let span = if entry {
             0..code_len
         } else {
-            let ip = (why & !((1 << 30) | (1 << 29))) as usize;
+            let ip = (why & !((1 << 30) | (1 << 29) | (1 << 28))) as usize;
             ip..ip + 1
         };
         let value = |_: &Self, r: u16| {

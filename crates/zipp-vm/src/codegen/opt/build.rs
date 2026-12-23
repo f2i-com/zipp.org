@@ -27,7 +27,7 @@ use rustc_hash::FxHashMap;
 use crate::bytecode::{BitwiseOp, FuncProto, Instr, MathFn};
 use crate::value::Value;
 
-use super::super::{SuperKind, BIG_LIT_BIT};
+use super::super::{SuperKind, BIG_LIT_BIT, ELEM_ARRAY, ELEM_INTS, ELEM_NUMS};
 use super::{MathIntrinsicGuard, PropShapePlan};
 
 /// An SSA value: an index into `Func::insts`.
@@ -36,7 +36,7 @@ pub(crate) type V = u32;
 pub(crate) type B = u32;
 
 /// A value's representation (`Void`: a guard with no value).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Rep {
     I32,
     F64,
@@ -692,6 +692,19 @@ pub(crate) enum Op {
     /// `val` an i32 for an integer kind (of Uint8Clamped, an f64 too), else
     /// an f64. Nothing is written out of bounds.
     TaSet { obj: V, base: V, len: V, key: V, val: V, kind: u8 },
+    /// The address of the first element of the Array `obj`, by its mirror
+    /// entry (`Heap::arr_mirror`); deopts for anything whose elements an
+    /// entry cannot answer for.
+    ArrBase(V),
+    /// The entry's length.
+    ArrLen { obj: V, base: V },
+    /// An element. Boxed, `undefined` for a hole or past the end, a deopt when
+    /// a prototype might answer; as an I32 or F64, a deopt for any element
+    /// that is none. `obj` as in `DvGet`.
+    ArrGet { obj: V, base: V, len: V, key: V },
+    /// Overwrites an element, which moves nothing; deopts for a hole or past
+    /// the end.
+    ArrSet { obj: V, base: V, len: V, key: V, val: V },
     /// Register-based flat-ASCII `str.charCodeAt(idx)` using pre-validated `ptr`
     /// from `Op::CharCodeStr(obj)`: inline zero-FFI byte load via `this_mirror`
     /// + `[ptr + idx]`, cold pure helper `jit_char_code_at`, deopt on decline.
@@ -1773,6 +1786,7 @@ impl Op {
             | Op::GuardCharCodeStr(a)
             | Op::DvBase(a)
             | Op::TaBase { obj: a, .. }
+            | Op::ArrBase(a)
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -1868,17 +1882,17 @@ impl Op {
                 f(b);
                 f(c);
             }
-            Op::TaGet { obj: a, base: b, len: c, key: d, .. } => {
+            Op::TaGet { obj: a, base: b, len: c, key: d, .. } | Op::ArrGet { obj: a, base: b, len: c, key: d } => {
                 for u in [a, b, c, d] {
                     f(u);
                 }
             }
-            Op::TaSet { obj: a, base: b, len: c, key: d, val: e, .. } => {
+            Op::TaSet { obj: a, base: b, len: c, key: d, val: e, .. } | Op::ArrSet { obj: a, base: b, len: c, key: d, val: e } => {
                 for u in [a, b, c, d, e] {
                     f(u);
                 }
             }
-            Op::DvLen { obj: a, base: b } | Op::TaLen { obj: a, base: b, .. } => {
+            Op::DvLen { obj: a, base: b } | Op::TaLen { obj: a, base: b, .. } | Op::ArrLen { obj: a, base: b } => {
                 f(a);
                 f(b);
             }
@@ -2101,6 +2115,7 @@ impl Op {
             | Op::GuardCharCodeStr(a)
             | Op::DvBase(a)
             | Op::TaBase { obj: a, .. }
+            | Op::ArrBase(a)
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -2198,17 +2213,17 @@ impl Op {
                 *b = f(*b);
                 *c = f(*c);
             }
-            Op::TaGet { obj: a, base: b, len: c, key: d, .. } => {
+            Op::TaGet { obj: a, base: b, len: c, key: d, .. } | Op::ArrGet { obj: a, base: b, len: c, key: d } => {
                 for u in [a, b, c, d] {
                     *u = f(*u);
                 }
             }
-            Op::TaSet { obj: a, base: b, len: c, key: d, val: e, .. } => {
+            Op::TaSet { obj: a, base: b, len: c, key: d, val: e, .. } | Op::ArrSet { obj: a, base: b, len: c, key: d, val: e } => {
                 for u in [a, b, c, d, e] {
                     *u = f(*u);
                 }
             }
-            Op::DvLen { obj: a, base: b } | Op::TaLen { obj: a, base: b, .. } => {
+            Op::DvLen { obj: a, base: b } | Op::TaLen { obj: a, base: b, .. } | Op::ArrLen { obj: a, base: b } => {
                 *a = f(*a);
                 *b = f(*b);
             }
@@ -2412,6 +2427,16 @@ pub(crate) const GUARD_FID_BIT: u32 = 1 << 30;
 /// downgrades ONLY the int32 speculation to `f64` (`AddF`/`SubF`/`CmpF`)
 /// without marking the site fully `generic` (`AddT`/`CmpT`).
 pub(crate) const SPEC_I32_BIT: u32 = 1 << 29;
+/// Bit set in `FrameState::why` on a read that takes what it has always met
+/// for granted: an element that is a Number (`ELEM_NUMS`; one that is an int32
+/// has `SPEC_I32_BIT`), an object of the one shape (`hoist::guard_loop_reads`).
+/// A deopt takes that back, and leaves the site the rest it knows.
+pub(crate) const SPEC_ANY_BIT: u32 = 1 << 28;
+
+/// Whether the site `why` only has one of those to give up.
+pub(crate) fn widens(why: u32) -> bool {
+    why < GUARD_FID_BIT && why & (SPEC_I32_BIT | SPEC_ANY_BIT) != 0
+}
 
 /// Whether `generic` (`Inputs::generic`) makes the site `ip` generic.
 fn is_generic(generic: Option<&rustc_hash::FxHashSet<u32>>, ip: u32) -> bool {
@@ -2566,15 +2591,23 @@ impl Func {
 }
 
 /// The element kind the typed-array access at `ip` is compiled for
-/// (`Op::TaGet`, `Op::TaSet`), if it is; `kinds` as `Jit::ta_site_kinds`.
+/// (`Op::TaGet`, `Op::TaSet`; `Op::ArrGet` and `Op::ArrSet` for
+/// `ELEM_INTS..=ELEM_ARRAY`), if it is; `kinds` as `Jit::ta_site_kinds`.
 fn ta_kind_at(kinds: &[u8], generic: Option<&rustc_hash::FxHashSet<u32>>, ip: usize) -> Option<u8> {
     let k = kinds.get(ip)?.checked_sub(1)?;
+    let widened = |bit: u32| generic.is_some_and(|g| g.contains(&(ip as u32 | bit)));
+    let k = if k == ELEM_INTS && widened(SPEC_I32_BIT) { ELEM_NUMS } else { k };
+    let k = if k == ELEM_NUMS && widened(SPEC_ANY_BIT) { ELEM_ARRAY } else { k };
     (!is_generic(generic, ip as u32)).then_some(k)
 }
 
 /// What an element of `kind` is read as.
 fn ta_rep(kind: u8) -> Rep {
-    if kind <= 5 { Rep::I32 } else { Rep::F64 }
+    match kind {
+        0..=5 | ELEM_INTS => Rep::I32,
+        ELEM_ARRAY => Rep::Tagged,
+        _ => Rep::F64,
+    }
 }
 
 /// The typed-array records a body keeps, as Tier C's `ta_cache_regs`.
@@ -3281,6 +3314,7 @@ fn result_rep(i: &Instr, reps: &[Rep], p: &FuncProto, call: Rep, over: Option<Re
     }
     Some(match *i {
         Instr::LoadInt { .. } | Instr::BitNot { .. } => Rep::I32,
+        Instr::ToPropKey { src, .. } if reps[src as usize] == Rep::I32 => Rep::I32,
         Instr::LoadConst { idx, .. } => {
             let c = p.constants[idx as usize];
             if c.is_int() {
@@ -8156,11 +8190,25 @@ fn translate(
                 Some(s),
             );
         }
-        Instr::GetIndex { dst, obj, key } if ta_kind_at(f.ta_kinds, f.generic, ip).is_some() => {
+        Instr::GetIndex { dst, obj, key }
+            if ta_kind_at(f.ta_kinds, f.generic, ip)
+                .is_some_and(|kind| kind != ELEM_ARRAY || !b.elided_array(defs[obj as usize])) =>
+        {
             let kind = ta_kind_at(f.ta_kinds, f.generic, ip)?;
             let o = b.tagged(defs[obj as usize]);
             let key = b.index_key(defs[key as usize]);
             let s = fs.id(b, defs);
+            if (ELEM_INTS..=ELEM_ARRAY).contains(&kind) {
+                let base = b.push_out(Op::ArrBase(o), Rep::Raw, Some(s));
+                let len = b.push_out(Op::ArrLen { obj: o, base }, Rep::Raw, Some(s));
+                let s = match kind {
+                    ELEM_INTS => fs.id_why(b, defs, ip as u32 | SPEC_I32_BIT),
+                    ELEM_NUMS => fs.id_why(b, defs, ip as u32 | SPEC_ANY_BIT),
+                    _ => s,
+                };
+                defs[dst as usize] = b.push_out(Op::ArrGet { obj: o, base, len, key }, ta_rep(kind), Some(s));
+                return Some(Flow::Next);
+            }
             let base = b.push_out(Op::TaBase { obj: o, kind }, Rep::Raw, Some(s));
             let len = b.push_out(Op::TaLen { obj: o, base, kind }, Rep::Raw, Some(s));
             let rep = if kind <= 6 { Rep::I32 } else { Rep::F64 };
@@ -8177,6 +8225,14 @@ fn translate(
             let o = b.tagged(defs[obj as usize]);
             let key = b.index_key(defs[key as usize]);
             let val = defs[val as usize];
+            if (ELEM_INTS..=ELEM_ARRAY).contains(&kind) {
+                let val = if b.rep(val) == Rep::F64 { val } else { b.tagged(val) };
+                let s = fs.id(b, defs);
+                let base = b.push_out(Op::ArrBase(o), Rep::Raw, Some(s));
+                let len = b.push_out(Op::ArrLen { obj: o, base }, Rep::Raw, Some(s));
+                b.push_out(Op::ArrSet { obj: o, base, len, key, val }, Rep::Void, Some(s));
+                return Some(Flow::Next);
+            }
             let val = match kind {
                 2 if b.rep(val) != Rep::I32 => b.f64(val, fs, defs),
                 0..=6 => b.i32(val, fs, defs),
@@ -10604,6 +10660,11 @@ fn translate(
                 Some(s),
             );
         }
+        // An int is its own key, and the access throws for a base that is
+        // nullish.
+        Instr::ToPropKey { dst, src, .. } if b.rep(defs[src as usize]) == Rep::I32 => {
+            defs[dst as usize] = defs[src as usize];
+        }
         Instr::ToPropKey { dst, obj, src } => {
             // A literal's computed key (`{ [NEXT]: v }`): the base is the
             // literal's placeholder, a number, so only the key is looked at,
@@ -12444,6 +12505,39 @@ impl Builder<'_> {
         let shr = op == BigArith::Shr;
         let ok = if shr { (if signed { 17 } else { 18 }..64).contains(&k) } else { (0..1 << 46).contains(&k) };
         ok.then(|| self.emit(Op::BigRawBit { raw, k: k as u64, shr, signed }, Rep::Tagged))
+    }
+
+    /// Whether a later pass may do without the array `v`, telling the uses of
+    /// it by `Op::GetIndex`: a match result of which only the captures read
+    /// are made (`hoist::optimize_regexp_exec`), the parts of a `split` by a
+    /// literal (`hoist::split_summary_plan`), and `[x]` where the other arm
+    /// has a list (`hoist::specialize_singleton_array_phi`). Their elements
+    /// are read once or twice, so the array's entry would cost more than it
+    /// saves.
+    fn elided_array(&self, v: V) -> bool {
+        use crate::bytecode::RegExpMethod as R;
+        let op = |v: V| &self.insts[v as usize].op;
+        match op(v) {
+            Op::RegExpMethod { op: R::Exec | R::Match, .. } => true,
+            Op::CallOut { argc: 1, lane: CallLane::Plain { this_v: Some(_), args_v: [Some(sep), None, None], .. }, .. } => {
+                matches!(op(*sep), Op::AllocOut { helper, .. } if *helper == crate::vm::jit_new_regexp_ic as *const () as u64)
+            }
+            Op::Phi(inputs) => inputs
+                .iter()
+                .any(|&i| (i as usize) < self.insts.len() && matches!(op(i), Op::NewArrayLit { vals, .. } if vals.len() == 1)),
+            // The value of an iterator's step, made right after it.
+            Op::WindowLoad(r) => {
+                let Some(step) = (v as usize).checked_sub(1).map(|i| &self.insts[i]) else { return false };
+                let Op::IterStep { value_dst, iter, .. } = step.op else { return false };
+                let Some(sid) = step.fs.filter(|_| value_dst == *r) else { return false };
+                let from = self.states[sid as usize].regs.iter().find(|&&(reg, _)| reg == iter);
+                from.is_some_and(|&(_, it)| match op(it) {
+                    Op::IterPure { src, .. } => matches!(op(*src), Op::RegExpMethod { op: R::MatchAll, .. }),
+                    _ => false,
+                })
+            }
+            _ => false,
+        }
     }
 
     /// `v` as an element key: a Number as it is (an i32 or a double), any

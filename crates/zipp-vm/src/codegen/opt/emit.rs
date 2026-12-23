@@ -611,6 +611,30 @@ enum ColdTask {
         kind: u8,
         stub: DynamicLabel,
     },
+    /// `obj`'s array mirror entry is not live: settled, or `stub`.
+    ArrEntry {
+        lbl: DynamicLabel,
+        have: DynamicLabel,
+        obj: V,
+        stub: DynamicLabel,
+    },
+    /// The element at `rb + rax * 8`, whose tag less an int's is in ecx, as a
+    /// double in `d`; `stub` unless it is an int.
+    ArrIntElement {
+        lbl: DynamicLabel,
+        done: DynamicLabel,
+        rb: u8,
+        d: u8,
+        stub: DynamicLabel,
+    },
+    /// No element at rax: `undefined` in `d`, or `stub`.
+    ArrNoElement {
+        lbl: DynamicLabel,
+        done: DynamicLabel,
+        obj: V,
+        d: u8,
+        stub: DynamicLabel,
+    },
     TaggedToI32Prim {
         lbl: DynamicLabel,
         done: DynamicLabel,
@@ -2712,6 +2736,28 @@ impl Em<'_> {
         }
         dynasm!(self.ops ; => have);
         self.deferred_cold.push(ColdTask::DvWindowFill { lbl, have, obj, stub });
+    }
+
+    /// r10 = the live mirror entry of the Array in `ro` (`obj`), settled first
+    /// when it is not live; `fs` for anything with none. Clobbers rcx.
+    fn arr_entry(&mut self, ro: u8, obj: V, fs: Option<u32>) {
+        let stub = self.use_stub(fs);
+        let (lbl, have) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        dynasm!(self.ops
+            ; mov r10, Rq(ro)
+            ; shr r10, 48
+            ; cmp r10d, 0x7FFD
+            ; jne => stub
+            ; mov r10d, Rd(ro)
+            ; cmp r10d, [rdi + crate::vm::host_api::JIT_ARR_MIRROR_LEN_OFFSET as i32]
+            ; jae => lbl
+            ; shl r10, 4
+            ; add r10, [rdi + crate::vm::host_api::JIT_ARR_MIRROR_RAW_OFFSET as i32]
+            ; cmp QWORD [r10], 0
+            ; je => lbl
+            ; => have
+        );
+        self.deferred_cold.push(ColdTask::ArrEntry { lbl, have, obj, stub });
     }
 
     /// r10 = the `Vm::ta_read_cache` slot that describes the typed array in
@@ -9579,6 +9625,107 @@ impl Em<'_> {
                     _ => dynasm!(self.ops ; mov DWORD [Rq(rb) + rax], ecx),
                 }
             }
+            Op::ArrBase(obj) => {
+                let ro = self.gpr(obj, RDX);
+                let (d, st) = self.dst_gpr(v);
+                self.arr_entry(ro, obj, fs);
+                dynasm!(self.ops ; mov Rq(d), [r10]);
+                self.done_gpr(d, st);
+                self.dv_r10 = (d != R10).then(|| (obj, self.ops.offset().0));
+            }
+            Op::ArrLen { obj, .. } => {
+                let (d, st) = self.dst_gpr(v);
+                // Right behind its `ArrBase`, r10 still holds the entry.
+                if self.dv_r10.take() != Some((obj, self.ops.offset().0)) {
+                    let ro = self.gpr(obj, RDX);
+                    self.arr_entry(ro, obj, fs);
+                }
+                dynasm!(self.ops ; mov Rq(d), [r10 + 8]);
+                self.done_gpr(d, st);
+            }
+            Op::ArrGet { obj, base, len, key } => {
+                let stub = self.use_stub(fs);
+                let (lbl, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                self.index_to_rax(key, stub);
+                let rl = self.gpr(len, R11);
+                let boxed = self.rep(v) == Rep::Tagged;
+                dynasm!(self.ops ; cmp rax, Rq(rl) ; jae => if boxed { lbl } else { stub });
+                let rb = self.gpr(base, R10);
+                match self.rep(v) {
+                    Rep::I32 => {
+                        let (d, st) = self.dst_gpr(v);
+                        dynasm!(self.ops
+                            ; movzx ecx, WORD [Rq(rb) + rax * 8 + 6]
+                            ; cmp ecx, 0x7FF9
+                            ; jne => stub
+                            ; mov Rd(d), [Rq(rb) + rax * 8]
+                        );
+                        self.done_gpr(d, st);
+                        return;
+                    }
+                    Rep::F64 => {
+                        let (d, st) = self.dst_xmm(v);
+                        dynasm!(self.ops
+                            ; movzx ecx, WORD [Rq(rb) + rax * 8 + 6]
+                            ; sub ecx, 0x7FF9
+                            ; cmp ecx, 4
+                            ; jbe => lbl
+                            ; movsd Rx(d), [Rq(rb) + rax * 8]
+                            ; => done
+                        );
+                        self.deferred_cold.push(ColdTask::ArrIntElement { lbl, done, rb, d, stub });
+                        self.done_xmm(d, st);
+                        return;
+                    }
+                    _ => {}
+                }
+                let (d, st) = self.dst_gpr(v);
+                // `d` may be `obj`'s register, which is read again if there is
+                // no element there.
+                dynasm!(self.ops
+                    ; mov r11, QWORD crate::codegen::ARR_HOLE_BITS as i64
+                    ; mov rcx, [Rq(rb) + rax * 8]
+                    ; cmp rcx, r11
+                    ; je => lbl
+                    ; mov Rq(d), rcx
+                );
+                dynasm!(self.ops ; => done);
+                self.deferred_cold.push(ColdTask::ArrNoElement { lbl, done, obj, d, stub });
+                self.done_gpr(d, st);
+            }
+            Op::ArrSet { obj, base, len, key, val } => {
+                let stub = self.use_stub(fs);
+                self.index_to_rax(key, stub);
+                let rl = self.gpr(len, R11);
+                dynasm!(self.ops ; cmp rax, Rq(rl) ; jae => stub);
+                let rb = self.gpr(base, R10);
+                dynasm!(self.ops
+                    ; lea r10, [Rq(rb) + rax * 8]
+                    ; mov rcx, QWORD crate::codegen::ARR_HOLE_BITS as i64
+                    ; cmp [r10], rcx
+                    ; je => stub
+                );
+                if self.rep(val) == Rep::F64 {
+                    let xv = self.xmm(val, X1);
+                    self.box_f64(xv, R11);
+                    dynasm!(self.ops ; mov [r10], r11);
+                    return;
+                }
+                let rv = self.gpr(val, 1);
+                dynasm!(self.ops ; mov [r10], Rq(rv));
+                if !self.is_known_non_heap(val) {
+                    let (barrier, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                    dynasm!(self.ops
+                        ; mov rax, Rq(rv)
+                        ; mov rcx, rax
+                        ; shr rcx, 48
+                        ; cmp ecx, 0x7FFD
+                        ; je => barrier
+                        ; => done
+                    );
+                    self.deferred_cold.push(ColdTask::StoreBarrierNoVol { lbl: barrier, done, obj: Some(obj) });
+                }
+            }
             Op::TaBase { obj, kind } => {
                 let ro = self.gpr(obj, RDX);
                 let (d, st) = self.dst_gpr(v);
@@ -14714,6 +14861,54 @@ impl Em<'_> {
                     dynasm!(self.ops ; mov edx, Rd(ro));
                 }
                 self.emit_store_barrier_no_vol(done);
+            }
+            ColdTask::ArrEntry { lbl, have, obj, stub } => {
+                dynasm!(self.ops ; => lbl);
+                self.save_vol();
+                let ro = self.gpr(obj, RDX);
+                dynasm!(self.ops
+                    ; mov rdx, Rq(ro)
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD crate::vm::jit_arr_entry as *const () as i64
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops
+                    ; mov r10, rax
+                    ; test rax, rax
+                    ; jnz => have
+                    ; jmp => stub
+                );
+            }
+            ColdTask::ArrIntElement { lbl, done, rb, d, stub } => {
+                dynasm!(self.ops
+                    ; => lbl
+                    ; test ecx, ecx
+                    ; jnz => stub
+                    ; mov ecx, [Rq(rb) + rax * 8]
+                    ; xorps Rx(d), Rx(d)
+                    ; cvtsi2sd Rx(d), ecx
+                    ; jmp => done
+                );
+            }
+            ColdTask::ArrNoElement { lbl, done, obj, d, stub } => {
+                dynasm!(self.ops ; => lbl);
+                self.save_vol();
+                let ro = self.gpr(obj, RDX);
+                dynasm!(self.ops
+                    ; mov rdx, Rq(ro)
+                    ; mov r8, rax
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD crate::vm::jit_arr_no_element as *const () as i64
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops
+                    ; test eax, eax
+                    ; jz => stub
+                    ; mov Rq(d), QWORD Value::UNDEFINED.bits() as i64
+                    ; jmp => done
+                );
             }
             ColdTask::TaWindowFill { lbl, have, obj, kind, stub } => {
                 dynasm!(self.ops ; => lbl);
@@ -22522,6 +22717,9 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::TaBase { .. }
         | Op::TaLen { .. }
         | Op::TaGet { .. }
+        | Op::ArrBase(_)
+        | Op::ArrLen { .. }
+        | Op::ArrGet { .. }
         | Op::StrCase { .. }
         | Op::GetIndex { .. }
         | Op::LoadGlobal(_)
@@ -23835,6 +24033,9 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::DvLen { .. }
             | Op::TaBase { .. }
             | Op::TaLen { .. }
+            | Op::ArrBase(_)
+            | Op::ArrLen { .. }
+            | Op::ArrGet { .. }
             | Op::GetIndex { .. }
             | Op::HasProp { .. }
         | Op::TryArrSearch { .. }
@@ -23997,6 +24198,10 @@ fn compute_ta_hoist_plan(
                     | Op::TaLen { .. }
                     | Op::TaGet { .. }
                     | Op::TaSet { .. }
+                    | Op::ArrBase(_)
+                    | Op::ArrLen { .. }
+                    | Op::ArrGet { .. }
+                    | Op::ArrSet { .. }
                     | Op::Length { pure_deopt: true, .. }
                     | Op::MathGuard { .. }
                     | Op::GuardSuper { .. }
