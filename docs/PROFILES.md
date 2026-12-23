@@ -24,23 +24,23 @@ one. See [`SECURITY.md`](../SECURITY.md) for the full deployment checklist.
 
 ## Browser downloads
 
-Download the [v0.0.51 embed kit](https://github.com/f2i-com/zipp.org/releases/download/v0.0.51/zipp-0.0.51-wasm-embed-kit.zip)
-and one [engine from the same release](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.51).
+Download the [v0.0.52 embed kit](https://github.com/f2i-com/zipp.org/releases/download/v0.0.52/zipp-0.0.52-wasm-embed-kit.zip)
+and one [engine from the same release](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.52).
 The archive contains the loader, host SDK, examples and `modules.json`.
 That manifest lists the exact size and SHA-256 digest for each file.
 
-| Use case | File | v0.0.51 bytes | v0.0.51 Brotli bytes |
+| Use case | File | v0.0.52 bytes | v0.0.52 Brotli bytes |
 | --- | --- | ---: | ---: |
-| JavaScript without `Intl` or `Temporal` | `zipp-0.0.51-javascript-lite.wasm` | 2,598,961 | 791,799 |
-| JavaScript including `Intl` and `Temporal` | `zipp-0.0.51-javascript.wasm` | 4,323,418 | 1,250,631 |
-| JavaScript and TypeScript | `zipp-0.0.51-javascript-typescript.wasm` | 4,674,245 | 1,331,288 |
-| JavaScript and Python with torch | `zipp-0.0.51-javascript-python.wasm` | 9,100,821 | 2,226,620 |
-| JavaScript and Python with optional torch | `zipp-0.0.51-javascript-python-base.wasm` | 7,078,858 | 1,851,332 |
-| [Torch package](../crates/zipp-wasm/README.md#adding-torch-to-python) for the Python base engine | `zipp-0.0.51-torch-package.wasm` | 2,163,109 | 403,203 |
-| JavaScript and PHP | `zipp-0.0.51-javascript-php.wasm` | 5,826,064 | 1,572,737 |
-| JavaScript and Rust | `zipp-0.0.51-javascript-rust.wasm` | 5,327,855 | 1,456,401 |
+| JavaScript without `Intl` or `Temporal` | `zipp-0.0.52-javascript-lite.wasm` | 2,759,141 | 837,158 |
+| JavaScript including `Intl` and `Temporal` | `zipp-0.0.52-javascript.wasm` | 4,349,183 | 1,257,697 |
+| JavaScript and TypeScript | `zipp-0.0.52-javascript-typescript.wasm` | 4,707,097 | 1,340,279 |
+| JavaScript and Python with torch | `zipp-0.0.52-javascript-python.wasm` | 9,295,059 | 2,269,195 |
+| JavaScript and Python with optional torch | `zipp-0.0.52-javascript-python-base.wasm` | 7,272,981 | 1,894,187 |
+| [Torch package](../crates/zipp-wasm/README.md#adding-torch-to-python) for the Python base engine | `zipp-0.0.52-torch-package.wasm` | 2,163,109 | 403,102 |
+| JavaScript and PHP | `zipp-0.0.52-javascript-php.wasm` | 6,119,651 | 1,642,214 |
+| JavaScript and Rust | `zipp-0.0.52-javascript-rust.wasm` | 6,236,804 | 1,711,268 |
 
-The [release comparison](../bench/comparison/0.0.51.md#webassembly-downloads) shows the change in each download since v0.0.50. The playground loads extracted modules with separate JavaScript glue, so its file sizes differ.
+The [release comparison](../bench/comparison/0.0.52.md#webassembly-downloads) shows the change in each download since v0.0.51. The playground loads extracted modules with separate JavaScript glue, so its file sizes differ.
 
 ### Try Lite
 
@@ -51,7 +51,7 @@ bytes in the view, even though its backing buffer contains five bytes.
 ```js
 import { loadZipp } from "./zipp.mjs";
 
-const zipp = await loadZipp("./zipp-0.0.51-javascript-lite.wasm");
+const zipp = await loadZipp("./zipp-0.0.52-javascript-lite.wasm");
 const sandbox = await zipp.createSandbox();
 try {
   const result = await sandbox.run(`

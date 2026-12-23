@@ -1,5 +1,14 @@
 # ZIPP benchmark guide
 
+## Published v0.0.52 binaries
+
+The [23 December comparison](comparison/0.0.52.md) covers the published Windows
+downloads of v0.0.52 and v0.0.51. Explore the [interactive charts](https://www.zipp.org/#benchmarks)
+or inspect the [runtime captures](homepage/README.md), [web applications](comparison/0.0.52-apps.json),
+[Rust programs](rust/README.md) and [WebAssembly sizes](comparison/0.0.52.md#webassembly-downloads).
+The [release notes](../docs/releases/0.0.52.md#performance) also compare the
+JavaScript JIT on and off on Linux ARM64.
+
 ## Published v0.0.51 binaries
 
 The [22 December comparison](comparison/0.0.51.md) uses the Windows

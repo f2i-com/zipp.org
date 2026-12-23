@@ -9,7 +9,7 @@ import { RepositoryActivity } from './RepositoryActivity'
 import { ProjectPlayground } from './ProjectPlayground'
 import { EmbedSection } from './EmbedSection'
 import { BenchmarkSection } from './BenchmarkSection'
-import { jsScripts, jsWins } from './RuntimeChart'
+import { jsScripts, jsVersion, jsWins } from './RuntimeChart'
 import { test262Summary } from './repoData'
 
 const GITHUB_URL = 'https://github.com/f2i-com/zipp.org'
@@ -429,7 +429,7 @@ const pipeline = [
   ['01', 'Source', 'JS, TS, Python, PHP, Rust, Lua'],
   ['02', 'Front end', 'Modular C-ABI v2 plugins'],
   ['03', 'Bytecode', 'Shared ZBC register VM'],
-  ['04', 'Hot code', 'x86-64 Tier O OSR JIT'],
+  ['04', 'Hot code', 'x86-64 and Linux ARM64 JIT'],
 ]
 
 function ArrowIcon() {
@@ -652,7 +652,7 @@ function App() {
             ))}
           </svg>
           <div className="hero-copy">
-            <a className="version-link" href="/releases/"><span>v{EMBED_RELEASE}</span> What’s new in ZIPP <ArrowIcon /></a>
+            <a className="version-link" href="/releases/"><span>v{EMBED_RELEASE}</span> Linux ARM64 JIT and Lua 5.4 <ArrowIcon /></a>
             <h1>Six languages.<br /><em>One runtime.</em></h1>
             <p className="hero-intro">
               Run JavaScript, TypeScript, Python, PHP, Rust and Lua on a single virtual machine.
@@ -673,7 +673,7 @@ function App() {
 
         <section className="release-strip" aria-label="Release highlights">
           <div className="section-wrap">
-            <a href="/?bench=javascript&build=release#benchmarks"><strong>{jsWins} of {jsScripts}</strong><span>JS scripts faster than Node.js · v{EMBED_RELEASE}</span></a>
+            <a href="/?bench=javascript&build=release#benchmarks"><strong>{jsWins} of {jsScripts}</strong><span>JS scripts faster than Node.js · v{jsVersion}</span></a>
             <a href="#embed"><strong>{formatMegabytes(ENGINES[0].bytes)}</strong><span>JavaScript Wasm</span></a>
             <a href="#embed"><strong>{formatMegabytes(ENGINES[1].bytes)}</strong><span>JavaScript Lite Wasm</span></a>
             <div><ConformanceLink stats={stats} /><span>Test262 conformance</span></div>
@@ -799,10 +799,10 @@ function App() {
                 <div><span>Persistent VM</span><span>Native JIT</span><span>Host controls</span></div>
               </article>
               <article>
-                <span className="runtime-platform">Native / aarch64</span>
-                <h3>A guarded baseline for integer hot paths.</h3>
-                <p>Bounded call-free integer functions and numeric loops can run natively, with exact-instruction fallback whenever a guard declines.</p>
-                <div><span>Baseline JIT</span><span>Register VM</span><span>Exact fallback</span></div>
+                <span className="runtime-platform">Native / Linux ARM64</span>
+                <h3>JavaScript JIT on Arm.</h3>
+                <p>The Linux ARM64 CLI compiles hot JavaScript functions to machine code. Set <code>ZIPP_A64_JIT=0</code> to compare your workload with the interpreter.</p>
+                <div><span>JavaScript</span><span>Native JIT</span><span>Register VM</span></div>
               </article>
               <article>
                 <span className="runtime-platform">Browser / wasm32</span>

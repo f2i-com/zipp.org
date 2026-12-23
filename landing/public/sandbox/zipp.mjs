@@ -26,7 +26,7 @@
 // Node from a `data:` URL; a Content-Security-Policy must allow one of them
 // in `script-src`. One file, no dependencies: copy it anywhere.
 
-export const ZIPP_LOADER_VERSION = "1.5.0";
+export const ZIPP_LOADER_VERSION = "1.5.1";
 
 const GLUE_SECTION = "zipp.glue";
 const META_SECTION = "zipp.meta";
@@ -288,6 +288,24 @@ export async function loadZipp(source, options = {}) {
     throw new Error(`zipp: expected ZIPP ${options.expectVersion}, got ${meta.version}`);
   }
   const hasPython = typeof bindings.addPythonPackage === "function";
+  // A trap leaves its instance's stack and data as they were at that moment,
+  // so no new engine goes into it: a fresh instance of the same modules takes
+  // its place, and `zipp.bindings` and `zipp.Engine` become that one's.
+  let replacing = null;
+  const replaceInstance = () => {
+    replacing ??= instantiate(module, zipp.packages).then(
+      fresh => {
+        zipp.bindings = fresh.bindings;
+        zipp.Engine = fresh.bindings.Engine;
+        replacing = null;
+      },
+      error => {
+        replacing = null;
+        throw error;
+      },
+    );
+    return replacing;
+  };
   const zipp = {
     meta,
     profile,
@@ -304,7 +322,11 @@ export async function loadZipp(source, options = {}) {
      * permissions, limits on time, or Worker isolation, use createSandbox.
      */
     run(code, { language = "javascript", instructionBudget = null } = {}) {
-      const engine = new bindings.Engine();
+      if (trapped.has(zipp.Engine)) {
+        replaceInstance().catch(() => { /* the next run asks again */ });
+        throw new ZippSandboxError("resource", "zipp: an earlier program stopped this engine, and it is being loaded again; run this once it has, or use createSandbox, which waits for it", { terminal: true });
+      }
+      const engine = new zipp.Engine();
       try {
         engine.setSyncHostCapabilities([]);
         if (instructionBudget != null) engine.setInstructionBudget(instructionBudget);
@@ -321,7 +343,8 @@ export async function loadZipp(source, options = {}) {
     },
 
     /** Create a sandbox for one program; see README.md. */
-    createSandbox(sandboxOptions = {}) {
+    async createSandbox(sandboxOptions = {}) {
+      if (trapped.has(zipp.Engine)) await replaceInstance();
       return createSandbox(zipp, sandboxOptions);
     },
 
@@ -336,7 +359,8 @@ export async function loadZipp(source, options = {}) {
       if (torchMeta && (torchMeta.variant !== "torch-package" || torchMeta.version !== meta.version)) {
         throw new Error(`zipp: expected the ${meta.version} torch package, got ${torchMeta.variant} ${torchMeta.version}`);
       }
-      const result = installTorch(bindings, await WebAssembly.instantiate(torch, {}));
+      if (trapped.has(zipp.Engine)) await replaceInstance();
+      const result = installTorch(zipp.bindings, await WebAssembly.instantiate(torch, {}));
       zipp.packages = Object.freeze([...zipp.packages, torch]);
       return result;
     },
@@ -370,11 +394,34 @@ function closeEngine(engine) {
   }
 }
 
+// The Engine classes whose instance has trapped: the host ended a call inside
+// the module (its memory or the stack ran out) and nothing in it unwound.
+const trapped = new WeakSet();
+
+// Whether a throw was such a trap. An error the engine reports is a value it
+// returned, and leaves it answering; a trap leaves the engine borrowed by the
+// call that never returned, so that even reading `disposed` throws.
+function isTrap(engine, thrown) {
+  if (thrown instanceof WebAssembly.RuntimeError) return true;
+  try {
+    void engine.disposed;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 // The engine's own account of a thrown error: its kind (guest, source,
 // resource, conversion, usage) and whether it disposed the engine, never
-// the message text a guest controls.
+// the message text a guest controls. After a trap it has none to give.
 function failure(engine, thrown, phase) {
   const error = asError(thrown);
+  if (isTrap(engine, thrown)) {
+    trapped.add(engine.constructor);
+    const stopped = new ZippSandboxError("resource", `zipp: the program stopped the engine (${error.message})`, { terminal: true });
+    stopped.cause = error;
+    return stopped;
+  }
   let kind = "guest";
   try {
     kind = engine.lastErrorKind() || kind;
@@ -402,7 +449,7 @@ const NETWORK_OPTIONS = new Set(["allow", "methods", "maxResponseBytes", "timeou
 const STORAGE_OPTIONS = new Set(["initial", "quota", "backend", "prefix"]);
 const FILES_OPTIONS = new Set(["files", "writable", "quota"]);
 const DEFAULT_TIMEOUT_MS = 30000;
-const MAX_RESPONSE_BYTES = 1000000; // a guest string holds at most 1,048,576 bytes
+const MAX_RESPONSE_BYTES = 1000000; // far below `profile.limits.guestStringBytes`
 const STORAGE_QUOTA = 5000000;
 const FILES_QUOTA = 16000000;
 
@@ -739,14 +786,19 @@ function sandboxCore(bindings, spec, dispatch, backend) {
     state = "dead";
     return dead;
   }
+  // The failure of a call into the engine, which ends here if it was terminal.
+  function failed(thrown) {
+    const error = failure(engine, thrown, "call");
+    return error.terminal ? kill(error) : error;
+  }
   function collect() {
     for (;;) {
       let page;
       try {
         page = engine.takeOutput();
-      } catch (error) {
-        if (engine.disposed === true) return;
-        throw error;
+      } catch (thrown) {
+        if (!isTrap(engine, thrown) && engine.disposed === true) return;
+        throw failed(thrown);
       }
       if (!Array.isArray(page) || page.length === 0) return;
       for (const line of page) output.push(line);
@@ -777,7 +829,11 @@ function sandboxCore(bindings, spec, dispatch, backend) {
       check();
       let status;
       do {
-        status = engine.drainPendingHostCallsStatus();
+        try {
+          status = engine.drainPendingHostCallsStatus();
+        } catch (thrown) {
+          throw failed(thrown);
+        }
         for (const call of status.calls) {
           const controller = new AbortController();
           outstanding.add(controller);
@@ -814,9 +870,7 @@ function sandboxCore(bindings, spec, dispatch, backend) {
       try {
         engine.resolveHostCallback(next.call.id, next.result);
       } catch (thrown) {
-        const error = failure(engine, thrown, "call");
-        if (error.terminal) throw kill(error);
-        throw error;
+        throw failed(thrown);
       }
       collect();
     }
@@ -857,9 +911,7 @@ function sandboxCore(bindings, spec, dispatch, backend) {
       try {
         value = scriptLanguage(spec.language) ? engine.callFunction(String(name), args) : engine.pythonCall(String(name), args);
       } catch (thrown) {
-        const error = failure(engine, thrown, "call");
-        if (error.terminal) throw kill(error);
-        throw error;
+        throw failed(thrown);
       }
       collect();
       await settle(deadline);
@@ -872,6 +924,7 @@ function sandboxCore(bindings, spec, dispatch, backend) {
       check();
       return engine.resourceUsage();
     },
+    stopped: () => state === "dead",
     close() {
       if (state !== "dead") {
         closeEngine(engine);
@@ -1158,7 +1211,7 @@ async function createSandbox(zipp, options) {
         core.close();
         requests.close(new ZippSandboxError("closed", "zipp: the sandbox is closed", { terminal: true }));
       },
-      closed: () => closed,
+      closed: () => closed || core.stopped(),
     });
   }
   return isolatedSandbox(zipp, spec, requests, workerUrl);
@@ -1311,7 +1364,7 @@ function serveSandbox(port) {
         const { bindings } = await instantiate(engine, packages);
         core = sandboxCore(bindings, spec, dispatch, null);
         reply(true, null);
-      } else if (core && typeof core[message.type] === "function" && message.type !== "close") {
+      } else if (core && ["run", "call", "snapshot", "usage"].includes(message.type)) {
         reply(true, await core[message.type](...message.args));
       } else {
         reply(false, { category: "usage", message: `zipp: unknown sandbox request ${message.type}`, terminal: false, output: [] });

@@ -1,8 +1,8 @@
 import data from './benchmark-data.json'
-import jsCapture from '../../bench/homepage/0.0.50-javascript.json?url&no-inline'
-import phpCapture from '../../bench/homepage/0.0.50-php.json?url&no-inline'
-import pyCapture from '../../bench/homepage/0.0.50-python.json?url&no-inline'
-import startupCapture from '../../bench/homepage/0.0.50-startup.json?url&no-inline'
+import jsCapture from '../../bench/homepage/0.0.52-javascript.json?url&no-inline'
+import phpCapture from '../../bench/homepage/0.0.52-php.json?url&no-inline'
+import pyCapture from '../../bench/homepage/0.0.52-python.json?url&no-inline'
+import startupCapture from '../../bench/homepage/0.0.52-startup.json?url&no-inline'
 
 const suites = data.latest.runtimes
 const downloads = { javascript: jsCapture, php: phpCapture, python: pyCapture }
@@ -24,6 +24,7 @@ const dateLabel = (day: string) => new Date(day + 'T00:00:00Z').toLocaleDateStri
   day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC',
 })
 
+export const jsVersion = data.latest.version
 export const jsScripts = suites.javascript.rows.length
 export const jsWins = suites.javascript.rows.filter(row => row.wall[0] < row.wall[1]).length
 
@@ -119,14 +120,14 @@ export function RuntimeChart({ language, build, params, changeSetting }: ChartSe
           'Work time covers the timed function and any JIT compilation inside it. It excludes process startup.'}
         {' '}{language === 'javascript' && selection === 'all' && <>
           Across the ten main workloads, {label(selected)} ran at <strong>{speedLabel(relativeSpeed(rows.filter(r => r.group === 'main'), metric, baseline, selected))}</strong> the speed of {reference}.
-          The full suite adds three diagnostics, including a property access test that strongly affects the average.
+          The full suite gives each of the three diagnostic scripts the same weight as a main workload.
         </>}
         {language === 'php' && <>The PHP CLI runs with <code>php -n</code>, without Xdebug, OPcache or JIT.</>}
         {language === 'python' && 'The ZIPP Python plugin runs 30 microbenchmarks and six larger programs. This comparison excludes Torch.'}
       </p>
 
       {startup && <div className="startup-check">
-        <div><b>Startup check</b><span>Print “ok” and exit · {startup.reps} launches per engine · separate from the suite</span></div>
+        <div><a href="/benchmarks/#startup-52">Startup check ↗</a><span>Print “ok” and exit · {startup.reps} launches per engine · separate from the suite</span></div>
         {[selected, other].map(index => <span key={index}>{label(index)} <b>{formatMs(index === 0 ? startup.zipp : startup.previous)} ms</b></span>)}
         <span>{reference} <b>{formatMs(startup.reference)} ms</b></span>
         <a href={startupCapture} download={`zipp-${data.latest.version}-startup.json`}>Startup data ↓</a>
@@ -150,7 +151,7 @@ export function RuntimeChart({ language, build, params, changeSetting }: ChartSe
       </details>
       <div className="runtime-source">
         <span>{dateLabel(suite.date)} · Windows 11 x64 · Ryzen 9 9950X3D · {suite.reps} runs per engine and script · Outputs matched</span>
-        <a href={build === 'release' ? '/benchmarks/#runtimes' : '/benchmarks/#runtimes-previous'}>Method and results ↗</a>
+        <a href={`/benchmarks/#${language}-52`}>Method and results ↗</a>
         <a href={downloads[language]} download={`zipp-${data.latest.version}-${language}.json`}>Raw timings ↓</a>
       </div>
     </div>

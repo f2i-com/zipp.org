@@ -1,5 +1,22 @@
 # Performance
 
+## ZIPP v0.0.52 · 23 December 2026
+
+The [Windows comparison](../bench/comparison/0.0.52.md) measures the published
+v0.0.52 and v0.0.51 downloads alongside Node.js, Bun, Deno, Bellard QuickJS,
+PHP, CPython and native Rust. The [charts](https://www.zipp.org/#benchmarks)
+let you switch between releases and download the raw observations.
+
+The [release measurements](releases/0.0.52.md#performance) use a different
+sampling method. They include Linux ARM64, where the new JavaScript JIT
+ran warm calls 2.4× to 5.4× as fast as the interpreter on three web apps.
+LinkeDOM and WebforAI took longer on their first calls with the JIT enabled.
+
+## ZIPP v0.0.51 · 22 December 2026
+
+The [previous comparison](../bench/comparison/0.0.51.md) includes the
+558-case suite, six peak-memory tests and all eight WebAssembly downloads.
+
 ## ZIPP v0.0.50 · 15 December 2026
 
 The [release comparison](../bench/comparison/0.0.50.md) uses the published

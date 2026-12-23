@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import data from './benchmark-data.json'
 import { RuntimeChart, type ChartSettings, type Language } from './RuntimeChart'
 import { RustChart } from './RustChart'
-import appRelease from '../../bench/comparison/0.0.50-apps.json?url&no-inline'
+import appRelease from '../../bench/comparison/0.0.52-apps.json?url&no-inline'
 import releaseData from './release-comparison.json'
 
 /*
@@ -173,7 +173,7 @@ function AppChart({ build, params, changeSetting }: ChartSettings) {
   const engineLabels = { current: `ZIPP v${latest.version}`, previous: `ZIPP v${latest.previous}`, node: `Node.js ${latest.node}` }
   const metricDescriptions = {
     first: 'Time for the first call after all packages have loaded.',
-    warm: `Median time for a single call across ${latest.iters} warm calls per process.`,
+    warm: `Each process times ${latest.iters} warm calls. The chart shows the median of the ${latest.reps} process medians.`,
     wall: `Time to start a process, import the packages, run ${latest.iters + 1} calls and exit.`,
   }
   return (
@@ -210,7 +210,7 @@ function AppChart({ build, params, changeSetting }: ChartSettings) {
       </div>
       <div className="bench-method">
         <p>Windows 11 x64 · Ryzen 9 9950X3D · {latest.reps} runs per app and engine · Outputs matched</p>
-        <a href="/benchmarks/#v0-0-50">Method and results <Arrow /></a>
+        <a href="/benchmarks/#apps-52">Method and results <Arrow /></a>
         <a href={appRelease} download={`zipp-${latest.version}-apps.json`}>Raw timings ↓</a>
       </div>
     </div>

@@ -287,7 +287,12 @@ const { latest } = json('../src/benchmark-data.json')
 const runtimeCapture = (name, version = latest.version) => json(`../../bench/homepage/${version}-${name}.json`)
 const appCapture = json(`../../bench/comparison/${latest.version}-apps.json`)
 const guide = content.pages.find(page => page.slug === 'benchmarks')
-const guideTables = id => guide.sections.find(section => section.id === id).blocks.filter(block => block.type === 'table')
+const guideTables = id => {
+  const section = guide.sections.find(section => section.id === id)
+  assert.ok(section, `/benchmarks/#${id}`)
+  return section.blocks.filter(block => block.type === 'table')
+}
+const releaseLabels = [`v${latest.previous}`, `v${latest.version}`]
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 const positive = ms => Number.isFinite(ms) && ms > 0
 const median = (samples, count) => {
@@ -301,32 +306,77 @@ const checkMs = (cell, value, label) => {
   assert.ok(Math.abs(Number(cell.replaceAll(',', '')) - value) <= 0.000501, `${label}: ${cell} vs ${value}`)
 }
 
-test('the dated chart and both published downloads match the release comparison and guide', () => {
-  const served = json('../package.json').zippEngineRelease
-  assert.equal(latest.previous, '0.0.49')
-  assert.equal(latest.version, '0.0.50')
+test('the current charts link to the paired release captures and the matching benchmark sections', () => {
+  assert.deepEqual(releaseLabels, ['v0.0.51', 'v0.0.52'])
+  assert.equal(latest.version, json('../package.json').zippEngineRelease)
+  assert.equal(latest.source, json('../public/sandbox/manifest.json').commit.slice(0, 8))
+  assert.equal(latest.measuredAt, '2026-12-23')
+  assert.equal(latest.notes, `docs/releases/${latest.version}.md`)
+  assert.equal(latest.report, `bench/comparison/${latest.version}.md`)
+  for (const file of [latest.notes, latest.report]) assert.ok(existsSync(new URL(`../../${file}`, import.meta.url)), file)
+  const page = html('/benchmarks/')
+  assert.ok(page.includes('id="v0-0-52"'))
+  const dataset = guide.extraStructuredData.find(item => item['@type'] === 'Dataset')
+  assert.equal(dataset.datePublished, latest.measuredAt)
+  const downloads = dataset.distribution.map(item => item.contentUrl)
+  assert.equal(downloads.length, 6)
+  for (const [chart, folder, suite, file = suite] of [
+    ['BenchmarkSection', 'comparison', 'apps'],
+    ['RustChart', 'rust', 'rust', 'windows'],
+    ...['javascript', 'php', 'python', 'startup'].map(key => ['RuntimeChart', 'homepage', key]),
+  ]) {
+    const source = readFileSync(new URL(`../src/${chart}.tsx`, import.meta.url), 'utf8')
+    const capture = `bench/${folder}/${latest.version}-${file}.json`
+    assert.ok(source.includes(`${capture}?url&no-inline`), `${chart} offers ${capture}`)
+    assert.ok(downloads.includes(`https://raw.githubusercontent.com/f2i-com/zipp.org/main/${capture}`), `Dataset links to ${capture}`)
+    const id = `${suite}-52`
+    const links = suite in latest.runtimes ? source.replaceAll('${language}', suite) : source
+    assert.ok(links.includes(`/benchmarks/#${id}`), `${chart} links to #${id}`)
+    assert.ok(page.includes(`id="${id}"`), `/benchmarks/#${id}`)
+  }
+})
+
+test('the guide compares all eight WebAssembly downloads and the Full and Lite charts match the served files', () => {
   assert.deepEqual(latest.wasm.map(row => row.name), ['Full', 'Lite'])
   const release = content.pages.find(page => page.slug === 'releases')
   const assets = release.sections[0].blocks.find(block => block.type === 'table').rows
   const comparison = release.sections.find(section => section.id === 'javascript-downloads').blocks.find(block => block.type === 'table')
-  assert.deepEqual(comparison.head.slice(2, 4), [`v${latest.version}`, `v${served}`])
-  const [brotli, plain] = guideTables('wasm-downloads')
-  for (const wasm of latest.wasm) {
-    const name = `zipp-${served}-javascript${wasm.name === 'Lite' ? '-lite' : ''}.wasm`
-    for (const [table, file, delivery, previous, measured] of [
-      [plain, name, 'Raw', wasm.previous, wasm.current], [brotli, name + '.br', 'Brotli', wasm.previousBr, wasm.currentBr],
-    ]) {
-      const row = table.rows.find(([key]) => key === wasm.name)
-      assert.deepEqual(row.slice(1, 3), [previous, measured].map(size => size.toLocaleString('en-US')))
-      const size = assets.find(([key]) => key === `\`${file}\``)?.[1]
-      assert.ok(size, `${file} in the published assets`)
-      const servedPath = wasm.name === 'Lite'
-        ? 'container-demo/runtime/engines/zipp-javascript-lite.wasm'
-        : `sandbox/${name}`
-      const url = new URL(`../public/${servedPath}${delivery === 'Brotli' ? '.br' : ''}`, import.meta.url)
-      assert.equal(size, readFileSync(url).byteLength.toLocaleString('en-US'), file)
-      const pair = comparison.rows.find(([engine, format]) => engine === wasm.name && format === delivery)
-      assert.deepEqual(pair.slice(2, 4), [measured.toLocaleString('en-US'), size])
+  assert.deepEqual(comparison.head.slice(2, 4), releaseLabels)
+  assert.equal(comparison.rows.length, 4)
+  // The previous report records v0.0.50 and v0.0.51 side by side for both formats.
+  const report = readFileSync(new URL('../../bench/comparison/0.0.51.md', import.meta.url), 'utf8').split(/\r?\n/)
+  const [brotli, plain] = guideTables('wasm-downloads-52')
+  const [oldBrotli, oldPlain] = guideTables('wasm-downloads')
+  const bytes = cell => Number(cell.replaceAll(',', '').replace('−', '-'))
+  const modules = [
+    ['Full', 'JavaScript Full', 'javascript'], ['Lite', 'JavaScript Lite', 'javascript-lite'],
+    ['TypeScript', 'JS + TypeScript', 'javascript-typescript'], ['PHP', 'JS + PHP', 'javascript-php'],
+    ['Python', 'JS + Python with Torch', 'javascript-python'], ['Python base', 'JS + Python base', 'javascript-python-base'],
+    ['Torch', 'Torch add-on', 'torch-package'], ['Rust', 'JS + Rust', 'javascript-rust'],
+  ]
+  for (const [table, archive, delivery, column, suffix] of [
+    [plain, oldPlain, 'Raw', 2, ''], [brotli, oldBrotli, 'Brotli', 4, '.br'],
+  ]) {
+    assert.deepEqual(table.head.slice(1, 3), releaseLabels)
+    assert.equal(table.rows.length, modules.length)
+    for (const [label, oldName, variant] of modules) {
+      const prior = report.find(line => line.startsWith(`| ${oldName} |`))?.split(' | ')
+      assert.ok(prior, oldName)
+      assert.equal(archive.rows.find(([name]) => name === label)?.[2], prior[column - 1], `v0.0.50 ${label} ${delivery}`)
+      const file = `zipp-${latest.version}-${variant}.wasm${suffix}`
+      const current = assets.find(([name]) => name === `\`${file}\``)?.[1]
+      assert.ok(current, `${file} in the published assets`)
+      const row = table.rows.find(([name]) => name === label)
+      assert.deepEqual(row?.slice(1, 3), [prior[column], current], file)
+      assert.equal(bytes(row[3]), bytes(current) - bytes(prior[column]), file)
+      const wasm = latest.wasm.find(entry => entry.name === label)
+      if (!wasm) continue
+      const chart = suffix ? [wasm.previousBr, wasm.currentBr] : [wasm.previous, wasm.current]
+      assert.deepEqual(chart, [bytes(prior[column]), bytes(current)], file)
+      const pair = comparison.rows.find(([name, format]) => name === label && format === delivery)
+      assert.deepEqual(pair?.slice(2), row.slice(1), file)
+      const path = label === 'Lite' ? `container-demo/runtime/engines/zipp-javascript-lite.wasm${suffix}` : `sandbox/${file}`
+      assert.equal(readFileSync(new URL(`../public/${path}`, import.meta.url)).byteLength, chart[1], file)
     }
   }
 })
@@ -335,7 +385,9 @@ test('the web app chart and guide use all three engines from the same 100-iterat
   const engines = ['previous', 'current', 'node']
   const raw = appCapture
   assert.deepEqual(Object.keys(raw.engine_sha256).sort(), [...engines].sort())
-  assert.notEqual(raw.engine_sha256.current, raw.engine_sha256.previous)
+  // SHA256SUMS for each release's Windows x86-64 portable CLI.
+  assert.equal(raw.engine_sha256.previous, 'd7c0299066c61b032098ce64d54f51e3caaf6cd6ed0f9fbc28d2dc5493d87a8a')
+  assert.equal(raw.engine_sha256.current, 'd56efa3e1a64e8ab7316d3202e9994d2cd5bbcde9c33c88ebaefadd3133da81a')
   assert.equal(raw.verify_output, true)
   assert.equal(raw.imports, 'all')
   assert.equal(raw.mask, 0xff)
@@ -345,8 +397,8 @@ test('the web app chart and guide use all three engines from the same 100-iterat
   assert.equal(latest.reps, raw.reps)
   assert.deepEqual(latest.apps.map(row => row.id), ['linkedom', 'defuddle', 'webforai'])
   assert.equal(raw.observations.length, latest.apps.length * engines.length * raw.reps)
-  const [table] = guideTables('v' + latest.version.replaceAll('.', '-'))
-  assert.deepEqual(table.head.slice(2, 4), [`v${latest.previous}`, `v${latest.version}`])
+  const [table] = guideTables('apps-52')
+  assert.deepEqual(table.head.slice(2, 4), releaseLabels)
   assert.equal(table.rows.length, latest.apps.length * 3)
   for (const app of latest.apps) {
     const observations = raw.observations.filter(r => r.kind === app.id)
@@ -401,6 +453,7 @@ for (const [key, language, references, groups] of [
     if (key === 'php') assert.deepEqual(engines.php.args, ['-n'])
   }
   assert.equal(suite.date, capture.started.slice(0, 10))
+  assert.equal(suite.date, latest.measuredAt)
   assert.equal(suite.reps, capture.reps)
   assert.deepEqual(suite.engines.map(e => e.id), names)
   for (const engine of suite.engines) {
@@ -431,9 +484,11 @@ for (const [key, language, references, groups] of [
       }
     }
   }
-  for (const [build, anchor, selected] of [['release', 'runtimes', 0], ['previous', 'runtimes-previous', names.length - 1]]) {
-    const [table] = guideTables(anchor)
-    assert.equal(table.rows.length, 8)
+  const tables = guideTables(`${key}-52`)
+  assert.equal(tables.length, 2)
+  for (const [build, table, selected] of [['release', tables[0], 0], ['previous', tables[1], names.length - 1]]) {
+    assert.ok(table.caption.includes(`v${suite.engines[selected].version}`), `${language} ${build} table names the right release`)
+    assert.equal(table.rows.length, references.length * metrics.length)
     for (const ref of references) for (const column of metrics) {
       const index = names.indexOf(ref)
       const engine = suite.engines[index]
@@ -470,12 +525,13 @@ test('Rust charts compare matching programs and keep startup and build times sep
   assert.equal(capture.mask, '0xff')
   assert.equal(capture.priority, 'default')
   assert.equal(rust.date, capture.started.slice(0, 10))
+  assert.equal(rust.date, latest.measuredAt)
   assert.equal(rust.reps, capture.reps)
   assert.equal(rust.reps, 21)
   assert.equal(rust.rows.length, 8)
   assert.deepEqual(capture.rows.map(row => row.id), ['startup', ...rust.rows.map(row => row.id)])
-  assert.ok(html('/benchmarks/').includes('id="rust-native"'))
-  const [table] = guideTables('rust-native')
+  const [table] = guideTables('rust-52')
+  assert.deepEqual(table.head.slice(1, 3), releaseLabels)
   assert.equal(table.rows.length, rust.rows.length)
   for (const script of capture.rows) {
     assert.equal(script.path, `bench/rust/${script.id}.rs`)
@@ -511,7 +567,8 @@ test('Rust charts compare matching programs and keep startup and build times sep
 
 test('PHP and Python startup medians use 36 launches of each matching release and reference', () => {
   const startup = runtimeCapture('startup')
-  const [table] = guideTables('startup')
+  const [table] = guideTables('startup-52')
+  assert.deepEqual(table.head.slice(1, 3), releaseLabels)
   assert.equal(table.rows.length, 2)
   for (const [lang, label, native, source] of [
     ['php', 'PHP', 'php', '<?php echo "ok", PHP_EOL;'],
@@ -522,6 +579,7 @@ test('PHP and Python startup medians use 36 launches of each matching release an
     assert.deepEqual(check.engines, { zipp, previous, native: reference })
     assert.equal(check.source, source)
     assert.equal(check.mask, '0xff')
+    assert.equal(check.started.slice(0, 10), latest.measuredAt)
     assert.equal(check.reps, 36)
     const { wallMs } = check
     assert.deepEqual(Object.keys(wallMs).sort(), ['native', 'previous', 'zipp'])
@@ -537,7 +595,7 @@ test('PHP and Python startup medians use 36 launches of each matching release an
   }
 })
 
-test('the release comparison accounts for every measured pair and every case', () => {
+test('the archived v0.0.50 sweep accounts for every measured pair and every case', () => {
   // These captures have simple, unquoted fields. Refuse new formats until reviewed.
   const rows = (version, header) => {
     const file = new URL(`../../bench/comparison/${version}.csv`, import.meta.url)
@@ -549,9 +607,9 @@ test('the release comparison accounts for every measured pair and every case', (
       return [suite, name, ...fields.map(Number)]
     })
   }
-  const cases = new Map(rows(latest.previous + '-local').map(([suite, name]) => [suite + ',' + name, []]))
+  const cases = new Map(rows('0.0.49-local').map(([suite, name]) => [suite + ',' + name, []]))
   assert.equal(cases.size, 558)
-  for (const [suite, name, rep, a, b] of rows(latest.version + '-pairs', 'suite,case,rep,previous_ms,current_ms')) {
+  for (const [suite, name, rep, a, b] of rows('0.0.50-pairs', 'suite,case,rep,previous_ms,current_ms')) {
     const samples = cases.get(suite + ',' + name)
     assert.equal(samples.length, rep)
     assert.ok(positive(a) && positive(b))
@@ -559,7 +617,7 @@ test('the release comparison accounts for every measured pair and every case', (
   }
   const totals = new Map()
   const header = 'suite,case,previous_ms,current_ms,time_change_pct,losses,pairs'
-  for (const [suite, name, before, after, change, losses, pairs] of rows(latest.version, header)) {
+  for (const [suite, name, before, after, change, losses, pairs] of rows('0.0.50', header)) {
     const key = suite + ',' + name
     const samples = cases.get(key)
     assert.ok(cases.delete(key), key)
@@ -590,15 +648,16 @@ test('the release comparison accounts for every measured pair and every case', (
   assert.equal(totals.size, 0)
 })
 
-test('retained-object medians and paired deltas match the release memory checks', () => {
-  const raw = json(`../../bench/comparison/${latest.version}-rss.json`)
+test('archived retained-object medians and paired deltas match the v0.0.50 memory checks', () => {
+  const raw = json('../../bench/comparison/0.0.50-rss.json')
+  const archivedApps = json('../../bench/comparison/0.0.50-apps.json')
   assert.equal(raw.all_healthy, true)
   assert.equal(raw.gate_passed, true)
   assert.equal(raw.reps, 6)
   assert.equal(raw.configuration.objects, 250000)
   for (const [i, key] of ['previous', 'current'].entries()) {
-    assert.equal(raw.engines_before[i].sha256, appCapture.engine_sha256[key])
-    assert.equal(raw.engines_after[i].sha256, appCapture.engine_sha256[key])
+    assert.equal(raw.engines_before[i].sha256, archivedApps.engine_sha256[key])
+    assert.equal(raw.engines_after[i].sha256, archivedApps.engine_sha256[key])
   }
   const table = guideTables('peak-memory')[0]
   assert.deepEqual(table.rows.map(([n]) => Number(n)), raw.configuration.key_counts)

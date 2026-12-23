@@ -23,23 +23,22 @@
 
 **[ZIPP v0.0.52](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.52) · 23 December 2026**
 
-ZIPP optimises JavaScript property access, function calls and regular expression
-matching. Unicode regular expressions now start at the correct character when
-`lastIndex` points into a surrogate pair.
+ZIPP now compiles hot JavaScript functions to machine code on **Linux ARM64**.
+The new **Lua 5.4 compiler** supports 64-bit integers, multiple return values,
+metatables and coroutines. This release also fixes incorrect results in compiled
+JavaScript and reclaims memory from deleted `Map` and `Set` entries.
 
-[Release notes](docs/releases/0.0.52.md) · [v0.0.51 benchmarks](bench/comparison/0.0.51.md) · [Run examples in your browser](https://www.zipp.org/playground/)
+[Release notes](docs/releases/0.0.52.md) · [v0.0.52 benchmarks](bench/comparison/0.0.52.md) · [Run examples in your browser](https://www.zipp.org/playground/)
 
-**ZIPP compiles every language it supports into one shared register bytecode and runs it
-on one virtual machine, written in Rust.** JavaScript, TypeScript, Python, PHP 8.x,
-Rust and Lua programs run on the same engine, with the same sandbox, the same limits and the
-same embedding API, wherever that engine goes: a lean native CLI with dynamic C-ABI v2
-language & GPU plugins on Windows and Linux, a Rust library, or WebAssembly in browsers,
-Node.js, Deno and Bun.
+**ZIPP compiles all six languages to the same register bytecode and runs it
+on one virtual machine written in Rust.** Run the native CLI on Windows or
+Linux, link the Rust library, or choose a [WebAssembly engine](#embed-it-in-a-web-page-or-nodejs)
+for browsers, Node.js, Deno and Bun. Lua is available as a native plugin.
 
 **Languages today: JavaScript (with TypeScript and JSX), Python 3.13, PHP 8.x, Rust and Lua 5.4.**
 
-- **JavaScript** is complete and modern: ES2025, passing **99.999% of test262**: 96,563 / 96,564 executions of the official conformance suite,
-  unmodified (pinned to `2e58f87d83`).
+- **JavaScript** targets ES2025, passing **99.999% of test262**: 96,563 / 96,564 executions
+  on [Linux ARM64](https://www.zipp.org/test262/) with the unmodified suite pinned to `2e58f87d83`.
 - **TypeScript and TSX** run as they are: the parser reads the
   types and drops them, and lowers `enum`, `namespace`, parameter
   properties and JSX as tsc emits them, with no transpile step.
@@ -277,82 +276,60 @@ detail.
 
 ## Performance
 
-This section measures v0.0.51. The [v0.0.52 release notes](docs/releases/0.0.52.md#performance)
-hold the application times for the current release.
+On a shared Windows 11 desktop, ZIPP v0.0.52 finished **13 of 13 JavaScript
+scripts** sooner than Node.js 24.19.0. Across the ten main scripts it ran at
+**1.45× the speed of Node.js**. Adding three diagnostics brought the
+13-script result to 1.97×. Against v0.0.51, time across all 13 changed
+by +0.10%. Small differences can vary between runs.
 
-Across 558 benchmarks, elapsed time was nearly unchanged from v0.0.50.
-The geometric mean of the paired time ratios was **0.26% lower** in
-v0.0.51. Of the 558 cases, 281 ran faster, 276 ran slower and one tied.
+[Interactive charts](https://www.zipp.org/#benchmarks) · [23 December measurements](bench/comparison/0.0.52.md) · [Slower cases](bench/comparison/0.0.52.md#slower-cases)
 
-The [22 December 2026 comparison](bench/comparison/0.0.51.md) uses the
-published Windows x86-64 binaries with their matching plugins and the
-published Wasm engines. We ran both releases on the same shared desktop.
-Negative percentages mean less time for v0.0.51. Small differences can
-vary between runs.
+### Web applications
 
-### JavaScript applications
-
-Times are in milliseconds. Each of 12 fresh processes per engine and app
-ran 100 warm calls. The table shows the median of the 12 process medians.
-All three engines used the same packages, including WebforAI 5.3.0.
-The harness verified the complete output against Node.js.
-
-| App | v0.0.50 | v0.0.51 | Node.js 24.19.0 | vs v0.0.50 | vs Node.js |
+| Warm call (ms) | v0.0.51 | v0.0.52 | Node.js 24.19.0 | vs v0.0.51 | vs Node.js |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| LinkeDOM | 0.890 | 0.855 | 0.832 | −3.92% | +2.76% |
-| Defuddle | 25.735 | 23.399 | 20.498 | −9.08% | +14.15% |
-| WebforAI | 21.896 | 20.031 | 22.349 | −8.51% | −10.37% |
+| LinkeDOM | 0.968 | 1.089 | 1.228 | +12.56% | −11.33% |
+| Defuddle | 24.957 | 23.068 | 20.607 | −7.57% | +11.94% |
+| WebforAI | 19.663 | 17.837 | 20.374 | −9.29% | −12.45% |
 
-Warm calls took 9.08% less time on Defuddle and 8.51% less on WebforAI
-than on v0.0.50. Defuddle’s first call took 3.83% longer. LinkeDOM’s
-warm result varied with load. It took 3.92% less time in this run and
-8.47% more in a separate run alongside other benchmarks.
+Lower is faster. Each engine ran each application in six fresh processes.
+We took the median of 100 warm calls in each process, then the median of
+those six results. The [full table](bench/comparison/0.0.52.md#web-applications)
+also shows first calls and whole processes.
 
-[First calls and whole processes](bench/comparison/0.0.51.md#web-applications) ·
-[108 observations](bench/comparison/0.0.51-apps.json)
+On **Linux ARM64**, warm calls ran **2.4× to 5.4×** as fast with the new
+JavaScript JIT enabled. The first call took longer for LinkeDOM and
+WebforAI. See the [release measurements](docs/releases/0.0.52.md#performance)
+for the ARM64 run and separate Windows lower-quartile measurements.
 
-### Native runtimes
+### Runtime comparisons
 
-The table compares median elapsed times per program, giving each program
-equal weight in the geometric mean. Work time covers the program’s own
-timers. Launch to exit also includes startup, loading, compilation and
-output. The JavaScript suite measures launch to exit only.
-
-| Suite | Programs | Work vs v0.0.50 | Launch to exit vs v0.0.50 | Reference | Launch to exit vs reference |
+| Suite | Scripts | Work vs v0.0.51 | Launch to exit vs v0.0.51 | Reference | Launch to exit vs reference |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| JavaScript | 10 | — | +1.01% | Node.js 24.19.0 | −31.62% |
-| Python | 36 | −1.91% | +1.98% | CPython 3.13.14 | −4.60% |
-| PHP | 4 | −3.63% | +0.70% | PHP 8.4.15 | −64.70% |
-| Rust | 8 | −16.01% | −2.34% | Optimized rustc 1.92.0 | +199.99% |
+| JavaScript · main | 10 | — | +0.48% | Node.js | −31.16% |
+| JavaScript · all | 13 | — | +0.10% | Node.js | −49.37% |
+| PHP | 4 | −1.87% | −2.81% | PHP 8.4.15 | −67.58% |
+| Python | 36 | +1.34% | −33.13% | CPython 3.13.14 | −36.36% |
+| Rust | 8 | −16.86% | +6.66% | Native Rust | +233.28% |
 
-The JavaScript row covers the ten main scripts. Across all 13, including
-three diagnostics, v0.0.51 took 0.11% longer than v0.0.50. Python and PHP
-spent less time on the timed work but took slightly longer from launch to
-exit. Optimized native Rust finished in about a third of ZIPP’s time.
+Percentages show the change in elapsed time for v0.0.52. Negative means
+less time. Each script contributes equally to the geometric mean of the
+median time ratios. Work time covers the timed function. Launch to exit
+includes startup and output. Native Rust compilation is measured separately.
 
-[Node.js, Bun, Deno and QuickJS](bench/comparison/0.0.51.md#javascript-runtimes) ·
-[Python, PHP and Rust](bench/comparison/0.0.51.md#python-php-and-rust) ·
-[Slower cases](bench/comparison/0.0.51.md#slower-cases)
+[JavaScript runtimes](bench/comparison/0.0.52.md#javascript-runtimes) · [Python, PHP and Rust](bench/comparison/0.0.52.md#python-php-and-rust) · [Startup](bench/comparison/0.0.52.md#startup)
 
 ### WebAssembly downloads
 
-Sizes in bytes include the embedded bindings. All seven language engines
-grew by less than 0.7% after Brotli compression. Across 288 Wasm cases,
-elapsed time rose 0.07% overall. Full took 7.33% longer on regular expression
-lookbehind and 6.65% longer on Promise `catch`.
+The full JavaScript engine grew by 7,066 bytes after Brotli compression.
+Lite grew by 45,359 bytes. Both figures include the bindings.
 
-| Download | v0.0.50 raw | v0.0.51 raw | v0.0.50 Brotli | v0.0.51 Brotli | Brotli change |
+| Module | v0.0.51 raw | v0.0.52 raw | v0.0.51 Brotli | v0.0.52 Brotli | Brotli change |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| JavaScript Lite | 2,582,881 | 2,598,961 | 786,531 | 791,799 | +0.67% |
-| JavaScript Full | 4,302,764 | 4,323,418 | 1,243,383 | 1,250,631 | +0.58% |
+| JavaScript Full | 4,323,418 | 4,349,183 | 1,250,631 | 1,257,697 | +0.56% |
+| JavaScript Lite | 2,598,961 | 2,759,141 | 791,799 | 837,158 | +5.73% |
 
-All six [peak memory checks](bench/comparison/0.0.51.md#peak-memory) passed.
-The median increase ranged from 0.06 to 0.10 MiB across layouts with
-250,000 retained objects each.
-
-[All eight downloads](docs/PROFILES.md#browser-downloads) ·
-[558-case comparison](bench/comparison/0.0.51.md#broader-comparison) ·
-[Previous report](bench/comparison/0.0.50.md)
+[All eight downloads in bytes](bench/comparison/0.0.52.md#webassembly-downloads) · [v0.0.51 benchmarks and memory checks](bench/comparison/0.0.51.md)
 
 ## How it is built
 

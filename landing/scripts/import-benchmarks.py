@@ -305,22 +305,22 @@ def interp_section() -> dict:
             "artifacts": {"normal": CAPTURES["interp_normal"], "hostile": CAPTURES["interp_hostile"]}}
 
 
-# Accept only the published Windows CLI and plugin binaries. The archived
-# preview builds also reported 0.0.49, so a version check alone is insufficient.
-CURRENT, PREVIOUS = "0.0.50", "0.0.49"
-APPS_DATE = "2026-12-15"  # The application harness records no timestamp.
+# Pin the published Windows CLI and the DLLs inside each release's plugin ZIP.
+# Preview builds can report the same version as the published binaries.
+CURRENT, PREVIOUS = "0.0.52", "0.0.51"
+APPS_DATE = "2026-12-23"  # The application harness records no timestamp.
 RELEASES = {
     CURRENT: {
-        "exe": "09c6a531c606c72ec8f7321e4ade2a36a0cce34d73e86fc6325a7a9fcc9adb76",
-        "php": "4efc63d9d2a1b6f5bfdb8e6c463be1dfb56a07d8b6f3eca04822e7eab5448542",
-        "python": "83e9aebdfd96e6f10ed5a507413472016bf5cb5d845b39b43275bf242552882f",
-        "rust": "57054d95eadb075a2038ceacab84fb03abcfddc812f194b8fadb9048234f6292",
+        "exe": "d56efa3e1a64e8ab7316d3202e9994d2cd5bbcde9c33c88ebaefadd3133da81a",
+        "php": "cce5087c085ec2a3ad879f5a383d1dd9174e7a001beb691b25bc45cacbea9e0e",
+        "python": "12fd1588b8506acdd2c222352028d044a089a2de91305977e357b033f47d6008",
+        "rust": "97c9ce828fbe36d24d969d3f876a5a84d4281c576b122f79bbe1c0f52a1258f2",
     },
     PREVIOUS: {
-        "exe": "4c5c9e8d679ba38a10bb5efef473abe11c49e3880fe554b6ee6c511096058847",
-        "php": "efcf1729302a11a92579d4ac8269f9d25b290239ddf7cbbdd3a4d9f25347ec3e",
-        "python": "bc22abd0bb423ad8a39401b64ffaebf084303c34f48329c2044d340125dd201c",
-        "rust": "86b629f9342fa1abbd9adc62dfe5b7d649c892dbaa4dffece8f5a9e0d7b934b1",
+        "exe": "d7c0299066c61b032098ce64d54f51e3caaf6cd6ed0f9fbc28d2dc5493d87a8a",
+        "php": "1a4d3bc21df1513adab8d6e60071934bd5d5a9ca0eb7eeb2a71317fe9ef3e9c0",
+        "python": "7d7b239c9e2480d7162a9cc331da2c45f1e1de1b444e9581082dd0c566c38988",
+        "rust": "63660a21dedfd2c053b8f2c71664f789231702457e80e79c775d33c072acceac",
     },
 }
 
@@ -374,7 +374,7 @@ def runtime_comparisons() -> dict:
         verify_build(builds["zipp"], CURRENT, suite)
         verify_build(builds["previous"], PREVIOUS, suite)
         # Use the archive to verify unchanged inputs and references. All
-        # elapsed times, including v0.0.49, come from the new paired run.
+        # elapsed times for both releases come from the new paired run.
         archive = homepage_capture(f"{PREVIOUS}-{suite}")
         for engine in ids[1:]:
             require(builds[engine] == archive["engines"][engine], f"{suite}: changed {engine}")
@@ -530,13 +530,13 @@ def latest_section() -> dict:
     }, "release app executable hashes changed")
     return {
         "version": CURRENT, "previous": PREVIOUS, "measuredAt": APPS_DATE, "node": node["version"],
-        "source": "b23bfba9", "notes": f"docs/releases/{CURRENT}.md", "report": f"bench/comparison/{CURRENT}.md",
+        "source": "0eb86638", "notes": f"docs/releases/{CURRENT}.md", "report": f"bench/comparison/{CURRENT}.md",
         "reps": capture["reps"], "iters": capture["iters"], "apps": app_medians(capture),
         "runtimes": runtime_comparisons(), "rust": rust_comparison(), "startup": startup_checks(),
         # Exact byte sizes from the two GitHub release asset lists, including the served Brotli files.
         "wasm": [
-            {"name": "Full", "previous": 4301317, "current": 4302764, "previousBr": 1242528, "currentBr": 1243383},
-            {"name": "Lite", "previous": 2582607, "current": 2582881, "previousBr": 786666, "currentBr": 786531},
+            {"name": "Full", "previous": 4323418, "current": 4349183, "previousBr": 1250631, "currentBr": 1257697},
+            {"name": "Lite", "previous": 2598961, "current": 2759141, "previousBr": 791799, "currentBr": 837158},
         ],
     }
 

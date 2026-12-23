@@ -17,7 +17,8 @@ OUT = ROOT / 'target/landing-smoke'
 BASE = (sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:5190').rstrip('/')
 LATEST = json.loads((ROOT / 'landing/src/benchmark-data.json').read_text(encoding='utf-8'))['latest']
 CURRENT, PREVIOUS = LATEST['version'], LATEST['previous']
-APP_GUIDE = 'v' + CURRENT.replace('.', '-')
+GUIDE_SUFFIX = CURRENT.rsplit('.', 1)[-1]
+APP_GUIDE = f'apps-{GUIDE_SUFFIX}'
 ENGINE_RELEASE = json.loads((ROOT / 'landing/package.json').read_text(encoding='utf-8'))['zippEngineRelease']
 PLAYGROUND_STATUS = f'zipp-wasm {ENGINE_RELEASE} · languages: javascript, python'
 
@@ -77,6 +78,8 @@ def main():
         page.on('response', lambda response: failed.append((response.status, response.url)) if response.status >= 400 else None)
         page.on('request', lambda request: posts.append(request.url) if request.method == 'POST' else None)
         page.goto(BASE + '/')
+        expect(page.locator('.version-link')).to_contain_text(f'v{ENGINE_RELEASE}')
+        expect(page.locator('.release-strip a').first).to_contain_text(f'v{CURRENT}')
         # The real playground is the demonstration; no recording of it sits above it.
         assert page.locator('#recorded-demos').count() == 0
         assert page.locator('img[src$=".gif"]').count() == 0
@@ -124,8 +127,9 @@ def main():
             if not panel.locator('.runtime-details').evaluate('details => details.open'):
                 panel.locator('summary').click()
             expect(panel.locator('tbody tr')).to_have_count(count)
-            for engine, button, version, anchor in [
-                ('zipp', release, CURRENT, 'runtimes'), ('previous', previous, PREVIOUS, 'runtimes-previous')
+            anchor = f'{language.lower()}-{GUIDE_SUFFIX}'
+            for engine, button, version in [
+                ('zipp', release, CURRENT), ('previous', previous, PREVIOUS)
             ]:
                 button.click()
                 expect(source.locator('a').first).to_have_attribute('href', f'/benchmarks/#{anchor}')
@@ -152,7 +156,7 @@ def main():
         raw = capture(page, rust, 'rust')
         expect(rust.locator('.startup-check')).to_contain_text(f"{raw['reps']} launches")
         expect(rust.locator('thead')).to_contain_text('rustc build')
-        expect(rust.locator('.runtime-source a').first).to_have_attribute('href', '/benchmarks/#rust-native')
+        expect(rust.locator('.runtime-source a').first).to_have_attribute('href', f'/benchmarks/#rust-{GUIDE_SUFFIX}')
         programs = [row for row in raw['rows'] if row['id'] != 'startup']
         assert len(programs) == 8
         ratios = rust.locator('.rust-overview strong')
@@ -206,16 +210,19 @@ def main():
         page.locator('#playground').screenshot(path=str(OUT / 'embedded-mobile.png'))
         print('Landing page, embedded Python, desktop/mobile layout passed.', flush=True)
 
-        page.goto(BASE + '/benchmarks/#runtimes')
+        page.goto(BASE + f'/benchmarks/#javascript-{GUIDE_SUFFIX}')
         for width in (375, 1024, 1440):
             page.set_viewport_size(dict(width=width, height=844))
             assert page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), (
                 f'benchmark guide overflow at {width}px')
-            for table in ('runtimes', 'runtimes-previous', APP_GUIDE):
-                assert page.locator(f'#{table} .table-scroll').evaluate('el => el.scrollWidth <= el.clientWidth'), (
-                    f'{table} table overflow at {width}px')
+            for suite in ('javascript', 'php', 'python', 'apps', 'rust', 'startup', 'wasm-downloads'):
+                tables = page.locator(f'#{suite}-{GUIDE_SUFFIX} .table-scroll')
+                assert tables.count() > 0
+                for table in tables.all():
+                    assert table.evaluate('el => el.scrollWidth <= el.clientWidth'), (
+                        f'{suite} table overflow at {width}px')
         page.set_viewport_size(dict(width=390, height=844))
-        page.locator('#runtimes tr').filter(has_text='CPython').get_by_role('link', name='Whole process').click()
+        page.locator(f'#python-{GUIDE_SUFFIX} table').first.get_by_role('link', name='Whole process').click()
         expect(release).to_have_attribute('aria-pressed', 'true')
         expect(panel.get_by_label('Measure')).to_have_value('wall')
         expect(panel.locator('.runtime-summary')).to_contain_text('ZIPP vs CPython')

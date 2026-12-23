@@ -1,10 +1,10 @@
 {
   "profile": {
     "engine": "zipp-wasm",
-    "version": "0.0.51",
+    "version": "0.0.52",
     "profileVersion": 2,
     "source": {
-      "sha": "b3a109858632bedd3564ea5a913049b2130aeac9",
+      "sha": "0eb86638cb2cdaefad422736748efcf6a2c087a1",
       "target": "wasm32-unknown-unknown"
     },
     "features": [
@@ -44,6 +44,13 @@
       "maxInstructionBudgetSteps": 2000000000,
       "approxHeapBytes": 536870912,
       "linkedMemoryMaxBytes": 1073741824,
+      "guestStringBytes": 134217728,
+      "concatenatedStringUnits": 67108864,
+      "denseArrayElements": 4194304,
+      "arrayLikeMapElements": 131072,
+      "arrayBufferBytes": 134217728,
+      "nativeIterations": 67108864,
+      "builtinCallDepth": 200,
       "lifetimeOutputBytes": 8388608,
       "syncBridgeKindBytes": 64,
       "syncBridgeArgs": 16,
@@ -68,7 +75,7 @@
     }
   },
   "files": {
-    "zipp_wasm.js": "96601663a6114d38dc37af8b710b2146f188882be04fa0f0c62a8477bc172113",
-    "zipp_wasm_bg.wasm": "fd49dee9f7702b641d69b95f52f2d3d4545e4073e3da96dc910b0c2cc2f60d9a"
+    "zipp_wasm.js": "71df33d863843399810a376eeadda23d164a25c0c4ad2c4eaa8aad322fb972fe",
+    "zipp_wasm_bg.wasm": "8b116056fedaa3cc73cc59897aba59a1f1dc69ec73b2c593851b5d0b4c8e98be"
   }
 }
