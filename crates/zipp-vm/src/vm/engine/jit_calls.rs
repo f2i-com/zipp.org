@@ -300,7 +300,7 @@ impl<'p> Vm<'p> {
         }
         // Depth guard: deopt (not crash) past the native recursion budget; the
         // interpreter path then enforces MAX_FRAMES / throws RangeError.
-        if self.jit_recurse_depth >= JIT_SELF_RECURSE_MAX {
+        if self.jit_recurse_depth >= jit_self_recurse_max() {
             return crate::codegen::SELF_CALL_DEOPT;
         }
         // Native entry via the one-entry self-call cache (skips the HashMap

@@ -26,18 +26,24 @@ pub(crate) fn function_global_slot(f: &crate::bytecode::FuncProto) -> Option<u32
 /// MAX_FRAMES → catchable RangeError). This MUST stay well below what the native
 /// Rust stack can hold, because each native self-call nests
 /// `jit_self_call → JitFn::run → call helper → jit_self_call_impl → JitFn::run`
-/// on the OS stack. 256 levels is safe on a default stack and is plenty to keep
-/// realistic recursion (fib, etc.) native; deeper legal recursion transparently
-/// continues on the interpreter (correct, just not JIT-accelerated past 256),
-/// and runaway recursion deopts → interpreter → RangeError, never a segfault.
+/// on the OS stack. 256 levels is safe on a default stack; deeper legal recursion
+/// transparently continues on the interpreter (correct, just not JIT-accelerated
+/// past the limit), and runaway recursion deopts → interpreter → RangeError,
+/// never a segfault. `jit_self_recurse_max` is what applies.
 #[cfg(jit_native)]
 pub(crate) const JIT_SELF_RECURSE_MAX: u32 = 256;
 
-/// Public mirror of `JIT_SELF_RECURSE_MAX` for codegen's inline depth guard (the
-/// native fast path compares `vm.jit_recurse_depth` against this before a direct
-/// recursive call), kept identical so the inline guard and the slow path agree.
+/// The limit of a VM made on this thread now, which the compiled guard holds
+/// as a constant. A host that has declared its stack (`set_native_stack_bytes`)
+/// has four such calls for each level of any other kind: one takes about 100
+/// bytes, and the level it is counted against has 64 KiB.
 #[cfg(jit_native)]
-pub(crate) const JIT_SELF_RECURSE_MAX_PUB: u32 = JIT_SELF_RECURSE_MAX;
+pub(crate) fn jit_self_recurse_max() -> u32 {
+    match native_call_cap() {
+        JIT_CALL_CAP_DEFAULT => JIT_SELF_RECURSE_MAX,
+        cap => JIT_SELF_RECURSE_MAX.max(4 * cap),
+    }
+}
 
 /// Byte offset of `jit_recurse_depth` within `Vm`, for the JIT's inline
 /// native→native self-call: the compiled code reads/bumps the counter directly

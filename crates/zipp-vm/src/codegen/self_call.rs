@@ -78,7 +78,7 @@ pub(crate) fn emit_self_call(
     let depth_off = crate::vm::JIT_RECURSE_DEPTH_OFFSET as i32;
     let regs_ptr_off = crate::vm::host_api::JIT_REGS_PTR_OFFSET as i32;
     let regs_hw_off = crate::vm::host_api::JIT_REGS_HW_OFFSET as i32;
-    let max = crate::vm::JIT_SELF_RECURSE_MAX_PUB as i32;
+    let max = crate::vm::jit_self_recurse_max() as i32;
     let slow = ops.new_dynamic_label();
     let store = ops.new_dynamic_label();
     // Pack func_id (low 24b) + argc (high 8b) for the slow-path helper. Function
@@ -91,7 +91,7 @@ pub(crate) fn emit_self_call(
     // store additionally requires the whole callee window to lie below its
     // initialized high-water mark; new ground takes the Rust finisher, which
     // grows the initialized storage before exposing it. Depth bounds the native
-    // stack; the depth limit (256) × reg_count is far below the reserved
+    // stack; the depth limit (at most 8192) × reg_count is far below the reserved
     // capacity (max_window × MAX_FRAMES), so the window can't overflow the buffer.
     dynasm!(ops
         ; mov eax, [rdi + depth_off]
