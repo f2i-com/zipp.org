@@ -77,6 +77,20 @@ The landing's iframe and dedicated route load the same public files. The old
 JavaScript-only story scratchpad loads only when expanded. The native NCA research
 project is maintained separately at https://github.com/f2i-com/neuralautomata.com.
 
+### BrewDesk
+
+The v0.0.52 PHP module cannot parse FastRoute’s extended, recursive
+placeholder pattern. All routes in the BrewDesk demo are literal paths.
+Inside `public/container-demo/bundles/brewdesk.softn`, FastRoute’s
+`server/vendor/nikic/fast-route/src/RouteParser/Std.php` returns
+`[[$route]]` directly for paths without braces or square brackets.
+This keeps the published PHP module and its sandbox limits unchanged.
+
+When updating PHP, try the original marketplace bundle with
+`node --test tests/brewdesk.test.mjs` from `landing/`. The test starts
+a fresh session, sets up a café, orders two coffees and checks the
+barista queue. A running worker alone does not verify routing.
+
 ## Sandbox playground
 
 `/sandbox/playground/` (`public/sandbox/playground/`, static files like
