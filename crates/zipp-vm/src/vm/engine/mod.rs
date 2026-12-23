@@ -77,6 +77,8 @@ fn jit_eval_functions_enabled() -> bool {
 // submodules (split out of the former monolithic engine.rs)
 mod boot;
 #[cfg(jit_native)]
+mod ctor_flat;
+#[cfg(jit_native)]
 pub(crate) mod ctor_store;
 mod eval_prog;
 mod jit_calls;

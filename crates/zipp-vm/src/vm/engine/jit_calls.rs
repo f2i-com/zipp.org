@@ -3689,6 +3689,10 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         {
             return None;
         }
+        // A chain that only stores its arguments: the finished instance.
+        if let Some(v) = self.ctor_store_new_derived(ci, base, arg_base, argc) {
+            return Some(v.bits());
+        }
         let (chain_slot, entry) = self.resolve_ctor_chain_cached(ci)?;
         if entry.kind == 3 {
             // Plain ctor-less `Array` subclass (`class NodeList extends Array {}`):

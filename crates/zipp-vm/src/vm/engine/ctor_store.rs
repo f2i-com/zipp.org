@@ -17,8 +17,9 @@
 //! class or its [[Prototype]]. The proof is the add way's, made once and
 //! kept with the versions it read; a `new` whose chain has moved proves
 //! again, and one that cannot be proved makes the instance and runs the
-//! body as before. Only a class with no instance fields comes here (a field
-//! initializer is user code that runs on the instance first).
+//! body as before. A base class's fields are at the head of its constructor;
+//! a class with a parent comes here as the one straight body its whole chain
+//! of constructors and field initializers makes (`ctor_flat`).
 
 #![allow(unused_imports)]
 use super::*;
@@ -65,7 +66,7 @@ pub(crate) struct StoreBody {
 /// A constructor body that computes what it stores, for [`eval_store_body`]:
 /// its steps and its stores. Any op that could run user code, any other read
 /// of `this` and any branch or capture finds nothing.
-fn scan_eval_body(p: &crate::bytecode::FuncProto) -> Option<(StoreBody, Vec<(String, StoreSrc)>)> {
+fn scan_eval_body(p: &crate::bytecode::FuncProto, flat: bool) -> Option<(StoreBody, Vec<(String, StoreSrc)>)> {
     if p.is_generator
         || p.is_async
         || p.lexical_this
@@ -92,7 +93,7 @@ fn scan_eval_body(p: &crate::bytecode::FuncProto) -> Option<(StoreBody, Vec<(Str
             Instr::LoadBool { dst, val } => StoreOp::Bits { dst, bits: Value::bool(val).bits() },
             Instr::LoadConst { dst, idx } => {
                 let c = *p.constants.get(idx as usize)?;
-                if c.is_heap() {
+                if c.is_heap() && !flat {
                     return None; // a string (an interning sentinel) or a heap constant
                 }
                 StoreOp::Bits { dst, bits: c.bits() }
@@ -225,6 +226,27 @@ pub(crate) struct CtorStore {
     /// its chain) does not walk its chain at every `new`. A chain that later
     /// clears only stays on the body's path until one of those moves.
     declined: Option<(u32, u32, u32, u32)>,
+    /// The classes a flat body was read from (`ctor_flat`), empty for a
+    /// function's own body. For a class with a parent, the class alone when
+    /// there was no such body.
+    chain: Vec<(u32, u32)>,
+    /// How many times a class with a parent was read again because one of
+    /// `chain` had moved.
+    reads: u8,
+}
+
+/// The key in `Vm::ctor_stores` of a class with a parent, whose construction
+/// is not one function's body: this bit and the class's heap slot.
+const DERIVED: u32 = 1 << 31;
+
+/// The most times a class with a parent is read (`CtorStore::reads`).
+const READS_MAX: u8 = 32;
+
+/// What the scans of one construction found.
+struct Stores {
+    keys: Vec<(String, StoreSrc)>,
+    body: Option<StoreBody>,
+    chain: Vec<(u32, u32)>,
 }
 
 /// The add way's proof for every store of a body into a fresh instance of
@@ -268,6 +290,13 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_FLAT_CTOR=1`: only a constructor's own body is read, not the
+    /// one a class's chain makes (`ctor_flat`), for an A/B on one binary.
+    #[cfg(jit_native)]
+    fn flat_ctor_enabled() = "ZIPP_NO_FLAT_CTOR"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_ALLOC_LEAF=1`: a leaf body with a `new` (`Vm::plan_alloc_leaf`)
     /// is not inlined, as before, for an A/B on one binary.
     #[cfg(jit_native)]
@@ -301,7 +330,10 @@ fn store_key_ok(key: &str) -> bool {
 /// key, in order, and a later store to a defined key writes that key's value
 /// in place — on a fresh instance the define is an append and the store an
 /// own write, so the finished instance is the same keys and values.
-fn scan_store_body(p: &crate::bytecode::FuncProto) -> Option<Vec<(String, StoreSrc)>> {
+///
+/// `flat`: a body of `ctor_flat`, whose heap constants are strings the VM
+/// keeps for its life.
+fn scan_store_body(p: &crate::bytecode::FuncProto, flat: bool) -> Option<Vec<(String, StoreSrc)>> {
     if p.is_generator
         || p.is_async
         || p.lexical_this
@@ -323,6 +355,15 @@ fn scan_store_body(p: &crate::bytecode::FuncProto) -> Option<Vec<(String, StoreS
             Instr::DefineField { obj: 0, name, val } => {
                 let key = p.string_constants.get(name as usize)?;
                 let v = (*src.get(val as usize)?)?;
+                // A class's fields follow its parent's: one of the same name
+                // is the same property, defined again as it was.
+                if flat {
+                    if let Some(i) = keys.iter().position(|(k, _)| k == key) {
+                        keys[i].1 = v;
+                        continue;
+                    }
+                    defined = keys.len();
+                }
                 // Fields come first, under distinct names.
                 if defined != keys.len()
                     || !store_key_ok(key)
@@ -342,7 +383,7 @@ fn scan_store_body(p: &crate::bytecode::FuncProto) -> Option<Vec<(String, StoreS
             Instr::LoadBool { dst, val } => (dst, Some(StoreSrc::Bits(Value::bool(val).bits()))),
             Instr::LoadConst { dst, idx } => {
                 let c = *p.constants.get(idx as usize)?;
-                if c.is_heap() {
+                if c.is_heap() && !flat {
                     return None; // a string (an interning sentinel) or a heap constant
                 }
                 (dst, Some(StoreSrc::Bits(c.bits())))
@@ -350,8 +391,10 @@ fn scan_store_body(p: &crate::bytecode::FuncProto) -> Option<Vec<(String, StoreS
             Instr::SetProp { obj: 0, name, val, .. } => {
                 let key = p.string_constants.get(name as usize)?;
                 let v = (*src.get(val as usize)?)?;
-                // A store to a field the body defined writes it in place.
-                if let Some(i) = keys[..defined].iter().position(|(k, _)| k == key) {
+                // A store to a field the body defined writes it in place, as
+                // one to a property a parent's constructor stored does.
+                let own = if flat { keys.len() } else { defined };
+                if let Some(i) = keys[..own].iter().position(|(k, _)| k == key) {
                     keys[i].1 = v;
                     continue;
                 }
@@ -383,6 +426,7 @@ fn scan_store_body(p: &crate::bytecode::FuncProto) -> Option<Vec<(String, StoreS
 #[cfg(jit_native)]
 fn scan_compute_body(
     p: &crate::bytecode::FuncProto,
+    flat: bool,
 ) -> Option<(Vec<Instr>, Vec<String>, Vec<crate::codegen::NewLaneVal>)> {
     use crate::codegen::NewLaneVal;
     if p.is_generator
@@ -414,6 +458,9 @@ fn scan_compute_body(
             }
             Instr::Move { dst, src } if known.contains_key(&src) => {
                 known.insert(dst, known[&src]);
+            }
+            Instr::LoadConst { dst, idx } if flat && p.constants.get(idx as usize).is_some_and(|c| c.is_heap()) => {
+                known.insert(dst, p.constants[idx as usize].bits());
             }
             Instr::SetProp { obj: 0, name, val, .. } | Instr::DefineField { obj: 0, name, val } => {
                 let key = p.string_constants.get(name as usize)?;
@@ -638,14 +685,21 @@ impl<'p> Vm<'p> {
         Some((body, mask, inner, classes))
     }
 
-    /// What `new` of the callee `bits` makes: the constructor's fid, the
-    /// instance's class (`u32::MAX` for a plain function's) and its
-    /// [[Prototype]] if it is a plain function's.
+    /// What `new` of the callee `bits` makes: the constructor's fid (for a
+    /// class with a parent, its key, [`DERIVED`]), the instance's class
+    /// (`u32::MAX` for a plain function's) and its [[Prototype]] if it is a
+    /// plain function's.
     #[cfg(jit_native)]
     fn new_target(&mut self, bits: u64) -> Option<(u32, u32, Option<u32>)> {
         let cv = Value::from_bits(bits);
         let ci = cv.heap_index();
-        if matches!(self.heap.get(ci), HeapObj::Class(_)) {
+        if let HeapObj::Class(c) = self.heap.get(ci) {
+            if c.parent.is_some() {
+                let one_realm = self.obj_realm.is_empty()
+                    && self.realm_global_objs.is_empty()
+                    && self.get_function_realm(cv) == 0;
+                return (one_realm && flat_ctor_enabled()).then_some((DERIVED | ci, ci, None));
+            }
             return Some((self.flat_new_class_target(cv)?.0, ci, None));
         }
         let (fid, _closure) = self.ic_plain_fn(cv)?;
@@ -662,6 +716,43 @@ impl<'p> Vm<'p> {
         Some((fid, u32::MAX, Some(proto.heap_index())))
     }
 
+    /// What `scan` finds in the construction `fid` names (a function's body,
+    /// or a class with a parent, [`DERIVED`]) for an instance of `class`, and
+    /// the classes it then rests on: the function's own body first, then the
+    /// class's flat one (`ctor_flat`). `Err`: a body has yet to be compiled.
+    fn scan_construction<R>(
+        &mut self,
+        fid: u32,
+        class: u32,
+        scan: impl Fn(&crate::bytecode::FuncProto, bool) -> Option<R>,
+    ) -> Result<Option<(R, Vec<(u32, u32)>)>, super::ctor_flat::NotFlat> {
+        if fid & DERIVED == 0 {
+            if let Some(found) = scan(self.func(fid as usize), false) {
+                return Ok(Some((found, Vec::new())));
+            }
+        }
+        if class == u32::MAX || !flat_ctor_enabled() {
+            return Ok(None);
+        }
+        let flat = self.flat_construction(class)?;
+        Ok(scan(&flat.body, true).map(|found| (found, flat.hops)))
+    }
+
+    /// The stores of the construction `fid` names, for [`Self::ctor_store_new`].
+    /// `None`: a body has yet to be compiled.
+    fn scan_stores(&mut self, fid: u32, class: u32) -> Option<Option<Stores>> {
+        use super::ctor_flat::NotFlat;
+        let found = self.scan_construction(fid, class, |p, flat| match scan_store_body(p, flat) {
+            Some(keys) => Some((keys, None)),
+            None => scan_eval_body(p, flat).map(|(body, keys)| (keys, Some(body))),
+        });
+        match found {
+            Ok(found) => Some(found.map(|((keys, body), chain)| Stores { keys, body, chain })),
+            Err(NotFlat::Never) => Some(None),
+            Err(NotFlat::Later) => None,
+        }
+    }
+
     /// The lane for `new` of `bits`, given the `vals` its instance holds under
     /// `keys`: the proof `ctor_store_new` would make for those names now.
     #[cfg(jit_native)]
@@ -672,12 +763,13 @@ impl<'p> Vm<'p> {
         class: u32,
         proto: Option<u32>,
         keys: &[(String, StoreSrc)],
+        chain: &[(u32, u32)],
         vals: Vec<crate::codegen::NewLaneVal>,
     ) -> Option<crate::codegen::NewLanePlan> {
-        let proof = self.prove_stores(class, proto.unwrap_or(u32::MAX), keys)?;
+        let proof = self.prove_stores(class, proto.unwrap_or(u32::MAX), keys, chain)?;
         crate::heap::val_slab_class(keys.len())?;
         let mut hops = proof.hops.clone();
-        if class != u32::MAX {
+        if class != u32::MAX && !hops.contains(&(class, proof.class_ver)) {
             hops.push((class, proof.class_ver));
         }
         Some(crate::codegen::NewLanePlan {
@@ -699,7 +791,7 @@ impl<'p> Vm<'p> {
     fn plan_new_lane(&mut self, bits: u64, callee_ver: u32, argc: u16) -> Option<crate::codegen::NewLanePlan> {
         use crate::codegen::NewLaneVal;
         let (fid, class, proto) = self.new_target(bits)?;
-        let keys = scan_store_body(self.func(fid as usize))?;
+        let (keys, chain) = self.scan_construction(fid, class, scan_store_body).ok()??;
         let vals = keys
             .iter()
             .map(|(_, src)| match *src {
@@ -709,7 +801,7 @@ impl<'p> Vm<'p> {
                 StoreSrc::Reg(r) => NewLaneVal::Reg(r),
             })
             .collect();
-        self.new_lane_proved(bits, callee_ver, class, proto, &keys, vals)
+        self.new_lane_proved(bits, callee_ver, class, proto, &keys, &chain, vals)
     }
 
     /// [`Self::plan_new_lanes`] for a callee whose body computes what it
@@ -724,8 +816,11 @@ impl<'p> Vm<'p> {
         argc: u16,
     ) -> Option<crate::codegen::LeafInlinePlan> {
         let (fid, class, proto) = self.new_target(bits)?;
-        let (code, keys, vals) = scan_compute_body(self.func(fid as usize))?;
-        let mut spliced = self.func(fid as usize).clone();
+        let ((mut spliced, code, keys, vals), chain) = self
+            .scan_construction(fid, class, |p, flat| {
+                scan_compute_body(p, flat).map(|(code, keys, vals)| (p.clone(), code, keys, vals))
+            })
+            .ok()??;
         spliced.code = code;
         spliced.reg_count += keys.len() as u16;
         let (body, mask) = crate::codegen::callee_leaf_ok_for_call(&spliced, argc)?;
@@ -744,7 +839,7 @@ impl<'p> Vm<'p> {
             return None;
         }
         let stores: Vec<(String, StoreSrc)> = keys.into_iter().map(|k| (k, StoreSrc::Arg(0))).collect();
-        let lane = self.new_lane_proved(bits, callee_ver, class, proto, &stores, vals)?;
+        let lane = self.new_lane_proved(bits, callee_ver, class, proto, &stores, &chain, vals)?;
         let reg_window = self.func(func_id as usize).reg_count;
         let mut consts = rustc_hash::FxHashMap::default();
         for ins in &body {
@@ -804,6 +899,16 @@ impl<'p> Vm<'p> {
             typed_lane: None,
             span_code_unit_pred: None,
         })
+    }
+
+    /// [`Self::ctor_store_new`] for a compiled `new` of the class with a
+    /// parent at heap `class`.
+    #[inline]
+    pub(crate) fn ctor_store_new_derived(&mut self, class: u32, base: usize, arg_base: u16, argc: u16) -> Option<Value> {
+        if !flat_ctor_enabled() {
+            return None;
+        }
+        self.ctor_store_new(DERIVED | class, class, Value::UNDEFINED, base, arg_base, argc)
     }
 
     /// The interpreter's `new cv(...)` when its constructor's body is one
@@ -887,24 +992,39 @@ impl<'p> Vm<'p> {
                 }
             }
         }
+        // A class's construction read from its chain is read again when one of
+        // those classes has moved: its parent may be another now, or its slot
+        // another class's. (Two classes one expression made have one
+        // constructor, and the body read is for the first of `chain` alone.)
+        let reads = match self.ctor_stores.get(&fid) {
+            Some(e)
+                if e.chain.first().is_some_and(|&(c, _)| c != class)
+                    || e.chain.iter().any(|&(h, v)| self.heap.version_of(h) != v) =>
+            {
+                if e.reads == READS_MAX {
+                    return None;
+                }
+                Some(e.reads + 1)
+            }
+            Some(_) => None,
+            None => Some(0),
+        };
+        if let Some(reads) = reads {
+            let mut entry = CtorStore { reads, ..CtorStore::default() };
+            match self.scan_stores(fid, class)? {
+                Some(s) => {
+                    entry.keys = Some(std::rc::Rc::from(s.keys));
+                    entry.body = s.body.map(std::rc::Rc::new);
+                    entry.chain = s.chain;
+                }
+                None if class != u32::MAX => entry.chain = vec![(class, self.heap.version_of(class))],
+                None => {}
+            }
+            self.ctor_stores.insert(fid, entry);
+        }
         let (keys, body, proof) = match self.ctor_stores.get(&fid) {
             Some(e) => (e.keys.clone(), e.body.clone(), e.proof.clone()),
-            None => {
-                let p = self.func(fid as usize);
-                let (keys, body) = match scan_store_body(p) {
-                    Some(keys) => (Some(keys), None),
-                    None => match scan_eval_body(p) {
-                        Some((body, keys)) => (Some(keys), Some(std::rc::Rc::new(body))),
-                        None => (None, None),
-                    },
-                };
-                let keys: Option<std::rc::Rc<[(String, StoreSrc)]>> = keys.map(std::rc::Rc::from);
-                self.ctor_stores.insert(
-                    fid,
-                    CtorStore { keys: keys.clone(), body: body.clone(), ..CtorStore::default() },
-                );
-                (keys, body, None)
-            }
+            None => return None,
         };
         let keys = keys?;
         // A plain function's instance always gets its [[Prototype]] recorded
@@ -924,7 +1044,8 @@ impl<'p> Vm<'p> {
                 if self.ctor_stores.get(&fid).is_some_and(|e| e.declined == Some(kind)) {
                     return None;
                 }
-                let Some(p) = self.prove_stores(class, proto_idx, &keys) else {
+                let chain = self.ctor_stores.get(&fid).map_or(Vec::new(), |e| e.chain.clone());
+                let Some(p) = self.prove_stores(class, proto_idx, &keys, &chain) else {
                     if let Some(e) = self.ctor_stores.get_mut(&fid) {
                         e.declined = Some(kind);
                     }
@@ -1022,16 +1143,18 @@ impl<'p> Vm<'p> {
         class: u32,
         proto_idx: u32,
         keys: &[(String, StoreSrc)],
+        chain: &[(u32, u32)],
     ) -> Option<StoreProof> {
         if !self.deferred_ns_state.is_empty() {
             return None;
         }
-        let mut hops: Vec<(u32, u32)> = Vec::new();
+        let mut hops: Vec<(u32, u32)> = chain.to_vec();
         if class != u32::MAX {
             // Instance fields run on the instance before the body; such a
             // class keeps the body's path. A class's fields are fixed when
-            // it is made, so this holds for as long as the proof does.
-            if self.class_body_fn(Value::heap(class), true).is_some() {
+            // it is made, so this holds for as long as the proof does. (A
+            // flat body has them: `chain` is what it was read from.)
+            if chain.is_empty() && self.class_body_fn(Value::heap(class), true).is_some() {
                 return None;
             }
             // A class that declares private methods or accessors brands each
