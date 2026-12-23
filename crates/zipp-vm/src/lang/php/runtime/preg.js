@@ -320,6 +320,16 @@
                 else fl[f] = on;
             }
         }
+        // In extended mode whitespace and line comments can separate tokens,
+        // including the two verbs and branch separator in (*SKIP)(*F) | ...
+        function skipExtended() {
+            while (i < n) {
+                const ch = src[i];
+                if (ch === " " || (ch >= "\t" && ch <= "\r")) i++;
+                else if (ch === "#") { while (i < n && src[i] !== "\n") i++; }
+                else break;
+            }
+        }
         // Reads one branch list up to ")" or the end. `reset` holds the group numbers of (?|...).
         function alternatives(fl, reset, top) {
             const out = [];
@@ -329,6 +339,7 @@
             };
             const endBranch = function () { push(); out.push(branch); branch = []; };
             for (;;) {
+                if (fl.x) skipExtended();
                 if (i >= n) { if (!top) bad(); break; }
                 const ch = src[i];
                 if (ch === ")") { if (top) bad(); break; }
@@ -336,10 +347,6 @@
                     i++; endBranch(); out.push("|"); st.lazy = true;
                     if (reset) { if (nlog > reset.max) reset.max = nlog; nlog = reset.start; }
                     continue;
-                }
-                if (fl.x) {
-                    if (ch === " " || (ch >= "\t" && ch <= "\r")) { i++; continue; }
-                    if (ch === "#") { while (i < n && src[i] !== "\n") i++; continue; }
                 }
                 // Quantifiers
                 let q = null;
@@ -471,10 +478,13 @@
                 i = e + 1;
                 if (verb === "F" || verb === "FAIL") return { src: "(?!)" };
                 if (verb === "SKIP" && top) {
-                    const m = /^\s*\(\*F(?:AIL)?\)(?=\||$)/.exec(src.slice(i));
-                    if (m) {
+                    if (fl.x) skipExtended();
+                    if (src.startsWith("(*F)", i)) i += 4;
+                    else if (src.startsWith("(*FAIL)", i)) i += 7;
+                    else unsupported("the verb (*SKIP)");
+                    if (fl.x) skipExtended();
+                    if (i === n || src[i] === "|") {
                         // `skipped(*SKIP)(*F)|wanted`: mark the match, the search goes on after it.
-                        i += m[0].length;
                         if (st.skip === null) st.skip = [];
                         const o = { open: "skip" };
                         st.skip.push(o);
@@ -572,7 +582,7 @@
     // Joins the tokens. `first` is the number of JS groups that come before the pattern.
     function join(t, first, maxDepth, maxLen) {
         const out = [];
-        let phys = first, len = 0, over = false;
+        let phys = first, len = 0, over = false, truncated = false;
         const refs = [];
         const map = [];
         for (let k = 0; k <= t.nlog; k++) map.push([]);
@@ -602,7 +612,7 @@
             // A subroutine call or recursion: write the group out again without its captures.
             const g = x.call !== undefined ? x.call : t.byName(x.callName);
             if (g < 0 || g > t.nlog || (x.callName !== undefined && g === 0)) bad();
-            if (depth >= maxDepth) { out.push("(?!)"); return; }
+            if (depth >= maxDepth) { truncated = true; out.push("(?!)"); return; }
             out.push("(?:");
             walk(g === 0 ? t.tree : t.groups[g][0].body, depth + 1, new Map());
             out.push(")");
@@ -613,7 +623,7 @@
             const p = map[refs[k + 1]];
             out[refs[k]] = p.length === 0 ? "" : "(?:\\" + p.join("\\") + ")";
         }
-        return { src: out.join(""), map: map, count: phys, num: num };
+        return { src: out.join(""), map: map, count: phys, num: num, truncated: truncated };
     }
 
     function build(c, bits) {
@@ -622,21 +632,25 @@
         c.usesDollar = t.st.usesDollar;
         c.usesLines = t.st.usesLines;
         const retry = (bits & 16) !== 0;
-        let j = null;
-        for (let depth = 48; j === null; depth >>= 1) {
-            if (depth < 3) unsupported("a pattern with this much recursion");
-            j = join(t, retry ? 1 : 0, depth, 60000);
-        }
-        // The second pass over a place with an empty match only accepts a longer one.
-        const src = retry ? "(?=([^]*))(?:" + j.src + ")(?!\\1$)" : j.src;
         let flags = retry ? "y" : c.anchored ? "gy" : "g";
         if (c.icase) flags += "i";
         if ((bits & 4) !== 0) flags += "m";
         if (t.st.uflag) flags += "u";
+        if (t.st.kPhys !== null || (bits & 8) !== 0) flags += "d";
+        let j, re;
+        for (let depth = 48; ; depth >>= 1) {
+            if (depth < 3) unsupported("a pattern with this much recursion");
+            j = join(t, retry ? 1 : 0, depth, 60000);
+            if (j === null) continue;
+            // The second pass over a place with an empty match only accepts a longer one.
+            const src = retry ? "(?=([^]*))(?:" + j.src + ")(?!\\1$)" : j.src;
+            try { re = new RegExp(src, flags); break; } catch (e) {
+                // Recursive PCRE expansions can fit the length budget but exceed the
+                // sandbox's nesting limit. Retry with fewer copies of that group.
+                if (!j.truncated || depth === 3 || !String(e).endsWith("Regular expression nesting exceeds the sandbox limit")) bad();
+            }
+        }
         const k = t.st.kPhys !== null ? j.num.get(t.st.kPhys) : 0;
-        if (k || (bits & 8) !== 0) flags += "d";
-        let re;
-        try { re = new RegExp(src, flags); } catch (e) { bad(); }
         let same = !retry && j.count === t.nlog && k === 0;
         for (let g = 1; same && g <= t.nlog; g++) same = j.map[g].length === 1 && j.map[g][0] === g;
         c.count = t.nlog;

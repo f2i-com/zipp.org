@@ -694,6 +694,26 @@ echo implode('/', mb_split('[\s_]+', 'foo_bar baz')), '|',
 }
 
 #[test]
+fn fast_route_extended_skip_and_recursive_placeholders() {
+    check_case(
+        "fast_route_extended_skip_and_recursive_placeholders",
+        r#"<?php
+$var = '\{\s*([a-zA-Z_][a-zA-Z0-9_-]*)\s*(?::\s*([^{}]*(?:\{(?-1)\}[^{}]*)*))?\}';
+$split = '~' . $var . '(*SKIP)(*F) | \[~x';
+echo implode('|', preg_split($split, '/api/session')), "\n";
+echo implode('|', preg_split($split, '/u/{id:[0-9]{1,3}}[/edit')), "\n";
+echo preg_match('~' . $var . '(*SKIP)(*F) | \]~x', '/u/{id:[0-9]}'), "\n";
+echo preg_replace('~\[ [^\]]* \] (*SKIP) # protected text
+    (*FAIL)  # skip it
+    | a ~x', 'X', 'a[aa]a'), "\n";
+echo preg_replace('~a(*SKIP)(*F) # skip to end~x', 'X', 'ab'), "\n";
+echo preg_replace('~[ ](*SKIP)(*F)|.~', 'X', 'a b'), "\n";
+"#,
+        "/api/session\n/u/{id:[0-9]{1,3}}|/edit\n0\nX[aa]X\nab\nX X\n",
+    );
+}
+
+#[test]
 fn slim_and_cakephp_framework_semantics() {
     check_case(
         "slim_and_cakephp_framework_semantics",
