@@ -179,6 +179,7 @@ impl<'p> Vm<'p> {
 
     /// The code of `f` is about to be installed: a slot it stores to is no
     /// longer one the program's scan proved store-free.
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) fn note_code_stores(&mut self, f: &crate::bytecode::FuncProto) {
         #[cfg(jit_native)]
         for ins in &f.code {
