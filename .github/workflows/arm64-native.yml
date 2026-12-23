@@ -21,11 +21,15 @@ on:
         description: Run the whole native suite and Test262 with the JIT on, instead of the unit tests
         type: boolean
         default: false
+      profile:
+        description: Profile the three applications with perf on ARM64 Linux, instead of the tests
+        type: boolean
+        default: false
 
 jobs:
   native-arm64:
     name: ${{ matrix.os }}
-    if: ${{ !inputs.speed && !inputs.full }}
+    if: ${{ !inputs.speed && !inputs.full && !inputs.profile }}
     strategy:
       fail-fast: false
       matrix:
@@ -305,3 +309,95 @@ jobs:
         run: |
           cargo test --locked -p zipp-vm --features jit-a64 --lib a64_ -- --nocapture --test-threads=1
           cargo test --locked -p zipp-vm --features jit-a64 --lib
+
+  # Where the time goes on ARM64: the published download next to Node, then a
+  # profile-guided build with symbols under perf. For a person to read.
+  profile:
+    name: Profile (${{ matrix.os }})
+    if: inputs.profile
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTUP_TOOLCHAIN: "1.92.0"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.19.0
+      - name: Install the applications and perf
+        run: |
+          set -uo pipefail
+          npm ci --prefix bench/apps
+          lscpu; uname -r
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)" >/dev/null || sudo apt-get install -yq linux-tools-azure >/dev/null
+          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf --version; perf stat -e cycles,instructions,branch-misses true
+      - name: The published download next to Node
+        run: |
+          set -uo pipefail
+          mkdir -p prof/pub && cd prof/pub
+          tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName); v=${tag#v}
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "zipp-$v-linux-arm64" -p "zipp-$v-linux-arm64-plugins.tar.gz"
+          tar xzf "zipp-$v-linux-arm64-plugins.tar.gz"; [ -d plugins ] || mv zipp-*-plugins/plugins plugins
+          mv "zipp-$v-linux-arm64" zipp; chmod +x zipp; ./zipp --version; cd ../..
+          for app in linkedom defuddle webforai; do
+            python3 bench/apps/bench.py --zipp pub=prof/pub/zipp --kinds "$app" --reps 8 --iters 20 --mask 0 --json "prof/pub-$app.json"
+          done
+      - name: Build with symbols
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.92.0 --profile minimal --component llvm-tools --no-self-update
+          export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only ZIPP_CLI_FEATURES="wasm-jit,jit-a64"
+          bash tools/release/pgo-build.sh aarch64-unknown-linux-gnu
+          mkdir -p prof/this/plugins
+          cp target/aarch64-unknown-linux-gnu/release/zipp prof/this/
+          cp prof/pub/plugins/* prof/this/plugins/
+          prof/this/zipp --version
+      - name: Profile
+        run: |
+          set -uo pipefail
+          export ZIPP_CACHE_DIR= ZIPP_PERF_MAP=1
+          cd bench/apps; P=$PWD/../../prof
+          perf list hw cache 2>/dev/null | head -40
+          E=cycles; perf record -q -e cycles -o /tmp/x.data true 2>/dev/null || E=cpu-clock
+          echo "event $E"
+          for app in linkedom:1500 defuddle:120 webforai:120; do
+            n=${app#*:}; app=${app%:*}
+            for ev in cycles,instructions branches,branch-misses L1-icache-load-misses,L1-dcache-load-misses iTLB-load-misses,dTLB-load-misses; do
+              perf stat -e "$ev" "$P/this/zipp" run run.mjs "$app" "$n" 2>&1 >/dev/null | grep -E '[0-9]' | sed "s/^/$app zipp /"
+              perf stat -e "$ev" node run.mjs "$app" "$n" 2>&1 >/dev/null | grep -E '[0-9]' | sed "s/^/$app node /"
+            done
+            rm -f "$P/$app.code"
+            ZIPP_A64_CODE="$P/$app.code" perf record -q -e "$E" -F 4000 -o "$P/$app.data" "$P/this/zipp" run run.mjs "$app" "$n" > "$P/$app.out" 2>&1
+            perf report -i "$P/$app.data" --no-children --sort dso --stdio 2>/dev/null | grep -v '^#' | head -12
+            perf report -i "$P/$app.data" --no-children --sort symbol --stdio 2>/dev/null | grep -v '^#' > "$P/$app.sym.txt"
+            head -70 "$P/$app.sym.txt" | cut -c1-150
+            perf script -i "$P/$app.data" -F tid,ip,sym 2>/dev/null | sort | uniq -c | sort -rn | gzip > "$P/$app.ips.gz"
+            perf annotate -i "$P/$app.data" --stdio 2>/dev/null | head -60000 | gzip > "$P/$app.ann.gz"
+            gzip -f "$P/$app.code"
+            node --perf-basic-prof run.mjs "$app" 2 >/dev/null 2>&1 || true
+          done
+          rm -f /tmp/perf-*.map
+      - name: Keep the profile
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: profile-${{ matrix.os }}
+          path: |
+            prof/*.gz
+            prof/*.json
+            prof/*.txt
+          if-no-files-found: ignore
