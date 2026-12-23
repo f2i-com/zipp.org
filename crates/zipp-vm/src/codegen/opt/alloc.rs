@@ -18,6 +18,11 @@ env_off_switch! {
     fn branch_call_liveness() = "ZIPP_NO_OPT_BRANCH_CALL_LIVENESS"
 }
 
+env_off_switch! {
+    /// Prefer the register a value is to be moved to, or was in.
+    fn reg_hints_enabled() = "ZIPP_NO_OPT_REG_HINTS"
+}
+
 /// Where a value lives.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Loc {
@@ -401,6 +406,30 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
             loc[v] = Loc::Imm;
         }
     }
+    // The value whose register each would best have: that of the loop's phi
+    // it is the next value of, else of a phi it goes into, and for a phi, that
+    // of what it starts as. Free then, it saves the move on that edge.
+    let mut wants = vec![V::MAX; nv];
+    if reg_hints_enabled() {
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for &p in &b.insts {
+                let Op::Phi(ins) = &f.insts[p as usize].op else { continue };
+                for (&u, &pred) in ins.iter().zip(&b.preds) {
+                    if u == p || f.insts[u as usize].op.is_imm() {
+                        continue;
+                    }
+                    if pred as usize >= bi {
+                        wants[u as usize] = p;
+                    } else if wants[p as usize] == V::MAX {
+                        wants[p as usize] = u;
+                    }
+                    if wants[u as usize] == V::MAX {
+                        wants[u as usize] = p;
+                    }
+                }
+            }
+        }
+    }
     let mut slot_end: Vec<u32> = Vec::new();
     let readonly_param_reg = |v: usize| -> Option<u16> {
         if d3_mode {
@@ -454,7 +483,19 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
             }
         }
         let cross = crosses(v);
-        let pick = if cross {
+        let wanted = wants.get(wants[v] as usize).and_then(|_| match loc[wants[v] as usize] {
+            Loc::Gpr(r) if class == 0 => Some(r),
+            Loc::Xmm(r) if class == 1 => Some(r),
+            _ => None,
+        });
+        let pick = if let Some(r) = wanted.filter(|&r| {
+            // Out of the free ones, if it is there.
+            let from = if saved(class, r) { &mut free_sav[class] } else { &mut free_vol[class] };
+            let at = from.iter().position(|&x| x == r).filter(|_| !cross || saved(class, r));
+            at.map(|at| from.remove(at)).is_some()
+        }) {
+            Some(r)
+        } else if cross {
             free_sav[class].pop()
         } else {
             free_vol[class].pop().or_else(|| free_sav[class].pop())

@@ -417,6 +417,12 @@ impl SlotCarry {
     }
 }
 
+env_off_switch! {
+    /// A loop that starts with its test has it again at the end of a turn
+    /// (`Em::loop_test_again`).
+    fn loop_rotate_enabled() = "ZIPP_NO_OPT_LOOP_ROTATE"
+}
+
 struct Em<'a> {
     slot_carry: Option<SlotCarry>,
     /// The view whose window r10 holds, and where the code was when it did.
@@ -617,6 +623,14 @@ enum ColdTask {
         have: DynamicLabel,
         obj: V,
         stub: DynamicLabel,
+    },
+    /// The double in `x`, equal to the int32 in eax or a NaN (`box_f64_hot`),
+    /// boxed in `d`, which holds its bits.
+    BoxWhole {
+        lbl: DynamicLabel,
+        done: DynamicLabel,
+        x: u8,
+        d: u8,
     },
     /// The element at `rb + rax * 8`, whose tag less an int's is in ecx, as a
     /// double in `d`; `stub` unless it is an int.
@@ -1556,6 +1570,22 @@ impl Em<'_> {
             Loc::Gpr(r) => (r, None),
             Loc::Slot(s) => (R10, Some(self.slot(s))),
             Loc::Xmm(_) | Loc::Param(_) | Loc::Imm => unreachable!(),
+        }
+    }
+
+    /// `d = a` as int32s, the upper half clear.
+    fn mov32(&mut self, d: u8, a: u8) {
+        if d != a {
+            dynasm!(self.ops ; mov Rd(d), Rd(a));
+        }
+    }
+
+    /// `d = a + k`, wrapping.
+    fn add_k(&mut self, d: u8, a: u8, k: i32) {
+        if d == a {
+            dynasm!(self.ops ; add Rd(d), k);
+        } else {
+            dynasm!(self.ops ; lea Rd(d), [Rq(a) + k]);
         }
     }
 
@@ -3403,6 +3433,7 @@ impl Em<'_> {
         let nan = self.ops.new_dynamic_label();
         let done = self.ops.new_dynamic_label();
         dynasm!(self.ops
+            ; xorps xmm0, xmm0
             ; cvttsd2si eax, Rx(x)
             ; cvtsi2sd xmm0, eax
             ; ucomisd xmm0, Rx(x)
@@ -3427,6 +3458,26 @@ impl Em<'_> {
             ; mov Rq(d), QWORD QNAN as i64
             ; => done
         );
+    }
+
+    /// `box_f64` for an operation of a block, not for a deopt stub: a fraction
+    /// falls straight through, and the rest is out of line.
+    fn box_f64_hot(&mut self, x: u8, d: u8) {
+        let lbl = self.ops.new_dynamic_label();
+        let done = self.ops.new_dynamic_label();
+        dynasm!(self.ops
+            // `cvtsi2sd` keeps the upper half: without this it waits for the
+            // last value here, and a loop's turns for one another.
+            ; xorps xmm0, xmm0
+            ; cvttsd2si eax, Rx(x)
+            ; cvtsi2sd xmm0, eax
+            ; movq Rq(d), Rx(x)
+            ; ucomisd xmm0, Rx(x)
+            // Equal, or a NaN.
+            ; je => lbl
+            ; => done
+        );
+        self.deferred_cold.push(ColdTask::BoxWhole { lbl, done, x, d });
     }
 
     // The allocator keeps values live across a CallOut in nonvolatile
@@ -3827,6 +3878,25 @@ impl Em<'_> {
                 );
                 self.done_gpr(d, st);
             }
+            // With no way out of the op after it, the sum goes straight into its
+            // register, which may be an operand's.
+            Op::AddI(a, b, true) => {
+                let ra = self.gpr(a, RDX);
+                let (d, st) = self.dst_gpr(v);
+                if let Op::ConstI32(k) = f.insts[b as usize].op {
+                    self.add_k(d, ra, k);
+                } else {
+                    let rb = self.gpr(b, R11);
+                    dynasm!(self.ops ; lea Rd(d), [Rq(ra) + Rq(rb)]);
+                }
+                self.done_gpr(d, st);
+            }
+            Op::AddIK(a, k, true) => {
+                let ra = self.gpr(a, RDX);
+                let (d, st) = self.dst_gpr(v);
+                self.add_k(d, ra, k);
+                self.done_gpr(d, st);
+            }
             Op::AddI(a, b, wrap) | Op::SubI(a, b, wrap) => {
                 let ra = self.gpr(a, RDX);
                 let rb = self.gpr(b, R11);
@@ -3861,11 +3931,8 @@ impl Em<'_> {
             Op::UshrI(a, k) => {
                 let ra = self.gpr(a, RDX);
                 let (d, st) = self.dst_gpr(v);
-                dynasm!(self.ops
-                    ; mov eax, Rd(ra)
-                    ; shr eax, k as i8
-                    ; mov Rd(d), eax
-                );
+                self.mov32(d, ra);
+                dynasm!(self.ops ; shr Rd(d), k as i8);
                 self.done_gpr(d, st);
             }
             Op::F64ToI32(a) => {
@@ -3901,7 +3968,7 @@ impl Em<'_> {
                     }
                     Rep::F64 => {
                         let xa = self.xmm(a, X1);
-                        self.box_f64(xa, d);
+                        self.box_f64_hot(xa, d);
                     }
                     Rep::Void | Rep::Raw => unreachable!("a guard or a pointer has no value to box"),
                 }
@@ -3979,18 +4046,47 @@ impl Em<'_> {
                 self.done_xmm(d, st);
             }
             Op::Bit(op, x, y) => {
-                let ra = self.gpr(x, RDX);
-                let rb = self.gpr(y, R11);
                 let (d, st) = self.dst_gpr(v);
-                match op {
-                    BitwiseOp::And => dynasm!(self.ops ; mov eax, Rd(ra) ; and eax, Rd(rb)),
-                    BitwiseOp::Or => dynasm!(self.ops ; mov eax, Rd(ra) ; or eax, Rd(rb)),
-                    BitwiseOp::Xor => dynasm!(self.ops ; mov eax, Rd(ra) ; xor eax, Rd(rb)),
-                    BitwiseOp::Shl => dynasm!(self.ops ; mov ecx, Rd(rb) ; mov eax, Rd(ra) ; shl eax, cl),
-                    BitwiseOp::Shr => dynasm!(self.ops ; mov ecx, Rd(rb) ; mov eax, Rd(ra) ; sar eax, cl),
-                    BitwiseOp::Ushr => dynasm!(self.ops ; mov ecx, Rd(rb) ; mov eax, Rd(ra) ; shr eax, cl),
+                if let Op::ConstI32(k) = f.insts[y as usize].op {
+                    let ra = self.gpr(x, RDX);
+                    self.mov32(d, ra);
+                    match op {
+                        BitwiseOp::And => dynasm!(self.ops ; and Rd(d), k),
+                        BitwiseOp::Or => dynasm!(self.ops ; or Rd(d), k),
+                        BitwiseOp::Xor => dynasm!(self.ops ; xor Rd(d), k),
+                        // `x << 0` and the like leave the int as it is.
+                        _ if k & 31 == 0 => {}
+                        BitwiseOp::Shl => dynasm!(self.ops ; shl Rd(d), (k & 31) as i8),
+                        BitwiseOp::Shr => dynasm!(self.ops ; sar Rd(d), (k & 31) as i8),
+                        BitwiseOp::Ushr => dynasm!(self.ops ; shr Rd(d), (k & 31) as i8),
+                    }
+                } else {
+                    let ra = self.gpr(x, RDX);
+                    let rb = self.gpr(y, R11);
+                    match op {
+                        BitwiseOp::And | BitwiseOp::Or | BitwiseOp::Xor => {
+                            let other = if d == rb { ra } else { rb };
+                            if d != rb {
+                                self.mov32(d, ra);
+                            }
+                            match op {
+                                BitwiseOp::And => dynasm!(self.ops ; and Rd(d), Rd(other)),
+                                BitwiseOp::Or => dynasm!(self.ops ; or Rd(d), Rd(other)),
+                                _ => dynasm!(self.ops ; xor Rd(d), Rd(other)),
+                            }
+                        }
+                        // The count is out of `rb` before `d` is written.
+                        _ => {
+                            dynasm!(self.ops ; mov ecx, Rd(rb));
+                            self.mov32(d, ra);
+                            match op {
+                                BitwiseOp::Shl => dynasm!(self.ops ; shl Rd(d), cl),
+                                BitwiseOp::Shr => dynasm!(self.ops ; sar Rd(d), cl),
+                                _ => dynasm!(self.ops ; shr Rd(d), cl),
+                            }
+                        }
+                    }
                 }
-                dynasm!(self.ops ; mov Rd(d), eax);
                 self.done_gpr(d, st);
             }
             Op::UshrF(x, y) => {
@@ -8774,13 +8870,17 @@ impl Em<'_> {
             }
             Op::ImulI(a, b) => {
                 let ra = self.gpr(a, RDX);
-                let rb = self.gpr(b, R11);
                 let (d, st) = self.dst_gpr(v);
-                dynasm!(self.ops
-                    ; mov eax, Rd(ra)
-                    ; imul eax, Rd(rb)
-                    ; mov Rd(d), eax
-                );
+                if let Op::ConstI32(k) = f.insts[b as usize].op {
+                    dynasm!(self.ops ; imul Rd(d), Rd(ra), k);
+                } else {
+                    let rb = self.gpr(b, R11);
+                    let other = if d == rb { ra } else { rb };
+                    if d != rb {
+                        self.mov32(d, ra);
+                    }
+                    dynasm!(self.ops ; imul Rd(d), Rd(other));
+                }
                 self.done_gpr(d, st);
             }
             Op::ModI(a, b) => {
@@ -9707,7 +9807,7 @@ impl Em<'_> {
                 );
                 if self.rep(val) == Rep::F64 {
                     let xv = self.xmm(val, X1);
-                    self.box_f64(xv, R11);
+                    self.box_f64_hot(xv, R11);
                     dynasm!(self.ops ; mov [r10], r11);
                     return;
                 }
@@ -11332,7 +11432,7 @@ impl Em<'_> {
                     );
                     if self.rep(val) == Rep::F64 {
                         let xv = self.xmm(val, X1);
-                        self.box_f64(xv, R11);
+                        self.box_f64_hot(xv, R11);
                         dynasm!(self.ops ; mov [r10], r11);
                     } else {
                         let rv = self.gpr(val, 1);
@@ -14798,6 +14898,58 @@ impl Em<'_> {
         false
     }
 
+    /// For the back-edge of block `latch` to `head`, a block of phis and a
+    /// compare: the compare once more, with its two ways on, so a turn of the
+    /// loop takes one jump and not two. False, with nothing emitted, for any
+    /// other loop.
+    fn loop_test_again(&mut self, head: usize, latch: usize, block_labels: &[DynamicLabel], uses: &[u32]) -> bool {
+        let f = self.f;
+        let hb = &f.blocks[head];
+        let Term::Branch { cond, t, f: other } = hb.term else { return false };
+        let (t, other) = (t as usize, other as usize);
+        let Some((&last, phis)) = hb.insts.split_last() else { return false };
+        let test = &f.insts[last as usize];
+        if !loop_rotate_enabled()
+            || self.stress
+            || last != cond
+            || uses[cond as usize] != 1
+            || test.fs.is_some()
+            || !phis.iter().all(|&p| matches!(f.insts[p as usize].op, Op::Phi(_)))
+            || self.d3_can_ret.is_some_and(|c| !c[head] || !c[t] || !c[other])
+            || self.has_edge_moves(head, t)
+            || self.has_edge_moves(head, other)
+        {
+            return false;
+        }
+        let on = block_labels[t];
+        match test.op {
+            Op::CmpI(c, x, y) => match self.emit_cmp_i_flags(c, x, y) {
+                Cmp::Lt => dynasm!(self.ops ; jl => on),
+                Cmp::Le => dynasm!(self.ops ; jle => on),
+                Cmp::Gt => dynasm!(self.ops ; jg => on),
+                Cmp::Ge => dynasm!(self.ops ; jge => on),
+                Cmp::Eq => dynasm!(self.ops ; je => on),
+                Cmp::Ne => dynasm!(self.ops ; jne => on),
+            },
+            // A NaN on either side goes the other way.
+            Op::CmpF(c @ (Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge), x, y) => {
+                let xa = self.xmm(x, X1);
+                let xb = self.xmm(y, X2);
+                match c {
+                    Cmp::Lt => dynasm!(self.ops ; ucomisd Rx(xb), Rx(xa) ; ja => on),
+                    Cmp::Le => dynasm!(self.ops ; ucomisd Rx(xb), Rx(xa) ; jae => on),
+                    Cmp::Gt => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; ja => on),
+                    _ => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jae => on),
+                }
+            }
+            _ => return false,
+        }
+        if other != latch + 1 {
+            dynasm!(self.ops ; jmp => block_labels[other]);
+        }
+        true
+    }
+
     /// The phi moves of the edge `from` -> `to`, as one parallel move.
     fn edge_moves(&mut self, from: usize, to: usize) {
         if self.d3_can_ret.is_some_and(|c| !c[to]) {
@@ -14888,6 +15040,27 @@ impl Em<'_> {
                     ; mov ecx, [Rq(rb) + rax * 8]
                     ; xorps Rx(d), Rx(d)
                     ; cvtsi2sd Rx(d), ecx
+                    ; jmp => done
+                );
+            }
+            ColdTask::BoxWhole { lbl, done, x, d } => {
+                let whole = self.ops.new_dynamic_label();
+                dynasm!(self.ops
+                    ; => lbl
+                    ; ucomisd Rx(x), Rx(x)
+                    ; jnp => whole
+                    ; mov Rq(d), QWORD QNAN as i64
+                    ; jmp => done
+                    ; => whole
+                    // Its bits are 0 for +0 alone, and -0 stays a double.
+                    ; test eax, eax
+                    ; jnz >int
+                    ; test Rq(d), Rq(d)
+                    ; js => done
+                    ; int:
+                    ; mov ecx, eax
+                    ; mov Rq(d), QWORD TAG_INT as i64
+                    ; or Rq(d), rcx
                     ; jmp => done
                 );
             }
@@ -21860,7 +22033,7 @@ impl Em<'_> {
                             target = hit;
                         }
                     }
-                    if target != bi + 1 {
+                    if target != bi + 1 && !(target <= bi && self.loop_test_again(target, bi, block_labels, uses)) {
                         dynasm!(self.ops ; jmp => block_labels[target]);
                     }
                 }
