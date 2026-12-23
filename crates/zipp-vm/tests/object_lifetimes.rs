@@ -48,6 +48,27 @@ const PROGRAMS: &[(&str, &str, &str)] = &[
         "299999",
     ),
     (
+        "a queue whose tail is written after the next node",
+        "function run() { let h = { v: 0, n: null }, t = h, s = 0;\n\
+         for (let i = 0; i < 250000; i++) { const p = t; const o = { v: i, n: null }; p.n = o; t = o; s += h.v & 1; h = h.n; } return s; }\n\
+         console.log(run());",
+        "124999",
+    ),
+    (
+        "a queue in a script's own loop",
+        "var h = { v: 0, n: null }, t = h, s = 0;\n\
+         for (var i = 0; i < 250000; i++) { t.n = { v: i, n: null }; t = t.n; s += h.v & 1; h = h.n; }\n\
+         console.log(s);",
+        "124999",
+    ),
+    (
+        "a list walked by a second loop",
+        "function run() { let s = 0; for (let k = 0; k < 6; k++) { let h = null; for (let i = 0; i < 20000; i++) h = { v: i, n: h };\n\
+         let g; for (let p = h; p; p = p.n) { g = { p: p.v }; s += g.p & 1; } } return s; }\n\
+         console.log(run());",
+        "60000",
+    ),
+    (
         "sort",
         "function work() { let g = null; for (let i = 0; i < 300000; i++) g = { a: i, p: [i, i] }; return g; }\n\
          console.log([2, 1].sort((a, b) => { work(); return a - b; }).join());",

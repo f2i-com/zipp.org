@@ -3123,6 +3123,29 @@ impl Em<'_> {
         self.materialize_virtuals(s, true);
     }
 
+    /// A loop's body holds its registers itself once it is entered. What it
+    /// found in the window of those it writes would be a root for as long as
+    /// it runs, and with the first node of a list it appends to, the whole
+    /// list. Every frame state names those of them that are live.
+    fn release_loop_entry(&mut self) {
+        let f = self.f;
+        // An entry guard that fails leaves the window to the interpreter.
+        let reads_entry = |v: V| {
+            let i = &f.insts[v as usize];
+            matches!(i.op, Op::Param(r) if !f.readonly_param[r as usize])
+                || i.fs.is_some_and(|s| f.states[s as usize].why == super::build::ENTRY_SITE)
+        };
+        if f.blocks.iter().skip(1).any(|b| b.insts.iter().any(|&v| reads_entry(v))) {
+            debug_assert!(false, "a loop's entry is read in its first block only");
+            return;
+        }
+        dynasm!(self.ops ; mov rax, QWORD Value::UNDEFINED.bits() as i64);
+        for (r, _) in f.readonly_param.iter().enumerate().filter(|(_, &kept)| !kept) {
+            frame_mov!(self.ops, rbx, 8 * r as i32, RAX, store);
+            self.invalidate_window_reg(r as u16);
+        }
+    }
+
     /// Full frame state `s` into the window for out-of-line deopt/bail stubs
     /// (never consults or updates per-block `window_known`).
     fn write_state_full(&mut self, s: u32) {
@@ -19778,6 +19801,9 @@ impl Em<'_> {
                 continue;
             }
             self.d3_in_switch_arm = false;
+            if bi == 0 && f.osr {
+                self.release_loop_entry();
+            }
             if let (Some(c), Term::Branch { t, f: fb, .. }) = (fuse, &b.term) {
                 let t_idx = *t as usize;
                 let f_idx = *fb as usize;
