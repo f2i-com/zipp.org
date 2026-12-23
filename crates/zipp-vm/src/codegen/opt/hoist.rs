@@ -2681,7 +2681,7 @@ impl GvnEnv {
                     && !op.is_imm()
                     && !is_pure_licm_op(op, false)
                     && !is_guard_licm_op(op, false, false, false)
-                    && !matches!(op, Op::CharCodeAt { .. } | Op::AddIK(..) | Op::AddI(..) | Op::SubI(..))
+                    && !matches!(op, Op::CharCodeAt { .. } | Op::AddIK(..) | Op::AddI(..) | Op::SubI(..) | Op::ModI(..))
                 {
                     self.captures = [None; 2];
                 }
@@ -7771,6 +7771,7 @@ fn hoist_commit_tail_guards(f: &mut Func) {
                 | Op::NegF(_)
                 | Op::AddI(..)
                 | Op::SubI(..)
+                | Op::ModI(..)
                 | Op::AddIK(..)
                 | Op::Bit(..)
                 | Op::BitNotI(_)
@@ -7882,6 +7883,7 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::CharCodeAt { .. }
             | Op::AddI(..)
             | Op::SubI(..)
+            | Op::ModI(..)
             | Op::AddIK(..)
             | Op::TaggedToI32(_)
             | Op::TaggedToI32Exact(_)

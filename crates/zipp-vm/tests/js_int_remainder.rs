@@ -1,0 +1,71 @@
+//! `%` of two small integers in the optimizing tier (`Op::ModI`): a constant
+//! divisor's multiplication, a power of two's mask and the division, and what
+//! each leaves to the general remainder: a divisor of 0 or -1, a zero of a
+//! negative dividend (-0), a double or a string.
+//!
+//! The script runs in every mode of the engine and must print what Node 24
+//! prints (js_int_remainder.expected).
+
+const SRC: &str = include_str!("js_int_remainder.js");
+const EXPECTED: &str = include_str!("js_int_remainder.expected");
+const CHILD: &str = "ZIPP_JS_INT_REMAINDER_CHILD";
+
+/// `src` on a thread that declares its stack: a debug build's frames are large.
+fn run(src: &str) -> zipp_vm::Outcome {
+    const STACK: usize = 256 << 20;
+    let src = src.to_string();
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            zipp_vm::set_native_stack_bytes(STACK);
+            zipp_vm::run(&src).expect("source compiles")
+        })
+        .expect("thread")
+        .join()
+        .expect("no panic")
+}
+
+#[test]
+fn child() {
+    if std::env::var_os(CHILD).is_none() {
+        return;
+    }
+    let out = run(SRC);
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let got = out.output.join("\n");
+    for (got, want) in got.lines().zip(EXPECTED.lines()) {
+        assert_eq!(got, want);
+    }
+    assert_eq!(got.trim_end(), EXPECTED.trim_end().replace("\r\n", "\n"));
+}
+
+#[test]
+fn every_mode_prints_what_node_prints() {
+    if std::env::var_os(CHILD).is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().expect("test binary path");
+    let modes: [&[(&str, &str)]; 7] = [
+        &[],
+        &[("ZIPP_NO_OPT_OSR", "1")],
+        &[("ZIPP_NO_OPT_THREAD", "1")],
+        &[("ZIPP_JIT_THRESHOLD", "1"), ("ZIPP_NO_OPT_THREAD", "1")],
+        &[("ZIPP_NO_OPT", "1")],
+        &[("ZIPP_NOJIT", "1")],
+        &[("ZIPP_GC_STRESS", "1"), ("ZIPP_JIT_THRESHOLD", "1")],
+    ];
+    for mode in modes {
+        let out = std::process::Command::new(&exe)
+            .args(["child", "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .envs(mode.iter().copied())
+            .output()
+            .expect("child runs");
+        assert!(
+            out.status.success(),
+            "{mode:?}\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

@@ -182,7 +182,7 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
     // lifetimes. CharCodeStr, for example, can need its input after a write.
     let reads_first = |op: &Op| matches!(op,
         Op::TaggedToI32(_) | Op::TaggedToI32Exact(_) | Op::Box(_)
-        | Op::AddI(..) | Op::AddIK(..) | Op::SubI(..) | Op::ImulI(..)
+        | Op::AddI(..) | Op::AddIK(..) | Op::SubI(..) | Op::ModI(..) | Op::ImulI(..)
         | Op::Bit(..) | Op::BitNotI(_) | Op::UshrI(..)
         | Op::CmpI(..) | Op::I32Truthy(_) | Op::CmpB(..) | Op::NotB(_)
         | Op::InRangeI(..) | Op::InBitmaskI(..) | Op::StrictEqBits(..)

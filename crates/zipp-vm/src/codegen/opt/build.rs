@@ -585,6 +585,9 @@ pub(crate) enum Op {
     AddI(V, V, bool),
     SubI(V, V, bool),
     AddIK(V, i32, bool),
+    /// `a % b` on i32s. Fails for a divisor of 0 or -1 (NaN, and the one
+    /// quotient that does not fit) and for a zero of a negative dividend (-0).
+    ModI(V, V),
     MulF(V, V),
     DivF(V, V),
     NegF(V),
@@ -1764,6 +1767,7 @@ impl Op {
             | Op::SubF(a, b)
             | Op::AddI(a, b, _)
             | Op::SubI(a, b, _)
+            | Op::ModI(a, b)
             | Op::MulF(a, b)
             | Op::DivF(a, b)
             | Op::Bit(_, a, b)
@@ -2053,6 +2057,7 @@ impl Op {
             | Op::SubF(a, b)
             | Op::AddI(a, b, _)
             | Op::SubI(a, b, _)
+            | Op::ModI(a, b)
             | Op::MulF(a, b)
             | Op::DivF(a, b)
             | Op::Bit(_, a, b)
@@ -6184,7 +6189,7 @@ fn build_with(
                 } else if !i32_off
                     && !fb_dbl
                     && match code[ip] {
-                        Instr::Sub { a, b, .. } => {
+                        Instr::Sub { a, b, .. } | Instr::Mod { a, b, .. } => {
                             matches!(reps[a as usize], Rep::I32 | Rep::Tagged)
                                 && matches!(reps[b as usize], Rep::I32 | Rep::Tagged)
                         }
@@ -7258,6 +7263,19 @@ fn translate(
                 Rep::Tagged,
                 Some(s),
             );
+        }
+        Instr::Mod { dst, a, b: c }
+            if f.is_top
+                && f.i32_spec_why(ip).is_some()
+                && matches!(b.rep(defs[a as usize]), Rep::I32 | Rep::Tagged)
+                && matches!(b.rep(defs[c as usize]), Rep::I32 | Rep::Tagged) =>
+        {
+            // As `AddI`: any other remainder makes the site `ModF`.
+            let why = f.i32_spec_why(ip).expect("checked");
+            let x = b.i32_exact(defs[a as usize], why, fs, defs);
+            let y = b.i32_exact(defs[c as usize], why, fs, defs);
+            let s = fs.id_why(b, defs, why);
+            defs[dst as usize] = b.push_out(Op::ModI(x, y), Rep::I32, Some(s));
         }
         Instr::Mod { dst, a, b: c } => {
             let x = b.f64(defs[a as usize], fs, defs);

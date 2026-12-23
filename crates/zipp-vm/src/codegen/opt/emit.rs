@@ -8384,6 +8384,67 @@ impl Em<'_> {
                 );
                 self.done_gpr(d, st);
             }
+            Op::ModI(a, b) => {
+                let stub = self.use_stub(fs);
+                let ok = self.ops.new_dynamic_label();
+                let ra = self.gpr(a, R11);
+                if let Op::ConstI32(k @ (2.. | ..=-2)) = f.insts[b as usize].op {
+                    // The dividend's sign alone is the remainder's.
+                    let (k, n) = (k.unsigned_abs(), 32 - (k.unsigned_abs() - 1).leading_zeros());
+                    if k.is_power_of_two() {
+                        // Round a negative dividend towards zero.
+                        dynasm!(self.ops
+                            ; mov eax, Rd(ra)
+                            ; mov ecx, eax
+                            ; sar ecx, 31
+                            ; shr ecx, (32 - n) as i8
+                            ; add eax, ecx
+                            ; and eax, (k - 1) as i32
+                            ; sub eax, ecx
+                        );
+                    } else {
+                        // `a / k` is the high part of a product: with
+                        // 2^(n-1) < k < 2^n and m = 2^(31+n) / k rounded up, the
+                        // error stays below 1/k for every i32.
+                        let m = (1u64 << (31 + n)) / k as u64 + 1;
+                        dynasm!(self.ops
+                            ; movsxd rax, Rd(ra)
+                            ; mov rcx, QWORD m as i64
+                            ; imul rcx, rax
+                            ; sar rcx, (31 + n) as i8
+                            ; mov edx, eax
+                            ; sar edx, 31
+                            ; sub ecx, edx
+                            ; imul ecx, ecx, k as i32
+                            ; sub eax, ecx
+                        );
+                    }
+                    dynasm!(self.ops ; jnz => ok);
+                } else {
+                    let rb = self.gpr(b, R10);
+                    dynasm!(self.ops
+                        ; mov ecx, Rd(rb)
+                        ; mov edx, ecx
+                        ; add edx, 1
+                        ; cmp edx, 1
+                        ; jbe => stub
+                        ; mov eax, Rd(ra)
+                        ; cdq
+                        ; idiv ecx
+                        ; mov eax, edx
+                        ; test eax, eax
+                        ; jnz => ok
+                    );
+                }
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops
+                    ; test Rd(ra), Rd(ra)
+                    ; js => stub
+                    ; => ok
+                    ; mov Rd(d), eax
+                );
+                self.done_gpr(d, st);
+            }
             Op::ModF(a, b) => {
                 let xa = self.xmm(a, X1);
                 let xb = self.xmm(b, X2);
@@ -21276,6 +21337,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::SubF(..)
         | Op::AddI(..)
         | Op::SubI(..)
+        | Op::ModI(..)
         | Op::AddIK(..)
         | Op::MulF(..)
         | Op::DivF(..)
@@ -22753,6 +22815,7 @@ fn compute_ta_hoist_plan(
                     | Op::NegF(_)
                     | Op::AddI(..)
                     | Op::SubI(..)
+                    | Op::ModI(..)
                     | Op::AddIK(..)
                     | Op::ImulI(..)
                     | Op::Bit(..)
