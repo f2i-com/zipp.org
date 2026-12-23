@@ -33,7 +33,7 @@ pub(crate) mod worker;
 
 use rustc_hash::FxHashMap;
 
-pub(crate) use build::{numeric_operands, OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
+pub(crate) use build::{numeric_operands, plain_loop_op, OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
 pub(super) use osr::OsrLoop;
 pub(crate) use osr::{opt_osr_enabled, OsrState};
 
@@ -108,6 +108,8 @@ pub(crate) struct OptCallee<'a> {
     pub(crate) proto_getters: super::ProtoPolyPlan,
     /// Nested call targets and guarded class-method reads (`ip -> Site`).
     pub(crate) sites: FxHashMap<usize, build::Site>,
+    /// `Jit::ta_site_kinds` of the callee.
+    pub(crate) ta_kinds: Vec<u8>,
     /// Plain `Upvals::Vals` `MakeClosure` / `MakeArrow` plans inside this callee
     /// for closure-factory inlining (`ip -> PlainClosurePlan`).
     pub(crate) plain_closures: FxHashMap<usize, super::PlainClosurePlan>,
@@ -985,6 +987,19 @@ env_off_switch! {
     fn opt_bigint_on() = "ZIPP_NO_OPT_BIGINT"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_OPT_TA_LANE=1`: every typed-array access through
+    /// `Op::GetIndex` and `Op::SetIndex`, which find the element kind at run
+    /// time, instead of `Op::TaGet` and `Op::TaSet`.
+    fn opt_ta_lane_on() = "ZIPP_NO_OPT_TA_LANE"
+}
+
+/// Not in a build without `Vm::ta_read_cache` slots.
+#[inline]
+pub(crate) fn opt_ta_lane_enabled() -> bool {
+    !cfg!(any(feature = "meter-only", feature = "safe-sandbox")) && opt_ta_lane_on()
+}
+
 #[inline]
 pub(crate) fn opt_bigint_enabled() -> bool {
     opt_bigint_on()
@@ -1404,6 +1419,8 @@ pub(crate) struct Env {
     pub(crate) ic_base: Option<u32>,
     /// The sites earlier bodies deopted at (`OptFeedback::generic`).
     pub(crate) generic: Option<rustc_hash::FxHashSet<u32>>,
+    /// `Jit::ta_site_kinds` of the function.
+    pub(crate) ta_kinds: Vec<u8>,
     /// The helpers Tier C's emitted cross-call lanes call.
     pub(crate) heap: super::HeapHelpers,
     /// Tier C per-IP arithmetic type feedback (`ARITH_FB_DOUBLE` / `ARITH_FB_OTHER`).
@@ -1556,6 +1573,7 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         math: env.math,
         generic,
         arith_fb: env.arith_fb.as_deref(),
+        ta_kinds: &env.ta_kinds,
         plain_closures: &plans.callable_make.plain_closures,
         plain_makefunc: &plans.callable_make.plain_makefunc,
         heap: &env.heap,

@@ -5541,24 +5541,8 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         }
         if !exempt {
             self.jit.note_region_resume(func_id, entry_ip, resume);
-            // Two clean exits from substantial MEM regions can promote a
-            // low-entry function directly to Tier O on its next call.
-            if is_mem
-                && !(resume >= bounds.0 && resume <= bounds.1)
-                && self.pending_throw.is_none()
-                && !self.jit.has_reg_region(func_id)
-                && !self.jit.has_stream_region(func_id)
-                && self.jit.fn_state(func_id) == crate::codegen::FN_COLD
-                && self.jit.opt_may_compile(func_id)
-                && !self.jit.opt_compiles_now(func_id)
-                && self.jit.note_mem_region_exit_for_opt(
-                    func_id, bounds, self.func(func_id as usize).code.len(),
-                )
-            {
-                let const_strs = self.jit_build_const_strs(func_id);
-                if crate::codegen::opt_admits(self.func(func_id as usize), &const_strs, None) {
-                    self.jit.opt_tier_up_osr(func_id);
-                }
+            if is_mem && !(resume >= bounds.0 && resume <= bounds.1) && self.pending_throw.is_none() {
+                self.note_loop_done(func_id, bounds);
             }
         }
         Some(resume as usize)

@@ -2151,7 +2151,7 @@ fn is_guard_licm_op(
         | Op::ClassConst { .. }
         | Op::Length { pure_deopt: true, .. } => !loop_reshapes,
         Op::GuardCharCodeStr(_) | Op::GuardSuper { .. } | Op::DvIntrinsic { .. } => !loop_reshapes && !loop_stores_slot,
-        Op::DvBase(_) | Op::DvLen { .. } => !loop_reshapes,
+        Op::DvBase(_) | Op::DvLen { .. } | Op::TaBase { .. } | Op::TaLen { .. } => !loop_reshapes,
         Op::MathGuard { .. } => !loop_reshapes && !loop_stores_global,
         Op::GuardFid { .. }
         | Op::TaggedToF64(_)
@@ -2676,6 +2676,9 @@ struct GvnEnv {
     dv_slots: Vec<u8>,
     dv_bases: FxHashMap<V, V>,
     dv_lens: FxHashMap<V, V>,
+    /// `TaBase` and `TaLen` by their array and kind.
+    ta_bases: FxHashMap<(V, u8), V>,
+    ta_lens: FxHashMap<(V, u8), V>,
     // `priv_lanes`-proved private data fields: `(obj, brand, id) -> value`.
     priv_fields: FxHashMap<(V, u64, u32), V>,
 }
@@ -2694,7 +2697,7 @@ impl GvnEnv {
                     && !is_pure_licm_op(op, false)
                     && !is_guard_licm_op(op, false, false, false)
                     && !matches!(op, Op::CharCodeAt { .. } | Op::AddIK(..) | Op::AddI(..) | Op::SubI(..) | Op::ModI(..)
-                        | Op::DvGet { .. } | Op::DvSet { .. })
+                        | Op::DvGet { .. } | Op::DvSet { .. } | Op::TaGet { .. } | Op::TaSet { .. })
                 {
                     self.captures = [None; 2];
                 }
@@ -2729,6 +2732,8 @@ impl GvnEnv {
         self.dv_slots.clear();
         self.dv_bases.clear();
         self.dv_lens.clear();
+        self.ta_bases.clear();
+        self.ta_lens.clear();
         self.priv_fields.clear();
     }
 
@@ -3476,6 +3481,16 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                         Some(Some(prev))
                     } else {
                         env.dv_lens.insert(obj, v);
+                        None
+                    }
+                }
+                Op::TaBase { obj, kind } | Op::TaLen { obj, kind, .. } => {
+                    let key = (resolve(&subst, obj), kind);
+                    let seen = if matches!(op, Op::TaBase { .. }) { &mut env.ta_bases } else { &mut env.ta_lens };
+                    if let Some(&prev) = seen.get(&key) {
+                        Some(Some(prev))
+                    } else {
+                        seen.insert(key, v);
                         None
                     }
                 }
@@ -6772,7 +6787,7 @@ fn fuse_get_index_f64(f: &mut Func) {
 
 /// Whether each value converted by a `TaggedToI32` or `F64ToI32` must stay
 /// whole in the frame states: the int32 goes to an operation that means ToInt32
-/// only while its guards hold (a store by a DataView method or a
+/// only while its guards hold (an element store to another kind of array, a
 /// `Math.imul` that was replaced), and a state other than that operation's own
 /// holds the value, from which the interpreter would carry on and hand it over.
 fn whole_in_states(f: &Func) -> Vec<bool> {
@@ -6783,7 +6798,7 @@ fn whole_in_states(f: &Func) -> Vec<bool> {
     for &v in f.blocks.iter().flat_map(|blk| &blk.insts) {
         let inst = &f.insts[v as usize];
         let (vals, fs) = match inst.op {
-            Op::DvSet { val, .. } => ([val, val], inst.fs),
+            Op::TaSet { val, .. } | Op::DvSet { val, .. } => ([val, val], inst.fs),
             Op::ImulI(a, b) => ([a, b], None),
             Op::Clz32(a) => ([a, a], None),
             _ => continue,
@@ -6800,7 +6815,7 @@ fn whole_in_states(f: &Func) -> Vec<bool> {
     for &v in f.blocks.iter().flat_map(|blk| &blk.insts) {
         let inst = &f.insts[v as usize];
         let Some(sid) = inst.fs else { continue };
-        let own = matches!(inst.op, Op::DvSet { .. });
+        let own = matches!(inst.op, Op::TaSet { .. } | Op::DvSet { .. });
         f.states[sid as usize].for_each_val(|u| {
             whole[u as usize] |= args.iter().any(|&(x, fs)| x == u && !(own && fs == Some(sid)));
         });
@@ -7972,6 +7987,10 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::DvLen { .. }
             | Op::DvGet { .. }
             | Op::DvSet { .. }
+            | Op::TaBase { .. }
+            | Op::TaLen { .. }
+            | Op::TaGet { .. }
+            | Op::TaSet { .. }
             | Op::AddI(..)
             | Op::SubI(..)
             | Op::ModI(..)

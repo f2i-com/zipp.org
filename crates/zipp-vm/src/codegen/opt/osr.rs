@@ -54,6 +54,8 @@ pub(crate) struct OsrLoop {
     asked_first: u64,
     /// Its last back-edge.
     end: u32,
+    /// Taken with no region first (`Vm::osr_direct_loop`).
+    direct: bool,
     body_gen: u32,
     body: Option<OsrBody>,
     deopts: u32,
@@ -82,6 +84,8 @@ pub(crate) struct OsrBody {
 pub(crate) struct OsrRun {
     pub(crate) entry: usize,
     pub(crate) body_gen: u32,
+    /// Its last back-edge.
+    pub(crate) end: u32,
     pub(crate) handlers: Vec<(u64, bool)>,
 }
 
@@ -110,6 +114,23 @@ impl super::super::Jit {
         }
         l.state = OsrState::Wanted;
         true
+    }
+
+    /// The loop at `head` is planned with no region having run it.
+    pub(crate) fn osr_mark_direct(&mut self, func_id: u32, head: u32) {
+        self.osr_loops.entry((func_id, head)).or_default().direct = true;
+    }
+
+    /// Whether a loop inside `start..=end` has such a body, or is to have one.
+    pub(crate) fn osr_encloses_direct(&self, func_id: u32, start: u32, end: u32) -> bool {
+        self.osr_loops.iter().any(|(&(f, head), l)| {
+            f == func_id
+                && l.direct
+                && matches!(l.state, OsrState::Pending | OsrState::Ready)
+                && start <= head
+                && l.end <= end
+                && (head, l.end) != (start, end)
+        })
     }
 
     pub(crate) fn osr_off(&mut self, func_id: u32, head: u32) {
@@ -227,7 +248,7 @@ impl super::super::Jit {
     pub(crate) fn osr_run(&self, func_id: u32, head: u32) -> Option<OsrRun> {
         let l = self.osr_loops.get(&(func_id, head))?;
         let b = l.body.as_ref().filter(|b| b.routes.1)?;
-        Some(OsrRun { entry: b.f.entry() as usize, body_gen: l.body_gen, handlers: b.handlers.clone() })
+        Some(OsrRun { entry: b.f.entry() as usize, body_gen: l.body_gen, end: l.end, handlers: b.handlers.clone() })
     }
 
     /// Body `body_gen` left at `ip` after `ticks`: one that keeps leaving

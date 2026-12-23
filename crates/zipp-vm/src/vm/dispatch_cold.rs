@@ -4503,6 +4503,7 @@ impl<'p> Vm<'p> {
             self.jit.compile_defer(func_id);
         } else {
             self.jit_bigint_entry(func_id, base);
+            self.note_ta_kinds(func_id, base, None);
             self.jit_plan_body(func_id, base, yield_heads, None);
         }
     }
@@ -4773,7 +4774,10 @@ impl<'p> Vm<'p> {
             }
             e
         };
-        if let Some(resume) = self.osr_bigint_loop(func_id, t as u32, region_end, base) {
+        if let Some(resume) = self
+            .osr_bigint_loop(func_id, t as u32, region_end, base)
+            .or_else(|| self.osr_direct_loop(func_id, t as u32, region_end, base))
+        {
             return resume;
         }
         let region_globals_ok = {
@@ -4918,6 +4922,7 @@ impl<'p> Vm<'p> {
         let class_read = self.build_class_read_plan(func_id);
         let prop_key_ids = self.build_prop_key_ids(func_id);
         let enum_switches = self.build_enum_switch_plan(func_id);
+        self.note_ta_kinds(func_id, base, Some((t, region_end)));
         self.jit.compile_region(
             func_id,
             proto_ref,
@@ -6957,6 +6962,7 @@ impl<'p> Vm<'p> {
                             has_prop: c_has_prop,
                             proto_getters: c_proto_getters,
                             sites: c_sites,
+                            ta_kinds: self.jit.ta_site_kinds(fid, &callee.code),
                             plain_closures: c_plain_closures,
                             #[cfg(not(feature = "safe-sandbox"))]
                             addt: c_addt,

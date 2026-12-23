@@ -275,6 +275,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) slow_global_loads: &'a rustc_hash::FxHashSet<u32>,
     /// Tier C per-IP arithmetic type feedback (`ARITH_FB_DOUBLE` / `ARITH_FB_OTHER`).
     pub(crate) arith_fb: Option<&'a [u8]>,
+    /// `Jit::ta_site_kinds`.
+    pub(crate) ta_kinds: &'a [u8],
     /// Statically proven plain closure plans (`CallableMakePlan::plain_closures`).
     pub(crate) plain_closures: &'a FxHashMap<usize, super::super::PlainClosurePlan>,
     /// Statically proven plain capture-free function plans (`CallableMakePlan::plain_makefunc`).
@@ -678,6 +680,18 @@ pub(crate) enum Op {
     DvGet { obj: V, base: V, len: V, pos: V, le: V, kind: u8 },
     /// The setter: `val` an i32 for an integer kind, else an f64.
     DvSet { obj: V, base: V, len: V, pos: V, val: V, le: V, kind: u8 },
+    /// The address of the first element of the typed array `obj` of `kind`
+    /// (`TA_KINDS`, a number's), through its `Vm::ta_read_cache` slot; deopts
+    /// for anything else, a resizable or immutable buffer included.
+    TaBase { obj: V, kind: u8 },
+    /// The element count of the typed array whose `TaBase` is `base`.
+    TaLen { obj: V, base: V, kind: u8 },
+    /// An element, an i32 for an integer kind (a Uint32's bits) and an f64
+    /// for the rest; deopts out of bounds. `obj` as in `DvGet`.
+    TaGet { obj: V, base: V, len: V, key: V, kind: u8 },
+    /// `val` an i32 for an integer kind (of Uint8Clamped, an f64 too), else
+    /// an f64. Nothing is written out of bounds.
+    TaSet { obj: V, base: V, len: V, key: V, val: V, kind: u8 },
     /// Register-based flat-ASCII `str.charCodeAt(idx)` using pre-validated `ptr`
     /// from `Op::CharCodeStr(obj)`: inline zero-FFI byte load via `this_mirror`
     /// + `[ptr + idx]`, cold pure helper `jit_char_code_at`, deopt on decline.
@@ -1758,6 +1772,7 @@ impl Op {
             | Op::CharCodeStr(a)
             | Op::GuardCharCodeStr(a)
             | Op::DvBase(a)
+            | Op::TaBase { obj: a, .. }
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -1853,7 +1868,17 @@ impl Op {
                 f(b);
                 f(c);
             }
-            Op::DvLen { obj: a, base: b } => {
+            Op::TaGet { obj: a, base: b, len: c, key: d, .. } => {
+                for u in [a, b, c, d] {
+                    f(u);
+                }
+            }
+            Op::TaSet { obj: a, base: b, len: c, key: d, val: e, .. } => {
+                for u in [a, b, c, d, e] {
+                    f(u);
+                }
+            }
+            Op::DvLen { obj: a, base: b } | Op::TaLen { obj: a, base: b, .. } => {
                 f(a);
                 f(b);
             }
@@ -2075,6 +2100,7 @@ impl Op {
             | Op::CharCodeStr(a)
             | Op::GuardCharCodeStr(a)
             | Op::DvBase(a)
+            | Op::TaBase { obj: a, .. }
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -2172,7 +2198,17 @@ impl Op {
                 *b = f(*b);
                 *c = f(*c);
             }
-            Op::DvLen { obj: a, base: b } => {
+            Op::TaGet { obj: a, base: b, len: c, key: d, .. } => {
+                for u in [a, b, c, d] {
+                    *u = f(*u);
+                }
+            }
+            Op::TaSet { obj: a, base: b, len: c, key: d, val: e, .. } => {
+                for u in [a, b, c, d, e] {
+                    *u = f(*u);
+                }
+            }
+            Op::DvLen { obj: a, base: b } | Op::TaLen { obj: a, base: b, .. } => {
                 *a = f(*a);
                 *b = f(*b);
             }
@@ -2529,14 +2565,29 @@ impl Func {
     }
 }
 
+/// The element kind the typed-array access at `ip` is compiled for
+/// (`Op::TaGet`, `Op::TaSet`), if it is; `kinds` as `Jit::ta_site_kinds`.
+fn ta_kind_at(kinds: &[u8], generic: Option<&rustc_hash::FxHashSet<u32>>, ip: usize) -> Option<u8> {
+    let k = kinds.get(ip)?.checked_sub(1)?;
+    (!is_generic(generic, ip as u32)).then_some(k)
+}
+
+/// What an element of `kind` is read as.
+fn ta_rep(kind: u8) -> Rep {
+    if kind <= 5 { Rep::I32 } else { Rep::F64 }
+}
+
 /// The typed-array records a body keeps, as Tier C's `ta_cache_regs`.
 const MAX_TA_RECORDS: usize = 12;
 
 /// The registers whose typed arrays a body keeps a record of: the receivers
 /// of its element accesses, the most used first.
-fn ta_regs(code: &[Instr]) -> Vec<u16> {
+fn ta_regs(code: &[Instr], kinds: &[u8], generic: Option<&rustc_hash::FxHashSet<u32>>) -> Vec<u16> {
     let mut counts: Vec<(u16, u32)> = Vec::new();
-    for i in code {
+    for (ip, i) in code.iter().enumerate() {
+        if ta_kind_at(kinds, generic, ip).is_some() {
+            continue;
+        }
         if let Instr::GetIndex { obj, .. } | Instr::SetIndex { obj, .. } = *i {
             match counts.iter_mut().find(|(r, _)| *r == obj) {
                 Some((_, n)) => *n += 1,
@@ -4567,6 +4618,7 @@ fn inline_result_rep(
             const_globals.get(&idx).map(|&bits| const_prop_rep(bits))
         }
         Instr::GetProp { .. } => callee.const_props.get(&ip).map(|&(_, _, bits)| const_prop_rep(bits)),
+        Instr::GetIndex { .. } => ta_kind_at(&callee.ta_kinds, None, ip).map(ta_rep),
         #[cfg(not(feature = "safe-sandbox"))]
         Instr::Add { .. } if callee.addt.contains(&ip) && crate::vm::opt_partial_inline_setprop_enabled() => {
             Some(Rep::Tagged)
@@ -5029,6 +5081,8 @@ struct Fn<'a> {
     new_lanes: Option<&'a FxHashMap<usize, &'static super::super::NewLanePlan>>,
     /// `ta_regs` of the top level.
     ta_regs: &'a [u16],
+    /// `Jit::ta_site_kinds`.
+    ta_kinds: &'a [u8],
     /// `Inputs::class_values`, `super_parents`, and `class_epoch` (none in a callee).
     class_values: Option<(&'a FxHashMap<u32, u64>, u32)>,
     super_parents: Option<(&'a FxHashMap<u32, (u32, u64)>, u32)>,
@@ -6376,8 +6430,13 @@ fn build_with(
                     .and_then(|fb| fb.get(ip).copied())
                     .is_some_and(|b| b & super::super::ARITH_FB_DOUBLE != 0);
                 let i32_off = is_i32_spec_off(inputs.generic, ip as u32);
+                let element = matches!(code[ip], Instr::GetIndex { .. })
+                    .then(|| ta_kind_at(inputs.ta_kinds, inputs.generic, ip))
+                    .flatten();
                 let over = if addt.contains(&ip) || (big.contains(&ip) && big_operands(&code[ip]).is_some()) {
                     Some(Rep::Tagged)
+                } else if let Some(kind) = element {
+                    Some(ta_rep(kind))
                 } else if ushr_i.contains(&ip) {
                     Some(Rep::I32)
                 } else if let Some(&bits) = match code[ip] {
@@ -6644,7 +6703,7 @@ fn build_with(
             }
         }
     }
-    let top_ta = ta_regs(code);
+    let top_ta = ta_regs(code, inputs.ta_kinds, inputs.generic);
     b.ta_count = top_ta.len() as u8;
     let top_handlers = super::super::proto_has_handler_ops(p);
     let lazy_plan = if top_handlers {
@@ -6685,6 +6744,7 @@ fn build_with(
         ushr_i: Some(&ushr_i),
         new_lanes: Some(inputs.new_lanes),
         ta_regs: &top_ta,
+        ta_kinds: inputs.ta_kinds,
         class_values: Some((inputs.class_values, inputs.class_epoch)),
         super_parents: Some((inputs.super_parents, inputs.class_epoch)),
         poly: Some(inputs.poly),
@@ -7327,6 +7387,34 @@ pub(crate) fn numeric_operands(i: &Instr) -> Option<(u16, Option<u16>)> {
         (None, Some(b)) => Some((b, None)),
         (None, None) => None,
     }
+}
+
+/// Whether `i` is of the kind the register-homed regions are made for:
+/// arithmetic, control, elements and `Math`, with no call to other code. A
+/// loop of nothing else needs no caches warmed before Tier O takes it
+/// (`Vm::osr_direct_loop`).
+pub(crate) fn plain_loop_op(i: &Instr) -> bool {
+    numeric_operands(i).is_some()
+        || super::super::control_targets(i).into_iter().flatten().next().is_some()
+        || matches!(
+            i,
+            Instr::LoadInt { .. }
+                | Instr::LoadConst { .. }
+                | Instr::LoadBool { .. }
+                | Instr::LoadUndefined { .. }
+                | Instr::LoadGlobal { .. }
+                | Instr::UpvalGet { .. }
+                | Instr::Move { .. }
+                | Instr::AddInt { .. }
+                | Instr::Bitwise { .. }
+                | Instr::Not { .. }
+                | Instr::Eq { .. }
+                | Instr::Ne { .. }
+                | Instr::GetIndex { .. }
+                | Instr::SetIndex { .. }
+                | Instr::GetProp { .. }
+                | Instr::MathOp { .. }
+        )
 }
 
 /// The arithmetic and relational ops of `p` built on BigInts (`Op::BigBin`,
@@ -8067,6 +8155,37 @@ fn translate(
                 Rep::Tagged,
                 Some(s),
             );
+        }
+        Instr::GetIndex { dst, obj, key } if ta_kind_at(f.ta_kinds, f.generic, ip).is_some() => {
+            let kind = ta_kind_at(f.ta_kinds, f.generic, ip)?;
+            let o = b.tagged(defs[obj as usize]);
+            let key = b.index_key(defs[key as usize]);
+            let s = fs.id(b, defs);
+            let base = b.push_out(Op::TaBase { obj: o, kind }, Rep::Raw, Some(s));
+            let len = b.push_out(Op::TaLen { obj: o, base, kind }, Rep::Raw, Some(s));
+            let rep = if kind <= 6 { Rep::I32 } else { Rep::F64 };
+            let v = b.push_out(Op::TaGet { obj: o, base, len, key, kind }, rep, Some(s));
+            defs[dst as usize] = if kind == 6 {
+                let zero = b.konst(Op::ConstI32(0), Rep::I32);
+                b.emit(Op::UshrF(v, zero), Rep::F64)
+            } else {
+                v
+            };
+        }
+        Instr::SetIndex { obj, key, val } if ta_kind_at(f.ta_kinds, f.generic, ip).is_some() => {
+            let kind = ta_kind_at(f.ta_kinds, f.generic, ip)?;
+            let o = b.tagged(defs[obj as usize]);
+            let key = b.index_key(defs[key as usize]);
+            let val = defs[val as usize];
+            let val = match kind {
+                2 if b.rep(val) != Rep::I32 => b.f64(val, fs, defs),
+                0..=6 => b.i32(val, fs, defs),
+                _ => b.f64(val, fs, defs),
+            };
+            let s = fs.id(b, defs);
+            let base = b.push_out(Op::TaBase { obj: o, kind }, Rep::Raw, Some(s));
+            let len = b.push_out(Op::TaLen { obj: o, base, kind }, Rep::Raw, Some(s));
+            b.push_out(Op::TaSet { obj: o, base, len, key, val, kind }, Rep::Void, Some(s));
         }
         Instr::GetIndex { dst, obj, key } => {
             let o = b.tagged(defs[obj as usize]);
@@ -11700,6 +11819,7 @@ impl Builder<'_> {
             ushr_i: None,
             new_lanes: None,
             ta_regs: &[],
+            ta_kinds: &callee_info.ta_kinds,
             class_values: None,
             super_parents: None,
             poly: Some(&callee_info.poly),
@@ -11878,6 +11998,7 @@ impl Builder<'_> {
             ushr_i: None,
             new_lanes: None,
             ta_regs: &[],
+            ta_kinds: &callee_info.ta_kinds,
             class_values: None,
             super_parents: None,
             poly: Some(&callee_info.poly),
@@ -12395,6 +12516,12 @@ impl Builder<'_> {
     fn i32(&mut self, v: V, fs: &mut FsCtx, defs: &[V]) -> V {
         if self.rep(v) == Rep::I32 {
             return v;
+        }
+        // `(x >>> 0) | 0`: a Uint32Array's element, whose bits these are.
+        if let Op::UshrF(x, by) = self.insts[v as usize].op {
+            if matches!(self.insts[by as usize].op, Op::ConstI32(0)) {
+                return x;
+            }
         }
         if let Op::ConstF64(x) = self.insts[v as usize].op {
             let c = Value::num(x);

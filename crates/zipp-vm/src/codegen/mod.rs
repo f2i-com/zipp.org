@@ -598,6 +598,10 @@ pub(crate) const ARITH_FB_BIGINT: u8 = 4;
 /// BigInt literal that is no immediate, not a string constant's index.
 pub(crate) const BIG_LIT_BIT: u32 = 1 << 31;
 
+/// A typed-array site's byte (`Jit::arith_table`), else one more than its
+/// element kind: it met several kinds, or read past an array's end.
+pub(crate) const TA_FB_MIXED: u8 = 0xFF;
+
 /// `arith_fb` bit: the op's double-only form met an operand that is not a
 /// number (`Jit::note_float_bail`).
 pub(crate) const ARITH_FB_OTHER: u8 = 2;
@@ -6729,6 +6733,7 @@ impl Jit {
             body_gen,
             ic_base,
             generic: self.osr_generic(func_id, head),
+            ta_kinds: self.ta_site_kinds(func_id, &proto.code),
             heap,
             arith_fb: self.arith_feedback(func_id).map(<[u8]>::to_vec),
             shared_stubs,
@@ -6930,17 +6935,18 @@ impl Jit {
         self.cross_code_epoch = self.cross_code_epoch.wrapping_add(1);
     }
 
-    /// The address of `func_id`'s feedback table (`arith_fb`), made with
-    /// `code_len` zero bytes if it has none; 0 if its table has another
-    /// length. A table is a boxed slice that is never replaced, so compiled
+    /// The address of `func_id`'s feedback table (`arith_fb`): `code_len`
+    /// bytes of `ARITH_FB_*` bits by position, then as many of typed-array
+    /// kinds ([`TA_FB_MIXED`]), made zero if it has none; 0 if its table has
+    /// another length. A table is a boxed slice that is never replaced, so compiled
     /// code may read it at this address for the VM's life.
     pub fn arith_table(&mut self, func_id: u32, code_len: usize) -> u64 {
         let i = func_id as usize;
         if self.arith_fb.len() <= i {
             self.arith_fb.resize_with(i + 1, || None);
         }
-        let t = self.arith_fb[i].get_or_insert_with(|| vec![0u8; code_len].into_boxed_slice());
-        if t.len() == code_len {
+        let t = self.arith_fb[i].get_or_insert_with(|| vec![0u8; 2 * code_len].into_boxed_slice());
+        if t.len() == 2 * code_len {
             t.as_ptr() as u64
         } else {
             0
@@ -6970,6 +6976,51 @@ impl Jit {
                 *b |= ARITH_FB_BIGINT;
             }
         }
+    }
+
+    /// The element access at `(func_id, ip)` was of a typed array of `kind`,
+    /// unless its site has noted one already.
+    pub(crate) fn note_ta_kind(&mut self, func_id: u32, ip: usize, code_len: usize, kind: u8) {
+        if self.arith_table(func_id, code_len) != 0 {
+            if let Some(b @ 0) = self.arith_fb[func_id as usize].as_mut().and_then(|t| t.get_mut(code_len + ip)) {
+                *b = kind + 1;
+            }
+        }
+    }
+
+    /// By position, one more than the element kind of the typed array each
+    /// `GetIndex` and `SetIndex` of `code` has met, 0 for the rest. The site
+    /// that fills Tier C's record of a register notes the kind for all that
+    /// go through that register, so those with none take its, if it has one.
+    pub(crate) fn ta_site_kinds(&self, func_id: u32, code: &[Instr]) -> Vec<u8> {
+        let Some(t) = self.arith_feedback(func_id).filter(|t| t.len() == 2 * code.len()) else {
+            return Vec::new();
+        };
+        let mut kinds = t[code.len()..].to_vec();
+        if kinds.iter().all(|&k| k == 0) || !opt::opt_ta_lane_enabled() {
+            return Vec::new();
+        }
+        let mut regs: Vec<(u16, u8)> = Vec::new();
+        let sites = || code.iter().enumerate().filter_map(|(ip, i)| match *i {
+            Instr::GetIndex { obj, .. } | Instr::SetIndex { obj, .. } => Some((ip, obj)),
+            _ => None,
+        });
+        for (ip, obj) in sites().filter(|&(ip, _)| kinds[ip] != 0) {
+            match regs.iter_mut().find(|r| r.0 == obj) {
+                Some(r) if r.1 != kinds[ip] => r.1 = TA_FB_MIXED,
+                Some(_) => {}
+                None => regs.push((obj, kinds[ip])),
+            }
+        }
+        for (ip, obj) in sites() {
+            if kinds[ip] == 0 {
+                kinds[ip] = regs.iter().find(|r| r.0 == obj).map_or(0, |r| r.1);
+            }
+        }
+        for k in &mut kinds {
+            *k = if *k == TA_FB_MIXED { 0 } else { *k };
+        }
+        kinds
     }
 
     /// `func_id`'s arithmetic feedback (`arith_fb`), if any op recorded some.
@@ -7177,6 +7228,7 @@ impl Jit {
                     body_gen,
                     ic_base,
                     generic: self.opt_feedback.get(&func_id).map(|fb| fb.generic.clone()),
+                    ta_kinds: self.ta_site_kinds(func_id, &proto.code),
                     heap: opt_heap,
                     arith_fb: arith_fb_vec,
                     shared_stubs,
@@ -8530,7 +8582,9 @@ impl Jit {
         // W20: a region whose BOXREF compile already evicted is re-offered WITHOUT
         // the boxed arms, so it lands on the memory tier instead of oscillating.
         let boxref_ok = !self.region_boxref_blacklist.contains(&key);
-        let encloses_reg = self.regions.iter().any(|(&(f, _), r)| {
+        // Nor over a loop with a body of its own, which it would only look
+        // for now and then (`Vm::osr_direct_loop`).
+        let encloses_reg = self.osr_encloses_direct(func_id, start, end) || self.regions.iter().any(|(&(f, _), r)| {
             f == func_id
                 && !r.is_mem
                 && !r.is_int
@@ -9494,6 +9548,7 @@ mod kernels;
 pub(crate) mod meter;
 mod opt;
 pub(crate) use opt::worker::{Guard as OptWorkerGuard, Worker as OptWorker};
+pub(crate) use opt::{opt_ta_lane_enabled, plain_loop_op};
 pub(crate) use opt::{
     admits as opt_admits, numeric_operands, opt_bigint_enabled, opt_builtin_const_prop_enabled, opt_call_computed_stub_enabled,
     opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,

@@ -62,6 +62,87 @@ impl Vm<'_> {
         self.jit.osr_ask(func_id, at)
     }
 
+    /// The loop `head..=end` of the top frame's `func_id` came round often
+    /// enough for a body, and is one Tier O serves better than any region: one
+    /// of plain ops over typed arrays whose kinds the frame shows, or around
+    /// such a loop. `None` for any other; else where the interpreter goes on,
+    /// if the body ran.
+    pub(crate) fn osr_direct_loop(&mut self, func_id: u32, head: u32, end: usize, base: usize) -> Option<Option<usize>> {
+        self.jit.opt_poll();
+        match self.jit.osr_state(func_id, head) {
+            OsrState::Off => return None,
+            OsrState::Idle | OsrState::Wanted => {
+                let p = self.func(func_id as usize);
+                if !crate::codegen::opt_ta_lane_enabled()
+                    || !self.jit.opt_may_compile(func_id)
+                    || !crate::codegen::opt_loop_ok(p, func_id)
+                {
+                    return None;
+                }
+                let code = &p.code[head as usize..=end];
+                // Registers hold what the plain ops of a region write to
+                // globals; Tier O stores it each time round.
+                let stores = code.iter().any(|i| {
+                    matches!(
+                        i,
+                        Instr::StoreGlobal { .. } | Instr::StoreGlobalStrict { .. } | Instr::StoreGlobalResolved { .. }
+                    )
+                });
+                let element = |i: &Instr| matches!(i, Instr::GetIndex { .. } | Instr::SetIndex { .. });
+                if stores || !code.iter().any(element) {
+                    return None;
+                }
+                if !self.jit.osr_encloses_direct(func_id, head, end as u32) {
+                    if !code.iter().all(crate::codegen::plain_loop_op) {
+                        return None;
+                    }
+                    self.note_ta_kinds(func_id, base, Some((head as usize, end)));
+                    let p = self.func(func_id as usize);
+                    let kinds = self.jit.ta_site_kinds(func_id, &p.code);
+                    if (head as usize..=end).any(|ip| element(&p.code[ip]) && kinds.get(ip).is_none_or(|&k| k == 0)) {
+                        return None;
+                    }
+                }
+                self.jit.osr_mark_direct(func_id, head);
+                self.osr_plan(func_id, head, base);
+            }
+            OsrState::Pending | OsrState::Ready => {}
+        }
+        self.osr_direct_run(func_id, head, base)
+    }
+
+    /// Run the loop's body, or wait for it: asked again at the next back-edge
+    /// nothing serves. `None` when Tier O did not take the loop.
+    pub(super) fn osr_direct_run(&mut self, func_id: u32, head: u32, base: usize) -> Option<Option<usize>> {
+        self.jit.region_defer(func_id, head);
+        match self.jit.osr_state(func_id, head) {
+            OsrState::Off => None,
+            OsrState::Ready => {
+                self.jit.mark_has_region(func_id);
+                Some(self.try_run_opt_osr(func_id, head, base))
+            }
+            _ => Some(None),
+        }
+    }
+
+    /// The loop `bounds` of `func_id` ran to its end in a memory region or a
+    /// body of its own. Two such runs of a substantial loop take a function
+    /// seldom entered to Tier O on its next call.
+    pub(super) fn note_loop_done(&mut self, func_id: u32, bounds: (u32, u32)) {
+        if !self.jit.has_reg_region(func_id)
+            && !self.jit.has_stream_region(func_id)
+            && self.jit.fn_state(func_id) == crate::codegen::FN_COLD
+            && self.jit.opt_may_compile(func_id)
+            && !self.jit.opt_compiles_now(func_id)
+            && self.jit.note_mem_region_exit_for_opt(func_id, bounds, self.func(func_id as usize).code.len())
+        {
+            let const_strs = self.jit_build_const_strs(func_id);
+            if crate::codegen::opt_admits(self.func(func_id as usize), &const_strs, None) {
+                self.jit.opt_tier_up_osr(func_id);
+            }
+        }
+    }
+
     /// The memory region left at the loop head `at` for its body: plan it, or
     /// run it. Where the interpreter goes on.
     #[cold]
@@ -89,6 +170,8 @@ impl Vm<'_> {
             self.jit.osr_off(func_id, head);
             return;
         }
+        self.note_ta_kinds(func_id, base, Some((head as usize, end as usize)));
+        let proto = self.func(func_id as usize);
         let nregs = proto.reg_count as usize;
         let (entry_failed, rounds) = self.jit.osr_learned(func_id, head);
         let kinds = (0..nregs)
@@ -112,6 +195,43 @@ impl Vm<'_> {
         // Planned from global slots compiled code may not touch.
         if self.jit.osr_state(func_id, head) == OsrState::Wanted {
             self.jit.osr_off(func_id, head);
+        }
+    }
+
+    /// Note the typed-array kinds (`Jit::note_ta_kind`) of a function's
+    /// element accesses by the values its frame at `base` holds now: those of
+    /// the running loop `bounds`, or with none, at its entry, those of a
+    /// parameter it never writes. A loop's array is one it does not write,
+    /// or writes last before the access, or reads from a global.
+    pub(crate) fn note_ta_kinds(&mut self, func_id: u32, base: usize, bounds: Option<(usize, usize)>) {
+        if !crate::codegen::opt_ta_lane_enabled() {
+            return;
+        }
+        let proto = self.func(func_id as usize);
+        let code = &proto.code;
+        let (head, end) = bounds.unwrap_or((0, code.len().wrapping_sub(1)));
+        let mut seen = Vec::new();
+        for (ip, ins) in code.iter().enumerate().take(end.wrapping_add(1)).skip(head) {
+            let (Instr::GetIndex { obj, .. } | Instr::SetIndex { obj, .. }) = *ins else {
+                continue;
+            };
+            let writes = |k: &usize| crate::codegen::writes_reg(&code[*k]) == Some(obj);
+            let v = match (head..ip).rev().find(writes).map(|k| code[k]) {
+                Some(Instr::LoadGlobal { idx, .. }) => self.globals.get(idx as usize).copied(),
+                _ if (ip..=end).any(|k| writes(&k)) => None,
+                Some(_) if bounds.is_none() => None,
+                _ if bounds.is_none() && !(1..=proto.param_count).contains(&obj) => None,
+                _ => self.regs.get(base + obj as usize).copied(),
+            };
+            if let Some(v) = v.filter(|v| v.is_heap()) {
+                if let HeapObj::TypedArray { kind: kind @ 0..=8, .. } = *self.heap.get(v.heap_index()) {
+                    seen.push((ip, kind));
+                }
+            }
+        }
+        let len = code.len();
+        for (ip, kind) in seen {
+            self.jit.note_ta_kind(func_id, ip, len, kind);
         }
     }
 
@@ -164,6 +284,9 @@ impl Vm<'_> {
         assert_ne!(bail, crate::codegen::NO_BAIL, "a loop's body leaves at a position");
         if self.pending_throw.is_none() {
             self.jit.osr_note_exit(run.body_gen, bail, ticks);
+            if !(head..=run.end).contains(&bail) {
+                self.note_loop_done(func_id, (head, run.end));
+            }
         }
         Some(bail as usize)
     }

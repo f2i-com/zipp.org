@@ -1290,6 +1290,11 @@ fn lower(t: &mut T, ins: &[I], k: usize, nd: u8, fk: F, from: Option<u32>, need:
             let d = v(i.r);
             match i.k {
                 K::FArith(1) => t.e(ty | 0x1c000 | s << 5 | d),
+                K::FArith(o @ (13 | 15)) => {
+                    if nd != 0 { return Err("maxsd flags".into()); }
+                    t.e(ty | 0x2000 | s << 16 | d << 5);
+                    t.e(ty | 0xc00 | s << 16 | (if o == 15 { 12 } else { 4 }) << 12 | d << 5 | d);
+                }
                 K::FArith(o) => {
                     let e = match o { 8 => 0x2800, 9 => 0x0800, 12 => 0x3800, 14 => 0x1800, _ => return Err("minsd".into()) };
                     t.e(ty | e | s << 16 | d << 5 | d);

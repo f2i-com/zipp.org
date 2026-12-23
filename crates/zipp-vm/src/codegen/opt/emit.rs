@@ -603,6 +603,14 @@ enum ColdTask {
         obj: V,
         stub: DynamicLabel,
     },
+    /// `obj`'s `Vm::ta_read_cache` slot describes another array: filled, or `stub`.
+    TaWindowFill {
+        lbl: DynamicLabel,
+        have: DynamicLabel,
+        obj: V,
+        kind: u8,
+        stub: DynamicLabel,
+    },
     TaggedToI32Prim {
         lbl: DynamicLabel,
         done: DynamicLabel,
@@ -2704,6 +2712,46 @@ impl Em<'_> {
         }
         dynasm!(self.ops ; => have);
         self.deferred_cold.push(ColdTask::DvWindowFill { lbl, have, obj, stub });
+    }
+
+    /// r10 = the `Vm::ta_read_cache` slot that describes the typed array in
+    /// `ro` (`obj`) of `kind`, filled first when it does not; `fs` for
+    /// anything no slot can. Clobbers rcx and r11.
+    fn ta_window(&mut self, ro: u8, obj: V, kind: u8, fs: Option<u32>) {
+        let stub = self.use_stub(fs);
+        let (lbl, have) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
+        {
+            let _ = ro;
+            dynasm!(self.ops ; jmp => lbl);
+        }
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        {
+            use crate::vm::host_api::{JIT_AB_DETACH_EPOCH_OFFSET, JIT_TA_READ_CACHE_RAW_OFFSET};
+            dynasm!(self.ops
+                ; mov r10, Rq(ro)
+                ; shr r10, 48
+                ; cmp r10d, 0x7FFD
+                ; jne => stub
+                ; mov r10d, Rd(ro)
+                ; shr r10d, 7
+                ; xor r10d, Rd(ro)
+                ; and r10d, crate::vm::TA_READ_CACHE_LEN as i32 - 1
+                ; shl r10d, 5
+                ; add r10, [rdi + JIT_TA_READ_CACHE_RAW_OFFSET as i32]
+                ; cmp [r10 + 16], Rd(ro)
+                ; jne => lbl
+                ; mov r11d, [rdi + JIT_AB_DETACH_EPOCH_OFFSET as i32]
+                ; cmp [r10 + 20], r11d
+                ; jne => lbl
+                // The kind, and that it may be written.
+                ; movzx ecx, WORD [r10 + 24]
+                ; cmp ecx, 0x100 | i32::from(kind)
+                ; jne => lbl
+            );
+        }
+        dynasm!(self.ops ; => have);
+        self.deferred_cold.push(ColdTask::TaWindowFill { lbl, have, obj, kind, stub });
     }
 
     /// rax = `pos`, a byte position at which `kind`'s bytes fit in `len`;
@@ -9499,7 +9547,7 @@ impl Em<'_> {
                 match kind {
                     7 => {
                         let xv = self.xmm(val, X1);
-                        dynasm!(self.ops ; cvtsd2ss xmm0, Rx(xv));
+                        dynasm!(self.ops ; movapd xmm0, Rx(xv) ; cvtsd2ss xmm0, xmm0);
                         if little == Some(true) {
                             dynasm!(self.ops ; movss DWORD [Rq(rb) + rax], xmm0);
                             return;
@@ -9530,6 +9578,110 @@ impl Em<'_> {
                     8..=10 => dynasm!(self.ops ; mov QWORD [Rq(rb) + rax], rcx),
                     _ => dynasm!(self.ops ; mov DWORD [Rq(rb) + rax], ecx),
                 }
+            }
+            Op::TaBase { obj, kind } => {
+                let ro = self.gpr(obj, RDX);
+                let (d, st) = self.dst_gpr(v);
+                self.ta_window(ro, obj, kind, fs);
+                dynasm!(self.ops ; mov Rq(d), [r10]);
+                self.done_gpr(d, st);
+                self.dv_r10 = (d != R10).then(|| (obj, self.ops.offset().0));
+            }
+            Op::TaLen { obj, kind, .. } => {
+                let (d, st) = self.dst_gpr(v);
+                // Right behind its `TaBase`, r10 still holds the slot.
+                if self.dv_r10.take() != Some((obj, self.ops.offset().0)) {
+                    let ro = self.gpr(obj, RDX);
+                    self.ta_window(ro, obj, kind, fs);
+                }
+                dynasm!(self.ops ; mov Rq(d), [r10 + 8]);
+                self.done_gpr(d, st);
+            }
+            Op::TaGet { base, len, key, kind, .. } => {
+                let stub = self.use_stub(fs);
+                self.index_to_rax(key, stub);
+                let rl = self.gpr(len, R11);
+                dynasm!(self.ops ; cmp rax, Rq(rl) ; jae => stub);
+                let rb = self.gpr(base, R10);
+                if kind >= 7 {
+                    let (d, st) = self.dst_xmm(v);
+                    if kind == 8 {
+                        dynasm!(self.ops ; movsd Rx(d), QWORD [Rq(rb) + rax * 8]);
+                    } else {
+                        dynasm!(self.ops ; movss Rx(d), DWORD [Rq(rb) + rax * 4] ; cvtss2sd Rx(d), Rx(d));
+                    }
+                    self.done_xmm(d, st);
+                    return;
+                }
+                let (d, st) = self.dst_gpr(v);
+                match kind {
+                    0 => dynasm!(self.ops ; movsx Rd(d), BYTE [Rq(rb) + rax]),
+                    1 | 2 => dynasm!(self.ops ; movzx Rd(d), BYTE [Rq(rb) + rax]),
+                    3 => dynasm!(self.ops ; movsx Rd(d), WORD [Rq(rb) + rax * 2]),
+                    4 => dynasm!(self.ops ; movzx Rd(d), WORD [Rq(rb) + rax * 2]),
+                    _ => dynasm!(self.ops ; mov Rd(d), DWORD [Rq(rb) + rax * 4]),
+                }
+                self.done_gpr(d, st);
+            }
+            Op::TaSet { base, len, key, val, kind, .. } => {
+                let stub = self.use_stub(fs);
+                let past = self.ops.new_dynamic_label();
+                self.index_to_rax(key, stub);
+                let rl = self.gpr(len, R11);
+                dynasm!(self.ops ; cmp rax, Rq(rl) ; jae => past);
+                let rb = self.gpr(base, R10);
+                match (kind, self.rep(val)) {
+                    (8, _) => {
+                        let xv = self.xmm(val, X1);
+                        dynasm!(self.ops ; movsd QWORD [Rq(rb) + rax * 8], Rx(xv));
+                    }
+                    (7, _) => {
+                        let xv = self.xmm(val, X1);
+                        dynasm!(self.ops
+                            ; movapd xmm0, Rx(xv)
+                            ; cvtsd2ss xmm0, xmm0
+                            ; movss DWORD [Rq(rb) + rax * 4], xmm0
+                        );
+                    }
+                    // Clamped, then rounded with ties to even. NaN is 0, as
+                    // `maxsd` answers its second operand for it.
+                    (2, Rep::F64) => {
+                        let xv = self.xmm(val, X1);
+                        dynasm!(self.ops
+                            ; movapd xmm0, Rx(xv)
+                            ; xorps xmm2, xmm2
+                            ; maxsd xmm0, xmm2
+                            ; mov rcx, QWORD 255f64.to_bits() as i64
+                            ; movq xmm2, rcx
+                            ; minsd xmm0, xmm2
+                            ; roundsd xmm0, xmm0, 8
+                            ; cvttsd2si ecx, xmm0
+                            ; mov BYTE [Rq(rb) + rax], cl
+                        );
+                    }
+                    (2, _) => {
+                        let rv = self.gpr(val, R11);
+                        dynasm!(self.ops
+                            ; xor edx, edx
+                            ; mov ecx, Rd(rv)
+                            ; test ecx, ecx
+                            ; cmovs ecx, edx
+                            ; mov edx, 255
+                            ; cmp ecx, edx
+                            ; cmovg ecx, edx
+                            ; mov BYTE [Rq(rb) + rax], cl
+                        );
+                    }
+                    _ => {
+                        let rv = self.gpr(val, R11);
+                        match kind {
+                            0 | 1 => dynasm!(self.ops ; mov BYTE [Rq(rb) + rax], Rb(rv)),
+                            3 | 4 => dynasm!(self.ops ; mov WORD [Rq(rb) + rax * 2], Rw(rv)),
+                            _ => dynasm!(self.ops ; mov DWORD [Rq(rb) + rax * 4], Rd(rv)),
+                        }
+                    }
+                }
+                dynasm!(self.ops ; => past);
             }
             Op::CharCodeStr(obj) | Op::GuardCharCodeStr(obj) => {
                 use crate::vm::host_api::{
@@ -14562,6 +14714,33 @@ impl Em<'_> {
                     dynasm!(self.ops ; mov edx, Rd(ro));
                 }
                 self.emit_store_barrier_no_vol(done);
+            }
+            ColdTask::TaWindowFill { lbl, have, obj, kind, stub } => {
+                dynasm!(self.ops ; => lbl);
+                #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
+                {
+                    let _ = (have, obj, kind);
+                    dynasm!(self.ops ; jmp => stub);
+                }
+                #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+                {
+                    self.save_vol();
+                    let ro = self.gpr(obj, RDX);
+                    dynasm!(self.ops
+                        ; mov rdx, Rq(ro)
+                        ; mov rcx, rdi
+                        ; mov r8d, i32::from(kind)
+                        ; mov rax, QWORD crate::vm::jit_ta_window as *const () as i64
+                        ; call rax
+                    );
+                    self.restore_vol();
+                    dynasm!(self.ops
+                        ; mov r10, rax
+                        ; test rax, rax
+                        ; jnz => have
+                        ; jmp => stub
+                    );
+                }
             }
             ColdTask::DvWindowFill { lbl, have, obj, stub } => {
                 dynasm!(self.ops ; => lbl);
@@ -22340,6 +22519,9 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::DvBase(_)
         | Op::DvLen { .. }
         | Op::DvGet { .. }
+        | Op::TaBase { .. }
+        | Op::TaLen { .. }
+        | Op::TaGet { .. }
         | Op::StrCase { .. }
         | Op::GetIndex { .. }
         | Op::LoadGlobal(_)
@@ -23651,6 +23833,8 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::CharCodeAt { .. }
             | Op::DvBase(_)
             | Op::DvLen { .. }
+            | Op::TaBase { .. }
+            | Op::TaLen { .. }
             | Op::GetIndex { .. }
             | Op::HasProp { .. }
         | Op::TryArrSearch { .. }
@@ -23809,6 +23993,10 @@ fn compute_ta_hoist_plan(
                     | Op::DvLen { .. }
                     | Op::DvGet { .. }
                     | Op::DvSet { .. }
+                    | Op::TaBase { .. }
+                    | Op::TaLen { .. }
+                    | Op::TaGet { .. }
+                    | Op::TaSet { .. }
                     | Op::Length { pure_deopt: true, .. }
                     | Op::MathGuard { .. }
                     | Op::GuardSuper { .. }

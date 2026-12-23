@@ -15309,6 +15309,49 @@ pub(crate) extern "efiapi" fn jit_tierc_region_bail(
     }
 }
 
+/// The slot of `Vm::ta_read_cache` for the typed array `bits`, filled; null
+/// unless it is one of `kind` a slot can describe, with a writable buffer.
+/// Runs no user code and allocates nothing.
+#[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+pub(crate) extern "efiapi" fn jit_ta_window(
+    vm: *mut core::ffi::c_void,
+    bits: u64,
+    kind: u32,
+) -> *const crate::vm::TaReadSlot {
+    // SAFETY: the running compiled body holds no borrow of the VM.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let v = Value::from_bits(bits);
+    let none = core::ptr::null();
+    if !v.is_heap() {
+        return none;
+    }
+    let idx = v.heap_index();
+    let HeapObj::TypedArray { buffer, kind: k, byte_offset, length } = *vm.heap.get(idx) else {
+        return none;
+    };
+    if k as u32 != kind
+        || k > 8
+        || vm.ta_view_immutable(idx)
+        || vm.ta_tracking.contains(&idx)
+        || vm.ab_max.contains_key(&buffer)
+        || vm.shared_buffers.contains(&buffer)
+    {
+        return none;
+    }
+    let epoch = vm.ab_detach_epoch;
+    let HeapObj::ArrayBuffer { data, detached: false } = vm.heap.get_mut(buffer) else {
+        return none;
+    };
+    if byte_offset > data.len() || length > (data.len() - byte_offset) / native::TA_KINDS[k as usize].1 {
+        return none;
+    }
+    // SAFETY: `byte_offset` is at most `data.len()`.
+    let ptr = unsafe { data.as_mut_ptr().add(byte_offset) };
+    let slot = &mut vm.ta_read_cache[crate::vm::ta_read_cache_slot(idx)];
+    *slot = crate::vm::TaReadSlot { ptr, len: length, ta_idx: idx, epoch, kind: k, writable: true };
+    slot
+}
+
 /// The slot of `Vm::dv_windows` for the DataView `view_bits`, filled; null for
 /// anything a window cannot describe. Runs no user code and allocates nothing.
 #[cfg(all(jit_native, not(any(feature = "meter-only", feature = "safe-sandbox"))))]

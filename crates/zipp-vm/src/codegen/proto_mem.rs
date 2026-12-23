@@ -4144,6 +4144,8 @@ pub(crate) fn compile_proto_mem(
             ArithFb::None
         }
     };
+    // The byte in which a typed-array site notes the element kind.
+    let ta_note = |ip: usize| if arith_fb_base != 0 { arith_fb_base + (proto.code.len() + ip) as u64 } else { 0 };
     let n_float_ops = float_ops.iter().filter(|&&f| f).count();
     let has_loop = proto
         .code
@@ -5806,7 +5808,7 @@ pub(crate) fn compile_proto_mem(
                 // Then a typed array this register held before.
                 let after_call = ops.new_dynamic_label();
                 if let Some(slot) = ta_slot_of(obj) {
-                    emit_ta_cache_set(&mut ops, slot, obj, key, val, ta_write_stub, set_done, after_call);
+                    emit_ta_cache_set(&mut ops, slot, obj, key, val, ta_write_stub, set_done, after_call, ta_note(ip));
                 }
                 // Generic element write: probe `keyed_slot_memo` inline in
                 // x86-64 for existing writable own data slots (Symbol/String
@@ -8192,7 +8194,7 @@ pub(crate) fn compile_proto_mem(
                 emit_arr_mirror_get(&mut ops, dst, obj, key, done);
                 // Then a typed array this register held before.
                 if let Some(slot) = ta_slot_of(obj) {
-                    emit_ta_cache_get(&mut ops, slot, dst, obj, key, ta_read_stub, bail, done);
+                    emit_ta_cache_get(&mut ops, slot, dst, obj, key, ta_read_stub, bail, done, ta_note(ip));
                 }
                 // Generic element read `a[i]`: probe `keyed_slot_memo` inline in
                 // x86-64 for string-keyed plain objects before tail-jumping to
@@ -11753,9 +11755,11 @@ fn emit_ta_cache_get(
     stub: dynasmrt::DynamicLabel,
     bail: dynasmrt::DynamicLabel,
     done: dynasmrt::DynamicLabel,
+    note: u64,
 ) {
     let fill = ops.new_dynamic_label();
     let general = ops.new_dynamic_label();
+    let past = if note != 0 { ops.new_dynamic_label() } else { general };
     let epoch = &crate::heap::TA_DATA_EPOCH as *const _ as i64;
     let versions = crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32;
     let has_ta = crate::vm::host_api::JIT_HAS_TYPED_ARRAY_OFFSET as i32;
@@ -11791,7 +11795,7 @@ fn emit_ta_cache_get(
         ; jne => fill
         ; mov edx, edx                         // a negative index is huge
         ; cmp rdx, r11
-        ; jae => general
+        ; jae => past
         ; mov r9, [rsp + slot + 8]
         ; movzx ecx, BYTE [rsp + slot + 24]
         ; call => stub
@@ -11807,8 +11811,43 @@ fn emit_ta_cache_get(
         ; .bytes crate::codegen::CMP_DEOPT
         ; je => bail
         ; mov [rbx + dreg(dst)], rax
-        ; jmp => done
-        ; => general
+    );
+    emit_ta_note(ops, slot, note);
+    dynasm!(ops ; jmp => done);
+    if note != 0 {
+        // Compiled for the kind, the read could not answer `undefined`.
+        dynasm!(ops
+            ; => past
+            ; mov r11, QWORD note as i64
+            ; mov BYTE [r11], TA_FB_MIXED as i8
+        );
+    }
+    dynasm!(ops ; => general);
+}
+
+/// The typed array just recorded at `[rsp + slot]` is what the site whose
+/// byte is at `note` met (`Jit::arith_table`). Clobbers rcx and r11.
+fn emit_ta_note(ops: &mut crate::codegen::X64Asm, slot: i32, note: u64) {
+    if note == 0 {
+        return;
+    }
+    let (seen, end) = (ops.new_dynamic_label(), ops.new_dynamic_label());
+    dynasm!(ops
+        // Nothing recorded, or an empty array.
+        ; cmp QWORD [rsp + slot + 16], 0
+        ; je => end
+        ; movzx ecx, BYTE [rsp + slot + 24]
+        ; inc ecx
+        ; mov r11, QWORD note as i64
+        ; cmp BYTE [r11], cl
+        ; je => end
+        ; cmp BYTE [r11], 0
+        ; jne => seen
+        ; mov BYTE [r11], cl
+        ; jmp => end
+        ; => seen
+        ; mov BYTE [r11], TA_FB_MIXED as i8
+        ; => end
     );
 }
 
@@ -11831,6 +11870,7 @@ fn emit_ta_cache_set(
     stub: dynasmrt::DynamicLabel,
     done: dynasmrt::DynamicLabel,
     after_call: dynasmrt::DynamicLabel,
+    note: u64,
 ) {
     let fill = ops.new_dynamic_label();
     let general = ops.new_dynamic_label();
@@ -11882,6 +11922,9 @@ fn emit_ta_cache_set(
         ; mov r9, [rbx + dreg(val)]
         ; mov rax, QWORD helper
         ; call rax
+    );
+    emit_ta_note(ops, slot, note);
+    dynasm!(ops
         ; jmp => after_call
         ; => general
     );

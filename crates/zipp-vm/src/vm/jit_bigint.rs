@@ -275,16 +275,7 @@ impl Vm<'_> {
             }
             OsrState::Pending | OsrState::Ready => {}
         }
-        // Asked again at the next back-edge nothing serves.
-        self.jit.region_defer(func_id, head);
-        match self.jit.osr_state(func_id, head) {
-            OsrState::Off => None,
-            OsrState::Ready => {
-                self.jit.mark_has_region(func_id);
-                Some(self.try_run_opt_osr(func_id, head, base))
-            }
-            _ => Some(None),
-        }
+        self.osr_direct_run(func_id, head, base)
     }
 }
 
