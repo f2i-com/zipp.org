@@ -37,10 +37,34 @@ pub(crate) extern "efiapi" fn jit_big_binop(vm: *mut core::ffi::c_void, a_bits: 
     } else if vm.heap.gc_requested() || vm.gc_stress {
         return crate::codegen::SELF_CALL_DEOPT;
     }
+    let op = OPS[(word & 0xff) as usize];
+    if let Some((x, y)) = vm.small_bigint_pair(a, b) {
+        let words = i64::try_from(x).ok().zip(i64::try_from(y).ok());
+        let r = match (op, words) {
+            (BigOp::Add, _) => x.checked_add(y),
+            (BigOp::Sub, _) => x.checked_sub(y),
+            (BigOp::Mul, Some((x, y))) => Some(x as i128 * y as i128),
+            (BigOp::Mul, None) => x.checked_mul(y),
+            // 128-bit division is a call.
+            (BigOp::Div, Some((x, y))) => x.checked_div(y).map(i128::from),
+            (BigOp::Mod, Some((x, y))) => x.checked_rem(y).map(i128::from),
+            (BigOp::Div, None) => x.checked_div(y),
+            (BigOp::Mod, None) => x.checked_rem(y),
+            (BigOp::And, _) => Some(x & y),
+            (BigOp::Or, _) => Some(x | y),
+            (BigOp::Xor, _) => Some(x ^ y),
+            (BigOp::Shr, _) if (0..128).contains(&y) => Some(x >> y),
+            (BigOp::Shl, _) if (0..127).contains(&y) => Some(x << y).filter(|r| r >> y == x),
+            _ => None,
+        };
+        if let Some(r) = r {
+            return vm.make_bigint(r).bits();
+        }
+    }
     if !(vm.is_bigint_prim(a) && vm.is_bigint_prim(b)) && !(a.is_number() && b.is_number()) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
-    match vm.numeric_binop(OPS[(word & 0xff) as usize], a, b) {
+    match vm.numeric_binop(op, a, b) {
         Ok(v) => v.bits(),
         Err(_) => crate::codegen::SELF_CALL_DEOPT,
     }
@@ -57,6 +81,27 @@ pub(crate) extern "efiapi" fn jit_big_from_raw(vm: *mut core::ffi::c_void, raw: 
         return crate::codegen::SELF_CALL_DEOPT;
     }
     vm.make_bigint(if word & 1 != 0 { raw as i64 as i128 } else { raw as i128 }).bits()
+}
+
+/// `BigInt(a)` of a primitive (`Op::BigFromNum`); `word`: whether `a` is a
+/// bare double, and `BIG_BINOP_POLL`. Objects, whose conversion runs code,
+/// and what throws are the interpreter's.
+pub(crate) extern "efiapi" fn jit_to_big(vm: *mut core::ffi::c_void, a_bits: u64, word: u32) -> u64 {
+    // SAFETY: the running body holds no borrow of the VM.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if word & BIG_BINOP_POLL != 0 {
+        vm.maybe_gc();
+    } else if vm.heap.gc_requested() || vm.gc_stress {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    let a = if word & 1 != 0 { Value::num(f64::from_bits(a_bits)) } else { Value::from_bits(a_bits) };
+    if vm.is_object_value(a) {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    match vm.bigint_from(a) {
+        Ok(n) => vm.make_bigint_val(n).bits(),
+        Err(_) => crate::codegen::SELF_CALL_DEOPT,
+    }
 }
 
 /// `Number(a)` of a BigInt as a double's bits (`Op::BigToF64`).

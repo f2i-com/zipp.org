@@ -190,4 +190,22 @@ write(0, '7', true, true); check('set converted', read(0, true)[0] + dv.getBigUi
 check('set out of bounds', throws(() => write(17, 1n, 1n, true), RangeError) && throws(() => read(17, true), RangeError), true);
 function words(n) { let h = 0, bad = 0; const o = { a: V[25] }; for (let i = 0; i < n; i++) { dv.setBigInt64(0, o.a, true); const b = dv.getBigInt64(0, true), u = dv.getBigUint64(0, true); if (b !== o.a || u !== b) bad++; h = (h + Number(b & 0xffffn) + Number(u >> 40n)) | 0; } return `${h},${bad}`; }
 check('words', words(HOT * 10), `${HOT * 1280},0`);
+
+// `BigInt(x)`: of an i32, of a double, of anything; and of a `BigInt` that is not the built-in one.
+const conv = x => BigInt(x), half = (a, b) => BigInt(a / b), whole = i => BigInt(i | 0);
+for (let r = 0; r < HOT; r++) { conv(r); half(r * 6, 3); whole(r); }
+for (const n of [0, -0, 1, -1, 2147483647, -2147483648, 4294967295, 2 ** 46 - 1, 2 ** 46, -(2 ** 46), -(2 ** 46) - 1, 2 ** 53, 2 ** 62, 2 ** 63, -(2 ** 63), 2 ** 64, 2 ** 100, 2 ** 130, 1e300]) {
+  const want = n === 1e300 ? String(2n ** 943n * BigInt(1e300 / 2 ** 943)) : n === 2 ** 130 ? '1361129467683753853853498429727072845824' : n === 2 ** 100 ? '1267650600228229401496703205376' : n === 2 ** 64 ? '18446744073709551616' : Math.abs(n) === 2 ** 63 ? (n < 0 ? '-' : '') + '9223372036854775808' : n === 2 ** 62 ? '4611686018427387904' : String(n);
+  check('BigInt ' + n, [conv(n), half(n * 2, 2)].join(), [want, want].join());
+}
+check('BigInt of an int', [whole(-1), whole(7), whole(-2147483648)].join(), '-1,7,-2147483648');
+check('BigInt of others', [conv('12'), conv(' 0x10 '), conv(''), conv(true), conv(false), conv(9n), conv(2n ** 70n), conv(obj('d', 4)), conv([5])].join(), '12,16,0,1,0,9,1180591620717411303424,4,5');
+for (let r = 0; r < 100; r++) for (const [bad, E] of [[1.5, RangeError], [NaN, RangeError], [Infinity, RangeError], ['x', SyntaxError], [undefined, TypeError], [null, TypeError], [Symbol('s'), TypeError]]) check('BigInt of ' + String(bad), throws(() => conv(bad), E), true);
+check('BigInt of a fraction', throws(() => half(1, 2), RangeError) && throws(() => half(0, 0), RangeError), true);
+check('BigInt alone', throws(() => BigInt(), TypeError) && BigInt(3, 4) === 3n, true);
+const boot = BigInt;
+globalThis.BigInt = x => 'mine ' + x;
+check('another BigInt', conv(5), 'mine 5');
+globalThis.BigInt = boot;
+check('the first again', conv(5), 5n);
 console.log(out.length === 0 ? 'ok' : `FAILED (${out.length}): ` + out.slice(0, 12).join(' | '));

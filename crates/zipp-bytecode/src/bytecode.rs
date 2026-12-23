@@ -3733,6 +3733,7 @@ pub enum GlobalFn {
     ParseFloat,
     IsNaN,
     IsFinite,
+    BigInt,
 }
 
 /// Hot method spellings whose captured calls have a guarded RegExp-specialized
@@ -3772,7 +3773,7 @@ impl RegExpMethod {
 
 
 impl GlobalFn {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 
     pub fn from_name(name: &str) -> Option<GlobalFn> {
         Some(match name {
@@ -3783,6 +3784,7 @@ impl GlobalFn {
             "parseFloat" => GlobalFn::ParseFloat,
             "isNaN" => GlobalFn::IsNaN,
             "isFinite" => GlobalFn::IsFinite,
+            "BigInt" => GlobalFn::BigInt,
             _ => return None,
         })
     }

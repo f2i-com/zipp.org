@@ -1977,6 +1977,7 @@ impl<'p> Vm<'p> {
             parse_float_fn,
             is_nan_fn,
             is_finite_fn,
+            self.bigint_ctor,
         ];
         let eval_fn = self.heap.alloc(HeapObj::Native(GLOBAL_EVAL));
         self.eval_fn_idx = eval_fn;

@@ -4791,6 +4791,10 @@ impl<'p> Vm<'p> {
                 0 => 0,
                 idx => Value::heap(idx).bits(),
             },
+            bigint_fn_bits: match self.global_fn_intrinsics[crate::bytecode::GlobalFn::BigInt.index()] {
+                0 => 0,
+                idx => Value::heap(idx).bits(),
+            },
             str_from_code_point_bits: {
                 let s_ctor = self.global_fn_intrinsics[crate::bytecode::GlobalFn::String.index()];
                 if s_ctor != 0 {

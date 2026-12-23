@@ -953,6 +953,15 @@ enum ColdTask {
         s: u32,
         d3: Option<DynamicLabel>,
     },
+    /// `Op::BigFromNum` through `jit_to_big`.
+    BigFromNumSlow {
+        lbl: DynamicLabel,
+        done: DynamicLabel,
+        a: V,
+        d: u8,
+        s: u32,
+        d3: Option<DynamicLabel>,
+    },
     /// `helper(vm, a)`, which runs no code and collects nothing, into `rax`
     /// at `done`; `stub` when it declines.
     BigWordSlow {
@@ -11134,6 +11143,65 @@ impl Em<'_> {
                 dynasm!(self.ops ; mov r10, QWORD BIG_TAG as i64 ; or rax, r10 ; mov Rq(d), rax);
                 self.done_gpr(d, st);
             }
+            Op::BigFromNum(a) => {
+                let s = fs.expect("a conversion has a frame state");
+                let (d, st) = self.dst_gpr(v);
+                let slow = match f.insts[a as usize].rep {
+                    Rep::I32 => {
+                        let ra = self.gpr(a, RDX);
+                        dynasm!(self.ops ; movsxd rax, Rd(ra));
+                        None
+                    }
+                    Rep::F64 => {
+                        let lbl = self.ops.new_dynamic_label();
+                        let x = self.xmm(a, X1);
+                        dynasm!(self.ops
+                            ; cvttsd2si rax, Rx(x)
+                            ; xorps xmm0, xmm0
+                            ; cvtsi2sd xmm0, rax
+                            ; ucomisd xmm0, Rx(x)
+                            ; jp => lbl
+                            ; jne => lbl
+                            ; mov rdx, rax
+                            ; shl rdx, 17
+                            ; sar rdx, 17
+                            ; cmp rdx, rax
+                            ; jne => lbl
+                        );
+                        Some(lbl)
+                    }
+                    _ => {
+                        let lbl = self.ops.new_dynamic_label();
+                        let ra = self.gpr(a, RDX);
+                        dynasm!(self.ops
+                            ; mov rax, Rq(ra)
+                            ; mov rcx, rax
+                            ; shr rcx, 48
+                            ; cmp ecx, 0x7FF9
+                            ; jne => lbl
+                            ; movsxd rax, eax
+                        );
+                        Some(lbl)
+                    }
+                };
+                let done = self.ops.new_dynamic_label();
+                dynasm!(self.ops
+                    ; mov r10, QWORD BIG_TAG as i64
+                    ; shl rax, 17
+                    ; shr rax, 17
+                    ; or rax, r10
+                    ; mov Rq(d), rax
+                    ; => done
+                );
+                if let Some(lbl) = slow {
+                    let d3 = self.d3_deopt_transient.or(self.d3_deopt);
+                    self.deferred_cold.push(ColdTask::BigFromNumSlow { lbl, done, a, d, s, d3 });
+                    if d3.is_none() {
+                        self.invalidate_window_state(s);
+                    }
+                }
+                self.done_gpr(d, st);
+            }
             Op::BigToF64(a) => {
                 let stub = self.use_stub(fs);
                 let (lbl, num, done) =
@@ -16442,6 +16510,39 @@ impl Em<'_> {
                 self.restore_vol();
                 if let Some(miss) = d3 {
                     dynasm!(self.ops ; .bytes crate::codegen::CMP_DEOPT ; je => miss);
+                }
+                dynasm!(self.ops ; mov Rq(d), rax ; jmp => done);
+            }
+            ColdTask::BigFromNumSlow { lbl, done, a, d, s, d3 } => {
+                dynasm!(self.ops ; => lbl);
+                self.save_vol();
+                if d3.is_none() {
+                    self.write_state_full(s);
+                }
+                let mut word = if d3.is_none() { crate::vm::BIG_BINOP_POLL as i32 } else { 0 };
+                if self.f.insts[a as usize].rep == Rep::F64 {
+                    word |= 1;
+                    let x = self.xmm(a, X1);
+                    dynasm!(self.ops ; movq rdx, Rx(x));
+                } else {
+                    let ra = self.gpr(a, RDX);
+                    dynasm!(self.ops ; mov rdx, Rq(ra));
+                }
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; mov r8d, word
+                    ; mov rax, QWORD crate::vm::jit_to_big as *const () as i64
+                    ; call rax
+                );
+                if let Some(miss) = d3 {
+                    self.restore_vol();
+                    dynasm!(self.ops ; .bytes crate::codegen::CMP_DEOPT ; je => miss);
+                } else {
+                    let ok = self.ops.new_dynamic_label();
+                    dynasm!(self.ops ; .bytes crate::codegen::CMP_DEOPT ; jne => ok);
+                    self.leave_counted(s);
+                    dynasm!(self.ops ; => ok);
+                    self.restore_vol();
                 }
                 dynasm!(self.ops ; mov Rq(d), rax ; jmp => done);
             }
@@ -22021,6 +22122,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::BigFromRaw { .. }
         | Op::BigRawBit { .. }
         | Op::BigToF64(_)
+        | Op::BigFromNum(_)
         | Op::BigRawToF64 { .. }
         | Op::BigLow64(_)
         | Op::BitNotI(_)
@@ -23371,6 +23473,7 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::BigCmp(..)
             | Op::BigFromRaw { .. }
             | Op::BigToF64(_)
+            | Op::BigFromNum(_)
             | Op::BigLow64(_)
     ) || matches!(op, Op::AddT(_, b) if !is_tagged_int(f, *b))
       || matches!(op, Op::AddStrPure(..))

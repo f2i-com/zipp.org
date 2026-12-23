@@ -4302,6 +4302,11 @@ impl<'p> Vm<'p> {
             // a Symbol/BigInt argument → TypeError), so use strict ToNumber.
             G::IsNaN => Value::bool(self.to_number_strict(a0)?.is_nan()),
             G::IsFinite => Value::bool(self.to_number_strict(a0)?.is_finite()),
+            G::BigInt if a0.is_int() => self.make_bigint(a0.as_int() as i128),
+            G::BigInt => {
+                let n = self.bigint_from(a0)?;
+                self.make_bigint_val(n)
+            }
         };
         Ok(v)
     }

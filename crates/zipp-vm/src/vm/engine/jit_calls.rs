@@ -2408,6 +2408,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             4 => G::ParseFloat,
             5 => G::IsNaN,
             6 => G::IsFinite,
+            7 => G::BigInt,
             _ => return SELF_CALL_DEOPT,
         };
         let regs_base = self.regs.as_ptr() as *const u64;

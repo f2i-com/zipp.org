@@ -2610,6 +2610,8 @@ pub struct HeapHelperAddrs {
     pub boolean_fn_bits: u64,
     /// Value bits of the boot `Number` global function (0 = unavailable).
     pub number_fn_bits: u64,
+    /// The boot `BigInt`.
+    pub bigint_fn_bits: u64,
     /// Value bits of boot `String.fromCodePoint` and `String.fromCharCode`
     /// (`HeapObj::Native`, pinned below `gc_floor`; 0 = unavailable/mutated).
     pub str_from_code_point_bits: u64,
@@ -2854,6 +2856,7 @@ impl HeapHelperAddrs {
             kind_proto_slot_ptrs: self.kind_proto_slot_ptrs,
             boolean_fn_bits: self.boolean_fn_bits,
             number_fn_bits: self.number_fn_bits,
+            bigint_fn_bits: self.bigint_fn_bits,
             str_from_code_point_bits: self.str_from_code_point_bits,
             str_from_char_code_bits: self.str_from_char_code_bits,
             coll_boot_bits: self.coll_boot_bits,

@@ -767,6 +767,9 @@ pub(crate) enum Op {
     /// `& k` or `>> k` on the BigInt of the raw word `raw`, for a `k` whose
     /// result is always an immediate.
     BigRawBit { raw: V, k: u64, shr: bool, signed: bool },
+    /// `BigInt(v)`: an i32, and a double that is an immediate's value,
+    /// inline; other primitives through `jit_to_big`; anything else fails.
+    BigFromNum(V),
     /// `Number(v)` of a boxed BigInt; anything else fails.
     BigToF64(V),
     /// The same of the BigInt of a raw word.
@@ -1762,6 +1765,7 @@ impl Op {
             | Op::BigFromRaw { raw: a, .. }
             | Op::BigRawBit { raw: a, .. }
             | Op::BigToF64(a)
+            | Op::BigFromNum(a)
             | Op::BigRawToF64 { raw: a, .. }
             | Op::BigLow64(a)
             | Op::RegExpSpanLen { exec_v: a, .. }
@@ -2073,6 +2077,7 @@ impl Op {
             | Op::BigFromRaw { raw: a, .. }
             | Op::BigRawBit { raw: a, .. }
             | Op::BigToF64(a)
+            | Op::BigFromNum(a)
             | Op::BigRawToF64 { raw: a, .. }
             | Op::BigLow64(a)
             | Op::RegExpSpanLen { exec_v: a, .. }
@@ -7305,7 +7310,10 @@ fn bigint_sites(
             .is_some_and(|s| matches!(s.as_str(), "getBigInt64" | "getBigUint64" | "asIntN" | "asUintN"))
     };
     let made = |i: &Instr| match *i {
-        Instr::LoadBigInt { .. } | Instr::LoadBigIntBig { .. } | Instr::BigIntFrom { .. } => true,
+        Instr::LoadBigInt { .. }
+        | Instr::LoadBigIntBig { .. }
+        | Instr::BigIntFrom { .. }
+        | Instr::GlobalFn { op: crate::bytecode::GlobalFn::BigInt, .. } => true,
         Instr::CallMethod { name, .. } | Instr::CallWithThis { name, .. } => named(name as u32),
         _ => false,
     };
@@ -9931,6 +9939,23 @@ fn translate(
         }
         Instr::GlobalFn {
             dst,
+            op: crate::bytecode::GlobalFn::BigInt,
+            callee,
+            arg_base,
+            argc: 1,
+        } if f.heap.bigint_fn_bits != 0 && !f.generic(ip) && super::opt_bigint_enabled() => {
+            let s = fs.id(b, defs);
+            let v = b.tagged(defs[callee as usize]);
+            b.push_out(Op::GuardBits { v, bits: f.heap.bigint_fn_bits, ip: ip as u32, inlined: !f.is_top }, Rep::Void, Some(s));
+            let v = defs[arg_base as usize];
+            let v = match b.rep(v) {
+                Rep::I32 | Rep::F64 => v,
+                _ => b.tagged(v),
+            };
+            defs[dst as usize] = b.push_out(Op::BigFromNum(v), Rep::Tagged, Some(s));
+        }
+        Instr::GlobalFn {
+            dst,
             op: crate::bytecode::GlobalFn::Number,
             callee,
             arg_base,
@@ -12153,7 +12178,7 @@ impl Builder<'_> {
     /// Whether `v` is a BigInt for certain.
     fn is_big(&self, v: V) -> bool {
         match self.insts[v as usize].op {
-            Op::BigFromRaw { .. } | Op::BigRawBit { .. } => true,
+            Op::BigFromRaw { .. } | Op::BigRawBit { .. } | Op::BigFromNum(_) => true,
             // Two Numbers take a `BigBin` too; one with a literal has none.
             Op::BigBin(_, x, y) => self.big_literal(x).or(self.big_literal(y)).is_some(),
             Op::ConstTagged(_) => self.big_literal(v).is_some(),

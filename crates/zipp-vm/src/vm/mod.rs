@@ -6832,7 +6832,7 @@ mod opt_osr;
 mod jit_bigint;
 #[cfg(jit_native)]
 pub(crate) use jit_bigint::{
-    jit_big_binop, jit_big_from_raw, jit_big_low64, jit_big_to_f64, jit_number_slow, BIG_BINOP_POLL,
+    jit_big_binop, jit_big_from_raw, jit_big_low64, jit_big_to_f64, jit_number_slow, jit_to_big, BIG_BINOP_POLL,
 };
 #[cfg(jit_native)]
 pub(crate) use opt_osr::jit_osr_poll;
