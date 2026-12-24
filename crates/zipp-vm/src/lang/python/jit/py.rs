@@ -1863,7 +1863,7 @@ impl Jit {
                         local_sroa: None,
                         cells: Vec::new(),
                         is_boxref: false,
-                        has_stream: false,
+                        has_kernel: false,
                         direct_ok: Box::new(1),
                         _ta_pin_caches: Box::new([]),
                     },

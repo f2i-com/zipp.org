@@ -522,6 +522,15 @@ env_off_switch! {
     fn tree_kernel_4x_enabled() = "ZIPP_NO_TREE_KERNEL_4X"
 }
 
+/// What a register-homed region's code makes use of.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RegionForms {
+    /// Boxed values, and inline-cache probes for them (`Region::is_boxref`).
+    pub(crate) boxref: bool,
+    /// A loop that runs many elements at a time: see `vector_loop_shape`.
+    pub(crate) vectors: bool,
+}
+
 /// Whether the code `head..=end` has a loop of a shape one of the vector
 /// prefixes below serves (`emit_ta_mac_loop_prefix`, `emit_ta_saxpy_loop_prefix`,
 /// `emit_ta_gemv_loop_prefix`, whose inner loop is the first's, and
@@ -4662,11 +4671,11 @@ pub(crate) fn compile_region_regalloc(
     // regions, whose LoadGlobal ranges must retain the generic plan.
     sroa_obj_global: Option<u32>,
     meter: Option<crate::codegen::meter::Meter>,
-    // `(code, engaged_boxref, ta_pin_caches)`. The flag rides back so `Jit::compile_region` can
+    // `(code, forms, ta_pin_caches)`. The forms ride back so `Jit::compile_region` can
     // tag the installed region: a BOXREF region that evicts must retry WITHOUT
     // the boxed arms rather than be blacklisted, which for a DOUBLE region means
     // the loop runs interpreted (B102's 11x).
-) -> Option<(JitFn, bool, Box<[crate::codegen::TaPinCache]>)> {
+) -> Option<(JitFn, RegionForms, Box<[crate::codegen::TaPinCache]>)> {
     if !region_can_compile(proto, start, end, None) {
         return None;
     }
@@ -5006,6 +5015,7 @@ pub(crate) fn compile_region_regalloc(
     // catch-all below, so no site after one is ever emitted.
     let mut ic_site = heap.map_or(0, |h| h.ic_base_idx);
     let mut own_getter_arms = 0usize;
+    let mut vectors = false;
     for ip in s..=e {
         dynasm!(ops ; => lbl(ip as u32, &in_region));
         let charged = crate::codegen::meter::charge_block(&mut ops, &blocks, ip, &mut exit_stubs);
@@ -5034,6 +5044,7 @@ pub(crate) fn compile_region_regalloc(
                 }
                 flag_cmp = None;
                 lc = None;
+                vectors = true;
             } else if let Some(mac) = match_ta_mac_loop(proto, ip, e, &plan, ta_plan) {
                 let after =
                     region_target(mac.exit_target, start, end, &in_region, &mut exit_stubs, &mut ops);
@@ -5046,6 +5057,7 @@ pub(crate) fn compile_region_regalloc(
                 }
                 flag_cmp = None;
                 lc = None;
+                vectors = true;
             } else if let Some(saxpy) = match_ta_saxpy_loop(proto, ip, e, &plan, ta_plan) {
                 let after = region_target(
                     saxpy.exit_target,
@@ -5064,6 +5076,7 @@ pub(crate) fn compile_region_regalloc(
                 }
                 flag_cmp = None;
                 lc = None;
+                vectors = true;
             } else if let Some(gbdt) = match_gbdt_tree_loop(proto, ip, e, &plan, ta_plan) {
                 let after = region_target(
                     gbdt.exit_target,
@@ -5082,6 +5095,7 @@ pub(crate) fn compile_region_regalloc(
                 }
                 flag_cmp = None;
                 lc = None;
+                vectors = true;
             }
         }
         // A hoisted constant's home was filled in the prologue; the body op is a
@@ -6258,7 +6272,7 @@ pub(crate) fn compile_region_regalloc(
             int_tier: false,
             osr_heads: Box::default(),
         },
-        needs_ic,
+        RegionForms { boxref: needs_ic, vectors },
         ta_pin_caches,
     ))
 }

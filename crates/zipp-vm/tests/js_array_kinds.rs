@@ -120,15 +120,18 @@ const LOOPS: &str = "
     };";
 
 /// A matrix product over `Float32Array`s runs as vectors, which only a region
-/// has: no other tier may take its loop first.
+/// has: no other tier may take its loop first, or the function later.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[test]
 fn a_matrix_product_keeps_its_vectors() {
     if std::env::var_os(CHILD).is_some() {
         return;
     }
-    let log = logged(&format!("{LOOPS} go(Float32Array, 400);"));
+    // In calls enough for every tier.
+    let log = logged(&format!("{LOOPS} for (let i = 0; i < 40; i++) go(Float32Array, 400);"));
     assert!(log.contains("ta-gemv prefix") || log.contains("ta-mac prefix"), "{log}");
+    assert!(log.contains("Tier C fn1 compiled"), "`affine` is not fn1:\n{log}");
+    assert!(!log.contains("Tier O fn1 compiled"), "{log}");
 }
 
 /// Arrays of another kind cost a body only the accesses that met them: it is

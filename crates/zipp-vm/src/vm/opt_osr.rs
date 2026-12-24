@@ -236,7 +236,7 @@ impl Vm<'_> {
     /// seldom entered to Tier O on its next call.
     pub(super) fn note_loop_done(&mut self, func_id: u32, bounds: (u32, u32)) {
         if !self.jit.has_reg_region(func_id)
-            && !self.jit.has_stream_region(func_id)
+            && !self.jit.has_kernel_region(func_id)
             && self.jit.fn_state(func_id) == crate::codegen::FN_COLD
             && self.jit.opt_may_compile(func_id)
             && !self.jit.opt_compiles_now(func_id)

@@ -2189,8 +2189,8 @@ pub(crate) fn compile_region(
     boxref_ok: bool,
     allow_mem: bool,
     meter: Option<crate::codegen::meter::Meter>,
-    // `(code, is_mem, engaged_boxref, ta_pin_caches)`.
-) -> Option<(JitFn, bool, bool, Box<[crate::codegen::TaPinCache]>)> {
+    // `(code, is_mem, forms, ta_pin_caches)`.
+) -> Option<(JitFn, bool, RegionForms, Box<[crate::codegen::TaPinCache]>)> {
     // The register/SROA paths decline any region containing a Call/CallMethod, so
     // leaf and method-call inlining remain reachable only through the memory path.
     // The register path does consume one accessor-plan shape: an exact, call-free
@@ -2227,7 +2227,7 @@ pub(crate) fn compile_region(
         ta_plan
     };
 
-    if let Some((f, bx, ta_pin_caches)) = compile_region_regalloc(
+    if let Some((f, forms, ta_pin_caches)) = compile_region_regalloc(
         proto,
         start,
         end,
@@ -2241,7 +2241,7 @@ pub(crate) fn compile_region(
         None,
         meter,
     ) {
-        return Some((f, false, bx, ta_pin_caches));
+        return Some((f, false, forms, ta_pin_caches));
     }
     if !allow_mem {
         return None;
@@ -2265,7 +2265,7 @@ pub(crate) fn compile_region(
         meter,
         None,
     )
-    .map(|f| (f, true, false, Box::default()))
+    .map(|f| (f, true, RegionForms::default(), Box::default()))
 }
 
 /// Compile a (rewritten, purely-numeric) field-promoted region via the integer or

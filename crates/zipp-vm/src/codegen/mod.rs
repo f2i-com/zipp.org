@@ -4761,9 +4761,10 @@ pub struct Region {
     /// DOUBLE region leaves the loop INTERPRETED (B102 measured that shape at 11x),
     /// and the memory tier that was working is exactly what the retry lands on.
     is_boxref: bool,
-    /// True when this MEM region carries a specialized field-stream prefix
-    /// reducer (`field-read-stream` / `field-write-stream`).
-    has_stream: bool,
+    /// True when a hand-written form runs this region's loop many steps at a
+    /// time: a field-stream reducer (`field-read-stream` /
+    /// `field-write-stream`) or vectors (`RegionForms::vectors`).
+    has_kernel: bool,
     /// Stable heap flag read by Tier C direct `yield_entry`: `1` iff this region
     /// is still installed in `Jit::regions` AND `deopts == 0 && entry_refusals == 0`.
     /// Cleared to `0` on any deopt/refusal (routing back through `jit_tierc_run_region`
@@ -7422,9 +7423,9 @@ impl Jit {
         self.opt_gen.remove(&func_id);
         self.opt_inlined_callees.remove(&func_id);
         // A function takes Tier O once its Tier C body has run long enough
-        // to fill the caches and callee entries it plans from. (A stream
-        // reducer keeps its loop.)
-        let opt_now = !self.has_stream_region(func_id) && self.opt_compiles_now(func_id);
+        // to fill the caches and callee entries it plans from.
+        let has_kernel = self.has_kernel_region(func_id);
+        let opt_now = !has_kernel && self.opt_compiles_now(func_id);
         if opt_now {
             let body_gen = self.opt_next_gen();
             // Inline cache sites for the slow property reads' probe, numbered
@@ -7537,6 +7538,7 @@ impl Jit {
             // A function Tier O may take later counts its entries down.
             let math = heap_helpers.math_imul_guard.as_ref();
             let to_tier_o = !opt_now
+                && !has_kernel
                 && self.opt_may_compile(func_id)
                 && opt::tier_up_enabled()
                 && !self.opt_ready.contains(&func_id)
@@ -8063,13 +8065,13 @@ impl Jit {
             != 0
     }
 
-    /// `true` iff `func_id` owns a live MEM region with a field-stream prefix
-    /// reducer (Tier O leaves such loops on their stream reducer).
+    /// `true` iff `func_id` owns a live region whose loop has a hand-written
+    /// form (`Region::has_kernel`): Tier O, which has none, leaves it that.
     #[inline]
-    pub fn has_stream_region(&self, func_id: u32) -> bool {
+    pub fn has_kernel_region(&self, func_id: u32) -> bool {
         self.regions
             .iter()
-            .any(|(&(f, _), r)| f == func_id && r.has_stream)
+            .any(|(&(f, _), r)| f == func_id && r.has_kernel)
     }
 
     /// Whether the register-homed loops of `func_id` are worth more than a
@@ -8113,7 +8115,6 @@ impl Jit {
             if let Some(r) = self.regions.get(&(func_id, h)) {
                 if !r.is_mem
                     && !r.is_boxref
-                    && !r.has_stream
                     && r.field_plan.is_none()
                     && r.local_sroa.is_none()
                     && r.cells.is_empty()
@@ -8619,7 +8620,7 @@ impl Jit {
                         && r.end <= end
                         && (r.start != start || r.end != end)
                 });
-                if let Some((code, is_mem, is_boxref, ta_pin_caches)) = compile_region(
+                if let Some((code, is_mem, forms, ta_pin_caches)) = compile_region(
                     rewritten,
                     start,
                     end,
@@ -8674,8 +8675,8 @@ impl Jit {
                             field_plan: None,
                             local_sroa: Some(local.runtime),
                             cells: Vec::new(),
-                            is_boxref,
-                            has_stream: false,
+                            is_boxref: forms.boxref,
+                            has_kernel: forms.vectors,
                             direct_ok: Box::new(1),
                             _ta_pin_caches: ta_pin_caches,
                         },
@@ -8757,7 +8758,7 @@ impl Jit {
                                 local_sroa: None,
                                 cells: Vec::new(),
                                 is_boxref: false,
-                                has_stream: false,
+                                has_kernel: false,
                                 direct_ok: Box::new(1),
                                 _ta_pin_caches: Box::new([]),
                             },
@@ -8836,7 +8837,7 @@ impl Jit {
                         local_sroa: None,
                         cells: splice.as_ref().map(|sp| sp.cells.clone()).unwrap_or_default(),
                         is_boxref: false,
-                        has_stream: false,
+                        has_kernel: false,
                         direct_ok: Box::new(1),
                         _ta_pin_caches: ta_pin_caches,
                     },
@@ -8894,7 +8895,7 @@ impl Jit {
             !encloses_reg,
             meter,
         ) {
-            Some((code, is_mem, is_boxref, ta_pin_caches)) => {
+            Some((code, is_mem, forms, ta_pin_caches)) => {
                 if crate::jitlog_enabled() {
                     let tier = if is_mem { "MEM" } else { "DOUBLE" };
                     eprintln!(
@@ -8929,10 +8930,11 @@ impl Jit {
                         field_plan: None,
                         local_sroa: None,
                         cells: Vec::new(),
-                        is_boxref,
-                        has_stream: is_mem
-                            && meter.is_none()
-                            && region_mem::region_has_field_stream(proto, start, end),
+                        is_boxref: forms.boxref,
+                        has_kernel: forms.vectors
+                            || is_mem
+                                && meter.is_none()
+                                && region_mem::region_has_field_stream(proto, start, end),
                         direct_ok: Box::new(1),
                         _ta_pin_caches: ta_pin_caches,
                     },
