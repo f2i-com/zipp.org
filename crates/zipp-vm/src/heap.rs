@@ -2332,6 +2332,7 @@ impl ExactSizeIterator for Slots<'_> {}
 /// symbol's key, which no string a program makes is, and no symbol has it:
 /// what lists, copies or serializes properties passes it by.
 #[inline]
+#[cfg_attr(not(jit_native), allow(dead_code))]
 pub(crate) fn is_priv_key(key: &str) -> bool {
     matches!(key.as_bytes(), [b'@', b'@', b'#', c, ..] if c.is_ascii_digit())
 }
@@ -3043,6 +3044,25 @@ pub(crate) struct ReadyObj {
     idx: u32,
 }
 
+/// Where a minor sweep's loop over plain objects starts, and stopped
+/// ([`Heap::sweep_plain_run`]): the log entry, how many entries were kept as
+/// ready objects, and the slab classes (a bit each) that still want some.
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+struct PlainRun {
+    j: usize,
+    kept: usize,
+    classes: u8,
+    /// The log's length, without its padding.
+    end: usize,
+    /// The most entries the sweep may keep.
+    cap: usize,
+}
+
+/// How many entries past its end a minor sweep's log goes on for, copies of
+/// the last, so that [`Heap::sweep_plain_run`] can look ahead unasked.
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+const SWEEP_LOG_PAD: usize = 80;
+
 /// How to install the empty key plan, fixed for a whole batch or sweep.
 /// Check the process switch once, outside the per-map reset loop.
 #[cfg(not(feature = "safe-sandbox"))]
@@ -3097,6 +3117,18 @@ pub(crate) struct ReadyWindow<T> {
 
 #[cfg(not(feature = "safe-sandbox"))]
 impl<T> ReadyWindow<T> {
+    /// The buffer is filled up to `next`, an entry of it or its end.
+    ///
+    /// # Safety
+    ///
+    /// Everything before `next` is initialized.
+    #[cfg(jit_native)]
+    #[inline(always)]
+    unsafe fn filled_to(&mut self, next: *mut T) {
+        // SAFETY: `next` points into the buffer or to its end.
+        unsafe { self.buf.set_len(next.offset_from(self.buf.as_ptr()) as usize) };
+    }
+
     fn new() -> Self {
         Self {
             next: 0,
@@ -3636,6 +3668,13 @@ const fn ready_map_prefetch_enabled() -> bool {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_SWEEP_PLAIN_RUNS=1`: every entry of a minor sweep goes through
+    /// the loop over all kinds of value (`Heap::sweep_plain_run`), for A/B.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    fn sweep_plain_runs_enabled() = "ZIPP_NO_SWEEP_PLAIN_RUNS"
+}
+
+env_off_switch! {
     /// Retain the shorter slot and map lookahead for large minor collections.
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "safe-sandbox")))]
     fn sweep_pipeline_enabled() = "ZIPP_NO_SWEEP_PIPELINE"
@@ -4168,6 +4207,30 @@ impl ObjMap {
         self.class = None;
         self.key_bytes = 0;
         true
+    }
+
+    /// Whether [`Self::ready_reset`] takes this map by its shortest way, asked
+    /// in three compares: `OBJ_FLAG_INLINE_ADD`, the only extra flag set, says
+    /// that the keys are a borrowed plan, the values a slab cell and the
+    /// attributes the default ones, with no index.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    fn is_plain_planned(&self) -> bool {
+        const HEAD: usize = std::mem::offset_of!(ObjMap, is_ctor);
+        const TAIL: usize = std::mem::offset_of!(ObjMap, is_raw_json);
+        const {
+            assert!(HEAD % 4 == 0 && TAIL % 4 == 0);
+            assert!(std::mem::offset_of!(ObjMap, class_proto) == HEAD + 1);
+            assert!(std::mem::offset_of!(ObjMap, extensible) == HEAD + 2);
+            assert!(std::mem::offset_of!(ObjMap, extra_flags) == HEAD + 3);
+            assert!(std::mem::offset_of!(ObjMap, sealed) == TAIL + 1);
+            assert!(std::mem::offset_of!(ObjMap, has_element_key) == TAIL + 2);
+            assert!(std::mem::offset_of!(ObjMap, frozen) == TAIL + 3);
+        }
+        let p = std::ptr::from_ref(self).cast::<u8>();
+        // SAFETY: each word is four one-byte fields of this map, in a row.
+        let (head, tail) = unsafe { (p.add(HEAD).cast::<u32>().read(), p.add(TAIL).cast::<u32>().read()) };
+        head == u32::from_ne_bytes([0, 0, 1, OBJ_FLAG_INLINE_ADD]) && tail == 0 && self.numeric_index.is_none()
     }
 
     /// Fill a ready object's map with `n` values, already in its cell, as
@@ -21376,7 +21439,53 @@ impl Heap {
             (20, 8)
         };
         let log_len = log.len();
-        for j in 0..log_len {
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+        let plain_runs = recycle.filter(|_| reset_mode == ReadyPlan::Inline && sweep_plain_runs_enabled());
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+        if plain_runs.is_some() {
+            if let Some(&last) = log.last() {
+                log.resize(log_len + SWEEP_LOG_PAD, last);
+            }
+        }
+        // Where a run of plain objects is next looked for: past a dead object
+        // that was no part of one, not at once.
+        #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+        let mut run_from = 0;
+        let mut j = 0;
+        while j < log_len {
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+            if j >= run_from && ready_obj_mask != 0 {
+                if let (Some(empty), HeapObj::Object(_)) = (plain_runs, &self.objs[log[j] as usize]) {
+                    let mut run = PlainRun { j, kept, classes: ready_obj_mask, end: log_len, cap: ready_cap };
+                    // SAFETY: the entries, tables and buffers were checked
+                    // above, and the log is padded.
+                    unsafe {
+                        if slot_ahead > 40 {
+                            self.sweep_plain_run::<80, 32>(&mut log, marks, empty, &mut run);
+                        } else {
+                            self.sweep_plain_run::<40, 16>(&mut log, marks, empty, &mut run);
+                        }
+                    }
+                    swept += run.kept - kept;
+                    if run.j < j + 2 {
+                        run_from = j + 8;
+                    }
+                    (j, kept, ready_obj_mask) = (run.j, run.kept, run.classes);
+                    if kept == ready_cap {
+                        ready_cell_want = 0;
+                        ready_clo_want = 0;
+                        ready_func_want = 0;
+                        ready_arr_want = 0;
+                        #[cfg(feature = "python")]
+                        {
+                            ready_attrs_want = 0;
+                        }
+                    }
+                    if j >= log_len {
+                        break;
+                    }
+                }
+            }
             let idx = log[j];
             if j + slot_ahead < log_len {
                 let a = log[j + slot_ahead] as usize;
@@ -21549,6 +21658,7 @@ impl Heap {
                 *g = (*g & (GEN_SCAN | GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY | GEN_ATOM))
                     | GEN_OLD;
             }
+            j += 1;
         }
         #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
         if swept_any_array {
@@ -22288,6 +22398,140 @@ impl Heap {
         }
         if (g & GEN_ATOM) != 0 {
             self.clear_atom(idx);
+        }
+    }
+
+    /// A minor sweep's log from `run.j` on, for as long as its entries are
+    /// plain objects that become ready ones ([`Self::sweep_dead_young_slot`]'s
+    /// first case) or survivors. Most logs are little else, and most of what
+    /// such an entry cost was the questions the loop over every kind asks.
+    /// Stops at the first entry of another sort, which that loop takes.
+    ///
+    /// Everything the loop carries is to stay in registers: hence pointers for
+    /// indices, one end for both limits on what is kept, and constant leads.
+    ///
+    /// # Safety
+    ///
+    /// `sweep_young_classes`' checks: every entry of `log` names a slot within
+    /// `marks` and the slot tables, and each class with its bit in
+    /// `run.classes` has room reserved in its buffer for all it may take.
+    /// `log` goes on for [`SWEEP_LOG_PAD`] entries past `run.end`.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    #[inline(never)]
+    unsafe fn sweep_plain_run<const FAR: usize, const NEAR: usize>(
+        &mut self,
+        log: &mut [u32],
+        marks: &[bool],
+        empty: &'static StaticKeyPlan,
+        run: &mut PlainRun,
+    ) {
+        const { assert!(FAR <= SWEEP_LOG_PAD && NEAR <= FAR) };
+        debug_assert!(run.kept <= run.j && run.j < run.end && run.end + SWEEP_LOG_PAD <= log.len());
+        let slab_base = self.val_slab.as_ptr().expose_provenance();
+        let class_of = |owner: usize| (owner - slab_base) / std::mem::size_of::<ValSlabClass>();
+        let (objs, gen) = (self.objs.as_mut_ptr(), self.gen.as_mut_ptr());
+        let (versions, hot) = (self.versions.as_ptr(), self.hot_mirror.as_mut_ptr());
+        let ready = self.ready.as_mut_ptr();
+        let (marks, log) = (marks.as_ptr(), log.as_mut_ptr());
+        // The class whose buffer is being filled, by its owner address, the
+        // next entry of the buffer, and the one it may not reach.
+        let mut owner = 0usize;
+        let mut next = std::ptr::null_mut::<ReadyObj>();
+        let mut stop = next;
+        // SAFETY: this function's contract; `keep <= at < end` in the loop.
+        unsafe {
+            let end = log.add(run.end);
+            let mut at = log.add(run.j);
+            let mut keep = log.add(run.kept);
+            while at != end {
+                let far = *at.add(FAR) as usize;
+                prefetch_line(marks.wrapping_add(far));
+                prefetch_line(objs.wrapping_add(far));
+                prefetch_line(versions.wrapping_add(far));
+                prefetch_line(gen.wrapping_add(far));
+                let near = *at.add(NEAR) as usize;
+                prefetch_line(hot.wrapping_add(near));
+                if let HeapObj::Object(m) = &*objs.add(near) {
+                    prefetch_recycled_map(m);
+                }
+                let idx = *at;
+                let i = idx as usize;
+                if *marks.add(i) {
+                    let g = gen.add(i);
+                    *g = (*g & (GEN_SCAN | GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY | GEN_ATOM)) | GEN_OLD;
+                    at = at.add(1);
+                    continue;
+                }
+                let HeapObj::Object(m) = &mut *objs.add(i) else {
+                    break;
+                };
+                let map: *mut ObjMap = &mut **m;
+                let version = (*versions.add(i)).get();
+                if version & VERSION_FLAGS_MASK != 0 || !(*map).is_plain_planned() {
+                    break;
+                }
+                let (
+                    PropKeys::Planned { all, visible_len },
+                    ValStore::Slab { base, owner_and_len },
+                    PropAttrs::AllData { len: attrs_len, .. },
+                ) = (&mut (*map).keys, &mut (*map).vals, &mut (*map).attrs)
+                else {
+                    debug_assert!(false, "a map with OBJ_FLAG_INLINE_ADD in another form");
+                    // SAFETY: what the flag says (`refresh_inline_add_flag`),
+                    // as compiled code's appends take it to.
+                    std::hint::unreachable_unchecked()
+                };
+                let of = *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK;
+                if of != owner {
+                    if owner != 0 {
+                        (*ready.add(class_of(owner))).filled_to(next);
+                        owner = 0;
+                    }
+                    let c = class_of(of);
+                    if run.classes & (1u8 << c) == 0 {
+                        break;
+                    }
+                    let r = &mut *ready.add(c);
+                    let room = (r.demand - r.buf.len()).min(run.cap - keep.offset_from(log) as usize);
+                    debug_assert!(room > 0 && r.buf.capacity() - r.buf.len() >= room);
+                    next = r.buf.as_mut_ptr().add(r.buf.len());
+                    (owner, stop) = (of, next.add(room));
+                }
+                let base = *base;
+                // As `ready_reset`. The old handle is a borrowed one, which
+                // owns no reference count.
+                debug_assert!(all.is_borrowed());
+                std::ptr::write(all, PlanHandle::borrowed(empty));
+                *visible_len = 0;
+                *owner_and_len = of;
+                *attrs_len = 0;
+                (*map).shape = crate::shape::EMPTY;
+                (*map).class = None;
+                (*map).key_bytes = 0;
+                next.write(ReadyObj { map: map.expose_provenance(), vals: base, idx });
+                next = next.add(1);
+                *hot.add(i) = HotMirror { shape: crate::shape::EMPTY, fid: FID_MIRROR_NONE, vals: base as u64 };
+                (*versions.add(i)).set(version.wrapping_add(1) & !VERSION_FLAGS_MASK);
+                *gen.add(i) = GEN_YOUNG;
+                *keep = idx;
+                keep = keep.add(1);
+                at = at.add(1);
+                if next == stop {
+                    let c = class_of(owner);
+                    (*ready.add(c)).filled_to(next);
+                    owner = 0;
+                    if keep.offset_from(log) as usize == run.cap {
+                        run.classes = 0;
+                        break;
+                    }
+                    run.classes &= !(1u8 << c);
+                }
+            }
+            if owner != 0 {
+                (*ready.add(class_of(owner))).filled_to(next);
+            }
+            run.j = at.offset_from(log) as usize;
+            run.kept = keep.offset_from(log) as usize;
         }
     }
 

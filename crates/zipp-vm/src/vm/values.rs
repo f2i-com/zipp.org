@@ -1449,6 +1449,7 @@ impl<'p> Vm<'p> {
     /// the code of `holder` (a class or one of its functions) names it.
     /// `None` for a name that is no instance field, or of a class whose
     /// instances keep theirs elsewhere (`brand_in_map`).
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) fn priv_field_key(&mut self, holder: u32, name: &str) -> Option<std::rc::Rc<str>> {
         let brand = self.method_brand.get(&holder)?.iter().copied().find_map(|b| {
             let kinds = || self.brand_private_names.get(&b).into_iter().flatten().filter(|(n, _)| n == name);
@@ -1464,6 +1465,7 @@ impl<'p> Vm<'p> {
     /// brand (`Self::brand_instance`): `Some(None)` when the class marks
     /// nothing, `None` when its instances keep their marks elsewhere.
     #[allow(clippy::option_option)]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) fn priv_mark_key(&mut self, class: u32) -> Option<Option<std::rc::Rc<str>>> {
         let HeapObj::Class(c) = self.heap.get(class) else {
             return None;
