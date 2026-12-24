@@ -4666,6 +4666,24 @@ pub struct Vm<'p> {
     /// accepting ANY chain brand. A name absent here falls back to the lenient
     /// any-brand check. Keyed by brand; pruned by GC to brands still referenced.
     brand_private_names: rustc_hash::FxHashMap<u64, Vec<(String, u8)>>,
+    /// The key an ordinary object's own map holds a private element under
+    /// (`values::brand_in_map`), by brand and name id; made by its first add.
+    priv_keys: rustc_hash::FxHashMap<(u64, u32), std::rc::Rc<str>>,
+    /// How many classes with private names keep them in their instances'
+    /// maps. Each has layouts of its own, which are never freed.
+    priv_map_brands: u32,
+    /// The private-name sites whose caches hold layouts and the field each
+    /// names (its brand and name id), by the class that declares the name
+    /// (`Vm::ic_private_shape_fill`).
+    priv_sites: rustc_hash::FxHashMap<u32, rustc_hash::FxHashMap<(u32, u32), (u64, u32)>>,
+    /// The brands a function with such a site runs under, innermost first, as
+    /// one of its callees had them: which class declares a name there.
+    priv_chains: rustc_hash::FxHashMap<u32, Box<[u64]>>,
+    /// The private-name sites that met an object no layout way can stand for:
+    /// one without a layout, one that has not the member, one layout too
+    /// many. Compiled code leaves where its ways miss, which teaches any
+    /// other site the layout it left for; these go to their helper.
+    priv_unfit: rustc_hash::FxHashSet<(u32, u32)>,
     /// `brand_private_names.len()` after its last prune: a minor prunes it
     /// again only once it has doubled since (`gc.rs`).
     brand_names_pruned_len: usize,

@@ -298,6 +298,12 @@ pub(crate) enum IcEntry {
         shape: u32,
         slot: u32,
     },
+    /// At a read `o.#m` of a private method: a layout of the objects it met
+    /// (`ic_private_method_shape`). Nothing hits on it.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    PrivLayout {
+        shape: u32,
+    },
     /// Method (`is_getter == false`) or getter resolved on the receiver's
     /// class chain. `callee` is the materialized member function (stable for
     /// the life of the class — ClassData is immutable post-definition).
@@ -1223,12 +1229,96 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Whether the instruction at `(func_id, ip)` reads or writes a private
+    /// name. The layouts its cache holds (`ic_private_shape_fill`) are good
+    /// only while the class has been evaluated once, which compiled code must
+    /// check (`Vm::build_priv_shape_plan`): what plans ordinary properties
+    /// does not see them.
+    #[cfg(jit_native)]
+    fn private_name_site(&self, func_id: u32, ip: usize) -> bool {
+        let func = self.func(func_id as usize);
+        match func.code.get(ip) {
+            Some(&(Instr::GetProp { name, .. } | Instr::SetProp { name, .. })) => func
+                .string_constants
+                .get(name as usize)
+                .is_some_and(|k| crate::vm::is_private_key(k)),
+            Some(Instr::SetPrivate { .. } | Instr::HasProp { brand: true, .. }) => true,
+            _ => false,
+        }
+    }
+
+    /// The layouts the private-name instruction at `(func_id, ip)` found its
+    /// field in, the last first, the class that declares the name, and the
+    /// field's brand and name id; `None` for a site that holds none.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    pub(crate) fn ic_private_shape_ways(&self, func_id: u32, ip: usize) -> Option<(Vec<(u32, u32)>, u32, u64, u32)> {
+        let cell = self.ic_cell(func_id, ip)?;
+        let mut ways: Vec<(u32, u32)> = Vec::new();
+        let shape = cell.own_shape.get();
+        if shape != crate::shape::DICT && shape != SiteCell::DICT_HINT {
+            ways.push((shape, cell.own_slot.get() & !SiteCell::WRITE_PROVEN));
+        }
+        if let Some(site) = cell.site_ref() {
+            for e in &site.entries[..site.n as usize] {
+                let way = match *e {
+                    IcEntry::OwnData { shape, slot } => Some((shape, slot)),
+                    IcEntry::PrivLayout { shape } => Some((shape, 0)),
+                    _ => None,
+                };
+                if let Some((shape, slot)) = way {
+                    if shape != crate::shape::DICT && !ways.iter().any(|&(sh, _)| sh == shape) {
+                        ways.push((shape, slot));
+                    }
+                }
+            }
+        }
+        if ways.is_empty() {
+            return None;
+        }
+        let (class_id, brand, id) = self.ic_private_site_field(func_id, ip)?;
+        Some((ways, class_id, brand, id))
+    }
+
+    /// The field the private-name site at `(func_id, ip)` that holds layouts
+    /// names: its class, brand and name id.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    fn ic_private_site_field(&self, func_id: u32, ip: usize) -> Option<(u32, u64, u32)> {
+        let at = (func_id, ip as u32);
+        self.priv_sites.iter().find_map(|(&c, sites)| sites.get(&at).map(|&(b, id)| (c, b, id)))
+    }
+
+    /// The instance field or method `key` names in `func_id`'s code, as
+    /// [`Self::ic_private_shape_ways`] gives it (a method by its brand's
+    /// mark), for a site that never ran in a function another such site ran
+    /// in. `None` for the others, and for a class whose instances' maps do
+    /// not hold them.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    pub(crate) fn priv_named(&mut self, func_id: u32, key: &str) -> Option<(u32, u64, u32)> {
+        let (brand, kind) = self.priv_chains.get(&func_id)?.iter().find_map(|b| {
+            let names = self.brand_private_names.get(b)?;
+            names.iter().find(|(n, _)| n == key).map(|&(_, k)| (*b, k))
+        })?;
+        if !super::values::brand_in_map(brand) {
+            return None;
+        }
+        let class_id = self.brand_class_id(brand)?;
+        let id = match kind {
+            0 => self.private_name_id(key),
+            1 => super::values::BRAND_ENTRY,
+            _ => return None,
+        };
+        Some((class_id, brand, id))
+    }
+
     /// The receiver shape and own data slot the property instruction at
     /// `(func_id, ip)` last found its key at (`SiteCell`), and whether a write
     /// proved the slot writable: Tier C's known-shape lane (`PropShapePlan`)
     /// tries that shape before its probe.
     #[cfg(jit_native)]
     pub(crate) fn ic_cell_own_pair(&self, func_id: u32, ip: usize) -> Option<(u32, u32, bool)> {
+        if self.private_name_site(func_id, ip) {
+            return None;
+        }
         let cell = self.ic_cell(func_id, ip)?;
         let shape = cell.own_shape.get();
         if shape == crate::shape::DICT || shape == SiteCell::DICT_HINT {
@@ -1435,6 +1525,9 @@ impl<'p> Vm<'p> {
     pub(crate) fn ic_own_data_ways(&self, func_id: u32, ip: usize) -> Vec<(u32, u32)> {
         const MAX_POLY_WAYS: usize = 8;
         let mut ways: Vec<(u32, u32)> = Vec::new();
+        if self.private_name_site(func_id, ip) {
+            return ways;
+        }
         if let Some(site) = self.ic_site(func_id, ip) {
             for e in &site.entries[..site.n as usize] {
                 if let IcEntry::OwnData { shape, slot } = *e {
@@ -1488,6 +1581,9 @@ impl<'p> Vm<'p> {
     pub(crate) fn ic_own_writable_ways(&self, func_id: u32, ip: usize) -> Vec<(u32, u32)> {
         const MAX_POLY_WAYS: usize = 8;
         let mut ways: Vec<(u32, u32)> = Vec::new();
+        if self.private_name_site(func_id, ip) {
+            return ways;
+        }
         if let Some(site) = self.ic_site(func_id, ip) {
             for e in &site.entries[..site.n as usize] {
                 if let IcEntry::OwnData { shape, slot } = *e {
@@ -1528,6 +1624,9 @@ impl<'p> Vm<'p> {
     /// eviction. Monomorphic single-shape sites return `false`.
     #[cfg(jit_native)]
     pub(crate) fn ic_site_is_rotating_own(&self, func_id: u32, ip: usize, is_set: bool) -> bool {
+        if self.private_name_site(func_id, ip) {
+            return false;
+        }
         let Some(cell) = self.ic_cell(func_id, ip) else {
             return false;
         };
@@ -3291,6 +3390,23 @@ impl<'p> Vm<'p> {
         (self.private_memo_key(ctx) == Some(head)).then_some((brand, id, pos))
     }
 
+    /// The slot of the field a private-name site reads or writes in a
+    /// receiver of `shape`, if one of its ways has the layout
+    /// (`ic_private_shape_fill`).
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn ic_private_shape_slot(&self, func_id: u32, ip: usize, shape: u32) -> Option<u32> {
+        let cell = self.ic_cell(func_id, ip)?;
+        if let Some(slot) = cell.own_read(shape) {
+            return Some(slot);
+        }
+        let site = cell.site_ref()?;
+        site.entries[..site.n as usize].iter().find_map(|e| match *e {
+            IcEntry::OwnData { shape: sh, slot } if sh == shape => Some(slot),
+            _ => None,
+        })
+    }
+
     /// The private FIELD `(brand, id, pos)` a site's first way holds
     /// (`IcEntry::Private`, not an add), whatever callee filled it: what the
     /// private-field lane planner bakes (`Vm::build_priv_lane_plan`, which
@@ -3335,6 +3451,16 @@ impl<'p> Vm<'p> {
         self.brand_entry_at(idx, brand, pos).is_some().then_some(method)
     }
 
+    /// The brand of the method the site's way 0 holds.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn ic_private_method_brand(&self, func_id: u32, ip: usize) -> Option<u64> {
+        match self.ic_cell(func_id, ip)?.site_ref()?.entries[0] {
+            IcEntry::PrivateMethod { brand, .. } => Some(brand),
+            _ => None,
+        }
+    }
+
     /// [`Self::ic_private_get_tail`] for a write of the field, which must
     /// already be there (PrivateSet; an add takes the uncached path). The
     /// own hit hands over only the site: its way 0 is read again here, which
@@ -3361,12 +3487,7 @@ impl<'p> Vm<'p> {
         let Some((at, _)) = self.private_field_at(idx, brand, id, pos) else {
             return false;
         };
-        // No holder barrier: the collector roots private field values; a
-        // minor takes the young ones from this record (`record_young_value`).
-        if let Some(fields) = self.private_fields_mut(idx) {
-            fields[at].2 = val;
-        }
-        self.heap.record_young_value(val);
+        self.private_field_write(idx, brand, at, val);
         true
     }
 
@@ -3375,6 +3496,16 @@ impl<'p> Vm<'p> {
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) fn ic_private_fill(&mut self, func_id: u32, ip: usize, ctx: Value, brand: u64, id: u32, recv: Value) {
         if !recv.is_heap() || !matches!(self.heap.get(recv.heap_index()), HeapObj::Object(_)) {
+            self.priv_unfit.insert((func_id, ip as u32));
+            return;
+        }
+        if self.ic_private_shape_fill(func_id, ip, brand, id, recv) {
+            if !self.priv_chains.contains_key(&func_id) {
+                if let Some(chain) = self.private_brands_of(ctx) {
+                    let chain = chain.clone().into_boxed_slice();
+                    self.priv_chains.insert(func_id, chain);
+                }
+            }
             return;
         }
         let Some(head) = self.private_memo_key(ctx) else {
@@ -3399,6 +3530,151 @@ impl<'p> Vm<'p> {
         self.heap.refresh_mirror(recv.heap_index());
     }
 
+    /// [`Self::ic_private_fill`] for a field `recv`'s own map holds
+    /// (`values::brand_in_map`): the way any own data property has, its
+    /// layout and slot. `false`, with nothing done, for any other.
+    ///
+    /// The layout names the field with its brand, so it is the brand check of
+    /// the receiver. That the running code resolves the name to this brand
+    /// rests on the class having been evaluated once: every callee of this
+    /// function has its chain. A second evaluation clears every such way
+    /// first (`ic_private_stand_down`).
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn ic_private_shape_fill(&mut self, func_id: u32, ip: usize, brand: u64, id: u32, recv: Value) -> bool {
+        if !super::values::brand_in_map(brand) {
+            return false;
+        }
+        let Some(class_id) = self.brand_class_id(brand) else {
+            return false;
+        };
+        let shape = self.ic_recv_shape(recv);
+        if shape == crate::shape::DICT || self.class_repeated(class_id) {
+            self.priv_unfit.insert((func_id, ip as u32));
+            return false;
+        }
+        let Some((slot, _)) = self.private_field_at(recv.heap_index(), brand, id, 0) else {
+            return false;
+        };
+        self.ic_private_shape_way(func_id, ip, class_id, (brand, id), shape, slot);
+        self.heap.refresh_mirror(recv.heap_index());
+        true
+    }
+
+    /// Fill the `#x in o` at `(func_id, ip)`, whose name is the element `id`
+    /// of `brand`: whether an object of `o`'s layout has it is the "slot" of
+    /// the layout's way, 1 or 0. As [`Self::ic_private_shape_fill`].
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) fn ic_private_in_fill(&mut self, func_id: u32, ip: usize, brand: u64, id: u32, o: Value, has: bool) {
+        if !super::values::brand_in_map(brand) || !matches!(self.heap.get(o.heap_index()), HeapObj::Object(_)) {
+            self.priv_unfit.insert((func_id, ip as u32));
+            return;
+        }
+        let Some(class_id) = self.brand_class_id(brand) else {
+            return;
+        };
+        let shape = self.ic_recv_shape(o);
+        if shape == crate::shape::DICT || self.class_repeated(class_id) {
+            self.priv_unfit.insert((func_id, ip as u32));
+            return;
+        }
+        self.ic_private_shape_way(func_id, ip, class_id, (brand, id), shape, usize::from(has));
+        self.heap.refresh_mirror(o.heap_index());
+    }
+
+    /// The declaration whose evaluation minted `brand`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn brand_class_id(&self, brand: u64) -> Option<u32> {
+        match self.heap.get(*self.brand_owner.get(&brand)?) {
+            HeapObj::Class(c) => Some(c.class_id),
+            _ => None,
+        }
+    }
+
+    /// Give the private-name site at `(func_id, ip)` the way `(shape, slot)`,
+    /// for as long as the class `class_id` is evaluated once.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn ic_private_shape_way(&mut self, func_id: u32, ip: usize, class_id: u32, field: (u64, u32), shape: u32, slot: usize) {
+        self.priv_sites.entry(class_id).or_default().insert((func_id, ip as u32), field);
+        let known = self.ic_cell(func_id, ip).and_then(SiteCell::site_ref).is_some_and(|s| {
+            s.entries[..s.n as usize].iter().any(|e| matches!(*e, IcEntry::OwnData { shape: sh, .. } if sh == shape))
+        });
+        if !known {
+            if self.ic_cell(func_id, ip).and_then(SiteCell::site_ref).is_some_and(|s| s.n as usize == IC_WAYS) {
+                self.priv_unfit.insert((func_id, ip as u32));
+            }
+            self.ic_install(func_id, ip, IcEntry::OwnData { shape, slot: slot as u32 });
+        }
+        self.ic_cell_own(func_id, ip, shape, slot, true);
+    }
+
+    /// The class `class_id` is evaluated again: its methods now run under two
+    /// brands, and a private name's layout no longer says which one the
+    /// running code means. Its sites forget the layouts they hold, before any
+    /// code of the new evaluation runs.
+    pub(crate) fn ic_private_stand_down(&mut self, class_id: u32) {
+        let Some(sites) = self.priv_sites.remove(&class_id) else {
+            return;
+        };
+        for (func_id, ip) in sites.into_keys() {
+            if let Some(cell) = self.ic_cell(func_id, ip as usize) {
+                cell.own_shape.set(crate::shape::DICT);
+            }
+            if let Some(site) = self.ic_site_mut(func_id, ip as usize) {
+                site.n = 0;
+            }
+        }
+        // Compiled calls of the class's private methods guard on this
+        // (`ic_private_method_fill`), as on a class member's change.
+        self.class_proto_epoch = self.class_proto_epoch.wrapping_add(1);
+    }
+
+    /// [`Self::ic_private_method_fill`] for a call `recv.#m()` where `recv`'s
+    /// own map holds its brand (`values::brand_in_map`): the way any method of
+    /// its class has. The layout names the brand, so it is the brand check;
+    /// that the running code means this brand's method rests on the class
+    /// having been evaluated once, as in [`Self::ic_private_shape_fill`], and
+    /// a second evaluation moves `class_proto_epoch`, which every user of
+    /// such a way checks.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn ic_private_call_fill(&mut self, func_id: u32, ip: usize, brand: u64, method: Value, recv: Value) -> bool {
+        if !super::values::brand_in_map(brand)
+            || !matches!(self.func(func_id as usize).code.get(ip), Some(Instr::CallMethod { .. }))
+        {
+            return false;
+        }
+        let recv_shape = self.ic_recv_shape(recv);
+        let class = match self.heap.get(recv.heap_index()) {
+            HeapObj::Object(m) if recv_shape != crate::shape::DICT => m.class,
+            _ => None,
+        };
+        let (Some(class), Some((fid, closure)), Some(class_id)) =
+            (class, self.ic_plain_fn(method), self.brand_class_id(brand))
+        else {
+            return false;
+        };
+        if self.class_repeated(class_id) {
+            return false;
+        }
+        let ver = self.heap.version_of(class);
+        let epoch = self.class_proto_epoch;
+        let way = IcEntry::ClassMethod { class, ver, epoch, callee: method, fid, closure, recv_shape };
+        let sites = self.priv_sites.entry(class_id).or_default();
+        sites.insert((func_id, ip as u32), (brand, super::values::BRAND_ENTRY));
+        // An old way for this layout and class is out of date: replace it.
+        let old = self.ic_cell(func_id, ip).and_then(SiteCell::site_ref).and_then(|s| {
+            s.entries[..s.n as usize].iter().position(|e| {
+                matches!(*e, IcEntry::ClassMethod { class: c, recv_shape: sh, .. } if c == class && sh == recv_shape)
+            })
+        });
+        self.mi_record_recv(func_id, ip, recv);
+        match (old, self.ic_site_mut(func_id, ip)) {
+            (Some(at), Some(site)) => site.set_way(at, way),
+            _ => self.ic_install(func_id, ip, way),
+        }
+        self.heap.refresh_mirror(recv.heap_index());
+        true
+    }
+
     /// Fill a private-name site's way 0 after its code, running as `ctx`,
     /// read the instance private method `method` of the class whose brand
     /// is `brand` from `recv` (`IcEntry::PrivateMethod`).
@@ -3413,6 +3689,9 @@ impl<'p> Vm<'p> {
         recv: Value,
     ) {
         if !recv.is_heap() || !matches!(self.heap.get(recv.heap_index()), HeapObj::Object(_)) {
+            return;
+        }
+        if self.ic_private_call_fill(func_id, ip, brand, method, recv) {
             return;
         }
         let Some(head) = self.private_memo_key(ctx) else {
@@ -3435,8 +3714,48 @@ impl<'p> Vm<'p> {
             );
             site.n = site.n.max(1);
         }
+        #[cfg(jit_native)]
+        self.ic_private_method_shape(func_id, ip, brand, recv.heap_index());
         // The own hit reads the receiver through its mirror.
         self.heap.refresh_mirror(recv.heap_index());
+    }
+
+    /// Note at the read `o.#m` at `(func_id, ip)`, whose way 0 holds the
+    /// method, that it met an object of the layout heap `idx` has, for a brand
+    /// its objects' own maps hold: for the planner of compiled code
+    /// (`Vm::priv_lanes_of`).
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    pub(crate) fn ic_private_method_shape(&mut self, func_id: u32, ip: usize, brand: u64, idx: u32) {
+        if !super::values::brand_in_map(brand) {
+            return;
+        }
+        let shape = match self.heap.get(idx) {
+            HeapObj::Object(m) => m.shape(),
+            _ => crate::shape::DICT,
+        };
+        let Some(site) = self.ic_cell(func_id, ip).and_then(SiteCell::site_ref) else {
+            return;
+        };
+        let n = site.n as usize;
+        if shape == crate::shape::DICT || n == IC_WAYS {
+            if !site.entries[..n].iter().any(|e| matches!(*e, IcEntry::PrivLayout { shape: sh } if sh == shape)) {
+                self.priv_unfit.insert((func_id, ip as u32));
+            }
+            return;
+        }
+        // (A call reads the method as a property of the object would be.)
+        if n == 0
+            || site.entries[..n].iter().any(|e| matches!(*e, IcEntry::PrivLayout { shape: sh } if sh == shape))
+            || !matches!(self.func(func_id as usize).code.get(ip), Some(Instr::GetProp { .. }))
+        {
+            return;
+        }
+        let Some(class_id) = self.brand_class_id(brand).filter(|&c| !self.class_repeated(c)) else {
+            return;
+        };
+        let field = (brand, super::values::BRAND_ENTRY);
+        self.priv_sites.entry(class_id).or_default().insert((func_id, ip as u32), field);
+        self.ic_install(func_id, ip, IcEntry::PrivLayout { shape });
     }
 
     /// Fill a field initializer's private-name site, a `SetProp` that ran as

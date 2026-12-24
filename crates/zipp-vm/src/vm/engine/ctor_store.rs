@@ -311,7 +311,7 @@ pub(super) fn store_key_ok(key: &str) -> bool {
         || key == "__proto__"
         || key == "caller"
         || key == "arguments"
-        || key.starts_with("@@")
+        || (key.starts_with("@@") && !crate::heap::is_priv_key(key))
         || key
             .as_bytes()
             .first()
@@ -738,7 +738,8 @@ impl<'p> Vm<'p> {
         class: u32,
         scan: impl Fn(&crate::bytecode::FuncProto, bool) -> Option<R>,
     ) -> Result<Option<(R, Vec<(u32, u32)>)>, super::ctor_flat::NotFlat> {
-        if fid & DERIVED == 0 {
+        // (The marks of a class with private methods are in its flat body.)
+        if fid & DERIVED == 0 && (class == u32::MAX || !self.class_brands_instances(class)) {
             if let Some(found) = scan(self.func(fid as usize), false) {
                 return Ok(Some((found, Vec::new())));
             }
@@ -1173,11 +1174,13 @@ impl<'p> Vm<'p> {
             // instance as it is made (`brand_instance`), and an instance born
             // finished would have no brand: `this.#m()` on it threw. A
             // class's brand is fixed when it is made, as its fields are.
-            if self.class_brands_instances(class) {
+            // (A flat body stores the mark.)
+            if chain.is_empty() && self.class_brands_instances(class) {
                 return None;
             }
             let mut buf = [(0u32, 0u32); 16];
-            for (k, _) in keys {
+            // (Nothing on the chain has a private element's key.)
+            for (k, _) in keys.iter().filter(|(k, _)| !crate::heap::is_priv_key(k)) {
                 let n = self.class_add_chain(NO_INSTANCE, class, k, &mut buf)?;
                 hops.extend_from_slice(&buf[..n]);
             }

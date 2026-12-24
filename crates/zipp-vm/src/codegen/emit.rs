@@ -749,6 +749,49 @@ pub(crate) fn emit_priv_lane(
     slow: dynasmrt::DynamicLabel,
     done: dynasmrt::DynamicLabel,
 ) {
+    if lane.ways > 0 {
+        let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
+        dynasm!(ops
+            ; mov r10, QWORD lane.flag as i64
+            ; cmp BYTE [r10], 0
+            ; je => slow
+            ; mov rax, [rbx + dreg(obj)]
+            ; mov r10, rax
+            ; shr r10, 48
+            ; cmp r10d, 0x7FFD                        // a heap value
+            ; jne => slow
+        );
+        if let Some(val) = set_val {
+            dynasm!(ops
+                ; mov r10, [rbx + dreg(val)]
+                ; shr r10, 48
+                ; cmp r10d, 0x7FFD
+                ; je => slow
+            );
+        }
+        dynasm!(ops
+            ; mov ecx, eax                            // heap idx
+            ; mov r10, [rdi + hot_off]
+            ; add rcx, rcx
+            ; mov eax, DWORD [r10 + rcx*8]            // the receiver's shape
+            ; mov r10, [r10 + rcx*8 + crate::vm::host_api::JIT_HOT_VALS_OFF as i32]
+        );
+        for (k, &(shape, slot)) in lane.shapes().iter().enumerate() {
+            let last = k + 1 == lane.ways as usize;
+            let next = if last { slow } else { ops.new_dynamic_label() };
+            dynasm!(ops ; cmp eax, shape as i32 ; jne => next);
+            if let Some(dst) = get_dst {
+                dynasm!(ops ; mov rax, [r10 + 8 * slot as i32] ; mov [rbx + dreg(dst)], rax);
+            } else if let Some(val) = set_val {
+                dynasm!(ops ; mov rax, [rbx + dreg(val)] ; mov [r10 + 8 * slot as i32], rax);
+            }
+            dynasm!(ops ; jmp => done);
+            if !last {
+                dynasm!(ops ; => next);
+            }
+        }
+        return;
+    }
     let at = lane.pos as i32 * l.entry_size;
     let (brand_at, id_at, val_at) = (at + l.brand_off, at + l.id_off, at + l.val_off);
     dynasm!(ops

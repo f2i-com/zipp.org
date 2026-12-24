@@ -138,6 +138,8 @@ pub(crate) struct OptCallee<'a> {
     pub(crate) classes_known: bool,
     /// `Jit::ta_site_kinds` of the callee.
     pub(crate) ta_kinds: Vec<u8>,
+    /// Its private-name sites' lanes (`Vm::priv_lanes_of`).
+    pub(crate) priv_lanes: FxHashMap<usize, super::PrivLane>,
     /// Plain `Upvals::Vals` `MakeClosure` / `MakeArrow` plans inside this callee
     /// for closure-factory inlining (`ip -> PlainClosurePlan`).
     pub(crate) plain_closures: FxHashMap<usize, super::PlainClosurePlan>,
@@ -1425,6 +1427,8 @@ pub(crate) struct OptFeedback {
     /// Those of them that only met other kinds of arrays, which `rounds`
     /// leaves out.
     kind_rounds: u32,
+    /// Those that only met other layouts of objects with private names.
+    priv_rounds: u32,
 }
 
 /// Bodies a function may have evicted (each recompiled with what the last
@@ -1434,6 +1438,11 @@ const MAX_ROUNDS: u32 = 4;
 /// Bodies a function, or a loop, may have evicted for the arrays they met
 /// before its element accesses take every kind.
 const MAX_KIND_ROUNDS: u32 = 3;
+
+/// Bodies a function, or a loop, may have evicted for the layouts its
+/// private-name accesses met before those take the helpers: a site learns at
+/// most eight, each good for the function's other sites.
+const MAX_PRIV_ROUNDS: u32 = 10;
 
 /// Slow property reads at one site before its function asks for a replan
 /// (`Jit::opt_slow_read_due`), and the replans a function may have.
@@ -1973,6 +1982,11 @@ impl super::Jit {
             fb.kind_rounds += 1;
             if fb.kind_rounds >= MAX_KIND_ROUNDS {
                 fb.generic.insert(build::ALL_ELEM_KINDS);
+            }
+        } else if sites.iter().all(|&s| build::priv_layout_site(s)) {
+            fb.priv_rounds += 1;
+            if fb.priv_rounds >= MAX_PRIV_ROUNDS {
+                fb.generic.insert(build::ALL_PRIV_LAYOUTS);
             }
         } else {
             fb.rounds += u32::from(!sites.iter().all(|&s| s == build::ENTRY_INT_SITE));

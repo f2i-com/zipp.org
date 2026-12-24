@@ -408,7 +408,7 @@ impl SlotCarry {
             | Op::HotVals(_) | Op::InBitmaskI(..) | Op::InRangeI(..)
             | Op::IsClassPoly { .. } | Op::IsProtoPoly { .. } | Op::LoadProtoSlot { .. }
             | Op::Length { pure_deopt: true, .. }
-            | Op::LoadGlobal(_) | Op::RouteGuard | Op::LoadSlot { .. } | Op::StrictEqBits(..)
+            | Op::LoadGlobal(_) | Op::RouteGuard | Op::PrivOnce { .. } | Op::LoadSlot { .. } | Op::StrictEqBits(..)
             | Op::StrictEqH(..) | Op::StringFromChar { inlined: true, .. }
             | Op::TaggedToI32Exact(_) | Op::TaggedTruthy(_)
             | Op::TruthyVals { .. } | Op::TryShapeVals { .. } => true,
@@ -4486,6 +4486,46 @@ impl Em<'_> {
                     ; jmp => done
                     ; => is_false
                     ; mov Rd(d), i32::from(!eq)
+                    ; => done
+                );
+                self.done_gpr(d, st);
+            }
+            Op::PrivOnce { flag } => {
+                let stub = self.use_stub(fs);
+                dynasm!(self.ops
+                    ; mov rax, QWORD flag as i64
+                    ; cmp BYTE [rax], 0
+                    ; je => stub
+                );
+            }
+            Op::PrivIn { obj, ref ways } => {
+                let stub = self.use_stub(fs);
+                let ro = self.gpr(obj, RDX);
+                let (d, st) = self.dst_gpr(v);
+                let (yes, no, done) =
+                    (self.ops.new_dynamic_label(), self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
+                dynasm!(self.ops
+                    ; mov rax, Rq(ro)
+                    ; shr rax, 48
+                    ; cmp eax, 0x7FFD
+                    ; jne => stub
+                    ; mov ecx, Rd(ro)
+                    ; mov r10, [rdi + hot_off]
+                    ; add rcx, rcx
+                    ; mov eax, DWORD [r10 + rcx*8]
+                );
+                for &(shape, has) in ways {
+                    let to = if has != 0 { yes } else { no };
+                    dynasm!(self.ops ; cmp eax, shape as i32 ; je => to);
+                }
+                dynasm!(self.ops
+                    ; jmp => stub
+                    ; => yes
+                    ; mov Rd(d), 1
+                    ; jmp => done
+                    ; => no
+                    ; xor Rd(d), Rd(d)
                     ; => done
                 );
                 self.done_gpr(d, st);
@@ -9363,6 +9403,34 @@ impl Em<'_> {
                     ; add rcx, rcx
                     ; cmp DWORD [r11 + rcx*8], shape as i32
                     ; jne => stub
+                    ; mov Rq(d), [BYTE r11 + rcx*8 + HOT_VALS_DISP]
+                );
+                self.done_gpr(d, st);
+            }
+            Op::ShapeValsAny { obj, ref set } => {
+                let stub = self.use_stub(fs);
+                let ro = self.gpr(obj, RDX);
+                let (d, st) = self.dst_gpr(v);
+                let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
+                dynasm!(self.ops
+                    ; mov rax, Rq(ro)
+                    ; shr rax, 48
+                    ; cmp eax, 0x7FFD
+                    ; jne => stub
+                    ; mov ecx, Rd(ro)
+                    ; mov r11, [rdi + hot_off]
+                    ; add rcx, rcx
+                    ; mov eax, DWORD [r11 + rcx*8]
+                );
+                let ok = self.ops.new_dynamic_label();
+                let (last, rest) = set.split_last().expect("a set of layouts");
+                for &shape in rest {
+                    dynasm!(self.ops ; cmp eax, shape as i32 ; je => ok);
+                }
+                dynasm!(self.ops
+                    ; cmp eax, *last as i32
+                    ; jne => stub
+                    ; => ok
                     ; mov Rq(d), [BYTE r11 + rcx*8 + HOT_VALS_DISP]
                 );
                 self.done_gpr(d, st);
@@ -14937,7 +15005,7 @@ impl Em<'_> {
                 if let Some((lane, l)) = f
                     .heap
                     .and_then(|h| h.priv_lanes)
-                    .and_then(|p| p.lanes.get(&(ip as usize)).map(|la| (*la, p.layout)))
+                    .and_then(|p| p.field(ip as usize).map(|la| (*la, p.layout)))
                 {
                     let slow = self.d3_deopt.unwrap_or_else(|| self.ops.new_dynamic_label());
                     let done = self.d3_deopt.is_none().then(|| self.ops.new_dynamic_label());
@@ -15005,7 +15073,7 @@ impl Em<'_> {
                     if let Some((lane, l)) = f
                         .heap
                         .and_then(|h| h.priv_lanes)
-                        .and_then(|p| p.lanes.get(&(ip as usize)).map(|la| (*la, p.layout)))
+                        .and_then(|p| p.field(ip as usize).map(|la| (*la, p.layout)))
                     {
                         let slow = self.ops.new_dynamic_label();
                         let done = self.ops.new_dynamic_label();
@@ -21063,7 +21131,7 @@ impl Em<'_> {
             let &[prev] = arm.preds.as_slice() else { return None };
             if prev as usize >= from || !arm.insts.iter().all(|&v| matches!(f.insts[v as usize].op,
                 Op::HotVals(_) | Op::LoadSlot { .. } | Op::StoreSlot { .. }
-                | Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::GuardCharCodeStr(_)
+                | Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::PrivOnce { .. } | Op::GuardCharCodeStr(_)
                 | Op::TaggedToI32Exact(_) | Op::AddIK(..) | Op::Box(_) | Op::TaggedTruthy(_)
                 | Op::CmpI(..) | Op::InRangeI(..) | Op::StrictEqBits(..)
                 | Op::Length { pure_deopt: true, .. } | Op::CharCodeAt { .. }
@@ -23268,6 +23336,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::MathGuard { .. }
         | Op::IterDone(_)
         | Op::RouteGuard
+        | Op::PrivOnce { .. }
         | Op::GuardCallee { .. }
         | Op::GuardBits { .. }
         | Op::Random
@@ -23279,6 +23348,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::Hypot3(..)
         | Op::MathCall2(..)
         | Op::ShapeVals { .. }
+        | Op::ShapeValsAny { .. }
         | Op::TryShapeVals { .. }
         | Op::ReadD3EvictGen
         | Op::TryD3Target(_)
@@ -23345,7 +23415,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         Op::GetPriv { ip, .. } => f
             .heap
             .and_then(|h| h.priv_lanes)
-            .is_some_and(|p| p.lanes.contains_key(&(*ip as usize))),
+            .is_some_and(|p| p.field(*ip as usize).is_some()),
         Op::RegExpMethod {
             op: crate::bytecode::RegExpMethod::Test,
             exec_mode: RegExpExecMode::Normal,
@@ -24817,6 +24887,7 @@ fn compute_ta_hoist_plan(
                     | Op::Length { pure_deopt: true, .. }
                     | Op::MathGuard { .. }
                     | Op::RouteGuard
+                    | Op::PrivOnce { .. }
                     | Op::GuardSuper { .. }
                     | Op::GuardCallee { .. }
                     | Op::MathF1(..)

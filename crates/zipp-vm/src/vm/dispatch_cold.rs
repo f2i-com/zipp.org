@@ -832,8 +832,15 @@ impl<'p> Vm<'p> {
                 // brand of the class body minting it (the running frame), so a
                 // private access threaded with lexical DEPTH d resolves
                 // chain[d] = the specific declaring class's brand.
-                let private_brand = self.next_private_brand;
-                self.next_private_brand += 1;
+                // A class's first evaluation, for nearly every class the only
+                // one, keeps its private elements in its instances' own maps
+                // (`values::brand_in_map`).
+                let first = self.class_values[class_id as usize].latest.is_none();
+                let in_map = first
+                    && self.priv_map_brands < super::values::PRIV_MAP_BRANDS
+                    && super::values::priv_map_enabled();
+                let private_brand = self.next_private_brand | u64::from(in_map);
+                self.next_private_brand += 2;
                 let enclosing = self.current_private_brands().cloned();
                 let mut lex_brands = vec![private_brand];
                 if let Some(e) = enclosing {
@@ -911,7 +918,9 @@ impl<'p> Vm<'p> {
                     add_declared(&mut declared, &mut declared_index, n, 8)?;
                 }
                 let has_private_names = !declared.is_empty();
+                let brands_instances = declared.iter().any(|&(_, k)| k & 8 == 0 && k & 7 != 0);
                 if has_private_names {
+                    self.priv_map_brands += u32::from(in_map);
                     self.brand_private_names.insert(private_brand, declared);
                 }
                 // EVERY class-body callable carries the lexical brand chain —
@@ -998,6 +1007,7 @@ impl<'p> Vm<'p> {
                     reproto_instances: false,
                     no_has_instance_shape: std::cell::Cell::new(crate::shape::DICT),
                     private_slots: std::cell::Cell::new(0),
+                    brands_instances,
                 }))));
                 self.brand_owner.insert(private_brand, v.heap_index());
                 // Remember it so `super` in a derived class can reach it, and
@@ -1012,6 +1022,9 @@ impl<'p> Vm<'p> {
                 // the first one stand down here, before this evaluation's
                 // static blocks, computed keys or initializers can run the
                 // shared compiled methods (`codegen::PrivLane::flag`).
+                if again {
+                    self.ic_private_stand_down(class_id);
+                }
                 #[cfg(jit_native)]
                 if again {
                     if let Some(flag) = self.jit_private_class_flags.get_mut(&class_id) {
@@ -6147,6 +6160,12 @@ impl<'p> Vm<'p> {
             ));
         }
         if brand {
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+            if let HeapObj::Object(m) = self.heap.get(o.heap_index()) {
+                if let Some(has) = self.ic_private_shape_slot(func_id, ip, m.shape()) {
+                    return Ok(has != 0);
+                }
+            }
             let ctx = self.frames.last().map_or(Value::UNDEFINED, |f| f.callee);
             let site = super::values::private_site(func_id, 0x8000_0000 | ip as u32);
             let resolved = match self.private_memo_hit(ctx, site) {
@@ -6157,11 +6176,14 @@ impl<'p> Vm<'p> {
                 }
             };
             if let Some((b2, kind, owner, pid)) = resolved {
-                Ok(if kind & 7 == 0 {
+                let has = if kind & 7 == 0 {
                     self.private_field_get_id(o, b2, pid).is_some()
                 } else {
                     self.private_receiver_ok(o, b2, kind, owner)
-                })
+                };
+                #[cfg(not(feature = "safe-sandbox"))]
+                self.ic_private_in_fill(func_id, ip, b2, pid, o, has);
+                Ok(has)
             } else {
                 let key = self.key_of(k);
                 let textual = self.has_property_str(o, &key)
@@ -7052,6 +7074,7 @@ impl<'p> Vm<'p> {
                             new_empty_colls: c_colls,
                             classes_known,
                             ta_kinds: self.jit.ta_site_kinds(fid, &callee.code),
+                            priv_lanes: self.priv_lanes_of(fid).map_or_else(Default::default, |p| p.lanes),
                             plain_closures: c_plain_closures,
                             #[cfg(not(feature = "safe-sandbox"))]
                             addt: c_addt,

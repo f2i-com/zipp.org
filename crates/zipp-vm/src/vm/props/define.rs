@@ -72,7 +72,14 @@ impl<'p> Vm<'p> {
         if !plain {
             return false;
         }
-        self.store_barrier_v(crate::heap::gcoracle::SET_PROP, target, value);
+        self.append_own_data(oi, key, value);
+        true
+    }
+
+    /// Append `key`, which the ordinary object at `oi` does not have, as a
+    /// data property with every attribute set.
+    pub(crate) fn append_own_data(&mut self, oi: u32, key: &str, value: Value) {
+        self.store_barrier_v(crate::heap::gcoracle::SET_PROP, Value::heap(oi), value);
         // The append `set_prop`'s inline cache makes (`ic.rs`, its `Append`
         // plan): the shared shape transition, and the shape's shared key list
         // rather than a new `String` for the key on every instance.
@@ -126,7 +133,6 @@ impl<'p> Vm<'p> {
         // invalidated mirror made the first access to each one miss — enough
         // misses that the JIT evicted the code reading them.
         self.heap.refresh_mirror(oi);
-        true
     }
 
     /// Whether a field definition of `key` may be an append

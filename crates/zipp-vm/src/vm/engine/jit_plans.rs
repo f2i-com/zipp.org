@@ -1764,6 +1764,12 @@ impl<'p> Vm<'p> {
     /// `ZIPP_NO_PRIV_LANE=1`.
     #[cfg(jit_native)]
     pub(crate) fn build_priv_lane_plan(&mut self, func_id: u32) -> Option<&'static crate::codegen::PrivLanePlan> {
+        self.priv_lanes_of(func_id).map(|p| &*Box::leak(Box::new(p)))
+    }
+
+    /// [`Self::build_priv_lane_plan`]'s lanes.
+    #[cfg(jit_native)]
+    pub(crate) fn priv_lanes_of(&mut self, func_id: u32) -> Option<crate::codegen::PrivLanePlan> {
         if !crate::codegen::priv_lane_enabled() || self.py_plans_skipped(func_id) {
             return None;
         }
@@ -1782,28 +1788,52 @@ impl<'p> Vm<'p> {
             let mut plan = crate::codegen::PrivLanePlan { layout, lanes: rustc_hash::FxHashMap::default() };
             for (ip, instr) in func.code.iter().enumerate() {
                 let private = match *instr {
-                    Instr::GetProp { name, .. } => func
+                    Instr::GetProp { name, .. } | Instr::SetProp { name, .. } => func
                         .string_constants
                         .get(name as usize)
                         .is_some_and(|k| k.as_bytes().first() == Some(&b'#')),
-                    Instr::SetPrivate { .. } => true,
+                    Instr::SetPrivate { .. } | Instr::HasProp { brand: true, .. } => true,
                     _ => false,
                 };
-                if !private {
+                if !private || self.priv_unfit.contains(&(func_id, ip as u32)) {
                     continue;
                 }
-                let Some((brand, id, pos)) = self.ic_private_field_way0_plan(func_id, ip) else {
-                    continue;
+                let mut lane = crate::codegen::PrivLane {
+                    brand: 0,
+                    id: 0,
+                    pos: 0,
+                    flag: 0,
+                    ways: 0,
+                    shapes: [(0, 0); 8],
+                    method: 0,
                 };
-                if pos >= 4096 {
-                    continue;
-                }
-                let Some(&owner) = self.brand_owner.get(&brand) else {
-                    continue;
-                };
-                let class_id = match self.heap.get(owner) {
-                    HeapObj::Class(c) => c.class_id,
-                    _ => continue,
+                let class_id = if let Some((ways, class_id, brand, id)) = self.ic_private_shape_ways(func_id, ip) {
+                    (lane.brand, lane.id) = (brand, id);
+                    for (at, way) in lane.shapes.iter_mut().zip(ways) {
+                        *at = way;
+                        lane.ways += 1;
+                    }
+                    class_id
+                } else {
+                    // An update of a listed field and a test go through the
+                    // helper.
+                    if matches!(instr, Instr::SetProp { .. } | Instr::HasProp { .. }) {
+                        continue;
+                    }
+                    let Some((brand, id, pos)) = self.ic_private_field_way0_plan(func_id, ip) else {
+                        continue;
+                    };
+                    if pos >= 4096 {
+                        continue;
+                    }
+                    (lane.brand, lane.id, lane.pos) = (brand, id, pos);
+                    let Some(&owner) = self.brand_owner.get(&brand) else {
+                        continue;
+                    };
+                    match self.heap.get(owner) {
+                        HeapObj::Class(c) => c.class_id,
+                        _ => continue,
+                    }
                 };
                 if self.class_repeated(class_id) {
                     continue;
@@ -1812,13 +1842,112 @@ impl<'p> Vm<'p> {
                 if **flag == 0 {
                     continue;
                 }
-                let flag = &**flag as *const u8 as usize;
-                plan.lanes.insert(ip, crate::codegen::PrivLane { brand, id, pos, flag });
+                lane.flag = &**flag as *const u8 as usize;
+                if lane.id == crate::vm::values::BRAND_ENTRY && !self.priv_lane_method(func, ip, &mut lane) {
+                    continue;
+                }
+                plan.lanes.insert(ip, lane);
             }
             if plan.lanes.is_empty() {
                 return None;
             }
-            Some(Box::leak(Box::new(plan)))
+            self.priv_lanes_share(func_id, &mut plan);
+            Some(plan)
+        }
+    }
+
+    /// Make `lane`, of the site at `ip`, the lane of the private method the
+    /// site reads. `false` for a site that reads none.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    fn priv_lane_method(&mut self, func: &crate::bytecode::FuncProto, ip: usize, lane: &mut crate::codegen::PrivLane) -> bool {
+        let Some(Instr::GetProp { name, .. }) = func.code.get(ip) else { return false };
+        let Some(key) = func.string_constants.get(*name as usize) else { return false };
+        let Some(&owner) = self.brand_owner.get(&lane.brand) else { return false };
+        let Some(m) = self.private_member_from_owner(owner, key, 1).filter(|m| m.is_heap()) else { return false };
+        // The compiled code holds it by its bits.
+        if self.const_props_rooted_fns.insert(m.bits()) {
+            self.jit_const_strings.push(m);
+        }
+        lane.method = m.bits();
+        lane.shapes.iter_mut().for_each(|w| w.1 = 0);
+        true
+    }
+
+    /// Give each private field site of `func_id` the layouts its other sites
+    /// on the same register met, where they hold the site's field too: a
+    /// method's sites all see the receivers it was called on, whichever of
+    /// its branches ran.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    fn priv_lanes_share(&mut self, func_id: u32, plan: &mut crate::codegen::PrivLanePlan) {
+        let func: &'p crate::bytecode::FuncProto = self.func(func_id as usize);
+        // The sites that name a field, with the register of the object.
+        let site = |ip: usize| match *func.code.get(ip)? {
+            Instr::GetProp { obj, name, .. } | Instr::SetProp { obj, name, .. } | Instr::SetPrivate { obj, name, .. } => {
+                let key = func.string_constants.get(name as usize)?;
+                crate::vm::is_private_key(key).then_some((obj, key.as_str()))
+            }
+            _ => None,
+        };
+        let mut seen: Vec<(u16, u32)> = Vec::new();
+        let mut ips: Vec<usize> = plan.lanes.keys().copied().collect();
+        ips.sort_unstable();
+        for ip in ips {
+            let Some((obj, _)) = site(ip) else { continue };
+            for &(shape, _) in plan.lanes[&ip].shapes() {
+                if !seen.contains(&(obj, shape)) {
+                    seen.push((obj, shape));
+                }
+            }
+        }
+        if seen.is_empty() || seen.len() > 64 {
+            return;
+        }
+        for ip in 0..func.code.len() {
+            let Some((obj, key)) = site(ip) else { continue };
+            if self.priv_unfit.contains(&(func_id, ip as u32)) {
+                continue;
+            }
+            let mut lane = match plan.lanes.get(&ip) {
+                Some(l) if l.ways == 0 => continue,
+                Some(l) => *l,
+                // Maybe an initializer's, which adds the field and throws for
+                // an object that has it.
+                None if matches!(func.code[ip], Instr::SetProp { .. }) => continue,
+                None => {
+                    let Some((class_id, brand, id)) = self.priv_named(func_id, key) else { continue };
+                    if self.class_repeated(class_id) {
+                        continue;
+                    }
+                    let flag = self.jit_private_class_flags.entry(class_id).or_insert_with(|| Box::new(1));
+                    if **flag == 0 {
+                        continue;
+                    }
+                    let flag = &**flag as *const u8 as usize;
+                    let mut lane =
+                        crate::codegen::PrivLane { brand, id, pos: 0, flag, ways: 0, shapes: [(0, 0); 8], method: 0 };
+                    if id == crate::vm::values::BRAND_ENTRY && !self.priv_lane_method(func, ip, &mut lane) {
+                        continue;
+                    }
+                    lane
+                }
+            };
+            let hidden = self.priv_key(lane.brand, lane.id);
+            for &(_, shape) in seen.iter().filter(|&&(o, _)| o == obj) {
+                let n = lane.ways as usize;
+                if n == lane.shapes.len() {
+                    break;
+                }
+                if lane.shapes().iter().any(|&(sh, _)| sh == shape) {
+                    continue;
+                }
+                if let Some(slot) = crate::shape::slot_of(shape, &hidden) {
+                    lane.shapes[n] = (shape, if lane.method == 0 { slot } else { 0 });
+                    lane.ways += 1;
+                }
+            }
+            if lane.ways > 0 {
+                plan.lanes.insert(ip, lane);
+            }
         }
     }
 

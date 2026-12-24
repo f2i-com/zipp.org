@@ -2328,6 +2328,14 @@ impl DoubleEndedIterator for Slots<'_> {
 
 impl ExactSizeIterator for Slots<'_> {}
 
+/// Whether `key` names a private element (`Vm::priv_key`). It is spelled as a
+/// symbol's key, which no string a program makes is, and no symbol has it:
+/// what lists, copies or serializes properties passes it by.
+#[inline]
+pub(crate) fn is_priv_key(key: &str) -> bool {
+    key.as_bytes().starts_with(b"@@#")
+}
+
 /// A JS object: insertion-ordered string-keyed properties.
 #[derive(Default)]
 #[repr(C)]
@@ -5513,7 +5521,12 @@ impl ObjMap {
 
     /// `Object.isSealed`: not extensible and every own property non-configurable.
     pub fn is_sealed(&self) -> bool {
-        !self.extensible && self.attrs.iter().all(|a| !a.configurable)
+        !self.extensible
+            && self
+                .attrs
+                .iter()
+                .enumerate()
+                .all(|(i, a)| !a.configurable || is_priv_key(&self.keys[i]))
     }
 
     /// `Object.isFrozen`: sealed and every own data property non-writable.
@@ -5522,7 +5535,8 @@ impl ObjMap {
             && self
                 .attrs
                 .iter()
-                .all(|a| !a.configurable && (a.accessor || !a.writable))
+                .enumerate()
+                .all(|(i, a)| (!a.configurable && (a.accessor || !a.writable)) || is_priv_key(&self.keys[i]))
     }
 
     /// `Object.seal`: clear extensibility and make every own property non-configurable.
@@ -5532,8 +5546,11 @@ impl ObjMap {
         self.clear_inline_add();
         self.extensible = false;
         self.sealed = true;
-        for a in self.attrs.materialize() {
-            a.configurable = false;
+        for (i, a) in self.attrs.materialize().iter_mut().enumerate() {
+            // (Integrity levels do not reach private elements.)
+            if !is_priv_key(&self.keys[i]) {
+                a.configurable = false;
+            }
         }
         self.reshape_after_integrity(); // every property's `configurable` changed
     }
@@ -5545,7 +5562,10 @@ impl ObjMap {
         self.extensible = false;
         self.sealed = true;
         self.frozen = true;
-        for a in self.attrs.materialize() {
+        for (i, a) in self.attrs.materialize().iter_mut().enumerate() {
+            if is_priv_key(&self.keys[i]) {
+                continue;
+            }
             a.configurable = false;
             if !a.accessor {
                 a.writable = false;
@@ -9059,6 +9079,9 @@ pub struct ClassData {
     /// (`Vm::private_slots_hint`); 0 before. Only a capacity: a chain
     /// re-prototyped since costs a regrowth, nothing more.
     pub private_slots: std::cell::Cell<u32>,
+    /// Whether an instance is marked with the class's brand as it is made: the
+    /// class declares a private method or accessor of its instances.
+    pub brands_instances: bool,
 }
 
 /// The per-EVALUATION decoration state of a decorated class: what the decorator

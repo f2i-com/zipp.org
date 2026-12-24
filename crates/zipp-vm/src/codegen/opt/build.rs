@@ -920,6 +920,8 @@ pub(crate) enum Op {
     /// Made once per object and block (`Builder::shape_memo`) while nothing
     /// that may reshape it runs (`Op::may_reshape`).
     ShapeVals { obj: V, shape: u32 },
+    /// [`Op::ShapeVals`] for an object of any of these layouts, in order.
+    ShapeValsAny { obj: V, set: Vec<u32> },
     /// Non-deopting shape check producing `hot_mirror[obj].vals` (`Raw`) when
     /// `obj` is a heap object of `shape`, or `0` on mismatch. Synthesized by
     /// `hoist::try_shape_cse` for `>= 2` dominated `GetPropShape`/`SetPropShape`
@@ -1013,6 +1015,13 @@ pub(crate) enum Op {
     /// (`Vm::jit_route_dirty`): what stands for a read of a slot whose value
     /// is folded and may yet be written (`Inputs::folded_globals`).
     RouteGuard,
+    /// Fails once the class that declares a private name has been evaluated
+    /// again (`PrivLane::flag`): until then every closure that runs this code
+    /// means the same field by the name.
+    PrivOnce { flag: usize },
+    /// `#x in obj` for an object of one of these layouts, each with whether
+    /// it has the element (1 or 0); anything else fails.
+    PrivIn { obj: V, ways: Vec<(u32, u32)> },
     /// Non-directly-routable `LoadGlobal` via `jit_load_global_slow`; plain bail on decline.
     LoadGlobalSlow { idx: u32, ip: u32 },
     /// Non-directly-routable `LoadGlobalOrUndefined` via `jit_load_global_or_undef`; plain bail on decline.
@@ -1695,6 +1704,7 @@ impl Op {
             | Op::DvIntrinsic { .. }
             | Op::Random
             | Op::RouteGuard
+            | Op::PrivOnce { .. }
             | Op::MathGuard { recv: None, .. } => {}
             Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardNew { callee: None, .. } => {}
             Op::GuardNew { callee: Some(a), .. } => f(a),
@@ -1803,6 +1813,7 @@ impl Op {
             }
             | Op::StrictEqBits(_, a, _)
             | Op::IsAtomOrPrim(a)
+            | Op::PrivIn { obj: a, .. }
             | Op::IsIdentityVal(a)
             | Op::IsNullish { a, .. }
             | Op::MathGuard { recv: Some(a), .. }
@@ -1840,6 +1851,7 @@ impl Op {
             | Op::NotB(a)
             | Op::GetPropShape { obj: a, .. }
             | Op::ShapeVals { obj: a, .. }
+            | Op::ShapeValsAny { obj: a, .. }
             | Op::TryShapeVals { obj: a, .. }
             | Op::TryD3Target(a)
             | Op::HotVals(a)
@@ -2028,6 +2040,7 @@ impl Op {
             | Op::DvIntrinsic { .. }
             | Op::Random
             | Op::RouteGuard
+            | Op::PrivOnce { .. }
             | Op::MathGuard { recv: None, .. } => {}
             Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardNew { callee: None, .. } => {}
             Op::GuardNew { callee: Some(a), .. } => *a = f(*a),
@@ -2143,6 +2156,7 @@ impl Op {
             }
             | Op::StrictEqBits(_, a, _)
             | Op::IsAtomOrPrim(a)
+            | Op::PrivIn { obj: a, .. }
             | Op::IsIdentityVal(a)
             | Op::IsNullish { a, .. }
             | Op::MathGuard { recv: Some(a), .. }
@@ -2180,6 +2194,7 @@ impl Op {
             | Op::NotB(a)
             | Op::GetPropShape { obj: a, .. }
             | Op::ShapeVals { obj: a, .. }
+            | Op::ShapeValsAny { obj: a, .. }
             | Op::TryShapeVals { obj: a, .. }
             | Op::TryD3Target(a)
             | Op::HotVals(a)
@@ -2523,6 +2538,12 @@ pub(crate) const SPEC_ANY_BIT: u32 = 1 << 28;
 /// Bit set in `FrameState::why` on an element access compiled for the one kind
 /// of array it had met (`ta_kind_at`): the next body reads any kind there.
 pub(crate) const ELEM_KIND_BIT: u32 = 1 << 27;
+/// Bit set in `FrameState::why` on a private-name access compiled for the
+/// layouts it had met (`Fn::priv_site`): the interpreter's next step there
+/// adds the one it met now, or finds the site unfit for them (`Vm::priv_unfit`).
+pub(crate) const PRIV_LAYOUT_BIT: u32 = 1 << 26;
+/// In `Inputs::generic`: no private-name access is compiled for its layouts.
+pub(crate) const ALL_PRIV_LAYOUTS: u32 = u32::MAX - 4;
 /// In `Inputs::generic`: no element access is compiled for one kind.
 pub(crate) const ALL_ELEM_KINDS: u32 = u32::MAX - 3;
 
@@ -2532,12 +2553,18 @@ pub(crate) fn site_ip(why: u32) -> u32 {
     if why >> 31 != 0 {
         return why;
     }
-    why & !(GUARD_FID_BIT | SPEC_I32_BIT | SPEC_ANY_BIT | ELEM_KIND_BIT)
+    why & !(GUARD_FID_BIT | SPEC_I32_BIT | SPEC_ANY_BIT | ELEM_KIND_BIT | PRIV_LAYOUT_BIT)
 }
 
 /// Whether the site `why` only has one of those to give up.
 pub(crate) fn widens(why: u32) -> bool {
-    why == ENTRY_INT_SITE || why < GUARD_FID_BIT && why & (SPEC_I32_BIT | SPEC_ANY_BIT | ELEM_KIND_BIT) != 0
+    why == ENTRY_INT_SITE
+        || why < GUARD_FID_BIT && why & (SPEC_I32_BIT | SPEC_ANY_BIT | ELEM_KIND_BIT | PRIV_LAYOUT_BIT) != 0
+}
+
+/// Whether it is only a private-name access that met another layout.
+pub(crate) fn priv_layout_site(why: u32) -> bool {
+    why < SPEC_ANY_BIT && why & (ELEM_KIND_BIT | PRIV_LAYOUT_BIT) == PRIV_LAYOUT_BIT
 }
 
 /// Whether it is only an element access that met another kind of array.
@@ -2795,6 +2822,8 @@ struct Admit<'a> {
     news: Option<&'a super::OptCallee<'a>>,
     /// The static members it names, where it may write one.
     statics: Option<&'a FxHashMap<usize, super::super::StaticSite>>,
+    /// An inlined callee's private-name sites (`OptCallee::priv_lanes`).
+    priv_lanes: Option<&'a FxHashMap<usize, super::super::PrivLane>>,
 }
 
 fn collect_cell_regs(p: &FuncProto) -> Vec<u16> {
@@ -3123,7 +3152,9 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             callee,
             this_v,
         } if top => (vec![obj, callee, this_v], Some(dst)),
-        Instr::HasProp { dst, key, obj, brand } if top || !brand => (vec![key, obj], Some(dst)),
+        Instr::HasProp { dst, key, obj, brand } if top || !brand || priv_shaped(a.priv_lanes, ip) => {
+            (vec![key, obj], Some(dst))
+        }
         Instr::LenOf { dst, obj } => (vec![obj], Some(dst)),
         Instr::ForInKeys { dst, obj } if top => (vec![obj], Some(dst)),
         Instr::ForInLive { dst, obj, key } if top => (vec![obj, key], Some(dst)),
@@ -3298,7 +3329,7 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
                 && !a.poly.contains_key(&ip)
                 && !fused
                 && is_private(p, name)
-                && !(top && is_priv_hash(p, name))
+                && !(is_priv_hash(p, name) && (top || priv_shaped(a.priv_lanes, ip)))
             {
                 return None;
             }
@@ -3385,6 +3416,12 @@ fn is_private(p: &FuncProto, name: u32) -> bool {
     p.string_constants
         .get(name as usize)
         .is_none_or(|k| crate::vm::is_private_key(k))
+}
+
+/// Whether the private-name site at `ip` of an inlined callee has met only
+/// receivers that hold the field in their own maps (`PrivLane::shapes`).
+fn priv_shaped(lanes: Option<&FxHashMap<usize, super::super::PrivLane>>, ip: usize) -> bool {
+    lanes.and_then(|m| m.get(&ip)).is_some_and(|l| l.ways > 0)
 }
 
 fn is_priv_hash(p: &FuncProto, name: u32) -> bool {
@@ -3644,6 +3681,7 @@ fn inlinable_ops(
         plain_closures: Some(&callee.plain_closures),
         news: Some(callee),
         statics: Some(&callee.statics),
+        priv_lanes: Some(&callee.priv_lanes),
     };
     let n = c.code.len();
     if n == 0
@@ -3960,6 +3998,7 @@ fn ctor_body_ops(
         plain_closures: Some(&callee.plain_closures),
         news: Some(callee),
         statics: None,
+        priv_lanes: Some(&callee.priv_lanes),
     };
     let throws = throw_runs(&c.code);
     let text = |name: u32| c.string_constants.get(name as usize);
@@ -3972,9 +4011,18 @@ fn ctor_body_ops(
             continue;
         }
         let cost = match *i {
-            Instr::SetProp { obj: 0, name, val, .. } | Instr::DefineField { obj: 0, name, val } => {
-                (!is_private(c, name) && regs(&[val])).then_some(0)
+            Instr::SetProp { obj: 0, name, val, .. }
+            | Instr::DefineField { obj: 0, name, val }
+            | Instr::SetPrivate { obj: 0, name, val } => {
+                ((!is_private(c, name) || text(name).is_some_and(|k| kind.plan.priv_key(fid, k).is_some()))
+                    && regs(&[val]))
+                .then_some(0)
             }
+            Instr::GetProp { dst, obj: 0, name } if is_priv_hash(c, name) => (text(name)
+                .is_some_and(|k| kind.plan.priv_key(fid, k).is_some())
+                && dst != 0
+                && regs(&[dst]))
+            .then_some(0),
             Instr::ThisCheck { src: 0 } => Some(0),
             Instr::SuperCtorFetch { dst, .. } if kind.derived => regs(&[dst]).then_some(0),
             Instr::SuperCtor { arg_base, argc, .. } if kind.derived => {
@@ -4134,6 +4182,7 @@ fn setter_ops(
         plain_closures: None,
         news: None,
         statics: None,
+        priv_lanes: Some(&callee.priv_lanes),
     };
     let regs = |rs: &[u16]| rs.iter().all(|&r| r < c.reg_count);
     let mut ops = 0;
@@ -4291,7 +4340,7 @@ fn guard_pure_getter(insts: &mut [Inst]) -> Option<()> {
             },
             Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::GuardSuper { .. } | Op::CalleeUpvalGet { .. }
             | Op::IsProtoPoly { .. } | Op::LoadProtoSlot { .. }
-            | Op::ShapeVals { .. } | Op::LoadSlot { .. } | Op::Box(_) | Op::Phi(_)
+            | Op::ShapeVals { .. } | Op::ShapeValsAny { .. } | Op::LoadSlot { .. } | Op::Box(_) | Op::Phi(_)
             | Op::ConstTagged(_) | Op::ConstI32(_) | Op::ConstBool(_) | Op::ConstF64(_)
             | Op::StrictEqBits(..) | Op::StrictEqH(..) | Op::TaggedTruthy(_) | Op::NotB(_) => {}
             _ => return None,
@@ -4558,6 +4607,7 @@ fn counter_path(
         plain_closures: None,
         news: None,
         statics: None,
+        priv_lanes: Some(&callee.priv_lanes),
     };
     let mut leader = vec![false; c.code.len()];
     leader[0] = true;
@@ -4745,6 +4795,7 @@ fn partial_inline_cold(
         plain_closures: Some(&callee.plain_closures),
         news: None,
         statics: None,
+        priv_lanes: Some(&callee.priv_lanes),
     };
     // The blocks, as `inline_cfg` cuts them.
     let mut leader = vec![false; n];
@@ -5029,6 +5080,7 @@ fn callee_reads_this(callee: &super::OptCallee, math: Option<&MathIntrinsicGuard
         plain_closures: Some(&callee.plain_closures),
         news: None,
         statics: None,
+        priv_lanes: Some(&callee.priv_lanes),
     };
     c.code
         .iter()
@@ -5521,6 +5573,8 @@ struct Fn<'a> {
     super_parents: Option<(&'a FxHashMap<u32, (u32, u64)>, u32)>,
     /// `Inputs::poly` (none in a callee).
     poly: Option<&'a FxHashMap<usize, Vec<(u32, u32)>>>,
+    /// The private-name sites' lanes.
+    priv_lanes: Option<&'a FxHashMap<usize, super::super::PrivLane>>,
     /// Constant own-data primitive properties on `const_watched_objs`.
     const_props: Option<&'a FxHashMap<usize, (u32, u32, u64)>>,
     /// `super.name` reads found to be a plain method.
@@ -5602,6 +5656,14 @@ impl Fn<'_> {
     /// Whether the top level's op at `ip` deopted in an earlier body.
     fn generic(&self, ip: usize) -> bool {
         is_generic(self.generic, ip as u32)
+    }
+
+    /// The private-name site at `ip`, where its receivers hold the field in
+    /// their own maps. A guard of it that failed added a layout to it
+    /// (`PRIV_LAYOUT_BIT`).
+    fn priv_site(&self, ip: usize) -> Option<&super::super::PrivLane> {
+        let all = |g: &rustc_hash::FxHashSet<u32>| g.contains(&ALL_PRIV_LAYOUTS);
+        self.priv_lanes?.get(&ip).filter(|l| l.ways > 0 && (!self.is_top || !self.generic.is_some_and(all)))
     }
 
     /// The static member the op at `ip` names, while no guard of it failed.
@@ -5767,6 +5829,7 @@ pub(crate) fn admits(p: &FuncProto, const_strs: &FxHashMap<u32, u64>, math: Opti
         plain_closures: None,
         news: None,
         statics: None,
+        priv_lanes: None,
     };
     let nregs = p.reg_count as usize;
     p.code.iter().enumerate().all(|(ip, i)| {
@@ -5874,6 +5937,7 @@ fn build_with(
         plain_closures: None,
         news: None,
         statics: None,
+        priv_lanes: None,
     };
     let mut ud = Vec::with_capacity(n);
     // The ops of a loop's function this tier does not build: the loop leaves
@@ -7076,6 +7140,7 @@ fn build_with(
         shape_memo: Vec::new(),
         atom_memo: Vec::new(),
         const_obj_memo: Vec::new(),
+        priv_memo: Vec::new(),
         global_memo: Vec::new(),
         ta_count: 0,
         inlined_ta: FxHashMap::default(),
@@ -7257,6 +7322,7 @@ fn build_with(
         handlers: top_handlers,
         lazy_plan: Some(&lazy_plan),
         plan: inputs.prop_shape,
+        priv_lanes: inputs.heap.priv_lanes.map(|p| &p.lanes),
         strs: Some(inputs.const_strs),
         math,
         math_reads: top_reads.clone(),
@@ -7439,6 +7505,7 @@ fn build_with(
         b.shape_memo.clear();
         b.atom_memo.clear();
         b.const_obj_memo.clear();
+        b.priv_memo.clear();
         b.global_memo.clear();
         let has_pre = entry_preheader && original_k == 0;
         pending_top_preds.push((entry_id, bpreds[bb].clone(), has_pre));
@@ -7453,6 +7520,7 @@ fn build_with(
             b.shape_memo = exit_shapes[pred_exit].clone();
             b.atom_memo = exit_atoms[pred_exit].clone();
             b.const_obj_memo = exit_const_objs[pred_exit].clone();
+            b.priv_memo.clear();
             b.global_memo = exit_globals[pred_exit].clone();
         } else {
             let reps = in_rep[bb]
@@ -8095,6 +8163,15 @@ fn bigint_sites(
     out
 }
 
+/// The key of the instance `b.virts[k]` that `f` names `name`.
+fn virt_key<'a>(b: &Builder, k: usize, f: &Fn<'a>, name: u32) -> Option<&'a String> {
+    let key = f.p.string_constants.get(name as usize)?;
+    if is_private(f.p, name) {
+        return b.virts[k].plan.priv_key(f.func_id as u32, key);
+    }
+    Some(key)
+}
+
 /// [`translate`] of an op on an instance under construction (`Builder::virts`),
 /// or of one only a constructor holds. `None`: any other op. `Some(None)`: one
 /// that cannot be built, as there.
@@ -8121,10 +8198,9 @@ fn translate_virt(
                 b.write_later(Dest::of(site), v);
                 return next;
             };
-            if is_private(f.p, name) {
+            let Some(key) = virt_key(b, k, f, name) else {
                 return Some(None);
-            }
-            let key = &f.p.string_constants[name as usize];
+            };
             let v = defs[val as usize];
             let fields = &mut b.virts[k].fields;
             match fields.iter_mut().find(|(have, _)| have == key) {
@@ -8153,11 +8229,28 @@ fn translate_virt(
                 defs[dst as usize] = v;
                 return next;
             };
-            let key = &f.p.string_constants[name as usize];
+            let Some(key) = virt_key(b, k, f, name) else {
+                return Some(None);
+            };
             let Some(&(_, v)) = b.virts[k].fields.iter().find(|(have, _)| have == key) else {
                 return Some(None);
             };
             defs[dst as usize] = v;
+            next
+        }
+        // Only a field that is there can be assigned.
+        Instr::SetPrivate { obj, name, val } => {
+            let Some(k) = virt(b, defs[obj as usize]) else {
+                return Some(None);
+            };
+            let Some(key) = virt_key(b, k, f, name) else {
+                return Some(None);
+            };
+            let v = defs[val as usize];
+            let Some(field) = b.virts[k].fields.iter_mut().find(|(have, _)| have == key) else {
+                return Some(None);
+            };
+            field.1 = v;
             next
         }
         Instr::CallMethod { dst, obj, name, arg_base, argc } => {
@@ -8198,6 +8291,7 @@ fn translate_virt(
             let args: Vec<V> = (0..argc).map(|a| defs[(arg_base + a) as usize]).collect();
             let blame = f.i32_spec_for_inline(ip);
             let made = b.construct_level(k, level + 1, &args, s, blame, f.callees, f.inline_depth - 1).and_then(|()| {
+                b.mark_level(k, level);
                 let Some(fields) = plan.levels[level].fields else { return Some(()) };
                 b.construct_body(k, None, fields, this, &[], s, blame, f.callees, f.inline_depth - 1)
             });
@@ -8323,7 +8417,14 @@ fn translate(
         Instr::SetProp { obj, name, val, .. } if is_priv_hash(f.p, name) => {
             let o = b.tagged(defs[obj as usize]);
             let x = b.tagged(defs[val as usize]);
-            let s = fs.id(b, defs);
+            let s = fs.id_priv(b, defs, f);
+            if let Some((vals, slot)) = f.priv_site(ip).and_then(|l| b.priv_vals(l, o, s)) {
+                b.push_out(Op::StoreSlot { vals, obj: o, val: x, slot }, Rep::Void, None);
+                return Some(Flow::Next);
+            }
+            if !f.is_top {
+                return None;
+            }
             let packed = obj as u64 | (val as u64) << 16 | (name as u64) << 32 | 2u64 << 56;
             b.push_out(
                 Op::SetPriv {
@@ -8340,7 +8441,14 @@ fn translate(
         Instr::SetPrivate { obj, name, val } => {
             let o = b.tagged(defs[obj as usize]);
             let x = b.tagged(defs[val as usize]);
-            let s = fs.id(b, defs);
+            let s = fs.id_priv(b, defs, f);
+            if let Some((vals, slot)) = f.priv_site(ip).and_then(|l| b.priv_vals(l, o, s)) {
+                b.push_out(Op::StoreSlot { vals, obj: o, val: x, slot }, Rep::Void, None);
+                return Some(Flow::Next);
+            }
+            if !f.is_top {
+                return None;
+            }
             let packed = obj as u64 | (val as u64) << 16 | (name as u64) << 32 | 1u64 << 56;
             b.push_out(
                 Op::SetPriv {
@@ -9160,7 +9268,27 @@ fn translate(
         }
         Instr::GetProp { dst, obj, name } if is_priv_hash(f.p, name) => {
             let o = b.tagged(defs[obj as usize]);
-            let s = fs.id(b, defs);
+            let s = fs.id_priv(b, defs, f);
+            if let Some(l) = f.priv_site(ip) {
+                if l.method != 0 {
+                    // The layout has the brand, and with it the method.
+                    b.priv_vals(l, o, s)?;
+                    defs[dst as usize] = b.konst(Op::ConstTagged(l.method), Rep::Tagged);
+                    return Some(Flow::Next);
+                }
+                if let Some((vals, slot)) = b.priv_vals(l, o, s) {
+                    defs[dst as usize] = b.emit(Op::LoadSlot { vals, slot }, Rep::Tagged);
+                    return Some(Flow::Next);
+                }
+                b.priv_once(l, s);
+                let ways = l.shapes().to_vec();
+                let op = Op::GetPropPoly { obj: o, ways, slow: PropSlow::Deopt };
+                defs[dst as usize] = b.push_out(op, Rep::Tagged, Some(s));
+                return Some(Flow::Next);
+            }
+            if !f.is_top {
+                return None;
+            }
             defs[dst as usize] = b.push_out(
                 Op::GetPriv {
                     obj: o,
@@ -11097,7 +11225,17 @@ fn translate(
             obj,
             brand: true,
         } => {
-            let s = fs.id(b, defs);
+            let s = fs.id_priv(b, defs, f);
+            if let Some(l) = f.priv_site(ip) {
+                let o = b.tagged(defs[obj as usize]);
+                b.priv_once(l, s);
+                let ways = l.shapes().to_vec();
+                defs[dst as usize] = b.push_out(Op::PrivIn { obj: o, ways }, Rep::Bool, Some(s));
+                return Some(Flow::Next);
+            }
+            if !f.is_top {
+                return None;
+            }
             defs[dst as usize] = b.push_out(
                 Op::CallOut {
                     helper: helper(crate::vm::jit_private_in_ic as *const ()),
@@ -11543,6 +11681,12 @@ impl FsCtx<'_> {
         if is_top { self.id_why(b, defs, self.ip | ELEM_KIND_BIT) } else { self.id(b, defs) }
     }
 
+    /// The state of the private-name access at this op of `f`.
+    fn id_priv(&mut self, b: &mut Builder, defs: &[V], f: &Fn) -> u32 {
+        let layouts = f.is_top && f.priv_site(self.ip as usize).is_some();
+        if layouts { self.id_why(b, defs, self.ip | PRIV_LAYOUT_BIT) } else { self.id(b, defs) }
+    }
+
     fn id_why(&mut self, b: &mut Builder, defs: &[V], why: u32) -> u32 {
         let base_id = self.id(b, defs);
         let base_ip = b.states[base_id as usize].ip;
@@ -11594,6 +11738,9 @@ struct Builder<'a> {
     /// The current block's `GuardConstObj(obj, oidx, ver)` checks, cleared on
     /// `Op::may_reshape()`.
     const_obj_memo: Vec<(V, u32, u32)>,
+    /// The flags the current block's `PrivOnce` checks read, cleared likewise
+    /// and at each new block.
+    priv_memo: Vec<usize>,
     /// The current block's directly-routable `LoadGlobal(idx)` CSE cache,
     /// cleared on `Op::may_reshape()` and `Op::StoreGlobal(..)`.
     global_memo: Vec<(u32, V)>,
@@ -11770,6 +11917,59 @@ impl Builder<'_> {
         self.shape_memo.iter().any(|&(o, sh, _)| o == obj && sh == shape)
     }
 
+    /// Fails once the class behind the private site `l` is evaluated again:
+    /// one check per block while no other code runs.
+    fn priv_once(&mut self, l: &super::super::PrivLane, fs: u32) {
+        if !self.priv_memo.contains(&l.flag) {
+            self.push_out(Op::PrivOnce { flag: l.flag }, Rep::Void, Some(fs));
+            self.priv_memo.push(l.flag);
+        }
+    }
+
+    /// The values pointer of `obj` and the slot in it of the private field
+    /// the site `l` names, for a site of one layout or a receiver whose
+    /// layout is known here. `None` for the others.
+    fn priv_vals(&mut self, l: &super::super::PrivLane, obj: V, fs: u32) -> Option<(V, u32)> {
+        // A subclass's instances have the field where the class's own do.
+        if let [(_, slot), _, ..] = *l.shapes() {
+            let known = l.shapes().iter().any(|&(sh, _)| self.recv_shape == Some((obj, sh)));
+            if !known && l.shapes().iter().all(|&(_, at)| at == slot) {
+                self.priv_once(l, fs);
+                let mut set: Vec<u32> = l.shapes().iter().map(|&(sh, _)| sh).collect();
+                set.sort_unstable();
+                return Some((self.shape_vals_any(obj, set, fs), slot));
+            }
+        }
+        let known = l.shapes().iter().copied().find(|&(sh, _)| {
+            self.has_shape_memo(obj, sh) || self.recv_shape == Some((obj, sh))
+        });
+        let (shape, slot) = known.or(match *l.shapes() {
+            [one] => Some(one),
+            _ => None,
+        })?;
+        self.priv_once(l, fs);
+        Some((self.shape_vals(obj, shape, fs), slot))
+    }
+
+    /// `obj`'s values pointer behind a check that it has one of the layouts
+    /// in `set`, or the last such check that says as much.
+    fn shape_vals_any(&mut self, obj: V, set: Vec<u32>, fs: u32) -> V {
+        let says = |m: &(V, u32, V)| {
+            m.0 == obj
+                && match self.insts[m.2 as usize].op {
+                    Op::ShapeValsAny { set: ref known, .. } => known.iter().all(|sh| set.contains(sh)),
+                    _ => set.contains(&m.1),
+                }
+        };
+        if let Some(&(_, _, v)) = self.shape_memo.iter().find(|m| says(m)) {
+            return v;
+        }
+        let v = self.push_out(Op::ShapeValsAny { obj, set }, Rep::Raw, Some(fs));
+        // No layout has this number: only the lookup above finds the entry.
+        self.shape_memo.push((obj, crate::shape::DICT, v));
+        v
+    }
+
     /// `obj`'s values pointer behind its shape: one check per object and
     /// block while nothing reshapes it.
     fn shape_vals(&mut self, obj: V, shape: u32, fs: u32) -> V {
@@ -11937,6 +12137,7 @@ impl Builder<'_> {
         if op.may_reshape() {
             self.shape_memo.clear();
             self.const_obj_memo.clear();
+            self.priv_memo.clear();
             self.global_memo.clear();
         } else if matches!(op, Op::StoreGlobal(..)) {
             self.global_memo.clear();
@@ -12137,6 +12338,9 @@ impl Builder<'_> {
             // then this class's fields.
             self.construct_level(k, at + 1, args, s, blame, callees, depth)?;
         }
+        if !level.derived {
+            self.mark_level(k, at);
+        }
         let Some(body) = level.body else {
             return Some(());
         };
@@ -12144,6 +12348,15 @@ impl Builder<'_> {
         let args = if level.written { args } else { &[] };
         let ctor = level.written.then_some((k, at));
         self.construct_body(k, ctor, body, this, args, s, blame, callees, depth)
+    }
+
+    /// The mark a class with private methods puts on the instance
+    /// (`CtorLevel::mark`), at its place among the fields.
+    fn mark_level(&mut self, k: usize, at: usize) {
+        if let Some(key) = &self.virts[k].plan.levels[at].mark {
+            let v = self.konst(Op::ConstTagged(Value::UNDEFINED.bits()), Rep::Tagged);
+            self.virts[k].fields.push((key.clone(), v));
+        }
     }
 
     /// One body of the construction `self.virts[k]`.
@@ -12347,6 +12560,7 @@ impl Builder<'_> {
             self.shape_memo = entry_shapes.clone();
             self.atom_memo = entry_atoms.clone();
             self.const_obj_memo = entry_const_objs.clone();
+            self.priv_memo.clear();
             self.global_memo = entry_globals.clone();
             self.cur_preds = vec![check_blk];
             let rv = self.inline_call(
@@ -12375,6 +12589,7 @@ impl Builder<'_> {
             self.shape_memo = entry_shapes.clone();
             self.atom_memo = entry_atoms.clone();
             self.const_obj_memo = entry_const_objs.clone();
+            self.priv_memo.clear();
             self.global_memo = entry_globals.clone();
             self.cur_preds = vec![check_blk];
         }
@@ -12387,6 +12602,7 @@ impl Builder<'_> {
             self.shape_memo.clear();
             self.atom_memo.clear();
             self.const_obj_memo.clear();
+            self.priv_memo.clear();
             self.global_memo.clear();
         }
         let mut fallback_op = fallback_op;
@@ -12414,6 +12630,7 @@ impl Builder<'_> {
         self.shape_memo.clear();
         self.atom_memo.clear();
         self.const_obj_memo.clear();
+        self.priv_memo.clear();
         self.global_memo.clear();
         self.cur_preds = arm_exits.iter().map(|&(eb, _)| eb).collect();
         let phi_inputs = arm_exits.iter().map(|&(_, v)| v).collect();
@@ -12507,6 +12724,7 @@ impl Builder<'_> {
         self.shape_memo = memos.0.clone();
         self.atom_memo = memos.1.clone();
         self.const_obj_memo = memos.2.clone();
+        self.priv_memo.clear();
         self.global_memo = memos.3.clone();
         self.cur_preds = preds;
     }
@@ -12560,6 +12778,7 @@ impl Builder<'_> {
         self.shape_memo = entry_shapes.clone();
         self.atom_memo = entry_atoms.clone();
         self.const_obj_memo = entry_const_objs.clone();
+        self.priv_memo.clear();
         self.global_memo = entry_globals.clone();
         self.cur_preds = vec![check_blk];
         let cv = self.konst(Op::ConstTagged(value), Rep::Tagged);
@@ -12597,6 +12816,7 @@ impl Builder<'_> {
         self.shape_memo = entry_shapes;
         self.atom_memo = entry_atoms;
         self.const_obj_memo = entry_const_objs;
+        self.priv_memo.clear();
         self.global_memo = entry_globals;
         self.cur_preds = vec![check_blk];
         if !cold_exits.is_empty() {
@@ -12605,6 +12825,7 @@ impl Builder<'_> {
             self.shape_memo.clear();
             self.atom_memo.clear();
             self.const_obj_memo.clear();
+            self.priv_memo.clear();
             self.global_memo.clear();
         }
         let fb_v = self.push_out(fallback_op, Rep::Tagged, Some(call_fs));
@@ -12624,6 +12845,7 @@ impl Builder<'_> {
         self.shape_memo.clear();
         self.atom_memo.clear();
         self.const_obj_memo.clear();
+        self.priv_memo.clear();
         self.global_memo.clear();
         self.cur_preds = vec![arm_exit, fb_blk];
         Some(self.push_out(Op::Phi(vec![rv_t, fb_v]), Rep::Tagged, None))
@@ -12676,6 +12898,7 @@ impl Builder<'_> {
         self.shape_memo = entry_shapes.clone();
         self.atom_memo = entry_atoms.clone();
         self.const_obj_memo = entry_const_objs.clone();
+        self.priv_memo.clear();
         self.global_memo = entry_globals.clone();
         self.cur_preds = vec![check_blk];
         let cv = self.konst(Op::ConstTagged(lane.value), Rep::Tagged);
@@ -12723,6 +12946,7 @@ impl Builder<'_> {
         self.shape_memo = entry_shapes;
         self.atom_memo = entry_atoms;
         self.const_obj_memo = entry_const_objs;
+        self.priv_memo.clear();
         self.global_memo = entry_globals;
         self.cur_preds = vec![check_blk];
         if !cold_exits.is_empty() {
@@ -12731,6 +12955,7 @@ impl Builder<'_> {
             self.shape_memo.clear();
             self.atom_memo.clear();
             self.const_obj_memo.clear();
+            self.priv_memo.clear();
             self.global_memo.clear();
         }
         let fb_v = self.push_out(fallback_op, Rep::Tagged, Some(call_fs));
@@ -12749,6 +12974,7 @@ impl Builder<'_> {
         self.shape_memo.clear();
         self.atom_memo.clear();
         self.const_obj_memo.clear();
+        self.priv_memo.clear();
         self.global_memo.clear();
         self.cur_preds = vec![arm_exit, fb_blk];
         Some(self.push_out(Op::Phi(vec![rv_t, fb_v]), Rep::Tagged, None))
@@ -12793,6 +13019,7 @@ impl Builder<'_> {
         self.shape_memo = entry_shapes.clone();
         self.atom_memo = entry_atoms.clone();
         self.const_obj_memo = entry_const_objs.clone();
+        self.priv_memo.clear();
         self.global_memo = entry_globals.clone();
         self.cur_preds = vec![check_blk];
         let rv_t = if lane.load_slot_addr != 0 {
@@ -12824,6 +13051,7 @@ impl Builder<'_> {
         self.shape_memo = entry_shapes;
         self.atom_memo = entry_atoms;
         self.const_obj_memo = entry_const_objs;
+        self.priv_memo.clear();
         self.global_memo = entry_globals;
         self.cur_preds = vec![check_blk];
         let fb_v = self.push_out(fallback_op, Rep::Tagged, Some(call_fs));
@@ -12842,6 +13070,7 @@ impl Builder<'_> {
         self.shape_memo.clear();
         self.atom_memo.clear();
         self.const_obj_memo.clear();
+        self.priv_memo.clear();
         self.global_memo.clear();
         self.cur_preds = vec![arm_exit, fb_blk];
         Some(self.push_out(Op::Phi(vec![rv_t, fb_v]), Rep::Tagged, None))
@@ -12888,6 +13117,7 @@ impl Builder<'_> {
             handlers: false,
             lazy_plan: None,
             plan: &callee_info.prop_shape,
+            priv_lanes: Some(&callee_info.priv_lanes),
             strs: Some(&callee_info.const_strs),
             math: math.as_ref(),
             math_reads: math_reads_known(&c.code, math.as_ref()),
@@ -13070,6 +13300,7 @@ impl Builder<'_> {
             handlers: false,
             lazy_plan: None,
             plan: &callee_info.prop_shape,
+            priv_lanes: Some(&callee_info.priv_lanes),
             strs: Some(&callee_info.const_strs),
             math: math.as_ref(),
             math_reads: math_reads_known(&c.code, math.as_ref()),
@@ -13181,6 +13412,7 @@ impl Builder<'_> {
                 self.shape_memo.clear();
                 self.atom_memo.clear();
                 self.const_obj_memo.clear();
+                self.priv_memo.clear();
                 self.global_memo.clear();
                 let preds_cb = &c_preds[cb];
                 self.cur_preds = preds_cb.iter().map(|&p| c_exit_ir[p]).collect();
@@ -13190,6 +13422,7 @@ impl Builder<'_> {
                     self.shape_memo = c_exit_shapes[p].clone();
                     self.atom_memo = c_exit_atoms[p].clone();
                     self.const_obj_memo = c_exit_const_objs[p].clone();
+                    self.priv_memo.clear();
                     self.global_memo = c_exit_globals[p].clone();
                 } else {
                     c_defs = vec![undef; nregs];
@@ -13398,6 +13631,7 @@ impl Builder<'_> {
         self.shape_memo.clear();
         self.atom_memo.clear();
         self.const_obj_memo.clear();
+        self.priv_memo.clear();
         self.global_memo.clear();
         self.cur_preds = returns.iter().map(|&(pb, _)| pb).collect();
         if returns.is_empty() {

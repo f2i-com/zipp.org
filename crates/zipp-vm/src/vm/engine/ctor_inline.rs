@@ -40,6 +40,8 @@ pub(crate) type CtorInlineMemo = (u32, u32, Option<&'static CtorInline>);
 struct Found {
     names: Vec<String>,
     methods: Vec<(String, CtorBody)>,
+    /// `CtorInline::privs`.
+    privs: Vec<(u32, String, String)>,
 }
 
 impl<'p> Vm<'p> {
@@ -82,21 +84,19 @@ impl<'p> Vm<'p> {
                 return Err(NotFlat::Never);
             }
             let body = CtorBody { fid, bits };
-            levels.push(CtorLevel { body: Some(body), written: true, derived: false, fields: None });
+            levels.push(CtorLevel { body: Some(body), written: true, derived: false, fields: None, mark: None });
         } else {
             let mut cur = class;
             loop {
                 let HeapObj::Class(c) = self.heap.get(cur) else {
                     return Err(NotFlat::Never);
                 };
-                // As `flat_level`: a decorated class, one with private
-                // members, `extends null` or a constructor whose
-                // [[Prototype]] was set is constructed by the general path,
-                // and a class with no constructor of its own has its fields
-                // for a body.
+                // As `flat_level`: a decorated class, `extends null` or a
+                // constructor whose [[Prototype]] was set is constructed by
+                // the general path, and a class with no constructor of its
+                // own has its fields for a body.
                 if c.dec.is_some()
                     || c.extends_null
-                    || c.has_private_names
                     || (c.parent.is_some() && self.proto_of.has(cur))
                     || levels.len() == LEVELS_MAX
                 {
@@ -111,7 +111,8 @@ impl<'p> Vm<'p> {
                 chain.push((cur, self.heap.version_of(cur)));
                 let body = if has_body { Some(self.ctor_body(cur, false)?) } else { None };
                 let fields = if has_fields { Some(self.ctor_body(cur, true)?) } else { None };
-                levels.push(CtorLevel { body, written, derived, fields });
+                let mark = self.priv_mark_key(cur).ok_or(NotFlat::Never)?.map(|k| k.to_string());
+                levels.push(CtorLevel { body, written, derived, fields, mark });
                 match parent {
                     Some(p) => cur = p,
                     None => break,
@@ -134,7 +135,7 @@ impl<'p> Vm<'p> {
         if let Some(p) = lane.proto {
             self.proto_of.note_fresh(p);
         }
-        Ok(CtorInline { lane, levels, methods: found.methods })
+        Ok(CtorInline { lane, levels, methods: found.methods, privs: found.privs })
     }
 
     /// The constructor of the class at `class`, or its field initializers.
@@ -146,7 +147,7 @@ impl<'p> Vm<'p> {
 
     /// The names levels `at` and up store, in order.
     fn ctor_level_names(
-        &self,
+        &mut self,
         class: u32,
         levels: &[CtorLevel],
         at: usize,
@@ -157,25 +158,37 @@ impl<'p> Vm<'p> {
         };
         if !level.derived {
             self.ctor_level_names(class, levels, at + 1, found)?;
+            found.names.extend(level.mark.clone());
         }
         if let Some(body) = level.body {
-            self.ctor_body_names(class, levels, at, body.fid, found, &mut Vec::new())?;
+            self.ctor_body_names(class, levels, at, body, found, &mut Vec::new())?;
         }
         Ok(())
     }
 
-    /// The names the function `fid` stores on `this`: a level's body, or a
+    /// The key of the private field `body` names `name`, noted for the
+    /// builder.
+    fn ctor_field_key(&mut self, body: CtorBody, name: &str, found: &mut Found) -> Result<String, NotFlat> {
+        let key = self.priv_field_key(Value::from_bits(body.bits).heap_index(), name).ok_or(NotFlat::Never)?;
+        if !found.privs.iter().any(|(f, n, _)| *f == body.fid && n == name) {
+            found.privs.push((body.fid, name.to_string(), key.to_string()));
+        }
+        Ok(key.to_string())
+    }
+
+    /// The names the function `body` stores on `this`: a level's body, or a
     /// method one calls on `this` (`callers`: the methods around it).
     fn ctor_body_names(
-        &self,
+        &mut self,
         class: u32,
         levels: &[CtorLevel],
         at: usize,
-        fid: u32,
+        body: CtorBody,
         found: &mut Found,
         callers: &mut Vec<u32>,
     ) -> Result<(), NotFlat> {
-        let p = self.func(fid as usize);
+        let fid = body.fid;
+        let p: &'p crate::bytecode::FuncProto = self.func(fid as usize);
         if matches!(p.code.first(), Some(Instr::LazyCompile)) {
             return Err(NotFlat::Later);
         }
@@ -196,17 +209,31 @@ impl<'p> Vm<'p> {
             match *ins {
                 Instr::SetProp { obj: 0, name, .. } | Instr::DefineField { obj: 0, name, .. } => {
                     let key = &p.string_constants[name as usize];
-                    if crate::vm::is_private_key(key) || !super::ctor_store::store_key_ok(key) {
+                    let key = if crate::vm::is_private_key(key) {
+                        self.ctor_field_key(body, key, found)?
+                    } else if !super::ctor_store::store_key_ok(key) || crate::heap::is_priv_key(key) {
                         return Err(NotFlat::Never);
+                    } else {
+                        key.clone()
+                    };
+                    if !found.names.contains(&key) {
+                        found.names.push(key);
                     }
-                    if !found.names.contains(key) {
-                        found.names.push(key.clone());
+                }
+                // Only a field that is there can be assigned or read.
+                Instr::SetPrivate { obj: 0, name, .. } | Instr::GetProp { obj: 0, name, .. }
+                    if crate::vm::is_private_key(&p.string_constants[name as usize]) =>
+                {
+                    let key = self.ctor_field_key(body, &p.string_constants[name as usize], found)?;
+                    if !found.names.contains(&key) {
+                        return Err(NotFlat::Never);
                     }
                 }
                 Instr::SuperCtor { .. } if levels[at].derived && callers.len() == 1 => {
                     self.ctor_level_names(class, levels, at + 1, found)?;
+                    found.names.extend(levels[at].mark.clone());
                     if let Some(fields) = levels[at].fields {
-                        self.ctor_body_names(class, levels, at, fields.fid, found, &mut Vec::new())?;
+                        self.ctor_body_names(class, levels, at, fields, found, &mut Vec::new())?;
                     }
                 }
                 Instr::CallMethod { obj: 0, name, .. } => {
@@ -219,10 +246,11 @@ impl<'p> Vm<'p> {
                         _ => return Err(NotFlat::Never),
                     };
                     let (mfid, _) = self.ic_plain_fn(method).ok_or(NotFlat::Never)?;
+                    let body = CtorBody { fid: mfid, bits: method.bits() };
                     if !found.methods.iter().any(|(k, _)| k == key) {
-                        found.methods.push((key.clone(), CtorBody { fid: mfid, bits: method.bits() }));
+                        found.methods.push((key.clone(), body));
                     }
-                    self.ctor_body_names(class, levels, at, mfid, found, callers)?;
+                    self.ctor_body_names(class, levels, at, body, found, callers)?;
                 }
                 _ => {}
             }

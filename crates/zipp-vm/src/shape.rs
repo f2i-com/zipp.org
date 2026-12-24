@@ -440,9 +440,9 @@ pub fn len(shape: u32) -> u32 {
 /// The slot `key` occupies in `shape`, or `None` if the shape does not carry it.
 ///
 /// Walks the transition chain, so this is O(property count) — fine for an inline
-/// cache FILL, which is the only caller. The hit path never comes here: it
-/// compares the cached shape id and reuses the slot it recorded.
-#[cfg(test)]
+/// cache FILL or a compile, the only callers. The hit path never comes here:
+/// it compares the cached shape id and reuses the slot it recorded.
+#[cfg(any(test, all(jit_native, not(feature = "safe-sandbox"))))]
 pub fn slot_of(shape: u32, key: &str) -> Option<u32> {
     if shape == DICT {
         return None;

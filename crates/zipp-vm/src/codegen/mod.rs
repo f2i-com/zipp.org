@@ -700,6 +700,21 @@ pub(crate) struct PrivLane {
     pub(crate) id: u32,
     pub(crate) pos: u32,
     pub(crate) flag: usize,
+    /// How many of `shapes` are set. Any means the site's receivers hold the
+    /// field in their own maps (`values::brand_in_map`): each a receiver's
+    /// shape and the field's slot in it. The shape stands for `(brand, id)`,
+    /// which name the field in it; `pos` is then unused.
+    pub(crate) ways: u8,
+    pub(crate) shapes: [(u32, u32); 8],
+    /// For a read of an instance method (`this.#m`): the method, which every
+    /// object of these shapes gives; 0 for a field.
+    pub(crate) method: u64,
+}
+
+impl PrivLane {
+    pub(crate) fn shapes(&self) -> &[(u32, u32)] {
+        &self.shapes[..self.ways as usize]
+    }
 }
 
 /// The private-field lanes of one function, by ip, with the layout they read
@@ -707,6 +722,13 @@ pub(crate) struct PrivLane {
 pub(crate) struct PrivLanePlan {
     pub(crate) layout: PrivLayout,
     pub(crate) lanes: FxHashMap<usize, PrivLane>,
+}
+
+impl PrivLanePlan {
+    /// The lane of the site at `ip`, if it names a field.
+    pub(crate) fn field(&self, ip: usize) -> Option<&PrivLane> {
+        self.lanes.get(&ip).filter(|l| l.method == 0)
+    }
 }
 
 /// Where compiled code finds a heap slot's private list
@@ -1639,6 +1661,18 @@ pub(crate) struct CtorInline {
     pub(crate) levels: Vec<CtorLevel>,
     /// The methods the bodies call on `this`, by name.
     pub(crate) methods: Vec<(String, CtorBody)>,
+    /// The private fields of `this` the bodies name: the function, its name
+    /// for the field and the field's key in the instance (`Vm::priv_field_key`).
+    pub(crate) privs: Vec<(u32, String, String)>,
+}
+
+#[cfg(jit_native)]
+impl CtorInline {
+    /// The instance's key for the private field the function `fid` calls
+    /// `name`.
+    pub(crate) fn priv_key(&self, fid: u32, name: &str) -> Option<&String> {
+        self.privs.iter().find(|(f, n, _)| *f == fid && n == name).map(|p| &p.2)
+    }
 }
 
 /// One class of a [`CtorInline`]'s chain (or its plain function).
@@ -1654,6 +1688,9 @@ pub(crate) struct CtorLevel {
     pub(crate) derived: bool,
     /// A derived constructor's fields, for after its `super(...)`.
     pub(crate) fields: Option<CtorBody>,
+    /// The key that marks the instance with this class's brand, before the
+    /// class's fields (`Vm::priv_mark_key`).
+    pub(crate) mark: Option<String>,
 }
 
 /// A function of a [`CtorInline`] and its value.

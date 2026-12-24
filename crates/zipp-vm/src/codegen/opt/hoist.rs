@@ -2216,7 +2216,9 @@ fn is_guard_licm_op(
         | Op::StaticVals { .. }
         | Op::GuardClass { .. }
         | Op::ShapeVals { .. }
+        | Op::ShapeValsAny { .. }
         | Op::ClassConst { .. }
+        | Op::PrivOnce { .. }
         | Op::Length { pure_deopt: true, .. } => !loop_reshapes,
         Op::GuardCharCodeStr(_) | Op::GuardSuper { .. } | Op::DvIntrinsic { .. } => !loop_reshapes && !loop_stores_slot,
         Op::DvBase(_) | Op::DvLen { .. } | Op::TaBase { .. } | Op::TaLen { .. } | Op::ArrBase(_) | Op::ArrLen { .. } => {
@@ -2411,6 +2413,7 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
                                                 f.insts[iv as usize].op,
                                                 Op::GuardClass { obj: o, .. }
                                                     | Op::ShapeVals { obj: o, .. }
+                                                    | Op::ShapeValsAny { obj: o, .. }
                                                     if o == obj
                                             )
                                     })
@@ -2719,6 +2722,7 @@ struct GvnEnv {
     // Reshape-sensitive expressions.
     shapes: FxHashMap<(V, u32), V>,
     try_shapes: FxHashMap<(V, u32), V>,
+    shape_sets: Vec<(V, V)>,
     /// Shapes proven by a dominating `ShapeVals` (`Some(vals_v)`) or class guard
     /// (`None` until lazily materialized as `Op::HotVals(obj)`).
     proven_shapes: FxHashMap<(V, u32), Option<V>>,
@@ -2727,6 +2731,7 @@ struct GvnEnv {
     classes: FxHashSet<(V, u32, u32, u32, u32)>,
     proto_polys: FxHashSet<(V, u16)>,
     class_consts: FxHashMap<(u64, u32), V>,
+    priv_once: FxHashSet<usize>,
     math_guards: FxHashSet<(Option<V>, u32, u8)>,
     /// `GuardSuper` lanes passed since the last store of a slot or reshape.
     supers: Vec<u16>,
@@ -2789,12 +2794,14 @@ impl GvnEnv {
     fn clear_reshape(&mut self) {
         self.shapes.clear();
         self.try_shapes.clear();
+        self.shape_sets.clear();
         self.proven_shapes.clear();
         self.const_objs.clear();
         self.statics.clear();
         self.classes.clear();
         self.proto_polys.clear();
         self.class_consts.clear();
+        self.priv_once.clear();
         self.math_guards.clear();
         self.supers.clear();
         self.lengths.clear();
@@ -3078,6 +3085,8 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
     let reuse_captures = use_class_edges && capture_read_reuse_enabled();
     let proven_poly = use_class_edges && proven_poly_slot_enabled();
     let priv_gvn = super::opt_priv_gvn_enabled();
+    // (Not those of fields the receivers' own maps hold: other operations
+    // reach the same slots.)
     let priv_lane_at = |f: &Func, ip: u32| -> Option<crate::codegen::PrivLane> {
         if !priv_gvn {
             return None;
@@ -3085,6 +3094,7 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
         f.heap
             .and_then(|h| h.priv_lanes)
             .and_then(|p| p.lanes.get(&(ip as usize)).copied())
+            .filter(|l| l.ways == 0)
     };
     let mut blk_reshapes = vec![false; nb];
     let mut blk_stores_global = vec![false; nb];
@@ -3272,6 +3282,21 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                             rewrites.push((v, Op::HotVals(obj)));
                             any_changed = true;
                         }
+                        None
+                    }
+                }
+                Op::ShapeValsAny { obj, ref set } => {
+                    let obj = resolve(&subst, obj);
+                    let says = |&&(o, p): &&(V, V)| {
+                        o == obj
+                            && matches!(f.insts[p as usize].op,
+                                Op::ShapeValsAny { set: ref known, .. } if known.iter().all(|sh| set.contains(sh)))
+                    };
+                    let one = set.iter().find_map(|&sh| env.shapes.get(&(obj, sh)).copied());
+                    if let Some(prev) = one.or_else(|| env.shape_sets.iter().find(says).map(|s| s.1)) {
+                        Some(Some(prev))
+                    } else {
+                        env.shape_sets.push((obj, v));
                         None
                     }
                 }
@@ -3469,6 +3494,7 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                         None
                     }
                 }
+                Op::PrivOnce { flag } => (!env.priv_once.insert(flag)).then_some(None),
                 Op::ClassConst { bits, epoch } => {
                     if let Some(&prev) = env.class_consts.get(&(bits, epoch)) {
                         Some(Some(prev))
@@ -7979,10 +8005,12 @@ fn hoist_commit_tail_guards(f: &mut Func) {
                     });
                 }
                 Op::ShapeVals { .. }
+                | Op::ShapeValsAny { .. }
                 | Op::TryShapeVals { .. }
                 | Op::HotVals(_)
                 | Op::GuardClass { .. }
                 | Op::GuardConstObj { .. }
+                | Op::PrivOnce { .. }
                 | Op::StaticVals { .. }
                 | Op::GuardBits { .. }
                 | Op::GuardFid { .. }
@@ -8137,11 +8165,13 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::GuardFid { .. }
             | Op::GuardClass { .. }
             | Op::GuardConstObj { .. }
+            | Op::PrivOnce { .. }
             | Op::StaticVals { .. }
             | Op::GuardSuper { .. }
             | Op::GuardBits { .. }
             | Op::MathGuard { .. }
             | Op::ShapeVals { .. }
+            | Op::ShapeValsAny { .. }
             | Op::LoadSlot { .. }
             | Op::GetPropShape {
                 slow: PropSlow::Deopt,

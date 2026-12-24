@@ -8349,7 +8349,7 @@ pub(crate) fn compile_proto_mem(
                 if let Some((lane, layout)) = heap
                     .priv_lanes
                     .filter(|_| meter.is_none())
-                    .and_then(|p| p.lanes.get(&ip).map(|l| (l, &p.layout)))
+                    .and_then(|p| p.field(ip).map(|l| (l, &p.layout)))
                 {
                     let slow = ops.new_dynamic_label();
                     emit_priv_lane(&mut ops, lane, layout, obj, Some(dst), None, slow, lane_done);
@@ -8372,8 +8372,19 @@ pub(crate) fn compile_proto_mem(
                 ic_site += 1;
             }
             Instr::SetProp { obj, name, val, .. } if !py && tierc_private_name(proto, name) => {
-                // A private field initializer's add: op 2.
+                // A private field initializer's add, or an update's write of
+                // a field already there: op 2.
                 let packed_fip = ((func_id as u64) << 32) | ip as u64;
+                let lane_done = ops.new_dynamic_label();
+                if let Some((lane, layout)) = heap
+                    .priv_lanes
+                    .filter(|_| meter.is_none())
+                    .and_then(|p| p.field(ip).map(|l| (l, &p.layout)))
+                {
+                    let slow = ops.new_dynamic_label();
+                    emit_priv_lane(&mut ops, lane, layout, obj, None, Some(val), slow, lane_done);
+                    dynasm!(ops ; => slow);
+                }
                 emit_region_call_ic(
                     &mut ops,
                     ip,
@@ -8387,6 +8398,7 @@ pub(crate) fn compile_proto_mem(
                     refetch,
                     None,
                 );
+                dynasm!(ops ; => lane_done);
                 ic_site += 1;
             }
             Instr::SetPrivate { obj, name, val } if !py => {
@@ -8397,7 +8409,7 @@ pub(crate) fn compile_proto_mem(
                 if let Some((lane, layout)) = heap
                     .priv_lanes
                     .filter(|_| meter.is_none())
-                    .and_then(|p| p.lanes.get(&ip).map(|l| (l, &p.layout)))
+                    .and_then(|p| p.field(ip).map(|l| (l, &p.layout)))
                 {
                     let slow = ops.new_dynamic_label();
                     emit_priv_lane(&mut ops, lane, layout, obj, None, Some(val), slow, lane_done);

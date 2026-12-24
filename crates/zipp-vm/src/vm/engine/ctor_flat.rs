@@ -53,6 +53,10 @@ enum Known {
 const LEVELS_MAX: usize = 16;
 const REGS_MAX: usize = 160;
 
+/// The register of `undefined`, what a brand's mark holds, until the count of
+/// the others is known.
+const UNDEF: u16 = REGS_MAX as u16;
+
 struct Flat {
     /// The class being constructed: `new.target`.
     class: u32,
@@ -63,6 +67,8 @@ struct Flat {
     /// The parameters of the first constructor with any, whose registers are
     /// the call's arguments.
     params: Option<u16>,
+    /// The private fields stored so far, by their keys' places in `names`.
+    fields: Vec<u32>,
     known: rustc_hash::FxHashMap<u16, Known>,
     hops: Vec<(u32, u32)>,
 }
@@ -118,11 +124,25 @@ impl<'p> Vm<'p> {
             consts: Vec::new(),
             regs: 1,
             params: None,
+            fields: Vec::new(),
             known: rustc_hash::FxHashMap::default(),
             hops: Vec::new(),
         };
         self.flat_level(&mut flat, class, FlatArgs::Call)?;
         flat.code.push(Instr::ReturnUndefined);
+        let mut marked = false;
+        for ins in &mut flat.code {
+            if let Instr::DefineField { val, .. } = ins {
+                if *val == UNDEF {
+                    *val = flat.regs;
+                    marked = true;
+                }
+            }
+        }
+        if marked {
+            flat.code.insert(0, Instr::LoadUndefined { dst: flat.regs });
+            flat.regs += 1;
+        }
         let ctor = match self.heap.get(class) {
             HeapObj::Class(c) => c.ctor,
             _ => None,
@@ -150,12 +170,10 @@ impl<'p> Vm<'p> {
         let HeapObj::Class(c) = self.heap.get(cur) else {
             return Err(NotFlat::Never);
         };
-        // A class with a decorator, with private members (each instance is
-        // branded as it is made) or `extends null`, or whose constructor's
+        // A class with a decorator, or `extends null`, or whose constructor's
         // [[Prototype]] was set, is constructed by the general path.
         if c.dec.is_some()
             || c.extends_null
-            || c.has_private_names
             || (c.parent.is_some() && self.proto_of.has(cur))
             || flat.hops.len() == LEVELS_MAX
         {
@@ -163,36 +181,56 @@ impl<'p> Vm<'p> {
         }
         let (ctor, explicit, thunk, parent) = (c.ctor, c.has_explicit_ctor, c.field_thunk, c.parent);
         flat.hops.push((cur, self.heap.version_of(cur)));
+        if self.priv_mark_key(cur).is_none() {
+            return Err(NotFlat::Never);
+        }
         match parent {
             // A base class's fields are at the head of its constructor.
             None if thunk.is_some() => Err(NotFlat::Never),
             None => match ctor {
-                Some(fid) => self.flat_body(flat, fid, args, None),
-                None => Ok(()),
+                Some(fid) => {
+                    self.flat_mark(flat, cur);
+                    self.flat_body(flat, cur, fid, args, None)
+                }
+                None => {
+                    self.flat_mark(flat, cur);
+                    Ok(())
+                }
             },
             Some(p) if explicit => {
                 let fid = ctor.ok_or(NotFlat::Never)?;
-                self.flat_body(flat, fid, args, Some((p, thunk)))
+                self.flat_body(flat, cur, fid, args, Some((p, thunk)))
             }
             // No constructor written: the parent's with the same arguments,
             // then this class's fields.
             Some(_) if thunk.is_some() => Err(NotFlat::Never),
             Some(p) => {
                 self.flat_level(flat, p, args)?;
+                self.flat_mark(flat, cur);
                 match ctor {
-                    Some(fid) => self.flat_body(flat, fid, FlatArgs::Regs(&[]), None),
+                    Some(fid) => self.flat_body(flat, cur, fid, FlatArgs::Regs(&[]), None),
                     None => Ok(()),
                 }
             }
         }
     }
 
-    /// The code of function `fid`, in registers of its own: a constructor or
-    /// a class's field initializers. `derived` is a derived constructor's
-    /// parent class and its own field initializers.
+    /// The mark each instance of the class at `cur` gets as it is made, for
+    /// its private methods (`Vm::brand_instance`).
+    fn flat_mark(&mut self, flat: &mut Flat, cur: u32) {
+        if let Some(Some(key)) = self.priv_mark_key(cur) {
+            let name = flat.name(&key);
+            flat.code.push(Instr::DefineField { obj: 0, name, val: UNDEF });
+        }
+    }
+
+    /// The code of function `fid` of the class at `cur`, in registers of its
+    /// own: a constructor or a class's field initializers. `derived` is a
+    /// derived constructor's parent class and its own field initializers.
     fn flat_body(
         &mut self,
         flat: &mut Flat,
+        cur: u32,
         fid: u32,
         args: FlatArgs,
         derived: Option<(u32, Option<u32>)>,
@@ -277,8 +315,9 @@ impl<'p> Vm<'p> {
                     }
                     let regs: Vec<u16> = (0..argc).map(|i| rg(arg_base + i)).collect();
                     self.flat_level(flat, parent, FlatArgs::Regs(&regs))?;
+                    self.flat_mark(flat, cur);
                     if let Some(thunk) = thunk {
-                        self.flat_body(flat, thunk, FlatArgs::Regs(&[]), None)?;
+                        self.flat_body(flat, cur, thunk, FlatArgs::Regs(&[]), None)?;
                     }
                     made = true;
                 }
@@ -331,16 +370,28 @@ impl<'p> Vm<'p> {
                 }
                 Instr::SetProp { obj: 0, name, val, strict } if made => {
                     let val = flat.value(rg(val))?;
-                    let name = self.flat_name(flat, fid, name)?;
+                    let name = self.flat_name(flat, cur, fid, name)?;
+                    if crate::heap::is_priv_key(&flat.names[name as usize]) && !flat.fields.contains(&name) {
+                        flat.fields.push(name);
+                    }
                     flat.code.push(Instr::SetProp { obj: 0, name, val, strict });
+                }
+                // Only a field that is there can be assigned.
+                Instr::SetPrivate { obj: 0, name, val } if made => {
+                    let val = flat.value(rg(val))?;
+                    let name = self.flat_name(flat, cur, fid, name)?;
+                    if !flat.fields.contains(&name) {
+                        return Err(NotFlat::Never);
+                    }
+                    flat.code.push(Instr::SetProp { obj: 0, name, val, strict: true });
                 }
                 Instr::DefineField { obj: 0, name, val } if made => {
                     let val = flat.value(rg(val))?;
-                    let name = self.flat_name(flat, fid, name)?;
+                    let name = self.flat_name(flat, cur, fid, name)?;
                     flat.code.push(Instr::DefineField { obj: 0, name, val });
                 }
                 Instr::GetProp { dst, obj: 0, name } if made => {
-                    let name = self.flat_name(flat, fid, name)?;
+                    let name = self.flat_name(flat, cur, fid, name)?;
                     flat.known.remove(&rg(dst));
                     flat.code.push(Instr::GetProp { dst: rg(dst), obj: 0, name });
                 }
@@ -373,8 +424,17 @@ impl<'p> Vm<'p> {
         Err(NotFlat::Never)
     }
 
-    fn flat_name(&self, flat: &mut Flat, fid: u32, name: u32) -> Result<u32, NotFlat> {
-        let key = self.func(fid as usize).string_constants.get(name as usize).ok_or(NotFlat::Never)?;
+    /// The place in the flat body's names of one of `fid`, a function of the
+    /// class at `cur`: a private field's is its key in the instance's map.
+    fn flat_name(&mut self, flat: &mut Flat, cur: u32, fid: u32, name: u32) -> Result<u32, NotFlat> {
+        let key: &'p str = self.func(fid as usize).string_constants.get(name as usize).ok_or(NotFlat::Never)?;
+        if crate::vm::is_private_key(key) {
+            let key = self.priv_field_key(cur, key).ok_or(NotFlat::Never)?;
+            return Ok(flat.name(&key));
+        }
+        if crate::heap::is_priv_key(key) {
+            return Err(NotFlat::Never);
+        }
         Ok(flat.name(key))
     }
 }

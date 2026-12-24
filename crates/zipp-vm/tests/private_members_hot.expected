@@ -1,0 +1,52 @@
+basic [1,2,59] [5,60,6] 3 8
+reflect [["y"],["y"],1,2,"{\"y\":2}",[["y",2]],["y"],["y"],2,[2]]
+forin ["y"]
+rest 1 true
+names true false false true true true
+public #x pub [1,2,7] ["y","#x"]
+eq 2
+copy false TypeError TypeError false TypeError
+copy false TypeError TypeError false TypeError
+copy false TypeError TypeError false TypeError
+copy false TypeError TypeError false TypeError
+copy false TypeError TypeError false TypeError
+copy false TypeError TypeError false TypeError
+orig true true 1
+non-objects ["TypeErrorTypeError","TypeErrorTypeError","TypeErrorTypeError","TypeErrorTypeError","TypeErrorTypeError"]
+write forms [[2,"TypeError",0,"TypeError"],[3,"TypeError",0,"TypeError"],[2,"TypeError",0,"TypeError"],[0,"TypeError",0,"TypeError"],[1,"TypeError",0,"TypeError"],[1,"TypeError",0,"TypeError"],[3,"TypeError",0,"TypeError"],[4,"TypeError",0,"TypeError"],[5,"TypeError",0,"TypeError"],[[6],"TypeError",0,"TypeError"],[8,"TypeError",0,"TypeError"],["z","TypeError",0,"TypeError"],[1,"TypeError",0,"TypeError"],[1,"TypeError",0,"TypeError"]]
+frozen [[[9,2,3],[9,4,10],true,true],2]
+sealed [8,2,4] true false TypeError
+only private true 2 false
+dict [[6,null,3],true,39]
+twice [1,2,"TypeError","TypeError",true,false,false,true,"TypeError","TypeError",2,3,"TypeError","TypeError","TypeError"]
+mid-loop 35000 5000
+levels [295,[59,2],[59,2,3],4]
+override [5,["a"],1,2,1,1,"TypeError","TypeError",false,true]
+override frozen TypeError TypeError
+override method 7 TypeError TypeError
+proxy 1 true
+built-ins [2,2,2,2,4,[]]
+order ["a","bfalse","ctrue","ctor2"]
+early TypeError
+closed TypeError
+static [183,1830,183,"TypeError","TypeError",183] ["length","name","prototype","bump","g","f","r"]
+scopes [3,4,7,[4,5],[null,3],[3,3]]
+gc 16687223
+compound [199990000,"20000",19999]
+protocols {"v":{"k":1}} p1 3 6
+made in line [19384363000,["b,d{\"b\":2,\"d\":3}","b,d,e,f{\"b\":2,\"d\":3,\"e\":5,\"f\":3}","b,d,e,f{\"b\":2,\"d\":3,\"e\":5,\"f\":2999}","{}","{}","{}","q,w{\"q\":3,\"w\":3}","{}",true,false,true,false,null]]
+kept 0s0,500s500,1000s1000,1500s1500,2000s2000,2500s2500,3000s3000,3500s3500,0s0,500s500,1000s1000,1500s1500,2000s2000,2500s2500,3000s3000,3500s3500
+two of one class [4501500,4501500,4501500,true,false,false,true,"TypeError",2,3]
+returned objects [[1,2],"TypeError",true,0]
+subclasses 1 [-1557695376,[1275]] [665072024,[1912]]
+subclasses 2 [-1510504312,[252,252]] [581895596,[378,378]]
+subclasses 3 [399074344,[378,378,378]] [236462028,[567,567,567]]
+subclasses 12 [1826550084,[50,112,252,252,50,112,112,252,50,112,112,252]] [13167876,[50,168,378,378,50,168,168,378,50,168,168,378]]
+subclasses 5 [663802668,[252,252,252,252,252]] [1580652880,[378,378,378,378,378]]
+wrong receivers 800 3200
+dictionaries 186816 [50,567,567,1275]
+initialized twice ["TypeError",[40,2,3]]
+initialized in part ["RangeError","TypeError","1,TypeError"]
+in over many 2772
+late branch 568498
+kinds of method [[0,1,2],["function","#g",true,0],true,"function",2,true]

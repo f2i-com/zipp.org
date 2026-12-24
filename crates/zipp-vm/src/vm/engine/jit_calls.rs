@@ -2508,6 +2508,12 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         if !self.is_object_value(o) {
             return SELF_CALL_DEOPT;
         }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if let HeapObj::Object(m) = self.heap.get(o.heap_index()) {
+            if let Some(has) = self.ic_private_shape_slot(func_id, ip, m.shape()) {
+                return Value::bool(has != 0).bits();
+            }
+        }
         let Some(ctx) = self.jit_running_callee(func_id, base) else {
             return SELF_CALL_DEOPT;
         };
@@ -2527,6 +2533,8 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         } else {
             self.private_receiver_ok(o, brand, kind, owner)
         };
+        #[cfg(not(feature = "safe-sandbox"))]
+        self.ic_private_in_fill(func_id, ip, brand, pid, o, present);
         Value::bool(present).bits()
     }
 
@@ -2544,9 +2552,6 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         packed_args: u64,
     ) -> Option<u64> {
         let op = ((packed_args >> 56) & 3) as u8;
-        if op == 2 {
-            return None;
-        }
         let func_id = (packed_fip >> 32) as u32;
         let ip = packed_fip as u32 as usize;
         let regs_base = self.regs.as_ptr() as *const u64;
@@ -2556,14 +2561,41 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         if !o.is_heap() {
             return None;
         }
-        let ctx = self.jit_running_callee(func_id, base)?;
         let idx = o.heap_index();
+        // A field in the receiver's own map: its layout is the whole check
+        // (`Vm::ic_private_shape_fill`).
+        if let HeapObj::Object(m) = self.heap.get(idx) {
+            let shape = m.shape();
+            if shape != crate::shape::DICT {
+                if let Some(slot) = self.ic_private_shape_slot(func_id, ip, shape) {
+                    if op == 0 {
+                        return Some(m.val_at(slot as usize).bits());
+                    }
+                    let nv = self.get(base, ((packed_args >> 16) & 0xFFFF) as u16);
+                    if nv.is_heap() {
+                        self.heap.write_barrier_val(idx, nv);
+                    }
+                    if let HeapObj::Object(m) = self.heap.get_mut(idx) {
+                        m.set_val_at(slot as usize, nv);
+                    }
+                    return Some(nv.bits());
+                }
+            }
+        }
+        if op == 2 {
+            return None;
+        }
+        let ctx = self.jit_running_callee(func_id, base)?;
         let Some((brand, id, pos)) = self.ic_private_way0(func_id, ip, ctx) else {
             // A read of a private method (`this.#m` ahead of its call): the
             // method the site's way 0 remembers, under the same guards as the
             // interpreter's hit.
             if op == 0 && private_cross_enabled() {
-                return self.ic_private_method_way0(func_id, ip, ctx, idx).map(|m| m.bits());
+                let m = self.ic_private_method_way0(func_id, ip, ctx, idx)?;
+                if let Some(brand) = self.ic_private_method_brand(func_id, ip) {
+                    self.ic_private_method_shape(func_id, ip, brand, idx);
+                }
+                return Some(m.bits());
             }
             return None;
         };
@@ -2572,11 +2604,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             return Some(v.bits());
         }
         let nv = self.get(base, ((packed_args >> 16) & 0xFFFF) as u16);
-        // No holder barrier: the collector roots private field values; a
-        // minor takes the young ones from this record (`record_young_value`),
-        // as the interpreter's way-0 write (`ic.rs`) leaves them.
-        self.private_fields_mut(idx)?.get_mut(at)?.2 = nv;
-        self.heap.record_young_value(nv);
+        self.private_field_write(idx, brand, at, nv);
         Some(nv.bits())
     }
 
