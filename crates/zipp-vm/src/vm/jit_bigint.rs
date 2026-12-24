@@ -120,7 +120,7 @@ pub(crate) extern "efiapi" fn jit_big_to_f64(vm: *mut core::ffi::c_void, a_bits:
 pub(crate) extern "efiapi" fn jit_big_low64(vm: *mut core::ffi::c_void, a_bits: u64) -> u64 {
     // SAFETY: the running body holds no borrow of the VM.
     let vm = unsafe { &*(vm as *const Vm) };
-    vm.bigint_val(Value::from_bits(a_bits)).map_or(crate::codegen::SELF_CALL_DEOPT, |n| n.to_u64_wrap())
+    vm.bigint_ref(Value::from_bits(a_bits)).map_or(crate::codegen::SELF_CALL_DEOPT, |n| n.low64())
 }
 
 /// `jit_to_num_slow` for `Number(a)`: a BigInt has a Number there.

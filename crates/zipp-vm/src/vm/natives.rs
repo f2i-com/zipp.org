@@ -2471,6 +2471,10 @@ impl<'p> Vm<'p> {
                 // (unlike the lenient BigInt() ctor coercion `to_bigint` allows).
                 // (The exact u64: a 32-bit `usize` saturates 2^32 to 2^32-1.)
                 let bits = self.to_index_u64(a0)?;
+                #[cfg(not(feature = "meter-only"))]
+                if let Some(v) = self.bigint_as_n_quick(bits, a1, id == BIGINT_AS_INTN) {
+                    return Ok(v);
+                }
                 if a1.is_number() {
                     return Err(Thrown::from_static(
                         "TypeError: cannot convert a Number to a BigInt",

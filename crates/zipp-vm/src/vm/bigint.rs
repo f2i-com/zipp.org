@@ -201,6 +201,18 @@ impl BigRef<'_> {
         }
     }
 
+    /// The value modulo 2^64.
+    #[cfg(jit_native)]
+    pub(crate) fn low64(self) -> u64 {
+        match self {
+            BigRef::Small(n) => n as u64,
+            BigRef::Big(b) => {
+                let low = b.iter_u64_digits().next().unwrap_or(0);
+                if b.sign() == Sign::Minus { low.wrapping_neg() } else { low }
+            }
+        }
+    }
+
     fn cmp(self, other: BigRef<'_>) -> Ordering {
         match (self, other) {
             (BigRef::Small(a), BigRef::Small(b)) => a.cmp(&b),
@@ -392,6 +404,29 @@ impl<'p> Vm<'p> {
             }
         }
         None
+    }
+
+    /// `BigInt.asUintN(bits, v)` / `asIntN` of a BigInt primitive for a width
+    /// up to 126, from its two low words where they live: the general way
+    /// copies the value and divides it by 2^bits. `None`: not such a call.
+    #[cfg(not(feature = "meter-only"))]
+    pub(crate) fn bigint_as_n_quick(&mut self, bits: u64, v: Value, signed: bool) -> Option<Value> {
+        if !(1..=126).contains(&bits) {
+            return None;
+        }
+        let (low, size) = match self.bigint_ref(v)? {
+            BigRef::Small(n) => (n as u128, 0),
+            BigRef::Big(b) => {
+                let mut words = b.iter_u64_digits();
+                let low = words.next().unwrap_or(0) as u128 | (words.next().unwrap_or(0) as u128) << 64;
+                (if b.sign() == Sign::Minus { low.wrapping_neg() } else { low }, b.bits())
+            }
+        };
+        // A budget this empties stops the script at its next instruction.
+        let _ = self.charge_bigint_op(BigOp::Add, size, 0);
+        let above = 128 - bits as u32;
+        let r = if signed { ((low << above) as i128) >> above } else { (low << above >> above) as i128 };
+        Some(self.make_bigint(r))
     }
 
     /// `va <op> vb` for two BigInt primitives at least one of which is
