@@ -3281,6 +3281,8 @@ heavy!(
             ) || (matches!(vm.heap.get(it.heap_index()), HeapObj::Generator(_))
                 && !vm.gen_method_pristine(it.heap_index(), "next")));
         if needs_next {
+            #[cfg(jit_native)]
+            vm.note_iter_protocol(vm.lite.loops.func, cx.ip(), it);
             let r = vm.get_prop(it, "next");
             finish(cx, r)
         } else {

@@ -1203,6 +1203,12 @@ env_off_switch! {
     fn opt_iter_generic_on() = "ZIPP_NO_OPT_ITER_GENERIC"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_OPT_ITER_SITE=1`: Tier O finds by deopting which `for-of`
+    /// sites go over iterators of the program's own (`Jit::note_iter_site`).
+    fn opt_iter_site_enabled() = "ZIPP_NO_OPT_ITER_SITE"
+}
+
 #[inline]
 pub(crate) fn opt_iter_generic_enabled() -> bool {
     opt_iter_generic_on()
@@ -1939,6 +1945,32 @@ impl super::Jit {
             && self.meter.is_none()
             && !self.opt_blacklist.contains(&func_id)
             && only_fns().is_none_or(|only| only.contains(&func_id))
+    }
+
+    /// The `IterPrime` at `ip` of `func_id` read the `next` of an iterator:
+    /// what its loop goes over is not an array, a string or another iterable
+    /// the engine steps by itself. A site that does so now and again gets the
+    /// protocol in Tier O from the first body on, with the `GetIterator`
+    /// before it, as `note_opt_deopt` has it done after a body's worth of
+    /// deopts, each of which takes a whole loop nest out of compiled code.
+    pub(crate) fn note_iter_site(&mut self, func_id: u32, ip: usize) {
+        const OFTEN: u8 = 4;
+        let key = u64::from(func_id) << 32 | ip as u64;
+        let seen = &mut self.iter_sites[ip & 15];
+        if seen.0 != key {
+            *seen = (key, 0);
+        }
+        if seen.1 > OFTEN {
+            return;
+        }
+        seen.1 += 1;
+        if seen.1 == OFTEN && opt_iter_site_enabled() {
+            let generic = &mut self.opt_feedback.entry(func_id).or_default().generic;
+            generic.insert(ip as u32);
+            if ip > 0 {
+                generic.insert(ip as u32 - 1);
+            }
+        }
     }
 
     /// A Tier O body of `func_id` deopted, blaming site `why`

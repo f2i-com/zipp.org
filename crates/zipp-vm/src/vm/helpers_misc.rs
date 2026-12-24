@@ -4059,13 +4059,13 @@ pub(crate) extern "efiapi" fn jit_private_in_ic(
 pub(crate) extern "efiapi" fn jit_iter_op_ic(
     vm: *mut core::ffi::c_void,
     caller_base_ptr: *const u64,
-    _packed_fip: u64,
+    packed_fip: u64,
     packed_args: u64,
     _argc: u32,
 ) -> u64 {
     catch_effectful_jit_u64(|| unsafe {
         let vm = &mut *(vm as *mut Vm);
-        vm.jit_region_iter_op_impl(caller_base_ptr, packed_args)
+        vm.jit_region_iter_op_impl(caller_base_ptr, packed_fip, packed_args)
     })
 }
 

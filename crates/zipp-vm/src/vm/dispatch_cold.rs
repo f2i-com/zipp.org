@@ -4510,6 +4510,8 @@ impl<'p> Vm<'p> {
                     ) || (matches!(self.heap.get(it.heap_index()), HeapObj::Generator(_))
                         && !self.gen_method_pristine(it.heap_index(), "next")))
                 {
+                    #[cfg(jit_native)]
+                    self.note_iter_protocol(func_id, ip, it);
                     self.get_prop(it, "next")?
                 } else {
                     Value::UNDEFINED

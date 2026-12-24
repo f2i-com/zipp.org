@@ -1983,6 +1983,17 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         }
     }
 
+    /// The `IterPrime` at `ip` of `func_id` is about to read the `next` of
+    /// `it` (`Jit::note_iter_site`). The iterator `matchAll` makes is one the
+    /// quick form of that op takes as it is.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn note_iter_protocol(&mut self, func_id: u32, ip: usize, it: Value) {
+        if self.jit_enabled && !self.regexp_string_iters.contains_key(&it.heap_index()) {
+            self.jit.note_iter_site(func_id, ip);
+        }
+    }
+
     /// The implementation behind [`jit_iter_op_ic`]: the interpreter's arms
     /// for `GetIterator`, `IterPrime`, `IterClose`, `IterCloseQuiet` and
     /// `IterCloseFinally`.
@@ -1990,6 +2001,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
     pub(crate) fn jit_region_iter_op_impl(
         &mut self,
         caller_base_ptr: *const u64,
+        packed_fip: u64,
         packed_args: u64,
     ) -> u64 {
         use crate::codegen::SELF_CALL_DEOPT;
@@ -2028,6 +2040,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                     ) || (matches!(self.heap.get(v.heap_index()), HeapObj::Generator(_))
                         && !self.gen_method_pristine(v.heap_index(), "next")));
                 if read {
+                    self.note_iter_protocol((packed_fip >> 32) as u32, packed_fip as u32 as usize, v);
                     self.get_prop(v, "next")
                 } else {
                     Ok(Value::UNDEFINED)

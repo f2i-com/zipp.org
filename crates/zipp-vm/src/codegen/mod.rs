@@ -5548,6 +5548,9 @@ pub struct Jit {
     /// Tier O (`opt`): each function's deopt feedback, and the functions
     /// whose bodies were evicted too often (they take Tier C from then on).
     opt_feedback: FxHashMap<u32, opt::OptFeedback>,
+    /// How often a `for-of` met an iterable that only the protocol steps, by
+    /// `func_id << 32 | ip` of its `IterPrime` (`Jit::note_iter_site`).
+    iter_sites: [(u64, u8); 16],
     opt_blacklist: rustc_hash::FxHashSet<u32>,
     /// Functions whose compiled body baked direct global accesses from an
     /// inlined callee (`method_plan` or Tier O), so `jit_globals_still_routable`
