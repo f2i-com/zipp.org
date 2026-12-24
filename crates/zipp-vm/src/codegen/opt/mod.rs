@@ -1434,7 +1434,14 @@ pub(crate) struct OptFeedback {
     kind_rounds: u32,
     /// Those that only met other layouts of objects with private names.
     priv_rounds: u32,
+    /// Those evicted at once for a loop they left (`Jit::opt_deopt_costly`),
+    /// which `rounds` leaves out: each learned a site.
+    early: u32,
 }
+
+/// Bodies a function may have evicted for loops they left, before it takes
+/// `DEOPT_LIMIT` deopts again.
+const MAX_EARLY: u32 = 8;
 
 /// Bodies a function may have evicted (each recompiled with what the last
 /// one learned) before it takes Tier C for good.
@@ -1978,16 +1985,17 @@ impl super::Jit {
     /// (parked, never freed under itself) and the function compiles again,
     /// building every site that deopted without its speculation; after
     /// `MAX_ROUNDS` bodies it takes Tier C. Under the stress switch every
-    /// guard deopts in turn, and nothing is evicted.
-    pub(crate) fn note_opt_deopt(&mut self, func_id: u32, why: u32, body_gen: u32) {
+    /// guard deopts in turn, and nothing is evicted. Whether it was the
+    /// function's body, and not a loop's.
+    pub(crate) fn note_opt_deopt(&mut self, func_id: u32, why: u32, body_gen: u32) -> bool {
         let every = stress_every();
         if every != 0 {
             STRESS_COUNTDOWN.store(every, std::sync::atomic::Ordering::Relaxed);
-            return;
+            return false;
         }
         if !self.opt_body_current(func_id, body_gen) {
             self.note_osr_deopt(why, body_gen);
-            return;
+            return false;
         }
         let fb = self.opt_feedback.entry(func_id).or_default();
         fb.deopts += 1;
@@ -2001,7 +2009,7 @@ impl super::Jit {
             DEOPT_LIMIT
         };
         if fb.deopts < limit {
-            return;
+            return true;
         }
         let deopt_count = fb.deopts;
         fb.deopts = 0;
@@ -2036,6 +2044,32 @@ impl super::Jit {
             s.sort_unstable();
             eprintln!("[jit] Tier O fn{func_id} EVICTED ({deopt_count} deopts, round {round}, sites {s:?})");
         }
+        self.evict_opt(func_id);
+        true
+    }
+
+    /// The interpreter has run a loop of `func_id` for long after the
+    /// function's body deopted, and may do so once a call until the body has
+    /// deopted often enough: it is made again now, with what it learned.
+    pub(crate) fn opt_deopt_costly(&mut self, func_id: u32) {
+        if !self.opt_gen.contains_key(&func_id) {
+            return;
+        }
+        let Some(fb) = self.opt_feedback.get_mut(&func_id) else {
+            return;
+        };
+        if fb.sites.is_empty() || fb.early >= MAX_EARLY {
+            return;
+        }
+        fb.early += 1;
+        fb.deopts = 0;
+        let sites = std::mem::take(&mut fb.sites);
+        if crate::jitlog_enabled() {
+            let mut s: Vec<u32> = sites.iter().copied().collect();
+            s.sort_unstable();
+            eprintln!("[jit] Tier O fn{func_id} EVICTED (long loop interpreted, sites {s:?})");
+        }
+        fb.generic.extend(sites);
         self.evict_opt(func_id);
     }
 

@@ -33,6 +33,19 @@ env_off_switch! {
     fn osr_around_enabled() = "ZIPP_NO_OPT_OSR_AROUND"
 }
 
+env_off_switch! {
+    /// A loop whose function's body deopted stays in the interpreter for the
+    /// rest of the call (`Vm::osr_after_deopt`).
+    fn osr_after_deopt_enabled() = "ZIPP_NO_OPT_OSR_AFTER_DEOPT"
+}
+
+/// Back-edges of a loop in the interpreter, over all calls since its
+/// function's body deopted, after which it gets a body of its own; of a loop
+/// around others; and how many loops of a function are watched.
+const DEOPT_EDGES: u32 = 1_000;
+const DEOPT_EDGES_OUTER: u32 = 100;
+const DEOPT_LOOPS: usize = 8;
+
 impl Vm<'_> {
     fn osr_poll(&mut self, func_id: u32, start: u32, at: u32) -> bool {
         self.jit.opt_poll();
@@ -149,6 +162,59 @@ impl Vm<'_> {
             OsrState::Pending | OsrState::Ready => {}
         }
         self.osr_direct_run(func_id, head, base)
+    }
+
+    /// The body of `func_id` deopted at `at`, a position in its code or none:
+    /// the interpreter runs the loops that end after it, to their ends. Those
+    /// that do for long are offered to `osr_after_deopt`.
+    pub(crate) fn arm_deopt_loops(&mut self, func_id: u32, at: usize) {
+        if !osr_after_deopt_enabled() {
+            return;
+        }
+        let code = &self.func(func_id as usize).code;
+        let at = if at < code.len() { at } else { 0 };
+        let mut loops: Vec<(u32, u32)> = Vec::new();
+        for (ip, i) in code.iter().enumerate().skip(at) {
+            let Instr::Jump { target } = *i else {
+                continue;
+            };
+            if target as usize >= ip {
+                continue;
+            }
+            match loops.iter_mut().find(|l| l.0 == target) {
+                Some(l) => l.1 = ip as u32,
+                None => loops.push((target, ip as u32)),
+            }
+        }
+        loops.truncate(DEOPT_LOOPS);
+        for &(head, end) in &loops {
+            let around = loops.iter().any(|&(h, e)| (h, e) != (head, end) && head <= h && e <= end);
+            let edges = if around { DEOPT_EDGES_OUTER } else { DEOPT_EDGES };
+            self.jit.arm_deopt_loop(func_id, head, edges);
+        }
+    }
+
+    /// The loop `head..=end` of the top frame's `func_id` came round that
+    /// often in the interpreter after the function's body deopted: the body is
+    /// made again with what it learned, for the next call, and the loop gets
+    /// one of its own for this. As `osr_direct_loop`.
+    pub(crate) fn osr_after_deopt(&mut self, func_id: u32, head: u32, end: usize, base: usize) -> Option<Option<usize>> {
+        self.jit.opt_poll();
+        self.jit.opt_deopt_costly(func_id);
+        if matches!(self.jit.osr_state(func_id, head), OsrState::Idle | OsrState::Wanted) {
+            let p = self.func(func_id as usize);
+            if self.jit.opt_may_compile(func_id) && crate::codegen::opt_loop_ok(p, func_id, head as usize, end) {
+                self.jit.osr_mark_direct(func_id, head);
+                self.osr_plan(func_id, head, base);
+            } else {
+                self.jit.osr_off(func_id, head);
+            }
+        }
+        let ran = self.osr_direct_run(func_id, head, base);
+        if ran.is_none() {
+            self.jit.drop_deopt_loop(func_id, head);
+        }
+        ran
     }
 
     /// Run the loop's body, or wait for it: asked again at the next back-edge

@@ -2130,7 +2130,9 @@ pub(crate) unsafe extern "efiapi" fn jit_opt_deopt(
             None => eprintln!("[jit] Tier O fn{func_id} deopts at its entry"),
         }
     }
-    vm.jit.note_opt_deopt(func_id, ip, body_gen);
+    if vm.jit.note_opt_deopt(func_id, ip, body_gen) {
+        vm.arm_deopt_loops(func_id, crate::codegen::site_ip(ip) as usize);
+    }
 }
 
 /// Win64 helper a Tier C body's prologue calls on the entry that ends its

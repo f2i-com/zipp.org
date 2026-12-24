@@ -4850,8 +4850,9 @@ impl<'p> Vm<'p> {
         ip: usize,
         base: usize,
     ) -> Option<usize> {
+        let after_deopt = self.jit.is_deopt_loop(func_id, t as u32);
         // The function's own body is on its way.
-        if self.jit.body_coming(func_id) {
+        if !after_deopt && self.jit.body_coming(func_id) {
             self.jit.region_defer(func_id, t as u32);
             return None;
         }
@@ -4866,6 +4867,11 @@ impl<'p> Vm<'p> {
             }
             e
         };
+        if after_deopt {
+            if let Some(resume) = self.osr_after_deopt(func_id, t as u32, region_end, base) {
+                return resume;
+            }
+        }
         if let Some(resume) = self
             .osr_bigint_loop(func_id, t as u32, region_end, base)
             .or_else(|| self.osr_direct_loop(func_id, t as u32, region_end, base))

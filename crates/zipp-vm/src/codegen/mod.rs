@@ -5454,6 +5454,9 @@ pub struct Jit {
     /// Deferrals spent per loop / per function waiting for a global slot to
     /// become directly routable — see [`Jit::region_defer_globals`].
     region_global_defers: FxHashMap<(u32, u32), u8>,
+    /// Loops offered again after a deopt (`arm_deopt_loop`), with the
+    /// `region_dead` byte each had.
+    deopt_loops: FxHashMap<(u32, u32), u8>,
     fn_global_defers: FxHashMap<u32, u8>,
     region_counts: FxHashMap<(u32, u32), u32>,
     /// Direct-mapped 2048-slot writeback cache over `region_counts` for hot
@@ -6146,6 +6149,9 @@ impl Jit {
         self.fn_has_region.clear();
         self.region_counts.clear();
         self.region_hot.clear();
+        for (func_id, entry_ip) in self.deopt_loops.keys().copied().collect::<Vec<_>>() {
+            self.drop_deopt_loop(func_id, entry_ip);
+        }
         // `region_dead` is deliberately KEPT: it mirrors `region_blacklist`
         // membership only (never compiled-ness), and the blacklist survives
         // this reset too. `fn_state` below cannot stay for the same reason in
@@ -8287,7 +8293,8 @@ impl Jit {
             let idx = Self::region_hot_idx(func_id, entry_ip);
             let slot = &mut self.region_hot[idx];
             if slot.0 == k {
-                slot.1 += 1;
+                // `arm_deopt_loop` starts below zero.
+                slot.1 = slot.1.wrapping_add(1);
                 return slot.1 == self.loop_threshold();
             }
         }
@@ -8336,9 +8343,9 @@ impl Jit {
                     .insert(((prev.0 >> 32) as u32, prev.0 as u32), prev.1);
             }
             let c = if prev.0 == k {
-                prev.1 + 1
+                prev.1.wrapping_add(1)
             } else {
-                self.region_counts.remove(&key).unwrap_or(0) + 1
+                self.region_counts.remove(&key).unwrap_or(0).wrapping_add(1)
             };
             self.region_hot[idx] = (k, c);
             return c == threshold;
@@ -8386,6 +8393,56 @@ impl Jit {
         }
         if let Some(c) = self.region_counts.get_mut(&(func_id, entry_ip)) {
             *c -= 1;
+        }
+    }
+
+    /// The function's body was left with the loop headed at `entry_ip` in it
+    /// or ahead: the interpreter runs that now. A loop whose one offer
+    /// (`record_region`) is spent gets another after `edges` back-edges, which
+    /// `Vm::osr_after_deopt` takes.
+    pub(crate) fn arm_deopt_loop(&mut self, func_id: u32, entry_ip: u32, edges: u32) {
+        let key = (func_id, entry_ip);
+        if !self.dense_backedge
+            || self.regions.contains_key(&key)
+            || matches!(self.osr_state(func_id, entry_ip), OsrState::Pending | OsrState::Ready | OsrState::Off)
+        {
+            return;
+        }
+        if self.region_hot.is_empty() {
+            self.region_hot = vec![(u64::MAX, 0); 2048];
+        }
+        let k = ((func_id as u64) << 32) | entry_ip as u64;
+        let idx = Self::region_hot_idx(func_id, entry_ip);
+        let threshold = self.loop_threshold();
+        let (have, count) = self.region_hot[idx];
+        let count = if have == k { count } else { self.region_counts.get(&key).copied().unwrap_or(0) };
+        let dead = self
+            .region_dead
+            .get_mut(func_id as usize)
+            .and_then(|v| v.get_mut(entry_ip as usize))
+            .map_or(0, std::mem::take);
+        if dead == 0 && count.wrapping_sub(threshold) > u32::MAX / 2 {
+            return;
+        }
+        self.deopt_loops.entry(key).or_insert(dead);
+        if have != k && have != u64::MAX {
+            self.region_counts.insert(((have >> 32) as u32, have as u32), self.region_hot[idx].1);
+        }
+        self.region_hot[idx] = (k, threshold.wrapping_sub(edges));
+    }
+
+    /// Whether the loop was offered again by `arm_deopt_loop`.
+    pub(crate) fn is_deopt_loop(&self, func_id: u32, entry_ip: u32) -> bool {
+        self.deopt_loops.contains_key(&(func_id, entry_ip))
+    }
+
+    /// Tier O does not take that loop: it is again what it was.
+    pub(crate) fn drop_deopt_loop(&mut self, func_id: u32, entry_ip: u32) {
+        let Some(dead) = self.deopt_loops.remove(&(func_id, entry_ip)) else {
+            return;
+        };
+        if let Some(b) = self.region_dead.get_mut(func_id as usize).and_then(|v| v.get_mut(entry_ip as usize)) {
+            *b = dead;
         }
     }
 
