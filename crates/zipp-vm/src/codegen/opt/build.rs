@@ -12656,6 +12656,21 @@ impl Builder<'_> {
         self.memo.iter().find(|&&(a, b, _)| a == v && b == r).map(|&(_, _, c)| c)
     }
 
+    /// `v` as an `r`, for the op of `fs`. What a string was converted to for
+    /// `x * 2` serves other arithmetic, but not `x + 1` or `x === 1`: those
+    /// are after the Number `v` is, not one it converts to.
+    fn memo_number(&self, v: V, r: Rep, fs: &FsCtx) -> Option<V> {
+        let converted = |mut c: V| loop {
+            c = match self.insts[c as usize].op {
+                Op::F64ToI32(x) | Op::TaggedToF64(x) | Op::TaggedToI32(x) => x,
+                Op::ToNum { src, .. } => return src == v,
+                _ => return false,
+            };
+        };
+        let found = |&&(a, b, c): &&(V, Rep, V)| a == v && b == r && (fs.to_number || !converted(c));
+        self.memo.iter().find(found).map(|&(_, _, c)| c)
+    }
+
     /// The straight-line callee `c` inlined into the current block (see
     /// `inlinable`): `this` and the arguments its registers start with,
     /// every guard the call's frame state `call_fs`. Its result, in its
@@ -14361,7 +14376,7 @@ impl Builder<'_> {
         match self.rep(v) {
             Rep::F64 => v,
             r => {
-                if let Some(c) = self.memo_get(v, Rep::F64) {
+                if let Some(c) = self.memo_number(v, Rep::F64, fs) {
                     return c;
                 }
                 let c = match r {
@@ -14434,10 +14449,10 @@ impl Builder<'_> {
                 return self.konst(Op::ConstI32(c.as_int()), Rep::I32);
             }
         }
-        if let Some(c) = self.memo_get(v, Rep::I32) {
+        if let Some(c) = self.memo_number(v, Rep::I32, fs) {
             return c;
         }
-        let c = if self.rep(v) == Rep::Tagged && self.memo_get(v, Rep::F64).is_none() {
+        let c = if self.rep(v) == Rep::Tagged && self.memo_number(v, Rep::F64, fs).is_none() {
             // A boxed Int needs no double on its way.
             let n = self.number(v, fs, defs);
             let s = fs.id(self, defs);

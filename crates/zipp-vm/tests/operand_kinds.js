@@ -84,3 +84,23 @@ let sum = 0;
 const reader = new Reader();
 for (let i = 0; i < 20000; i++) sum = (sum + (reader.next() | 0) * 2 - -reader.next()) % 100003;
 console.log(sum);
+
+// A value converted for one operator is still what it was for the next.
+const after = {
+  add: (x, y) => x + y, eq: (x, y) => x === y, loose: (x, y) => x == y, lt: (x, y) => x < y, ge: (x, y) => x >= y,
+  half: (x) => x + 0.5, one: (x) => x === 1, text: (x) => "" + x, kind: (x) => typeof x, max: (x, y) => Math.max(x, y),
+  or: (x, y) => x | y, times: (x, y) => x * y, not: (x) => !x, less: (x) => x < 5, plus: (x) => +x, key: (x, y, a) => a[x], put: (x, y, a) => { a[y] = x; return a.length; },
+};
+const before = { mul: "x * 2; q = y * 3", and: "x & 1; q = y & 7", sub: "x - 1; q = 1 - y", neg: "-x; q = -y", not: "~x; q = ~y", shr: "x >>> 1; q = y >> 1", both: "(x * 2) | (x & 3); q = y / 2 + (y | 0)" };
+const MIXED = [1, "z7", 2, "8", null, true, undefined, 2.5, "1", false, "", -0, "10", 9, "9"];
+for (const b in before) for (const a in after) {
+  const body = String(after[a]).replace(/^\(.*?\) => /, "").replace(/^\{(.*?); return (.*); \}$/, "($1, $2)");
+  const f = new Function("A", "B", "out", `const a = [5, 6, 7]; for (let i = 0; i < A.length; i++) { const x = A[i], y = B[i]; let q; const p = ${before[b]}; const r = ${body}; out.push(p, q, r); }`);
+  const seen = new Set();
+  for (let i = 0; i < 500; i++) {
+    const odd = i > 150 && i % 3, out = [];
+    f(odd ? MIXED : INTS, odd ? MIXED.slice(i % 3).concat(MIXED.slice(0, i % 3)) : INTS, out);
+    seen.add(out.map(show).join(" "));
+  }
+  console.log(b + " then " + a + ": " + [...seen].join(" | "));
+}
