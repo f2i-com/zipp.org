@@ -1,0 +1,127 @@
+1 0,1, 
+0, 
+3 0,1, closed
+0, closed,closed
+5 0,1, 
+0, 
+7 0,1, closed
+0, closed,closed
+1 0,1, 
+3 0,1, closed
+5 0,1, 
+7 0,1, closed
+1,2, 
+TypeError
+TypeError
+array forof 012 ntrue,ntrue,ntrue,ntrue
+array breaks undefined ntrue,ntrue,rtrue
+array throws e0 ntrue,rtrue
+array spread 0,1,2 ntrue,ntrue,ntrue,ntrue
+array args 2 ntrue,ntrue,ntrue,ntrue
+array set 3 ntrue,ntrue,ntrue,ntrue
+array from 0,2,4 ntrue,ntrue,ntrue,ntrue
+array typed 0,1,2 ntrue,ntrue,ntrue,ntrue
+array pair 0,1 ntrue,ntrue,rtrue
+array rest 0:1,2 ntrue,ntrue,ntrue,ntrue
+array none undefined rtrue
+array assign 1 ntrue,ntrue,rtrue
+array deleg 0,1, ntrue,ntrue,rtrue
+array delegThrow thrown ntrue,tx
+array helper 1,2,3 ntrue,ntrue,ntrue,ntrue
+array entries TypeError ntrue,rtrue
+array weak TypeError ntrue,rtrue
+array group {"0":[0,2],"1":[1]} ntrue,ntrue,ntrue,ntrue
+typed forof 012 ntrue,ntrue,ntrue,ntrue
+typed breaks undefined ntrue,ntrue,rtrue
+typed throws e0 ntrue,rtrue
+typed spread 0,1,2 ntrue,ntrue,ntrue,ntrue
+typed args 2 ntrue,ntrue,ntrue,ntrue
+typed set 3 ntrue,ntrue,ntrue,ntrue
+typed from 0,2,4 ntrue,ntrue,ntrue,ntrue
+typed typed 0,1,2 ntrue,ntrue,ntrue,ntrue
+typed pair 0,1 ntrue,ntrue,rtrue
+typed rest 0:1,2 ntrue,ntrue,ntrue,ntrue
+typed none undefined rtrue
+typed assign 1 ntrue,ntrue,rtrue
+typed deleg 0,1, ntrue,ntrue,rtrue
+typed delegThrow thrown ntrue,tx
+typed helper 1,2,3 ntrue,ntrue,ntrue,ntrue
+typed entries TypeError ntrue,rtrue
+typed weak TypeError ntrue,rtrue
+typed group {"0":[0,2],"1":[1]} ntrue,ntrue,ntrue,ntrue
+map forof 012 ntrue,ntrue,ntrue,ntrue
+map breaks undefined ntrue,ntrue,rtrue
+map throws e0 ntrue,rtrue
+map spread 0,1,2 ntrue,ntrue,ntrue,ntrue
+map args 2 ntrue,ntrue,ntrue,ntrue
+map set 3 ntrue,ntrue,ntrue,ntrue
+map from 0,2,4 ntrue,ntrue,ntrue,ntrue
+map typed 0,1,2 ntrue,ntrue,ntrue,ntrue
+map pair 0,1 ntrue,ntrue,rtrue
+map rest 0:1,2 ntrue,ntrue,ntrue,ntrue
+map none undefined rtrue
+map assign 1 ntrue,ntrue,rtrue
+map deleg 0,1, ntrue,ntrue,rtrue
+map delegThrow thrown ntrue,tx
+map helper 1,2,3 ntrue,ntrue,ntrue,ntrue
+map entries TypeError ntrue,rtrue
+map weak TypeError ntrue,rtrue
+map group {"0":[0,2],"1":[1]} ntrue,ntrue,ntrue,ntrue
+set forof 012 ntrue,ntrue,ntrue,ntrue
+set breaks undefined ntrue,ntrue,rtrue
+set throws e0 ntrue,rtrue
+set spread 0,1,2 ntrue,ntrue,ntrue,ntrue
+set args 2 ntrue,ntrue,ntrue,ntrue
+set set 3 ntrue,ntrue,ntrue,ntrue
+set from 0,2,4 ntrue,ntrue,ntrue,ntrue
+set typed 0,1,2 ntrue,ntrue,ntrue,ntrue
+set pair 0,1 ntrue,ntrue,rtrue
+set rest 0:1,2 ntrue,ntrue,ntrue,ntrue
+set none undefined rtrue
+set assign 1 ntrue,ntrue,rtrue
+set deleg 0,1, ntrue,ntrue,rtrue
+set delegThrow thrown ntrue,tx
+set helper 1,2,3 ntrue,ntrue,ntrue,ntrue
+set entries TypeError ntrue,rtrue
+set weak TypeError ntrue,rtrue
+set group {"0":[0,2],"1":[1]} ntrue,ntrue,ntrue,ntrue
+array forof TypeError
+array spread TypeError
+array pair TypeError
+array set TypeError
+typed forof TypeError
+typed spread TypeError
+typed pair TypeError
+typed set TypeError
+map forof TypeError
+map spread TypeError
+map pair TypeError
+map set TypeError
+set forof TypeError
+set spread TypeError
+set pair TypeError
+set set TypeError
+array gained 
+typed gained 
+map gained 
+set gained 
+array await 012 ntrue,ntrue,ntrue,ntrue
+array await break ntrue,rtrue
+array async 012 ar
+array async deleg 0,1, ntrue,ntrue,rtrue
+array all 0,1,2 ntrue,ntrue,ntrue,ntrue
+typed await 012 ntrue,ntrue,ntrue,ntrue
+typed await break ntrue,rtrue
+typed async 012 ar
+typed async deleg 0,1, ntrue,ntrue,rtrue
+typed all 0,1,2 ntrue,ntrue,ntrue,ntrue
+map await 012 ntrue,ntrue,ntrue,ntrue
+map await break ntrue,rtrue
+map async 012 ar
+map async deleg 0,1, ntrue,ntrue,rtrue
+map all 0,1,2 ntrue,ntrue,ntrue,ntrue
+set await 012 ntrue,ntrue,ntrue,ntrue
+set await break ntrue,rtrue
+set async 012 ar
+set async deleg 0,1, ntrue,ntrue,rtrue
+set all 0,1,2 ntrue,ntrue,ntrue,ntrue

@@ -2171,7 +2171,7 @@ impl ElemStores {
 /// for any other: `guard_loop_reads` may guard it instead.
 fn guardable_read(f: &Func, v: V, generic: Option<&FxHashSet<u32>>) -> bool {
     let inst = &f.insts[v as usize];
-    let Op::GetPropShape { shape, slow: PropSlow::Top { ip, .. }, .. } = inst.op else {
+    let Some((_, shape, _, ip)) = one_shape_read(f, v) else {
         return false;
     };
     let known = |s: u32| generic.is_some_and(|g| g.contains(&s));
@@ -2183,6 +2183,19 @@ fn guardable_read(f: &Func, v: V, generic: Option<&FxHashSet<u32>>) -> bool {
         && !known(super::build::ALL_SITES)
 }
 
+/// The object, shape, slot and position of a read whose slow path is a call,
+/// by itself or behind a test of the shape it shares (`try_shape_cse`).
+fn one_shape_read(f: &Func, v: V) -> Option<(V, u32, u32, u32)> {
+    match f.insts[v as usize].op {
+        Op::GetPropShape { obj, shape, slot, slow: PropSlow::Top { ip, .. } } => Some((obj, shape, slot, ip)),
+        Op::LoadSlotOrSlow { vals, obj, slot, slow: PropSlow::Top { ip, .. } } => match f.insts[vals as usize].op {
+            Op::TryShapeVals { obj: o, shape } if o == obj => Some((obj, shape, slot, ip)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 env_off_switch! {
     fn guard_loop_reads_enabled() = "ZIPP_NO_OPT_GUARD_LOOP_READS"
 }
@@ -2192,12 +2205,10 @@ env_off_switch! {
 /// the loop goes by (its arrays' addresses, its globals) holds throughout.
 fn guard_loop_reads(f: &mut Func, reads: &[(usize, V)]) {
     for &(b, v) in reads {
-        let read = &f.insts[v as usize];
-        let (Op::GetPropShape { obj, shape, slot, slow: PropSlow::Top { ip, .. } }, Some(fs)) = (&read.op, read.fs)
-        else {
+        let (Some((obj, shape, slot, ip)), Some(fs)) = (one_shape_read(f, v), f.insts[v as usize].fs) else {
             continue;
         };
-        let (obj, shape, slot, why) = (*obj, *shape, *slot, *ip | super::build::SPEC_ANY_BIT);
+        let why = ip | super::build::SPEC_ANY_BIT;
         let mut state = f.states[fs as usize].clone();
         state.why = why;
         f.states.push(state);
@@ -2234,10 +2245,15 @@ fn is_guard_licm_op(
         | Op::ClassConst { .. }
         | Op::PrivOnce { .. }
         | Op::Length { pure_deopt: true, .. } => !loop_reshapes,
-        Op::GuardCharCodeStr(_) | Op::GuardSuper { .. } | Op::GuardNew { .. } | Op::DvIntrinsic { .. } => {
+        Op::GuardCharCodeStr(_)
+        | Op::GuardSuper { .. }
+        | Op::GuardNew { .. }
+        | Op::GuardArrIter
+        | Op::DvIntrinsic { .. } => {
             !loop_reshapes && !loop_stores_slot
         }
-        Op::DvBase(_) | Op::DvLen { .. } | Op::TaBase { .. } | Op::TaLen { .. } | Op::ArrBase(_) | Op::ArrLen { .. } => {
+        Op::DvBase(_) | Op::DvLen { .. } | Op::TaBase { .. } | Op::TaLen { .. } | Op::ArrBase(_) | Op::ArrLen { .. }
+        | Op::GuardArrProto(_) => {
             !loop_reshapes
         }
         Op::MathGuard { .. } => !loop_reshapes && !loop_stores_global,
@@ -2756,6 +2772,9 @@ struct GvnEnv {
     supers: Vec<u16>,
     /// The constructions proved still to be what they were, since then.
     news: Vec<&'static super::super::NewLanePlan>,
+    /// `GuardArrIter` holds, and the Arrays `GuardArrProto` was asked of.
+    arr_iter: bool,
+    arr_protos: Vec<V>,
     lengths: FxHashMap<V, V>,
     // Global-sensitive expressions.
     globals: FxHashMap<u32, V>,
@@ -2826,6 +2845,8 @@ impl GvnEnv {
         self.math_guards.clear();
         self.supers.clear();
         self.news.clear();
+        self.arr_iter = false;
+        self.arr_protos.clear();
         self.lengths.clear();
         self.globals.clear();
         self.globals_undef.clear();
@@ -2853,6 +2874,7 @@ impl GvnEnv {
         self.proto_polys.clear();
         self.supers.clear();
         self.news.clear();
+        self.arr_iter = false;
         self.char_code_strs.clear();
         self.guard_char_code_strs.clear();
         self.dv_slots.clear();
@@ -3353,6 +3375,16 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                         Some(None)
                     } else {
                         seen.push(lane);
+                        None
+                    }
+                }
+                Op::GuardArrIter => std::mem::replace(&mut env.arr_iter, true).then_some(None),
+                Op::GuardArrProto(obj) => {
+                    let obj = resolve(&subst, obj);
+                    if env.arr_protos.contains(&obj) {
+                        Some(None)
+                    } else {
+                        env.arr_protos.push(obj);
                         None
                     }
                 }
@@ -8192,6 +8224,8 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::TaGet { .. }
             | Op::TaSet { .. }
             | Op::ArrBase(_)
+            | Op::GuardArrIter
+            | Op::GuardArrProto(_)
             | Op::ArrLen { .. }
             | Op::ArrGet { .. }
             | Op::ArrSet { .. }
@@ -9381,7 +9415,7 @@ fn object_use(f: &Func, op: &Op, make: &[Option<VirtMake>], raw_of: &[V]) -> Opt
         }
         Op::ShapeValsAny { obj, ref set } => about(obj, &|m| set.contains(&m.shape()).then_some(ObjUse::None)),
         Op::HotVals(obj) => about(obj, &|m| (!array(m)).then_some(ObjUse::None)),
-        Op::ArrBase(obj) => about(obj, &|m| array(m).then_some(ObjUse::None)),
+        Op::ArrBase(obj) | Op::GuardArrProto(obj) => about(obj, &|m| array(m).then_some(ObjUse::None)),
         Op::ArrLen { obj, base } => through(base, obj, ObjUse::None),
         Op::ArrGet { obj, base, len, key } => about(obj, &|m| {
             at(key, m).filter(|_| raw_of[base as usize] == obj && raw_of[len as usize] == obj).map(ObjUse::Load)

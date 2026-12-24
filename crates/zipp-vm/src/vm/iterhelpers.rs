@@ -1816,6 +1816,11 @@ impl<'p> Vm<'p> {
         }
         // The wrapper's [[Iterated]] record keeps the `next` read above — the spec
         // never re-reads it, so a later mutation of `iterator.next` is not observed.
+        self.wrap_iterator(it, next)
+    }
+
+    /// %WrapForValidIteratorPrototype% around `it`, whose `next` is `next`.
+    pub(crate) fn wrap_iterator(&mut self, it: Value, next: Value) -> Result<Value, Thrown> {
         self.alloc_iter_helper(it, 5, Value::UNDEFINED, 0, next)
     }
 }

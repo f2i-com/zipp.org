@@ -1920,7 +1920,7 @@ impl<'p> Vm<'p> {
                         if !self.is_object_value(it) {
                             return Err(Thrown::from_static("TypeError: iterator is not an object"));
                         }
-                        return Ok(it);
+                        return self.stepped_iterator(it);
                     }
                     // @@iterator deleted/poisoned (undefined / non-callable):
                     // GetIterator throws rather than falling back to the
@@ -1948,13 +1948,50 @@ impl<'p> Vm<'p> {
                             if !self.is_object_value(it) {
                                 return Err(Thrown::from_static("TypeError: iterator is not an object"));
                             }
-                            return Ok(it);
+                            return self.stepped_iterator(it);
                         }
                     }
                 }
             }
         }
         Err(Thrown::join3("TypeError: ", &self.display(v), " is not iterable"))
+    }
+
+    /// The iterator `it` a program's own `@@iterator` gave, for `IterNext`. One
+    /// that is itself an Array, a TypedArray, a Map or a Set is stepped by its
+    /// `next` like any other, where `IterNext` walks those: it goes in the
+    /// wrapper `Iterator.from` puts around such an object.
+    fn stepped_iterator(&mut self, it: Value) -> Result<Value, Thrown> {
+        if !self.walked_by_position(it) {
+            return Ok(it);
+        }
+        let next = self.with_host_roots(&[it], |vm| vm.get_prop(it, "next"))?;
+        self.wrap_iterator(it, next)
+    }
+
+    /// Whether `it`, as a loop's iterator, is a built-in iterable `IterNext`
+    /// walks. `GetIterator` left it as itself only while no `return` is
+    /// reachable from its iterator, so there is nothing to close.
+    #[inline]
+    pub(crate) fn walked_by_position(&self, it: Value) -> bool {
+        it.is_heap()
+            && matches!(
+                self.heap.get(it.heap_index()),
+                HeapObj::Array(_)
+                    | HeapObj::Str(_)
+                    | HeapObj::Cons { .. }
+                    | HeapObj::TypedArray { .. }
+                    | HeapObj::Map { .. }
+                    | HeapObj::Set(_)
+            )
+    }
+
+    /// `IterClose` of a loop's iterator.
+    pub(crate) fn loop_iterator_close(&mut self, it: Value) -> Result<(), Thrown> {
+        if self.walked_by_position(it) {
+            return Ok(());
+        }
+        self.iterator_close(it)
     }
 
     /// GetIterator(v, async): the iterator and whether it is a SYNC one, which
@@ -1983,7 +2020,7 @@ impl<'p> Vm<'p> {
                 "TypeError: [Symbol.asyncIterator]() returned a non-object",
             ));
         }
-        Ok((it, false))
+        Ok((self.stepped_iterator(it)?, false))
     }
 
     /// Normalize a destructuring source to a positionally-indexable value: a

@@ -1,0 +1,72 @@
+ints 1770 1
+doubles 1800 1
+strings 170 1
+fields 1770 1
+empty 0 1
+one 7 1
+kinds 1800 2
+mixed 3.53truenull 2
+overflow 2147483643 1
+minus zero -Infinity 1
+nan 1 1
+grows 326 3
+shrinks 465 1
+emptied 9 4
+shifted 0,2,3,5,6,8,9,11,12,14,15,17,18,20,21,23,24,26,27,29,30,32,33,35,36,38,39,41,42,44,45,47,48,50,51,53,54,56,57,59, 1
+spliced 01pq3455555555555555555555678910111213141516171819 1
+swapped 6 1
+assigned 9,2,3,49,8,3,49,8,7,4 1
+own element 4,2,3,4 1
+sorted 51345 1
+element set 1;two;3.5;4; 1
+holes 1,undefined,3,undefined, 1
+long hole 29 1
+deleted 123undefined5 1
+proto element 1proto3 1
+proto getter 1244 1
+gets 400
+own getter 37:1 2
+getter throws 1boom 1
+sparse 5001:6 1
+break true 1
+continue 870 1
+continue two 610 1
+return at 30none 1
+labels 11480 1
+nested same 1,2,3,2,4,6,3,6,9, 1
+rows 6.54 1
+throws 46 1
+finally 930 1
+conditions 1750:-50 1
+var after 119 1
+var untouched kept 1
+captured 123 1
+reassigned 3540 1
+pairs 25 1
+objects apart 1d5 1
+any iterable 0 8
+after arrays 1770
+after arrays 1770
+after arrays 4
+after arrays 6
+after arrays 6
+after arrays 6
+after arrays 300
+after arrays 0
+after arrays 1
+after arrays 0
+after arrays 6
+after arrays 9
+after arrays 6
+after arrays 4
+not iterable TypeError
+not iterable TypeError
+not iterable TypeError
+not iterable TypeError
+generator 3540 1
+long 6367960
+cut short true 0
+long kinds 306250
+next replaced 123102030 2
+iterator replaced 3 2
+async 177000

@@ -4154,20 +4154,20 @@ impl<'p> Vm<'p> {
             }
             Instr::IterClose { iter } => {
                 let it = self.get(base, iter);
-                self.iterator_close(it)?;
+                self.loop_iterator_close(it)?;
                 ip += 1;
             }
             Instr::IterCloseQuiet { iter } => {
                 let it = self.get(base, iter);
-                let _ = self.iterator_close(it);
+                let _ = self.loop_iterator_close(it);
                 ip += 1;
             }
             Instr::IterCloseFinally { iter, kind_reg } => {
                 let it = self.get(base, iter);
                 match self.regs[base + kind_reg as usize].as_int() & 3 {
-                    1 => self.iterator_close(it)?,
+                    1 => self.loop_iterator_close(it)?,
                     2 => {
-                        let _ = self.iterator_close(it);
+                        let _ = self.loop_iterator_close(it);
                     }
                     _ => {}
                 }
@@ -4175,6 +4175,8 @@ impl<'p> Vm<'p> {
             }
             Instr::IterPrime { dst, iter } => {
                 let it = self.get(base, iter);
+                #[cfg(jit_native)]
+                self.note_iter_other(func_id, ip, it);
                 let nv = if it.is_heap()
                     && (matches!(
                         self.heap.get(it.heap_index()),

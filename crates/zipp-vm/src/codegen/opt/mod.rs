@@ -1209,6 +1209,12 @@ env_off_switch! {
     fn opt_iter_site_enabled() = "ZIPP_NO_OPT_ITER_SITE"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_OPT_ITER_ARRAY=1`: Tier O steps a `for...of` over an Array
+    /// through the register window, as it does one over anything else.
+    fn opt_iter_array_enabled() = "ZIPP_NO_OPT_ITER_ARRAY"
+}
+
 #[inline]
 pub(crate) fn opt_iter_generic_enabled() -> bool {
     opt_iter_generic_on()

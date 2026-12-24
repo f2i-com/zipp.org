@@ -1132,11 +1132,6 @@ enum ColdTask {
         s: u32,
         ip: u32,
     },
-    JumpFinallyBackBail {
-        lbl: DynamicLabel,
-        s: u32,
-        target: u32,
-    },
     ThisCheckSlow {
         lbl: DynamicLabel,
         done: DynamicLabel,
@@ -7679,6 +7674,45 @@ impl Em<'_> {
                     );
                 }
             }
+            Op::GuardArrProto(obj) => {
+                use crate::vm::host_api::{
+                    JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET, JIT_PROTO_BLOOM_RAW_OFFSET, JIT_PROTO_LEN_OFFSET,
+                    JIT_PROTO_RAW_OFFSET,
+                };
+                let stub = self.use_stub(fs);
+                if self.is_plain_new_array(obj) {
+                    use crate::vm::host_api::JIT_ARRAY_REPROTO_OFFSET;
+                    dynasm!(self.ops ; cmp BYTE [rdi + JIT_ARRAY_REPROTO_OFFSET as i32], 0 ; jne => stub);
+                    return;
+                }
+                let own = self.ops.new_dynamic_label();
+                let ro = self.gpr(obj, RDX);
+                dynasm!(self.ops
+                    ; cmp BYTE [rdi + JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET as i32], 0
+                    ; je => own
+                    ; mov ecx, Rd(ro)
+                    ; cmp rcx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+                    ; jae => own
+                );
+                if crate::vm::gc_trace_side_bloom_enabled() && crate::vm::proto_bloom_guard_enabled() {
+                    dynasm!(self.ops
+                        ; mov r10, [rdi + JIT_PROTO_BLOOM_RAW_OFFSET as i32]
+                        ; mov r11d, ecx
+                        ; shr r11d, 10
+                        ; mov r10, [r10 + r11 * 8]
+                        ; mov r11d, ecx
+                        ; shr r11d, 4
+                        ; bt r10, r11
+                        ; jnc => own
+                    );
+                }
+                dynasm!(self.ops
+                    ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+                    ; cmp QWORD [r10 + rcx * 8], 0
+                    ; jne => stub
+                    ; => own
+                );
+            }
             Op::GuardArrIter => {
                 use crate::vm::host_api::{
                     JIT_ARRAY_REPROTO_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_VERSIONS_RAW_OFFSET,
@@ -8465,32 +8499,6 @@ impl Em<'_> {
                         self.write_state(s);
                         let exit = self.exit_for_ip(ip);
                         self.route_exit_at(ip, false, exit);
-                    }
-                    JumpFinallyMode::LazyBackPoll => {
-                        use crate::vm::host_api::{
-                            JIT_GC_REQUESTED_OFFSET, JIT_GC_STRESS_OFFSET,
-                        };
-                        if let Some(d3_t) = self.d3_deopt_transient.or(self.d3_deopt) {
-                            dynasm!(self.ops
-                                ; cmp BYTE [rdi + JIT_GC_REQUESTED_OFFSET as i32], 0
-                                ; jne => d3_t
-                                ; cmp BYTE [rdi + JIT_GC_STRESS_OFFSET as i32], 0
-                                ; jne => d3_t
-                            );
-                        } else {
-                            let poll_bail = self.ops.new_dynamic_label();
-                            dynasm!(self.ops
-                                ; cmp BYTE [rdi + JIT_GC_REQUESTED_OFFSET as i32], 0
-                                ; jne => poll_bail
-                                ; cmp BYTE [rdi + JIT_GC_STRESS_OFFSET as i32], 0
-                                ; jne => poll_bail
-                            );
-                            self.deferred_cold.push(ColdTask::JumpFinallyBackBail {
-                                lbl: poll_bail,
-                                s,
-                                target,
-                            });
-                        }
                     }
                     JumpFinallyMode::Helper => {
                         self.write_state(s);
@@ -18316,16 +18324,6 @@ impl Em<'_> {
                     ; jmp => exit
                 );
             }
-            ColdTask::JumpFinallyBackBail { lbl, s, target } => {
-                let exit = self.exit_for_ip(target);
-                dynasm!(self.ops ; => lbl);
-                self.write_state_full(s);
-                self.store_bail_imm(target as i32);
-                dynasm!(self.ops
-                    ; xor eax, eax
-                    ; jmp => exit
-                );
-            }
             ColdTask::ThisCheckSlow { lbl, done, d, bail } => {
                 dynasm!(self.ops ; => lbl);
                 self.save_vol();
@@ -23632,7 +23630,6 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::InstanceOf { .. }
         | Op::Throw { .. }
         | Op::BailOnly { .. }
-        | Op::JumpFinally { mode: JumpFinallyMode::LazyBackPoll, .. }
         | Op::HasProp { .. }
         | Op::TryArrSearch { .. }
         | Op::LenOf { .. }
@@ -23728,7 +23725,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         } => d3_literal_ok(*plan_ptr, *shape, *count),
         Op::NewArrayLit { vals, .. } => d3_new_array_lit_ok(vals.len()),
         Op::NewObject { hint, .. } => d3_new_object_ok(*hint),
-        Op::GuardNew { .. } | Op::GuardArrIter | Op::InitInst { .. } => true,
+        Op::GuardNew { .. } | Op::GuardArrIter | Op::GuardArrProto(_) | Op::InitInst { .. } => true,
         Op::NewInst { vals, .. } => d3_new_object_ok(vals.len() as u16),
         Op::AddStrPure(..) => true,
         Op::AddT(a, b) => d3_add_t_ok(f, *a, *b),
@@ -25108,6 +25105,8 @@ fn compute_ta_hoist_plan(
                     | Op::TaGet { .. }
                     | Op::TaSet { .. }
                     | Op::ArrBase(_)
+                    | Op::GuardArrIter
+                    | Op::GuardArrProto(_)
                     | Op::ArrLen { .. }
                     | Op::ArrGet { .. }
                     | Op::ArrSet { .. }

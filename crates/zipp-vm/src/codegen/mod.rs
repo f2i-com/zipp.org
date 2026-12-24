@@ -615,6 +615,9 @@ pub(crate) const ELEM_INTS: u8 = 0x1D;
 pub(crate) const ELEM_NUMS: u8 = 0x1E;
 pub(crate) const ELEM_ARRAY: u8 = 0x1F;
 
+/// At a loop's `IterPrime`: it went over something that is not an Array.
+pub(crate) const ELEM_ITER_OTHER: u8 = 0x1C;
+
 /// `arith_fb` bit: the op's double-only form met an operand that is not a
 /// number (`Jit::note_float_bail`).
 pub(crate) const ARITH_FB_OTHER: u8 = 2;
@@ -7244,8 +7247,12 @@ impl Jit {
                 kinds[ip] = regs.iter().find(|r| r.0 == obj).map_or(0, |r| r.1);
             }
         }
-        for k in &mut kinds {
-            *k = if *k == TA_FB_MIXED { 0 } else { *k };
+        for (ip, k) in kinds.iter_mut().enumerate() {
+            *k = match *k {
+                TA_FB_MIXED if matches!(code[ip], Instr::IterPrime { .. } | Instr::IterNext { .. }) => ELEM_ITER_OTHER + 1,
+                TA_FB_MIXED => 0,
+                k => k,
+            };
         }
         kinds
     }

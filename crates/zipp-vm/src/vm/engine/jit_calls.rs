@@ -2054,6 +2054,17 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         }
     }
 
+    /// The loop whose `IterPrime` is at `ip` of `func_id` goes over `it`: note
+    /// it unless that is an Array, which Tier O takes a loop's to be.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn note_iter_other(&mut self, func_id: u32, ip: usize, it: Value) {
+        if self.jit_enabled && !(it.is_heap() && matches!(self.heap.get(it.heap_index()), HeapObj::Array(_))) {
+            let len = self.func(func_id as usize).code.len();
+            self.jit.note_ta_kind(func_id, ip, len, crate::codegen::ELEM_ITER_OTHER);
+        }
+    }
+
     /// The implementation behind [`jit_iter_op_ic`]: the interpreter's arms
     /// for `GetIterator`, `IterPrime`, `IterClose`, `IterCloseQuiet` and
     /// `IterCloseFinally`.
@@ -2106,17 +2117,17 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                     Ok(Value::UNDEFINED)
                 }
             }
-            2 => self.iterator_close(v).map(|_| v),
+            2 => self.loop_iterator_close(v).map(|_| v),
             3 => {
-                let _ = self.iterator_close(v);
+                let _ = self.loop_iterator_close(v);
                 Ok(v)
             }
             _ => {
                 let kind_reg = ((packed_args >> 16) & 0xFFFF) as u16;
                 match self.get(base, kind_reg).as_int() & 3 {
-                    1 => self.iterator_close(v).map(|_| v),
+                    1 => self.loop_iterator_close(v).map(|_| v),
                     2 => {
-                        let _ = self.iterator_close(v);
+                        let _ = self.loop_iterator_close(v);
                         Ok(v)
                     }
                     _ => Ok(v),

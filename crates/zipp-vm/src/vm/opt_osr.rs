@@ -319,8 +319,10 @@ impl Vm<'_> {
         let (head, end) = bounds.unwrap_or((0, code.len().wrapping_sub(1)));
         let mut seen = Vec::new();
         for (ip, ins) in code.iter().enumerate().take(end.wrapping_add(1)).skip(head) {
-            let (Instr::GetIndex { obj, .. } | Instr::SetIndex { obj, .. }) = *ins else {
-                continue;
+            let obj = match *ins {
+                Instr::GetIndex { obj, .. } | Instr::SetIndex { obj, .. } => obj,
+                Instr::IterNext { iter, .. } if bounds.is_some() => iter,
+                _ => continue,
             };
             let writes = |k: &usize| crate::codegen::result_reg(&code[*k]) == Some(obj);
             let v = match bounds {
@@ -335,7 +337,9 @@ impl Vm<'_> {
             };
             if let Some(v) = v.filter(|v| v.is_heap()) {
                 match self.heap.get(v.heap_index()) {
-                    HeapObj::TypedArray { kind: kind @ 0..=8, .. } => seen.push((ip, *kind)),
+                    HeapObj::TypedArray { kind: kind @ 0..=8, .. } if !matches!(ins, Instr::IterNext { .. }) => {
+                        seen.push((ip, *kind));
+                    }
                     HeapObj::Array(items) if bounds.is_some() => {
                         let appends = match *ins {
                             Instr::SetIndex { key, .. } => self
@@ -389,6 +393,19 @@ impl Vm<'_> {
                 };
                 let i = self.loop_value(code, span, base, k, key, depth + 1).filter(|v| v.is_int());
                 items.get(i.map_or(0, |v| v.as_int() as usize)).or(items.first()).copied()
+            }
+            // The array a `for...of` goes over is its own iterator.
+            Some((k, Instr::GetIterator { src, .. })) if depth < 4 => {
+                self.loop_value(code, span, base, k, src, depth + 1).filter(|v| {
+                    v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Array(_))
+                })
+            }
+            Some((k, Instr::IterNext { iter, .. })) if depth < 4 => {
+                let array = self.loop_value(code, span, base, k, iter, depth + 1).filter(|v| v.is_heap())?;
+                let HeapObj::Array(items) = self.heap.get(array.heap_index()) else {
+                    return None;
+                };
+                items.first().copied()
             }
             _ if (at..=span.1).any(|k| writes(&k)) && (writer.is_some() || !self.steps(code, span, at, r)) => None,
             _ => self.regs.get(base + r as usize).copied(),

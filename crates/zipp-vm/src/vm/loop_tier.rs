@@ -3270,6 +3270,8 @@ heavy!(
     |cx, go, out| {
         let vm = cx.vm();
         let it = Value::from_bits(cx.get(cx.a()));
+        #[cfg(jit_native)]
+        vm.note_iter_other(vm.lite.loops.func, cx.ip(), it);
         let needs_next = it.is_heap()
             && (matches!(
                 vm.heap.get(it.heap_index()),
@@ -3703,11 +3705,11 @@ heavy!(
         let it = Value::from_bits(cx.get(cx.a()));
         match Value::from_bits(cx.get(cx.b())).as_int() & 3 {
             1 => {
-                let r = vm.iterator_close(it);
+                let r = vm.loop_iterator_close(it);
                 finish_unit(cx, r)
             }
             2 => {
-                let _ = vm.iterator_close(it);
+                let _ = vm.loop_iterator_close(it);
                 let (cx, _) = settle(cx);
                 after_alloc(cx, cx.after(1))
             }

@@ -87,9 +87,10 @@ fn deep_child() {
     run_program(DEEP, DEEP_EXPECTED);
 }
 
-const LATCHES: [&str; 5] = [
+const LATCHES: [&str; 6] = [
     "ZIPP_NO_CROSS_FRAMED_ENTRY",
     "ZIPP_NOJIT",
+    "ZIPP_NO_OPT",
     "ZIPP_JIT_THRESHOLD",
     "ZIPP_NO_NURSERY",
     "ZIPP_NO_CROSS3",
@@ -141,7 +142,9 @@ fn handler_bodies_are_entered_natively_frame_backed() {
     if std::env::var_os(CHILD_ENV).is_some() {
         return;
     }
-    let log = child("program_child", &[]);
+    // Tier C's: a Tier O body of these loops has no handler and is called
+    // directly, which counts no fill.
+    let log = child("program_child", &[("ZIPP_NO_OPT", "1")]);
     let (fast, full) = fills(&log);
     assert!(
         fast + full >= 10_000,

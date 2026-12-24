@@ -672,6 +672,8 @@ pub(crate) enum Op {
     /// A plain Array iterates as the built-in one does: what `Op::IterToArray`
     /// asks of one made in this body (`hoist::local_array_lists`).
     GuardArrIter,
+    /// The Array has the prototype it was made with.
+    GuardArrProto(V),
     /// `StoreGlobal` of the slot may be made as it is: it is routed where it
     /// was and out of its TDZ. The store itself follows with no frame state
     /// (`Virt::stores`).
@@ -1872,6 +1874,7 @@ impl Op {
             | Op::DvBase(a)
             | Op::TaBase { obj: a, .. }
             | Op::ArrBase(a)
+            | Op::GuardArrProto(a)
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -2215,6 +2218,7 @@ impl Op {
             | Op::DvBase(a)
             | Op::TaBase { obj: a, .. }
             | Op::ArrBase(a)
+            | Op::GuardArrProto(a)
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -2352,9 +2356,6 @@ impl Op {
 pub(crate) enum JumpFinallyMode {
     /// Call `jit_jump_finally_opt` to unwind non-lazy handlers on `vm.frames`.
     Helper,
-    /// All left brackets are lazy `Catch` or `for..of` stubs and `back == true`:
-    /// only check GC poll, bailing at `target` through `exit_for_ip(target)`.
-    LazyBackPoll,
     /// A left lazy bracket is a real user `finally`: bail at `ip` through
     /// `exit_for_ip(ip)` so the interpreter pushes lazy handlers and runs it.
     LazyBail { ip: u32 },
@@ -2809,6 +2810,71 @@ fn ta_kind_at(kinds: &[u8], generic: Option<&rustc_hash::FxHashSet<u32>>, ip: us
     let k = if k == ELEM_INTS && widened(SPEC_I32_BIT) { ELEM_NUMS } else { k };
     let k = if k == ELEM_NUMS && widened(SPEC_ANY_BIT) { ELEM_ARRAY } else { k };
     (!is_generic(generic, ip as u32)).then_some(k)
+}
+
+/// The `for...of` steps to compile as reads of an Array by index: by
+/// position, one more than the kind of its elements, 0 for the others. Any
+/// loop no other iterable was seen at, until a guard of its step fails.
+fn iter_array_kinds(
+    code: &[Instr],
+    kinds: &[u8],
+    generic: Option<&rustc_hash::FxHashSet<u32>>,
+    one_way: impl core::ops::Fn(usize) -> bool,
+    live_at: impl core::ops::Fn(usize, u16) -> bool,
+) -> Vec<u8> {
+    let mut found = vec![0; code.len()];
+    if !super::opt_iter_array_enabled() {
+        return found;
+    }
+    for (ip, ins) in code.iter().enumerate() {
+        let Instr::IterNext { value_dst, done_dst, iter, idx, .. } = *ins else { continue };
+        // The step ends its block: its result is the branch after it, and the
+        // element is read where the loop's body starts.
+        let Some(&Instr::JumpIfTrue { cond, target }) = code.get(ip + 1) else { continue };
+        let regs = [value_dst, done_dst, iter, idx];
+        if cond != done_dst
+            || (0..4).any(|k| regs[..k].contains(&regs[k]))
+            || !one_way(ip)
+            || live_at(target as usize, value_dst)
+        {
+            continue;
+        }
+        let prime = (0..ip).rev().find(|&k| matches!(code[k], Instr::IterPrime { iter: i, .. } if i == iter));
+        if prime.and_then(|k| kinds.get(k)).is_some_and(|&k| k != 0) {
+            continue;
+        }
+        let bits = |bit: u32| generic.is_some_and(|g| g.contains(&(ip as u32 | bit)));
+        if is_generic(generic, ip as u32)
+            || bits(ELEM_KIND_BIT)
+            || generic.is_some_and(|g| g.contains(&ALL_ELEM_KINDS))
+            || prime.is_some_and(|k| is_generic(generic, k as u32))
+        {
+            continue;
+        }
+        let kind = match kinds.get(ip) {
+            Some(&k) if k > ELEM_INTS => k - 1,
+            _ => ELEM_ARRAY,
+        };
+        let kind = if kind == ELEM_INTS && bits(SPEC_I32_BIT) { ELEM_NUMS } else { kind };
+        let kind = if kind == ELEM_NUMS && bits(SPEC_ANY_BIT) { ELEM_ARRAY } else { kind };
+        found[ip] = kind + 1;
+    }
+    found
+}
+
+/// A `for...of` step whose element is yet to be read, at the start of the
+/// loop's body (`iter_array_kinds`).
+struct IterElem {
+    /// Where the body starts.
+    at: usize,
+    regs: [u16; 3],
+    arr: V,
+    base: V,
+    len: V,
+    key: V,
+    kind: u8,
+    /// The state of the step, for its check of the element.
+    state: u32,
 }
 
 /// What an element of `kind` is read as.
@@ -5739,6 +5805,9 @@ struct Fn<'a> {
     ta_regs: &'a [u16],
     /// `Jit::ta_site_kinds`.
     ta_kinds: &'a [u8],
+    /// `iter_array_kinds`, and 1 for the `GetIterator`s, `IterPrime`s and
+    /// `IterClose`s of such loops (none in a callee).
+    iter_arrays: &'a [u8],
     /// `Inputs::class_values` and `super_parents` (none in a callee).
     class_values: Option<&'a FxHashMap<u32, (u64, ClassStamp)>>,
     super_parents: Option<&'a FxHashMap<u32, (u32, u64, ClassStamp)>>,
@@ -7192,6 +7261,63 @@ fn build_with(
             inline_cfg_ret_rep(callee, creps, inputs.callees, inputs.const_globals, 0).unwrap_or(Rep::Tagged)
         }
     };
+    let mut iter_arrays = iter_array_kinds(
+        code,
+        inputs.ta_kinds,
+        inputs.generic,
+        |ip| {
+            let b = block_of_ip(ip + 2);
+            end_of(block_of_ip(ip)) == ip + 2 && starts[b] == ip + 2 && bpreds[b].len() == 1 && !leaves[b]
+        },
+        |ip, r| live_in[block_of_ip(ip)].get(r as usize),
+    );
+    // The start of such a loop checks that the Array iterates as built in.
+    for step in 0..n {
+        let Instr::IterNext { iter, .. } = code[step] else { continue };
+        let prime = (0..step).rev().find(|&k| matches!(code[k], Instr::IterPrime { iter: i, .. } if i == iter));
+        if let Some(prime) = prime.filter(|&k| iter_arrays[step] != 0 && k > 0 && !leader[k] && !generic(k - 1)) {
+            if matches!(code[prime - 1], Instr::GetIterator { dst, .. } if dst == iter)
+                && inputs.heap.arr_iter_witness.is_some()
+            {
+                iter_arrays[prime] = 1;
+                iter_arrays[prime - 1] = 1;
+            }
+        }
+    }
+    // Closing the iterator of such a loop is nothing: marked where every way
+    // there comes from a step of it.
+    for close in 0..n {
+        let (Instr::IterClose { iter } | Instr::IterCloseQuiet { iter }) = code[close] else { continue };
+        let mut seen = vec![false; nb];
+        let mut work = vec![(block_of_ip(close), close)];
+        let mut stepped = !order.is_empty();
+        while let (true, Some((b, end))) = (stepped, work.pop()) {
+            let from = (starts[b]..end).rev().find(|&ip| {
+                matches!(code[ip], Instr::IterNext { iter: i, .. } if i == iter) || ud[ip].1 == Some(iter)
+            });
+            stepped = match from {
+                Some(ip) => matches!(code[ip], Instr::IterNext { .. }) && iter_arrays[ip] != 0,
+                None => b != entry_block && !bpreds[b].is_empty(),
+            };
+            for &p in bpreds[b].iter().filter(|_| from.is_none()) {
+                if !std::mem::replace(&mut seen[p], true) {
+                    work.push((p, end_of(p)));
+                }
+            }
+        }
+        iter_arrays[close] = u8::from(stepped);
+    }
+    // Such a step makes its `done`, which elsewhere goes through the window,
+    // and the branch after it does not read that.
+    if iter_arrays.iter().any(|&k| k != 0) {
+        for (ip, i) in code.iter().enumerate().filter(|&(ip, _)| iter_arrays[ip] != 0) {
+            if let Instr::IterNext { done_dst, .. } = *i {
+                ud[ip].0.retain(|&r| r != done_dst);
+                ud[ip + 1].0.clear();
+            }
+        }
+        (_, _, _, _, _, _, live_in, live_before, _) = build_cfg(&active_switches, &ud);
+    }
     // `None`: not yet reached.
     let mut in_rep: Vec<Option<Vec<Rep>>> = vec![None; nb];
     in_rep[entry_block] = Some(match osr {
@@ -7226,7 +7352,11 @@ fn build_with(
                 let i32_off = is_i32_spec_off(inputs.generic, ip as u32);
                 let element = matches!(code[ip], Instr::GetIndex { .. })
                     .then(|| ta_kind_at(inputs.ta_kinds, inputs.generic, ip))
-                    .flatten();
+                    .flatten()
+                    .or_else(|| {
+                        let step = matches!(code[ip], Instr::IterNext { .. });
+                        iter_arrays[ip].checked_sub(1).filter(|_| step)
+                    });
                 let over = if addt.contains(&ip) || (big.contains(&ip) && big_operands(&code[ip]).is_some()) {
                     Some(Rep::Tagged)
                 } else if matches!(code[ip], Instr::Pow { .. }) && !generic(ip) {
@@ -7311,7 +7441,7 @@ fn build_with(
                 // `IterNext`'s other writes come back boxed from the window.
                 if let Instr::IterNext { done_dst, idx, .. } = code[ip] {
                     reps[done_dst as usize] = Rep::Tagged;
-                    reps[idx as usize] = Rep::Tagged;
+                    reps[idx as usize] = if iter_arrays[ip] != 0 { Rep::I32 } else { Rep::Tagged };
                 }
             }
             for &s in &bsuccs[b] {
@@ -7361,6 +7491,8 @@ fn build_with(
         global_memo: Vec::new(),
         ta_count: 0,
         inlined_ta: FxHashMap::default(),
+        iter_elems: Vec::new(),
+        iter_more: None,
         const_globals: inputs.const_globals,
         folded_globals: inputs.folded_globals,
         const_global_fids: inputs.const_global_fids,
@@ -7555,6 +7687,7 @@ fn build_with(
         new_lanes: Some(inputs.new_lanes),
         ta_regs: &top_ta,
         ta_kinds: inputs.ta_kinds,
+        iter_arrays: &iter_arrays,
         class_values: Some(inputs.class_values),
         super_parents: Some(inputs.super_parents),
         poly: Some(inputs.poly),
@@ -8561,6 +8694,12 @@ fn translate(
     partial: Option<PartialSite<'_>>,
 ) -> Option<Flow> {
     let undefined_bits = Value::UNDEFINED.bits();
+    if f.is_top {
+        if let Some(k) = b.iter_elems.iter().position(|e| e.at == ip) {
+            let e = b.iter_elems.swap_remove(k);
+            b.iter_element(&e, defs);
+        }
+    }
     if f.big.is_some_and(|s| s.contains(&ip)) {
         if let (Some((op, x, y)), Some(dst)) = (big_operands(ins), dst_of(ins)) {
             let side = |b: &mut Builder, s: BigSide| match s {
@@ -9041,6 +9180,12 @@ fn translate(
                 );
             }
         }
+        Instr::GetIterator { dst, src } if f.iter_arrays.get(ip).is_some_and(|&k| k != 0) => {
+            defs[dst as usize] = b.built_in_array(defs[src as usize], fs, defs);
+        }
+        Instr::IterPrime { dst, .. } if f.iter_arrays.get(ip).is_some_and(|&k| k != 0) => {
+            defs[dst as usize] = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged);
+        }
         Instr::GetIterator { dst, src } | Instr::IterPrime { dst, iter: src } => {
             let s = fs.id(b, defs);
             if f.is_top && f.generic(ip) && super::opt_iter_generic_enabled() {
@@ -9085,6 +9230,33 @@ fn translate(
             next,
             pair,
         } => {
+            if let Some(kind) = f.iter_arrays.get(ip).and_then(|k| k.checked_sub(1)) {
+                let arr = b.tagged(defs[iter as usize]);
+                let key = b.i32(defs[idx as usize], fs, defs);
+                let s = fs.id_elem_kind(b, defs, true);
+                let value = match kind {
+                    ELEM_INTS => fs.id_why(b, defs, ip as u32 | SPEC_I32_BIT),
+                    ELEM_NUMS => fs.id_why(b, defs, ip as u32 | SPEC_ANY_BIT),
+                    _ => s,
+                };
+                let base = b.push_out(Op::ArrBase(arr), Rep::Raw, Some(s));
+                let len = b.push_out(Op::ArrLen { obj: arr, base }, Rep::Raw, Some(s));
+                let more = b.emit(Op::CmpI(Cmp::Lt, key, len), Rep::Bool);
+                b.iter_more = Some((ip + 1, more));
+                b.iter_elems.push(IterElem {
+                    at: ip + 2,
+                    regs: [value_dst, done_dst, idx],
+                    arr,
+                    base,
+                    len,
+                    key,
+                    kind,
+                    state: value,
+                });
+                defs[idx as usize] = key;
+                defs[done_dst as usize] = b.konst(Op::ConstTagged(Value::TRUE.bits()), Rep::Tagged);
+                return Some(Flow::Next);
+            }
             let s = fs.id(b, defs);
             let packed = (iter as u64) << 48 | (next as u64) << 32 | (value_dst as u64) << 16 | done_dst as u64;
             b.push_out(
@@ -10445,6 +10617,10 @@ fn translate(
             }
         }
         Instr::Jump { target } => return Some(Flow::Jump(target as usize)),
+        Instr::JumpIfTrue { target, .. } if b.iter_more.is_some_and(|(at, _)| f.is_top && at == ip) => {
+            let (_, more) = b.iter_more.take()?;
+            return Some(Flow::Branch { cond: more, t: ip + 1, f: target as usize });
+        }
         Instr::JumpIfFalse { cond, target } | Instr::JumpIfTrue { cond, target } => {
             let t = b.truthy(defs[cond as usize], fs, defs);
             let jump = target as usize;
@@ -10609,6 +10785,7 @@ fn translate(
                 Some(s),
             );
         }
+        Instr::IterClose { .. } | Instr::IterCloseQuiet { .. } if f.iter_arrays.get(ip).is_some_and(|&k| k != 0) => {}
         Instr::IterClose { iter } | Instr::IterCloseQuiet { iter } => {
             // `jit_iter_op_ic`'s close (2) or quiet close (3), as Tier C's.
             let op: u64 = if matches!(*ins, Instr::IterClose { .. }) { 2 } else { 3 };
@@ -10657,10 +10834,9 @@ fn translate(
                     if hit_real_finally {
                         mode = JumpFinallyMode::LazyBail { ip: ip as u32 };
                     } else if !hit_pushed {
-                        if !back {
-                            return Some(Flow::Jump(target as usize));
-                        }
-                        mode = JumpFinallyMode::LazyBackPoll;
+                        // Going back too: no other loop here asks for a
+                        // collection at its end, what allocates does.
+                        return Some(Flow::Jump(target as usize));
                     }
                 }
             }
@@ -11138,6 +11314,14 @@ fn translate(
         Instr::IterToArray { dst, src, count } => {
             defs[dst as usize] = if count & !0x7FFF == crate::bytecode::ITER_PROBE {
                 b.emit(Op::IterProbe, Rep::Tagged)
+            } else if f.is_top
+                && count != crate::bytecode::ITER_LIST
+                && !f.generic(ip)
+                && f.heap.arr_iter_witness.is_some()
+                && super::opt_iter_array_enabled()
+            {
+                // Destructuring an Array reads its elements where they are.
+                b.built_in_array(defs[src as usize], fs, defs)
             } else {
                 let a = b.tagged(defs[src as usize]);
                 let s = fs.id(b, defs);
@@ -12002,6 +12186,11 @@ struct Builder<'a> {
     global_memo: Vec<(u32, V)>,
     /// Number of stack `TA_RECORD` slots allocated across top-level and inlined `GetIndex`es.
     ta_count: u8,
+    /// The `for...of` steps whose element is yet to be read.
+    iter_elems: Vec<IterElem>,
+    /// Of the step just built: the `JumpIfTrue` after it, and whether there
+    /// is another element.
+    iter_more: Option<(usize, V)>,
     /// Shared `TA_RECORD` slot per `(inlined_callee_fid, callee_obj_reg)`.
     inlined_ta: FxHashMap<(u64, u16), u8>,
     atoms: &'a super::super::AtomSet,
@@ -13405,6 +13594,7 @@ impl Builder<'_> {
             new_lanes: None,
             ta_regs: &[],
             ta_kinds: &callee_info.ta_kinds,
+            iter_arrays: &[],
             class_values: Some(self.class_values),
             super_parents: None,
             poly: Some(&callee_info.poly),
@@ -13589,6 +13779,7 @@ impl Builder<'_> {
             new_lanes: None,
             ta_regs: &[],
             ta_kinds: &callee_info.ta_kinds,
+            iter_arrays: &[],
             class_values: Some(self.class_values),
             super_parents: None,
             poly: Some(&callee_info.poly),
@@ -14106,6 +14297,28 @@ impl Builder<'_> {
             }
             _ => false,
         }
+    }
+
+    /// `v`, an Array that iterates as built in: `GetIterator` answers it, and
+    /// its elements are what destructuring reads.
+    fn built_in_array(&mut self, v: V, fs: &mut FsCtx, defs: &[V]) -> V {
+        let a = self.tagged(v);
+        let s = fs.id(self, defs);
+        self.push_out(Op::ArrBase(a), Rep::Raw, Some(s));
+        self.push_out(Op::GuardArrProto(a), Rep::Void, Some(s));
+        self.push_out(Op::GuardArrIter, Rep::Void, Some(s));
+        a
+    }
+
+    /// The start of a `for...of` body: the step's element, and its other two
+    /// registers as it leaves them.
+    fn iter_element(&mut self, e: &IterElem, defs: &mut [V]) {
+        let get = Op::ArrGet { obj: e.arr, base: e.base, len: e.len, key: e.key };
+        let [value_dst, done_dst, idx] = e.regs;
+        defs[value_dst as usize] = self.push_out(get, ta_rep(e.kind), Some(e.state));
+        defs[done_dst as usize] = self.konst(Op::ConstTagged(Value::FALSE.bits()), Rep::Tagged);
+        // Less than a length, so one more cannot wrap.
+        defs[idx as usize] = self.emit(Op::AddIK(e.key, 1, true), Rep::I32);
     }
 
     /// `v` as an element key: a Number as it is (an i32 or a double), any
