@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import difflib
+import functools
 import hashlib
 import re
 import sys
@@ -640,6 +640,9 @@ def _matching_brace(tokens: Sequence[str], opening: int) -> int | None:
     return None
 
 
+# Each file meets every file of the other side, so what a comparison needs of
+# one file alone is worked out once.
+@functools.lru_cache(maxsize=None)
 def source_units(source: str) -> tuple[SourceUnit, ...]:
     tokens = normalized_js_tokens(source)
     units = [SourceUnit("program", tokens)]
@@ -691,16 +694,44 @@ def source_units(source: str) -> tuple[SourceUnit, ...]:
     return tuple(units)
 
 
-def _ngrams(tokens: Sequence[str]) -> set[tuple[str, ...]]:
-    if len(tokens) < NGRAM_WIDTH:
-        return set()
-    return {
-        tuple(tokens[index : index + NGRAM_WIDTH])
-        for index in range(len(tokens) - NGRAM_WIDTH + 1)
-    }
+_TOKEN_CHARS: dict[str, str] = {}
 
 
-def _window_units(tokens: Sequence[str]) -> tuple[SourceUnit, ...]:
+@functools.lru_cache(maxsize=None)
+def _packed(tokens: tuple[str, ...]) -> str:
+    """The tokens as one character each: equal text is equal tokens."""
+    return "".join(
+        _TOKEN_CHARS.setdefault(token, chr(len(_TOKEN_CHARS) + 1)) for token in tokens
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _grams(packed: str, width: int) -> frozenset[str]:
+    return frozenset(
+        packed[index : index + width] for index in range(len(packed) - width + 1)
+    )
+
+
+def _longest_run(left: str, right: str, common: frozenset[str]) -> int:
+    """The longest run of tokens in both, given their common n-grams."""
+    if not common:
+        for width in range(NGRAM_WIDTH - 1, 0, -1):
+            if not _grams(left, width).isdisjoint(_grams(right, width)):
+                return width
+        return 0
+    longest = NGRAM_WIDTH
+    for index in range(len(left) - NGRAM_WIDTH + 1):
+        if left[index : index + NGRAM_WIDTH] in common:
+            while (
+                index + longest < len(left)
+                and left[index : index + longest + 1] in right
+            ):
+                longest += 1
+    return longest
+
+
+@functools.lru_cache(maxsize=None)
+def _window_units(tokens: tuple[str, ...]) -> tuple[SourceUnit, ...]:
     if len(tokens) < WINDOW_TOKENS:
         return ()
     last = len(tokens) - WINDOW_TOKENS
@@ -726,18 +757,18 @@ def compare_sources(
     def compare_pair(training_unit: SourceUnit, scored_unit: SourceUnit) -> None:
         if len(training_unit.tokens) < MIN_UNIT_TOKENS:
             return
-        training_ngrams = _ngrams(training_unit.tokens)
         if len(scored_unit.tokens) < MIN_UNIT_TOKENS:
             return
-        scored_ngrams = _ngrams(scored_unit.tokens)
+        training_packed = _packed(training_unit.tokens)
+        scored_packed = _packed(scored_unit.tokens)
+        training_ngrams = _grams(training_packed, NGRAM_WIDTH)
+        scored_ngrams = _grams(scored_packed, NGRAM_WIDTH)
         smaller_set = min(len(training_ngrams), len(scored_ngrams))
         if smaller_set == 0:
             return
-        common = len(training_ngrams & scored_ngrams)
-        matcher = difflib.SequenceMatcher(
-            None, training_unit.tokens, scored_unit.tokens, autojunk=False
-        )
-        longest = matcher.find_longest_match().size
+        shared = training_ngrams & scored_ngrams
+        common = len(shared)
+        longest = _longest_run(training_packed, scored_packed, shared)
         findings.append(
             SimilarityFinding(
                 training_path=training_path,
