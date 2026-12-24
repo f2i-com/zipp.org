@@ -562,6 +562,10 @@ impl<'p> Vm<'p> {
             pending_throw: None,
             pending_new_target: Value::UNDEFINED,
             apply_scratch: Vec::new(),
+            #[cfg(jit_native)]
+            native_sites: Vec::new(),
+            #[cfg(jit_native)]
+            date_day: (0, [1970, 0, 1]),
             pending_eval_frame: false,
             pending_fn_ctor_eval: false,
             fn_ctor_cache: rustc_hash::FxHashMap::default(),

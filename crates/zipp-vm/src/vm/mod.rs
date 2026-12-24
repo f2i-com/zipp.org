@@ -4152,6 +4152,13 @@ pub struct Vm<'p> {
     /// (`Vm::setup_apply_frame`), kept between calls so a call allocates
     /// none. Empty outside one.
     apply_scratch: Vec<Value>,
+    /// The builtins that compiled method calls remember (`engine/native_site.rs`):
+    /// empty until the first.
+    #[cfg(jit_native)]
+    native_sites: Vec<engine::native_site::NativeSite>,
+    /// The day whose year, month and date `Vm::date_field` last found.
+    #[cfg(jit_native)]
+    date_day: (i64, [i32; 3]),
     /// One-shot "the NEXT frame entered runs an eval program" flag, set right
     /// before `execute_eval_program` invokes the compiled eval script and
     /// consumed into `Frame::is_eval` at frame setup (same one-shot idiom as

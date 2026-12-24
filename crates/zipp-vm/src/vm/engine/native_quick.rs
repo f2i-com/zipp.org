@@ -152,7 +152,7 @@ impl<'p> Vm<'p> {
         self.jit_native_result(r)
     }
 
-    fn jit_native_result(&mut self, r: Result<Value, Thrown>) -> u64 {
+    pub(crate) fn jit_native_result(&mut self, r: Result<Value, Thrown>) -> u64 {
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),

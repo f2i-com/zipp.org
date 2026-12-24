@@ -95,6 +95,8 @@ mod lazy_install;
 mod method_inline;
 #[cfg(jit_native)]
 mod native_quick;
+#[cfg(jit_native)]
+pub(crate) mod native_site;
 #[cfg(not(feature = "wasm-no-fs-loader"))]
 mod modules;
 #[cfg(feature = "wasm-no-fs-loader")]

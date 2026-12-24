@@ -1581,6 +1581,9 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         // A primitive method receiver needs strict/sloppy receiver conversion;
         // leave that richer path to setup_call. The NanoID/ordinary-object lane
         // and the common class/object method lane are heap receivers.
+        if let Some(bits) = self.native_site_call(packed_fip, name, recv, base, arg_base, argc) {
+            return bits;
+        }
         if !recv.is_heap() {
             return SELF_CALL_DEOPT;
         }
@@ -4212,6 +4215,9 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             let obj = ((packed_args >> 16) & 0xFFFF) as u16;
             let name = (packed_args >> 32) as u32;
             let recv = self.get(base, obj);
+            if let Some(bits) = self.native_site_call(packed_fip, name, recv, base, arg_base, argc) {
+                return bits;
+            }
             if let Some(callee) = self.jit_suspending_method(packed_fip, recv) {
                 return self.jit_start_suspending(callee, recv, base, arg_base, argc);
             }
@@ -4242,6 +4248,14 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 //    `it.next.bind(it)` without touching `try_builtin_method`).
                 // 2. Class static methods & function own methods (`NodePath.get(...)`).
                 let mut callable_method: Option<(u32, u32, Value)> = None;
+                if recv.is_heap()
+                    && matches!(self.heap.get(recv.heap_index()), HeapObj::Date(_))
+                    && self.native_site_fill(packed_fip, name, recv, key)
+                {
+                    if let Some(bits) = self.native_site_call(packed_fip, name, recv, base, arg_base, argc) {
+                        return bits;
+                    }
+                }
                 // A metered run keeps the route it is charged for.
                 #[cfg(feature = "instrument")]
                 let array_direct = !self.jit.metered();
@@ -4430,6 +4444,11 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                                 && (m.is_ctor || self.ic_site_native(func_id, ip))
                                 && !crate::vm::is_private_key(key) =>
                         {
+                            if self.native_site_fill(packed_fip, name, recv, key) {
+                                if let Some(bits) = self.native_site_call(packed_fip, name, recv, base, arg_base, argc) {
+                                    return bits;
+                                }
+                            }
                             if let Some(id) = self.ic_call_native(func_id, ip, recv, key) {
                                 return self.jit_call_held_native(id, recv, base, arg_base, argc);
                             }
@@ -4473,6 +4492,11 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 } else if recv.is_number() && array_direct {
                     // `n.toFixed(2)`, `n.toString()`: no call cache holds a
                     // Number receiver, so these too went the long way round.
+                    if self.native_site_fill(packed_fip, name, recv, key) {
+                        if let Some(bits) = self.native_site_call(packed_fip, name, recv, base, arg_base, argc) {
+                            return bits;
+                        }
+                    }
                     match self.try_builtin_method(recv, key, base, arg_base, argc) {
                         Ok(Some(v)) => return v.bits(),
                         Ok(None) => {}
@@ -4532,6 +4556,11 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                         && matches!(self.heap.get(recv.heap_index()), HeapObj::Object(m) if m.class.is_none())
                         && !crate::vm::is_private_key(key)
                     {
+                        if self.native_site_fill(packed_fip, name, recv, key) {
+                            if let Some(bits) = self.native_site_call(packed_fip, name, recv, base, arg_base, argc) {
+                                return bits;
+                            }
+                        }
                         if let Some(id) = self.ic_call_native(func_id, ip, recv, key) {
                             return self.jit_call_held_native(id, recv, base, arg_base, argc);
                         }

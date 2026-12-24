@@ -3701,15 +3701,7 @@ impl<'p> Vm<'p> {
             // `Math.random` as a first-class namespace method. Direct calls use
             // ordinary dynamic property dispatch too, so replacing this own
             // property is observable exactly like any other Math method.
-            MATH_RANDOM => {
-                let mut x = self.rng_state;
-                x ^= x >> 12;
-                x ^= x << 25;
-                x ^= x >> 27;
-                self.rng_state = x;
-                let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-                Value::num((r >> 11) as f64 / (1u64 << 53) as f64)
-            }
+            MATH_RANDOM => self.math_random(),
             // `Math.sumPrecise(iterable)`: correctly-rounded sum. Every element must
             // already BE a Number (no coercion) — else a TypeError (the iterator is
             // closed). Spec 2024 proposal.
@@ -5772,6 +5764,18 @@ impl<'p> Vm<'p> {
             id if id >= plugin_host::PLUGIN_NATIVE_BASE => self.call_plugin_native(id, args)?,
             _ => Value::UNDEFINED,
         })
+    }
+
+    /// The next `Math.random()` (xorshift64*).
+    #[inline]
+    pub(crate) fn math_random(&mut self) -> Value {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        Value::num((r >> 11) as f64 / (1u64 << 53) as f64)
     }
 
     #[inline(never)]
