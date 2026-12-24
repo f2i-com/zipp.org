@@ -165,7 +165,7 @@ impl<'p> Vm<'p> {
                     }
                     (dst, None)
                 }
-                _ => match crate::codegen::writes_reg(i) {
+                _ => match crate::codegen::result_reg(i) {
                     Some(d) => (d, None),
                     None => continue,
                 },

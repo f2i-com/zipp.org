@@ -5366,6 +5366,59 @@ pub(crate) fn local_callable_defs(proto: &FuncProto, self_fid: u32) -> FxHashMap
     cand
 }
 
+/// The register `i` leaves its result in, whatever tiers take `i`: for a walk
+/// over any bytecode that tracks what registers hold. (`writes_reg` lists only
+/// the ops the register tiers model, `dst_of` those Tier O builds.) The ops
+/// with more than one result (`IterNext` and the like) name their first.
+pub(crate) fn result_reg(i: &Instr) -> Option<u16> {
+    super::super::writes_reg(i).or_else(|| dst_of(i)).or(match *i {
+        Instr::LoadHole { dst, .. }
+        | Instr::LoadGlobalDyn { dst, .. }
+        | Instr::LoadGlobalOrUndefinedDyn { dst, .. }
+        | Instr::ObjectRestDyn { dst, .. }
+        | Instr::MakeClass { dst, .. }
+        | Instr::Yield { dst, .. }
+        | Instr::Await { dst, .. }
+        | Instr::GetIteratorObj { dst, .. }
+        | Instr::GetAsyncIterator { dst, .. }
+        | Instr::ForAwaitNext { dst, .. }
+        | Instr::SuperBase { dst, .. }
+        | Instr::SuperMethod { dst, .. }
+        | Instr::SuperMethodComputed { dst, .. }
+        | Instr::SuperMethodObj { dst, .. }
+        | Instr::SuperMethodObjComputed { dst, .. }
+        | Instr::SuperMethodSpread { dst, .. }
+        | Instr::SuperMethodComputedSpread { dst, .. }
+        | Instr::SuperGetComputed { dst, .. }
+        | Instr::SuperGetRef { dst, .. }
+        | Instr::SuperGetRefComputed { dst, .. }
+        | Instr::SuperGetObj { dst, .. }
+        | Instr::SuperGetObjComputed { dst, .. }
+        | Instr::CallMethodComputedSpread { dst, .. }
+        | Instr::NewWeakMap { dst, .. }
+        | Instr::NewWeakSet { dst, .. }
+        | Instr::NewWeakRef { dst, .. }
+        | Instr::NewBox { dst, .. }
+        | Instr::NewPromise { dst, .. }
+        | Instr::NewError { dst, .. }
+        | Instr::NewSpill { dst, .. }
+        | Instr::LoadSpill { dst, .. }
+        | Instr::LoadUpvalDyn { dst, .. }
+        | Instr::ToObject { dst, .. }
+        | Instr::MakeSymbol { dst, .. }
+        | Instr::BigIntFrom { dst, .. }
+        | Instr::ImportCall { dst, .. }
+        | Instr::ImportMeta { dst, .. }
+        | Instr::DirectEval { dst, .. }
+        | Instr::DeleteGlobal { dst, .. }
+        | Instr::TemplateGetCached { dst, .. }
+        | Instr::DateNew { dst, .. }
+        | Instr::DateUTC { dst, .. }
+        | Instr::DateParse { dst, .. } => Some(dst),
+        _ => None,
+    })
+}
+
 fn dst_of(i: &Instr) -> Option<u16> {
     match *i {
         Instr::LoadInt { dst, .. }

@@ -256,7 +256,7 @@ impl Vm<'_> {
             let (Instr::GetIndex { obj, .. } | Instr::SetIndex { obj, .. }) = *ins else {
                 continue;
             };
-            let writes = |k: &usize| crate::codegen::writes_reg(&code[*k]) == Some(obj);
+            let writes = |k: &usize| crate::codegen::result_reg(&code[*k]) == Some(obj);
             let v = match bounds {
                 Some(_) => self.loop_value(code, (head, end), base, ip, obj, 0),
                 None => match (0..ip).rev().find(writes).map(|k| code[k]) {
@@ -312,7 +312,7 @@ impl Vm<'_> {
         r: u16,
         depth: u8,
     ) -> Option<Value> {
-        let writes = |k: &usize| crate::codegen::writes_reg(&code[*k]) == Some(r);
+        let writes = |k: &usize| crate::codegen::result_reg(&code[*k]) == Some(r);
         let writer = (span.0..at).rev().find(writes);
         match writer.map(|k| (k, code[k])) {
             Some((_, Instr::LoadGlobal { idx, .. })) => self.globals.get(idx as usize).copied(),
@@ -334,7 +334,7 @@ impl Vm<'_> {
     fn steps(&self, code: &[Instr], span: (usize, usize), at: usize, r: u16) -> bool {
         code[at..=span.1]
             .iter()
-            .filter(|i| crate::codegen::writes_reg(i) == Some(r))
+            .filter(|i| crate::codegen::result_reg(i) == Some(r))
             .all(|i| matches!(*i, Instr::AddInt { dst, a, .. } if dst == a))
     }
 

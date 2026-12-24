@@ -2514,7 +2514,7 @@ impl<'p> Vm<'p> {
         if allow_fn_tables {
             write_count.resize(nregs, 0);
             for ci in code {
-                if let Some(d) = crate::codegen::writes_reg(ci) {
+                if let Some(d) = crate::codegen::result_reg(ci) {
                     if (d as usize) < nregs {
                         write_count[d as usize] = write_count[d as usize].saturating_add(1);
                     }
@@ -2825,7 +2825,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 _ => {
-                    if let Some(d) = crate::codegen::writes_reg(instr) {
+                    if let Some(d) = crate::codegen::result_reg(instr) {
                         if (d as usize) < nregs {
                             reg_watched[d as usize] = None;
                             reg_val_hint[d as usize] = None;
