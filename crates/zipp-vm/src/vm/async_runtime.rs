@@ -173,6 +173,13 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `await` of a call that is waiting itself runs the call's next jobs in
+    /// place while they are the next in the queue (`await_callee_in_place`).
+    #[inline]
+    fn await_callee_enabled() = "ZIPP_NO_AWAIT_CALLEE"
+}
+
+env_off_switch! {
     /// Record intrinsic Promise.all fulfillments eagerly while retaining
     /// the observable result settlement in the correct FIFO position.
     #[inline]
@@ -2941,9 +2948,9 @@ impl<'p> Vm<'p> {
             }
             _ => return None,
         }
-        let budget = self.async_inline_budget;
+        let (budget, me) = (self.async_inline_budget, self.async_inline_activation);
         let stop = self.async_gen_run(g, Resume::Value(sent), true)?;
-        self.async_inline_frame = frame_idx;
+        (self.async_inline_frame, self.async_inline_activation) = (frame_idx, me);
         // Requests the body made of its own generator come after this one.
         let queued = matches!(self.heap.get(g), HeapObj::AsyncGenerator(s) if !s.queue.is_empty());
         if let AsyncGenStop::Yield(v) | AsyncGenStop::Done(v) = stop {
@@ -2962,7 +2969,9 @@ impl<'p> Vm<'p> {
             if let HeapObj::AsyncGenerator(s) = self.heap.get_mut(g) {
                 s.queue.push_front(crate::heap::AsyncGenRequest { kind: 0, arg: sent, promise: p });
             }
-            self.await_operand(v, g);
+            if !std::mem::take(&mut self.await_subscribed) {
+                self.await_operand(v, g);
+            }
             self.service_deferred_async_gen();
             return Some(false);
         }
@@ -4119,13 +4128,7 @@ impl<'p> Vm<'p> {
     /// [`Self::drive_async_gen`] as a job of its own, whose settled awaits can
     /// go on in place (see [`Self::await_continue_in_place`]).
     fn drive_async_gen_job(&mut self, idx: u32, input: Resume) {
-        let saved = (self.async_inline_frame, self.async_inline_budget);
-        let armed = async_settled_trampoline_enabled();
-        self.async_inline_frame = usize::MAX;
-        self.async_inline_budget = if armed { 1024 } else { 0 };
-        self.drive_async_gen_from(idx, input, armed);
-        self.async_inline_frame = saved.0;
-        self.async_inline_budget = saved.1;
+        self.drive_async_gen_from(idx, input, async_settled_trampoline_enabled());
     }
 
     fn drive_async_gen_from(&mut self, idx: u32, mut input: Resume, armed: bool) {
@@ -4190,7 +4193,9 @@ impl<'p> Vm<'p> {
         let Some(stop) = self.async_gen_run(idx, input, armed) else { return };
         if let AsyncGenStop::Await(v) = stop {
             // Parked: subscribe; the front promise stays pending.
-            self.await_operand(v, idx);
+            if !std::mem::take(&mut self.await_subscribed) {
+                self.await_operand(v, idx);
+            }
             return self.service_deferred_async_gen();
         }
         let front = match self.heap.get_mut(idx) {
@@ -4264,7 +4269,7 @@ impl<'p> Vm<'p> {
                 .unwrap_or(Value::UNDEFINED),
         });
         if armed {
-            self.async_inline_frame = stop;
+            (self.async_inline_frame, self.async_inline_activation) = (stop, idx);
         }
         // Resume after the suspending op, delivering the sent/awaited value. The
         // op at `resume_ip` is a Yield (resumed by `.next(v)`) or Await (resumed
@@ -5510,13 +5515,88 @@ impl<'p> Vm<'p> {
     /// settled-await state (`async_inline_frame`, `async_inline_budget`) and puts
     /// back the one it found: a body run from inside another's (an async call, a
     /// nested drain) must neither inherit nor consume the outer one's.
-    fn drive_async(&mut self, idx: u32, input: Resume) {
-        let saved = (self.async_inline_frame, self.async_inline_budget);
+    ///
+    /// `budget`: how many settled awaits can go on in place; what is left of it
+    /// is returned.
+    fn run_async_resume(&mut self, activation: u32, input: Resume, budget: u32) -> u32 {
+        let saved = (self.async_inline_frame, self.async_inline_activation, self.async_inline_budget);
         self.async_inline_frame = usize::MAX;
-        self.async_inline_budget = 0;
-        self.drive_async_body(idx, input);
-        self.async_inline_frame = saved.0;
-        self.async_inline_budget = saved.1;
+        self.async_inline_budget = budget;
+        if matches!(self.heap.get(activation), HeapObj::AsyncGenerator(_)) {
+            self.drive_async_gen_job(activation, input);
+        } else {
+            self.drive_async_body(activation, input);
+        }
+        let left = self.async_inline_budget;
+        (self.async_inline_frame, self.async_inline_activation, self.async_inline_budget) = saved;
+        left
+    }
+
+    /// [`Self::await_continue_in_place`] with jobs waiting: `await v` of the
+    /// promise of a call that is itself at an `await`, when that call's resume
+    /// is the next job.
+    ///
+    /// This activation queues for `v` first, as `await` does, and then the
+    /// callee's jobs run here for as long as they are the next ones. Its own
+    /// resume, which settling `v` queued in its place, is mostly the next one
+    /// then: nothing had to be parked. Else it suspends, with that done
+    /// already (`await_subscribed`).
+    #[inline(never)]
+    fn await_callee_in_place(&mut self, v: Value) -> Option<Value> {
+        /// Each level holds the native stack of a body and its runner, and is
+        /// one of the nested runs a sandbox allows few of.
+        const MAX_NEST: u32 = if cfg!(feature = "safe-sandbox") { 2 } else { 8 };
+        if !v.is_heap() || self.async_nest >= MAX_NEST || self.reentry_exhausted() || !await_callee_enabled() {
+            return None;
+        }
+        #[cfg(jit_native)]
+        if self.at_call_cap() {
+            return None;
+        }
+        let p = v.heap_index();
+        if !matches!(self.heap.get(p), HeapObj::Promise { state: PromiseState::Pending, .. }) {
+            return None;
+        }
+        let me = self.async_inline_activation;
+        let mut subscribed = false;
+        while let Some(Microtask::AsyncResume { activation, input }) = self.microtasks.front().map(Microtask::copied) {
+            if activation == me {
+                let Resume::Value(r) = input else { break };
+                self.take_next_job();
+                self.async_inline_budget = self.async_inline_budget.saturating_sub(1);
+                asyncstats::inline_await();
+                return Some(r);
+            }
+            let callee = match self.heap.get(activation) {
+                HeapObj::AsyncState(a) => a.result == p && matches!(a.state, GenState::Suspended(_)),
+                HeapObj::AsyncGenerator(g) => {
+                    g.queue.front().is_some_and(|r| r.promise == p) && matches!(g.state, GenState::Suspended(_))
+                }
+                _ => false,
+            };
+            if !callee || self.async_inline_budget <= 1 {
+                break;
+            }
+            if !subscribed {
+                subscribed = true;
+                self.settle_subscribe(p, me);
+            }
+            self.take_next_job();
+            self.active_microtasks.push(Microtask::AsyncResume { activation, input });
+            self.async_nest += 1;
+            self.async_inline_budget = self.run_async_resume(activation, input, self.async_inline_budget - 1).max(1);
+            self.async_nest -= 1;
+            self.active_microtasks.pop();
+        }
+        self.await_subscribed = subscribed;
+        None
+    }
+
+    /// Take the next job off the queue, as the drain does.
+    #[inline]
+    fn take_next_job(&mut self) {
+        drop(self.microtasks.pop_front());
+        self.microtasks_old = self.microtasks_old.saturating_sub(1);
     }
 
     /// The value an `Await` at frame `frame_idx` continues with in place, or
@@ -5537,11 +5617,11 @@ impl<'p> Vm<'p> {
     /// is a Get) suspend as before.
     #[inline]
     pub(crate) fn await_continue_in_place(&mut self, frame_idx: usize, v: Value) -> Option<Value> {
-        if frame_idx != self.async_inline_frame
-            || self.async_inline_budget == 0
-            || !self.microtasks.is_empty()
-        {
+        if frame_idx != self.async_inline_frame || self.async_inline_budget == 0 {
             return None;
+        }
+        if !self.microtasks.is_empty() {
+            return self.await_callee_in_place(v);
         }
         let r = self.await_settled_inline(v)?;
         self.async_inline_budget -= 1;
@@ -5621,9 +5701,6 @@ impl<'p> Vm<'p> {
         // popped, `to_promise` and `resolve` can run a `then` getter whose
         // own frames (an async generator's body) start at `stop` again.
         let armed = async_settled_trampoline_enabled();
-        if armed {
-            self.async_inline_budget = 1024;
-        }
         // The activation owns and traces its immutable callee. Reuse the
         // captured identity for every resumed frame, without a side-table lookup.
         let outcome = loop {
@@ -5650,7 +5727,7 @@ impl<'p> Vm<'p> {
             // A mapped `arguments` object aliases every resumed frame window.
             self.relink_mapped_args(idx, stop, new_base);
             if armed {
-                self.async_inline_frame = stop;
+                (self.async_inline_frame, self.async_inline_activation) = (stop, idx);
             }
             // Position the resume point and deliver the awaited value/rejection.
             let outcome = match resume_input {
@@ -5679,10 +5756,12 @@ impl<'p> Vm<'p> {
                 break outcome;
             };
 
+            // Queued for what it awaits already (`await_callee_in_place`).
+            let subscribed = std::mem::take(&mut self.await_subscribed);
             // A settled native promise already has the value or reason
             // needed for the next job. Read it once, including when another
             // job is waiting and the continuation must go to the queue.
-            let settled = if awaited.is_heap() {
+            let settled = if awaited.is_heap() && !subscribed {
                 self.settled_await(awaited.heap_index())
             } else {
                 None
@@ -5704,7 +5783,9 @@ impl<'p> Vm<'p> {
                 a.regs = crate::vm::move_vec(back);
                 a.handlers = crate::vm::move_vec(handlers);
             }
-            self.async_wait(idx, awaited, settled);
+            if !subscribed {
+                self.async_wait(idx, awaited, settled);
+            }
             self.service_deferred_async_gen();
             return;
         };
@@ -5853,11 +5934,8 @@ impl<'p> Vm<'p> {
             // throwing the rejection reason in at the await point). An async
             // generator routes to its own driver.
             Microtask::AsyncResume { activation, input } => {
-                if matches!(self.heap.get(activation), HeapObj::AsyncGenerator(_)) {
-                    self.drive_async_gen_job(activation, input);
-                } else {
-                    self.drive_async(activation, input);
-                }
+                let budget = if async_settled_trampoline_enabled() { 1024 } else { 0 };
+                self.run_async_resume(activation, input, budget);
             }
             Microtask::CombinatorStep { combinator, index, arg } => {
                 self.combinator_step(combinator, index, ReactionKind::Fulfill, arg)

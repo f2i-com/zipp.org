@@ -1,0 +1,6759 @@
+--- one plain 0
+= 0
+= 1
+= 2
+ok
+--- one plain 16
+t 0
+t 1
+= 0
+t 2
+t 3
+= 1
+t 4
+t 5
+= 2
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- one holding 0
+= 0
+= 1
+= 2
+ok
+--- one holding 16
+t 0
+t 1
+= 0
+t 2
+t 3
+= 1
+t 4
+t 5
+= 2
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- one first 0
+early 0
+= 0
+early 1
+= 1
+early 2
+= 2
+ok
+--- one first 16
+t 0
+t 1
+t 2
+early 0
+= 0
+t 3
+t 4
+early 1
+= 1
+t 5
+t 6
+early 2
+= 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- one caught 0
+= 0
+done 0
+= 1
+done 1
+= 2
+done 2
+ok
+--- one caught 16
+t 0
+t 1
+t 2
+= 0
+done 0
+t 3
+t 4
+= 1
+done 1
+t 5
+t 6
+= 2
+done 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- one between 0
+mine 0
+= 0
+mine 1
+= 1
+mine 2
+= 2
+ok
+--- one between 16
+t 0
+t 1
+mine 0
+t 2
+= 0
+t 3
+mine 1
+t 4
+= 1
+t 5
+mine 2
+t 6
+= 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- one late 0
+= 0
+= 1
+= 2
+ok
+--- one late 16
+t 0
+t 1
+t 2
+= 0
+t 3
+t 4
+= 1
+t 5
+t 6
+= 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- one twice 0
+= 1 2
+ok
+--- one twice 16
+t 0
+t 1
+t 2
+t 3
+= 1 2
+t 4
+ok
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- one inGenerator 0
+= 0
+= 1
+= 2
+ok
+--- one inGenerator 16
+t 0
+t 1
+t 2
+t 3
+t 4
+= 0
+t 5
+t 6
+t 7
+t 8
+= 1
+t 9
+t 10
+t 11
+t 12
+= 2
+t 13
+t 14
+ok
+t 15
+--- one yielded 0
+= 0
+= 1
+= 2
+ok
+--- one yielded 16
+t 0
+t 1
+t 2
+t 3
+= 0
+t 4
+t 5
+t 6
+= 1
+t 7
+t 8
+t 9
+= 2
+t 10
+t 11
+ok
+t 12
+t 13
+t 14
+t 15
+--- two plain 0
+two
+= 1
+two
+= 2
+two
+= 3
+ok
+--- two plain 16
+t 0
+two
+t 1
+t 2
+= 1
+t 3
+two
+t 4
+t 5
+= 2
+t 6
+two
+t 7
+t 8
+= 3
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- two holding 0
+two
+= 1
+two
+= 2
+two
+= 3
+ok
+--- two holding 16
+t 0
+two
+t 1
+t 2
+= 1
+t 3
+two
+t 4
+t 5
+= 2
+t 6
+two
+t 7
+t 8
+= 3
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- two first 0
+two
+early 1
+= 1
+two
+early 2
+= 2
+two
+early 3
+= 3
+ok
+--- two first 16
+t 0
+t 1
+two
+t 2
+t 3
+early 1
+= 1
+t 4
+two
+t 5
+t 6
+early 2
+= 2
+t 7
+two
+t 8
+t 9
+early 3
+= 3
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- two caught 0
+two
+= 1
+done 0
+two
+= 2
+done 1
+two
+= 3
+done 2
+ok
+--- two caught 16
+t 0
+t 1
+two
+t 2
+t 3
+= 1
+done 0
+t 4
+two
+t 5
+t 6
+= 2
+done 1
+t 7
+two
+t 8
+t 9
+= 3
+done 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- two between 0
+two
+mine 0
+= 1
+two
+mine 1
+= 2
+two
+mine 2
+= 3
+ok
+--- two between 16
+t 0
+t 1
+two
+mine 0
+t 2
+t 3
+= 1
+t 4
+two
+mine 1
+t 5
+t 6
+= 2
+t 7
+two
+mine 2
+t 8
+t 9
+= 3
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- two late 0
+two
+= 1
+two
+= 2
+two
+= 3
+ok
+--- two late 16
+t 0
+t 1
+two
+t 2
+t 3
+= 1
+t 4
+two
+t 5
+t 6
+= 2
+t 7
+two
+t 8
+t 9
+= 3
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- two twice 0
+two
+two
+= 2 3
+ok
+--- two twice 16
+t 0
+t 1
+two
+two
+t 2
+t 3
+t 4
+= 2 3
+t 5
+ok
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- two inGenerator 0
+two
+= 1
+two
+= 2
+two
+= 3
+ok
+--- two inGenerator 16
+t 0
+t 1
+two
+t 2
+t 3
+t 4
+t 5
+= 1
+t 6
+two
+t 7
+t 8
+t 9
+t 10
+= 2
+t 11
+two
+t 12
+t 13
+t 14
+t 15
+= 3
+ok
+--- two yielded 0
+two
+= 1
+two
+= 2
+two
+= 3
+ok
+--- two yielded 16
+t 0
+t 1
+two
+t 2
+t 3
+t 4
+= 1
+t 5
+two
+t 6
+t 7
+t 8
+= 2
+t 9
+two
+t 10
+t 11
+t 12
+= 3
+t 13
+t 14
+ok
+t 15
+--- pends plain 0
+= 0
+= 1
+= 2
+ok
+--- pends plain 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+= 0
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+= 1
+t 12
+t 13
+t 14
+t 15
+= 2
+ok
+--- pends holding 0
+= 0
+= 1
+= 2
+ok
+--- pends holding 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+= 0
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+= 1
+t 12
+t 13
+t 14
+t 15
+= 2
+ok
+--- pends first 0
+early 0
+= 0
+early 1
+= 1
+early 2
+= 2
+ok
+--- pends first 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+early 0
+= 0
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+early 1
+= 1
+t 13
+t 14
+t 15
+early 2
+= 2
+ok
+--- pends caught 0
+= 0
+done 0
+= 1
+done 1
+= 2
+done 2
+ok
+--- pends caught 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+= 0
+done 0
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+= 1
+done 1
+t 13
+t 14
+t 15
+= 2
+done 2
+ok
+--- pends between 0
+mine 0
+= 0
+mine 1
+= 1
+mine 2
+= 2
+ok
+--- pends between 16
+t 0
+t 1
+mine 0
+t 2
+t 3
+t 4
+t 5
+t 6
+= 0
+t 7
+mine 1
+t 8
+t 9
+t 10
+t 11
+t 12
+= 1
+t 13
+mine 2
+t 14
+t 15
+= 2
+ok
+--- pends late 0
+= 0
+= 1
+= 2
+ok
+--- pends late 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+= 0
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+= 1
+t 13
+t 14
+t 15
+= 2
+ok
+--- pends twice 0
+= 1 2
+ok
+--- pends twice 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+= 1 2
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- pends inGenerator 0
+= 0
+= 1
+= 2
+ok
+--- pends inGenerator 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+= 0
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+= 1
+= 2
+ok
+--- pends yielded 0
+= 0
+= 1
+= 2
+ok
+--- pends yielded 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+= 0
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+= 1
+t 15
+= 2
+ok
+--- pendsFirst plain 0
+= 0
+= 1
+= 2
+ok
+--- pendsFirst plain 16
+t 0
+t 1
+t 2
+t 3
+t 4
+= 0
+t 5
+t 6
+t 7
+t 8
+t 9
+= 1
+t 10
+t 11
+t 12
+t 13
+t 14
+= 2
+t 15
+ok
+--- pendsFirst holding 0
+= 0
+= 1
+= 2
+ok
+--- pendsFirst holding 16
+t 0
+t 1
+t 2
+t 3
+t 4
+= 0
+t 5
+t 6
+t 7
+t 8
+t 9
+= 1
+t 10
+t 11
+t 12
+t 13
+t 14
+= 2
+t 15
+ok
+--- pendsFirst first 0
+early 0
+= 0
+early 1
+= 1
+early 2
+= 2
+ok
+--- pendsFirst first 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+early 0
+= 0
+t 6
+t 7
+t 8
+t 9
+t 10
+early 1
+= 1
+t 11
+t 12
+t 13
+t 14
+t 15
+early 2
+= 2
+ok
+--- pendsFirst caught 0
+= 0
+done 0
+= 1
+done 1
+= 2
+done 2
+ok
+--- pendsFirst caught 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+= 0
+done 0
+t 6
+t 7
+t 8
+t 9
+t 10
+= 1
+done 1
+t 11
+t 12
+t 13
+t 14
+t 15
+= 2
+done 2
+ok
+--- pendsFirst between 0
+mine 0
+= 0
+mine 1
+= 1
+mine 2
+= 2
+ok
+--- pendsFirst between 16
+t 0
+t 1
+mine 0
+t 2
+t 3
+t 4
+t 5
+= 0
+t 6
+mine 1
+t 7
+t 8
+t 9
+t 10
+= 1
+t 11
+mine 2
+t 12
+t 13
+t 14
+t 15
+= 2
+ok
+--- pendsFirst late 0
+= 0
+= 1
+= 2
+ok
+--- pendsFirst late 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+= 0
+t 6
+t 7
+t 8
+t 9
+t 10
+= 1
+t 11
+t 12
+t 13
+t 14
+t 15
+= 2
+ok
+--- pendsFirst twice 0
+= 1 2
+ok
+--- pendsFirst twice 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+= 1 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- pendsFirst inGenerator 0
+= 0
+= 1
+= 2
+ok
+--- pendsFirst inGenerator 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+= 0
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+= 1
+t 15
+= 2
+ok
+--- pendsFirst yielded 0
+= 0
+= 1
+= 2
+ok
+--- pendsFirst yielded 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+= 0
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+= 1
+t 13
+t 14
+t 15
+= 2
+ok
+--- throws plain 0
+caught t0
+--- throws plain 16
+t 0
+t 1
+t 2
+caught t0
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- throws holding 0
+caught t0
+--- throws holding 16
+t 0
+t 1
+t 2
+caught t0
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- throws first 0
+early E:t0
+caught t0
+--- throws first 16
+t 0
+t 1
+t 2
+early E:t0
+t 3
+caught t0
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- throws caught 0
+x t0
+done 0
+x t1
+done 1
+x t2
+done 2
+ok
+--- throws caught 16
+t 0
+t 1
+t 2
+x t0
+done 0
+t 3
+t 4
+x t1
+done 1
+t 5
+t 6
+x t2
+done 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- throws between 0
+mine 0
+caught t0
+--- throws between 16
+t 0
+t 1
+mine 0
+t 2
+t 3
+caught t0
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- throws late 0
+caught t0
+--- throws late 16
+t 0
+t 1
+t 2
+t 3
+caught t0
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- throws twice 0
+caught t1
+--- throws twice 16
+t 0
+t 1
+t 2
+t 3
+caught t1
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- throws inGenerator 0
+caught t0
+--- throws inGenerator 16
+t 0
+t 1
+t 2
+t 3
+t 4
+caught t0
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- throws yielded 0
+caught t0
+--- throws yielded 16
+t 0
+t 1
+t 2
+t 3
+t 4
+caught t0
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- rejects plain 0
+caught r0
+--- rejects plain 16
+t 0
+t 1
+t 2
+t 3
+t 4
+caught r0
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- rejects holding 0
+caught r0
+--- rejects holding 16
+t 0
+t 1
+t 2
+t 3
+t 4
+caught r0
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- rejects first 0
+early E:r0
+caught r0
+--- rejects first 16
+t 0
+t 1
+t 2
+t 3
+t 4
+early E:r0
+t 5
+caught r0
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- rejects caught 0
+x r0
+done 0
+x r1
+done 1
+x r2
+done 2
+ok
+--- rejects caught 16
+t 0
+t 1
+t 2
+t 3
+t 4
+x r0
+done 0
+t 5
+t 6
+t 7
+t 8
+x r1
+done 1
+t 9
+t 10
+t 11
+t 12
+x r2
+done 2
+t 13
+ok
+t 14
+t 15
+--- rejects between 0
+mine 0
+caught r0
+--- rejects between 16
+t 0
+t 1
+mine 0
+t 2
+t 3
+t 4
+t 5
+caught r0
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- rejects late 0
+caught r0
+--- rejects late 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+caught r0
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- rejects twice 0
+caught r1
+--- rejects twice 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+caught r1
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- rejects inGenerator 0
+caught r0
+--- rejects inGenerator 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+caught r0
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- rejects yielded 0
+caught r0
+--- rejects yielded 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+caught r0
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- returnsPromise plain 0
+= 0
+= 1
+= 2
+ok
+--- returnsPromise plain 16
+t 0
+t 1
+t 2
+t 3
+= 0
+t 4
+t 5
+t 6
+t 7
+= 1
+t 8
+t 9
+t 10
+t 11
+= 2
+t 12
+ok
+t 13
+t 14
+t 15
+--- returnsPromise holding 0
+= 0
+= 1
+= 2
+ok
+--- returnsPromise holding 16
+t 0
+t 1
+t 2
+t 3
+= 0
+t 4
+t 5
+t 6
+t 7
+= 1
+t 8
+t 9
+t 10
+t 11
+= 2
+t 12
+ok
+t 13
+t 14
+t 15
+--- returnsPromise first 0
+early 0
+= 0
+early 1
+= 1
+early 2
+= 2
+ok
+--- returnsPromise first 16
+t 0
+t 1
+t 2
+t 3
+t 4
+early 0
+= 0
+t 5
+t 6
+t 7
+t 8
+early 1
+= 1
+t 9
+t 10
+t 11
+t 12
+early 2
+= 2
+t 13
+ok
+t 14
+t 15
+--- returnsPromise caught 0
+= 0
+done 0
+= 1
+done 1
+= 2
+done 2
+ok
+--- returnsPromise caught 16
+t 0
+t 1
+t 2
+t 3
+t 4
+= 0
+done 0
+t 5
+t 6
+t 7
+t 8
+= 1
+done 1
+t 9
+t 10
+t 11
+t 12
+= 2
+done 2
+t 13
+ok
+t 14
+t 15
+--- returnsPromise between 0
+mine 0
+= 0
+mine 1
+= 1
+mine 2
+= 2
+ok
+--- returnsPromise between 16
+t 0
+t 1
+mine 0
+t 2
+t 3
+t 4
+= 0
+t 5
+mine 1
+t 6
+t 7
+t 8
+= 1
+t 9
+mine 2
+t 10
+t 11
+t 12
+= 2
+t 13
+ok
+t 14
+t 15
+--- returnsPromise late 0
+= 0
+= 1
+= 2
+ok
+--- returnsPromise late 16
+t 0
+t 1
+t 2
+t 3
+t 4
+= 0
+t 5
+t 6
+t 7
+t 8
+= 1
+t 9
+t 10
+t 11
+t 12
+= 2
+t 13
+ok
+t 14
+t 15
+--- returnsPromise twice 0
+= 1 2
+ok
+--- returnsPromise twice 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+= 1 2
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- returnsPromise inGenerator 0
+= 0
+= 1
+= 2
+ok
+--- returnsPromise inGenerator 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+= 0
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+= 1
+t 13
+t 14
+t 15
+= 2
+ok
+--- returnsPromise yielded 0
+= 0
+= 1
+= 2
+ok
+--- returnsPromise yielded 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+= 0
+t 6
+t 7
+t 8
+t 9
+t 10
+= 1
+t 11
+t 12
+t 13
+t 14
+t 15
+= 2
+ok
+--- returnsThenable plain 0
+then
+= 0
+then
+= 1
+then
+= 2
+ok
+--- returnsThenable plain 16
+t 0
+t 1
+then
+t 2
+= 0
+t 3
+t 4
+then
+t 5
+= 1
+t 6
+t 7
+then
+t 8
+= 2
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- returnsThenable holding 0
+then
+= 0
+then
+= 1
+then
+= 2
+ok
+--- returnsThenable holding 16
+t 0
+t 1
+then
+t 2
+= 0
+t 3
+t 4
+then
+t 5
+= 1
+t 6
+t 7
+then
+t 8
+= 2
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- returnsThenable first 0
+then
+early 0
+= 0
+then
+early 1
+= 1
+then
+early 2
+= 2
+ok
+--- returnsThenable first 16
+t 0
+t 1
+t 2
+then
+t 3
+early 0
+= 0
+t 4
+t 5
+then
+t 6
+early 1
+= 1
+t 7
+t 8
+then
+t 9
+early 2
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- returnsThenable caught 0
+then
+= 0
+done 0
+then
+= 1
+done 1
+then
+= 2
+done 2
+ok
+--- returnsThenable caught 16
+t 0
+t 1
+t 2
+then
+t 3
+= 0
+done 0
+t 4
+t 5
+then
+t 6
+= 1
+done 1
+t 7
+t 8
+then
+t 9
+= 2
+done 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- returnsThenable between 0
+mine 0
+then
+= 0
+mine 1
+then
+= 1
+mine 2
+then
+= 2
+ok
+--- returnsThenable between 16
+t 0
+t 1
+mine 0
+t 2
+then
+t 3
+= 0
+t 4
+mine 1
+t 5
+then
+t 6
+= 1
+t 7
+mine 2
+t 8
+then
+t 9
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- returnsThenable late 0
+then
+= 0
+then
+= 1
+then
+= 2
+ok
+--- returnsThenable late 16
+t 0
+t 1
+t 2
+then
+t 3
+= 0
+t 4
+t 5
+then
+t 6
+= 1
+t 7
+t 8
+then
+t 9
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- returnsThenable twice 0
+then
+then
+= 1 2
+ok
+--- returnsThenable twice 16
+t 0
+t 1
+t 2
+then
+then
+t 3
+t 4
+= 1 2
+t 5
+ok
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- returnsThenable inGenerator 0
+then
+= 0
+then
+= 1
+then
+= 2
+ok
+--- returnsThenable inGenerator 16
+t 0
+t 1
+t 2
+then
+t 3
+t 4
+t 5
+= 0
+t 6
+t 7
+then
+t 8
+t 9
+t 10
+= 1
+t 11
+t 12
+then
+t 13
+t 14
+t 15
+= 2
+ok
+--- returnsThenable yielded 0
+then
+= 0
+then
+= 1
+then
+= 2
+ok
+--- returnsThenable yielded 16
+t 0
+t 1
+t 2
+then
+t 3
+t 4
+= 0
+t 5
+t 6
+then
+t 7
+t 8
+= 1
+t 9
+t 10
+then
+t 11
+t 12
+= 2
+t 13
+t 14
+ok
+t 15
+--- queues plain 0
+job 0
+= 0
+job 1
+= 1
+job 2
+= 2
+ok
+--- queues plain 16
+t 0
+t 1
+job 0
+= 0
+t 2
+t 3
+job 1
+= 1
+t 4
+t 5
+job 2
+= 2
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queues holding 0
+job 0
+= 0
+job 1
+= 1
+job 2
+= 2
+ok
+--- queues holding 16
+t 0
+t 1
+job 0
+= 0
+t 2
+t 3
+job 1
+= 1
+t 4
+t 5
+job 2
+= 2
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queues first 0
+job 0
+early 0
+= 0
+job 1
+early 1
+= 1
+job 2
+early 2
+= 2
+ok
+--- queues first 16
+t 0
+t 1
+t 2
+job 0
+early 0
+= 0
+t 3
+t 4
+job 1
+early 1
+= 1
+t 5
+t 6
+job 2
+early 2
+= 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queues caught 0
+job 0
+= 0
+done 0
+job 1
+= 1
+done 1
+job 2
+= 2
+done 2
+ok
+--- queues caught 16
+t 0
+t 1
+t 2
+job 0
+= 0
+done 0
+t 3
+t 4
+job 1
+= 1
+done 1
+t 5
+t 6
+job 2
+= 2
+done 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queues between 0
+mine 0
+job 0
+= 0
+mine 1
+job 1
+= 1
+mine 2
+job 2
+= 2
+ok
+--- queues between 16
+t 0
+t 1
+mine 0
+t 2
+job 0
+= 0
+t 3
+mine 1
+t 4
+job 1
+= 1
+t 5
+mine 2
+t 6
+job 2
+= 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queues late 0
+job 0
+= 0
+job 1
+= 1
+job 2
+= 2
+ok
+--- queues late 16
+t 0
+t 1
+t 2
+job 0
+= 0
+t 3
+t 4
+job 1
+= 1
+t 5
+t 6
+job 2
+= 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queues twice 0
+job 1
+job 2
+= 1 2
+ok
+--- queues twice 16
+t 0
+t 1
+t 2
+job 1
+job 2
+t 3
+= 1 2
+t 4
+ok
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queues inGenerator 0
+job 0
+= 0
+job 1
+= 1
+job 2
+= 2
+ok
+--- queues inGenerator 16
+t 0
+t 1
+t 2
+job 0
+t 3
+t 4
+= 0
+t 5
+t 6
+job 1
+t 7
+t 8
+= 1
+t 9
+t 10
+job 2
+t 11
+t 12
+= 2
+t 13
+t 14
+ok
+t 15
+--- queues yielded 0
+job 0
+= 0
+job 1
+= 1
+job 2
+= 2
+ok
+--- queues yielded 16
+t 0
+t 1
+t 2
+job 0
+t 3
+= 0
+t 4
+t 5
+job 1
+t 6
+= 1
+t 7
+t 8
+job 2
+t 9
+= 2
+t 10
+t 11
+ok
+t 12
+t 13
+t 14
+t 15
+--- queuesBefore plain 0
+before 0
+= 0
+before 1
+= 1
+before 2
+= 2
+ok
+--- queuesBefore plain 16
+t 0
+before 0
+t 1
+= 0
+t 2
+before 1
+t 3
+= 1
+t 4
+before 2
+t 5
+= 2
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesBefore holding 0
+before 0
+= 0
+before 1
+= 1
+before 2
+= 2
+ok
+--- queuesBefore holding 16
+t 0
+before 0
+t 1
+= 0
+t 2
+before 1
+t 3
+= 1
+t 4
+before 2
+t 5
+= 2
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesBefore first 0
+before 0
+early 0
+= 0
+before 1
+early 1
+= 1
+before 2
+early 2
+= 2
+ok
+--- queuesBefore first 16
+t 0
+t 1
+before 0
+t 2
+early 0
+= 0
+t 3
+before 1
+t 4
+early 1
+= 1
+t 5
+before 2
+t 6
+early 2
+= 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesBefore caught 0
+before 0
+= 0
+done 0
+before 1
+= 1
+done 1
+before 2
+= 2
+done 2
+ok
+--- queuesBefore caught 16
+t 0
+t 1
+before 0
+t 2
+= 0
+done 0
+t 3
+before 1
+t 4
+= 1
+done 1
+t 5
+before 2
+t 6
+= 2
+done 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesBefore between 0
+before 0
+mine 0
+= 0
+before 1
+mine 1
+= 1
+before 2
+mine 2
+= 2
+ok
+--- queuesBefore between 16
+t 0
+t 1
+before 0
+mine 0
+t 2
+= 0
+t 3
+before 1
+mine 1
+t 4
+= 1
+t 5
+before 2
+mine 2
+t 6
+= 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesBefore late 0
+before 0
+= 0
+before 1
+= 1
+before 2
+= 2
+ok
+--- queuesBefore late 16
+t 0
+t 1
+before 0
+t 2
+= 0
+t 3
+before 1
+t 4
+= 1
+t 5
+before 2
+t 6
+= 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesBefore twice 0
+before 1
+before 2
+= 1 2
+ok
+--- queuesBefore twice 16
+t 0
+t 1
+before 1
+before 2
+t 2
+t 3
+= 1 2
+t 4
+ok
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesBefore inGenerator 0
+before 0
+= 0
+before 1
+= 1
+before 2
+= 2
+ok
+--- queuesBefore inGenerator 16
+t 0
+t 1
+before 0
+t 2
+t 3
+t 4
+= 0
+t 5
+before 1
+t 6
+t 7
+t 8
+= 1
+t 9
+before 2
+t 10
+t 11
+t 12
+= 2
+t 13
+t 14
+ok
+t 15
+--- queuesBefore yielded 0
+before 0
+= 0
+before 1
+= 1
+before 2
+= 2
+ok
+--- queuesBefore yielded 16
+t 0
+t 1
+before 0
+t 2
+t 3
+= 0
+t 4
+before 1
+t 5
+t 6
+= 1
+t 7
+before 2
+t 8
+t 9
+= 2
+t 10
+t 11
+ok
+t 12
+t 13
+t 14
+t 15
+--- queuesMany plain 0
+many 0
+many 1
+many 2
+go on
+= 0
+many 0
+many 1
+many 2
+go on
+= 1
+many 0
+many 1
+many 2
+go on
+= 2
+ok
+--- queuesMany plain 16
+t 0
+t 1
+many 0
+many 1
+many 2
+go on
+t 2
+= 0
+t 3
+t 4
+many 0
+many 1
+many 2
+go on
+t 5
+= 1
+t 6
+t 7
+many 0
+many 1
+many 2
+go on
+t 8
+= 2
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesMany holding 0
+many 0
+many 1
+many 2
+go on
+= 0
+many 0
+many 1
+many 2
+go on
+= 1
+many 0
+many 1
+many 2
+go on
+= 2
+ok
+--- queuesMany holding 16
+t 0
+t 1
+many 0
+many 1
+many 2
+go on
+t 2
+= 0
+t 3
+t 4
+many 0
+many 1
+many 2
+go on
+t 5
+= 1
+t 6
+t 7
+many 0
+many 1
+many 2
+go on
+t 8
+= 2
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesMany first 0
+many 0
+many 1
+many 2
+go on
+early 0
+= 0
+many 0
+many 1
+many 2
+go on
+early 1
+= 1
+many 0
+many 1
+many 2
+go on
+early 2
+= 2
+ok
+--- queuesMany first 16
+t 0
+t 1
+t 2
+many 0
+many 1
+many 2
+go on
+t 3
+early 0
+= 0
+t 4
+t 5
+many 0
+many 1
+many 2
+go on
+t 6
+early 1
+= 1
+t 7
+t 8
+many 0
+many 1
+many 2
+go on
+t 9
+early 2
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesMany caught 0
+many 0
+many 1
+many 2
+go on
+= 0
+done 0
+many 0
+many 1
+many 2
+go on
+= 1
+done 1
+many 0
+many 1
+many 2
+go on
+= 2
+done 2
+ok
+--- queuesMany caught 16
+t 0
+t 1
+t 2
+many 0
+many 1
+many 2
+go on
+t 3
+= 0
+done 0
+t 4
+t 5
+many 0
+many 1
+many 2
+go on
+t 6
+= 1
+done 1
+t 7
+t 8
+many 0
+many 1
+many 2
+go on
+t 9
+= 2
+done 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesMany between 0
+mine 0
+many 0
+many 1
+many 2
+go on
+= 0
+mine 1
+many 0
+many 1
+many 2
+go on
+= 1
+mine 2
+many 0
+many 1
+many 2
+go on
+= 2
+ok
+--- queuesMany between 16
+t 0
+t 1
+mine 0
+t 2
+many 0
+many 1
+many 2
+go on
+t 3
+= 0
+t 4
+mine 1
+t 5
+many 0
+many 1
+many 2
+go on
+t 6
+= 1
+t 7
+mine 2
+t 8
+many 0
+many 1
+many 2
+go on
+t 9
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesMany late 0
+many 0
+many 1
+many 2
+go on
+= 0
+many 0
+many 1
+many 2
+go on
+= 1
+many 0
+many 1
+many 2
+go on
+= 2
+ok
+--- queuesMany late 16
+t 0
+t 1
+t 2
+many 0
+many 1
+many 2
+go on
+t 3
+= 0
+t 4
+t 5
+many 0
+many 1
+many 2
+go on
+t 6
+= 1
+t 7
+t 8
+many 0
+many 1
+many 2
+go on
+t 9
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesMany twice 0
+many 0
+many 1
+many 2
+go on
+many 0
+many 1
+many 2
+go on
+= 1 2
+ok
+--- queuesMany twice 16
+t 0
+t 1
+t 2
+many 0
+many 1
+many 2
+go on
+many 0
+many 1
+many 2
+go on
+t 3
+t 4
+= 1 2
+t 5
+ok
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- queuesMany inGenerator 0
+many 0
+many 1
+many 2
+go on
+= 0
+many 0
+many 1
+many 2
+go on
+= 1
+many 0
+many 1
+many 2
+go on
+= 2
+ok
+--- queuesMany inGenerator 16
+t 0
+t 1
+t 2
+many 0
+many 1
+many 2
+go on
+t 3
+t 4
+t 5
+= 0
+t 6
+t 7
+many 0
+many 1
+many 2
+go on
+t 8
+t 9
+t 10
+= 1
+t 11
+t 12
+many 0
+many 1
+many 2
+go on
+t 13
+t 14
+t 15
+= 2
+ok
+--- queuesMany yielded 0
+many 0
+many 1
+many 2
+go on
+= 0
+many 0
+many 1
+many 2
+go on
+= 1
+many 0
+many 1
+many 2
+go on
+= 2
+ok
+--- queuesMany yielded 16
+t 0
+t 1
+t 2
+many 0
+many 1
+many 2
+go on
+t 3
+t 4
+= 0
+t 5
+t 6
+many 0
+many 1
+many 2
+go on
+t 7
+t 8
+= 1
+t 9
+t 10
+many 0
+many 1
+many 2
+go on
+t 11
+t 12
+= 2
+t 13
+t 14
+ok
+t 15
+--- holds plain 0
+held none
+= 0
+held none
+= 1
+held none
+= 2
+ok
+--- holds plain 16
+t 0
+t 1
+held none
+t 2
+= 0
+t 3
+t 4
+held none
+t 5
+= 1
+t 6
+t 7
+held none
+t 8
+= 2
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holds holding 0
+= 0
+held 0
+= 1
+held 1
+= 2
+held 2
+ok
+--- holds holding 16
+t 0
+t 1
+t 2
+= 0
+held 0
+t 3
+t 4
+t 5
+= 1
+held 1
+t 6
+t 7
+t 8
+= 2
+held 2
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holds first 0
+early 0
+= 0
+held 0
+early 1
+= 1
+held 1
+early 2
+= 2
+held 2
+ok
+--- holds first 16
+t 0
+t 1
+t 2
+t 3
+early 0
+= 0
+held 0
+t 4
+t 5
+t 6
+early 1
+= 1
+held 1
+t 7
+t 8
+t 9
+early 2
+= 2
+held 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holds caught 0
+= 0
+done 0
+held 0
+= 1
+done 1
+held 1
+= 2
+done 2
+held 2
+ok
+--- holds caught 16
+t 0
+t 1
+t 2
+t 3
+= 0
+done 0
+held 0
+t 4
+t 5
+t 6
+= 1
+done 1
+held 1
+t 7
+t 8
+t 9
+= 2
+done 2
+held 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holds between 0
+mine 0
+= 0
+held 0
+mine 1
+= 1
+held 1
+mine 2
+= 2
+held 2
+ok
+--- holds between 16
+t 0
+t 1
+mine 0
+t 2
+t 3
+= 0
+held 0
+t 4
+mine 1
+t 5
+t 6
+= 1
+held 1
+t 7
+mine 2
+t 8
+t 9
+= 2
+held 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holds late 0
+held 0
+= 0
+held 1
+= 1
+held 2
+= 2
+ok
+--- holds late 16
+t 0
+t 1
+t 2
+t 3
+held 0
+= 0
+t 4
+t 5
+t 6
+held 1
+= 1
+t 7
+t 8
+t 9
+held 2
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holds twice 0
+held 1
+held 1
+= 1 2
+ok
+--- holds twice 16
+t 0
+t 1
+t 2
+t 3
+held 1
+held 1
+t 4
+= 1 2
+t 5
+ok
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holds inGenerator 0
+held 0
+= 0
+held 1
+= 1
+held 2
+= 2
+ok
+--- holds inGenerator 16
+t 0
+t 1
+t 2
+t 3
+held 0
+t 4
+t 5
+= 0
+t 6
+t 7
+t 8
+held 1
+t 9
+t 10
+= 1
+t 11
+t 12
+t 13
+held 2
+t 14
+t 15
+= 2
+ok
+--- holds yielded 0
+held 0
+= 0
+held 1
+= 1
+held 2
+= 2
+ok
+--- holds yielded 16
+t 0
+t 1
+t 2
+t 3
+held 0
+t 4
+= 0
+t 5
+t 6
+t 7
+held 1
+t 8
+= 1
+t 9
+t 10
+t 11
+held 2
+t 12
+= 2
+t 13
+t 14
+ok
+t 15
+--- holdsPends plain 0
+held none
+= 0
+held none
+= 1
+held none
+= 2
+ok
+--- holdsPends plain 16
+t 0
+t 1
+held none
+t 2
+t 3
+t 4
+= 0
+t 5
+t 6
+held none
+t 7
+t 8
+t 9
+= 1
+t 10
+t 11
+held none
+t 12
+t 13
+t 14
+= 2
+t 15
+ok
+--- holdsPends holding 0
+= 0
+held 0
+= 1
+held 1
+= 2
+held 2
+ok
+--- holdsPends holding 16
+t 0
+t 1
+t 2
+t 3
+t 4
+= 0
+held 0
+t 5
+t 6
+t 7
+t 8
+t 9
+= 1
+held 1
+t 10
+t 11
+t 12
+t 13
+t 14
+= 2
+held 2
+t 15
+ok
+--- holdsPends first 0
+early 0
+= 0
+held 0
+early 1
+= 1
+held 1
+early 2
+= 2
+held 2
+ok
+--- holdsPends first 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+early 0
+= 0
+held 0
+t 6
+t 7
+t 8
+t 9
+t 10
+early 1
+= 1
+held 1
+t 11
+t 12
+t 13
+t 14
+t 15
+early 2
+= 2
+held 2
+ok
+--- holdsPends caught 0
+= 0
+done 0
+held 0
+= 1
+done 1
+held 1
+= 2
+done 2
+held 2
+ok
+--- holdsPends caught 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+= 0
+done 0
+held 0
+t 6
+t 7
+t 8
+t 9
+t 10
+= 1
+done 1
+held 1
+t 11
+t 12
+t 13
+t 14
+t 15
+= 2
+done 2
+held 2
+ok
+--- holdsPends between 0
+mine 0
+= 0
+held 0
+mine 1
+= 1
+held 1
+mine 2
+= 2
+held 2
+ok
+--- holdsPends between 16
+t 0
+t 1
+mine 0
+t 2
+t 3
+t 4
+t 5
+= 0
+held 0
+t 6
+mine 1
+t 7
+t 8
+t 9
+t 10
+= 1
+held 1
+t 11
+mine 2
+t 12
+t 13
+t 14
+t 15
+= 2
+held 2
+ok
+--- holdsPends late 0
+held 0
+= 0
+held 1
+= 1
+held 2
+= 2
+ok
+--- holdsPends late 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+held 0
+= 0
+t 6
+t 7
+t 8
+t 9
+t 10
+held 1
+= 1
+t 11
+t 12
+t 13
+t 14
+t 15
+held 2
+= 2
+ok
+--- holdsPends twice 0
+held 1
+held 1
+= 1 2
+ok
+--- holdsPends twice 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+held 1
+held 1
+t 6
+= 1 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holdsPends inGenerator 0
+held 0
+= 0
+held 1
+= 1
+held 2
+= 2
+ok
+--- holdsPends inGenerator 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+held 0
+t 6
+t 7
+= 0
+t 8
+t 9
+t 10
+t 11
+t 12
+held 1
+t 13
+t 14
+= 1
+t 15
+held 2
+= 2
+ok
+--- holdsPends yielded 0
+held 0
+= 0
+held 1
+= 1
+held 2
+= 2
+ok
+--- holdsPends yielded 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+held 0
+t 6
+= 0
+t 7
+t 8
+t 9
+t 10
+t 11
+held 1
+t 12
+= 1
+t 13
+t 14
+t 15
+held 2
+= 2
+ok
+--- holdsThrows plain 0
+caught h0
+--- holdsThrows plain 16
+t 0
+t 1
+t 2
+caught h0
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holdsThrows holding 0
+held E:h0
+caught h0
+--- holdsThrows holding 16
+t 0
+t 1
+held E:h0
+t 2
+caught h0
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holdsThrows first 0
+early E:h0
+held E:h0
+caught h0
+--- holdsThrows first 16
+t 0
+t 1
+t 2
+early E:h0
+held E:h0
+t 3
+caught h0
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holdsThrows caught 0
+x h0
+done 0
+held E:h0
+x h1
+done 1
+held E:h1
+x h2
+done 2
+held E:h2
+ok
+--- holdsThrows caught 16
+t 0
+t 1
+t 2
+x h0
+done 0
+held E:h0
+t 3
+t 4
+x h1
+done 1
+held E:h1
+t 5
+t 6
+x h2
+done 2
+held E:h2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holdsThrows between 0
+mine 0
+held E:h0
+caught h0
+--- holdsThrows between 16
+t 0
+t 1
+mine 0
+t 2
+held E:h0
+t 3
+caught h0
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holdsThrows late 0
+held E:h0
+caught h0
+--- holdsThrows late 16
+t 0
+t 1
+t 2
+held E:h0
+t 3
+caught h0
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holdsThrows twice 0
+held E:h1
+held E:h1
+caught h1
+--- holdsThrows twice 16
+t 0
+t 1
+t 2
+held E:h1
+held E:h1
+t 3
+caught h1
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holdsThrows inGenerator 0
+held E:h0
+caught h0
+--- holdsThrows inGenerator 16
+t 0
+t 1
+t 2
+held E:h0
+t 3
+t 4
+caught h0
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- holdsThrows yielded 0
+held E:h0
+caught h0
+--- holdsThrows yielded 16
+t 0
+t 1
+t 2
+held E:h0
+t 3
+t 4
+caught h0
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- nested plain 0
+two
+= 1
+two
+= 3
+two
+= 5
+ok
+--- nested plain 16
+t 0
+t 1
+t 2
+two
+t 3
+t 4
+t 5
+= 1
+t 6
+t 7
+t 8
+two
+t 9
+t 10
+t 11
+= 3
+t 12
+t 13
+t 14
+two
+t 15
+= 5
+ok
+--- nested holding 0
+two
+= 1
+two
+= 3
+two
+= 5
+ok
+--- nested holding 16
+t 0
+t 1
+t 2
+two
+t 3
+t 4
+t 5
+= 1
+t 6
+t 7
+t 8
+two
+t 9
+t 10
+t 11
+= 3
+t 12
+t 13
+t 14
+two
+t 15
+= 5
+ok
+--- nested first 0
+two
+early 1
+= 1
+two
+early 3
+= 3
+two
+early 5
+= 5
+ok
+--- nested first 16
+t 0
+t 1
+t 2
+t 3
+two
+t 4
+t 5
+t 6
+early 1
+= 1
+t 7
+t 8
+t 9
+two
+t 10
+t 11
+t 12
+early 3
+= 3
+t 13
+t 14
+t 15
+two
+early 5
+= 5
+ok
+--- nested caught 0
+two
+= 1
+done 0
+two
+= 3
+done 1
+two
+= 5
+done 2
+ok
+--- nested caught 16
+t 0
+t 1
+t 2
+t 3
+two
+t 4
+t 5
+t 6
+= 1
+done 0
+t 7
+t 8
+t 9
+two
+t 10
+t 11
+t 12
+= 3
+done 1
+t 13
+t 14
+t 15
+two
+= 5
+done 2
+ok
+--- nested between 0
+mine 0
+two
+= 1
+mine 1
+two
+= 3
+mine 2
+two
+= 5
+ok
+--- nested between 16
+t 0
+t 1
+mine 0
+t 2
+t 3
+two
+t 4
+t 5
+t 6
+= 1
+t 7
+mine 1
+t 8
+t 9
+two
+t 10
+t 11
+t 12
+= 3
+t 13
+mine 2
+t 14
+t 15
+two
+= 5
+ok
+--- nested late 0
+two
+= 1
+two
+= 3
+two
+= 5
+ok
+--- nested late 16
+t 0
+t 1
+t 2
+t 3
+two
+t 4
+t 5
+t 6
+= 1
+t 7
+t 8
+t 9
+two
+t 10
+t 11
+t 12
+= 3
+t 13
+t 14
+t 15
+two
+= 5
+ok
+--- nested twice 0
+two
+two
+= 3 5
+ok
+--- nested twice 16
+t 0
+t 1
+t 2
+t 3
+two
+two
+t 4
+t 5
+t 6
+t 7
+= 3 5
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- nested inGenerator 0
+two
+= 1
+two
+= 3
+two
+= 5
+ok
+--- nested inGenerator 16
+t 0
+t 1
+t 2
+t 3
+two
+t 4
+t 5
+t 6
+t 7
+t 8
+= 1
+t 9
+t 10
+t 11
+two
+t 12
+t 13
+t 14
+t 15
+= 3
+two
+= 5
+ok
+--- nested yielded 0
+two
+= 1
+two
+= 3
+two
+= 5
+ok
+--- nested yielded 16
+t 0
+t 1
+t 2
+t 3
+two
+t 4
+t 5
+t 6
+t 7
+= 1
+t 8
+t 9
+t 10
+two
+t 11
+t 12
+t 13
+t 14
+= 3
+t 15
+two
+= 5
+ok
+--- deep plain 0
+= 0
+= 1
+= 2
+ok
+--- deep plain 16
+t 0
+t 1
+= 0
+t 2
+t 3
+t 4
+= 1
+t 5
+t 6
+t 7
+t 8
+= 2
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- deep holding 0
+= 0
+= 1
+= 2
+ok
+--- deep holding 16
+t 0
+t 1
+= 0
+t 2
+t 3
+t 4
+= 1
+t 5
+t 6
+t 7
+t 8
+= 2
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- deep first 0
+early 0
+= 0
+early 1
+= 1
+early 2
+= 2
+ok
+--- deep first 16
+t 0
+t 1
+t 2
+early 0
+= 0
+t 3
+t 4
+t 5
+early 1
+= 1
+t 6
+t 7
+t 8
+t 9
+early 2
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- deep caught 0
+= 0
+done 0
+= 1
+done 1
+= 2
+done 2
+ok
+--- deep caught 16
+t 0
+t 1
+t 2
+= 0
+done 0
+t 3
+t 4
+t 5
+= 1
+done 1
+t 6
+t 7
+t 8
+t 9
+= 2
+done 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- deep between 0
+mine 0
+= 0
+mine 1
+= 1
+mine 2
+= 2
+ok
+--- deep between 16
+t 0
+t 1
+mine 0
+t 2
+= 0
+t 3
+mine 1
+t 4
+t 5
+= 1
+t 6
+mine 2
+t 7
+t 8
+t 9
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- deep late 0
+= 0
+= 1
+= 2
+ok
+--- deep late 16
+t 0
+t 1
+t 2
+= 0
+t 3
+t 4
+t 5
+= 1
+t 6
+t 7
+t 8
+t 9
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- deep twice 0
+= 1 2
+ok
+--- deep twice 16
+t 0
+t 1
+t 2
+t 3
+t 4
+= 1 2
+t 5
+ok
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- deep inGenerator 0
+= 0
+= 1
+= 2
+ok
+--- deep inGenerator 16
+t 0
+t 1
+t 2
+t 3
+t 4
+= 0
+t 5
+t 6
+t 7
+t 8
+t 9
+= 1
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+= 2
+ok
+--- deep yielded 0
+= 0
+= 1
+= 2
+ok
+--- deep yielded 16
+t 0
+t 1
+t 2
+t 3
+= 0
+t 4
+t 5
+t 6
+t 7
+= 1
+t 8
+t 9
+t 10
+t 11
+t 12
+= 2
+t 13
+t 14
+ok
+t 15
+--- deepAwait plain 0
+= 0
+= 1
+= 2
+ok
+--- deepAwait plain 16
+t 0
+t 1
+= 0
+t 2
+t 3
+t 4
+t 5
+= 1
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+= 2
+t 12
+ok
+t 13
+t 14
+t 15
+--- deepAwait holding 0
+= 0
+= 1
+= 2
+ok
+--- deepAwait holding 16
+t 0
+t 1
+= 0
+t 2
+t 3
+t 4
+t 5
+= 1
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+= 2
+t 12
+ok
+t 13
+t 14
+t 15
+--- deepAwait first 0
+early 0
+= 0
+early 1
+= 1
+early 2
+= 2
+ok
+--- deepAwait first 16
+t 0
+t 1
+t 2
+early 0
+= 0
+t 3
+t 4
+t 5
+t 6
+early 1
+= 1
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+early 2
+= 2
+t 13
+ok
+t 14
+t 15
+--- deepAwait caught 0
+= 0
+done 0
+= 1
+done 1
+= 2
+done 2
+ok
+--- deepAwait caught 16
+t 0
+t 1
+t 2
+= 0
+done 0
+t 3
+t 4
+t 5
+t 6
+= 1
+done 1
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+= 2
+done 2
+t 13
+ok
+t 14
+t 15
+--- deepAwait between 0
+mine 0
+= 0
+mine 1
+= 1
+mine 2
+= 2
+ok
+--- deepAwait between 16
+t 0
+t 1
+mine 0
+t 2
+= 0
+t 3
+mine 1
+t 4
+t 5
+t 6
+= 1
+t 7
+mine 2
+t 8
+t 9
+t 10
+t 11
+t 12
+= 2
+t 13
+ok
+t 14
+t 15
+--- deepAwait late 0
+= 0
+= 1
+= 2
+ok
+--- deepAwait late 16
+t 0
+t 1
+t 2
+= 0
+t 3
+t 4
+t 5
+t 6
+= 1
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+= 2
+t 13
+ok
+t 14
+t 15
+--- deepAwait twice 0
+= 1 2
+ok
+--- deepAwait twice 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+= 1 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- deepAwait inGenerator 0
+= 0
+= 1
+= 2
+ok
+--- deepAwait inGenerator 16
+t 0
+t 1
+t 2
+t 3
+t 4
+= 0
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+= 1
+t 11
+t 12
+t 13
+t 14
+t 15
+= 2
+ok
+--- deepAwait yielded 0
+= 0
+= 1
+= 2
+ok
+--- deepAwait yielded 16
+t 0
+t 1
+t 2
+t 3
+= 0
+t 4
+t 5
+t 6
+t 7
+t 8
+= 1
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+= 2
+ok
+--- finals plain 0
+f1
+f2
+= 0
+f1
+f2
+= 1
+f1
+f2
+= 2
+ok
+--- finals plain 16
+t 0
+f1
+t 1
+f2
+t 2
+= 0
+t 3
+f1
+t 4
+f2
+t 5
+= 1
+t 6
+f1
+t 7
+f2
+t 8
+= 2
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- finals holding 0
+f1
+f2
+= 0
+f1
+f2
+= 1
+f1
+f2
+= 2
+ok
+--- finals holding 16
+t 0
+f1
+t 1
+f2
+t 2
+= 0
+t 3
+f1
+t 4
+f2
+t 5
+= 1
+t 6
+f1
+t 7
+f2
+t 8
+= 2
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- finals first 0
+f1
+f2
+early 0
+= 0
+f1
+f2
+early 1
+= 1
+f1
+f2
+early 2
+= 2
+ok
+--- finals first 16
+t 0
+t 1
+f1
+t 2
+f2
+t 3
+early 0
+= 0
+t 4
+f1
+t 5
+f2
+t 6
+early 1
+= 1
+t 7
+f1
+t 8
+f2
+t 9
+early 2
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- finals caught 0
+f1
+f2
+= 0
+done 0
+f1
+f2
+= 1
+done 1
+f1
+f2
+= 2
+done 2
+ok
+--- finals caught 16
+t 0
+t 1
+f1
+t 2
+f2
+t 3
+= 0
+done 0
+t 4
+f1
+t 5
+f2
+t 6
+= 1
+done 1
+t 7
+f1
+t 8
+f2
+t 9
+= 2
+done 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- finals between 0
+f1
+mine 0
+f2
+= 0
+f1
+mine 1
+f2
+= 1
+f1
+mine 2
+f2
+= 2
+ok
+--- finals between 16
+t 0
+t 1
+f1
+mine 0
+t 2
+f2
+t 3
+= 0
+t 4
+f1
+mine 1
+t 5
+f2
+t 6
+= 1
+t 7
+f1
+mine 2
+t 8
+f2
+t 9
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- finals late 0
+f1
+f2
+= 0
+f1
+f2
+= 1
+f1
+f2
+= 2
+ok
+--- finals late 16
+t 0
+t 1
+f1
+t 2
+f2
+t 3
+= 0
+t 4
+f1
+t 5
+f2
+t 6
+= 1
+t 7
+f1
+t 8
+f2
+t 9
+= 2
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+--- finals twice 0
+f1
+f1
+f2
+f2
+= 1 2
+ok
+--- finals twice 16
+t 0
+t 1
+f1
+f1
+t 2
+f2
+f2
+t 3
+t 4
+= 1 2
+t 5
+ok
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- finals inGenerator 0
+f1
+f2
+= 0
+f1
+f2
+= 1
+f1
+f2
+= 2
+ok
+--- finals inGenerator 16
+t 0
+t 1
+f1
+t 2
+f2
+t 3
+t 4
+t 5
+= 0
+t 6
+f1
+t 7
+f2
+t 8
+t 9
+t 10
+= 1
+t 11
+f1
+t 12
+f2
+t 13
+t 14
+t 15
+= 2
+ok
+--- finals yielded 0
+f1
+f2
+= 0
+f1
+f2
+= 1
+f1
+f2
+= 2
+ok
+--- finals yielded 16
+t 0
+t 1
+f1
+t 2
+f2
+t 3
+t 4
+= 0
+t 5
+f1
+t 6
+f2
+t 7
+t 8
+= 1
+t 9
+f1
+t 10
+f2
+t 11
+t 12
+= 2
+t 13
+t 14
+ok
+t 15
+--- catches plain 0
+c t0
+= 0
+c t1
+= 1
+c t2
+= 2
+ok
+--- catches plain 16
+t 0
+t 1
+c t0
+t 2
+t 3
+t 4
+= 0
+t 5
+t 6
+c t1
+t 7
+t 8
+t 9
+= 1
+t 10
+t 11
+c t2
+t 12
+t 13
+t 14
+= 2
+t 15
+ok
+--- catches holding 0
+c t0
+= 0
+c t1
+= 1
+c t2
+= 2
+ok
+--- catches holding 16
+t 0
+t 1
+c t0
+t 2
+t 3
+t 4
+= 0
+t 5
+t 6
+c t1
+t 7
+t 8
+t 9
+= 1
+t 10
+t 11
+c t2
+t 12
+t 13
+t 14
+= 2
+t 15
+ok
+--- catches first 0
+c t0
+early 0
+= 0
+c t1
+early 1
+= 1
+c t2
+early 2
+= 2
+ok
+--- catches first 16
+t 0
+t 1
+t 2
+c t0
+t 3
+t 4
+t 5
+early 0
+= 0
+t 6
+t 7
+c t1
+t 8
+t 9
+t 10
+early 1
+= 1
+t 11
+t 12
+c t2
+t 13
+t 14
+t 15
+early 2
+= 2
+ok
+--- catches caught 0
+c t0
+= 0
+done 0
+c t1
+= 1
+done 1
+c t2
+= 2
+done 2
+ok
+--- catches caught 16
+t 0
+t 1
+t 2
+c t0
+t 3
+t 4
+t 5
+= 0
+done 0
+t 6
+t 7
+c t1
+t 8
+t 9
+t 10
+= 1
+done 1
+t 11
+t 12
+c t2
+t 13
+t 14
+t 15
+= 2
+done 2
+ok
+--- catches between 0
+mine 0
+c t0
+= 0
+mine 1
+c t1
+= 1
+mine 2
+c t2
+= 2
+ok
+--- catches between 16
+t 0
+t 1
+mine 0
+t 2
+c t0
+t 3
+t 4
+t 5
+= 0
+t 6
+mine 1
+t 7
+c t1
+t 8
+t 9
+t 10
+= 1
+t 11
+mine 2
+t 12
+c t2
+t 13
+t 14
+t 15
+= 2
+ok
+--- catches late 0
+c t0
+= 0
+c t1
+= 1
+c t2
+= 2
+ok
+--- catches late 16
+t 0
+t 1
+t 2
+c t0
+t 3
+t 4
+t 5
+= 0
+t 6
+t 7
+c t1
+t 8
+t 9
+t 10
+= 1
+t 11
+t 12
+c t2
+t 13
+t 14
+t 15
+= 2
+ok
+--- catches twice 0
+c t1
+c t2
+= 1 2
+ok
+--- catches twice 16
+t 0
+t 1
+t 2
+c t1
+c t2
+t 3
+t 4
+t 5
+t 6
+= 1 2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- catches inGenerator 0
+c t0
+= 0
+c t1
+= 1
+c t2
+= 2
+ok
+--- catches inGenerator 16
+t 0
+t 1
+t 2
+c t0
+t 3
+t 4
+t 5
+t 6
+t 7
+= 0
+t 8
+t 9
+c t1
+t 10
+t 11
+t 12
+t 13
+t 14
+= 1
+t 15
+c t2
+= 2
+ok
+--- catches yielded 0
+c t0
+= 0
+c t1
+= 1
+c t2
+= 2
+ok
+--- catches yielded 16
+t 0
+t 1
+t 2
+c t0
+t 3
+t 4
+t 5
+t 6
+= 0
+t 7
+t 8
+c t1
+t 9
+t 10
+t 11
+t 12
+= 1
+t 13
+t 14
+c t2
+t 15
+= 2
+ok
+--- loops plain 0
+= 3
+= 3
+= 3
+ok
+--- loops plain 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+= 3
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+= 3
+t 14
+t 15
+= 3
+ok
+--- loops holding 0
+= 3
+= 3
+= 3
+ok
+--- loops holding 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+= 3
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+= 3
+t 14
+t 15
+= 3
+ok
+--- loops first 0
+early 3
+= 3
+early 3
+= 3
+early 3
+= 3
+ok
+--- loops first 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+early 3
+= 3
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+early 3
+= 3
+t 15
+early 3
+= 3
+ok
+--- loops caught 0
+= 3
+done 0
+= 3
+done 1
+= 3
+done 2
+ok
+--- loops caught 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+= 3
+done 0
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+= 3
+done 1
+t 15
+= 3
+done 2
+ok
+--- loops between 0
+mine 0
+= 3
+mine 1
+= 3
+mine 2
+= 3
+ok
+--- loops between 16
+t 0
+t 1
+mine 0
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+= 3
+t 8
+mine 1
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+= 3
+t 15
+mine 2
+= 3
+ok
+--- loops late 0
+= 3
+= 3
+= 3
+ok
+--- loops late 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+= 3
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+= 3
+t 15
+= 3
+ok
+--- loops twice 0
+= 3 3
+ok
+--- loops twice 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+= 3 3
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- loops inGenerator 0
+= 3
+= 3
+= 3
+ok
+--- loops inGenerator 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+= 3
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+= 3
+= 3
+ok
+--- loops yielded 0
+= 3
+= 3
+= 3
+ok
+--- loops yielded 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+= 3
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+= 3
+= 3
+ok
+--- all plain 0
+two
+= 0,1,0
+two
+= 1,2,1
+two
+= 2,3,2
+ok
+--- all plain 16
+t 0
+two
+t 1
+t 2
+t 3
+t 4
+= 0,1,0
+t 5
+two
+t 6
+t 7
+t 8
+t 9
+= 1,2,1
+t 10
+two
+t 11
+t 12
+t 13
+t 14
+= 2,3,2
+t 15
+ok
+--- all holding 0
+two
+= 0,1,0
+two
+= 1,2,1
+two
+= 2,3,2
+ok
+--- all holding 16
+t 0
+two
+t 1
+t 2
+t 3
+t 4
+= 0,1,0
+t 5
+two
+t 6
+t 7
+t 8
+t 9
+= 1,2,1
+t 10
+two
+t 11
+t 12
+t 13
+t 14
+= 2,3,2
+t 15
+ok
+--- all first 0
+two
+early 0,1,0
+= 0,1,0
+two
+early 1,2,1
+= 1,2,1
+two
+early 2,3,2
+= 2,3,2
+ok
+--- all first 16
+t 0
+t 1
+two
+t 2
+t 3
+t 4
+t 5
+early 0,1,0
+= 0,1,0
+t 6
+two
+t 7
+t 8
+t 9
+t 10
+early 1,2,1
+= 1,2,1
+t 11
+two
+t 12
+t 13
+t 14
+t 15
+early 2,3,2
+= 2,3,2
+ok
+--- all caught 0
+two
+= 0,1,0
+done 0
+two
+= 1,2,1
+done 1
+two
+= 2,3,2
+done 2
+ok
+--- all caught 16
+t 0
+t 1
+two
+t 2
+t 3
+t 4
+t 5
+= 0,1,0
+done 0
+t 6
+two
+t 7
+t 8
+t 9
+t 10
+= 1,2,1
+done 1
+t 11
+two
+t 12
+t 13
+t 14
+t 15
+= 2,3,2
+done 2
+ok
+--- all between 0
+two
+mine 0
+= 0,1,0
+two
+mine 1
+= 1,2,1
+two
+mine 2
+= 2,3,2
+ok
+--- all between 16
+t 0
+t 1
+two
+mine 0
+t 2
+t 3
+t 4
+t 5
+= 0,1,0
+t 6
+two
+mine 1
+t 7
+t 8
+t 9
+t 10
+= 1,2,1
+t 11
+two
+mine 2
+t 12
+t 13
+t 14
+t 15
+= 2,3,2
+ok
+--- all late 0
+two
+= 0,1,0
+two
+= 1,2,1
+two
+= 2,3,2
+ok
+--- all late 16
+t 0
+t 1
+two
+t 2
+t 3
+t 4
+t 5
+= 0,1,0
+t 6
+two
+t 7
+t 8
+t 9
+t 10
+= 1,2,1
+t 11
+two
+t 12
+t 13
+t 14
+t 15
+= 2,3,2
+ok
+--- all twice 0
+two
+two
+= 1,2,1 2,3,2
+ok
+--- all twice 16
+t 0
+t 1
+two
+two
+t 2
+t 3
+t 4
+t 5
+t 6
+= 1,2,1 2,3,2
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- all inGenerator 0
+two
+= 0,1,0
+two
+= 1,2,1
+two
+= 2,3,2
+ok
+--- all inGenerator 16
+t 0
+t 1
+two
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+= 0,1,0
+t 8
+two
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+= 1,2,1
+t 15
+two
+= 2,3,2
+ok
+--- all yielded 0
+two
+= 0,1,0
+two
+= 1,2,1
+two
+= 2,3,2
+ok
+--- all yielded 16
+t 0
+t 1
+two
+t 2
+t 3
+t 4
+t 5
+t 6
+= 0,1,0
+t 7
+two
+t 8
+t 9
+t 10
+t 11
+t 12
+= 1,2,1
+t 13
+two
+t 14
+t 15
+= 2,3,2
+ok
+--- gen plain 0
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen plain 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+t 14
+t 15
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen holding 0
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen holding 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+t 14
+t 15
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen first 0
+early [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+early [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+early [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen first 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+early [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+early [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+t 15
+early [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen caught 0
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+done 0
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+done 1
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+done 2
+ok
+--- gen caught 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+done 0
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+done 1
+t 15
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+done 2
+ok
+--- gen between 0
+mine 0
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+mine 1
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+mine 2
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen between 16
+t 0
+t 1
+mine 0
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+t 8
+mine 1
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+t 15
+mine 2
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen late 0
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen late 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+t 15
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen twice 0
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}] [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen twice 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}] [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- gen inGenerator 0
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen inGenerator 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen yielded 0
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- gen yielded 16
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+= [{"value":0,"done":false},{"value":1,"done":false},{"done":true}]
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+= [{"value":1,"done":false},{"value":2,"done":false},{"done":true}]
+= [{"value":2,"done":false},{"value":3,"done":false},{"done":true}]
+ok
+--- genAhead plain 0
+on
+q {"value":1,"done":false}
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+on
+q {"value":2,"done":false}
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead plain 16
+t 0
+t 1
+on
+t 2
+t 3
+q {"value":1,"done":false}
+t 4
+t 5
+t 6
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+t 7
+t 8
+on
+t 9
+t 10
+q {"value":2,"done":false}
+t 11
+t 12
+t 13
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+t 14
+t 15
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead holding 0
+on
+q {"value":1,"done":false}
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+on
+q {"value":2,"done":false}
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead holding 16
+t 0
+t 1
+on
+t 2
+t 3
+q {"value":1,"done":false}
+t 4
+t 5
+t 6
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+t 7
+t 8
+on
+t 9
+t 10
+q {"value":2,"done":false}
+t 11
+t 12
+t 13
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+t 14
+t 15
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead first 0
+on
+q {"value":1,"done":false}
+early [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+on
+q {"value":2,"done":false}
+early [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+on
+q {"value":3,"done":false}
+early [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead first 16
+t 0
+t 1
+t 2
+on
+t 3
+t 4
+q {"value":1,"done":false}
+t 5
+t 6
+t 7
+early [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+t 8
+t 9
+on
+t 10
+t 11
+q {"value":2,"done":false}
+t 12
+t 13
+t 14
+early [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+t 15
+on
+q {"value":3,"done":false}
+early [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead caught 0
+on
+q {"value":1,"done":false}
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+done 0
+on
+q {"value":2,"done":false}
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+done 1
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+done 2
+ok
+--- genAhead caught 16
+t 0
+t 1
+t 2
+on
+t 3
+t 4
+q {"value":1,"done":false}
+t 5
+t 6
+t 7
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+done 0
+t 8
+t 9
+on
+t 10
+t 11
+q {"value":2,"done":false}
+t 12
+t 13
+t 14
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+done 1
+t 15
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+done 2
+ok
+--- genAhead between 0
+mine 0
+on
+q {"value":1,"done":false}
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+mine 1
+on
+q {"value":2,"done":false}
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+mine 2
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead between 16
+t 0
+t 1
+mine 0
+t 2
+on
+t 3
+t 4
+q {"value":1,"done":false}
+t 5
+t 6
+t 7
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+t 8
+mine 1
+t 9
+on
+t 10
+t 11
+q {"value":2,"done":false}
+t 12
+t 13
+t 14
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+t 15
+mine 2
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead late 0
+on
+q {"value":1,"done":false}
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+on
+q {"value":2,"done":false}
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead late 16
+t 0
+t 1
+t 2
+on
+t 3
+t 4
+q {"value":1,"done":false}
+t 5
+t 6
+t 7
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+t 8
+t 9
+on
+t 10
+t 11
+q {"value":2,"done":false}
+t 12
+t 13
+t 14
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+t 15
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead twice 0
+on
+on
+q {"value":2,"done":false}
+q {"value":3,"done":false}
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}] [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead twice 16
+t 0
+t 1
+t 2
+on
+on
+t 3
+t 4
+q {"value":2,"done":false}
+q {"value":3,"done":false}
+t 5
+t 6
+t 7
+t 8
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}] [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- genAhead inGenerator 0
+on
+q {"value":1,"done":false}
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+on
+q {"value":2,"done":false}
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead inGenerator 16
+t 0
+t 1
+t 2
+on
+t 3
+t 4
+q {"value":1,"done":false}
+t 5
+t 6
+t 7
+t 8
+t 9
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+t 10
+t 11
+on
+t 12
+t 13
+q {"value":2,"done":false}
+t 14
+t 15
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead yielded 0
+on
+q {"value":1,"done":false}
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+on
+q {"value":2,"done":false}
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genAhead yielded 16
+t 0
+t 1
+t 2
+on
+t 3
+t 4
+q {"value":1,"done":false}
+t 5
+t 6
+t 7
+t 8
+= [{"value":0,"done":false},{"value":1,"done":false},{"value":4,"done":true}]
+t 9
+t 10
+on
+t 11
+t 12
+q {"value":2,"done":false}
+t 13
+t 14
+t 15
+= [{"value":1,"done":false},{"value":2,"done":false},{"value":4,"done":true}]
+on
+q {"value":3,"done":false}
+= [{"value":2,"done":false},{"value":3,"done":false},{"value":4,"done":true}]
+ok
+--- genThrows plain 0
+g
+= {"done":true}
+g
+= {"done":true}
+g
+= {"done":true}
+ok
+--- genThrows plain 16
+t 0
+t 1
+g
+t 2
+t 3
+= {"done":true}
+t 4
+t 5
+g
+t 6
+t 7
+= {"done":true}
+t 8
+t 9
+g
+t 10
+t 11
+= {"done":true}
+t 12
+ok
+t 13
+t 14
+t 15
+--- genThrows holding 0
+g
+= {"done":true}
+g
+= {"done":true}
+g
+= {"done":true}
+ok
+--- genThrows holding 16
+t 0
+t 1
+g
+t 2
+t 3
+= {"done":true}
+t 4
+t 5
+g
+t 6
+t 7
+= {"done":true}
+t 8
+t 9
+g
+t 10
+t 11
+= {"done":true}
+t 12
+ok
+t 13
+t 14
+t 15
+--- genThrows first 0
+g
+early {"done":true}
+= {"done":true}
+g
+early {"done":true}
+= {"done":true}
+g
+early {"done":true}
+= {"done":true}
+ok
+--- genThrows first 16
+t 0
+t 1
+t 2
+g
+t 3
+t 4
+early {"done":true}
+= {"done":true}
+t 5
+t 6
+g
+t 7
+t 8
+early {"done":true}
+= {"done":true}
+t 9
+t 10
+g
+t 11
+t 12
+early {"done":true}
+= {"done":true}
+t 13
+ok
+t 14
+t 15
+--- genThrows caught 0
+g
+= {"done":true}
+done 0
+g
+= {"done":true}
+done 1
+g
+= {"done":true}
+done 2
+ok
+--- genThrows caught 16
+t 0
+t 1
+t 2
+g
+t 3
+t 4
+= {"done":true}
+done 0
+t 5
+t 6
+g
+t 7
+t 8
+= {"done":true}
+done 1
+t 9
+t 10
+g
+t 11
+t 12
+= {"done":true}
+done 2
+t 13
+ok
+t 14
+t 15
+--- genThrows between 0
+mine 0
+g
+= {"done":true}
+mine 1
+g
+= {"done":true}
+mine 2
+g
+= {"done":true}
+ok
+--- genThrows between 16
+t 0
+t 1
+mine 0
+t 2
+g
+t 3
+t 4
+= {"done":true}
+t 5
+mine 1
+t 6
+g
+t 7
+t 8
+= {"done":true}
+t 9
+mine 2
+t 10
+g
+t 11
+t 12
+= {"done":true}
+t 13
+ok
+t 14
+t 15
+--- genThrows late 0
+g
+= {"done":true}
+g
+= {"done":true}
+g
+= {"done":true}
+ok
+--- genThrows late 16
+t 0
+t 1
+t 2
+g
+t 3
+t 4
+= {"done":true}
+t 5
+t 6
+g
+t 7
+t 8
+= {"done":true}
+t 9
+t 10
+g
+t 11
+t 12
+= {"done":true}
+t 13
+ok
+t 14
+t 15
+--- genThrows twice 0
+g
+g
+= {"done":true} {"done":true}
+ok
+--- genThrows twice 16
+t 0
+t 1
+t 2
+g
+g
+t 3
+t 4
+t 5
+= {"done":true} {"done":true}
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+--- genThrows inGenerator 0
+g
+= {"done":true}
+g
+= {"done":true}
+g
+= {"done":true}
+ok
+--- genThrows inGenerator 16
+t 0
+t 1
+t 2
+g
+t 3
+t 4
+t 5
+t 6
+= {"done":true}
+t 7
+t 8
+g
+t 9
+t 10
+t 11
+t 12
+= {"done":true}
+t 13
+t 14
+g
+t 15
+= {"done":true}
+ok
+--- genThrows yielded 0
+g
+= {"done":true}
+g
+= {"done":true}
+g
+= {"done":true}
+ok
+--- genThrows yielded 16
+t 0
+t 1
+t 2
+g
+t 3
+t 4
+t 5
+= {"done":true}
+t 6
+t 7
+g
+t 8
+t 9
+t 10
+= {"done":true}
+t 11
+t 12
+g
+t 13
+t 14
+t 15
+= {"done":true}
+ok
+1 true
+2 true
+3 true
+4 true
+5 true

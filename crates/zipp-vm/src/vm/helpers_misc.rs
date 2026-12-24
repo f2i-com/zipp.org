@@ -21425,7 +21425,14 @@ pub(crate) extern "efiapi" fn jit_await(vm: *mut core::ffi::c_void, regs: *mut u
     } else {
         v
     };
-    if let Some(r) = vm.await_continue_in_place(vm.frames.len().wrapping_sub(1), awaited) {
+    let mut settled = None;
+    vm.jit.hot.call_depth += 1;
+    catch_effectful_jit_u64(|| {
+        settled = vm.await_continue_in_place(vm.frames.len().wrapping_sub(1), awaited);
+        0
+    });
+    vm.jit.hot.call_depth -= 1;
+    if let Some(r) = settled {
         // SAFETY: as above.
         unsafe { *regs.add(dst) = r.bits() };
         return 0;

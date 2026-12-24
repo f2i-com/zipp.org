@@ -4209,6 +4209,13 @@ pub struct Vm<'p> {
     /// An async generator with requests to go on with once the activation that
     /// is running has suspended (`async_gen_step_awaited`), or `u32::MAX`.
     async_gen_deferred: u32,
+    /// The activation whose frame `async_inline_frame` is.
+    async_inline_activation: u32,
+    /// Activations on the stack that run the jobs of what they await
+    /// (`await_callee_in_place`).
+    async_nest: u32,
+    /// The `await` that is suspending has queued for its promise already.
+    await_subscribed: bool,
     /// Scratch slot for NewPromiseCapability: the capturing executor (CAP_EXECUTOR)
     /// writes its (resolve, reject) arguments here during `new C(executor)`, which
     /// `new_promise_capability` `.take()`s immediately after construction. `Some`
