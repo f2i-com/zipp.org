@@ -187,15 +187,15 @@ impl<'p> Vm<'p> {
                 };
                 match direct {
                     crate::heap::DirectSpread::Empty => return Ok(()),
-                    crate::heap::DirectSpread::Planned { all, vals, len } => {
+                    crate::heap::DirectSpread::Planned { all, vals, len, skip } => {
                         let keys = all.keys();
-                        for i in 0..len {
+                        for i in (0..len).filter(|i| skip >> i & 1 == 0) {
                             self.init_data_prop_static_object(ti, keys[i].as_str(), vals[i]);
                         }
                         return Ok(());
                     }
-                    crate::heap::DirectSpread::Owned { keys, vals, len } => {
-                        for i in 0..len {
+                    crate::heap::DirectSpread::Owned { keys, vals, len, skip } => {
+                        for i in (0..len).filter(|i| skip >> i & 1 == 0) {
                             self.init_data_prop_static_object(ti, keys[i].as_str(), vals[i]);
                         }
                         return Ok(());
@@ -299,15 +299,7 @@ impl<'p> Vm<'p> {
             };
             for k in keys {
                 let ks = self.key_of(k);
-                let desc = match self.proxy_gopd(src, &ks)? {
-                    Some(d) => d,
-                    None => self.object_get_own_property_descriptor(src, &ks),
-                };
-                if desc.is_undefined() {
-                    continue;
-                }
-                let en = self.get_prop(desc, "enumerable")?;
-                if !self.truthy(en) {
+                if !self.own_enumerable(src, &ks)? {
                     continue;
                 }
                 let v = self.get_member(src, &ks, src)?;
@@ -356,13 +348,30 @@ impl<'p> Vm<'p> {
             return false;
         };
         if sm.is_ctor
-            || !sm.attrs_all_data()
+            || !sm.no_accessors()
             || !tm.extensible
             || tm.class.is_some()
             || tm.class_proto
             || tm.is_ctor
             || sm.keys_iter().any(|k| k.starts_with("@@") || k == "__proto__")
         {
+            return false;
+        }
+        // Into an ordinary object of default data properties whose prototype
+        // is %Object.prototype%, with no setter and nothing read-only there
+        // but `__proto__` (the version `plain_add_chain_clear` has recorded),
+        // each Set is what an object spread does.
+        if tm.attrs_all_data()
+            && self.obj_proto != 0
+            && self.proto_of.get_copied(tidx).is_none()
+            && self.proto_of.get_copied(self.obj_proto).is_none()
+            && self.plain_add_chain_clear(tidx, "")
+            && self.heap.version_of(self.obj_proto) != u32::MAX
+            && self.obj_proto_add_clear_ver.get() == self.heap.version_of(self.obj_proto)
+        {
+            return self.object_spread(Value::heap(tidx), Value::heap(sidx)).is_ok();
+        }
+        if !sm.attrs_all_data() {
             return false;
         }
         // Every key's Set must be an own store or an ordinary append.
@@ -455,6 +464,32 @@ impl<'p> Vm<'p> {
         Ok(())
     }
 
+    /// Whether `src` has its own property `key` and it is enumerable, as
+    /// [[GetOwnProperty]] tells (a Proxy's trap runs). An ordinary object's
+    /// slot tells it with no descriptor object made.
+    fn own_enumerable(&mut self, src: Value, key: &str) -> Result<bool, Thrown> {
+        let si = src.heap_index();
+        if let HeapObj::Object(m) = self.heap.get(si) {
+            if !m.is_ctor
+                && !(si == self.global_this && self.global_this != 0)
+                && self.realm_global_objs.is_empty()
+                && self.deferred_ns_state.is_empty()
+                && !self.module_namespaces.contains_key(&si)
+            {
+                return Ok(self.rest_key_still_enumerable(src, key));
+            }
+        }
+        let desc = match self.proxy_gopd(src, key)? {
+            Some(d) => d,
+            None => self.object_get_own_property_descriptor(src, key),
+        };
+        if desc.is_undefined() {
+            return Ok(false);
+        }
+        let en = self.get_prop(desc, "enumerable")?;
+        Ok(self.truthy(en))
+    }
+
     /// CopyDataProperties for an object REST pattern (`{a, ...rest} = src`):
     /// trap-aware like `object_assign` (ownKeys → per-key [[GetOwnProperty]]
     /// → enumerable → [[Get]]), but skipping the destructured sibling keys
@@ -508,18 +543,7 @@ impl<'p> Vm<'p> {
         };
         for k in keys {
             let ks = self.key_of(k);
-            if excluded.iter().any(|e| *e == ks) {
-                continue;
-            }
-            let desc = match self.proxy_gopd(src, &ks)? {
-                Some(d) => d,
-                None => self.object_get_own_property_descriptor(src, &ks),
-            };
-            if desc.is_undefined() {
-                continue;
-            }
-            let en = self.get_prop(desc, "enumerable")?;
-            if !self.truthy(en) {
+            if excluded.iter().any(|e| *e == ks) || !self.own_enumerable(src, &ks)? {
                 continue;
             }
             let v = self.get_member(src, &ks, src)?;

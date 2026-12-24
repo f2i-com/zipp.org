@@ -3790,11 +3790,14 @@ pub(crate) enum DirectSpread {
         all: PlanHandle,
         vals: [Value; 32],
         len: usize,
+        /// The slots not enumerable, a bit each.
+        skip: u32,
     },
     Owned {
         keys: Vec<String>,
         vals: [Value; 32],
         len: usize,
+        skip: u32,
     },
     Empty,
     Slow,
@@ -4789,12 +4792,20 @@ impl ObjMap {
         Some(m)
     }
 
+    /// Whether no property is an accessor.
+    pub(crate) fn no_accessors(&self) -> bool {
+        match &self.attrs {
+            PropAttrs::AllData { .. } => true,
+            PropAttrs::Mixed(attrs) => attrs.iter().all(|a| !a.accessor),
+        }
+    }
+
     /// Snapshot an all-data, hole-free, element-key-free, symbol-free plain
     /// source object (`<= 32` keys) for direct `CopyDataProperties` into a
-    /// non-empty plain target (`{ a: 1, ...src }`, `{ ...a, ...b }`).
+    /// plain target (`{ a: 1, ...src }`, `{ ...a, ...b }`, a frozen `src`).
     pub(crate) fn direct_spread_snapshot(&self) -> DirectSpread {
         if self.is_ctor
-            || !self.attrs.is_all_default()
+            || !self.no_accessors()
             || self.has_holes()
             || self.has_element_key
             || self.keys.len() > 32
@@ -4806,6 +4817,11 @@ impl ObjMap {
         if len == 0 {
             return DirectSpread::Empty;
         }
+        let skip = match &self.attrs {
+            PropAttrs::Mixed(attrs) => (0..len).filter(|&i| !attrs[i].enumerable).fold(0, |m, i| m | 1 << i),
+            all if all.at(0).enumerable => 0,
+            _ => return DirectSpread::Empty,
+        };
         let mut vals = [Value::UNDEFINED; 32];
         vals[..len].copy_from_slice(&self.vals_slice()[..len]);
         match &self.keys {
@@ -4813,11 +4829,13 @@ impl ObjMap {
                 all: all.clone(),
                 vals,
                 len,
+                skip,
             },
             PropKeys::Owned(keys) => DirectSpread::Owned {
                 keys: keys.clone(),
                 vals,
                 len,
+                skip,
             },
         }
     }

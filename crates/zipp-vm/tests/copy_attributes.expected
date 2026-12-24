@@ -1,0 +1,332 @@
+plain
+  a:wec=1 b:wec=two c:wec=null true
+  z:wec=0 a:wec=1 b:wec=9 c:wec=null true
+  b:wec=two y:wec=1 a:wec=1 c:wec=null true
+  a:wec=1 b:wec=two c:wec=null true
+  a:wec=1 b:wec=two c:wec=null true
+  b:wec=two y:wec=1 a:wec=1 c:wec=null true
+  a:wec=1 b:wec=two c:wec=null true
+  a:wec=1 b:wec=two c:wec=null true
+  b:wec=two c:wec=null true
+  a:wec=1 c:wec=null true
+empty
+   true
+  z:wec=0 b:wec=9 true
+  b:wec=0 y:wec=1 true
+   true
+   true
+  b:wec=0 y:wec=1 true
+   true
+   true
+   true
+   true
+frozen
+  a:wec=1 b:wec=two c:wec=null true
+  z:wec=0 a:wec=1 b:wec=9 c:wec=null true
+  b:wec=two y:wec=1 a:wec=1 c:wec=null true
+  a:wec=1 b:wec=two c:wec=null true
+  a:wec=1 b:wec=two c:wec=null true
+  b:wec=two y:wec=1 a:wec=1 c:wec=null true
+  a:wec=1 b:wec=two c:wec=null true
+  a:wec=1 b:wec=two c:wec=null true
+  b:wec=two c:wec=null true
+  a:wec=1 c:wec=null true
+frozenEmpty
+   true
+  z:wec=0 b:wec=9 true
+  b:wec=0 y:wec=1 true
+   true
+   true
+  b:wec=0 y:wec=1 true
+   true
+   true
+   true
+   true
+sealed
+  a:wec=1 b:wec=2 true
+  z:wec=0 a:wec=1 b:wec=9 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 true
+  a:wec=1 true
+shut
+  a:wec=1 b:wec=2 true
+  z:wec=0 a:wec=1 b:wec=9 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 true
+  a:wec=1 true
+readOnly
+  a:wec=1 b:wec=2 true
+  z:wec=0 a:wec=1 b:wec=9 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 true
+  a:wec=1 true
+hiddenOne
+  a:wec=1 c:wec=3 true
+  z:wec=0 a:wec=1 c:wec=3 b:wec=9 true
+  b:wec=0 y:wec=1 a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  b:wec=0 y:wec=1 a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  c:wec=3 true
+  a:wec=1 c:wec=3 true
+allHidden
+   true
+  z:wec=0 b:wec=9 true
+  b:wec=0 y:wec=1 true
+   true
+   true
+  b:wec=0 y:wec=1 true
+   true
+   true
+   true
+   true
+frozenHidden
+  a:wec=1 c:wec=3 true
+  z:wec=0 a:wec=1 c:wec=3 b:wec=9 true
+  b:wec=0 y:wec=1 a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  b:wec=0 y:wec=1 a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  c:wec=3 true
+  a:wec=1 c:wec=3 true
+getter
+  a:wec=1 b:wec=2 c:wec=3 true
+  z:wec=0 a:wec=1 b:wec=9 c:wec=3 true
+  b:wec=2 y:wec=1 a:wec=1 c:wec=3 true
+  a:wec=1 b:wec=2 c:wec=3 true
+  a:wec=1 b:wec=2 c:wec=3 true
+  b:wec=2 y:wec=1 a:wec=1 c:wec=3 true
+  a:wec=1 b:wec=2 c:wec=3 true
+  a:wec=1 b:wec=2 c:wec=3 true
+  b:wec=2 c:wec=3 true
+  a:wec=1 c:wec=3 true
+frozenGetter
+  a:wec=1 b:wec=2 true
+  z:wec=0 a:wec=1 b:wec=9 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 true
+  a:wec=1 true
+setterOnly
+  a:wec=1 b:wec=undefined c:wec=3 true
+  z:wec=0 a:wec=1 b:wec=9 c:wec=3 true
+  b:wec=undefined y:wec=1 a:wec=1 c:wec=3 true
+  a:wec=1 b:wec=undefined c:wec=3 true
+  a:wec=1 b:wec=undefined c:wec=3 true
+  b:wec=undefined y:wec=1 a:wec=1 c:wec=3 true
+  a:wec=1 b:wec=undefined c:wec=3 true
+  a:wec=1 b:wec=undefined c:wec=3 true
+  b:wec=undefined c:wec=3 true
+  a:wec=1 c:wec=3 true
+symbols
+  a:wec=1 b:wec=3 Symbol(s):wec=2 true
+  z:wec=0 a:wec=1 b:wec=9 Symbol(s):wec=2 true
+  b:wec=3 y:wec=1 a:wec=1 Symbol(s):wec=2 true
+  a:wec=1 b:wec=3 Symbol(s):wec=2 true
+  a:wec=1 b:wec=3 Symbol(s):wec=2 true
+  b:wec=3 y:wec=1 a:wec=1 Symbol(s):wec=2 true
+  a:wec=1 b:wec=3 Symbol(s):wec=2 true
+  a:wec=1 b:wec=3 Symbol(s):wec=2 true
+  b:wec=3 Symbol(s):wec=2 true
+  a:wec=1 Symbol(s):wec=2 true
+hiddenSymbol
+  a:wec=1 true
+  z:wec=0 a:wec=1 b:wec=9 true
+  b:wec=0 y:wec=1 a:wec=1 true
+  a:wec=1 true
+  a:wec=1 true
+  b:wec=0 y:wec=1 a:wec=1 true
+  a:wec=1 true
+  a:wec=1 true
+   true
+  a:wec=1 true
+indexKeys
+  1:wec=y 2:wec=x b:wec=1 a:wec=2 true
+  1:wec=y 2:wec=x z:wec=0 b:wec=9 a:wec=2 true
+  1:wec=y 2:wec=x b:wec=1 y:wec=1 a:wec=2 true
+  1:wec=y 2:wec=x b:wec=1 a:wec=2 true
+  1:wec=y 2:wec=x b:wec=1 a:wec=2 true
+  1:wec=y 2:wec=x b:wec=1 y:wec=1 a:wec=2 true
+  1:wec=y 2:wec=x b:wec=1 a:wec=2 true
+  1:wec=y 2:wec=x b:wec=1 a:wec=2 true
+  1:wec=y 2:wec=x b:wec=1 true
+  1:wec=y 2:wec=x a:wec=2 true
+ownProto
+  a:wec=1 __proto__:wec=[object Object] b:wec=2 true
+  z:wec=0 a:wec=1 __proto__:wec=[object Object] b:wec=9 true
+  b:wec=2 y:wec=1 a:wec=1 __proto__:wec=[object Object] true
+  a:wec=1 __proto__:wec=[object Object] b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 __proto__:wec=[object Object] b:wec=2 true
+  a:wec=1 b:wec=2 true
+  __proto__:wec=[object Object] b:wec=2 true
+  a:wec=1 __proto__:wec=[object Object] true
+plainOwnProto
+  a:wec=1 __proto__:wec=[object Object] b:wec=2 true
+  z:wec=0 a:wec=1 __proto__:wec=[object Object] b:wec=9 true
+  b:wec=2 y:wec=1 a:wec=1 __proto__:wec=[object Object] true
+  a:wec=1 __proto__:wec=[object Object] b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 __proto__:wec=[object Object] b:wec=2 true
+  a:wec=1 b:wec=2 true
+  __proto__:wec=[object Object] b:wec=2 true
+  a:wec=1 __proto__:wec=[object Object] true
+instance
+  pub:wec=2 late:wec=3 true
+  z:wec=0 pub:wec=2 late:wec=3 b:wec=9 true
+  b:wec=0 y:wec=1 pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+  b:wec=0 y:wec=1 pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+frozenInstance
+  pub:wec=2 late:wec=3 true
+  z:wec=0 pub:wec=2 late:wec=3 b:wec=9 true
+  b:wec=0 y:wec=1 pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+  b:wec=0 y:wec=1 pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+  pub:wec=2 late:wec=3 true
+nullProto
+  a:wec=1 b:wec=2 true
+  z:wec=0 a:wec=1 b:wec=9 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 true
+  a:wec=1 true
+inherited
+  a:wec=1 true
+  z:wec=0 a:wec=1 b:wec=9 true
+  b:wec=0 y:wec=1 a:wec=1 true
+  a:wec=1 true
+  a:wec=1 true
+  b:wec=0 y:wec=1 a:wec=1 true
+  a:wec=1 true
+  a:wec=1 true
+   true
+  a:wec=1 true
+many
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  z:wec=0 k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 b:wec=9 true
+  b:wec=0 y:wec=1 k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  b:wec=0 y:wec=1 k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+frozenMany
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  z:wec=0 k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 b:wec=9 true
+  b:wec=0 y:wec=1 k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  b:wec=0 y:wec=1 k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+  k0:wec=0 k1:wec=1 k2:wec=2 k3:wec=3 k4:wec=4 k5:wec=5 k6:wec=6 k7:wec=7 k8:wec=8 k9:wec=9 k10:wec=10 k11:wec=11 k12:wec=12 k13:wec=13 k14:wec=14 k15:wec=15 k16:wec=16 k17:wec=17 k18:wec=18 k19:wec=19 k20:wec=20 k21:wec=21 k22:wec=22 k23:wec=23 k24:wec=24 k25:wec=25 k26:wec=26 k27:wec=27 k28:wec=28 k29:wec=29 k30:wec=30 k31:wec=31 k32:wec=32 k33:wec=33 k34:wec=34 k35:wec=35 k36:wec=36 k37:wec=37 k38:wec=38 k39:wec=39 true
+array
+  0:wec=1 1:wec=2 true
+  0:wec=1 1:wec=2 z:wec=0 b:wec=9 true
+  0:wec=1 1:wec=2 b:wec=0 y:wec=1 true
+  0:wec=1 1:wec=2 true
+  0:wec=1 1:wec=2 true
+  0:wec=1 1:wec=2 b:wec=0 y:wec=1 true
+  0:wec=1 1:wec=2 true
+  0:wec=1 1:wec=2 true
+  0:wec=1 1:wec=2 true
+  0:wec=1 1:wec=2 true
+text
+  0:wec=h 1:wec=é true
+  0:wec=h 1:wec=é z:wec=0 b:wec=9 true
+  0:wec=h 1:wec=é b:wec=0 y:wec=1 true
+  0:wec=h 1:wec=é true
+  0:wec=h 1:wec=é true
+  0:wec=h 1:wec=é b:wec=0 y:wec=1 true
+  0:wec=h 1:wec=é true
+  0:wec=h 1:wec=é true
+  0:wec=h 1:wec=é true
+  0:wec=h 1:wec=é true
+fn
+  a:wec=1 true
+  z:wec=0 a:wec=1 b:wec=9 true
+  b:wec=0 y:wec=1 a:wec=1 true
+  a:wec=1 true
+  a:wec=1 true
+  b:wec=0 y:wec=1 a:wec=1 true
+  a:wec=1 true
+  a:wec=1 true
+   true
+  a:wec=1 true
+proxy
+  a:wec=1 b:wec=2 true
+  z:wec=0 a:wec=1 b:wec=9 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 y:wec=1 a:wec=1 true
+  a:wec=1 b:wec=2 true
+  a:wec=1 b:wec=2 true
+  b:wec=2 true
+  a:wec=1 true
+deleted
+  a:wec=1 c:wec=3 true
+  z:wec=0 a:wec=1 c:wec=3 b:wec=9 true
+  b:wec=0 y:wec=1 a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  b:wec=0 y:wec=1 a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  a:wec=1 c:wec=3 true
+  c:wec=3 true
+  a:wec=1 c:wec=3 true
+4510500 a:-e-=1 b:-e-=2 false
+TypeError a:wec=1 b:-ec=0 true
+TypeError
+TypeError
+a1 a:-ec=accessor b:wec=2 true
+a1,up1 b:wec=2 true
+TypeError
+b:wec=2 true a:wec=1 b:wec=2 true  true b:wec=7 true a1,up1,op1,op7
+a:wec=1 b:wec=2 true 4
+TypeError a:wec=1 b:wec=2 true
+a:wec=1 b:wec=2 true
+a:wec=1 d:wec=4 true | a:wec=1 d:wec=4 true | a:wec=1 d:wec=4 true
+ownKeys: getOwnPropertyDescriptor:a get:a getOwnPropertyDescriptor:b get:b ownKeys: getOwnPropertyDescriptor:a get:a getOwnPropertyDescriptor:b get:b get:a ownKeys: getOwnPropertyDescriptor:b get:b
