@@ -578,6 +578,7 @@ pub(crate) enum Op {
     /// (tag `0x7FF9`); any double or non-number deopts.
     TaggedToI32Exact(V),
     /// `a >>> k` for a constant `k` in 1..=31, which always fits an i32.
+    /// (By 0, of a Bool: the i32 0 or 1 it is in its register.)
     UshrI(V, u8),
     /// Any representation boxed (a double by `Value::num`'s rule).
     Box(V),
@@ -3672,13 +3673,16 @@ fn result_rep(i: &Instr, reps: &[Rep], p: &FuncProto, call: Rep, over: Option<Re
         Instr::GetProp { .. } => call,
         Instr::Move { src, .. } => reps[src as usize],
         Instr::ToNum { a, .. } => match reps[a as usize] {
-            Rep::I32 => Rep::I32,
+            Rep::I32 | Rep::Bool => Rep::I32,
             Rep::F64 => Rep::F64,
             _ => Rep::Tagged,
         },
         // Two i32s add and subtract as an i32 behind an overflow guard
-        // (`AddI`); a site that overflowed before is given `F64` (`over`).
-        Instr::Add { a, b, .. } | Instr::Sub { a, b, .. } if reps[a as usize] == Rep::I32 && reps[b as usize] == Rep::I32 => {
+        // (`AddI`), a Bool among them as 0 or 1; a site that overflowed
+        // before is given `F64` (`over`).
+        Instr::Add { a, b, .. } | Instr::Sub { a, b, .. }
+            if matches!(reps[a as usize], Rep::I32 | Rep::Bool) && matches!(reps[b as usize], Rep::I32 | Rep::Bool) =>
+        {
             Rep::I32
         }
         Instr::AddInt { a, .. } if reps[a as usize] == Rep::I32 => Rep::I32,
@@ -6943,6 +6947,27 @@ fn build_with(
             .arith_fb
             .and_then(|fb| fb.get(ip).copied())
             .is_some_and(|b| b & super::super::ARITH_FB_OTHER != 0);
+        // `count += x > y`: what the site has met that is no Number is the
+        // Bool, which adds as 0 or 1.
+        let boolish = |r: u16| {
+            (0..ip).rev().take_while(|&back| !leader[back + 1]).find(|&back| ud[back].1 == Some(r)).is_some_and(|back| {
+                matches!(
+                    code[back],
+                    Instr::LoadBool { .. }
+                        | Instr::Lt { .. }
+                        | Instr::Le { .. }
+                        | Instr::Gt { .. }
+                        | Instr::Ge { .. }
+                        | Instr::Eq { .. }
+                        | Instr::Ne { .. }
+                        | Instr::LooseEq { .. }
+                        | Instr::LooseNe { .. }
+                        | Instr::TypeOfIs { .. }
+                        | Instr::Not { .. }
+                )
+            })
+        };
+        let fb_other = fb_other && !boolish(a) && !boolish(c);
         if (generic(ip) || fb_other || stringy(a) || stringy(c)) && !big.contains(&ip) {
             addt.insert(ip);
         }
@@ -9268,7 +9293,8 @@ fn translate(
         }
         Instr::Add { dst, a, b: c } | Instr::Sub { dst, a, b: c }
             if f.i32_spec_why(ip).is_some()
-                && ((b.rep(defs[a as usize]) == Rep::I32 && b.rep(defs[c as usize]) == Rep::I32)
+                && ((matches!(b.rep(defs[a as usize]), Rep::I32 | Rep::Bool)
+                    && matches!(b.rep(defs[c as usize]), Rep::I32 | Rep::Bool))
                     || match *ins {
                         Instr::Sub { .. } => {
                             matches!(b.rep(defs[a as usize]), Rep::I32 | Rep::Tagged)
@@ -11146,6 +11172,7 @@ fn translate(
             let v = defs[a as usize];
             defs[dst as usize] = match b.insts[v as usize].rep {
                 Rep::I32 | Rep::F64 => v,
+                Rep::Bool => b.bool_i32(v),
                 _ => {
                     let src = b.tagged(v);
                     let s = fs.id(b, defs);
@@ -14091,6 +14118,19 @@ impl Builder<'_> {
         self.push_out(Op::ToNum { src: v, ip: fs.ip, number: false }, Rep::Tagged, Some(s))
     }
 
+    /// The Bool `v` as the Number it converts to.
+    fn bool_i32(&mut self, v: V) -> V {
+        if let Op::ConstBool(b) = self.insts[v as usize].op {
+            return self.konst(Op::ConstI32(i32::from(b)), Rep::I32);
+        }
+        if let Some(c) = self.memo_get(v, Rep::I32) {
+            return c;
+        }
+        let c = self.emit(Op::UshrI(v, 0), Rep::I32);
+        self.memo.push((v, Rep::I32, c));
+        c
+    }
+
     /// `v` as an f64; a boxed value is unboxed behind a guard.
     fn f64(&mut self, v: V, fs: &mut FsCtx, defs: &[V]) -> V {
         if let Op::ConstI32(c) = self.insts[v as usize].op {
@@ -14104,7 +14144,13 @@ impl Builder<'_> {
                 }
                 let c = match r {
                     Rep::I32 => self.emit(Op::I32ToF64(v), Rep::F64),
-                    // `true + 1` is a Number, but rare: the frame takes it.
+                    Rep::Bool => {
+                        let n = self.bool_i32(v);
+                        match self.insts[n as usize].op {
+                            Op::ConstI32(k) => self.konst(Op::ConstF64(k as f64), Rep::F64),
+                            _ => self.emit(Op::I32ToF64(n), Rep::F64),
+                        }
+                    }
                     _ => {
                         let t = self.tagged(v);
                         let n = self.number(t, fs, defs);
@@ -14131,8 +14177,10 @@ impl Builder<'_> {
     /// boxed `Value::is_int` (`Op::TaggedToI32Exact`, blaming `why` on deopt so
     /// float values downgrade cleanly to `f64`).
     fn i32_exact(&mut self, v: V, why: u32, fs: &mut FsCtx, defs: &[V]) -> V {
-        if self.rep(v) == Rep::I32 {
-            return v;
+        match self.rep(v) {
+            Rep::I32 => return v,
+            Rep::Bool => return self.bool_i32(v),
+            _ => {}
         }
         if let Some(&(_, _, c)) = self.memo.iter().find(|&&(a, r, c)| {
             a == v && r == Rep::I32 && matches!(self.insts[c as usize].op, Op::TaggedToI32Exact(_))
@@ -14147,8 +14195,10 @@ impl Builder<'_> {
 
     /// `v` as an i32 by ToInt32.
     fn i32(&mut self, v: V, fs: &mut FsCtx, defs: &[V]) -> V {
-        if self.rep(v) == Rep::I32 {
-            return v;
+        match self.rep(v) {
+            Rep::I32 => return v,
+            Rep::Bool => return self.bool_i32(v),
+            _ => {}
         }
         // `(x >>> 0) | 0`: a Uint32Array's element, whose bits these are.
         if let Op::UshrF(x, by) = self.insts[v as usize].op {

@@ -49,17 +49,40 @@ fn native_has_name_length_uncached(id: u16) -> bool {
 
 pub(crate) const CLASS_MEMBER_CACHE_SLOTS: usize = 1024;
 
-#[inline]
+/// The first eight bytes of `b`, zeros past its end.
+#[inline(always)]
+fn key_word(b: &[u8]) -> u64 {
+    match *b {
+        [a, b, c, d, e, f, g, h, ..] => u64::from_le_bytes([a, b, c, d, e, f, g, h]),
+        // The two loads overlap in bytes that are equal.
+        [a, x, c, d, ..] => {
+            let n = b.len();
+            let hi = u32::from_le_bytes(b[n - 4..].try_into().unwrap());
+            u64::from(u32::from_le_bytes([a, x, c, d])) | u64::from(hi) << ((n - 4) * 8)
+        }
+        [a, b, c] => u64::from(u32::from_le_bytes([a, b, c, 0])),
+        [a, b] => u64::from(u16::from_le_bytes([a, b])),
+        [a] => u64::from(a),
+        [] => 0,
+    }
+}
+
+/// The text of a key of at most 32 bytes, as words. Neither the key nor the
+/// words pass through a buffer: read back wider than they were stored, each
+/// was a stalled store-forward, two thirds of a class member's lookup.
+#[inline(always)]
 fn key_words4(b: &[u8]) -> [u64; 4] {
-    let mut buf = [0u8; 32];
-    let n = b.len().min(32);
-    buf[..n].copy_from_slice(&b[..n]);
-    [
-        u64::from_ne_bytes(buf[0..8].try_into().unwrap()),
-        u64::from_ne_bytes(buf[8..16].try_into().unwrap()),
-        u64::from_ne_bytes(buf[16..24].try_into().unwrap()),
-        u64::from_ne_bytes(buf[24..32].try_into().unwrap()),
-    ]
+    let at = |i: usize| b.get(i..).map_or(0, key_word);
+    if b.len() <= 8 {
+        return [at(0), 0, 0, 0];
+    }
+    [at(0), at(8), at(16), at(24)]
+}
+
+/// Whether two keys' words are the same, compared a word at a time.
+#[inline(always)]
+fn same_words(a: &[u64; 4], b: &[u64; 4]) -> bool {
+    a[0] == b[0] && (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) == 0
 }
 
 #[derive(Clone, Copy)]
@@ -1497,7 +1520,7 @@ impl<'p> Vm<'p> {
                 && e.proto_epoch == self.class_proto_epoch
                 && e.class == class
                 && e.len == b.len() as u16
-                && e.w == w
+                && same_words(&e.w, &w)
             {
                 return match e.kind {
                     1 => ClassLookup::Miss,

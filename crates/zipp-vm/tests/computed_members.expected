@@ -1,0 +1,31 @@
+own 1400 2800
+read 1400,2800,400,2000,41400,4200,4400,5200,200,200,1600,3200,5600,200,200,200,200
+proto 400
+call 2600,4200,2600,2600,200 1800
+poly 110800 110800
+joined 1000 1800
+string 2 bc ABCABC c a
+array 3,1,2,9 2 3-1-2 4,2,3 4 3
+iterators 800 400 800 1200 800 1200
+natives 16800 79815 [object Object] 400 0
+number ff 255.0 true 5
+function 80200 81000
+casts 5 41 false 3 object string x /a+/ symbol 7n 1
+5,5,51 TypeError TypeError
+static 2400 4000
+global 1200 4800 1600
+proxy 81800 f,x,f,x
+null proto 80200 undefined undefined
+generator 2200 true
+TypeError | TypeError | TypeError | TypeError
+TypeError | TypeError | TypeError | TypeError | TypeError | TypeError | TypeError
+RangeError: from m | RangeError: from g
+TypeError
+object key 442 100 TypeError 100
+changes 200,200,200,400,600,800,600,400,1000,1200,1400,1600,TypeError,NaN
+late 0,200,200,1800,0
+lengths 443600
+bool sums 1110,222.5,-219,number 1332,0.5,-888,number 1,0.5,4,number
+1110 2147484110 8890 1110 NaN 1111 falsefalsefalsefalsetrue TypeError: Cannot mix BigInt and other types, use explicit conversions
+2444,-224,5998,number
+async 8

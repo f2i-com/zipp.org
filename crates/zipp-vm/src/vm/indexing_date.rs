@@ -1457,9 +1457,10 @@ impl<'p> Vm<'p> {
     /// general path, which builds the key as a `String` and runs `get_prop`.
     ///
     /// The walk is `jit_get_prop_miss`'s for a named key, link for link and
-    /// guard for guard (a class instance, a constructor's map, an exotic or
-    /// live-slot link and an accessor all decline; an explicit null prototype
-    /// and the end of the default chain are a miss). What only a computed key
+    /// guard for guard (a constructor's map, an exotic or live-slot link and
+    /// an accessor all decline; an explicit null prototype and the end of the
+    /// default chain are a miss), and a class instance's starts with its
+    /// class's members. What only a computed key
     /// can spell is declined before it: `__proto__`, the empty
     /// string, and anything that begins like an index (a digit or `-`).
     /// Compiled code takes the same answer (`jit_get_index`).
@@ -1477,24 +1478,39 @@ impl<'p> Vm<'p> {
         {
             return None;
         }
-        if let Some(cls) = map.class {
-            if self.realm_global_objs.is_empty() {
-                let mut hops = [(0u32, 0u32); 5];
-                if self.class_chain_proof(idx, cls, key, &mut hops, true).is_some() {
-                    return Some((Value::UNDEFINED, true));
-                }
-            }
-            return None;
-        }
         let mut cur = idx;
+        let mut start = None;
+        if let Some(cls) = map.class {
+            if !self.realm_global_objs.is_empty() {
+                return None;
+            }
+            match self.class_member_lookup(idx, cls, key) {
+                super::props::ClassLookup::Method(v) => return Some((v, false)),
+                super::props::ClassLookup::Accessor { .. } => return None,
+                // The prototype object itself holds what no class body
+                // declares, and all there is once it has diverged from it.
+                super::props::ClassLookup::Live(p) => start = Some(p),
+                super::props::ClassLookup::Miss if key == "constructor" => return None,
+                super::props::ClassLookup::Miss => start = Some(self.class_instance_live_proto(idx, cls)),
+            }
+        }
+        // The end of the chain. A class instance's is remembered as absent
+        // only with the proof the memo's guards rest on.
+        let absent = || match map.class {
+            Some(cls) => {
+                let mut hops = [(0u32, 0u32); 5];
+                (Value::UNDEFINED, self.class_chain_proof(idx, cls, key, &mut hops, true).is_some())
+            }
+            None => (Value::UNDEFINED, true),
+        };
         for _ in 0..64 {
-            let next = match self.proto_of.get_copied(cur) {
+            let next = match start.take().or_else(|| self.proto_of.get_copied(cur)) {
                 Some(p) if p.is_heap() => p.heap_index(),
                 // Explicit null prototype: a true chain miss.
-                Some(_) => return Some((Value::UNDEFINED, true)),
+                Some(_) => return Some(absent()),
                 None => {
                     if self.obj_proto == 0 || cur == self.obj_proto {
-                        return Some((Value::UNDEFINED, true));
+                        return Some(absent());
                     }
                     self.obj_proto
                 }
@@ -1741,6 +1757,22 @@ impl<'p> Vm<'p> {
         false
     }
 
+    /// `obj[k]` through `get_prop` for a flat string or a symbol `k` in heap
+    /// slot `kidx` whose key text is short enough to be handed over from the
+    /// stack; `None` for any other key. `obj` is an `HeapObj::Object`.
+    pub(crate) fn get_prop_short_key(&mut self, obj: Value, kidx: u32) -> Option<Result<Value, Thrown>> {
+        let mut buf = [0u8; 48];
+        let b = match self.heap.get(kidx) {
+            HeapObj::Str(js) if js.is_wellformed() && !js.as_bytes().starts_with(b"@@") => js.as_bytes(),
+            HeapObj::Symbol { prop_key, .. } => prop_key.as_bytes(),
+            _ => return None,
+        };
+        let text = buf.get_mut(..b.len())?;
+        text.copy_from_slice(b);
+        let k = core::str::from_utf8(text).ok()?;
+        Some(self.get_prop(obj, k))
+    }
+
     pub(crate) fn get_index(&mut self, obj: Value, key: Value) -> Result<Value, Thrown> {
         // RequireObjectCoercible(base) precedes ToPropertyKey(key): `null[k]` must
         // throw TypeError BEFORE evaluating k's toString (sec-evaluate-property-
@@ -1835,6 +1867,10 @@ impl<'p> Vm<'p> {
                         if let Some((i, v)) = own_hit {
                             self.keyed_memo_put(oidx, kidx, i);
                             return Ok(v);
+                        }
+                        // The rest is an accessor's, or a chain's.
+                        if let Some(r) = self.get_prop_short_key(obj, kidx) {
+                            return r;
                         }
                     }
                 }

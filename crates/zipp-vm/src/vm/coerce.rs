@@ -1933,6 +1933,20 @@ impl<'p> Vm<'p> {
         if va.is_number() && vb.is_number() {
             return Ok(Value::num(va.as_number_f64() + vb.as_number_f64()));
         }
+        // `n + (a > b)`: a boolean, null and undefined are the Numbers they
+        // convert to beside a Number or each other.
+        if !va.is_heap() && !vb.is_heap() {
+            let plain = |v: Value| match v {
+                _ if v.is_number() => Some(v.as_number_f64()),
+                _ if v.is_bool() => Some(f64::from(u8::from(v.as_bool()))),
+                Value::NULL => Some(0.0),
+                Value::UNDEFINED => Some(f64::NAN),
+                _ => None,
+            };
+            if let (Some(x), Some(y)) = (plain(va), plain(vb)) {
+                return Ok(Value::num(x + y));
+            }
+        }
         // Fast path: two fast-tier BigInts. Primitives pass ToPrimitive
         // unchanged, so this is unobservable; overflow takes the full path.
         if let Some((x, y)) = self.small_bigint_pair(va, vb) {

@@ -34,6 +34,16 @@ pub(crate) enum ColdFlow {
     Done(Value),
 }
 
+/// What `recv[key](args)` comes to (`Vm::computed_callee`).
+pub(crate) enum ComputedCallee {
+    /// The method was a built-in, a native, a bound function or a proxy, and
+    /// ran; or a generator or async function, which has started. Its value.
+    Done(Value),
+    /// A function of the program, for the caller to call: its id, its closure
+    /// and its value.
+    Func(u32, u32, Value),
+}
+
 #[cfg(jit_native)]
 env_off_switch! {
     /// A script's top-level `const`s are constants to the compiled tiers
@@ -49,6 +59,77 @@ env_off_switch! {
 }
 
 impl<'p> Vm<'p> {
+    /// `recv[k](args)` (`Instr::CallMethodComputed`) but for the call of a
+    /// function of the program: the interpreter's arm, and the compiled
+    /// tiers' when their own lookup has no answer. The arguments are `argc`
+    /// registers of the window at `base` from `arg_base`.
+    pub(crate) fn computed_callee(
+        &mut self,
+        recv: Value,
+        k: Value,
+        base: usize,
+        arg_base: u16,
+        argc: u16,
+    ) -> Result<ComputedCallee, Thrown> {
+        // A NUMERIC key cannot name a builtin method, and finding that out the
+        // long way is not cheap: `display` formats the number into a fresh
+        // String, `try_builtin_method` copies the arguments into a buffer, and
+        // the name is then matched against every builtin there is so it can
+        // fail. `table[i]()` paid all of it on every call: 118.8 ns against
+        // 44.4 for `let h = table[i]; h()`. A plain object's method and a
+        // symbol's are no built-in's either.
+        let try_builtin = !(k.is_int() || k.is_double())
+            && !self.is_object_value(k)
+            && !(recv.is_heap() && matches!(self.heap.get(recv.heap_index()), HeapObj::Object(_)))
+            && !(k.is_heap() && matches!(self.heap.get(k.heap_index()), HeapObj::Symbol { .. }));
+        // `obj["push"](x)` etc: a builtin array/string method first.
+        let kstr = if try_builtin { self.display(k) } else { String::new() };
+        if try_builtin {
+            if let Some(v) = self.try_builtin_method(recv, &kstr, base, arg_base, argc)? {
+                return Ok(ComputedCallee::Done(v));
+            }
+        }
+        // Else resolve the method off the receiver (own/inherited) and call it
+        // with `this = recv`.
+        let method = self.get_index(recv, k)?;
+        // Everything callable that is no function of the program runs via
+        // call_value: a native, a bound function, a Proxy, a built-in
+        // constructor (`casts[type](text)` with `casts = { Number, String }`).
+        // A class is refused below, by name.
+        if method.is_heap() {
+            match *self.heap.get(method.heap_index()) {
+                HeapObj::Func(_) | HeapObj::Closure { .. } | HeapObj::Class(_) => {}
+                HeapObj::Native(id) if self.realm_global_objs.is_empty() && self.realm_fns.is_empty() => {
+                    return self.call_native_regs(id, recv, base, arg_base, argc).map(ComputedCallee::Done);
+                }
+                _ if self.is_callable(method) => {
+                    return self.call_value_regs(method, recv, base, arg_base, argc).map(ComputedCallee::Done);
+                }
+                _ => {}
+            }
+        }
+        // Only the failure path needs the key rendered, so a hot
+        // numeric/object/symbol dispatch never formats one.
+        let (fid, closure) = if !try_builtin {
+            match self.resolve_callable(method) {
+                Ok(x) => x,
+                Err(Thrown(msg)) => {
+                    let name = self.display(k);
+                    return Err(Thrown::join(&[&msg, " (property \"", &name, "\")"]));
+                }
+            }
+        } else {
+            self.resolve_callable_named(method, &kstr)?
+        };
+        let fp = self.func(fid as usize);
+        if fp.is_generator || fp.is_async {
+            return self
+                .start_suspending_call(fid, closure, method, recv, base, arg_base, argc)
+                .map(ComputedCallee::Done);
+        }
+        Ok(ComputedCallee::Func(fid, closure, method))
+    }
+
     /// `ObjectRest`'s value (`let {a, ...rest} = src`) over the window at
     /// `base`: the interpreter's arm, and Tier C's (`jit_cold_op_ic`).
     pub(crate) fn object_rest_value(
@@ -4145,84 +4226,13 @@ impl<'p> Vm<'p> {
             } => {
                 let recv = self.get(base, obj);
                 let k = self.get(base, key);
-                // A NUMERIC key cannot name a builtin method, and finding
-                // that out the long way is not cheap: `display` formats the
-                // number into a fresh String, `try_builtin_method` copies the
-                // arguments into a buffer, and the name is then matched
-                // against every builtin there is so it can fail.
-                //
-                // `table[i]()` pays all of it on every call — an opcode table,
-                // a jump table, any array of functions. Measured at 118.8ns
-                // against 44.4ns for the identical call written out as
-                // `let h = table[i]; h()`. Pocket's CPU core carries a comment
-                // telling the next reader to hand-write the slow form in the
-                // hot path, which is the engine asking a bundle to work around
-                // it.
-                let numeric_key = k.is_int() || k.is_double();
-                let try_builtin = !numeric_key
-                    && !self.is_object_value(k)
-                    && !(recv.is_heap()
-                        && matches!(self.heap.get(recv.heap_index()), HeapObj::Object(_)))
-                    && !(k.is_heap()
-                        && matches!(self.heap.get(k.heap_index()), HeapObj::Symbol { .. }));
-                // `obj["push"](x)` etc: a builtin array/string method first.
-                // Plain `Object` receivers and `Symbol` keys never hit builtin
-                // type-method lanes, so skip `display(k)` allocation for them.
-                let kstr = if try_builtin {
-                    self.display(k)
-                } else {
-                    String::new()
-                };
-                if try_builtin {
-                    if let Some(result) =
-                        self.try_builtin_method(recv, &kstr, base, arg_base, argc)?
-                    {
-                        self.set(base, dst, result);
-                        ip += 1;
-                        return Ok(ColdFlow::Next(ip));
+                let (fid, closure, method) = match self.computed_callee(recv, k, base, arg_base, argc)? {
+                    ComputedCallee::Done(v) => {
+                        self.set(base, dst, v);
+                        return Ok(ColdFlow::Next(ip + 1));
                     }
-                }
-                // Else resolve the method off the receiver (own/inherited)
-                // and call it with `this = recv`.
-                let method = self.get_index(recv, k)?;
-                // A native / bound / resolver / Proxy method value runs via
-                // call_value (resolve_callable knows only Func/Closure).
-                if method.is_heap()
-                    && (matches!(
-                        self.heap.get(method.heap_index()),
-                        HeapObj::Native(_)
-                            | HeapObj::NativeClosure { .. }
-                            | HeapObj::Bound { .. }
-                            | HeapObj::BoundResolver { .. }
-                            | HeapObj::Proxy { .. }
-                    ) || (self.fn_proto != 0 && method.heap_index() == self.fn_proto))
-                {
-                    let r = self.call_value_regs(method, recv, base, arg_base, argc)?;
-                    self.set(base, dst, r);
-                    ip += 1;
-                    return Ok(ColdFlow::Next(ip));
-                }
-                // Only the failure path needs the key rendered, so a hot
-                // numeric/object/symbol dispatch never formats one.
-                let (fid, closure) = if !try_builtin {
-                    match self.resolve_callable(method) {
-                        Ok(x) => x,
-                        Err(Thrown(msg)) => {
-                            let name = self.display(k);
-                            return Err(Thrown::join(&[&msg, " (property \"", &name, "\")"]));
-                        }
-                    }
-                } else {
-                    self.resolve_callable_named(method, &kstr)?
+                    ComputedCallee::Func(fid, closure, method) => (fid, closure, method),
                 };
-                let fp = self.func(fid as usize);
-                if fp.is_generator || fp.is_async {
-                    let res = self.start_suspending_call(
-                        fid, closure, method, recv, base, arg_base, argc,
-                    )?;
-                    self.set(base, dst, res);
-                    return Ok(ColdFlow::Next(ip + 1));
-                }
                 self.setup_call(
                     fid,
                     closure,

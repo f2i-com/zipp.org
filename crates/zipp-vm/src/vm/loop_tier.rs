@@ -6801,8 +6801,8 @@ impl<'p> Vm<'p> {
         Ok(LoopMethodRes::Value(r))
     }
 
-    /// General fallback for `h_call_method_computed` (`recv[k](args)`), matching
-    /// `Instr::CallMethodComputed` in `dispatch_cold.rs`.
+    /// General fallback for `h_call_method_computed` (`recv[k](args)`): the
+    /// dispatch loop's arm.
     #[inline(never)]
     fn loop_call_method_computed(
         &mut self,
@@ -6812,60 +6812,11 @@ impl<'p> Vm<'p> {
         arg_base: u16,
         argc: u16,
     ) -> Result<LoopMethodRes, Thrown> {
-        let numeric_key = k.is_int() || k.is_double();
-        let try_builtin = !numeric_key
-            && !self.is_object_value(k)
-            && !(recv.is_heap() && matches!(self.heap.get(recv.heap_index()), HeapObj::Object(_)))
-            && !(k.is_heap() && matches!(self.heap.get(k.heap_index()), HeapObj::Symbol { .. }));
-        let kstr = if try_builtin {
-            self.display(k)
-        } else {
-            String::new()
-        };
-        if try_builtin {
-            if let Some(v) = self.try_builtin_method(recv, &kstr, base, arg_base, argc)? {
-                return Ok(LoopMethodRes::Value(v));
-            }
-        }
-        let method = self.get_index(recv, k)?;
-        if let Some((fid, closure)) = self.ic_plain_fn(method) {
-            return Ok(LoopMethodRes::CallSettled(fid, closure, method));
-        }
-        if method.is_heap() {
-            let midx = method.heap_index();
-            if let HeapObj::Native(id) = *self.heap.get(midx) {
-                let r = if self.realm_global_objs.is_empty() && self.realm_fns.is_empty() {
-                    self.call_native_regs(id, recv, base, arg_base, argc)?
-                } else {
-                    self.call_value_regs(method, recv, base, arg_base, argc)?
-                };
-                return Ok(LoopMethodRes::Value(r));
-            }
-            if matches!(
-                self.heap.get(midx),
-                HeapObj::NativeClosure { .. }
-                    | HeapObj::Bound { .. }
-                    | HeapObj::BoundResolver { .. }
-                    | HeapObj::Proxy { .. }
-            ) || (self.fn_proto != 0 && midx == self.fn_proto)
-            {
-                let r = self.call_value_regs(method, recv, base, arg_base, argc)?;
-                return Ok(LoopMethodRes::Value(r));
-            }
-        }
-        if !try_builtin {
-            match self.resolve_callable(method) {
-                Ok(_) => {}
-                Err(Thrown(msg)) => {
-                    let name = self.display(k);
-                    return Err(Thrown(format!("{msg} (property \"{name}\")")));
-                }
-            }
-        } else {
-            let _ = self.resolve_callable_named(method, &kstr)?;
-        }
-        let r = self.call_value_regs(method, recv, base, arg_base, argc)?;
-        Ok(LoopMethodRes::Value(r))
+        use super::dispatch_cold::ComputedCallee;
+        Ok(match self.computed_callee(recv, k, base, arg_base, argc)? {
+            ComputedCallee::Done(v) => LoopMethodRes::Value(v),
+            ComputedCallee::Func(fid, closure, method) => LoopMethodRes::CallSettled(fid, closure, method),
+        })
     }
 
     /// The runner is in the top frame from here on: `func_id`'s, whose

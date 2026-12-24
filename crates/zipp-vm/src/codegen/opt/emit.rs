@@ -4256,7 +4256,9 @@ impl Em<'_> {
                 let ra = self.gpr(a, RDX);
                 let (d, st) = self.dst_gpr(v);
                 self.mov32(d, ra);
-                dynasm!(self.ops ; shr Rd(d), k as i8);
+                if k != 0 {
+                    dynasm!(self.ops ; shr Rd(d), k as i8);
+                }
                 self.done_gpr(d, st);
             }
             Op::F64ToI32(a) => {

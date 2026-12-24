@@ -2228,7 +2228,14 @@ pub(crate) extern "efiapi" fn jit_opt_index_full(
         let o = vm.get(base, packed_args as u16);
         let k = vm.get(base, (packed_args >> 16) as u16);
         let r = if packed_args >> 56 == 0 {
-            let res = vm.get_index(o, k);
+            // `jit_get_index` has had no answer, so an ordinary object's named
+            // property is mostly an accessor: `get_prop` finds that at once.
+            let named = (o.is_heap()
+                && k.is_heap()
+                && matches!(vm.heap.get(o.heap_index()), HeapObj::Object(_)))
+            .then(|| vm.get_prop_short_key(o, k.heap_index()))
+            .flatten();
+            let res = named.unwrap_or_else(|| vm.get_index(o, k));
             if res.is_ok() {
                 vm.record_keyed_get_ic((packed_fip >> 32) as u32, packed_fip as u32, o, k);
             }
@@ -4995,7 +5002,7 @@ fn jit_string_key_miss(vm: &Vm<'_>, idx: u32, map: &ObjMap, key: &str) -> Option
     vm.plain_string_key_miss(idx, map, key)
 }
 
-/// `obj[k]`, with the string `k` in heap slot `kidx`, by the memos that serve
+/// `obj[k]`, with the string or symbol `k` in heap slot `kidx`, by the memos that serve
 /// `obj.k`: for a name the receiver does not own and that a class, a
 /// prototype chain or a function answers. The second miss of a string gives
 /// it a key id (`Vm::keyed_id_memo`), which `<stub:keyed_get>` then probes
@@ -5011,15 +5018,21 @@ fn keyed_get_by_id(vm: &mut Vm, obj: Value, kidx: u32) -> Option<Value> {
     if !crate::vm::keyed_by_id_enabled() || !vm.deferred_ns_state.is_empty() {
         return None;
     }
-    let HeapObj::Str(js) = vm.heap.get(kidx) else { return None };
-    if !js.is_wellformed() {
-        return None;
-    }
-    let k = js.as_str_wf();
-    if k.len() > 64
-        || k == "__proto__"
-        || !k.as_bytes().first().is_some_and(|b| !(b.is_ascii_digit() || matches!(b, b'-' | b'@')))
-    {
+    let k = match vm.heap.get(kidx) {
+        HeapObj::Str(js) if js.is_wellformed() => {
+            let k = js.as_str_wf();
+            if k == "__proto__"
+                || !k.as_bytes().first().is_some_and(|b| !(b.is_ascii_digit() || matches!(b, b'-' | b'@')))
+            {
+                return None;
+            }
+            k
+        }
+        // A symbol's key text never changes.
+        HeapObj::Symbol { prop_key, .. } => prop_key.as_str(),
+        _ => return None,
+    };
+    if k.len() > 64 {
         return None;
     }
     let oidx = obj.heap_index();
@@ -5061,10 +5074,14 @@ fn keyed_get_by_id(vm: &mut Vm, obj: Value, kidx: u32) -> Option<Value> {
         vm.keyed_id_memo[slot].declined = if e.declined >= 71 { 7 } else { e.declined + 1 };
         return None;
     }
-    let HeapObj::Str(js) = vm.heap.get(kidx) else { return None };
+    let k = match vm.heap.get(kidx) {
+        HeapObj::Str(js) => js.as_str_wf(),
+        HeapObj::Symbol { prop_key, .. } => prop_key.as_str(),
+        _ => return None,
+    };
     // SAFETY: the walk writes the memos and mirrors only. The string is
     // frozen, and nothing is allocated or freed in the heap while it runs.
-    let k: &str = unsafe { &*(js.as_str_wf() as *const str) };
+    let k: &str = unsafe { &*(k as *const str) };
     let (bits, _) = mega_get_prop_by_key(vm, obj, e.id, k);
     if bits == crate::codegen::SELF_CALL_DEOPT {
         vm.keyed_id_memo[slot].declined = e.declined + 1;
@@ -5314,6 +5331,20 @@ pub(crate) extern "efiapi" fn jit_get_index(
                     }
                 }
             } else if plain_receiver {
+                if matches!(
+                    vm.heap.get(oidx),
+                    HeapObj::Object(_) | HeapObj::Class(_) | HeapObj::Func(_) | HeapObj::Closure { .. }
+                ) {
+                    // SAFETY: exclusive view for this lookup only, as for a
+                    // string below; the shared view is derived again after it.
+                    if let Some(v) = keyed_get_by_id(unsafe { &mut *vm_raw }, arr, kidx) {
+                        return v.bits();
+                    }
+                }
+                let vm = unsafe { &*(vm_raw as *const Vm) };
+                let HeapObj::Symbol { prop_key, .. } = vm.heap.get(kidx) else {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                };
                 if let HeapObj::Object(m) = vm.heap.get(oidx) {
                     if let Some(i) = crate::vm::ic::own_pos_in(&vm.own_slot_cache, m, prop_key) {
                         if !m.attr_at(i).accessor {

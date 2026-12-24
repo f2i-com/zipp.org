@@ -1682,18 +1682,53 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         self.ic_plain_fn(h).map(|_| h)
     }
 
-    /// A semantics-guarded `CallMethodComputed` fast path for native MEMORY
-    /// regions. The guard is deliberately narrower than `get_index`: only a
-    /// canonical numeric key selecting an own, present dense-Array element can
-    /// pass, and that element must currently be a plain user Func/Closure.
-    /// Everything else returns before lookup/coercion/getter/prototype code can
-    /// run, so the interpreter may replay the instruction safely.
+    /// The value of `recv[key]` for a computed call when it takes no key made
+    /// and no program code run to find it. `None`: not found that way.
+    #[cfg(jit_native)]
+    fn computed_callee_quick(&mut self, recv: Value, key: Value) -> Option<Value> {
+        let recv_idx = recv.heap_index();
+        if let Some(index) = array_index(key) {
+            // Arguments objects use an Array backing representation but a mapped
+            // index aliases the activation's formal register. Descriptor-backed or
+            // sparse indices in arr_props are authoritative over the dense slot.
+            if self.arguments_objs.contains_key(&recv_idx)
+                || self.array_index_override(recv_idx, index).is_some()
+            {
+                return None;
+            }
+            return match self.heap.get(recv_idx) {
+                HeapObj::Array(items) => items.get(index).copied().filter(|v| !v.is_hole()),
+                _ => None,
+            };
+        }
+        if !key.is_heap() || !matches!(self.heap.get(recv_idx), HeapObj::Object(_) | HeapObj::Class(_)) {
+            return None;
+        }
+        // A string-key dispatch table (`table[key](args...)`, e.g. css-select
+        // `attributeRules[selector.action](...)`), a visitor
+        // (`this["visit" + type](node)`), a protocol method under a symbol.
+        // SAFETY: the read runs no JavaScript and collects nothing.
+        let bits = crate::vm::helpers_misc::jit_get_index(
+            self as *mut Self as *mut core::ffi::c_void,
+            recv.bits(),
+            key.bits(),
+        );
+        (bits != crate::codegen::SELF_CALL_DEOPT).then(|| Value::from_bits(bits))
+    }
+
+    /// `obj[key](args)` (`CallMethodComputed`) for the compiled tiers. A dense
+    /// Array's element at a numeric key, an own data property, and what the
+    /// memos of a computed read answer (`jit_get_index`: a class's method, an
+    /// inherited one, by a string or a symbol) are found without a key made;
+    /// anything else is the interpreter's whole operation
+    /// (`Vm::computed_callee`). Bailing out for those left a loop that calls
+    /// `this[name](x)` on a class instance to the interpreter for good.
     ///
     /// The callee is re-read and resolved every invocation (array replacement
     /// after warmup is observable), and `jit_frame_call` goes through
     /// `setup_call`, which is load-bearing for an arrow's captured lexical
-    /// `this`. The array receiver is nevertheless supplied as the ordinary
-    /// method `this` for non-arrow functions.
+    /// `this`. `SELF_CALL_DEOPT` only before anything observable: at the call
+    /// depth cap, and where `jit_complete_declines` says so.
     #[cfg(jit_native)]
     pub(crate) fn jit_region_call_computed_dense_impl(
         &mut self,
@@ -1718,87 +1753,19 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         let base = unsafe { caller_base_ptr.offset_from(regs_base) } as usize;
         let recv = self.get(base, obj_reg);
         let key = self.get(base, key_reg);
-        if !recv.is_heap() {
-            return SELF_CALL_DEOPT;
-        }
-        // A `Func`/`Closure` receiver (e.g. `fn.apply`, `fn.bind`, or a
-        // declined `fn.call`) is never an `ObjMap` object — decline immediately
-        // before probing method ICs (`ic_call_method_mirror`/`ic_call_method`).
-        #[cfg(not(feature = "safe-sandbox"))]
-        {
-            let rmir = self.heap.hot_mirror_of(recv.heap_index());
-            if rmir.fid < crate::heap::FID_MIRROR_STR {
-                return SELF_CALL_DEOPT;
-            }
-        }
-        let recv_idx = recv.heap_index();
-        let callee = if let Some(index) = array_index(key) {
-            // Arguments objects use an Array backing representation but a mapped
-            // index aliases the activation's formal register. Descriptor-backed or
-            // sparse indices in arr_props are authoritative over the dense slot.
-            // Both checks are read-only and precede every observable action.
-            if self.arguments_objs.contains_key(&recv_idx)
-                || self.array_index_override(recv_idx, index).is_some()
-            {
-                return SELF_CALL_DEOPT;
-            }
-            match self.heap.get(recv_idx) {
-                HeapObj::Array(items) => match items.get(index).copied() {
-                    Some(v) if !v.is_hole() => v,
-                    _ => return SELF_CALL_DEOPT,
-                },
-                _ => return SELF_CALL_DEOPT,
-            }
-        } else if key.is_heap()
-            && !(recv_idx == self.global_this && self.global_this != 0)
-            && (self.module_namespaces.is_empty() || !self.module_namespaces.contains_key(&recv_idx))
-            && (self.deferred_ns_state.is_empty() || !self.deferred_ns_state.contains_key(&recv_idx))
-        {
-            // Plain-object string-key dispatch table (`table[key](args...)`,
-            // e.g. css-select `attributeRules[selector.action](...)`): own data
-            // property holding a plain Func/Closure.
-            let kidx = key.heap_index();
-            let found = match (self.heap.get(recv_idx), self.heap.get(kidx)) {
-                (HeapObj::Object(m), HeapObj::Str(js)) => {
-                    let b = js.as_bytes();
-                    if b.starts_with(b"@@") {
-                        None
-                    } else if let Ok(k) = std::str::from_utf8(b) {
-                        let pos = if m.shape() != crate::shape::DICT {
-                            crate::vm::ic::own_pos_in(&self.own_slot_cache, m, k)
-                        } else if m.is_indexed() {
-                            m.pos_tagged(k, crate::heap::prop_tag_from_hash(js.seeded_hash()))
-                        } else {
-                            m.pos(k)
-                        };
-                        pos.and_then(|i| {
-                            if !m.attr_at(i).accessor {
-                                let v = m.val_at(i);
-                                (!v.is_uninitialized()).then_some((v, i))
-                            } else {
-                                None
-                            }
-                        })
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            match found {
-                Some((v, slot)) => {
-                    if crate::codegen::opt_call_computed_stub_enabled() && self.ic_obj_ok(recv_idx) {
-                        self.keyed_memo_put(recv_idx, kidx, slot);
-                    }
-                    v
-                }
-                None => return SELF_CALL_DEOPT,
-            }
-        } else {
-            return SELF_CALL_DEOPT;
-        };
-        let Some((fid, closure)) = self.ic_plain_fn(callee) else {
-            return SELF_CALL_DEOPT;
+        let quick = recv
+            .is_heap()
+            .then(|| self.computed_callee_quick(recv, key))
+            .flatten()
+            .and_then(|callee| self.ic_plain_fn(callee).map(|(fid, closure)| (fid, closure, callee)));
+        let (fid, closure, callee) = match quick {
+            Some(found) => found,
+            None if self.jit_complete_declines() => return SELF_CALL_DEOPT,
+            None => match self.computed_callee(recv, key, base, arg_base, argc) {
+                Ok(crate::vm::dispatch_cold::ComputedCallee::Func(fid, closure, callee)) => (fid, closure, callee),
+                Ok(crate::vm::dispatch_cold::ComputedCallee::Done(v)) => return v.bits(),
+                Err(t) => return self.jit_thrown_to_sentinel(t),
+            },
         };
         // A compiled body with a frame-free entry runs over a fresh window, as
         // a builtin's callback does; anything else gets its frame.
