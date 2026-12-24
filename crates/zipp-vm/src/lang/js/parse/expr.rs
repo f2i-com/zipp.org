@@ -1937,6 +1937,10 @@ impl<'s> Parser<'s> {
         }
         // Move the token's owned spelling directly into the AST.
         match self.bump_after_operand()?.kind {
+            // A name with a lone surrogate is not UTF-8, as the name of a
+            // compiled property is: it is computed, like `[k]`, from the
+            // string itself.
+            TokenKind::Str(s @ StrVal::Utf16(_)) => Ok(PropKey::Computed(Expr::Str(s))),
             TokenKind::Str(s) => Ok(PropKey::Str(s)),
             TokenKind::Num(n) => Ok(PropKey::Num(n.value)),
             // A BigInt literal is a legal PropertyName: `{1n: "a"}` has the key

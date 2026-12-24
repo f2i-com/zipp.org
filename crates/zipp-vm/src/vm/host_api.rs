@@ -33,7 +33,7 @@
 use crate::bytecode::Program;
 use crate::heap::{HeapObj, ObjMap, PropAttr};
 use crate::value::Value;
-use crate::vm::helpers_numeric::{escape_guest_key, guest_key_text, is_hidden_key};
+use crate::vm::helpers_numeric::{escape_guest_key, guest_key_text, is_hidden_key, surrogate_key_text};
 use crate::vm::Vm;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
@@ -2412,7 +2412,12 @@ impl<'p> Vm<'p> {
                         continue;
                     }
                     budget.charge_string(m.key_at(i))?;
-                    pairs.push((guest_key_text(m.key_at(i)).to_string(), m.val_at(i)));
+                    // (A host string is UTF-8: a lone surrogate leaves as U+FFFD.)
+                    let name = match surrogate_key_text(m.key_at(i)) {
+                        Some(b) => crate::heap::wtf8_into_lossy_string(b),
+                        None => guest_key_text(m.key_at(i)).to_string(),
+                    };
+                    pairs.push((name, m.val_at(i)));
                 }
                 Shape::Object(pairs)
             }

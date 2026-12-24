@@ -3597,8 +3597,18 @@ impl<'p> Vm<'p> {
                 return prop_key.to_string();
             }
         }
-        // A string spelled like a symbol key ("@@…") is escaped out of that
-        // space (`escape_guest_key`).
+        self.string_key(key)
+    }
+
+    /// The internal property key for the primitive `key`, which is not a
+    /// Symbol: its text, escaped where that is the spelling of a symbol's key
+    /// or is not UTF-8 (`escape_guest_key`).
+    pub(crate) fn string_key(&self, key: Value) -> String {
+        if key.is_heap() {
+            if let Some(b) = self.heap.str_exact_if_not_wellformed(key.heap_index()) {
+                return super::helpers_numeric::surrogate_key(&b);
+            }
+        }
         escape_guest_key(self.display(key))
     }
 
@@ -3619,6 +3629,9 @@ impl<'p> Vm<'p> {
                 return Ok(prop_key.to_string());
             }
             self.charge_text_scan(prim.heap_index());
+            if let Some(b) = self.heap.str_exact_if_not_wellformed(prim.heap_index()) {
+                return Ok(super::helpers_numeric::surrogate_key(&b));
+            }
         }
         self.to_js_string(prim).map(escape_guest_key)
     }

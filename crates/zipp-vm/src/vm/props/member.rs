@@ -959,7 +959,23 @@ impl<'p> Vm<'p> {
             }
             return;
         }
-        let nv = self.alloc_str(name);
+        let text = match key.is_heap().then(|| self.heap.get(key.heap_index())) {
+            Some(HeapObj::Symbol { desc, .. }) => *desc,
+            _ => key,
+        };
+        let exact = if text.is_heap() { self.heap.str_exact_if_not_wellformed(text.heap_index()) } else { None };
+        let nv = match exact {
+            // `name` has U+FFFD for each lone surrogate of the key.
+            Some(b) => {
+                let mut t = [&b""[..], b"get ", b"set "][usize::from(prefix.min(2))].to_vec();
+                let brackets = text.bits() != key.bits();
+                t.extend_from_slice(if brackets { b"[" } else { b"" });
+                t.extend_from_slice(&b);
+                t.extend_from_slice(if brackets { b"]" } else { b"" });
+                self.alloc_wtf8(t)
+            }
+            None => self.alloc_str(name),
+        };
         self.heap.clear_leaf(fi);
         self.heap.mark_has_side_props(fi);
         self.fn_props

@@ -1086,10 +1086,10 @@ impl<'p> Vm<'p> {
                         },
                         _ => continue,
                     };
-                    // (The shadow set holds guest key TEXT, which is what the
+                    // (The shadow set holds internal keys, which is what the
                     // generic levels below compare.)
                     if let Some(s) = &mut seen {
-                        if !s.insert(guest_key_text(&k).to_string()) {
+                        if !s.insert(k.clone()) {
                             continue;
                         }
                     }
@@ -1105,7 +1105,7 @@ impl<'p> Vm<'p> {
                             HeapObj::Object(m) => m
                                 .keys_iter()
                                 .filter(|k| !is_hidden_key(k))
-                                .map(|k| guest_key_text(k).to_string())
+                                .cloned()
                                 .collect(),
                             _ => Vec::new(),
                         };
@@ -1151,8 +1151,7 @@ impl<'p> Vm<'p> {
                         let en = self.get_prop(desc, "enumerable")?;
                         self.truthy(en)
                     };
-                    let text = self.display(k);
-                    if seen.as_mut().is_some_and(|s| s.insert(text)) && enumerable {
+                    if seen.as_mut().is_some_and(|s| s.insert(ks)) && enumerable {
                         out.push(k);
                     }
                 }
@@ -1165,7 +1164,7 @@ impl<'p> Vm<'p> {
             let enum_keys = self.object_enum_own(cur, EnumWhat::Keys)?;
             let enum_snap = self.array_snapshot(enum_keys.heap_index());
             for k in &enum_snap {
-                let ks = self.display(*k);
+                let ks = self.string_key(*k);
                 if seen.as_mut().is_some_and(|s| s.insert(ks)) {
                     out.push(*k);
                 }
@@ -1175,7 +1174,7 @@ impl<'p> Vm<'p> {
             let all_names = self.object_own_property_names(cur)?;
             let all_snap = self.array_snapshot(all_names.heap_index());
             for k in &all_snap {
-                let ks = self.display(*k);
+                let ks = self.string_key(*k);
                 if let Some(s) = &mut seen {
                     s.insert(ks);
                 }
@@ -1258,7 +1257,7 @@ impl<'p> Vm<'p> {
             if let HeapObj::Object(m) = self.heap.get(pl) {
                 for k in m.keys_iter() {
                     if !is_hidden_key(k) {
-                        s.insert(guest_key_text(k).to_string());
+                        s.insert(k.clone());
                     }
                 }
             }
@@ -1279,7 +1278,7 @@ impl<'p> Vm<'p> {
         let cacheable = k.len() <= KEY_STR_CACHE_MAX_BYTES
             && self.key_str_cache.len() < KEY_STR_CACHE_MAX_ENTRIES;
         let value = if k.as_bytes().starts_with(b"@@@") {
-            Value::heap(self.heap.alloc_str_copy(&k[1..]))
+            self.alloc_key_text(&k)
         } else if cacheable {
             Value::heap(self.heap.alloc_str_copy(&k))
         } else {
@@ -1293,6 +1292,15 @@ impl<'p> Vm<'p> {
             self.key_str_cache.insert(k.into_boxed_str(), value.bits());
         }
         value
+    }
+
+    /// The guest string the internal key `k` (not a symbol's) spells, as a
+    /// new string.
+    pub(crate) fn alloc_key_text(&mut self, k: &str) -> Value {
+        match crate::vm::helpers_numeric::surrogate_key_text(k) {
+            Some(b) => self.alloc_wtf8(b),
+            None => self.alloc_str(guest_key_text(k).to_string()),
+        }
     }
 
     /// The cached string for a key, without building anything: the for-in

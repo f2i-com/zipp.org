@@ -2374,12 +2374,15 @@ impl<'p> Vm<'p> {
             }
             SYMBOL_FOR => {
                 // `Symbol.for(key)`: shared registry symbol for the ToString(key).
-                let key = self.to_js_string(a0)?;
+                // Registered under the property key the string would be, which
+                // tells apart strings with lone surrogates (`string_key`).
+                let text = self.to_str_value(a0)?;
+                let key = self.string_key(text);
                 self.charge_native_work(key.len() as u64)?;
                 if let Some(&sym) = self.symbol_registry.get(&key) {
                     sym
                 } else {
-                    let desc = self.alloc_str(key.clone());
+                    let desc = self.alloc_key_text(&key);
                     let mut prop_key = String::new();
                     self.append_guest_string(&mut prop_key, "@@for:")?;
                     self.append_guest_string(&mut prop_key, &key)?;
@@ -2404,7 +2407,7 @@ impl<'p> Vm<'p> {
                     .find(|(_, v)| v.bits() == a0.bits())
                     .map(|(k, _)| k.clone());
                 match key {
-                    Some(k) => self.alloc_str(k),
+                    Some(k) => self.alloc_key_text(&k),
                     None => Value::UNDEFINED,
                 }
             }

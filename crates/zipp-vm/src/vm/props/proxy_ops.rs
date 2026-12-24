@@ -709,7 +709,7 @@ impl<'p> Vm<'p> {
                 ));
             }
             let id = if is_str {
-                format!("s:{}", self.display(*k))
+                format!("s:{}", self.string_key(*k))
             } else {
                 format!("y:{}", k.heap_index())
             };
@@ -735,7 +735,7 @@ impl<'p> Vm<'p> {
             {
                 format!("y:{}", tk.heap_index())
             } else {
-                format!("s:{}", self.display(*tk))
+                format!("s:{}", self.string_key(*tk))
             };
             let ks = self.key_of(*tk);
             if self.proxy_target_desc(target, &ks, Value::UNDEFINED)?.is_none() {

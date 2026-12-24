@@ -92,15 +92,11 @@ pub(crate) fn module_export_name(n: &ModuleExportName) -> String {
 }
 
 /// A string-literal PROPERTY KEY's text. Property keys are Rust `String`s
-/// engine-wide (`ObjMap.keys`), which cannot hold a lone surrogate — a
-/// [`StrVal::Utf16`] key decodes LOSSILY (each lone surrogate → U+FFFD, so
-/// two distinct lone-surrogate keys collide). Documented stage-2 limit.
+/// engine-wide (`ObjMap.keys`), which cannot hold a lone surrogate, so a
+/// [`StrVal::Utf16`] name is a computed one (the parser makes it so) and does
+/// not get here.
 pub(crate) fn string_literal_key(s: &StrVal) -> String {
-    // Same lossy result as before, one step shorter: a literal that needed
-    // oxc's `.lone_surrogates` marker form is a `StrVal::Utf16`, and
-    // `to_lossy_string` is `String::from_utf16_lossy` — U+FFFD per lone
-    // surrogate, exactly what `wtf8_into_lossy_string(decode_lone_surrogate_
-    // markers(..))` produced from the marker text.
+    debug_assert!(matches!(s, StrVal::Utf8(_)));
     s.to_lossy_string()
 }
 
@@ -118,7 +114,7 @@ pub(crate) fn class_key_name(key: &PropKey) -> R<String> {
         // shadowed/rebound or the property is an accessor. It must therefore take
         // the runtime-computed class-element path.
         PropKey::Computed(e) => match e {
-            Expr::Str(s) => Ok(string_literal_key(s)),
+            Expr::Str(s @ StrVal::Utf8(_)) => Ok(string_literal_key(s)),
             Expr::Num(n) => Ok(fmt_key_num(*n)),
             // A BigInt key's property name is its base-10 value string.
             Expr::BigInt(b) => Ok(b.to_string()),

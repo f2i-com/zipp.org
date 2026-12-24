@@ -162,15 +162,53 @@ pub(crate) fn guest_key_needs_escape(s: &str) -> bool {
 /// of the engine's symbol keys (`@@iterator`, `@@sym:N`, `@@for:k`) — gains a
 /// leading '@'. Without it `o["@@iterator"]` WAS `o[Symbol.iterator]`, and
 /// such keys vanished from enumeration and JSON. [`guest_key_text`] undoes it.
+///
+/// A string with a lone surrogate, which is not UTF-8, is a key by its marker
+/// spelling behind [`SURROGATE_KEY`] (`surrogate_key`); the one string an
+/// extra '@' would turn into such a key ("@@\u{FFFD}…") is spelled that way
+/// too.
 #[inline]
 pub(crate) fn escape_guest_key(s: String) -> String {
     if guest_key_needs_escape(&s) {
+        if s.as_bytes().starts_with(&SURROGATE_KEY.as_bytes()[1..]) {
+            return surrogate_key(s.as_bytes());
+        }
         let mut e = String::with_capacity(s.len() + 1);
         e.push('@');
         e.push_str(&s);
         e
     } else {
         s
+    }
+}
+
+/// What the key of a string holding a lone surrogate begins with.
+const SURROGATE_KEY: &str = "@@@\u{FFFD}";
+
+/// The internal property key for the string of WTF-8 `bytes`, one that holds
+/// a lone surrogate (see [`escape_guest_key`]). Keys are UTF-8 throughout:
+/// with each such surrogate replaced by U+FFFD, `o["\ud800"]` and
+/// `o["\ud801"]` were one property.
+#[cold]
+pub(crate) fn surrogate_key(bytes: &[u8]) -> String {
+    let mut k = String::from(SURROGATE_KEY);
+    k.push_str(&crate::heap::encode_lone_surrogate_markers(bytes));
+    k
+}
+
+/// The WTF-8 bytes of the string whose key [`surrogate_key`] made; `None`
+/// for any other key.
+#[inline]
+pub(crate) fn surrogate_key_text(k: &str) -> Option<Vec<u8>> {
+    k.strip_prefix(SURROGATE_KEY).map(crate::heap::decode_lone_surrogate_markers)
+}
+
+/// The internal property key for the string `js`.
+pub(crate) fn js_str_key(js: &crate::heap::JsStr) -> String {
+    if js.is_wellformed() {
+        escape_guest_key(js.to_lossy_string())
+    } else {
+        surrogate_key(js.as_bytes())
     }
 }
 
@@ -187,11 +225,12 @@ pub(crate) fn private_key(name: &str) -> String {
 }
 
 /// The guest-visible text of a (non-symbol) internal property key: the
-/// inverse of [`escape_guest_key`], and `#name` of a private one.
+/// inverse of [`escape_guest_key`], and `#name` of a private one. (Lone
+/// surrogates stay in their marker spelling: `surrogate_key_text` has them.)
 #[inline]
 pub(crate) fn guest_key_text(k: &str) -> &str {
     match k.as_bytes() {
-        [b'@', b'@', b'@', ..] => &k[1..],
+        [b'@', b'@', b'@', ..] => k.strip_prefix(SURROGATE_KEY).unwrap_or(&k[1..]),
         [b'@', b'@', b'#', ..] => &k[2..],
         _ => k,
     }

@@ -253,6 +253,8 @@ fn json_member_prefix_bounded(
     any: bool,
     key: &str,
 ) -> Result<(), JsonOutputError> {
+    let internal = key;
+    let key = guest_key_text(internal);
     if json_quote_fastlen_enabled() && json_quote_len_is_plain(key.as_bytes()) {
         json_reserve_bounded(out, key.len() + 4)?;
         if any {
@@ -266,8 +268,16 @@ fn json_member_prefix_bounded(
     if any {
         json_push_char_bounded(out, ',')?;
     }
-    json_quote_bounded(out, key)?;
+    json_quote_key_bounded(out, internal)?;
     json_push_char_bounded(out, ':')
+}
+
+/// The guest text of the internal property key `key`, quoted.
+fn json_quote_key_bounded(out: &mut String, key: &str) -> Result<(), JsonOutputError> {
+    match surrogate_key_text(key) {
+        Some(bytes) => json_quote_wtf8_bounded(out, &bytes, false),
+        None => json_quote_bounded(out, guest_key_text(key)),
+    }
 }
 
 /// The emitted members of a settled shape for the plain JSON walk
@@ -436,7 +446,7 @@ fn json_shape_members(map: &crate::heap::ObjMap) -> Option<JsonMembers> {
             return None;
         }
         let mut prefix = String::new();
-        json_member_prefix_bounded(&mut prefix, false, guest_key_text(key)).ok()?;
+        json_member_prefix_bounded(&mut prefix, false, key).ok()?;
         members.push((i, prefix.into_boxed_str()));
     }
     Some(members.into())
@@ -771,7 +781,7 @@ impl<'p> Vm<'p> {
                 json_push_str_bounded(out, pad)?;
             }
             // (A key's guest text: an escaped "@@…" key loses its extra '@'.)
-            json_quote_bounded(out, guest_key_text(key))?;
+            json_quote_key_bounded(out, key)?;
             json_push_str_bounded(out, separator)
         })();
         self.json_commit_output(out, prior_capacity, appended)
@@ -799,7 +809,7 @@ impl<'p> Vm<'p> {
                         json_push_char_bounded(out, '\n')?;
                         json_push_str_bounded(out, pad)?;
                     }
-                    json_quote_bounded(out, guest_key_text(map.key_at(slot)))?;
+                    json_quote_key_bounded(out, map.key_at(slot))?;
                     json_push_str_bounded(out, separator)
                 })();
                 (map.val_at(slot), appended)
@@ -1047,12 +1057,12 @@ impl<'p> Vm<'p> {
                         return false;
                     }
                     let prefixed = if gap.is_empty() {
-                        json_member_prefix_bounded(out, any, guest_key_text(key)).is_ok()
+                        json_member_prefix_bounded(out, any, key).is_ok()
                     } else {
                         (!any || json_push_char_bounded(out, ',').is_ok())
                             && json_push_char_bounded(out, '\n').is_ok()
                             && json_push_str_bounded(out, pad).is_ok()
-                            && json_member_prefix_bounded(out, false, guest_key_text(key)).is_ok()
+                            && json_member_prefix_bounded(out, false, key).is_ok()
                             && json_push_char_bounded(out, ' ').is_ok()
                     };
                     if !prefixed {
@@ -1538,23 +1548,20 @@ impl<'p> Vm<'p> {
             let mut k: u64 = 0;
             while k < len {
                 let it = self.get_index(replacer, Value::num(k as f64))?;
+                // The list holds property KEYS (escaped like any "@@…" key).
                 let item = if it.is_number() {
                     Some(self.to_js_string(it)?)
                 } else if it.is_heap() {
                     match self.heap.get(it.heap_index()) {
-                        HeapObj::Str(_) | HeapObj::Cons { .. } => {
-                            self.heap.str_cow(it.heap_index()).map(|s| s.into_owned())
-                        }
+                        HeapObj::Str(_) | HeapObj::Cons { .. } => Some(self.string_key(it)),
                         HeapObj::Boxed { kind, .. } if *kind == 0 || *kind == 1 => {
-                            Some(self.to_js_string(it)?)
+                            Some(escape_guest_key(self.to_js_string(it)?))
                         }
                         _ => None,
                     }
                 } else {
                     None
                 };
-                // The list holds property KEYS (escaped like any "@@…" key).
-                let item = item.map(escape_guest_key);
                 if let Some(s) = item {
                     // Count every temporary conversion, including duplicates
                     // that are dropped. Otherwise `[huge, huge, ...]` can
@@ -1876,7 +1883,8 @@ impl<'p> Vm<'p> {
                 HeapObj::Array(items) => items[position],
                 _ => Value::UNDEFINED,
             };
-            let key = self.to_js_string(value)?;
+            // The internal key of the listed name.
+            let key = self.string_key(value);
             self.json_charge_key_snapshot(snapshot_budget, key.capacity(), output_capacity)?;
             keys.push(key);
         }
@@ -2374,11 +2382,7 @@ impl<'p> Vm<'p> {
                         };
                         // Guest key TEXT back to the internal key form the
                         // reads below (and the output's unescape) expect.
-                        owned_keys = self
-                            .json_clone_heap_key_values(kv, snapshot_budget, out.capacity())?
-                            .into_iter()
-                            .map(escape_guest_key)
-                            .collect();
+                        owned_keys = self.json_clone_heap_key_values(kv, snapshot_budget, out.capacity())?;
                         &owned_keys
                     }
                 };
@@ -2672,7 +2676,7 @@ impl<'p> Vm<'p> {
                     .flatten()
                 {
                     Some(name) => (Some(name), None),
-                    None => (None, Some(json_parse_string(src, i)?.to_lossy_string())),
+                    None => (None, Some(js_str_key(&json_parse_string(src, i)?))),
                 };
                 json_skip_ws(b, i);
                 if b.get(*i) != Some(&b':') {
@@ -2706,7 +2710,7 @@ impl<'p> Vm<'p> {
                 if !kept {
                     // A member name is a guest string key: "@@…" is escaped
                     // out of the symbol-key space (`escape_guest_key`).
-                    let key = escape_guest_key(decoded.unwrap_or_else(|| name.unwrap_or_default().to_string()));
+                    let key = decoded.unwrap_or_else(|| escape_guest_key(name.unwrap_or_default().to_string()));
                     pairs.push((key, val));
                 }
                 json_skip_ws(b, i);
@@ -3158,12 +3162,11 @@ impl<'p> Vm<'p> {
                     .then(|| crate::vm::helpers_json::json_scan_plain_key(b, i))
                     .flatten()
                 {
-                    Some(name) => name.to_string(),
-                    None => json_parse_string(src, i)?.to_lossy_string(),
+                    // A member name is a guest string key: "@@…" is escaped
+                    // out of the symbol-key space (`escape_guest_key`).
+                    Some(name) => escape_guest_key(name.to_string()),
+                    None => js_str_key(&json_parse_string(src, i)?),
                 };
-                // A member name is a guest string key: "@@…" is escaped out of
-                // the symbol-key space (`escape_guest_key`).
-                let key = escape_guest_key(key);
                 json_skip_ws(b, i);
                 if b.get(*i) != Some(&b':') {
                     return Err(Thrown::from_static("SyntaxError: Expected ':' in JSON object"));
