@@ -7945,6 +7945,23 @@ impl JsStr {
         }
     }
 
+    /// A piece of a well-formed string cut at two scalar boundaries, `units`
+    /// long and not all ASCII: nothing of it is scanned but for astral bytes.
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) fn from_text_piece(bytes: &[u8], units: usize) -> JsStr {
+        debug_assert!(wtf8_is_wellformed(bytes) && !bytes.is_ascii() && wtf8_units(bytes) == units);
+        let astral = bytes.iter().any(|&b| b >= 0xF0);
+        JsStr {
+            units: units as u32,
+            wellformed: true,
+            bytes: StrBytes::from_utf8_slice(bytes),
+            ascii: false,
+            memo_state: if astral { STR_MEMO_HAS_SURROGATE } else { 0 },
+            cursor: Cell::new(0),
+            marks: std::cell::OnceCell::new(),
+        }
+    }
+
     /// Construct from WTF-8 bytes (the creation sites that can produce lone
     /// surrogates: literal marker decode, fromCharCode/fromCodePoint,
     /// JSON.parse, slicing, rope flattening). The buffer must be valid,
@@ -13947,6 +13964,33 @@ const CONCAT_MEMO_SLOTS: usize = 2048;
 /// B253: 256 x 20B = 5KB, allocated only after the first eligible miss.
 #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
 const CONCAT_SUFFIX_MEMO_SLOTS: usize = 256;
+
+/// `a == b` for texts that are mostly short: up to 32 bytes are compared in
+/// place, as two words that overlap, rather than by a call to `memcmp`.
+#[inline(always)]
+pub(crate) fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    #[inline(always)]
+    fn word<const N: usize>(s: &[u8], at: usize) -> [u8; N] {
+        s.get(at..at + N).and_then(|w| w.try_into().ok()).unwrap_or([0; N])
+    }
+    #[inline(always)]
+    fn ends<const N: usize>(a: &[u8], b: &[u8]) -> bool {
+        let last = b.len() - N;
+        word::<N>(a, 0) == word::<N>(b, 0) && word::<N>(a, last) == word::<N>(b, last)
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    match b.len() {
+        0 => true,
+        1 => a[0] == b[0],
+        2..=3 => ends::<2>(a, b),
+        4..=7 => ends::<4>(a, b),
+        8..=16 => ends::<8>(a, b),
+        17..=32 => ends::<16>(a, b),
+        _ => a == b,
+    }
+}
 
 env_off_switch! {
     /// Permit a same-binary comparison of repeated ASCII slices.
@@ -24536,7 +24580,7 @@ impl Heap {
             if self.versions.get(idx as usize).is_some_and(|v| v.get() == version)
                 // A pretenured split result can be born old without a barrier.
                 && (!self.is_pretenuring() || !self.is_young(idx))
-                && matches!(self.objs.get(idx as usize), Some(HeapObj::Str(s)) if s.as_bytes() == bytes)
+                && matches!(self.objs.get(idx as usize), Some(HeapObj::Str(s)) if same_bytes(s.as_bytes(), bytes))
             {
                 return Ok(idx);
             }
@@ -24572,6 +24616,28 @@ impl Heap {
                 let idx = self.alloc_str_settled(JsStr::from_ascii_slice(bytes));
                 self.remember_ascii_piece(slot, idx)
             }
+        }
+    }
+
+    /// The string for bytes `r` of the ASCII string in slot `src` when none
+    /// has to be made for it: a character's own, or what the tables of short
+    /// results still hold. `None` leaves it all to the caller (a pair of
+    /// digits too, which has a fixed string of its own).
+    #[cfg(all(not(feature = "safe-sandbox"), jit_native))]
+    #[inline(always)]
+    pub(crate) fn ascii_piece_held(&mut self, src: u32, r: std::ops::Range<usize>) -> Option<u32> {
+        let HeapObj::Str(s) = self.get(src) else { return None };
+        let bytes = s.as_bytes().get(r)?;
+        match bytes.len() {
+            0 => None,
+            1 => Some(u32::from(bytes[0])),
+            2..=8 => self.packed_ascii_probe(bytes).ok(),
+            9..=256 if !self.payload_accounting_enabled() && ascii_piece_memo_enabled() => {
+                let idx = self.ascii_piece_probe(bytes).ok()?;
+                self.freeze_shared_str(idx);
+                Some(idx)
+            }
+            _ => None,
         }
     }
 

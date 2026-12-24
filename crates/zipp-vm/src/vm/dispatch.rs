@@ -3466,7 +3466,7 @@ impl<'p> Vm<'p> {
                         let reused = if (argc as usize) <= INLINE_ARGS {
                             let mut buf = [Value::UNDEFINED; INLINE_ARGS];
                             for (i, slot) in buf[..argc as usize].iter_mut().enumerate() {
-                                *slot = self.get(base, arg_base + i as u16);
+                                *slot = self.get_arg(base, arg_base + i as u16);
                             }
                             self.try_tail_reuse(base, callee_v, Value::UNDEFINED, &buf[..argc as usize])?
                         } else {
@@ -5838,6 +5838,25 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         #[cfg(not(feature = "safe-sandbox"))]
         return unsafe { *self.regs.get_unchecked(index) };
     }
+
+    /// [`Self::get`] for a call's argument, in a loop that copies all of
+    /// them. They were stored one at a time, a moment ago; the compiler
+    /// makes such a loop a `memcpy`, which loads two at a time and so waits
+    /// until both stores have reached the cache (about 5 ns a call). A
+    /// volatile load stays the load of one.
+    #[inline(always)]
+    pub(crate) fn get_arg(&self, base: usize, r: u16) -> Value {
+        #[cfg(feature = "safe-sandbox")]
+        return self.get(base, r);
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            let index = base.wrapping_add(r as usize);
+            debug_assert!(index < self.regs.len(), "reg read out of bounds");
+            // SAFETY: as `get`.
+            unsafe { std::ptr::read_volatile(self.regs.as_ptr().add(index)) }
+        }
+    }
+
     /// The instructions a frame of `func_id` (`running`) dispatches on: its
     /// superinstruction copy (`FusedCode`, built on its first entry) when
     /// anything in it fused, else its code. Every call and every return asks,
@@ -6925,7 +6944,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         let n = argc as usize;
         if n <= ARGS_ON_STACK {
             for (i, slot) in small[..n].iter_mut().enumerate() {
-                *slot = self.get(base, arg_base + i as u16);
+                *slot = self.get_arg(base, arg_base + i as u16);
             }
             &small[..n]
         } else {

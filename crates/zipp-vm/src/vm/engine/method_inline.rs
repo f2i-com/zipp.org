@@ -286,7 +286,7 @@ impl<'p> Vm<'p> {
         regs[0] = recv;
         let nargs = (argc as usize).min(p.param_count as usize);
         for i in 0..nargs {
-            regs[1 + i] = self.get(caller_base, arg_base + i as u16);
+            regs[1 + i] = self.get_arg(caller_base, arg_base + i as u16);
         }
         self.run_mi_ops(fid, recv, &mut regs, body_len, depth)
     }

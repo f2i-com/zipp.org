@@ -680,7 +680,7 @@ pub(crate) extern "efiapi" fn jit_str_index_of(
     vm.heap.flatten(r.heap_index());
     match (vm.heap.get(r.heap_index()), vm.heap.get(n.heap_index())) {
         (HeapObj::Str(_), HeapObj::Str(_)) => vm
-            .search_flat_strings("indexOf", r.heap_index(), n.heap_index())
+            .search_flat_strings(crate::vm::string_ops::Search::IndexOf, r.heap_index(), n.heap_index(), None)
             .map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits),
         _ => crate::codegen::SELF_CALL_DEOPT,
     }
@@ -693,8 +693,8 @@ pub(crate) extern "efiapi" fn jit_str_index_of(
 /// 0 and SWAPS a reversed pair); `mode & 2` means the end argument is absent and
 /// therefore defaults to the receiver length.
 ///
-/// Whole and empty ranges need only the string's UTF-16 length. Partial
-/// ranges require ASCII, where UTF-16 unit offsets are byte offsets.
+/// Whole and empty ranges need only the string's UTF-16 length. In ASCII the
+/// unit offsets of any other are its byte offsets; elsewhere they are sought.
 /// An argument needing coercion declines to the interpreter.
 ///
 /// # Safety
@@ -707,9 +707,8 @@ pub(crate) extern "efiapi" fn jit_str_substring(
     mode: u64,
 ) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
-    // B191: `substring`/`slice` share this helper; mode bit 0 says which.
-    let b191_name = if mode & 1 != 0 { "slice" } else { "substring" };
-    if !vm.string_method_is_intrinsic(b191_name) {
+    // `substring`/`slice` share this helper; mode bit 0 says which.
+    if !vm.str_slice_is_intrinsic(mode & 1 != 0) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
     str_substring_proven(vm, recv_bits, packed_args, mode)
@@ -787,9 +786,11 @@ fn str_slice_indices(a: Value, b: Value) -> Option<(i64, i64)> {
 }
 
 /// All three lanes have already checked the callee and handled their GC policy.
-/// Whole slices need no flattening or byte conversion.
+/// Whole slices need no flattening or byte conversion. A result that is
+/// already there is found here; making one is [`str_slice_made`]'s, out of
+/// line, so that finding one saves no registers for it.
 #[cfg(jit_native)]
-#[inline]
+#[inline(always)]
 fn str_slice_result(
     vm: &mut Vm,
     idx: u32,
@@ -827,21 +828,36 @@ fn str_slice_result(
     if x == 0 && y == len {
         return Value::heap(idx).bits();
     }
-    if !ascii {
-        if !flatten {
-            return SELF_CALL_DEOPT;
-        }
-        vm.heap.flatten(idx);
-        if !matches!(vm.heap.get(idx), HeapObj::Str(s) if s.is_ascii()) {
-            return SELF_CALL_DEOPT;
+    let range = x as usize..y as usize;
+    if ascii {
+        if let Some(held) = vm.heap.ascii_piece_held(idx, range.clone()) {
+            return Value::heap(held).bits();
         }
     }
-    vm.ascii_slice_value(idx, x as usize..y as usize).bits()
+    str_slice_made(vm, idx, range, flatten)
+}
+
+/// The part `range` of the string in `idx`, in units, neither empty nor the
+/// whole. A rope is flattened first, or left to the caller (`!flatten`).
+#[cfg(jit_native)]
+#[inline(never)]
+fn str_slice_made(vm: &mut Vm, idx: u32, range: std::ops::Range<usize>, flatten: bool) -> u64 {
+    if matches!(vm.heap.get(idx), HeapObj::Cons { .. }) {
+        if !flatten {
+            return crate::codegen::SELF_CALL_DEOPT;
+        }
+        vm.heap.flatten(idx);
+    }
+    match vm.heap.get(idx) {
+        HeapObj::Str(s) if s.is_ascii() => vm.ascii_slice_value(idx, range).bits(),
+        HeapObj::Str(_) => vm.unit_slice_value(idx, range.start, range.end).bits(),
+        _ => crate::codegen::SELF_CALL_DEOPT,
+    }
 }
 
 /// Zero-GC D3 helper body for `str.slice(a[, b])` and `str.substring(a[, b])`.
 /// Declines on GC demand, multi-realm execution, overridden methods and
-/// partial slices of ropes or non-ASCII strings. Never runs a collection.
+/// partial slices of ropes. Never runs a collection.
 #[cfg(jit_native)]
 #[inline(always)]
 fn d3_str_sub_impl(
@@ -854,8 +870,7 @@ fn d3_str_sub_impl(
     if vm.heap.gc_requested() || vm.gc_stress || !vm.realm_global_objs.is_empty() {
         return crate::codegen::SELF_CALL_DEOPT;
     }
-    let name = if is_slice { "slice" } else { "substring" };
-    if !vm.string_method_is_intrinsic(name) {
+    if !vm.str_slice_is_intrinsic(is_slice) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
     let r = Value::from_bits(recv_bits);
@@ -1430,7 +1445,7 @@ pub(crate) extern "efiapi" fn jit_captured_method(
     }
     let idx = recv.heap_index();
     // SAFETY: `argc` initialized slots, read only when the arity admits them.
-    let arg = |i: usize| unsafe { *args.add(i) };
+    let arg = |i: usize| unsafe { args.add(i).read_volatile() };
     // The identity proof borrows the VM exclusively; that borrow ends before
     // the dedicated helper re-derives its own from the raw pointer.
     enum Lane {
@@ -7454,7 +7469,8 @@ pub(crate) extern "efiapi" fn jit_array_mutate(
     let mut buf = [Value::UNDEFINED; 8];
     for (k, slot) in buf.iter_mut().enumerate().take(argc) {
         // SAFETY: the emitter passes the address of `argc` argument registers.
-        *slot = Value::from_bits(unsafe { *args.add(k) });
+        // (Volatile: see `Vm::get_arg`.)
+        *slot = Value::from_bits(unsafe { args.add(k).read_volatile() });
     }
     // SAFETY: exclusive view; the array's Vec is not cached across the call.
     let vm = unsafe { &mut *(vm as *mut Vm) };
@@ -8023,7 +8039,8 @@ pub(crate) extern "efiapi" fn jit_str_method(
     let mut buf = [Value::UNDEFINED; 4];
     for (k, slot) in buf.iter_mut().enumerate().take(argc) {
         // SAFETY: the emitter passes the address of `argc` argument registers.
-        *slot = Value::from_bits(unsafe { *args.add(k) });
+        // (Volatile: see `Vm::get_arg`.)
+        *slot = Value::from_bits(unsafe { args.add(k).read_volatile() });
     }
     let recv = Value::from_bits(recv_bits);
     // SAFETY: the running region holds no conflicting borrow.
@@ -8128,6 +8145,7 @@ const ARR_LANE_AT: u8 = 27;
 
 /// [`jit_str_method`]'s String half, for a string receiver.
 #[cfg(jit_native)]
+#[inline(always)]
 fn str_lane_call(vm: &mut Vm<'_>, recv: Value, memo: u8, args: &[Value], proven: bool) -> u64 {
     let Some(name) = str_lane_name(memo) else {
         return crate::codegen::SELF_CALL_DEOPT;
@@ -8135,27 +8153,8 @@ fn str_lane_call(vm: &mut Vm<'_>, recv: Value, memo: u8, args: &[Value], proven:
     if !proven && !vm.string_memo_is_intrinsic(memo as usize, name) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
-    // Primitive flat strings need neither coercion nor a RegExp lookup.
-    // A positioned byte comparison is valid only at a known UTF-16 boundary.
-    if matches!(memo, 2 | 8..=10 | 15) && args.first().is_some_and(|v| v.is_heap()) {
-        if let (HeapObj::Str(hay), HeapObj::Str(needle)) =
-            (vm.heap.get(recv.heap_index()), vm.heap.get(args[0].heap_index()))
-        {
-            if args.len() == 1 {
-                let (hay, needle) = (recv.heap_index(), args[0].heap_index());
-                if let Some(v) = vm.search_flat_strings(name, hay, needle) {
-                    return v.bits();
-                }
-            } else if matches!(memo, 9 | 10) && args[1].is_int() && hay.is_ascii() {
-                let h = hay.as_bytes();
-                let pos = (args[1].as_int().max(0) as usize).min(h.len());
-                return Value::bool(if memo == 9 {
-                    h[pos..].starts_with(needle.as_bytes())
-                } else {
-                    h[..pos].ends_with(needle.as_bytes())
-                }).bits();
-            }
-        }
+    if let Some(v) = str_quick(vm, recv.heap_index(), memo, args) {
+        return v.bits();
     }
     if args.iter().any(|a| a.is_heap() && !vm.heap.is_str_like(a.heap_index())) {
         return crate::codegen::SELF_CALL_DEOPT;
@@ -8163,6 +8162,75 @@ fn str_lane_call(vm: &mut Vm<'_>, recv: Value, memo: u8, args: &[Value], proven:
     match vm.string_method(recv.heap_index(), name, args) {
         Ok(Some(v)) => v.bits(),
         _ => crate::codegen::SELF_CALL_DEOPT,
+    }
+}
+
+/// The method `memo` of the string in `idx` when all of it is reading the
+/// string's bytes: a search for another string, a trim, a change of case, one
+/// code point. `None`, with nothing done, for any other method, a rope, an
+/// argument to convert, and text that is not ASCII where that matters. The
+/// caller has proved the method.
+#[cfg(jit_native)]
+#[inline(always)]
+fn str_quick(vm: &mut Vm<'_>, idx: u32, memo: u8, args: &[Value]) -> Option<Value> {
+    if let Some(search) = crate::vm::string_ops::Search::by_memo(memo) {
+        let needle = args.first().filter(|v| v.is_heap())?.heap_index();
+        let at = crate::vm::string_ops::search_position(args)?;
+        return vm.search_flat_strings(search, idx, needle, at);
+    }
+    let HeapObj::Str(s) = vm.heap.get(idx) else { return None };
+    if !s.is_ascii() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    match (memo, args) {
+        (13, [at]) if at.is_int() => Some(match bytes.get(at.as_int() as usize) {
+            Some(&b) => Value::int(i32::from(b)),
+            None => Value::UNDEFINED,
+        }),
+        (6 | 16 | 17, []) => {
+            let white = |b: &u8| matches!(b, b' ' | 0x09..=0x0D);
+            let from = if memo == 17 { 0 } else { bytes.iter().take_while(|b| white(b)).count() };
+            let end = if memo == 16 {
+                0
+            } else {
+                bytes[from..].iter().rev().take_while(|b| white(b)).count()
+            };
+            let range = from..bytes.len() - end;
+            // Charged as `string_method` charges what it trims.
+            let trimmed = from + end;
+            if trimmed >= 32 * 1024 {
+                let _ = vm.charge_native_work(trimmed as u64 / 8);
+            }
+            Some(match vm.heap.ascii_piece_held(idx, range.clone()) {
+                Some(held) if trimmed != 0 => Value::heap(held),
+                _ => vm.ascii_slice_value(idx, range),
+            })
+        }
+        (19 | 20, []) => {
+            let changes = |b: &u8| if memo == 19 { b.is_ascii_lowercase() } else { b.is_ascii_uppercase() };
+            let turned = |b: u8| if memo == 19 { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() };
+            let len = bytes.len();
+            let out = if !bytes.iter().any(changes) {
+                Value::heap(idx)
+            } else if len == 1 {
+                Value::heap(u32::from(turned(bytes[0])))
+            } else if len <= crate::heap::STR_INLINE_CAP {
+                let mut out = [0u8; crate::heap::STR_INLINE_CAP];
+                for (to, &b) in out.iter_mut().zip(bytes) {
+                    *to = turned(b);
+                }
+                Value::heap(vm.heap.alloc_short_ascii_result(&out[..len]))
+            } else {
+                let mut out = vm.heap.take_byte_buf(len);
+                let HeapObj::Str(s) = vm.heap.get(idx) else { return None };
+                out.extend(s.as_bytes().iter().map(|&b| turned(b)));
+                Value::heap(vm.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(out)))
+            };
+            vm.charge_text_scan(idx);
+            Some(out)
+        }
+        _ => None,
     }
 }
 
@@ -8317,140 +8385,11 @@ pub(crate) extern "efiapi" fn jit_d3_str_arr_search(
             if !vm.string_memo_is_intrinsic(str_memo as usize, name) {
                 return crate::codegen::SELF_CALL_DEOPT;
             }
-            if argc == 0 && matches!(str_memo, 6 | 16 | 17 | 19 | 20) {
-                if vm.heap.gc_requested() || vm.gc_stress {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                }
-                if !matches!(vm.heap.get(idx), HeapObj::Str(hay) if hay.is_ascii()) {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                }
-                if matches!(str_memo, 19 | 20) {
-                    vm.charge_text_scan(idx);
-                }
-                let HeapObj::Str(hay) = vm.heap.get(idx) else {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                };
-                let bytes = hay.as_bytes();
-                match str_memo {
-                    6 | 16 | 17 => {
-                        let is_ws = |b: u8| b == b' ' || (0x09..=0x0D).contains(&b);
-                        let mut st = 0usize;
-                        let mut en = bytes.len();
-                        if str_memo != 17 {
-                            while st < en && is_ws(bytes[st]) {
-                                st += 1;
-                            }
-                        }
-                        if str_memo != 16 {
-                            while en > st && is_ws(bytes[en - 1]) {
-                                en -= 1;
-                            }
-                        }
-                        if st == 0 && en == bytes.len() {
-                            return recv_bits;
-                        }
-                        let len = en - st;
-                        // Charged as `string_method` charges what it trims.
-                        let trimmed_bytes = bytes.len() - len;
-                        if trimmed_bytes >= 32 * 1024 {
-                            let _ = vm.charge_native_work(trimmed_bytes as u64 / 8);
-                        }
-                        let HeapObj::Str(hay) = vm.heap.get(idx) else {
-                            return crate::codegen::SELF_CALL_DEOPT;
-                        };
-                        let bytes = hay.as_bytes();
-                        if len == 0 {
-                            return Value::heap(crate::heap::INTERN_EMPTY).bits();
-                        }
-                        if len == 1 {
-                            return Value::heap(bytes[st] as u32).bits();
-                        }
-                        if len <= crate::heap::STR_INLINE_CAP {
-                            let js = crate::heap::JsStr::from_ascii_slice(&bytes[st..en]);
-                            return Value::heap(vm.heap.alloc_str_settled(js)).bits();
-                        }
-                        let mut buf = vm.heap.take_byte_buf(len);
-                        let HeapObj::Str(hay) = vm.heap.get(idx) else {
-                            return crate::codegen::SELF_CALL_DEOPT;
-                        };
-                        buf.extend_from_slice(&hay.as_bytes()[st..en]);
-                        return Value::heap(
-                            vm.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(buf)),
-                        )
-                        .bits();
-                    }
-                    19 | 20 => {
-                        let to_upper = str_memo == 19;
-                        let unchanged = if to_upper {
-                            bytes.iter().all(|b| !b.is_ascii_lowercase())
-                        } else {
-                            bytes.iter().all(|b| !b.is_ascii_uppercase())
-                        };
-                        if unchanged {
-                            return recv_bits;
-                        }
-                        let len = bytes.len();
-                        if len == 1 {
-                            let ch = if to_upper {
-                                bytes[0].to_ascii_uppercase()
-                            } else {
-                                bytes[0].to_ascii_lowercase()
-                            };
-                            return Value::heap(ch as u32).bits();
-                        }
-                        if len <= crate::heap::STR_INLINE_CAP {
-                            let mut tmp = [0u8; crate::heap::STR_INLINE_CAP];
-                            for (dst, &src) in tmp[..len].iter_mut().zip(bytes.iter()) {
-                                *dst = if to_upper {
-                                    src.to_ascii_uppercase()
-                                } else {
-                                    src.to_ascii_lowercase()
-                                };
-                            }
-                            let js = crate::heap::JsStr::from_ascii_slice(&tmp[..len]);
-                            return Value::heap(vm.heap.alloc_str_settled(js)).bits();
-                        }
-                        let mut buf = vm.heap.take_byte_buf(len);
-                        let HeapObj::Str(hay) = vm.heap.get(idx) else {
-                            return crate::codegen::SELF_CALL_DEOPT;
-                        };
-                        buf.extend_from_slice(hay.as_bytes());
-                        if to_upper {
-                            buf.make_ascii_uppercase();
-                        } else {
-                            buf.make_ascii_lowercase();
-                        }
-                        return Value::heap(
-                            vm.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(buf)),
-                        )
-                        .bits();
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            if str_memo == 13 && argc == 1 {
-                if !arg0.is_int() {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                }
-                let HeapObj::Str(hay) = vm.heap.get(idx) else {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                };
-                if !hay.is_ascii() {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                }
-                let i = arg0.as_int();
-                let b = hay.as_bytes();
-                return if i >= 0 && (i as usize) < b.len() {
-                    Value::int(b[i as usize] as i32).bits()
-                } else {
-                    Value::UNDEFINED.bits()
-                };
-            }
-            if argc != 1 || !arg0.is_heap() {
+            // Of these the trims and the changes of case make a string.
+            if argc > 1 || (argc == 0 && (vm.heap.gc_requested() || vm.gc_stress)) {
                 return crate::codegen::SELF_CALL_DEOPT;
             }
-            vm.search_flat_strings(name, idx, arg0.heap_index())
-                .map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits)
+            str_quick(vm, idx, str_memo, &[arg0][..argc as usize]).map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits)
         }
         HeapObj::Array(_) if matches!(arr_memo, 2 | 3 | 4 | 20 | 27) => {
             let Some(name) = arr_lane_name(arr_memo) else {
@@ -11725,8 +11664,7 @@ fn d3_str_slice(
         return SELF_CALL_DEOPT;
     }
     if let Some(callee_bits) = callee {
-        let name = if mode & 1 != 0 { "slice" } else { "substring" };
-        if vm.proto_intrinsic_bits(name, false) != Some(callee_bits) {
+        if !vm.is_boot_str_slice(mode & 1 != 0, callee_bits) {
             return SELF_CALL_DEOPT;
         }
     }

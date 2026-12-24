@@ -974,7 +974,7 @@ impl<'p> Vm<'p> {
             match args {
                 LeafArgs::Window { base, arg_base, .. } => {
                     for (k, slot) in r[1..=n].iter_mut().enumerate() {
-                        *slot = self.get(base, arg_base + k as u16);
+                        *slot = self.get_arg(base, arg_base + k as u16);
                     }
                 }
                 LeafArgs::Slice(s) => r[1..=n].copy_from_slice(&s[..n]),

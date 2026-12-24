@@ -788,7 +788,7 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         }
         let mut buf = [Value::UNDEFINED; 8];
         for (k, slot) in buf.iter_mut().enumerate().take(argc as usize) {
-            *slot = self.get(base, arg_base + k as u16);
+            *slot = self.get_arg(base, arg_base + k as u16);
         }
         let args = &buf[..argc as usize];
         match op {

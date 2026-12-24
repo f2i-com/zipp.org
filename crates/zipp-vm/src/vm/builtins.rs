@@ -89,6 +89,7 @@ pub(super) const STR_MEMO_CHAR_CODE_AT: usize = 0;
 const STR_MEMO_CHAR_AT: usize = 1;
 const STR_MEMO_INDEX_OF: usize = 2;
 pub(super) const STR_MEMO_SLICE: usize = 3;
+const STR_MEMO_SUBSTRING: usize = 4;
 pub(super) const STR_MEMO_INCLUDES: usize = 8;
 const STR_MEMO_AT: usize = 18;
 pub(super) const STR_MEMO_TO_UPPER: usize = 19;
@@ -101,7 +102,7 @@ pub(crate) fn str_memo_id(name: &str) -> Option<usize> {
         "charAt" => STR_MEMO_CHAR_AT,
         "indexOf" => STR_MEMO_INDEX_OF,
         "slice" => STR_MEMO_SLICE,
-        "substring" => 4,
+        "substring" => STR_MEMO_SUBSTRING,
         "split" => 5,
         "trim" => 6,
         "replace" => 7,
@@ -1155,6 +1156,30 @@ impl<'p> Vm<'p> {
     #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) fn char_at_is_intrinsic(&mut self) -> bool {
         self.string_memo_is_intrinsic(STR_MEMO_CHAR_AT, "charAt")
+    }
+
+    /// [`Vm::char_code_at_is_intrinsic`] for `slice` (`true`) and
+    /// `substring` (compiled code's).
+    #[inline(always)]
+    #[cfg_attr(not(jit_native), allow(dead_code))]
+    pub(crate) fn str_slice_is_intrinsic(&mut self, slice: bool) -> bool {
+        if slice {
+            self.string_memo_is_intrinsic(STR_MEMO_SLICE, "slice")
+        } else {
+            self.string_memo_is_intrinsic(STR_MEMO_SUBSTRING, "substring")
+        }
+    }
+
+    /// Whether `bits` are the boot `String.prototype.slice` (`true`) or
+    /// `substring`, for a call that has read its callee already.
+    #[cfg(jit_native)]
+    #[inline(always)]
+    pub(crate) fn is_boot_str_slice(&mut self, slice: bool, bits: u64) -> bool {
+        let id = if slice { STR_MEMO_SLICE } else { STR_MEMO_SUBSTRING };
+        match self.str_intrinsic_memo[id] {
+            Some((_, _, fn_bits)) if self.realm_global_objs.is_empty() => fn_bits == bits,
+            _ => self.proto_intrinsic_bits(if slice { "slice" } else { "substring" }, false) == Some(bits),
+        }
     }
 
     /// [`Vm::char_code_at_is_intrinsic`] for String `at` (compiled code's).

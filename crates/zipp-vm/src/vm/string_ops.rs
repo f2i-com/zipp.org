@@ -3,6 +3,7 @@ use super::*;
 
 use crate::bytecode::{Instr, Program, UpvalSource};
 use crate::heap::{
+    same_bytes,
     AsyncGenState, AsyncStateData, ClassData, GenState, Handler, Heap, HeapObj, ObjMap,
     PromiseState, PropAttr, ReactionPair, Reactions,
 };
@@ -884,12 +885,11 @@ impl<'p> Vm<'p> {
         self.heap.flatten(idx); // materialize a rope receiver before reading it
         let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
         // Only flat strings can skip coercion and the RegExp check.
-        if args.len() == 1
-            && arg0.is_heap()
-            && matches!(name, "indexOf" | "lastIndexOf" | "includes" | "startsWith" | "endsWith")
-        {
-            if let Some(result) = self.search_flat_strings(name, idx, arg0.heap_index()) {
-                return Ok(Some(result));
+        if arg0.is_heap() {
+            if let (Some(search), Some(at)) = (Search::named(name), search_position(args)) {
+                if let Some(result) = self.search_flat_strings(search, idx, arg0.heap_index(), at) {
+                    return Ok(Some(result));
+                }
             }
         }
         // The position is an i64 ToIntegerOrInfinity: `usize::try_from` (not
@@ -1995,6 +1995,10 @@ impl<'p> Vm<'p> {
         }
         // (A refusal is terminal: the caller's own path reports it.)
         self.preflight_guest_string_size(to - from).ok()?;
+        #[cfg(not(feature = "safe-sandbox"))]
+        if matches!(self.heap.get(idx), HeapObj::Str(js) if !js.is_ascii()) {
+            return Some(self.unit_slice_value(idx, from, to));
+        }
         let out = match self.heap.get(idx) {
             HeapObj::Str(js) => js.slice_units(from, to),
             _ => return None,
@@ -2192,43 +2196,123 @@ impl<'p> Vm<'p> {
         Ok(Some(arr))
     }
 
-    /// One-argument searches over borrowed strings. A well-formed needle
-    /// cannot match inside a lone surrogate, even in a WTF-8 haystack.
-    /// Only an ASCII haystack gives byte offsets directly usable as JS indices.
+    /// `hay.search(ned, at)` for two flat strings, `at` a position clamped at
+    /// zero or absent, with the scan of a long receiver charged to the step
+    /// budget. `None`, with nothing done, when the needle holds a lone
+    /// surrogate.
     #[inline]
-    pub(crate) fn flat_string_search(
-        name: &str,
-        hay: &crate::heap::JsStr,
-        needle: &crate::heap::JsStr,
+    pub(crate) fn search_flat_strings(
+        &mut self,
+        search: Search,
+        hay: u32,
+        needle: u32,
+        at: Option<usize>,
     ) -> Option<Value> {
-        if !needle.is_wellformed() {
-            return None;
-        }
-        let (h, n) = (hay.as_bytes(), needle.as_bytes());
-        Some(match name {
-            "includes" => Value::bool(Self::find_bytes(h, n).is_some()),
-            "startsWith" => Value::bool(h.starts_with(n)),
-            "endsWith" => Value::bool(h.ends_with(n)),
-            "indexOf" if hay.is_ascii() => Value::int(Self::find_bytes(h, n).map_or(-1, |b| b as i32)),
-            "lastIndexOf" if hay.is_ascii() => Value::int(Self::rfind_bytes(h, n).map_or(-1, |b| b as i32)),
-            _ => return None,
-        })
-    }
-
-    /// [`Self::flat_string_search`] of two heap strings, with the scan of a
-    /// long receiver charged to the step budget.
-    #[inline]
-    pub(crate) fn search_flat_strings(&mut self, name: &str, hay: u32, needle: u32) -> Option<Value> {
         let (HeapObj::Str(h), HeapObj::Str(n)) = (self.heap.get(hay), self.heap.get(needle)) else {
             return None;
         };
-        let long = h.as_bytes().len();
-        let result = Self::flat_string_search(name, h, n)?;
+        if !n.is_wellformed() {
+            return None;
+        }
+        let (hb, nb) = (h.as_bytes(), n.as_bytes());
+        let long = hb.len();
+        let to_end = matches!(search, Search::EndsWith | Search::LastIndexOf);
+        let from = at.unwrap_or(if to_end { usize::MAX } else { 0 }).min(h.units());
+        // In ASCII a unit is a byte. Elsewhere only an answer or a position
+        // other than the string's own end needs its units sought.
+        let result = if h.is_ascii() || (at.is_none() && !matches!(search, Search::IndexOf | Search::LastIndexOf)) {
+            let place = |found: Option<usize>| Value::int(found.map_or(-1, |b| b as i32));
+            match search {
+                Search::StartsWith => Value::bool(starts_with(&hb[from..], nb)),
+                Search::EndsWith => {
+                    let head = if at.is_none() { hb } else { &hb[..from] };
+                    Value::bool(head.len().checked_sub(nb.len()).is_some_and(|k| same_bytes(&head[k..], nb)))
+                }
+                Search::Includes => Value::bool(Self::find_bytes(&hb[from..], nb).is_some()),
+                Search::IndexOf => place(Self::find_bytes(&hb[from..], nb).map(|b| from + b)),
+                Search::LastIndexOf if at.is_none() => place(Self::rfind_bytes(hb, nb)),
+                Search::LastIndexOf => Self::search_text(search, h, n, from),
+            }
+        } else {
+            Self::search_text(search, h, n, from)
+        };
         if long >= LONG_SCAN_BYTES {
-            let from = if name == "lastIndexOf" { h.units() } else { 0 };
-            self.charge_string_search(name, hay, needle, from, result);
+            self.charge_string_search(search, hay, needle, from, result);
         }
         Some(result)
+    }
+
+    /// `search` for the well-formed `ned` from unit `pos` of `hay`, which is
+    /// no more than its length.
+    ///
+    /// The needle is searched for in the receiver's own bytes. A lone
+    /// surrogate in the receiver is `ED A0..BF xx` in WTF-8, bytes well-formed
+    /// UTF-8 never holds, and the needle starts on a lead byte, so a match can
+    /// neither start inside one nor cross it: the byte search is the
+    /// code-unit search, a U+FFFD in the needle included. Searching a lossy
+    /// copy instead cost a copy of the whole receiver on every call, which
+    /// made a find-all loop over a string with one lone surrogate quadratic.
+    #[inline]
+    fn search_text(search: Search, hay: &crate::heap::JsStr, ned: &crate::heap::JsStr, pos: usize) -> Value {
+        if ned.units() == 0 {
+            return match search {
+                Search::IndexOf | Search::LastIndexOf => Value::int(pos as i32),
+                _ => Value::TRUE,
+            };
+        }
+        let s = hay.as_bytes();
+        let n = ned.as_bytes();
+        let is_char_boundary = |i: usize| i >= s.len() || (s[i] & 0xC0) != 0x80;
+        let (lo, hi) = hay.unit_byte_bounds(pos);
+        match search {
+            Search::IndexOf => match Self::find_bytes(&s[hi..], n) {
+                Some(b) if hay.is_ascii() => Value::int((hi + b) as i32),
+                Some(b) => {
+                    // `hi` is unit `pos`, or `pos + 1` when `pos` split a pair.
+                    let from = pos + usize::from(lo != hi);
+                    let at = from + crate::heap::wtf8_units(&s[hi..hi + b]);
+                    hay.note_boundary(at, hi + b);
+                    Value::int(at as i32)
+                }
+                None => Value::int(-1),
+            },
+            Search::Includes => Value::bool(Self::find_bytes(&s[hi..], n).is_some()),
+            // Anchored positions: a start or end between the halves of a
+            // pair leaves a lone surrogate at the edge of the spec's
+            // substring, which a well-formed needle cannot match.
+            Search::StartsWith => Value::bool(lo == hi && s[lo..].starts_with(n)),
+            Search::EndsWith => Value::bool(lo == hi && s[..lo].ends_with(n)),
+            Search::LastIndexOf => {
+                // The last match starting at or before `lo`.
+                let mut end = (lo + n.len()).min(s.len());
+                while !is_char_boundary(end) {
+                    end += 1;
+                }
+                let found = loop {
+                    match Self::rfind_bytes(&s[..end], n) {
+                        Some(b) if b <= lo => break Some(b),
+                        Some(b) => {
+                            end = b + n.len() - 1;
+                            while !is_char_boundary(end) {
+                                end -= 1;
+                            }
+                        }
+                        None => break None,
+                    }
+                };
+                match found {
+                    None => Value::int(-1),
+                    Some(b) if hay.is_ascii() => Value::int(b as i32),
+                    Some(b) => {
+                        // `lo` is unit `pos`, or `pos - 1` inside a pair.
+                        let lo_unit = pos - usize::from(lo != hi);
+                        let at = lo_unit - crate::heap::wtf8_units(&s[b..lo]);
+                        hay.note_boundary(at, b);
+                        Value::int(at as i32)
+                    }
+                }
+            }
+        }
     }
 
     /// Charge a method that reads the whole of the flat string `idx`, when it
@@ -2248,30 +2332,30 @@ impl<'p> Vm<'p> {
     /// instruction reports it.
     #[cold]
     #[inline(never)]
-    fn charge_string_search(&mut self, name: &str, hay: u32, needle: u32, from: usize, result: Value) {
+    fn charge_string_search(&mut self, search: Search, hay: u32, needle: u32, from: usize, result: Value) {
         #[cfg(feature = "instrument")]
         if self.instr_rec.is_some() {
             let (HeapObj::Str(h), HeapObj::Str(n)) = (self.heap.get(hay), self.heap.get(needle)) else {
                 return;
             };
             let hit = result.is_int().then(|| usize::try_from(result.as_int()).ok()).flatten();
-            let read = match name {
-                "indexOf" => hit.unwrap_or(h.units()).saturating_sub(from),
-                "lastIndexOf" => from.saturating_sub(hit.unwrap_or(0)),
+            let read = match search {
+                Search::IndexOf => hit.unwrap_or(h.units()).saturating_sub(from),
+                Search::LastIndexOf => from.saturating_sub(hit.unwrap_or(0)),
                 // The answer does not say where, so look again.
-                "includes" => {
+                Search::Includes => {
                     let bytes = &h.as_bytes()[h.unit_byte_bounds(from).1..];
                     match result == Value::TRUE {
                         true => Self::find_bytes(bytes, n.as_bytes()).unwrap_or(0),
                         false => bytes.len(),
                     }
                 }
-                _ => 0,
+                Search::StartsWith | Search::EndsWith => 0,
             };
             let _ = self.charge_native_work(read as u64 / 8);
         }
         #[cfg(not(feature = "instrument"))]
-        let _ = (name, hay, needle, from, result);
+        let _ = (search, hay, needle, from, result);
     }
 
     /// Byte search shared by `string_search` and the JIT. memmem builds a searcher
@@ -2289,7 +2373,7 @@ impl<'p> Vm<'p> {
         let mut from = 0;
         for _ in 0..SHORT_PROBES {
             let at = from + memchr::memchr(*first, &h[from..])?;
-            if h[at + 1..].starts_with(rest) {
+            if starts_with(&h[at + 1..], rest) {
                 return Some(at);
             }
             from = at + 1;
@@ -2341,76 +2425,11 @@ impl<'p> Vm<'p> {
             (HeapObj::Str(hay), HeapObj::Str(ned)) => (hay, ned),
             _ => return Ok(Value::UNDEFINED),
         };
-        if ned.units() == 0 {
-            return Ok(match name {
-                "indexOf" | "lastIndexOf" => Value::int(pos as i32),
-                _ => Value::bool(true),
-            });
-        }
-        // A well-formed needle is searched for in the receiver's own bytes. A
-        // lone surrogate in the receiver is `ED A0..BF xx` in WTF-8, bytes
-        // well-formed UTF-8 never holds, and the needle starts on a lead byte,
-        // so a match can neither start inside one nor cross it: the byte
-        // search is the code-unit search, a U+FFFD in the needle included.
-        // Searching a lossy copy instead cost a copy of the whole receiver on
-        // every call, which made a find-all loop over a string with one lone
-        // surrogate quadratic.
-        if ned.is_wellformed() {
-            let s = hay.as_bytes();
-            let n = ned.as_bytes();
-            let is_char_boundary = |i: usize| i >= s.len() || (s[i] & 0xC0) != 0x80;
-            let (lo, hi) = hay.unit_byte_bounds(pos);
-            let result = match name {
-                "indexOf" => match Self::find_bytes(&s[hi..], n) {
-                    Some(b) if hay.is_ascii() => Value::int((hi + b) as i32),
-                    Some(b) => {
-                        // `hi` is unit `pos`, or `pos + 1` when `pos` split a pair.
-                        let from = pos + usize::from(lo != hi);
-                        let at = from + crate::heap::wtf8_units(&hay.as_bytes()[hi..hi + b]);
-                        hay.note_boundary(at, hi + b);
-                        Value::int(at as i32)
-                    }
-                    None => Value::int(-1),
-                },
-                "includes" => Value::bool(Self::find_bytes(&s[hi..], n).is_some()),
-                // Anchored positions: a start or end between the halves of a
-                // pair leaves a lone surrogate at the edge of the spec's
-                // substring, which a well-formed needle cannot match.
-                "startsWith" => Value::bool(lo == hi && s[lo..].starts_with(n)),
-                "endsWith" => Value::bool(lo == hi && s[..lo].ends_with(n)),
-                _ => {
-                    // lastIndexOf: the last match starting at or before `lo`.
-                    let mut end = (lo + n.len()).min(s.len());
-                    while !is_char_boundary(end) {
-                        end += 1;
-                    }
-                    let found = loop {
-                        match Self::rfind_bytes(&s[..end], n) {
-                            Some(b) if b <= lo => break Some(b),
-                            Some(b) => {
-                                end = b + n.len() - 1;
-                                while !is_char_boundary(end) {
-                                    end -= 1;
-                                }
-                            }
-                            None => break None,
-                        }
-                    };
-                    match found {
-                        None => Value::int(-1),
-                        Some(b) if hay.is_ascii() => Value::int(b as i32),
-                        Some(b) => {
-                            // `lo` is unit `pos`, or `pos - 1` inside a pair.
-                            let lo_unit = pos - usize::from(lo != hi);
-                            let at = lo_unit - crate::heap::wtf8_units(&hay.as_bytes()[b..lo]);
-                            hay.note_boundary(at, b);
-                            Value::int(at as i32)
-                        }
-                    }
-                }
-            };
-            if s.len() >= LONG_SCAN_BYTES {
-                self.charge_string_search(name, idx, nidx, pos, result);
+        if let Some(search) = Search::named(name).filter(|_| ned.is_wellformed()) {
+            let long = hay.as_bytes().len() >= LONG_SCAN_BYTES;
+            let result = Self::search_text(search, hay, ned, pos);
+            if long {
+                self.charge_string_search(search, idx, nidx, pos, result);
             }
             return Ok(result);
         }
@@ -3189,6 +3208,61 @@ const SPLIT_ADMIT_BYTES: usize = 4096;
 
 /// A receiver this long has its searches charged to the step budget.
 const LONG_SCAN_BYTES: usize = 32 * 1024;
+
+/// `h.starts_with(n)`, for a needle that is mostly short.
+#[inline(always)]
+fn starts_with(h: &[u8], n: &[u8]) -> bool {
+    h.get(..n.len()).is_some_and(|head| same_bytes(head, n))
+}
+
+/// The String methods that look for one string in another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Search {
+    IndexOf,
+    LastIndexOf,
+    Includes,
+    StartsWith,
+    EndsWith,
+}
+
+impl Search {
+    pub(crate) fn named(name: &str) -> Option<Search> {
+        Some(match name {
+            "indexOf" => Search::IndexOf,
+            "lastIndexOf" => Search::LastIndexOf,
+            "includes" => Search::Includes,
+            "startsWith" => Search::StartsWith,
+            "endsWith" => Search::EndsWith,
+            _ => return None,
+        })
+    }
+
+    /// By the method's place in `builtins::str_memo_id`.
+    #[cfg(jit_native)]
+    #[inline(always)]
+    pub(crate) fn by_memo(memo: u8) -> Option<Search> {
+        Some(match memo {
+            2 => Search::IndexOf,
+            8 => Search::Includes,
+            9 => Search::StartsWith,
+            10 => Search::EndsWith,
+            15 => Search::LastIndexOf,
+            _ => return None,
+        })
+    }
+}
+
+/// The position of a search's arguments: `Some(None)` when it has none, and
+/// `None` when it is one the general search has to convert.
+#[inline(always)]
+pub(crate) fn search_position(args: &[Value]) -> Option<Option<usize>> {
+    match args {
+        [_] => Some(None),
+        [_, at] if at.is_int() => Some(Some(at.as_int().max(0) as usize)),
+        [_, Value::UNDEFINED] => Some(None),
+        _ => None,
+    }
+}
 
 /// Limit the size and number of comparisons before building a searcher.
 const SHORT_NEEDLE: usize = 8;

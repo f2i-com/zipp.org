@@ -42,7 +42,7 @@ impl<'p> Vm<'p> {
         }
         let mut args = [Value::UNDEFINED; 2];
         for (i, a) in args[..argc as usize].iter_mut().enumerate() {
-            *a = self.get(base, arg_base + i as u16);
+            *a = self.get_arg(base, arg_base + i as u16);
         }
         let r = self.native_quick(id, this, &args[..argc as usize])?;
         Some(self.jit_native_result(r))

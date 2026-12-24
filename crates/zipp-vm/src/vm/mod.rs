@@ -3274,20 +3274,17 @@ impl RegisterFile {
         unsafe {
             let p = self.storage.as_mut_ptr();
             p.add(base).write(this);
-            // A call's few arguments as moves: `copy_nonoverlapping` of a
-            // count only known here was a call to `memcpy`.
+            // A call's few arguments, each by a load of its own: they were
+            // stored one at a time, and a load of two waits for both stores
+            // (see `Vm::get_arg`).
             let (s, d) = (p.add(src), p.add(base + 1));
             match n {
                 0 => {}
                 1 => d.write(s.read()),
-                2 => {
-                    d.write(s.read());
-                    d.add(1).write(s.add(1).read());
-                }
-                3 => {
-                    d.write(s.read());
-                    d.add(1).write(s.add(1).read());
-                    d.add(2).write(s.add(2).read());
+                2..=8 => {
+                    for k in 0..n {
+                        d.add(k).write(s.add(k).read_volatile());
+                    }
                 }
                 _ => std::ptr::copy_nonoverlapping(s, d, n),
             }

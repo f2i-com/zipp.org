@@ -723,7 +723,7 @@ impl<'p> Vm<'p> {
         if n <= INLINE_ARGS {
             let mut buf = [Value::UNDEFINED; INLINE_ARGS];
             for (i, slot) in buf[..n].iter_mut().enumerate() {
-                *slot = self.get(base, arg_base + i as u16);
+                *slot = self.get_arg(base, arg_base + i as u16);
             }
             f(self, &buf[..n])
         } else {

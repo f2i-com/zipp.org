@@ -6883,6 +6883,31 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Units `from..to` of the flat string in `idx`, which is not ASCII: a
+    /// range that lies inside it, is not empty and is not the whole.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(never)]
+    pub(crate) fn unit_slice_value(&mut self, idx: u32, from: usize, to: usize) -> Value {
+        let HeapObj::Str(s) = self.heap.get(idx) else {
+            return Value::heap(crate::heap::INTERN_EMPTY);
+        };
+        let (start, end) = (s.unit_byte_bounds(from), s.unit_byte_bounds(to));
+        if start.0 == start.1 && end.0 == end.1 {
+            let (a, b) = (start.0, end.0);
+            // A byte for each unit: the range is ASCII.
+            if b - a == to - from {
+                return self.known_ascii_slice_value(idx, a..b);
+            }
+            if s.is_wellformed() {
+                let piece = crate::heap::JsStr::from_text_piece(&s.as_bytes()[a..b], to - from);
+                return Value::heap(self.heap.alloc_str_settled(piece));
+            }
+        }
+        // A surrogate pair is cut in two, or the string has halves already.
+        let piece = s.slice_units(from, to);
+        Value::heap(self.heap.alloc_js(piece))
+    }
+
     /// Slice `r` out of flat string `s_idx` where the caller has ALREADY proven
     /// every byte in `bytes[r]` is pure ASCII (`< 0x80`), even if other parts of
     /// `s_idx` contain non-ASCII UTF-8 bytes.

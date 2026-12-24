@@ -343,7 +343,7 @@ impl<'p> Vm<'p> {
         for i in 0..n {
             // SAFETY: args points to `argc` valid Value bits (the caller's reg
             // window); n ≤ argc.
-            self.regs[new_base + 1 + i] = Value::from_bits(unsafe { *args.add(i) });
+            self.regs[new_base + 1 + i] = Value::from_bits(unsafe { args.add(i).read_volatile() });
         }
 
         self.jit_recurse_depth += 1;
@@ -506,7 +506,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         self.regs[new_base] = Value::UNDEFINED;
         let n = argc.min(params);
         for i in 0..n {
-            self.regs[new_base + 1 + i] = Value::from_bits(unsafe { *args.add(i) });
+            self.regs[new_base + 1 + i] = Value::from_bits(unsafe { args.add(i).read_volatile() });
         }
 
         // Run this activation on the interpreter via a transient frame. Depth is
@@ -954,7 +954,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         for i in 0..n {
             // SAFETY: args points to `argc` valid Value bits (the caller's
             // staged contiguous arg registers); n ≤ argc.
-            self.regs[new_base + 1 + i] = Value::from_bits(unsafe { *args.add(i) });
+            self.regs[new_base + 1 + i] = Value::from_bits(unsafe { args.add(i).read_volatile() });
         }
         // A rest parameter: the arguments past the parameters, in a fresh
         // Array, as `setup_call` builds it. Written after the fill (the
@@ -1930,7 +1930,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         let mut spill = Vec::new();
         let args: &[Value] = if (argc as usize) <= ARGS_ON_STACK {
             for (i, dst) in small.iter_mut().take(argc as usize).enumerate() {
-                *dst = self.get(base, arg_base + i as u16);
+                *dst = self.get_arg(base, arg_base + i as u16);
             }
             &small[..argc as usize]
         } else {
@@ -2212,7 +2212,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         let spill: Vec<Value>;
         let args: &[Value] = if (argc as usize) <= small.len() {
             for (i, dst) in small.iter_mut().take(argc as usize).enumerate() {
-                *dst = self.get(base, arg_base + i as u16);
+                *dst = self.get_arg(base, arg_base + i as u16);
             }
             &small[..argc as usize]
         } else {
