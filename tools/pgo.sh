@@ -922,9 +922,11 @@ checks = {
     "canonical rustflags": identity.get("rustflags") == "-Cprofile-use=<redacted-path> -Ctarget-cpu=x86-64 -Clinker-flavor=lld-link -Cllvm-args=-disable-icp",
     "target": identity.get("target") == "x86_64-pc-windows-msvc",
     "profile": identity.get("profile") == "release",
-    "opt level": identity.get("opt_level") == "3",
+    # The CLI is a small shell around the engine and is built for size
+    # (Cargo.toml, `profile.release.package.zipp-cli`).
+    "opt level": identity.get("opt_level") == "z",
     "features": identity.get("features") == "",
-    "jit enabled": identity.get("jit") is True,
+    "jit enabled": identity.get("jit") == "x86-64 native",
     "profile hash format": bool(digest.fullmatch(identity.get("pgo_profile_sha256", ""))),
     "recipe hash format": bool(digest.fullmatch(identity.get("pgo_training_recipe_sha256", ""))),
     "build recipe hash format": bool(digest.fullmatch(identity.get("pgo_build_recipe_sha256", ""))),

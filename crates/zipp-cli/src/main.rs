@@ -529,6 +529,31 @@ fn dispatch_file(
     }
 }
 
+/// What a canonical benchmark build (`tools/pgo.sh`) records of its flags, its
+/// training and its tools, which that script then checks in the finished
+/// binary; empty in any other build.
+const PGO_RECORD: [(&str, &str); 19] = [
+    ("features", env!("ZIPP_BUILD_FEATURES")),
+    ("rustflags_source", env!("ZIPP_BUILD_RUSTFLAGS_SOURCE")),
+    ("rustflags", env!("ZIPP_BUILD_RUSTFLAGS")),
+    ("pgo_training_recipe_sha256", env!("ZIPP_BUILD_PGO_TRAINING_RECIPE_SHA256")),
+    ("pgo_build_recipe_sha256", env!("ZIPP_BUILD_PGO_BUILD_RECIPE_SHA256")),
+    ("pgo_build_contract", env!("ZIPP_BUILD_PGO_BUILD_CONTRACT")),
+    ("pgo_build_environment_policy", env!("ZIPP_BUILD_PGO_BUILD_ENV_POLICY")),
+    ("pgo_build_environment_sha256", env!("ZIPP_BUILD_PGO_BUILD_ENV_SHA256")),
+    ("pgo_source_snapshot_sha256", env!("ZIPP_BUILD_PGO_SOURCE_SNAPSHOT_SHA256")),
+    ("pgo_cargo_identity", env!("ZIPP_BUILD_PGO_CARGO_IDENTITY")),
+    ("pgo_cargo_sha256", env!("ZIPP_BUILD_PGO_CARGO_SHA256")),
+    ("pgo_rustc_sha256", env!("ZIPP_BUILD_PGO_RUSTC_SHA256")),
+    ("pgo_linker_identity", env!("ZIPP_BUILD_PGO_LINKER_IDENTITY")),
+    ("pgo_linker_sha256", env!("ZIPP_BUILD_PGO_LINKER_SHA256")),
+    ("pgo_msvc_cl_identity", env!("ZIPP_BUILD_PGO_MSVC_CL_IDENTITY")),
+    ("pgo_msvc_cl_sha256", env!("ZIPP_BUILD_PGO_MSVC_CL_SHA256")),
+    ("pgo_msvc_lib_identity", env!("ZIPP_BUILD_PGO_MSVC_LIB_IDENTITY")),
+    ("pgo_msvc_lib_sha256", env!("ZIPP_BUILD_PGO_MSVC_LIB_SHA256")),
+    ("rustc", env!("ZIPP_BUILD_RUSTC")),
+];
+
 fn print_version(json: bool) {
     let ver = env!("CARGO_PKG_VERSION");
     let commit = option_env!("ZIPP_BUILD_COMMIT").unwrap_or("unknown");
@@ -555,6 +580,12 @@ fn print_version(json: bool) {
         }
         if !pgo_sha.is_empty() {
             s.push_str(&format!(",\"pgo_profile_sha256\":\"{pgo_sha}\""));
+        }
+        if !env!("ZIPP_BUILD_PGO_BUILD_CONTRACT").is_empty() {
+            for (key, value) in PGO_RECORD {
+                let value = value.replace('\\', "\\\\").replace('"', "\\\"");
+                s.push_str(&format!(",\"{key}\":\"{value}\""));
+            }
         }
         s.push('}');
         println!("{s}");
