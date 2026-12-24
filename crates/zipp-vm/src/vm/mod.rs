@@ -4152,6 +4152,9 @@ pub struct Vm<'p> {
     /// (`Vm::setup_apply_frame`), kept between calls so a call allocates
     /// none. Empty outside one.
     apply_scratch: Vec<Value>,
+    /// What each object rest pattern made of the layouts it met
+    /// (`Vm::object_rest_direct`); empty until the first.
+    rest_layouts: Vec<dispatch_cold::RestLayout>,
     /// The builtins that compiled method calls remember (`engine/native_site.rs`):
     /// empty until the first.
     #[cfg(jit_native)]

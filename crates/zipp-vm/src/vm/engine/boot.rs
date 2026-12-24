@@ -562,6 +562,7 @@ impl<'p> Vm<'p> {
             pending_throw: None,
             pending_new_target: Value::UNDEFINED,
             apply_scratch: Vec::new(),
+            rest_layouts: Vec::new(),
             #[cfg(jit_native)]
             native_sites: Vec::new(),
             #[cfg(jit_native)]

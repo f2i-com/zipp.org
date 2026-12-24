@@ -1,0 +1,213 @@
+plain.A b=2wec c=3wec | 
+plain.AB c=3wec | 
+plain.B a=1wec c=3wec | 
+plain.All a=1wec b=2wec c=3wec | 
+plain.Q a=1wec b=2wec c=3wec | 
+other.A c=3wec b=2wec | 
+other.AB c=3wec | 
+other.B c=3wec a=1wec | 
+other.All c=3wec b=2wec a=1wec | 
+other.Q c=3wec b=2wec a=1wec | 
+noA.A b=2wec c=3wec | 
+noA.AB c=3wec | 
+noA.B c=3wec | 
+noA.All b=2wec c=3wec | 
+noA.Q b=2wec c=3wec | 
+only.A  | 
+only.AB  | 
+only.B a=1wec | 
+only.All a=1wec | 
+only.Q a=1wec | 
+onlyAB.A b=2wec | 
+onlyAB.AB  | 
+onlyAB.B a=1wec | 
+onlyAB.All a=1wec b=2wec | 
+onlyAB.Q a=1wec b=2wec | 
+empty.A  | 
+empty.AB  | 
+empty.B  | 
+empty.All  | 
+empty.Q  | 
+inst.A b=2wec c=3wec | 
+inst.AB c=3wec | 
+inst.B a=1wec c=3wec | 
+inst.All a=1wec b=2wec c=3wec | 
+inst.Q a=1wec b=2wec c=3wec | 
+sub.A b=2wec c=3wec d=4wec | 
+sub.AB c=3wec d=4wec | 
+sub.B a=1wec c=3wec d=4wec | 
+sub.All a=1wec b=2wec c=3wec d=4wec | 
+sub.Q a=1wec b=2wec c=3wec d=4wec | 
+frozen.A b=2wec c=3wec | 
+frozen.AB c=3wec | 
+frozen.B a=1wec c=3wec | 
+frozen.All a=1wec b=2wec c=3wec | 
+frozen.Q a=1wec b=2wec c=3wec | 
+sealed.A b=2wec c=3wec | 
+sealed.AB c=3wec | 
+sealed.B a=1wec c=3wec | 
+sealed.All a=1wec b=2wec c=3wec | 
+sealed.Q a=1wec b=2wec c=3wec | 
+hiddenC.A b=2wec | 
+hiddenC.AB  | 
+hiddenC.B a=1wec | 
+hiddenC.All a=1wec b=2wec | 
+hiddenC.Q a=1wec b=2wec | 
+hiddenLate.A b=2wec | 
+hiddenLate.AB  | 
+hiddenLate.B a=1wec | 
+hiddenLate.All a=1wec b=2wec | 
+hiddenLate.Q a=1wec b=2wec | 
+readonly.A b=2wec c=3wec | 
+readonly.AB c=3wec | 
+readonly.B a=1wec c=3wec | 
+readonly.All a=1wec b=2wec c=3wec | 
+readonly.Q a=1wec b=2wec c=3wec | 
+getter.A b=gbwec c=3wec | b
+getter.AB c=3wec | b
+getter.B a=1wec c=3wec | b
+getter.All a=1wec b=gbwec c=3wec | b
+getter.Q a=1wec b=gbwec c=3wec | b
+getterA.A b=2wec c=3wec | a
+getterA.AB c=3wec | a
+getterA.B a=gawec c=3wec | a
+getterA.All a=gawec b=2wec c=3wec | a
+getterA.Q a=gawec b=2wec c=3wec | a
+defGet.A b=2wec c=gcwec | c
+defGet.AB c=gcwec | c
+defGet.B a=1wec c=gcwec | c
+defGet.All a=1wec b=2wec c=gcwec | c
+defGet.Q a=1wec b=2wec c=gcwec | c
+symbol.A b=2wec c=3wec Symbol(s)=swec | 
+symbol.AB c=3wec Symbol(s)=swec | 
+symbol.B a=1wec c=3wec Symbol(s)=swec | 
+symbol.All a=1wec b=2wec c=3wec Symbol(s)=swec | 
+symbol.Q a=1wec b=2wec c=3wec Symbol(s)=swec | 
+index.A 0=zerowec 7=sevenwec b=2wec c=3wec | 
+index.AB 0=zerowec 7=sevenwec c=3wec | 
+index.B 0=zerowec 7=sevenwec a=1wec c=3wec | 
+index.All 0=zerowec 7=sevenwec b=2wec a=1wec c=3wec | 
+index.Q 7=sevenwec b=2wec a=1wec c=3wec | 
+dash.A x-y=1wec 01=xwec -1=ywec @@z=zwec @q=qwec | 
+dash.AB x-y=1wec 01=xwec -1=ywec @@z=zwec @q=qwec | 
+dash.B x-y=1wec a=1wec 01=xwec -1=ywec @@z=zwec @q=qwec | 
+dash.All x-y=1wec a=1wec 01=xwec -1=ywec @@z=zwec @q=qwec | 
+dash.Q a=1wec 01=xwec -1=ywec @@z=zwec @q=qwec | 
+nullp.A b=2wec c=3wec | 
+nullp.AB c=3wec | 
+nullp.B a=1wec c=3wec | 
+nullp.All a=1wec b=2wec c=3wec | 
+nullp.Q a=1wec b=2wec c=3wec | 
+inherit.A b=2wec | 
+inherit.AB  | 
+inherit.B a=1wec | 
+inherit.All a=1wec b=2wec | 
+inherit.Q a=1wec b=2wec | 
+protoKey.A __proto__=objwec c=3wec | 
+protoKey.AB __proto__=objwec c=3wec | 
+protoKey.B a=1wec __proto__=objwec c=3wec | 
+protoKey.All a=1wec __proto__=objwec c=3wec | 
+protoKey.Q a=1wec __proto__=objwec c=3wec | 
+protoSet.A c=3wec | 
+protoSet.AB c=3wec | 
+protoSet.B a=1wec c=3wec | 
+protoSet.All a=1wec c=3wec | 
+protoSet.Q a=1wec c=3wec | 
+deleted.A c=3wec d=4wec | 
+deleted.AB c=3wec d=4wec | 
+deleted.B a=1wec c=3wec d=4wec | 
+deleted.All a=1wec c=3wec d=4wec | 
+deleted.Q a=1wec c=3wec d=4wec | 
+readded.A b=2wec c=3wec | 
+readded.AB c=3wec | 
+readded.B c=3wec a=9wec | 
+readded.All b=2wec c=3wec a=9wec | 
+readded.Q b=2wec c=3wec a=9wec | 
+b16.A k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec | 
+b16.AB k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec | 
+b16.B k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec a=Awec | 
+b16.All k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec a=Awec | 
+b16.Q k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec a=Awec | 
+b17.A k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec | 
+b17.AB k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec | 
+b17.B k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec a=Awec | 
+b17.All k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec a=Awec | 
+b17.Q k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec a=Awec | 
+b31.A k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec | 
+b31.AB k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec | 
+b31.B k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec a=Awec | 
+b31.All k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec a=Awec | 
+b31.Q k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec a=Awec | 
+b32.A k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec k31=31wec | 
+b32.AB k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec k31=31wec | 
+b32.B k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec k31=31wec a=Awec | 
+b32.All k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec k31=31wec a=Awec | 
+b32.Q k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec k31=31wec a=Awec | 
+b60.A k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec k31=31wec k32=32wec k33=33wec k34=34wec k35=35wec k36=36wec k37=37wec k38=38wec k39=39wec k40=40wec k41=41wec k42=42wec k43=43wec k44=44wec k45=45wec k46=46wec k47=47wec k48=48wec k49=49wec k50=50wec k51=51wec k52=52wec k53=53wec k54=54wec k55=55wec k56=56wec k57=57wec k58=58wec k59=59wec | 
+b60.AB k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec k31=31wec k32=32wec k33=33wec k34=34wec k35=35wec k36=36wec k37=37wec k38=38wec k39=39wec k40=40wec k41=41wec k42=42wec k43=43wec k44=44wec k45=45wec k46=46wec k47=47wec k48=48wec k49=49wec k50=50wec k51=51wec k52=52wec k53=53wec k54=54wec k55=55wec k56=56wec k57=57wec k58=58wec k59=59wec | 
+b60.B k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec k31=31wec k32=32wec k33=33wec k34=34wec k35=35wec k36=36wec k37=37wec k38=38wec k39=39wec k40=40wec k41=41wec k42=42wec k43=43wec k44=44wec k45=45wec k46=46wec k47=47wec k48=48wec k49=49wec k50=50wec k51=51wec k52=52wec k53=53wec k54=54wec k55=55wec k56=56wec k57=57wec k58=58wec k59=59wec a=Awec | 
+b60.All k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec k31=31wec k32=32wec k33=33wec k34=34wec k35=35wec k36=36wec k37=37wec k38=38wec k39=39wec k40=40wec k41=41wec k42=42wec k43=43wec k44=44wec k45=45wec k46=46wec k47=47wec k48=48wec k49=49wec k50=50wec k51=51wec k52=52wec k53=53wec k54=54wec k55=55wec k56=56wec k57=57wec k58=58wec k59=59wec a=Awec | 
+b60.Q k0=0wec k1=1wec k2=2wec k3=3wec k4=4wec k5=5wec k6=6wec k7=7wec k8=8wec k9=9wec k10=10wec k11=11wec k12=12wec k13=13wec k14=14wec k15=15wec k16=16wec k17=17wec k18=18wec k19=19wec k20=20wec k21=21wec k22=22wec k23=23wec k24=24wec k25=25wec k26=26wec k27=27wec k28=28wec k29=29wec k30=30wec k31=31wec k32=32wec k33=33wec k34=34wec k35=35wec k36=36wec k37=37wec k38=38wec k39=39wec k40=40wec k41=41wec k42=42wec k43=43wec k44=44wec k45=45wec k46=46wec k47=47wec k48=48wec k49=49wec k50=50wec k51=51wec k52=52wec k53=53wec k54=54wec k55=55wec k56=56wec k57=57wec k58=58wec k59=59wec a=Awec | 
+array.A 0=xwec 1=ywec | 
+array.AB 0=xwec 1=ywec | 
+array.B 0=xwec 1=ywec | 
+array.All 0=xwec 1=ywec | 
+array.Q 1=ywec | 
+str.A 0=hwec 1=ewec 2=ywec | 
+str.AB 0=hwec 1=ewec 2=ywec | 
+str.B 0=hwec 1=ewec 2=ywec | 
+str.All 0=hwec 1=ewec 2=ywec | 
+str.Q 1=ewec 2=ywec | 
+num.A  | 
+num.AB  | 
+num.B  | 
+num.All  | 
+num.Q  | 
+fn.A b=2wec | 
+fn.AB  | 
+fn.B a=1wec | 
+fn.All a=1wec b=2wec | 
+fn.Q a=1wec b=2wec | 
+proxy.A b=2wec c=3wec | get a,keys,desc b,get b,desc c,get c
+proxy.AB c=3wec | get a,get b,keys,desc c,get c
+proxy.B a=1wec c=3wec | get b,keys,desc a,get a,desc c,get c
+proxy.All a=1wec b=2wec c=3wec | keys,desc a,get a,desc b,get b,desc c,get c
+proxy.Q a=1wec b=2wec c=3wec | get x-y,get 0,keys,desc a,get a,desc b,get b,desc c,get c
+undef.A b=undefinedwec c=nullwec | 
+undef.AB c=nullwec | 
+undef.B a=undefinedwec c=nullwec | 
+undef.All a=undefinedwec b=undefinedwec c=nullwec | 
+undef.Q a=undefinedwec b=undefinedwec c=nullwec | 
+date.A b=2wec | 
+date.AB  | 
+date.B a=1wec | 
+date.All a=1wec b=2wec | 
+date.Q a=1wec b=2wec | 
+map.A  | 
+map.AB  | 
+map.B  | 
+map.All  | 
+map.Q  | 
+args.A 0=pwec 1=qwec | 
+args.AB 0=pwec 1=qwec | 
+args.B 0=pwec 1=qwec | 
+args.All 0=pwec 1=qwec | 
+args.Q 1=qwec | 
+100100000
+9000
+a=1wec c=3wec a=1wec b=2wec c=3wec 0=zerowec b=2wec a=1wec c=3wec a=1wec b=2wec c=3wec [0,1,{"e":5}] ["dflt","cc",{"e":5}]
+A TypeError
+AB TypeError
+B TypeError
+All TypeError
+Q TypeError
+A TypeError
+AB TypeError
+B TypeError
+All TypeError
+Q TypeError
+true 300
+b=2wec c=3wec a=newwec z=1wec b,c,a,z
+p b=2wec c=3wec
+b=2wec c=3wec
+[{"b":2},{"q":3}]

@@ -58,6 +58,22 @@ env_off_switch! {
     fn fn_global_fold_enabled() = "ZIPP_NO_FN_GLOBAL_FOLD"
 }
 
+/// The layouts `{a, ...rest} = o` remembers, and the most keys of one.
+const REST_LAYOUTS: usize = 64;
+const REST_KEYS: usize = 16;
+
+/// What the rest pattern `site` (function, first excluded constant, how many)
+/// leaves of a source of layout `from`: these slots, as an object of layout
+/// `shape`.
+#[derive(Clone, Copy)]
+pub(crate) struct RestLayout {
+    from: u32,
+    site: (u32, u32, u32),
+    shape: u32,
+    n: u8,
+    slots: [u8; REST_KEYS],
+}
+
 impl<'p> Vm<'p> {
     /// `recv[k](args)` (`Instr::CallMethodComputed`) but for the call of a
     /// function of the program: the interpreter's arm, and the compiled
@@ -160,7 +176,89 @@ impl<'p> Vm<'p> {
         let s = self.get(base, src);
         let consts = &self.func(func_id as usize).string_constants;
         let excluded = &consts[exclude_start as usize..exclude_start as usize + exclude_count as usize];
+        if let Some(v) = self.object_rest_direct(s, (func_id, exclude_start, exclude_count), excluded) {
+            return Ok(v);
+        }
         self.object_rest_excluding(s, excluded)
+    }
+
+    /// [`Self::object_rest_value`] of a plain object of data properties, each
+    /// value taken from its slot. What the source's layout leaves of its keys
+    /// is remembered by the site: the next source of that layout is copied
+    /// whole. `None`, with nothing done, for any other source.
+    fn object_rest_direct(&mut self, s: Value, site: (u32, u32, u32), excluded: &[String]) -> Option<Value> {
+        let idx = s.is_heap().then(|| s.heap_index())?;
+        let HeapObj::Object(m) = self.heap.get(idx) else {
+            return None;
+        };
+        if m.is_ctor || !self.ic_obj_ok(idx) || !self.deferred_ns_state.is_empty() {
+            return None;
+        }
+        let from = m.shape();
+        let place = (from.wrapping_mul(0x9E37_79B1) >> 16 ^ site.1 ^ site.0) as usize & (REST_LAYOUTS - 1);
+        if let Some(r) = self.rest_layouts.get(place).filter(|r| r.from == from && r.site == site) {
+            if m.shape_guardable() && !m.has_holes() {
+                if let Some(plan) = self.shape_key_plans.get(r.shape as usize).and_then(Option::as_ref) {
+                    let n = r.n as usize;
+                    let mut vals = [Value::UNDEFINED; REST_KEYS];
+                    for (v, &slot) in vals.iter_mut().zip(&r.slots[..n]) {
+                        *v = m.val_at(slot as usize);
+                    }
+                    // SAFETY: the VM's shape plans outlive the heap's maps.
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    let made = unsafe { self.heap.alloc_finalized_borrowed(plan, &vals[..n], r.shape) };
+                    #[cfg(feature = "safe-sandbox")]
+                    let made = self.heap.alloc_finalized(plan, &vals[..n], r.shape);
+                    return Some(Value::heap(made));
+                }
+            }
+        }
+        let guardable = m.shape_guardable();
+        let mut slots = [0u8; REST_KEYS];
+        let mut n = 0;
+        let mut keep = |i: usize, key: &str, skip: u32| {
+            let kept = skip >> i & 1 == 0 && !excluded.iter().any(|e| e == key);
+            if kept {
+                if let Some(slot) = slots.get_mut(n) {
+                    *slot = i as u8;
+                }
+                n += 1;
+            }
+            kept
+        };
+        let made = match m.direct_spread_snapshot() {
+            crate::heap::DirectSpread::Slow => return None,
+            crate::heap::DirectSpread::Empty => self.heap.alloc(HeapObj::Object(Box::new(ObjMap::new()))),
+            crate::heap::DirectSpread::Planned { all, vals, len, skip } => {
+                let made = self.heap.alloc(HeapObj::Object(Box::new(ObjMap::new())));
+                for (i, key) in all.keys()[..len].iter().enumerate() {
+                    if keep(i, key, skip) {
+                        self.init_data_prop_static_object(made, key, vals[i]);
+                    }
+                }
+                made
+            }
+            crate::heap::DirectSpread::Owned { keys, vals, len, skip } => {
+                let made = self.heap.alloc(HeapObj::Object(Box::new(ObjMap::new())));
+                for (i, key) in keys[..len].iter().enumerate() {
+                    if keep(i, key, skip) {
+                        self.init_data_prop_static_object(made, key, vals[i]);
+                    }
+                }
+                made
+            }
+        };
+        let shape = match self.heap.get(made) {
+            HeapObj::Object(r) if guardable && (1..=REST_KEYS).contains(&n) => r.shape(),
+            _ => return Some(Value::heap(made)),
+        };
+        if crate::vm::helpers_misc::shape_key_plan(self, shape).is_some_and(|plan| plan.len() == n) {
+            if self.rest_layouts.is_empty() {
+                self.rest_layouts = vec![RestLayout { from: crate::shape::DICT, site, shape: 0, n: 0, slots }; REST_LAYOUTS];
+            }
+            self.rest_layouts[place] = RestLayout { from, site, shape, n: n as u8, slots };
+        }
+        Some(Value::heap(made))
     }
 
     /// Static and computed object rest differ only in how the excluded keys
