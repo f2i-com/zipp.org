@@ -312,10 +312,7 @@ pub(super) fn store_key_ok(key: &str) -> bool {
         || key == "caller"
         || key == "arguments"
         || (key.starts_with("@@") && !crate::heap::is_priv_key(key))
-        || key
-            .as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_digit() || *b == b'-' || *b == b'#'))
+        || key.as_bytes().first().is_some_and(|b| b.is_ascii_digit() || *b == b'-'))
 }
 
 /// The stores of a body that is nothing else: arguments or non-heap

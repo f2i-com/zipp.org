@@ -2160,7 +2160,7 @@ impl<'p> Vm<'p> {
             return Walked::No;
         }
         // Private members live in side tables with brand semantics — never IC.
-        if matches!(key.as_bytes().first(), Some(b'#')) {
+        if is_private_key(key) {
             return Walked::No;
         }
         let idx = recv.heap_index();
@@ -8588,7 +8588,7 @@ impl<'p> Vm<'p> {
         is_static: bool,
         key: &str,
     ) -> Option<(IcHops, u32, bool)> {
-        if !self.deferred_ns_state.is_empty() || matches!(key.as_bytes().first(), Some(b'#')) {
+        if !self.deferred_ns_state.is_empty() || is_private_key(key) {
             return None;
         }
         // Anchor: what `super_base` derives FROM — the synthesized prototype

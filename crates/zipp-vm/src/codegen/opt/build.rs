@@ -3428,7 +3428,7 @@ fn is_priv_hash(p: &FuncProto, name: u32) -> bool {
     name <= 0xFF_FFFF
         && p.string_constants
             .get(name as usize)
-            .is_some_and(|k| k.starts_with('#'))
+            .is_some_and(|k| crate::vm::is_private_key(k))
 }
 
 /// Where control goes after `i` at `ip`: its fall-through (if any) and its

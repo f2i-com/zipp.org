@@ -6855,7 +6855,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         name: &str,
     ) -> Result<(u32, u32), Thrown> {
         self.resolve_callable(v)
-            .map_err(|Thrown(msg)| Thrown::join(&[&msg, " (property \"", name, "\")"]))
+            .map_err(|Thrown(msg)| Thrown::join(&[&msg, " (property \"", guest_key_text(name), "\")"]))
     }
 
     /// `resolve_callable`, except a NON-callable born in a createRealm child (a

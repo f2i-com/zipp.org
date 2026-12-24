@@ -141,7 +141,7 @@ impl<'p> Vm<'p> {
     pub(crate) fn field_key_appends(key: &str) -> bool {
         match key.as_bytes().first() {
             Some(&b) => {
-                !(b == b'#' || b == b'@' || b == b'-' || b.is_ascii_digit())
+                !(b == b'@' || b == b'-' || b.is_ascii_digit())
                     && key != "__proto__"
                     && key != "length"
             }

@@ -5016,7 +5016,7 @@ fn keyed_get_by_id(vm: &mut Vm, obj: Value, kidx: u32) -> Option<Value> {
     let k = js.as_str_wf();
     if k.len() > 64
         || k == "__proto__"
-        || !k.as_bytes().first().is_some_and(|b| !(b.is_ascii_digit() || matches!(b, b'-' | b'#' | b'@')))
+        || !k.as_bytes().first().is_some_and(|b| !(b.is_ascii_digit() || matches!(b, b'-' | b'@')))
     {
         return None;
     }
@@ -5806,7 +5806,6 @@ pub(crate) extern "efiapi" fn jit_set_index(
                                     && m.extensible
                                     && (is_symbol
                                         || (!k.is_empty()
-                                            && !k.starts_with('#')
                                             && k != "__proto__"
                                             && !k.as_bytes()[0].is_ascii_digit()
                                             && k.as_bytes()[0] != b'-'))
@@ -13346,10 +13345,8 @@ pub(crate) fn is_plain_set_key(key: &str) -> bool {
     key != "__proto__"
         && key != "caller"
         && key != "arguments"
-        && !key
-            .as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_digit() || *b == b'-' || *b == b'#')
+        && !is_private_key(key)
+        && !key.as_bytes().first().is_some_and(|b| b.is_ascii_digit() || *b == b'-')
 }
 
 /// 2-way bucket base index into `Vm::coll_lookup_memo` (2048 buckets × 2 ways = 4096 slots).
@@ -15478,9 +15475,9 @@ pub(crate) extern "efiapi" fn jit_get_prop_miss(
     // `func` resolves both halves and returns the same `'p` lifetime the key
     // borrow below needs.
     let key = &vm.func(func_id as usize).string_constants[name_idx as usize];
-    // A private ('#') name needs brand checks. Deferred namespace state can
+    // A private name needs brand checks. Deferred namespace state can
     // still be materialising exports. In both cases replay in the interpreter.
-    if matches!(key.as_bytes().first(), Some(b'#')) || !vm.deferred_ns_state.is_empty() {
+    if is_private_key(key) || !vm.deferred_ns_state.is_empty() {
         return crate::codegen::SELF_CALL_DEOPT;
     }
     // `re.lastIndex` on a RegExp: non-configurable own data property whose
@@ -16817,7 +16814,7 @@ pub(crate) extern "efiapi" fn jit_get_prop_leaf(
     let key = &vm.func(func_id as usize).string_constants[name_idx as usize];
     // Same exclusions as the interpreter IC: a private name needs brand checks, and
     // an exotic receiver has live semantics layered over its ObjMap.
-    if matches!(key.as_bytes().first(), Some(b'#')) || !vm.deferred_ns_state.is_empty() {
+    if is_private_key(key) || !vm.deferred_ns_state.is_empty() {
         return crate::codegen::SELF_CALL_DEOPT;
     }
     // Non-configurable / intrinsic `.length` on String, Cons, Array, and
@@ -17275,7 +17272,7 @@ fn jit_class_read_fill(vm: &mut Vm, obj: Value, key: &str, site_idx: u32, func: 
             // (guarded by `class_proto_epoch` + `class_ver` + `Heap::chain_epoch`).
             // Exclude `"constructor"`: an unmaterialized class prototype still owns its
             // own `constructor` back-reference, which `class_instance_live_proto` skips.
-            if !vm.class_inst_has_proto(idx) && !key.starts_with('#') && key != "constructor" {
+            if !vm.class_inst_has_proto(idx) && !is_private_key(key) && key != "constructor" {
                 let mut cur = class;
                 let mut pure_chain = true;
                 loop {
@@ -17737,7 +17734,6 @@ fn add_run_proof(
                 let first = *name.as_bytes().first()?;
                 if first.is_ascii_digit()
                     || first == b'-'
-                    || first == b'#'
                     || name.starts_with("@@")
                     || matches!(&**name, "__proto__" | "caller" | "arguments")
                 {
@@ -18670,10 +18666,8 @@ pub(crate) extern "efiapi" fn jit_set_prop_miss(
     if key == "__proto__"
         || key == "caller"
         || key == "arguments"
-        || key
-            .as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_digit() || *b == b'-' || *b == b'#')
+        || is_private_key(key)
+        || key.as_bytes().first().is_some_and(|b| b.is_ascii_digit() || *b == b'-')
         || !vm.deferred_ns_state.is_empty()
         || !vm.ic_obj_ok(idx)
     {
@@ -22355,19 +22349,18 @@ pub(crate) fn norm_index(i: i32, len: i32) -> i32 {
 /// 2^31 (cheap to reach now that ropes concatenate lazily without flattening)
 /// reports its true magnitude instead of wrapping negative through `as i32`.
 /// Integers up to 2^53 are exact in f64, matching JS.
-/// A class private name is stored internally as the property "#name". Such keys
-/// are NOT reflectable own properties (hidden from getOwnPropertyNames, keys,
-/// for-in, hasOwnProperty, getOwnPropertyDescriptor) even though field/method
-/// access reads them directly.
+/// Whether `k` is the internal key of a class's private name, `"@@#name"`
+/// (`compile::helpers::private_key`). It is spelled as a symbol's key is, so
+/// what lists properties passes it by, and no key a program makes is one: the
+/// property `"#name"` is an ordinary one. What an object keeps a private
+/// element under has a digit there (`heap::is_priv_key`).
 ///
-/// Every method call asks this of its name, so it is the first byte and
-/// nothing else: `starts_with` on a `char` encodes the pattern and compares
-/// slices, and a size-first build makes that two calls. A `match`, not `==`:
-/// that build also leaves `Option`'s `PartialEq` as a call (4% of a property
-/// loop in Lite, with the two loop probes in the dispatch loop).
+/// Every method call asks this of its name, so it is a pattern of bytes:
+/// `starts_with` compares slices, which a size-first build makes a call (4%
+/// of a property loop in Lite, with the two loop probes in the dispatch loop).
 #[inline(always)]
 pub(crate) fn is_private_key(k: &str) -> bool {
-    matches!(k.as_bytes().first(), Some(b'#'))
+    matches!(k.as_bytes(), [b'@', b'@', b'#', c, ..] if !c.is_ascii_digit())
 }
 
 /// The numeric binary operators (see `numeric_binop` / `bigint_op` in

@@ -126,7 +126,7 @@ impl<'p> Vm<'p> {
         // (language/computed-property-names/class/method/constructor.js).
         let mut done: Vec<&str> = Vec::new();
         let define_key = |map: &mut ObjMap, k: &str| {
-            if k.starts_with('#') {
+            if is_private_key(k) {
                 return;
             }
             if let Some((_, v)) = methods.iter().find(|(n, _)| n == k) {

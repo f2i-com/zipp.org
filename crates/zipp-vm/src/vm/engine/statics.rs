@@ -145,7 +145,7 @@ impl<'p> Vm<'p> {
     fn static_member(&self, class: Option<u32>, proto: &crate::bytecode::FuncProto, name: u32) -> Option<(StaticSite, Value)> {
         let class = class?;
         let key = proto.string_constants.get(name as usize)?;
-        if key.starts_with('#') {
+        if crate::vm::is_private_key(key) {
             return None;
         }
         let (bits, vals, slot, n, hops) = self.callable_or_class_ic_read(class, key)?;

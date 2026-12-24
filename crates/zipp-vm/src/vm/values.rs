@@ -804,7 +804,7 @@ impl<'p> Vm<'p> {
         let mut nested_len = 0usize;
         {
             let fp = &self.funcs[idx];
-            if fp.string_constants.iter().any(|s| s.starts_with('#')) {
+            if fp.string_constants.iter().any(|s| is_private_key(s)) {
                 needs = true;
             } else {
                 use crate::bytecode::Instr;
@@ -1763,7 +1763,7 @@ impl<'p> Vm<'p> {
             // one is the same TypeError below.
             if kind & 7 != 0 {
                 if !self.private_receiver_ok(o, b, kind, owner) {
-                    return Err(Thrown::join3("TypeError: Cannot read private member ", &*key, " from an object whose class did not declare it"));
+                    return Err(Thrown::join3("TypeError: Cannot read private member ", guest_key_text(key), " from an object whose class did not declare it"));
                 }
                 let r = if kind & 1 != 0 {
                     let m = self
@@ -1782,7 +1782,7 @@ impl<'p> Vm<'p> {
                     self.call_value(g, o, &[])?
                 } else {
                     // Setter-only accessor: no [[Get]].
-                    return Err(Thrown::join3("TypeError: '", &*key, "' was defined without a getter"));
+                    return Err(Thrown::join3("TypeError: '", guest_key_text(key), "' was defined without a getter"));
                 };
                 return Ok(Some(r));
             }
@@ -1796,7 +1796,7 @@ impl<'p> Vm<'p> {
                     let _ = ip;
                     Ok(Some(v))
                 }
-                None => Err(Thrown::join3("TypeError: Cannot read private member ", &*key, " from an object whose class did not declare it")),
+                None => Err(Thrown::join3("TypeError: Cannot read private member ", guest_key_text(key), " from an object whose class did not declare it")),
             };
         }
         let textual = self.has_property_str(o, key) || self.private_field_scan_has(o, key);
@@ -1805,7 +1805,7 @@ impl<'p> Vm<'p> {
             None => textual,
         };
         if !present {
-            return Err(Thrown::join3("TypeError: Cannot read private member ", &*key, " from an object whose class did not declare it"));
+            return Err(Thrown::join3("TypeError: Cannot read private member ", guest_key_text(key), " from an object whose class did not declare it"));
         }
         Ok(self.private_field_scan(o, key))
     }
@@ -1877,7 +1877,7 @@ impl<'p> Vm<'p> {
                 && o.is_heap()
                 && matches!(self.heap.get(o.heap_index()), HeapObj::Object(_));
             if !initializer && !self.private_receiver_ok(o, b2, kind, owner) {
-                return Err(Thrown::join3("TypeError: Cannot write private member ", &*key, " to an object whose class did not declare it"));
+                return Err(Thrown::join3("TypeError: Cannot write private member ", guest_key_text(key), " to an object whose class did not declare it"));
             }
             if kind & 7 == 0 {
                 // PrivateFieldAdd: the field initializer's first store, the
@@ -1899,9 +1899,9 @@ impl<'p> Vm<'p> {
                     .unwrap_or(Value::UNDEFINED);
                 self.call_value(s, o, &[v])?;
             } else if kind & 2 != 0 {
-                return Err(Thrown::join3("TypeError: '", &*key, "' was defined without a setter"));
+                return Err(Thrown::join3("TypeError: '", guest_key_text(key), "' was defined without a setter"));
             } else {
-                return Err(Thrown::join2("TypeError: Cannot assign to private method ", &*key));
+                return Err(Thrown::join2("TypeError: Cannot assign to private method ", guest_key_text(key)));
             }
             return Ok(true);
         }
@@ -1977,12 +1977,12 @@ impl<'p> Vm<'p> {
             if kind & 7 == 0 {
                 if !self.private_field_set_id(o, b, pid, v, false) {
                     self.priv_unfit.insert((func_id, ip as u32));
-                    return Err(Thrown::join3("TypeError: Cannot write private member ", &*key, " to an object whose class did not declare it"));
+                    return Err(Thrown::join3("TypeError: Cannot write private member ", guest_key_text(key), " to an object whose class did not declare it"));
                 }
                 #[cfg(not(feature = "safe-sandbox"))]
                 self.ic_private_fill(func_id, ip, ctx, b, pid, o);
             } else if !self.private_receiver_ok(o, b, kind, owner) {
-                return Err(Thrown::join3("TypeError: Cannot write private member ", &*key, " to an object whose class did not declare it"));
+                return Err(Thrown::join3("TypeError: Cannot write private member ", guest_key_text(key), " to an object whose class did not declare it"));
             } else if kind & 4 != 0 {
                 let s = self
                     .private_member_from_owner(owner, key, (kind & 8) | 4)
@@ -1990,10 +1990,10 @@ impl<'p> Vm<'p> {
                 self.call_value(s, o, &[v])?;
             } else if kind & 2 != 0 {
                 // Getter-only accessor: no [[Set]].
-                return Err(Thrown::join3("TypeError: '", &*key, "' was defined without a setter"));
+                return Err(Thrown::join3("TypeError: '", guest_key_text(key), "' was defined without a setter"));
             } else {
                 // A private METHOD is not writable.
-                return Err(Thrown::join2("TypeError: Cannot assign to private method ", &*key));
+                return Err(Thrown::join2("TypeError: Cannot assign to private method ", guest_key_text(key)));
             }
             return Ok(());
         }
@@ -2005,7 +2005,7 @@ impl<'p> Vm<'p> {
             None => textual,
         };
         if !present {
-            return Err(Thrown::join3("TypeError: Cannot write private member ", &*key, " to an object whose class did not declare it"));
+            return Err(Thrown::join3("TypeError: Cannot write private member ", guest_key_text(key), " to an object whose class did not declare it"));
         }
         if !self.private_field_scan_set(o, key, v) {
             self.set_prop(o, key, v, true)?;
@@ -2205,7 +2205,7 @@ impl<'p> Vm<'p> {
         if let Some((b, kind, owner)) = resolved {
             // Declaring-class-resolved, KIND-aware (FIX-3).
             if !self.private_receiver_ok(recv, b, kind, owner) {
-                return Err(Thrown::join3("TypeError: Cannot invoke private method ", &*key, " on an object whose class did not declare it"));
+                return Err(Thrown::join3("TypeError: Cannot invoke private method ", guest_key_text(key), " on an object whose class did not declare it"));
             }
             let f = if kind & 1 != 0 {
                 let m = self
@@ -2224,12 +2224,12 @@ impl<'p> Vm<'p> {
                     .unwrap_or(Value::UNDEFINED);
                 self.call_value(g, recv, &[])?
             } else if kind & 4 != 0 {
-                return Err(Thrown::join3("TypeError: '", &*key, "' was defined without a getter"));
+                return Err(Thrown::join3("TypeError: '", guest_key_text(key), "' was defined without a getter"));
             } else {
                 match self.private_field_get(recv, b, key) {
                     Some(v) => v,
                     None => {
-                        return Err(Thrown::join3("TypeError: Cannot invoke private method ", &*key, " on an object whose class did not declare it"));
+                        return Err(Thrown::join3("TypeError: Cannot invoke private method ", guest_key_text(key), " on an object whose class did not declare it"));
                     }
                 }
             };
@@ -2241,7 +2241,7 @@ impl<'p> Vm<'p> {
             None => textual,
         };
         if !present {
-            return Err(Thrown::join3("TypeError: Cannot invoke private method ", &*key, " on an object whose class did not declare it"));
+            return Err(Thrown::join3("TypeError: Cannot invoke private method ", guest_key_text(key), " on an object whose class did not declare it"));
         }
         Ok(self.private_field_scan(recv, key))
     }
@@ -2266,7 +2266,7 @@ impl<'p> Vm<'p> {
             return None;
         };
         let b = js.as_bytes();
-        if !js.is_wellformed() || matches!(b.first(), Some(b'#')) || b.starts_with(b"@@") {
+        if !js.is_wellformed() || b.starts_with(b"@@") {
             return None;
         }
         let key = js.as_str_wf();
@@ -2758,7 +2758,7 @@ impl<'p> Vm<'p> {
                 // the ordinary [[HasProperty]] (`in` / Reflect.has): a "#..."
                 // key skips the tables. (has_property_str keeps them — the
                 // legacy textual private brand checks rely on it.)
-                let next = if k.starts_with('#') {
+                let next = if is_private_key(&k) {
                     self.class_instance_live_proto(idx, cidx)
                 } else {
                     match self.class_member_lookup(idx, cidx, &k) {
@@ -3066,24 +3066,6 @@ impl<'p> Vm<'p> {
             )
         {
             return None;
-        }
-        // A private-name string key ("#m") must NOT leak via plain `in`: the
-        // interpreter's `has_property_dyn` skips `#`-prefixed class members, but
-        // `has_property` (which this helper delegates to) does NOT (its class-chain
-        // walk matches them for legacy brand checks). DEOPT so the interpreter
-        // computes the correct (false) answer. ONLY a heap STRING key can be a
-        // private name, so a numeric key (the hot `i in arr` path) skips this
-        // entirely — checking the key's FIRST BYTE in place (Cow::Borrowed for a
-        // flat string) avoids the per-probe `key_of` allocation that this check
-        // originally introduced into the hot loop.
-        if key.is_heap() {
-            let is_private = self
-                .heap
-                .str_wtf8_cow(key.heap_index())
-                .is_some_and(|b| matches!(b.first(), Some(b'#')));
-            if is_private {
-                return None;
-            }
         }
         // A Proxy anywhere in the chain (or a deferred namespace) dispatches user
         // code / a trigger — let the interpreter run it. The walk mirrors

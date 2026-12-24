@@ -379,7 +379,7 @@ impl<'p> Vm<'p> {
         if self.active_realm.is_some()
             || !self.realm_global_objs.is_empty()
             || !self.deferred_ns_state.is_empty()
-            || key.as_bytes().first() == Some(&b'#')
+            || is_private_key(key)
         {
             return None;
         }
@@ -1105,7 +1105,7 @@ impl<'p> Vm<'p> {
         if self.active_realm.is_some()
             || !self.realm_global_objs.is_empty()
             || !self.deferred_ns_state.is_empty()
-            || key.starts_with('#')
+            || is_private_key(key)
             || canonical_index_str(key).is_some()
         {
             return None;
@@ -1438,7 +1438,7 @@ impl<'p> Vm<'p> {
     #[inline]
     pub(crate) fn class_member_lookup(&self, inst: u32, class: u32, key: &str) -> ClassLookup {
         let b = key.as_bytes();
-        let public = b.first() != Some(&b'#');
+        let public = !is_private_key(key);
         // Check per-instance explicit `[[Prototype]]` first (O(1) flat SlotTable
         // read): avoids hashing/class-load for re-prototyped instances AND lets
         // non-reprototyped instances of a `reproto_instances` class remain 100%
@@ -2169,7 +2169,7 @@ impl<'p> Vm<'p> {
                     "TypeError: Cannot read properties of ",
                     if obj.is_null() { "null" } else { "undefined" },
                     " (reading '",
-                    key,
+                    guest_key_text(key),
                     "')",
                 ]));
             }

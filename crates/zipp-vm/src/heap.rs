@@ -2333,6 +2333,13 @@ impl ExactSizeIterator for Slots<'_> {}
 /// what lists, copies or serializes properties passes it by.
 #[inline]
 pub(crate) fn is_priv_key(key: &str) -> bool {
+    matches!(key.as_bytes(), [b'@', b'@', b'#', c, ..] if c.is_ascii_digit())
+}
+
+/// Whether `key` is that, or a class's own key of a private static member
+/// (`vm::is_private_key`): integrity levels reach neither.
+#[inline]
+fn is_priv_or_name(key: &str) -> bool {
     key.as_bytes().starts_with(b"@@#")
 }
 
@@ -5526,7 +5533,7 @@ impl ObjMap {
                 .attrs
                 .iter()
                 .enumerate()
-                .all(|(i, a)| !a.configurable || is_priv_key(&self.keys[i]))
+                .all(|(i, a)| !a.configurable || is_priv_or_name(&self.keys[i]))
     }
 
     /// `Object.isFrozen`: sealed and every own data property non-writable.
@@ -5536,7 +5543,7 @@ impl ObjMap {
                 .attrs
                 .iter()
                 .enumerate()
-                .all(|(i, a)| (!a.configurable && (a.accessor || !a.writable)) || is_priv_key(&self.keys[i]))
+                .all(|(i, a)| (!a.configurable && (a.accessor || !a.writable)) || is_priv_or_name(&self.keys[i]))
     }
 
     /// `Object.seal`: clear extensibility and make every own property non-configurable.
@@ -5548,7 +5555,7 @@ impl ObjMap {
         self.sealed = true;
         for (i, a) in self.attrs.materialize().iter_mut().enumerate() {
             // (Integrity levels do not reach private elements.)
-            if !is_priv_key(&self.keys[i]) {
+            if !is_priv_or_name(&self.keys[i]) {
                 a.configurable = false;
             }
         }
@@ -5563,7 +5570,7 @@ impl ObjMap {
         self.sealed = true;
         self.frozen = true;
         for (i, a) in self.attrs.materialize().iter_mut().enumerate() {
-            if is_priv_key(&self.keys[i]) {
+            if is_priv_or_name(&self.keys[i]) {
                 continue;
             }
             a.configurable = false;

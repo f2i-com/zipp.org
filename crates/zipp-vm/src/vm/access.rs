@@ -882,7 +882,7 @@ impl<'p> Vm<'p> {
     /// strict-mode assignment throws a TypeError.
     pub(crate) fn reject_write(&self, key: &str, strict: bool) -> Result<bool, Thrown> {
         if strict {
-            return Err(Thrown::join3("TypeError: Cannot assign to read only property '", &*key, "' of object"));
+            return Err(Thrown::join3("TypeError: Cannot assign to read only property '", guest_key_text(key), "' of object"));
         }
         Ok(false)
     }
@@ -1103,9 +1103,9 @@ impl<'p> Vm<'p> {
             return false;
         }
         let b0 = key.as_bytes()[0];
-        // Private (`#x`), well-known-symbol (`@@x`), `__proto__`, and anything
+        // Private and well-known-symbol keys (`@@…`), `__proto__`, and anything
         // index-like (length bookkeeping) go the slow way.
-        if b0 == b'#' || b0 == b'@' || key == "__proto__" || key == "length" {
+        if b0 == b'@' || key == "__proto__" || key == "length" {
             return false;
         }
         if b0.is_ascii_digit() || b0 == b'-' {
@@ -1416,7 +1416,6 @@ impl<'p> Vm<'p> {
             || self.active_realm.is_some()
             || !self.obj_realm.is_empty()
             || key.starts_with("@@")
-            || key.starts_with('#')
             || matches!(
                 key,
                 "__proto__" | "prototype" | "name" | "length" | "caller" | "arguments"
@@ -1630,7 +1629,8 @@ impl<'p> Vm<'p> {
             None if array => self.arr_proto,
             _ => return false,
         };
-        if key.as_bytes().first().is_none_or(|b| b.is_ascii_digit() || matches!(b, b'-' | b'#'))
+        if key.as_bytes().first().is_none_or(|b| b.is_ascii_digit() || matches!(b, b'-'))
+            || is_private_key(key)
             || matches!(
                 key,
                 "length" | "raw" | "__proto__" | "index" | "input" | "groups" | "indices"
@@ -1713,7 +1713,6 @@ impl<'p> Vm<'p> {
             _ => return FnPropFastRead::Slow,
         };
         if key.starts_with("@@")
-            || key.starts_with('#')
             || matches!(
                 key,
                 "__proto__" | "prototype" | "name" | "length" | "caller" | "arguments"
@@ -2304,7 +2303,7 @@ impl<'p> Vm<'p> {
                 // map.get(key) is Some and this branch is skipped, leaving it
                 // writable).
                 if self.lookup_instance_method_or_getter(Some(class), key) {
-                    return Err(Thrown::join3("TypeError: Cannot write to private member '", &*key, "': it is a method or a getter-only accessor"));
+                    return Err(Thrown::join3("TypeError: Cannot write to private member '", guest_key_text(key), "': it is a method or a getter-only accessor"));
                 }
             } else {
                 let walk_from = match self.class_member_lookup(idx, class, key) {

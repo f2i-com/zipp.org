@@ -111,8 +111,6 @@ pub(crate) fn class_key_name(key: &PropKey) -> R<String> {
         PropKey::Ident(id) => Ok(id.to_string()),
         PropKey::Str(s) => Ok(string_literal_key(s)),
         PropKey::Num(n) => Ok(fmt_key_num(*n)),
-        // A private member `#x`: keyed by "#x" (a reserved property name; the
-        // engine does not enforce true hard privacy, but `this.#x` works).
         PropKey::Private(id) => Ok(private_key(id)),
         // COMPUTED keys. Only side-effect-free literals may be folded here.
         // In particular, `[Symbol.iterator]` is a property access, not a literal:
@@ -136,15 +134,17 @@ pub(crate) fn class_key_name(key: &PropKey) -> R<String> {
     // about that from this side; the computed spelling `[1n]` still works.
 }
 
-/// The property key for a private member `#name` — keyed by "#name" (the leading
-/// `#` makes it un-spellable as a normal property, our soft-privacy stand-in).
-pub(crate) fn private_key(name: &str) -> String {
-    if name.starts_with('#') {
-        name.to_string()
-    } else {
-        format!("#{name}")
-    }
+/// The internal key of a class member that is not computed: a private name's
+/// (`private_key`), or the property key of its text.
+pub(crate) fn class_member_key(key: &PropKey) -> R<String> {
+    let name = class_key_name(key)?;
+    Ok(match key {
+        PropKey::Private(_) => name,
+        _ => crate::vm::helpers_numeric::escape_guest_key(name),
+    })
 }
+
+pub(crate) use crate::vm::helpers_numeric::private_key;
 
 /// Collect the names introduced by top-level `var` declarations, recursing
 /// through nested statements (blocks, loops, `if`, `try`, `switch`, labels,
@@ -722,13 +722,10 @@ pub(crate) fn well_known_symbol_key(name: &str) -> Option<&'static str> {
 /// (staging/sm/Function/function-name-method.js). Only keys this compiler
 /// itself minted are rewritten — a literal `"@@foo"` string key keeps its text.
 pub(crate) fn fn_name_for_key(key: &str) -> String {
-    // An escaped guest "@@…" string key (`escape_guest_key`) names its text.
-    if key.starts_with("@@@") {
-        return crate::vm::helpers_numeric::guest_key_text(key).to_string();
-    }
     match key.strip_prefix("@@") {
         Some(rest) if well_known_symbol_key(rest) == Some(key) => format!("[Symbol.{rest}]"),
-        _ => key.to_string(),
+        // (An escaped "@@…" string key names its text, a private one "#name".)
+        _ => crate::vm::helpers_numeric::guest_key_text(key).to_string(),
     }
 }
 

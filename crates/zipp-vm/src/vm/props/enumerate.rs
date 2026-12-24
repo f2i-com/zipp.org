@@ -824,7 +824,7 @@ impl<'p> Vm<'p> {
             if let HeapObj::Class(c) = self.heap.get(obj.heap_index()) {
                 for i in spec_key_order_map(&c.statics) {
                     let k = c.statics.key_at(i);
-                    if c.statics.attr_at(i).enumerable && !is_hidden_key(k) && !k.starts_with('#') {
+                    if c.statics.attr_at(i).enumerable && !is_hidden_key(k) {
                         pairs.push((k.to_owned(), c.statics.val_at(i)));
                     }
                 }

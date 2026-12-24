@@ -903,7 +903,7 @@ impl<'a> FnCompiler<'a> {
             // One node for all three member forms; `prop` says which.
             E::Member(m) => self.member(m, dst),
             // `#field in obj` — private brand check (private fields are stored as
-            // the reserved "#field" property, so this is a HasProp on that key).
+            // the reserved key `private_key` gives, so this is a HasProp on that).
             E::PrivateIn { name, object } => {
                 self.check_private_declared(name)?;
                 let kr = self.temp();

@@ -214,7 +214,7 @@ impl<'p> Vm<'p> {
             };
         }
         // ── private ──
-        let name = self.key_of(key);
+        let name = private_key(&self.key_of(key));
         let brand = match self.heap.get(class.heap_index()) {
             HeapObj::Class(c) => c.private_brand,
             _ => 0,
@@ -222,7 +222,7 @@ impl<'p> Vm<'p> {
         // The BACKING SLOT of a private auto-accessor is a distinct private name
         // from the accessor's own `#x`; state[3] carries it.
         let storage = if state[3].is_heap() {
-            Some(self.key_of(state[3]))
+            Some(private_key(&self.key_of(state[3])))
         } else {
             None
         };
@@ -246,7 +246,7 @@ impl<'p> Vm<'p> {
             }
             native::DEC_ACCESS_GET => match kind {
                 DK_FIELD => self.private_field_get(target, brand, &name).ok_or_else(|| {
-                    Thrown::join3("TypeError: cannot read private member ", &*name, " from an object whose class did not declare it")
+                    Thrown::join3("TypeError: cannot read private member ", guest_key_text(&name), " from an object whose class did not declare it")
                 }),
                 // A private auto-accessor or getter reads through the GETTER on
                 // the class, which a decorator may have replaced.
@@ -254,19 +254,19 @@ impl<'p> Vm<'p> {
                     let g = self.class_member_value(class, &name, kind, is_static, true);
                     match g {
                         Some(g) => self.call_value(g, target, &[]),
-                        None => Err(Thrown::join3("TypeError: private member ", &*name, " has no getter")),
+                        None => Err(Thrown::join3("TypeError: private member ", guest_key_text(&name), " has no getter")),
                     }
                 }
                 _ => self
                     .class_member_value(class, &name, kind, is_static, true)
-                    .ok_or_else(|| Thrown::join2("TypeError: no private member ", &*name)),
+                    .ok_or_else(|| Thrown::join2("TypeError: no private member ", guest_key_text(&name))),
             },
             _ => match kind {
                 DK_FIELD => {
                     if self.private_field_set(target, brand, &name, value, false) {
                         Ok(Value::UNDEFINED)
                     } else {
-                        Err(Thrown::join3("TypeError: cannot write private member ", &*name, " on an object whose class did not declare it"))
+                        Err(Thrown::join3("TypeError: cannot write private member ", guest_key_text(&name), " on an object whose class did not declare it"))
                     }
                 }
                 DK_ACCESSOR | DK_SETTER => {
@@ -276,10 +276,10 @@ impl<'p> Vm<'p> {
                             self.call_value(s, target, &[value])?;
                             Ok(Value::UNDEFINED)
                         }
-                        None => Err(Thrown::join3("TypeError: private member ", &*name, " has no setter")),
+                        None => Err(Thrown::join3("TypeError: private member ", guest_key_text(&name), " has no setter")),
                     }
                 }
-                _ => Err(Thrown::join3("TypeError: private method ", &*name, " is not writable")),
+                _ => Err(Thrown::join3("TypeError: private method ", guest_key_text(&name), " is not writable")),
             },
         }
     }
@@ -533,7 +533,7 @@ impl<'p> Vm<'p> {
         let storage = if e.storage.is_empty() {
             Value::UNDEFINED
         } else {
-            self.alloc_str(e.storage.clone())
+            self.alloc_str(guest_key_text(&e.storage).to_string())
         };
         let st = vec![class, key, Value::num(flags as f64), storage];
         let attr = data_attr();
@@ -679,9 +679,9 @@ impl<'p> Vm<'p> {
             // required to be the Symbol itself, not that internal spelling.
             sym
         } else {
-            self.alloc_str(e.name.clone())
+            self.alloc_str(guest_key_text(&e.name).to_string())
         };
-        let key_str = self.key_of(key);
+        let key_str = if e.is_private { e.name.clone() } else { self.key_of(key) };
         // GC is suspended for the whole element: `value`, `key` and `class` are
         // Rust locals across calls into user decorators, and only `class` is
         // otherwise rooted. Bounded work — one class element's decorator list.

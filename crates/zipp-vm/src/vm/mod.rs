@@ -4660,7 +4660,7 @@ pub struct Vm<'p> {
     /// finds through `method_brand` and `brand_owner`, in one load. Pruned
     /// when either the callable or the class dies.
     pub(crate) ctor_owner: crate::slot_table::SlotTable<u32>,
-    /// Private NAMES (with the "#" prefix) declared by the class owning each brand.
+    /// Private names (as `helpers_numeric::private_key` spells them) declared by the class owning each brand.
     /// Lets a private access resolve "#x" to the innermost brand in the lexical
     /// chain whose class actually declares it (precise + shadow-aware) instead of
     /// accepting ANY chain brand. A name absent here falls back to the lenient

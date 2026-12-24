@@ -255,7 +255,7 @@ fn finish_program(c: &mut Compiler) -> Program {
 /// installs the resulting functions into its runtime function table and remaps
 /// the program's independently-numbered global slots onto the live globals.
 impl Compiler {
-    /// Whether `#name` (full key, '#'-prefixed) is declared by an enclosing
+    /// Whether `key` (a `private_key`) is declared by an enclosing
     /// class body or visible to this direct eval.
     pub(crate) fn private_name_declared(&self, key: &str) -> bool {
         self.private_names_stack

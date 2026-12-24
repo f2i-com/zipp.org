@@ -687,7 +687,6 @@ impl<'p> Vm<'p> {
     pub(crate) fn array_string_prop_get(&self, oidx: u32, key: &str) -> Option<Value> {
         if key.is_empty()
             || key == "__proto__"
-            || key.starts_with('#')
             || key.starts_with("@@")
             || !self.deferred_ns_state.is_empty()
             || (!self.arguments_objs.is_empty() && self.arguments_objs.contains_key(&oidx))
@@ -765,7 +764,6 @@ impl<'p> Vm<'p> {
         let (should_freeze, can_immutable) = match self.heap.get(kidx) {
             HeapObj::Str(js)
                 if !js.as_bytes().starts_with(b"@@")
-                    && !matches!(js.as_bytes().first(), Some(b'#'))
                     && !is_accessor =>
             {
                 let already = self.heap.is_atom(kidx) || js.frozen();
@@ -1098,7 +1096,7 @@ impl<'p> Vm<'p> {
                 continue;
             };
             let kb = js.as_bytes();
-            if !js.is_wellformed() || kb.starts_with(b"@@") || matches!(kb.first(), Some(b'#')) {
+            if !js.is_wellformed() || kb.starts_with(b"@@") {
                 continue;
             }
             targets.push((ip, kbits, js.as_str_wf()));
@@ -1253,7 +1251,7 @@ impl<'p> Vm<'p> {
                     || kb == b"__proto__"
                     || !kb
                         .first()
-                        .is_some_and(|b| !(b.is_ascii_digit() || *b == b'-' || *b == b'#'))
+                        .is_some_and(|b| !(b.is_ascii_digit() || *b == b'-'))
                 {
                     return;
                 }
@@ -1340,7 +1338,6 @@ impl<'p> Vm<'p> {
                     let kb = js.as_bytes();
                     if !js.is_wellformed()
                         || kb.starts_with(b"@@")
-                        || matches!(kb.first(), Some(b'#'))
                     {
                         return;
                     }
@@ -1420,7 +1417,6 @@ impl<'p> Vm<'p> {
                     let kb = js.as_bytes();
                     if !js.is_wellformed()
                         || kb.starts_with(b"@@")
-                        || matches!(kb.first(), Some(b'#'))
                     {
                         return;
                     }
@@ -1464,7 +1460,7 @@ impl<'p> Vm<'p> {
     /// guard for guard (a class instance, a constructor's map, an exotic or
     /// live-slot link and an accessor all decline; an explicit null prototype
     /// and the end of the default chain are a miss). What only a computed key
-    /// can spell is declined before it: `__proto__`, a `#` name, the empty
+    /// can spell is declined before it: `__proto__`, the empty
     /// string, and anything that begins like an index (a digit or `-`).
     /// Compiled code takes the same answer (`jit_get_index`).
     pub(crate) fn plain_string_key_miss(
@@ -1474,7 +1470,7 @@ impl<'p> Vm<'p> {
             || !key
                 .as_bytes()
                 .first()
-                .is_some_and(|b| !(b.is_ascii_digit() || *b == b'-' || *b == b'#'))
+                .is_some_and(|b| !(b.is_ascii_digit() || *b == b'-'))
             || !self.deferred_ns_state.is_empty()
             || !self.ic_obj_ok(idx)
             || map.is_ctor

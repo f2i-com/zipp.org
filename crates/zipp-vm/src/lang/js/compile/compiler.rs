@@ -1703,7 +1703,7 @@ impl Compiler {
                 // the plain store (private semantics bypass proxies entirely).
                 Some(fname) => {
                     let name_idx = fc.string_name(fname);
-                    if fname.starts_with('#') {
+                    if crate::vm::is_private_key(fname) {
                         fc.emit(Instr::SetProp {
                             obj: 0,
                             name: name_idx,

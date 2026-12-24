@@ -1523,7 +1523,7 @@ fn tierc_private_name(proto: &FuncProto, name: u32) -> bool {
         && proto
             .string_constants
             .get(name as usize)
-            .is_some_and(|s| s.starts_with('#'))
+            .is_some_and(|s| crate::vm::is_private_key(s))
 }
 
 fn tierc_operands_in_bounds(instr: &Instr, reg_count: u16, code_len: usize) -> bool {
@@ -1818,7 +1818,7 @@ pub(crate) fn activation_free(proto: &FuncProto) -> bool {
     if proto.is_generator
         || proto.is_async
         || proto.arguments_reg.is_some()
-        || proto.string_constants.iter().any(|s| s.starts_with('#'))
+        || proto.string_constants.iter().any(|s| crate::vm::is_private_key(s))
     {
         return false;
     }

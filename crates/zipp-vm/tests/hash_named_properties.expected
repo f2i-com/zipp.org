@@ -1,0 +1,51 @@
+static public then private call: [1,2,3]
+static public read: ["pub","p2","p3"]
+static names: ["length","name","prototype","t","w","has","#m","#f","#g"]
+static keys: ["#m","#f","#g"]
+ownKeys: ["length","name","prototype","t","w","has","#m","#f","#g"]
+hasOwn: [true,true,false]
+write: 9
+delete: [true,null,[1,9,3]]
+untouched read: ["undefined",false,false,1]
+inst: [[1,2,3],"a","b","c",["#m","#f","#g"],"{\"#m\":\"a\",\"#f\":\"b\",\"#g\":\"c\"}",{"#m":"a","#f":"b","#g":"c"}]
+proto: ["z",[1,2,3],["#m"]]
+plain: [["#fff","#x","#y"],[["#fff","w"],["#x",1],["#y",2]],["#fff","#x","#y"],"{\"#fff\":\"w\",\"#x\":1,\"#y\":2}",{"#fff":"w","#x":1,"#y":2},true,true,{"#fff":"w","#x":1,"#y":2},["#fff","#x","#y"]]
+fn: [["#a"],1,true]
+arr: [["0","#a"],1,true]
+class pub literal: [["#p","#q"],4,5,3,["#r"],["constructor","#s"],["length","name","prototype","#t","#r"]]
+inherit static: [7,true]
+proxy: [["#a"],1,true]
+json parse: [{"#a":1,"b":2},["#a","b"]]
+defineProperty: [{"#a":1},{"value":1,"writable":false,"enumerable":true,"configurable":false}]
+map groupBy: {"#a":["#a"],"b":["b"]}
+destruct: [1,{"#b":2}]
+hot both: priv59pub59
+hot get: 1031
+hot vs: gqgp
+hot ss: [1,2]
+hot ws: 59
+hot has: [[true,true,true,true],[false,true,false,true],[false,false,false,true]]
+bump: [2,9,2,20]
+own: [["#a","#b","#c","w"],["constructor","get","bump","#m","both","#v","vs","#w","ws"],["length","name","prototype","has","#s","ss"]]
+loop own: {"#x":44850}
+loop computed: {"#p":14850,"#q":14950,"r":15050}
+loop inherit: [600,true,false]
+loop method: 200
+loop array: [300,2,["0","1","#n"]]
+loop miss: 200
+ctor: [19900,{"#i":4,"j":1}]
+function ctor: [19900,["#i"]]
+delete own: [true,false,[2,null,2,20]]
+frozen: [10,1031,true]
+frozen class: [[2,2,1],"TypeError",true]
+sub: [[9,10,7,"pub1"],1008,["#a","#b","#c"]]
+forin: ["#a","#b","#c"]
+descriptors: [["#a","#b","#c"],"get #v","#s",0,0,["length","name","prototype","has","#s","ss"]]
+names: ["#f","#g","#h","#m"]
+proxy traps: [["#a","#m","has #a"],"TypeError"]
+reflect: [true,10,"gp",true,true,false,true]
+at names: [{"@@#a":1,"@@#3:0":2,"@@iterator":3},[5,6,8,7],["@@#a"],["@@#s"],null,true]
+eval: [1,2,true,true]
+undeclared: SyntaxError
+json reviver: {"#a":{"#b":2}}
+messages: [true,false,true,false,true,false]

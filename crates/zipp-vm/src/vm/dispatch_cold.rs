@@ -850,8 +850,7 @@ impl<'p> Vm<'p> {
                 // brand, so a private access can resolve "#x" to the SPECIFIC
                 // declaring class in the lexical chain (precise, shadow-aware)
                 // instead of accepting any brand in the chain. Instance field
-                // names come from cd.instance_field_names; methods/accessors
-                // carry the "#" prefix already.
+                // names come from cd.instance_field_names.
                 // KIND bits per declared private name: 1 = method,
                 // 2 = getter, 4 = setter (same-name get/set pairs merge),
                 // 0 = field — drives kind-aware private access.
@@ -868,7 +867,7 @@ impl<'p> Vm<'p> {
                     n: &'a str,
                     k: u8,
                 ) -> Result<(), Thrown> {
-                    if !n.starts_with('#') {
+                    if !is_private_key(n) {
                         return Ok(());
                     }
                     if let Some(&index) = declared_index.get(n) {
@@ -5461,7 +5460,7 @@ impl<'p> Vm<'p> {
         key: &'p str,
         code: &[Instr],
     ) -> Result<ColdFlow, Thrown> {
-        if matches!(key.as_bytes().first(), Some(b'#'))
+        if is_private_key(key)
             && self.private_set_slow(func_id, ip, name, o, key, v)?
         {
             return Ok(ColdFlow::Next(ip + 1));
@@ -6155,7 +6154,7 @@ impl<'p> Vm<'p> {
             let kd = self.display(k);
             return Err(Thrown::join3(
                 "TypeError: Cannot use 'in' operator to search for '",
-                &kd,
+                if brand { guest_key_text(&kd) } else { &kd },
                 "' in a non-object",
             ));
         }
@@ -6171,7 +6170,8 @@ impl<'p> Vm<'p> {
             let resolved = match self.private_memo_hit(ctx, site) {
                 Some(hit) => Some(hit),
                 None => {
-                    let key = self.key_of(k);
+                    // (The compiler's own string, which spells the key.)
+                    let key = self.display(k);
                     self.resolve_private_site(ctx, site, &key)
                 }
             };
@@ -6185,7 +6185,7 @@ impl<'p> Vm<'p> {
                 self.ic_private_in_fill(func_id, ip, b2, pid, o, has);
                 Ok(has)
             } else {
-                let key = self.key_of(k);
+                let key = self.display(k);
                 let textual = self.has_property_str(o, &key)
                     || self.private_field_scan_has(o, &key);
                 Ok(match self.private_brand_ok(o, &key) {

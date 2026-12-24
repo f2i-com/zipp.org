@@ -2521,7 +2521,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         let resolved = match self.private_memo_hit(ctx, site) {
             Some(hit) => Some(hit),
             None => {
-                let key = self.key_of(k);
+                let key = self.display(k);
                 self.resolve_private_site(ctx, site, &key)
             }
         };
@@ -4832,7 +4832,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         if !self.is_callable(prop) {
             return self.jit_thrown_to_sentinel(match self.resolve_callable_named(prop, key) {
                 Err(t) => t,
-                Ok(_) => Thrown::join3("TypeError: ", &*key, " is not a function"),
+                Ok(_) => Thrown::join3("TypeError: ", crate::vm::helpers_numeric::guest_key_text(key), " is not a function"),
             });
         }
         let called = self.with_argv(base, arg_base, argc, |vm, argv| {

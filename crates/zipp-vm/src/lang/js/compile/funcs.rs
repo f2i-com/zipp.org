@@ -818,7 +818,7 @@ impl<'a> FnCompiler<'a> {
                     // own non-writable `name`/`length` (a TypeError in modules),
                     // ran an inherited static setter, and lost to an own static
                     // getter. A private `#field` keeps the private store.
-                    if fname.starts_with('#') {
+                    if crate::vm::is_private_key(fname) {
                         self.emit(Instr::SetProp {
                             obj: cls,
                             name: name_idx,
@@ -1203,9 +1203,7 @@ impl<'a> FnCompiler<'a> {
                 if $decs.is_empty() {
                     None
                 } else {
-                    let (nm, computed) = match class_key_name($key)
-                        .map(crate::vm::helpers_numeric::escape_guest_key)
-                    {
+                    let (nm, computed) = match class_member_key($key) {
                         Ok(n) if computed_key($key).is_none() => (n, false),
                         _ => (String::new(), true),
                     };
@@ -1215,7 +1213,7 @@ impl<'a> FnCompiler<'a> {
                     plan.elements.push(crate::bytecode::DecElemDef {
                         kind: $kind,
                         is_static: $is_static,
-                        is_private: nm.starts_with('#') || matches!($key, ast::PropKey::Private(_)),
+                        is_private: matches!($key, ast::PropKey::Private(_)),
                         name: nm,
                         computed,
                         sym_key: false,
@@ -1235,11 +1233,9 @@ impl<'a> FnCompiler<'a> {
             ($de:expr, $key:expr, $went:expr) => {
                 if let Some(ix) = $de {
                     if !$went {
-                        let nm = class_key_name($key)
-                            .map(crate::vm::helpers_numeric::escape_guest_key)
-                            .unwrap_or_default();
+                        let nm = class_member_key($key).unwrap_or_default();
                         let e = &mut plan.elements[ix as usize];
-                        e.is_private = nm.starts_with('#');
+                        e.is_private = crate::vm::is_private_key(&nm);
                         // Only `[Symbol.x]` — a computed MEMBER expression —
                         // folds to a Symbol. A `"@@x"` string key, computed or
                         // not, is a string key that merely spells the engine's
@@ -1284,18 +1280,18 @@ impl<'a> FnCompiler<'a> {
                     };
                     let de = dec_elem!(dkind, m.is_static, &m.key, m.decorators, String::new());
                     let computed_before = computed.len();
-                    match class_key_name(&m.key).map(crate::vm::helpers_numeric::escape_guest_key) {
+                    match class_member_key(&m.key) {
                         Ok(name) => {
                             // A public INSTANCE member takes (or keeps) its
                             // source position on the prototype; a later
                             // same-key element redefines it in place.
                             if !m.is_static
-                                && !name.starts_with('#')
+                                && !crate::vm::is_private_key(&name)
                                 && !proto_order.iter().any(|n| *n == name)
                             {
                                 proto_order.push(name.clone());
                             }
-                            if m.is_static && !name.starts_with('#') {
+                            if m.is_static && !crate::vm::is_private_key(&name) {
                                 static_keys_mixed |= !matches!(m.kind, ast::MethodKind::Method);
                                 if !static_key_order.iter().any(|n| *n == name) {
                                     static_key_order.push(name.clone());
@@ -1419,15 +1415,15 @@ impl<'a> FnCompiler<'a> {
                         dec_named.push(de);
                         instance_order.push((0, fields.len() - 1));
                     }
-                    match class_key_name(&p.key).map(crate::vm::helpers_numeric::escape_guest_key) {
+                    match class_member_key(&p.key) {
                         Ok(name) => {
                             if !p.is_static
-                                && !name.starts_with('#')
+                                && !crate::vm::is_private_key(&name)
                                 && !proto_order.iter().any(|n| *n == name)
                             {
                                 proto_order.push(name.clone());
                             }
-                            if p.is_static && !name.starts_with('#') {
+                            if p.is_static && !crate::vm::is_private_key(&name) {
                                 static_keys_mixed = true;
                                 if !static_key_order.iter().any(|n| *n == name) {
                                     static_key_order.push(name.clone());
@@ -1495,25 +1491,7 @@ impl<'a> FnCompiler<'a> {
                         String::new()
                     );
                     let cf_before = computed_fields_ordered.len();
-                    match class_key_name(&p.key).map(crate::vm::helpers_numeric::escape_guest_key) {
-                        // A COMPUTED key whose literal folds to a "#..." STRING
-                        // is a PUBLIC property that merely looks private — route it
-                        // through the computed path (define_field → an ordinary,
-                        // visible own prop) so it never collides with the class's
-                        // real same-named private element.
-                        Ok(name) if computed_key(&p.key).is_some() && name.starts_with('#') => {
-                            let key = computed_key(&p.key)
-                                .ok_or("unsupported computed class field key")?;
-                            computed_fields_ordered.push((key, p.value.as_ref(), p.is_static));
-                            dec_computed.push(de);
-                            if p.is_static {
-                                static_order.push((1, computed_fields_ordered.len() - 1));
-                            } else {
-                                instance_computed_inits.push(p.value.as_ref());
-                                dec_instance_computed.push(de);
-                                instance_order.push((1, instance_computed_inits.len() - 1));
-                            }
-                        }
+                    match class_member_key(&p.key) {
                         // A COMPUTED static key whose literal folds to "prototype" is
                         // a runtime TypeError (not the named-`static prototype`
                         // early SyntaxError) — route it through the computed path so
@@ -1595,7 +1573,7 @@ impl<'a> FnCompiler<'a> {
             .map(|(n, _)| n)
             .chain(static_fields.iter().map(|(n, _)| n))
         {
-            if n.starts_with('#') {
+            if crate::vm::is_private_key(n) {
                 declared_privates.push(n.clone());
             }
         }
@@ -1608,7 +1586,7 @@ impl<'a> FnCompiler<'a> {
             .chain(static_getters.iter().map(|(n, _)| n))
             .chain(static_setters.iter().map(|(n, _)| n))
         {
-            if n.starts_with('#') {
+            if crate::vm::is_private_key(n) {
                 declared_privates.push(n.clone());
             }
         }
@@ -2021,8 +1999,8 @@ impl<'a> FnCompiler<'a> {
             self.cx.functions.push(proto);
             static_block_fns.push(fid);
         }
-        // Field names declared in this class body (instance + static), with the
-        // "#" prefix preserved for private fields — fed to `MakeClass` so the
+        // Field names declared in this class body (instance + static), private
+        // ones as `private_key` spells them — fed to `MakeClass` so the
         // brand knows which private names it declares.
         let mut instance_field_names: Vec<String> = Vec::new();
         for (n, _) in &fields {
@@ -2578,7 +2556,8 @@ impl<'a> FnCompiler<'a> {
             Ok(())
         } else {
             Err(format!(
-                "SyntaxError: Private field '{key}' must be declared in an enclosing class"
+                "SyntaxError: Private field '{}' must be declared in an enclosing class",
+                crate::vm::helpers_numeric::guest_key_text(&key)
             ))
         }
     }

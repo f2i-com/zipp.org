@@ -899,7 +899,7 @@ impl<'p> Vm<'p> {
                                 proto
                                     .string_constants
                                     .get(name as usize)
-                                    .filter(|k| !k.starts_with('#') && k.as_str() != "length")
+                                    .filter(|k| !crate::vm::is_private_key(k) && k.as_str() != "length")
                                     .and_then(|key| match self.own_slot_probe(mir.shape, key) {
                                         crate::vm::ic::OwnSlotProbe::Data(slot, _) => {
                                             Some((mir.shape, slot))
@@ -1791,7 +1791,7 @@ impl<'p> Vm<'p> {
                     Instr::GetProp { name, .. } | Instr::SetProp { name, .. } => func
                         .string_constants
                         .get(name as usize)
-                        .is_some_and(|k| k.as_bytes().first() == Some(&b'#')),
+                        .is_some_and(|k| crate::vm::is_private_key(k)),
                     Instr::SetPrivate { .. } | Instr::HasProp { brand: true, .. } => true,
                     _ => false,
                 };
@@ -5350,7 +5350,7 @@ impl<'p> Vm<'p> {
                         let Some(key) = caller
                             .string_constants
                             .get(name as usize)
-                            .filter(|k| !k.starts_with('#'))
+                            .filter(|k| !crate::vm::is_private_key(k))
                         else {
                             continue;
                         };
@@ -6168,7 +6168,7 @@ impl<'p> Vm<'p> {
                     let ok = lp
                         .string_constants
                         .get(name as usize)
-                        .is_some_and(|k| !k.starts_with('#') && k.as_str() != "length");
+                        .is_some_and(|k| !crate::vm::is_private_key(k) && k.as_str() != "length");
                     if ok {
                         let kid = self.prop_key_id(fid, name);
                         if kid != 0 {

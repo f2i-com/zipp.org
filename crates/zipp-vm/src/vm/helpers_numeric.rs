@@ -174,14 +174,26 @@ pub(crate) fn escape_guest_key(s: String) -> String {
     }
 }
 
+/// The internal key of the private name `#name` (`name` with or without the
+/// `#`): `"@@#name"`, which no string a program makes is a key by
+/// ([`escape_guest_key`]) and no symbol has. The public property `o["#name"]`
+/// is another one. [`guest_key_text`] gives `#name` back.
+pub(crate) fn private_key(name: &str) -> String {
+    let name = name.strip_prefix('#').unwrap_or(name);
+    let mut k = String::with_capacity(name.len() + 3);
+    k.push_str("@@#");
+    k.push_str(name);
+    k
+}
+
 /// The guest-visible text of a (non-symbol) internal property key: the
-/// inverse of [`escape_guest_key`].
+/// inverse of [`escape_guest_key`], and `#name` of a private one.
 #[inline]
 pub(crate) fn guest_key_text(k: &str) -> &str {
-    if k.as_bytes().starts_with(b"@@@") {
-        &k[1..]
-    } else {
-        k
+    match k.as_bytes() {
+        [b'@', b'@', b'@', ..] => &k[1..],
+        [b'@', b'@', b'#', ..] => &k[2..],
+        _ => k,
     }
 }
 
