@@ -2453,7 +2453,19 @@ impl Em<'_> {
     fn method_intr(&mut self, m: MethodIntr, obj: u16, arg_base: u16, dst: u16, ip: u32) -> Option<DynamicLabel> {
         let heap = self.f.heap?;
         let done = self.ops.new_dynamic_label();
-        let decline = self.ops.new_dynamic_label();
+        let declined = self.ops.new_dynamic_label();
+        // Names that Strings and Arrays share have a String helper of their
+        // own: an array, which that one declines, goes to the Array half of
+        // `jit_str_method` before the general route.
+        let array_half = match m {
+            MethodIntr::IndexOf => Some(("indexOf", 1)),
+            MethodIntr::Substring(mode) if mode & 1 != 0 => Some(("slice", if mode & 2 != 0 { 1 } else { 2 })),
+            MethodIntr::StrUnit(h) if Some(h as usize) == crate::vm::str_unit_helper("at") => Some(("at", 1)),
+            _ => None,
+        }
+        .and_then(|(key, argc)| crate::vm::builtin_lane_packed(key, argc))
+        .filter(|packed| (packed >> 16) & 0xff != 0xff);
+        let decline = if array_half.is_some() { self.ops.new_dynamic_label() } else { declined };
         let (o, a0, d) = (8 * obj as i32, 8 * arg_base as i32, 8 * dst as i32);
         let deopt = crate::codegen::SELF_CALL_DEOPT as i64;
         // The helper's answer, or the decline.
@@ -2480,7 +2492,7 @@ impl Em<'_> {
                 if matches!(m, MethodIntr::Push) {
                     super::super::proto_mem::emit_guard_hot_mirror_clear(&mut self.ops, o, decline);
                 } else {
-                    super::super::proto_mem::emit_guard_hot_mirror_clear_or_str(&mut self.ops, o, decline);
+                    super::super::proto_mem::emit_guard_hot_mirror_clear_or_str(&mut self.ops, o, declined);
                 }
                 dynasm!(self.ops
                     ; mov rcx, rdi
@@ -2491,7 +2503,7 @@ impl Em<'_> {
                 answer(self);
             }
             MethodIntr::Substring(mode) => {
-                super::super::proto_mem::emit_guard_hot_mirror_clear_or_str(&mut self.ops, o, decline);
+                super::super::proto_mem::emit_guard_hot_mirror_clear_or_str(&mut self.ops, o, declined);
                 dynasm!(self.ops
                     ; mov rcx, rdi
                     ; lea r8, [rbx + a0]
@@ -2776,6 +2788,22 @@ impl Em<'_> {
             }
         }
         dynasm!(self.ops ; => decline);
+        if let Some(packed) = array_half {
+            dynasm!(self.ops
+                ; mov rcx, rdi
+                ; mov rdx, [rbx + o]
+                ; lea r8, [rbx + a0]
+                ; mov r9d, packed as i32
+                ; mov rax, QWORD crate::vm::jit_str_method as *const () as i64
+                ; call rax
+                ; mov r10, QWORD deopt
+                ; cmp rax, r10
+                ; je => declined
+                ; mov [rbx + d], rax
+                ; jmp => done
+                ; => declined
+            );
+        }
         Some(done)
     }
 

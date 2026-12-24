@@ -4264,17 +4264,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                                 && self.gen_method_pristine(recv.heap_index(), "next") =>
                         {
                             let sent = if argc == 0 { Value::UNDEFINED } else { self.get(base, arg_base) };
-                            crate::vm::builtins::builtin_stats_count(self, recv, "next");
-                            let called = match self.gen_native_step_done(recv.heap_index(), sent) {
-                                Some(step) => step.map(|step| self.gen_step_object(step)),
-                                None => self
-                                    .generator_method(recv.heap_index(), "next", &[sent])
-                                    .map(|v| v.unwrap_or(Value::UNDEFINED)),
-                            };
-                            return match called {
-                                Ok(v) => v.bits(),
-                                Err(t) => self.jit_thrown_to_sentinel(t),
-                            };
+                            return self.jit_gen_next(recv.heap_index(), sent);
                         }
                         // 0. An Array method on a plain array, at a site that
                         //    has no lane of its own for it (a body compiled
@@ -4794,7 +4784,10 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                     });
                     return match called {
                         Ok(v) => v.bits(),
-                        Err(t) => self.jit_thrown_to_sentinel(t),
+                        Err(t) => {
+                            let t = self.named_callee_error(func_id, ip, cv, t);
+                            self.jit_thrown_to_sentinel(t)
+                        }
                     };
                 }
             }
@@ -4848,6 +4841,20 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         // Push the callee frame exactly like the interpreter's Call/CallMethod
         // IC-hit path, and run it to completion.
         self.jit_frame_call(fid, closure, this_v, base, arg_base, argc, ip, callee_v)
+    }
+
+    /// The intrinsic `next(sent)` of generator `idx`, for compiled code.
+    #[cfg(jit_native)]
+    pub(crate) fn jit_gen_next(&mut self, idx: u32, sent: Value) -> u64 {
+        crate::vm::builtins::builtin_stats_count(self, Value::heap(idx), "next");
+        let called = match self.gen_native_step_done(idx, sent) {
+            Some(step) => step.map(|step| self.gen_step_object(step)),
+            None => self.generator_method(idx, "next", &[sent]).map(|v| v.unwrap_or(Value::UNDEFINED)),
+        };
+        match called {
+            Ok(v) => v.bits(),
+            Err(t) => self.jit_thrown_to_sentinel(t),
+        }
     }
 
     /// The interpreter's post-IC `CallMethod` fallbacks, run from a region call

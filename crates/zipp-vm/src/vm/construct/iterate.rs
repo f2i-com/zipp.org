@@ -1421,6 +1421,24 @@ impl<'p> Vm<'p> {
         false
     }
 
+    /// `g.next` of the generator `idx`, where that is the intrinsic.
+    pub(crate) fn gen_next_read(&self, idx: u32) -> Option<Value> {
+        if !matches!(self.heap.get(idx), HeapObj::Generator(_))
+            || !self.realm_global_objs.is_empty()
+            || !self.gen_method_pristine(idx, "next")
+        {
+            return None;
+        }
+        // The proof left its memo, which names the value.
+        let first = match self.proto_of.get_copied(idx) {
+            Some(p) => p.heap_index(),
+            None => self.gen_proto,
+        };
+        let memo_mask = if crate::vm::async_runtime::gen_fast_pipeline_enabled() { 15 } else { 3 };
+        let memo = self.gen_next_memo[first as usize & memo_mask].get();
+        (memo.first_ver != 0 && memo.first == first).then(|| Value::from_bits(memo.bits))
+    }
+
     /// [`Self::gen_method_pristine`] of `@@iterator`, which every loop over a
     /// generator asks as it starts, with a memo of its last proof.
     #[cfg(not(jit_native))]

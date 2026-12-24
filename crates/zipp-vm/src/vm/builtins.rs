@@ -1372,6 +1372,9 @@ impl<'p> Vm<'p> {
                 self.plain_collection_size(idx, is_map)
                     .then(|| crate::vm::helpers_numeric::len_value(self.coll_live_len(idx)))
             }
+            HeapObj::Generator(_) if key == "next" => {
+                self.gen_next_read(o.heap_index()).or_else(|| self.shapeless_chain_read(o, key))
+            }
             _ => match self.proto_intrinsic_read(o, key) {
                 Some(bits) => Some(Value::from_bits(bits)),
                 None => self.shapeless_chain_read(o, key),

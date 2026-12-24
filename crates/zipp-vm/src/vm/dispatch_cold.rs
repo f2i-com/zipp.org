@@ -130,6 +130,23 @@ impl<'p> Vm<'p> {
         Ok(ComputedCallee::Func(fid, closure, method))
     }
 
+    /// The error `t` of the `CallWithThis` at `ip`, naming the property as a
+    /// `CallMethod` does (`resolve_callable_named`) when it is that `callee`,
+    /// read as a member before the arguments ran, is not callable.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn named_callee_error(&self, func_id: u32, ip: usize, callee: Value, t: Thrown) -> Thrown {
+        let f = self.func(func_id as usize);
+        match f.code.get(ip) {
+            Some(Instr::CallWithThis { name, .. } | Instr::CallWithThisDv { name, .. })
+                if *name != crate::bytecode::NO_NAME && self.pending_throw.is_none() && !self.is_callable(callee) =>
+            {
+                self.resolve_callable_named(callee, &f.string_constants[*name as usize]).err().unwrap_or(t)
+            }
+            _ => t,
+        }
+    }
+
     /// `ObjectRest`'s value (`let {a, ...rest} = src`) over the window at
     /// `base`: the interpreter's arm, and Tier C's (`jit_cold_op_ic`).
     pub(crate) fn object_rest_value(
@@ -5388,7 +5405,10 @@ impl<'p> Vm<'p> {
                 return Ok(ColdFlow::Next(ip + 1));
             }
         }
-        let r = self.call_value_regs(callee_v, this_val, base, arg_base, argc)?;
+        let r = match self.call_value_regs(callee_v, this_val, base, arg_base, argc) {
+            Ok(r) => r,
+            Err(t) => return Err(self.named_callee_error(func_id, ip, callee_v, t)),
+        };
         self.set(base, dst, r);
         Ok(ColdFlow::Next(ip + 1))
     }

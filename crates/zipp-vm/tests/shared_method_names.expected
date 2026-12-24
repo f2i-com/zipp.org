@@ -1,0 +1,55 @@
+32000
+71990
+32000
+array: Array(2)[2,3] Array(4)[1,2,3,4] Array(2)[3,4] Array(0)[] Array(2)[1,2] Array(4)[1,2,3,4] Array(2)[2,3] Array(3)[1,2,3] Array(3)[2,3,4] Array(1)[4] Array(4)[1,2,3,4] 2 -1 -1 -1 1 4 undefined 2
+empty: Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] -1 -1 -1 -1 undefined undefined undefined undefined
+one: Array(0)[] Array(1)[1] Array(1)[1] Array(0)[] Array(1)[1] Array(1)[1] Array(0)[] Array(0)[] Array(0)[] Array(1)[1] Array(1)[1] -1 -1 -1 -1 1 1 undefined undefined
+floats: Array(2)[NaN,0] Array(4)[0.5,NaN,0,2] Array(2)[0,2] Array(0)[] Array(2)[0.5,NaN] Array(4)[0.5,NaN,0,2] Array(2)[NaN,0] Array(3)[0.5,NaN,0] Array(3)[NaN,0,2] Array(1)[2] Array(4)[0.5,NaN,0,2] -1 -1 -1 -1 0.5 2 undefined NaN
+holes: Array(2)[-,3] Array(5)[1,-,3,-,5] Array(2)[-,5] Array(0)[] Array(2)[1,-] Array(5)[1,-,3,-,5] Array(2)[-,3] Array(4)[1,-,3,-] Array(4)[-,3,-,5] Array(1)[5] Array(5)[1,-,3,-,5] 2 -1 -1 -1 1 5 undefined undefined
+frozen: Array(2)[8,9] Array(4)[7,8,9,10] Array(2)[9,10] Array(0)[] Array(2)[7,8] Array(4)[7,8,9,10] Array(2)[8,9] Array(3)[7,8,9] Array(3)[8,9,10] Array(1)[10] Array(4)[7,8,9,10] -1 -1 -1 -1 7 10 undefined 8
+props: Array(2)[2,3] Array(4)[1,2,3,4] Array(2)[3,4] Array(0)[] Array(2)[1,2] Array(4)[1,2,3,4] Array(2)[2,3] Array(3)[1,2,3] Array(3)[2,3,4] Array(1)[4] Array(4)[1,2,3,4] 2 -1 -1 -1 1 4 undefined 2
+string: "el" "hello" "lo" "" "he" "hello" "el" "hell" "ello" "o" "hello" -1 2 -1 -1 "h" "o" undefined "e"
+wide: "ñ漢" "añ漢😀z" "\ude00z" "" "añ" "añ漢😀z" "ñ漢" "añ漢😀" "ñ漢😀z" "z" "añ漢😀z" -1 -1 -1 -1 "a" "z" undefined "ñ"
+rope: "bc" "abcd12345678901234end of the rope" "pe" "" "ab" "abcd12345678901234end of the rope" "bc" "abcd12345678901234end of the rop" "bcd12345678901234end of the rope" "e" "abcd12345678901234end of the rope" 6 -1 -1 -1 "a" "e" undefined "b"
+blank: "" "" "" "" "" "" "" "" "" "" "" -1 -1 -1 -1 undefined undefined undefined undefined
+sub: Sub(2)[2,3] Sub(4)[1,2,3,4] Sub(2)[3,4] Sub(0)[] Sub(2)[1,2] Sub(4)[1,2,3,4] Sub(2)[2,3] Sub(3)[1,2,3] Sub(3)[2,3,4] Sub(1)[4] Sub(4)[1,2,3,4] 2 -1 -1 -1 1 4 undefined 2
+species: Array(2)[2,3] Array(4)[1,2,3,4] Array(2)[3,4] Array(0)[] Array(2)[1,2] Array(4)[1,2,3,4] Array(2)[2,3] Array(3)[1,2,3] Array(3)[2,3,4] Array(1)[4] Array(4)[1,2,3,4] 2 -1 -1 -1 1 4 undefined 2
+typed: Uint8Array[8,7] Uint8Array[9,8,7,6] Uint8Array[7,6] Uint8Array[] Uint8Array[9,8] Uint8Array[9,8,7,6] Uint8Array[8,7] Uint8Array[9,8,7] Uint8Array[8,7,6] Uint8Array[6] Uint8Array[9,8,7,6] -1 -1 -1 -1 9 6 undefined 8
+own: "own 1 3" "own 0 99" "own -2 undefined" "own 2 1" "own NaN 2.9" "own -Infinity Infinity" "own 1 3" "own undefined -1" "own 1 undefined" "own -1 undefined" "own undefined undefined" "own 3" "own l" "own undefined" "own NaN" "own at 0" "own at -1" "own at 99" "own at 1.7"
+proxy: Array(2)[2,3] Array(4)[1,2,3,4] Array(2)[3,4] Array(0)[] Array(2)[1,2] Array(4)[1,2,3,4] Array(2)[2,3] Array(3)[1,2,3] Array(3)[2,3,4] Array(1)[4] Array(4)[1,2,3,4] 2 -1 -1 -1 1 4 undefined 2
+box: "ox" "boxed" "ed" "" "bo" "boxed" "ox" "boxe" "oxed" "d" "boxed" -1 -1 -1 -1 "b" "d" undefined "o"
+94 slice,length,constructor,1,2,slice
+true 1 3 3 true 3
+Array(4)[2,-,-,-] 2
+Array(2)[1,2] 4
+Error
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+mine idx at
+replaced 2 0 1 replaced 1 0 undefined replaced 2 replaced at 0 el 2 e
+Array(1)[1] 1 1
+true
+false
+Array(3)[1,up,3] 1 up Array(3)[1,up,3]
+false -1 undefined
+array: Array(2)[2,3] Array(4)[1,2,3,4] Array(2)[3,4] Array(0)[] Array(2)[1,2] Array(4)[1,2,3,4] Array(2)[2,3] Array(3)[1,2,3] Array(3)[2,3,4] Array(1)[4] Array(4)[1,2,3,4] 2 -1 -1 -1 1 4 undefined 2
+empty: Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] Array(0)[] -1 -1 -1 -1 undefined undefined undefined undefined
+one: Array(0)[] Array(1)[1] Array(1)[1] Array(0)[] Array(1)[1] Array(1)[1] Array(0)[] Array(0)[] Array(0)[] Array(1)[1] Array(1)[1] -1 -1 -1 -1 1 1 undefined undefined
+floats: Array(2)[NaN,0] Array(4)[0.5,NaN,0,2] Array(2)[0,2] Array(0)[] Array(2)[0.5,NaN] Array(4)[0.5,NaN,0,2] Array(2)[NaN,0] Array(3)[0.5,NaN,0] Array(3)[NaN,0,2] Array(1)[2] Array(4)[0.5,NaN,0,2] -1 -1 -1 -1 0.5 2 undefined NaN
+holes: Array(2)[-,3] Array(5)[1,-,3,-,5] Array(2)[-,5] Array(0)[] Array(2)[1,-] Array(5)[1,-,3,-,5] Array(2)[-,3] Array(4)[1,-,3,-] Array(4)[-,3,-,5] Array(1)[5] Array(5)[1,-,3,-,5] 2 -1 -1 -1 1 5 undefined undefined
+frozen: Array(2)[8,9] Array(4)[7,8,9,10] Array(2)[9,10] Array(0)[] Array(2)[7,8] Array(4)[7,8,9,10] Array(2)[8,9] Array(3)[7,8,9] Array(3)[8,9,10] Array(1)[10] Array(4)[7,8,9,10] -1 -1 -1 -1 7 10 undefined 8
+props: Array(2)[2,3] Array(4)[1,2,3,4] Array(2)[3,4] Array(0)[] Array(2)[1,2] Array(4)[1,2,3,4] Array(2)[2,3] Array(3)[1,2,3] Array(3)[2,3,4] Array(1)[4] Array(4)[1,2,3,4] 2 -1 -1 -1 1 4 undefined 2
+string: "el" "hello" "lo" "" "he" "hello" "el" "hell" "ello" "o" "hello" -1 2 -1 -1 "h" "o" undefined "e"
+wide: "ñ漢" "añ漢😀z" "\ude00z" "" "añ" "añ漢😀z" "ñ漢" "añ漢😀" "ñ漢😀z" "z" "añ漢😀z" -1 -1 -1 -1 "a" "z" undefined "ñ"
+rope: "bc" "abcd12345678901234end of the rope" "pe" "" "ab" "abcd12345678901234end of the rope" "bc" "abcd12345678901234end of the rop" "bcd12345678901234end of the rope" "e" "abcd12345678901234end of the rope" 6 -1 -1 -1 "a" "e" undefined "b"
+blank: "" "" "" "" "" "" "" "" "" "" "" -1 -1 -1 -1 undefined undefined undefined undefined
+sub: Sub(2)[2,3] Sub(4)[1,2,3,4] Sub(2)[3,4] Sub(0)[] Sub(2)[1,2] Sub(4)[1,2,3,4] Sub(2)[2,3] Sub(3)[1,2,3] Sub(3)[2,3,4] Sub(1)[4] Sub(4)[1,2,3,4] 2 -1 -1 -1 1 4 undefined 2
+species: Array(2)[2,3] Array(4)[1,2,3,4] Array(2)[3,4] Array(0)[] Array(2)[1,2] Array(4)[1,2,3,4] Array(2)[2,3] Array(3)[1,2,3] Array(3)[2,3,4] Array(1)[4] Array(4)[1,2,3,4] 2 -1 -1 -1 1 4 undefined 2
+typed: Uint8Array[8,7] Uint8Array[9,8,7,6] Uint8Array[7,6] Uint8Array[] Uint8Array[9,8] Uint8Array[9,8,7,6] Uint8Array[8,7] Uint8Array[9,8,7] Uint8Array[8,7,6] Uint8Array[6] Uint8Array[9,8,7,6] -1 -1 -1 -1 9 6 undefined 8
+own: "own 1 3" "own 0 99" "own -2 undefined" "own 2 1" "own NaN 2.9" "own -Infinity Infinity" "own 1 3" "own undefined -1" "own 1 undefined" "own -1 undefined" "own undefined undefined" "own 3" "own l" "own undefined" "own NaN" "own at 0" "own at -1" "own at 99" "own at 1.7"
+proxy: Array(2)[2,3] Array(4)[1,2,3,4] Array(2)[3,4] Array(0)[] Array(2)[1,2] Array(4)[1,2,3,4] Array(2)[2,3] Array(3)[1,2,3] Array(3)[2,3,4] Array(1)[4] Array(4)[1,2,3,4] 2 -1 -1 -1 1 4 undefined 2
+box: "ox" "boxed" "ed" "" "bo" "boxed" "ox" "boxe" "oxed" "d" "boxed" -1 -1 -1 -1 "b" "d" undefined "o"
+33333

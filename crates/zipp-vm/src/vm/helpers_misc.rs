@@ -4330,6 +4330,19 @@ pub(crate) extern "efiapi" fn jit_call_with_this_cross(
                 let is_arr = match vm.heap.get(this.heap_index()) {
                     HeapObj::Array(_) => Some(true),
                     HeapObj::Str(_) => Some(false),
+                    HeapObj::Generator(_) if nid == crate::vm::native::GEN_NEXT && vm.realm_global_objs.is_empty() => {
+                        if vm.at_call_cap() {
+                            vm.osr_deopt_exempt = true;
+                            return crate::codegen::SELF_CALL_DEOPT;
+                        }
+                        vm.maybe_gc();
+                        let sent = if argc == 0 {
+                            Value::UNDEFINED
+                        } else {
+                            Value::from_bits(*caller_base_ptr.add(arg_base as usize))
+                        };
+                        return vm.jit_gen_next(this.heap_index(), sent);
+                    }
                     _ => None,
                 };
                 if let Some(is_arr) = is_arr {
@@ -15800,6 +15813,13 @@ pub(crate) extern "efiapi" fn jit_get_prop_miss(
     if key == "then" {
         if let Some(then) = vm.promise_then_read(idx) {
             return then.bits();
+        }
+    }
+    // `g.next(f(x))`: with an argument that may run code the method is read
+    // apart from its call.
+    if key == "next" {
+        if let Some(next) = vm.gen_next_read(idx) {
+            return next.bits();
         }
     }
     if let Some(bits) = subclass_read(vm, idx, key, false) {

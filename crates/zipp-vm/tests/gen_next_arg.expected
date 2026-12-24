@@ -1,0 +1,26 @@
+0:true:0
+2000
+true [{"value":"start","done":false},{"value":2,"done":false}] value,done true
+0/false 5/true undefined/true undefined/true
+undefined/true
+out
+undefined/true
+1/false | 2/false | inner v2/false | fin/false | TypeError: body end | undefined/true | undefined/true
+TypeError/false TypeError/false
+in undefined/false in b/false
+1 got in stop/true undefined/true
+late own then/undefined
+again/false
+via getter/false get
+mine 1/0
+patched 1/false patched start/false
+2/false
+TypeError
+4/false
+other 1/false
+TypeError
+5/false
+viacall TypeError TypeError TypeError
+TypeError
+0,500,1000,1500,2000,2500
+1225 true
