@@ -1912,7 +1912,10 @@ pub(crate) const CROSS_DYN_ARGC: u32 = 1 << 10;
 /// callee's rest Array (`rest_reg == param_count + 1`). Only
 /// `<stub:cross3_dyn>` does; the constructor stubs test `CROSS_DYN_OK`.
 pub(crate) const CROSS_DYN_REST_ARRAY: u32 = 1 << 11;
-pub(crate) const CROSS_DYN_ROUTE_SHIFT: u32 = 12;
+/// With `CROSS_DYN_REST_ARRAY` or `CROSS_DYN_REST_APPLY`: the rest list is of
+/// all the arguments (`FuncProto::rest_all`).
+pub(crate) const CROSS_DYN_REST_ALL: u32 = 1 << 12;
+pub(crate) const CROSS_DYN_ROUTE_SHIFT: u32 = 13;
 pub(crate) const CROSS_DYN_MAX_EPOCH: u32 = (1 << (32 - CROSS_DYN_ROUTE_SHIFT)) - 1;
 pub(crate) const CROSS_DYN_ROUTE_BITS_MASK: u32 =
     CROSS_DYN_NO_GLOBALS | CROSS_DYN_EPOCH_OK | (CROSS_DYN_MAX_EPOCH << CROSS_DYN_ROUTE_SHIFT);
@@ -6738,6 +6741,7 @@ impl Jit {
                 })
                     | if wide_zero { CROSS_DYN_WIDE_ZERO } else { 0 }
                     | if rest_apply { CROSS_DYN_REST_APPLY } else { 0 }
+                    | if proto.rest_all { CROSS_DYN_REST_ALL } else { 0 }
                     | if wide_zero || dyn_uninit_mask != 0 || rest_window {
                         CROSS_DYN_EXTRA_INIT
                     } else {

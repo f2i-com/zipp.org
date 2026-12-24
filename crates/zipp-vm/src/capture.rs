@@ -2109,6 +2109,20 @@ fn object_param_copies(pa: &Params, body: &[Stmt], captured: &HashSet<String>) -
     scan.into_remaining()
 }
 
+/// Whether nothing in `body` can write a parameter of `params`, or binds its
+/// name again (`WriteScan`).
+#[inline(never)]
+pub fn never_written(params: &[String], body: &[Stmt]) -> bool {
+    if params.is_empty() {
+        return true;
+    }
+    let targets: Vec<&str> = params.iter().map(String::as_str).collect();
+    let mut scan = WriteScan::new(&targets);
+    scan.stmts(body);
+    let left = scan.into_remaining();
+    params.iter().all(|p| left.contains(p))
+}
+
 #[inline(never)]
 fn write_scan_expr(targets: &[&str], expr: &Expr) -> HashSet<String> {
     if targets.is_empty() {

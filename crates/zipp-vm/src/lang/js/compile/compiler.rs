@@ -1420,7 +1420,8 @@ impl Compiler {
         fc.typeof_alias_finish();
         fc.check_regs()?;
         let call_sites = fc.take_call_sites();
-        let (arguments_reg, args_count_only) = fc.settle_arguments();
+        let ArgumentsUse { arguments_reg, args_count_only, rest_all } =
+            fc.settle_arguments(params, is_strict || !params_ast.is_some_and(|p| p.simple), body);
         Ok(FuncProto {
             name: name.unwrap_or("<script>").to_string(),
             code: fc.code,
@@ -1430,6 +1431,7 @@ impl Compiler {
                 .map(expected_arg_count)
                 .unwrap_or(params.len() as u16),
             rest_reg: fc.rest_reg,
+            rest_all,
             arguments_reg,
             args_count_only,
             is_generator,
@@ -1795,7 +1797,8 @@ impl Compiler {
         fc.typeof_alias_finish();
         fc.check_regs()?;
         let call_sites = fc.take_call_sites();
-        let (arguments_reg, args_count_only) = fc.settle_arguments();
+        let ArgumentsUse { arguments_reg, args_count_only, rest_all } =
+            fc.settle_arguments(params, true, body);
         Ok(FuncProto {
             name: name.to_string(),
             code: fc.code,
@@ -1805,6 +1808,7 @@ impl Compiler {
                 .map(expected_arg_count)
                 .unwrap_or(params.len() as u16),
             rest_reg: fc.rest_reg,
+            rest_all,
             arguments_reg,
             args_count_only,
             is_generator,
@@ -2076,7 +2080,8 @@ impl Compiler {
         fc.typeof_alias_finish();
         fc.check_regs()?;
         let call_sites = fc.take_call_sites();
-        let (arguments_reg, args_count_only) = fc.settle_arguments();
+        let ArgumentsUse { arguments_reg, args_count_only, rest_all } =
+            fc.settle_arguments(params, true, &[]);
         Ok(FuncProto {
             name: "<arrow>".to_string(),
             code: fc.code,
@@ -2084,6 +2089,7 @@ impl Compiler {
             param_count: params.len() as u16,
             length: expected_arg_count(&a.params),
             rest_reg: fc.rest_reg,
+            rest_all,
             arguments_reg,
             args_count_only,
             is_generator: false,

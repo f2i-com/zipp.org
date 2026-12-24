@@ -149,6 +149,7 @@ pub(crate) fn remap_regs(i: &mut Instr, m: &dyn Fn(Reg) -> Reg) {
         | Instr::BigIntFrom { dst: r0, arg: r1, .. }
         | Instr::ForInKeys { dst: r0, obj: r1, .. }
         | Instr::LenOf { dst: r0, obj: r1, .. }
+        | Instr::ArgsObject { args: r0, f: r1, .. }
         | Instr::ToConcatKey { dst: r0, src: r1, .. }
         | Instr::SetFnNameFromKey { func: r0, key: r1, .. }
         | Instr::GetProp { dst: r0, obj: r1, .. }

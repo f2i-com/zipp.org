@@ -272,7 +272,7 @@ impl<'a> FnCompiler<'a> {
     /// use, so a reference textually between them is seen; a reference after
     /// the use runs after it (facts never survive a loop or a `switch` case).
     fn typeof_alias_mapped_arguments_hazard(&self, t: Reg, v: Reg) -> bool {
-        !self.cx.in_strict && self.uses_arguments && (self.is_param_reg(t) || self.is_param_reg(v))
+        !self.cx.in_strict && (self.uses_arguments || self.arguments_list) && (self.is_param_reg(t) || self.is_param_reg(v))
     }
 
     /// The register whose `typeof` local `name` holds, if a fact for it is

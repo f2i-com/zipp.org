@@ -1047,6 +1047,7 @@ pub(crate) fn mem_can_compile(proto: &FuncProto, const_strs: &FxHashMap<u32, u64
             | Instr::TypeOfSame { .. }
             | Instr::IsArray { .. }
             | Instr::LenOf { .. }
+            | Instr::ArgsObject { .. }
             | Instr::ForInKeys { .. }
             | Instr::ForInLive { .. }
             | Instr::Jump { .. }
@@ -1728,7 +1729,9 @@ pub(crate) fn proto_rest_apply_only(proto: &FuncProto) -> bool {
         if !uses.contains(rreg) {
             continue;
         }
-        if is_apply_2(ins, rreg) {
+        if matches!(*ins, Instr::ArgsObject { args, kind: crate::bytecode::ARGS_APPLY, f } if args == rreg && f != rreg) {
+            // It reads no more than `f`, and leaves with the Array made.
+        } else if is_apply_2(ins, rreg) {
             saw_apply_use = true;
         } else if let Instr::Move { dst: tmp, src } = *ins {
             if src != rreg
@@ -1797,6 +1800,43 @@ pub(crate) fn proto_rest_apply_only(proto: &FuncProto) -> bool {
         }
     }
     true
+}
+
+/// `Instr::ArgsObject`: on where the use `kind` cannot tell the list of the
+/// arguments from the object, with its other operand in the frame at
+/// `f_disp`; to `bail`, where the interpreter makes the object, if it can.
+/// Clobbers what a call does.
+#[cfg(jit_native)]
+pub(crate) fn emit_args_list_check(
+    ops: &mut crate::codegen::X64Asm,
+    kind: u8,
+    f_disp: i32,
+    bail: dynasmrt::DynamicLabel,
+) {
+    if kind == crate::bytecode::ARGS_KEY {
+        // `Vm::args_list_will_do`: a non-negative int's bits, less its low 31.
+        let int = (Value::int(0).bits() >> 31) as i64;
+        dynasm!(ops
+            ; cmp BYTE [rdi + crate::vm::host_api::JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
+            ; jne => bail
+            ; mov rax, [rbx + f_disp]
+            ; shr rax, 31
+            ; mov rcx, QWORD int
+            ; cmp rax, rcx
+            ; jne => bail
+        );
+        return;
+    }
+    dynasm!(ops
+        ; mov rcx, rdi
+        ; mov edx, kind as i32
+        ; mov r8, [rbx + f_disp]
+        ; mov rax, QWORD crate::vm::jit_args_list_will_do as *const () as i64
+        ; call rax
+        ; mov rcx, QWORD Value::TRUE.bits() as i64
+        ; cmp rax, rcx
+        ; jne => bail
+    );
 }
 
 /// Whether the call at `ip` is an `apply(thisArg, rest)` site of a
@@ -1878,6 +1918,7 @@ pub(crate) fn activation_free(proto: &FuncProto) -> bool {
                 | Instr::GetIndex { .. }
                 | Instr::SetIndex { .. }
                 | Instr::LenOf { .. }
+                | Instr::ArgsObject { .. }
                 | Instr::NewObject { .. }
                 | Instr::NewPlannedObject { .. }
                 | Instr::FinalizeObject { .. }
@@ -2064,6 +2105,8 @@ fn cross_ud(i: &Instr) -> Option<(smallvec::Uses, Option<u16>)> {
                 this_v,
             } => (u3(a, callee, this_v), Some(dst)),
             Instr::LenOf { dst, obj } | Instr::ForInKeys { dst, obj } => (u1(obj), Some(dst)),
+            // Compiled code only asks (`emit_args_list_check`).
+            Instr::ArgsObject { args, f, .. } => (u2(args, f), None),
             Instr::ForInLive { dst, obj, key } => (u2(obj, key), Some(dst)),
             Instr::GetIndex { dst, obj, key } => (u2(obj, key), Some(dst)),
             Instr::GetProp { dst, obj, .. } => (u1(obj), Some(dst)),
@@ -8340,6 +8383,10 @@ pub(crate) fn compile_proto_mem(
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
+                emit_region_bail(&mut ops, ip, bail, epilogue);
+            }
+            Instr::ArgsObject { kind, f, .. } => {
+                emit_args_list_check(&mut ops, kind, dreg(f), bail);
                 emit_region_bail(&mut ops, ip, bail, epilogue);
             }
             Instr::LenOf { dst, obj } => {
@@ -15821,6 +15868,9 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; je => decline_pop
         ; cmp r9d, crate::heap::FID_MIRROR_NONE as i32
         ; jne => this_ready
+        // What a sloppy function called on nothing passes on as its `this`.
+        ; cmp rdx, [rdi + JIT_GLOBAL_THIS_BITS_OFFSET as i32]
+        ; je => this_ready
         ; cmp eax, DWORD [rdi + crate::vm::host_api::JIT_ARR_MIRROR_LEN_OFFSET as i32]
         ; jae => decline_pop
         ; mov r8, [rdi + crate::vm::host_api::JIT_ARR_MIRROR_RAW_OFFSET as i32]
@@ -16020,10 +16070,17 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; => rest_apply_cold
         ; movzx eax, BYTE [rsp + 83]
         ; movzx ecx, WORD [r11 + 26]
+        ; mov r8, [rsp + 32]
+        ; test DWORD [BYTE r11 + 12], crate::codegen::CROSS_DYN_REST_ALL as i32
+        ; jnz >all
         ; sub eax, ecx
         ; jbe => rest_empty
-        ; mov r8, [rsp + 32]
         ; lea r8, [r8 + rcx * 8]
+        ; jmp BYTE >some
+        ; all:
+        ; test eax, eax
+        ; jz => rest_empty
+        ; some:
         ; test DWORD [BYTE r11 + 12], CROSS_DYN_REST_ARRAY as i32
         ; jnz => rest_alloc
     );

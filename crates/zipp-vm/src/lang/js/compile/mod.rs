@@ -577,6 +577,7 @@ pub(crate) fn placeholder(name: &str) -> FuncProto {
         param_count: 0,
         length: 0,
         rest_reg: None,
+        rest_all: false,
         arguments_reg: None,
         args_count_only: false,
         is_generator: false,
@@ -618,6 +619,14 @@ fn fn_directives(f: &ast::Function) -> &[ast::Directive] {
     // A bodiless function (TypeScript declaration / overload signature) is not
     // representable, so the `unwrap_or(&[])` the oxc shape needed is gone.
     &f.body.directives
+}
+
+/// How a finished function gets at its arguments
+/// (`FnCompiler::settle_arguments`): the fields of `FuncProto`.
+struct ArgumentsUse {
+    arguments_reg: Option<Reg>,
+    args_count_only: bool,
+    rest_all: bool,
 }
 
 /// Per-function compilation state.
@@ -710,6 +719,9 @@ struct FnCompiler<'a> {
     uses_arguments: bool,
     /// The body reads `arguments.length` (see `settle_arguments`).
     arguments_lengths: bool,
+    /// The body uses `arguments` where a plain list of them will do
+    /// (`Instr::ArgsObject`, see `settle_arguments`).
+    arguments_list: bool,
     /// When compiling a class method/constructor, THIS class's class_id — the home
     /// for `super.x`/`super.m()`, which resolve at runtime via the home prototype's
     /// [[Prototype]] (so they work in base classes too, reaching %Object.prototype%).

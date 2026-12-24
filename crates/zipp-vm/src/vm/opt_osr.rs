@@ -425,6 +425,9 @@ impl Vm<'_> {
     /// frame: where the interpreter resumes, with any throw pending.
     #[inline(never)]
     pub(crate) fn try_run_opt_osr(&mut self, func_id: u32, head: u32, base: usize) -> Option<usize> {
+        if self.params_shared(func_id) {
+            return None;
+        }
         let epoch = self.global_route_epoch;
         if let Some((end, slow, inlined)) = self.jit.osr_routes_unknown(func_id, head, epoch) {
             let code = &self.func(func_id as usize).code[head as usize..=end as usize];

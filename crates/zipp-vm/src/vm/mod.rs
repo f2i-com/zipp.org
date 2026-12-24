@@ -2119,7 +2119,10 @@ const _: () = assert!(std::mem::size_of::<Frame>() == 88, "Frame grew");
 /// [[ParameterMap]] bookkeeping for a MAPPED arguments object (sloppy callee
 /// with a simple parameter list). While the creating frame is live, a still-
 /// mapped index i reads/writes the formal's register `regs[base + 1 + i]`
-/// (through its cell when the param is captured); the dense element store
+/// (through its cell when the param is captured), and while the frame is a
+/// suspended generator's or async function's, the register parked there.
+/// After its end the closures that share a formal go on sharing it with the
+/// object, by its cell. The dense element store
 /// remains the descriptor/escape store. `None` in `arguments_objs` = an
 /// UNMAPPED arguments object (strict, or non-simple params): pure snapshot.
 pub(crate) struct ArgsMap {
@@ -2135,6 +2138,22 @@ pub(crate) struct ArgsMap {
     /// declare more) in `unmapped_hi`, which stays unallocated until needed.
     unmapped: u64,
     unmapped_hi: Vec<u64>,
+    /// The generator or async activation the creating frame is of, if any
+    /// (`u32::MAX`). Traced from the object, as `cells` are.
+    state: u32,
+    /// Once the frame has ended: the cell of every formal a closure has,
+    /// `UNDEFINED` for the others. Empty when none has.
+    cells: Vec<Value>,
+}
+
+/// Where a formal a mapped arguments object aliases is now (`ArgsMap`).
+enum FormalAt {
+    /// The creating frame's register.
+    Reg(usize),
+    /// The register, parked in this suspended activation.
+    Parked(u32, usize),
+    /// The cell its closures kept.
+    Cell(Value),
 }
 
 impl ArgsMap {

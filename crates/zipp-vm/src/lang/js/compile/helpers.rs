@@ -789,6 +789,12 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_ARGUMENTS_LIST=1` makes the real `arguments` object at every
+    /// call of a function that names it for more than its length.
+    fn arguments_list_enabled() = "ZIPP_NO_ARGUMENTS_LIST"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_NUMERIC_LOCALS=1` skips `capture::numeric_locals`, so no
     /// local read counts as provably primitive (`s.charCodeAt(i + 1)` is the
     /// split `GetProp` + `CallWithThis` again), for A/B.

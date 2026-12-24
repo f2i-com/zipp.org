@@ -6442,6 +6442,9 @@ impl<'p> Vm<'p> {
                 }
                 _ => {
                     self.note_regexp_own_prop(idx);
+                    if id == OBJ_FREEZE {
+                        self.args_unmap_all(idx);
+                    }
                     let m = self
                         .arr_props
                         .entry(idx)

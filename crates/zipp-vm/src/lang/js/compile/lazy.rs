@@ -421,6 +421,7 @@ impl FnCompiler<'_> {
             param_count: params_n,
             length: if run { expected_arg_count(params) } else { 0 },
             rest_reg,
+            rest_all: false,
             arguments_reg: None,
             args_count_only: false,
             is_generator: false,
@@ -1069,6 +1070,7 @@ pub(crate) fn stub_mismatch(stub: &FuncProto, body: &FuncProto) -> Option<String
         && stub.lexical_this == body.lexical_this
         && stub.simple_params == body.simple_params
         && stub.rest_reg == body.rest_reg
+        && stub.rest_all == body.rest_all
         && stub.arguments_reg == body.arguments_reg
         && stub.is_generator == body.is_generator
         && stub.is_async == body.is_async

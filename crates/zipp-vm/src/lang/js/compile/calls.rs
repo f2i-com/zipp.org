@@ -20,6 +20,20 @@ fn arg_expr(a: &Arg) -> Option<&Expr> {
     }
 }
 
+/// Whether `e` is spelled as a `slice`: `[].slice`, `Array.prototype.slice`,
+/// `slice`, `_slice`. A guess that costs a check where it is wrong.
+fn names_slice(e: &Expr) -> bool {
+    let name: &str = match e {
+        Expr::Ident(n) => n,
+        Expr::Member(m) => match &m.prop {
+            MemberProp::Ident(n) => n,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    name.ends_with("slice") || name.ends_with("Slice")
+}
+
 /// `ZIPP_NO_PAD2_COND_FUSE=1` restores the ordinary conditional lowering
 /// byte-for-byte. This is a separate latch from `ZIPP_NO_PAD2_CACHE`: the
 /// latter disables the whole two-digit cache package and therefore also gates
@@ -1660,6 +1674,12 @@ impl<'a> FnCompiler<'a> {
             }
         }
 
+        if let Expr::Member(m) = peeled {
+            if let Some(r) = self.forwarded_arguments(m, c, dst)? {
+                return Ok(r);
+            }
+        }
+
         // Fused method call: `obj.name(args…)` / `obj.#m(args…)` whose
         // arguments are ALL order-transparent (`arg_order_transparent`; the
         // classes and the `ZIPP_STRICT_CALL_ORDER` latch are documented
@@ -2303,6 +2323,67 @@ impl<'a> FnCompiler<'a> {
         self.eval_args_contiguous(args)
     }
 
+    /// `f.apply(t, arguments)` and `slice.call(arguments, …)` with this
+    /// function's own `arguments`, whose elements are all the built-in one
+    /// reads (`Instr::ArgsObject`). The arguments beside it are
+    /// order-transparent, so the fused call is EvaluateCall's order, as in
+    /// the general case.
+    fn forwarded_arguments(&mut self, m: &ast::Member, c: &ast::CallExpr, dst: Reg) -> R<Option<Reg>> {
+        use crate::bytecode::{ARGS_APPLY, ARGS_SLICE};
+        let MemberProp::Ident(prop) = &m.prop else {
+            return Ok(None);
+        };
+        let (kind, at) = match (&**prop, c.args.len()) {
+            ("apply", 2) => (ARGS_APPLY, 1),
+            ("call", 1..=3) if names_slice(&m.object) => (ARGS_SLICE, 0),
+            _ => return Ok(None),
+        };
+        let Some(Arg::Expr(list)) = c.args.get(at) else {
+            return Ok(None);
+        };
+        let Some(r) = self.listed_arguments(list) else {
+            return Ok(None);
+        };
+        if m.optional
+            || matches!(m.object, Expr::Super)
+            || !c.args.iter().enumerate().all(|(i, a)| match a {
+                Arg::Expr(e) => i == at || self.arg_order_transparent(e),
+                Arg::Spread(_) => false,
+            })
+        {
+            return Ok(None);
+        }
+        let obj = self.recv_expr(&m.object)?;
+        self.use_arguments_list(r, kind, obj);
+        let name = self.string_name(prop);
+        let kinds: Vec<bool> = c
+            .args
+            .iter()
+            .map(|a| matches!(a, Arg::Expr(e) if super::scopes::bool_valued(e)))
+            .collect();
+        let arg_base = self.alloc_block(&kinds)?;
+        let block_top = self.next_reg;
+        for (i, a) in c.args.iter().enumerate() {
+            let slot = arg_base + i as Reg;
+            let v = match a {
+                Arg::Expr(e) if i != at => self.expr_into(e, slot)?,
+                _ => r,
+            };
+            if v != slot {
+                self.emit(Instr::Move { dst: slot, src: v });
+            }
+            self.set_next_reg(block_top);
+        }
+        self.emit(Instr::CallMethod {
+            dst,
+            obj,
+            name,
+            arg_base,
+            argc: c.args.len() as u16,
+        });
+        Ok(Some(dst))
+    }
+
     /// Build a call-argument list containing `...spread` into a fresh array and
     /// return its (live) register. Each plain arg is pushed as one element; each
     /// `...x` arg appends every element of `x` (an array, or a string's chars).
@@ -2312,7 +2393,7 @@ impl<'a> FnCompiler<'a> {
         if let [Arg::Spread(s)] = args {
             let args_arr = self.temp();
             let save = self.next_reg;
-            let src = self.expr(s)?;
+            let src = self.spread_expr(s)?;
             self.emit(Instr::IterToArray {
                 dst: args_arr,
                 src,
@@ -2365,7 +2446,7 @@ impl<'a> FnCompiler<'a> {
             // neither) is gone rather than kept as dead code.
             match a {
                 Arg::Spread(s) => {
-                    let v = self.expr(s)?;
+                    let v = self.spread_expr(s)?;
                     self.emit(Instr::ArrayAppend {
                         arr: args_arr,
                         val: v,

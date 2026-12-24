@@ -1691,6 +1691,8 @@ const PROMISE_THEN_ID: u16 = const_proto_method_id(7, "then");
 const PROMISE_CATCH_ID: u16 = const_proto_method_id(7, "catch");
 const PROMISE_FINALLY_ID: u16 = const_proto_method_id(7, "finally");
 const ARRAY_VALUES_ID: u16 = const_proto_method_id(0, "values");
+/// `Array.prototype.slice`.
+pub const ARRAY_SLICE: u16 = const_proto_method_id(0, "slice");
 /// The collection methods `Vm::native_quick` answers.
 #[cfg(jit_native)]
 pub const SET_ADD: u16 = const_proto_method_id(3, "add");

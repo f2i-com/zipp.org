@@ -3047,6 +3047,14 @@ impl Vm<'_> {
                         m_vals!(&props.values);
                     }
                 }
+                if !self.arguments_objs.is_empty() && (!use_bloom || self.arguments_objs.has_coarse(idx)) {
+                    if let Some(Some(m)) = self.arguments_objs.get(&idx) {
+                        m_vals!(&m.cells);
+                        if m.state != u32::MAX {
+                            m_idx!(m.state);
+                        }
+                    }
+                }
             }
             HeapObj::Func(_)
             | HeapObj::Closure { .. }

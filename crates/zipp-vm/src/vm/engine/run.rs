@@ -1418,7 +1418,7 @@ impl<'p> Vm<'p> {
         }
         // Rest parameter: gather any args beyond the fixed params into an array.
         if let Some(rreg) = rest_reg {
-            let extra = match self.rest_elements(args, callee_params) {
+            let extra = match self.rest_elements(args, self.func(func_id as usize).rest_from()) {
                 Ok(extra) => extra,
                 Err(t) => {
                     self.regs.truncate(new_base);

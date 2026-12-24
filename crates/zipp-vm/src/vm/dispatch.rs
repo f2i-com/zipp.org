@@ -211,7 +211,7 @@ impl<'p> Vm<'p> {
             let top = self.frames.len() - 1;
             if self.frames[top].args_obj != u32::MAX {
                 let aidx = self.frames[top].args_obj;
-                self.args_sync_dense(aidx);
+                self.args_frame_ends(aidx);
             }
             let f = self.frames.pop().unwrap();
             self.regs.truncate(f.base);
@@ -359,7 +359,7 @@ impl<'p> Vm<'p> {
             // dense store first, or an escaped object reads stale entry values.
             if self.frames[top].args_obj != u32::MAX {
                 let aidx = self.frames[top].args_obj;
-                self.args_sync_dense(aidx);
+                self.args_frame_ends(aidx);
             }
             let f = self.frames.pop().unwrap();
             self.regs.truncate(f.base);
@@ -3875,6 +3875,13 @@ impl<'p> Vm<'p> {
                         self.set(base, dst, it);
                         ip += 1;
                     }
+                    Instr::ArgsObject { args, kind, f } => {
+                        let other = self.get(base, f);
+                        if !self.args_list_will_do(kind, other) {
+                            self.make_args_object(frame_idx, args);
+                        }
+                        ip += 1;
+                    }
                     Instr::IterToArray { dst, src, count } => {
                         let s = self.get(base, src);
                         // A LIVE-mapped arguments source: refresh its dense
@@ -4456,7 +4463,7 @@ impl<'p> Vm<'p> {
             self.regs[base + 1 + i] = a;
         }
         if let Some(rreg) = rest_reg {
-            let extra = self.rest_elements(argv, callee_params)?;
+            let extra = self.rest_elements(argv, self.func(fid as usize).rest_from())?;
             let arr = Value::heap(self.heap.alloc_array_settled(extra));
             self.regs[base + rreg as usize] = arr;
         }
@@ -5063,6 +5070,9 @@ impl<'p> Vm<'p> {
     #[cfg(jit_native)]
     #[inline(never)]
     pub(crate) fn try_run_tierc_osr(&mut self, func_id: u32, head: u32, base: usize) -> Option<(Value, u32)> {
+        if self.params_shared(func_id) {
+            return None;
+        }
         let has_head = |vm: &Self| vm.jit.get(func_id).is_some_and(|f| f.osr_head(head));
         // No entry for now: once the function's entry is off for good, the
         // head's dead-region byte says so and the back-edge stops asking.
@@ -5245,6 +5255,9 @@ impl<'p> Vm<'p> {
         entry_ip: u32,
         base: usize,
     ) -> Option<usize> {
+        if self.params_shared(func_id) {
+            return None;
+        }
         if self.jit.has_osr_bodies() {
             if let Some(resume) = self.try_run_opt_osr(func_id, entry_ip, base) {
                 return Some(resume);
@@ -5581,7 +5594,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         if let Some(f) = self.frames.last() {
             if f.args_obj != u32::MAX {
                 let aidx = f.args_obj;
-                self.args_sync_dense(aidx);
+                self.args_frame_ends(aidx);
             }
         }
         let mut finished = self.frames.pop().expect("frame underflow");
@@ -7200,7 +7213,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         }
         // Rest parameter: collect args beyond the fixed params into a fresh array.
         if let Some(rreg) = rest_reg {
-            let start = caller_base + arg_base as usize + callee_params;
+            let start = caller_base + arg_base as usize + self.func(func_id as usize).rest_from();
             let end = caller_base + arg_base as usize + argc as usize;
             let extra = if start < end {
                 self.heap.take_arr_from_slice(&self.regs[start..end])
@@ -7315,7 +7328,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             self.regs[new_base + 1 + i] = v;
         }
         if let Some(rreg) = rest_reg {
-            let extra = match self.rest_elements(args, callee_params) {
+            let extra = match self.rest_elements(args, self.func(func_id as usize).rest_from()) {
                 Ok(extra) => extra,
                 Err(t) => {
                     self.regs.truncate(new_base);

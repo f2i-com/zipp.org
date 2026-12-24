@@ -5630,6 +5630,7 @@ pub(crate) fn instr_uses_into(i: &Instr, out: &mut Vec<u16>) {
         | Instr::WithGet { obj, .. }
         | Instr::ForInKeys { obj, .. }
         | Instr::LenOf { obj, .. } => out.push(obj),
+        Instr::ArgsObject { args, f, .. } => out.extend_from_slice(&[args, f]),
         Instr::ObjectKeys {
             obj, callee, this_v, ..
         }

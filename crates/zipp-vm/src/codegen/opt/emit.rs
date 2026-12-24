@@ -14359,6 +14359,56 @@ impl Em<'_> {
                 }
                 self.done_gpr(d, st);
             }
+            Op::ArgsList { kind, f: x } => {
+                let rx = self.gpr(x, RDX);
+                dynasm!(self.ops
+                    ; mov r8, Rq(rx)
+                    ; mov edx, kind as i32
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD crate::vm::jit_args_list_will_do as *const () as i64
+                    ; call rax
+                );
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rax);
+                self.done_gpr(d, st);
+            }
+            Op::GuardArgsKey(k) => {
+                let stub = self.use_stub(fs);
+                dynasm!(self.ops
+                    ; cmp BYTE [rdi + crate::vm::host_api::JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
+                    ; jne => stub
+                );
+                match f.insts[k as usize].rep {
+                    Rep::I32 => {
+                        let r = self.gpr(k, RAX);
+                        dynasm!(self.ops ; test Rd(r), Rd(r) ; js => stub);
+                    }
+                    Rep::F64 => {
+                        let x = self.xmm(k, X1);
+                        dynasm!(self.ops
+                            ; cvttsd2si eax, Rx(x)
+                            ; test eax, eax
+                            ; js => stub
+                            ; xorps xmm0, xmm0
+                            ; cvtsi2sd xmm0, eax
+                            ; ucomisd xmm0, Rx(x)
+                            ; jne => stub
+                            ; jp => stub
+                        );
+                    }
+                    _ => {
+                        let r = self.gpr(k, RAX);
+                        let int = (Value::int(0).bits() >> 31) as i64;
+                        dynasm!(self.ops
+                            ; mov r10, Rq(r)
+                            ; shr r10, 31
+                            ; mov r11, QWORD int
+                            ; cmp r10, r11
+                            ; jne => stub
+                        );
+                    }
+                }
+            }
             Op::LenOf { obj } => {
                 let heap = f.heap.expect("Tier O bodies have their helpers");
                 let ro = self.gpr(obj, RDX);
@@ -24009,6 +24059,8 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::HasProp { .. }
         | Op::TryArrSearch { .. }
         | Op::LenOf { .. }
+        | Op::ArgsList { .. }
+        | Op::GuardArgsKey(_)
         | Op::RegExpLitProbe { .. }
         | Op::ToNum { .. }
         | Op::StringFromChar { .. } => true,
@@ -24421,6 +24473,7 @@ fn d3_op_never_deopts(op: &Op) -> bool {
             | Op::IsProtoPoly { .. }
             | Op::LoadProtoSlot { .. }
             | Op::LenOf { .. }
+            | Op::ArgsList { .. }
             | Op::TryArrSearch { .. }
             | Op::CharCodeStr(_)
     )
@@ -25334,6 +25387,7 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::HasProp { .. }
         | Op::TryArrSearch { .. }
             | Op::LenOf { .. }
+            | Op::ArgsList { .. }
             | Op::TypeOfIs { .. }
             | Op::TypeOfSame { .. }
             | Op::ModF(..)

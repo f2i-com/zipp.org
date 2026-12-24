@@ -4586,6 +4586,10 @@ pub(crate) fn compile_region_mem(
                     ; mov [rbx + dreg(dst)], rax
                 );
             }
+            Instr::ArgsObject { kind, f, .. } if !py => {
+                crate::codegen::proto_mem::emit_args_list_check(&mut ops, kind, dreg(f), bail);
+                emit_region_bail(&mut ops, ip, bail, epilogue);
+            }
             Instr::IterToArray { dst, src, count } if !py => {
                 // A plain Array first: itself, with no call protocol.
                 let plain = crate::vm::iter_to_array_plain_helper(count);

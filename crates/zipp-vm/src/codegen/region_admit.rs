@@ -784,6 +784,9 @@ pub(crate) fn region_op_admitted(
         | Instr::ForInKeys { .. }
         | Instr::LenOf { .. }
             if const_strs.is_some() => {}
+        // A list of the arguments used as one: a pure question, whose other
+        // answer is the interpreter's to act on. MEM path only.
+        Instr::ArgsObject { .. } if const_strs.is_some() => {}
         // `{ ...src, k: v }`: the spread and the literal's later named
         // properties, through `jit_obj_init_ic` with the call protocol (the
         // spread's getters are user code). MEM path only.
@@ -1759,7 +1762,7 @@ pub(crate) fn hoistable_length(
             // literal's, a class's, via the accessor-way or PROP_VIA_IC arm)
             // that the MEM tier frame-calls in place, with the same effect
             // as a `valueOf` above.
-            Instr::GetIndex { .. } | Instr::LenOf { .. } => {}
+            Instr::GetIndex { .. } | Instr::LenOf { .. } | Instr::ArgsObject { .. } => {}
             Instr::GetProp { name, .. }
                 if proto
                     .string_constants

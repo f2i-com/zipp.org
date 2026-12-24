@@ -102,6 +102,7 @@ pub(super) fn empty_array(fc: &mut FnCompiler<'_>, init: usize, reg: Reg) {
         || fc.in_async
         || fc.uses_arguments
         || fc.arguments_lengths
+        || fc.arguments_list
         || !fc.eval_sites.is_empty()
         || !fc.eval_calls.is_empty()
         || !fc.typeof_alias_defs.is_empty()
@@ -205,6 +206,7 @@ pub(super) fn empty_array(fc: &mut FnCompiler<'_>, init: usize, reg: Reg) {
 pub(super) fn local_calls(fc: &mut FnCompiler<'_>, params: usize, start: usize, scratch: Reg) {
     if fc.uses_arguments
         || fc.arguments_lengths
+        || fc.arguments_list
         || !fc.eval_sites.is_empty()
         || !fc.eval_calls.is_empty()
         || !fc.typeof_alias_defs.is_empty()

@@ -14,7 +14,7 @@ use crate::bytecode::*;
 use crate::value::Value;
 
 /// Bumped when this file's layout changes.
-pub const FORMAT: u32 = 9;
+pub const FORMAT: u32 = 10;
 
 pub struct Writer {
     pub out: Vec<u8>,
@@ -398,6 +398,7 @@ fn encode_func(w: &mut Writer, f: &FuncProto, sources: &mut Sources) -> std::ops
         param_count,
         length,
         rest_reg,
+        rest_all,
         arguments_reg,
         args_count_only,
         is_generator,
@@ -433,6 +434,7 @@ fn encode_func(w: &mut Writer, f: &FuncProto, sources: &mut Sources) -> std::ops
     w.opt_u16(*rest_reg);
     w.opt_u16(*arguments_reg);
     for b in [
+        *rest_all,
         *args_count_only,
         *is_generator,
         *is_async,
@@ -530,6 +532,7 @@ fn decode_func(r: &mut Reader, sources: &Sources) -> FuncProto {
     let length = r.u16();
     let rest_reg = r.opt_u16();
     let arguments_reg = r.opt_u16();
+    let rest_all = r.bool();
     let args_count_only = r.bool();
     let is_generator = r.bool();
     let is_async = r.bool();
@@ -575,6 +578,7 @@ fn decode_func(r: &mut Reader, sources: &Sources) -> FuncProto {
         param_count,
         length,
         rest_reg,
+        rest_all,
         arguments_reg,
         args_count_only,
         is_generator,

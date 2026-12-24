@@ -200,6 +200,7 @@ impl<'a> FnCompiler<'a> {
             arguments_reg: None,
             uses_arguments: false,
             arguments_lengths: false,
+            arguments_list: false,
             super_class: None,
             super_home_obj: false,
             super_static: false,

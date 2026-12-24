@@ -499,7 +499,7 @@ impl<'p> Vm<'p> {
         let n = args.len().min(param_count);
         regs[1..1 + n].copy_from_slice(&args[..n]);
         if let Some(rr) = rest_reg {
-            let extra = self.rest_elements(args, param_count)?;
+            let extra = self.rest_elements(args, self.func(func_id as usize).rest_from())?;
             regs[rr as usize] = Value::heap(self.heap.alloc(HeapObj::Array(extra)));
         }
         // `arguments` (a generator that references it) — the spec-shaped object,
@@ -676,7 +676,7 @@ impl<'p> Vm<'p> {
             if args_obj != u32::MAX {
                 // Mapped arguments: each resume re-links the [[ParameterMap]]
                 // to the freshly spliced window.
-                self.gen_args_obj.insert(g, args_obj);
+                self.args_follow_state(g, args_obj);
             }
             // A param-prologue direct eval created a dynamic EvalScope on the
             // (now-parked) frame: keep it resolvable across suspensions.
@@ -1084,6 +1084,10 @@ impl<'p> Vm<'p> {
                     } else {
                         // No `finally` pending: discard the spliced window/frame and
                         // complete the generator with the return value.
+                        let args = self.frames[stop].args_obj;
+                        if args != u32::MAX {
+                            self.args_frame_ends(args);
+                        }
                         self.frames.pop();
                         self.regs.truncate(new_base);
                         let spare = if let HeapObj::Generator(g) = self.heap.get_mut(idx) {
@@ -3689,7 +3693,7 @@ impl<'p> Vm<'p> {
         };
         let rest = match rest_reg {
             Some(rr) => {
-                let extra = self.rest_elements(args, param_count)?;
+                let extra = self.rest_elements(args, self.func(func_id as usize).rest_from())?;
                 Some((rr, Value::heap(self.heap.alloc(HeapObj::Array(extra)))))
             }
             None => None,
@@ -3771,7 +3775,7 @@ impl<'p> Vm<'p> {
             // the whole heap every collection; see `Vm::async_activations`.
             self.async_activations.push(idx);
             if args_obj != u32::MAX {
-                self.gen_args_obj.insert(idx, args_obj);
+                self.args_follow_state(idx, args_obj);
             }
             let settled = if awaited.is_heap() { self.settled_await(awaited.heap_index()) } else { None };
             self.async_wait(idx, awaited, settled);
@@ -3856,17 +3860,26 @@ impl<'p> Vm<'p> {
         let n = args.len().min(param_count);
         regs[1..1 + n].copy_from_slice(&args[..n]);
         if let Some(rr) = rest_reg {
-            let extra = self.rest_elements(args, param_count)?;
+            let extra = self.rest_elements(args, self.func(func_id as usize).rest_from())?;
             regs[rr as usize] = Value::heap(self.heap.alloc(HeapObj::Array(extra)));
-        }
-        // `arguments` (an async generator that references it).
-        if let Some(areg) = arguments_reg {
-            let list = self.copy_arguments(args)?;
-            let arr = Value::heap(self.heap.alloc(HeapObj::Array(list)));
-            regs[areg as usize] = arr;
         }
         // Run the parameter prologue up to `GenStart` (see `alloc_generator`).
         let new_base = self.regs.len();
+        // `arguments` (an async generator that references it): a generator's.
+        let mut args_obj = u32::MAX;
+        if let Some(areg) = arguments_reg {
+            let (is_strict, simple) = {
+                let p = self.func(func_id as usize);
+                (p.is_strict, p.simple_params)
+            };
+            let mapinfo = (!is_strict && simple).then(|| (self.frames.len(), new_base, param_count));
+            let list = self.copy_arguments(args)?;
+            let arr = self.build_arguments_object(list, gen_callee, is_strict, mapinfo);
+            regs[areg as usize] = arr;
+            if mapinfo.is_some() {
+                args_obj = arr.heap_index();
+            }
+        }
         if self.regs_would_overflow(new_base + reg_count) {
             return Err(Thrown::from_static(
                 "RangeError: Maximum call stack size exceeded",
@@ -3877,7 +3890,7 @@ impl<'p> Vm<'p> {
         let stop = self.frames.len();
         self.frames.push(Frame {
             super_done: false,
-            args_obj: u32::MAX,
+            args_obj,
             eval_scope: u32::MAX,
             arg_win: u32::MAX,
             argc: 0,
@@ -3922,6 +3935,9 @@ impl<'p> Vm<'p> {
                 awaiting_return: false,
             })));
         self.async_activations.push(ag);
+        if args_obj != u32::MAX {
+            self.args_follow_state(ag, args_obj);
+        }
         // OrdinaryCreateFromConstructor: honor the callee's `prototype`
         // object; the HeapObj::AsyncGenerator fallback stays %AsyncGenProto%.
         // A REALM-BORN async generator function with a NON-OBJECT `prototype`
@@ -4071,6 +4087,11 @@ impl<'p> Vm<'p> {
 
     /// Mark the generator completed, discarding its parked window + handlers.
     fn async_gen_complete(&mut self, idx: u32) {
+        if let Some(&args) = self.gen_args_obj.get(&idx) {
+            if self.args_state_parked(idx) {
+                self.args_frame_ends(args);
+            }
+        }
         if let HeapObj::AsyncGenerator(g) = self.heap.get_mut(idx) {
             g.state = GenState::Completed;
             g.regs.clear();
@@ -4268,6 +4289,7 @@ impl<'p> Vm<'p> {
                 .copied()
                 .unwrap_or(Value::UNDEFINED),
         });
+        self.relink_mapped_args(idx, stop, new_base);
         if armed {
             (self.async_inline_frame, self.async_inline_activation) = (stop, idx);
         }
@@ -4327,6 +4349,10 @@ impl<'p> Vm<'p> {
                         self.frames[stop].ip = target as usize;
                         self.run_loop(stop)
                     } else {
+                        let args = self.frames[stop].args_obj;
+                        if args != u32::MAX {
+                            self.args_frame_ends(args);
+                        }
                         self.frames.pop();
                         self.regs.truncate(new_base);
                         Ok(v)

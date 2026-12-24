@@ -1066,11 +1066,20 @@ impl<'a> FnCompiler<'a> {
     /// `.length`: the name is not shadowed, and `resolve`, which would ask for
     /// the object, has not been called for this read.
     fn own_arguments_length(&self, m: &ast::Member, prop: &str) -> Option<Reg> {
-        let ast::Expr::Ident(name, ..) = &m.object else {
+        if prop != "length" || m.optional {
+            return None;
+        }
+        self.own_arguments(&m.object)
+    }
+
+    /// The register of this function's own `arguments`, when `e` is that name.
+    /// Nothing asks for the object: the caller says what it is used for.
+    fn own_arguments(&self, e: &ast::Expr) -> Option<Reg> {
+        let ast::Expr::Ident(name, ..) = e else {
             return None;
         };
         let name: &str = name;
-        if prop != "length" || name != "arguments" || m.optional || self.in_generator || self.in_async {
+        if name != "arguments" || self.in_generator || self.in_async {
             return None;
         }
         let r = self.arguments_reg?;
@@ -1081,6 +1090,28 @@ impl<'a> FnCompiler<'a> {
         (slot.reg() == Some(r)).then_some(r)
     }
 
+    /// Use the register `args` of this function's own `arguments` as `kind`
+    /// says, with `f` (`Instr::ArgsObject`).
+    pub(crate) fn use_arguments_list(&mut self, args: Reg, kind: u8, f: Reg) {
+        self.arguments_list = true;
+        self.emit(Instr::ArgsObject { args, kind, f });
+    }
+
+    /// [`Self::own_arguments`] where a list of the arguments may stand in for
+    /// the object.
+    pub(crate) fn listed_arguments(&self, e: &ast::Expr) -> Option<Reg> {
+        self.own_arguments(e).filter(|_| arguments_list_enabled())
+    }
+
+    /// `e` as the operand of a spread, which reads it at once.
+    pub(crate) fn spread_expr(&mut self, e: &ast::Expr) -> R<Reg> {
+        if let Some(r) = self.listed_arguments(e) {
+            self.use_arguments_list(r, crate::bytecode::ARGS_ITER, r);
+            return Ok(r);
+        }
+        self.expr(e)
+    }
+
     /// Decide `arguments` as the function ends: the register its proto
     /// records, and whether the call stores only the argument count there.
     /// A read of `arguments.length` was emitted as a `GetProp` of the register
@@ -1089,12 +1120,50 @@ impl<'a> FnCompiler<'a> {
     /// become `Move`s of the count: no object per call. If something did, they
     /// stay what they are, reads of the real object's `length`, which a
     /// program may have changed.
-    pub(crate) fn settle_arguments(&mut self) -> (Option<Reg>, bool) {
+    ///
+    /// Where nothing but such reads and the uses `Instr::ArgsObject` marks
+    /// asked, the register is that of a rest parameter whose Array holds all
+    /// the arguments: a call makes it in a tenth of the time. Unless they are
+    /// `unmapped`, the object's elements are the parameters, though, so none
+    /// of those may ever be written.
+    pub(crate) fn settle_arguments(
+        &mut self,
+        params: &[String],
+        unmapped: bool,
+        body: &[ast::Stmt],
+    ) -> ArgumentsUse {
+        let object = |arguments_reg, args_count_only| ArgumentsUse {
+            arguments_reg,
+            args_count_only,
+            rest_all: false,
+        };
+        if self.arguments_list {
+            let areg = self.arguments_reg;
+            if !self.uses_arguments
+                && self.rest_reg.is_none()
+                && areg == Some(params.len() as Reg + 1)
+                && (unmapped || capture::never_written(params, body))
+            {
+                self.rest_reg = areg;
+                return ArgumentsUse {
+                    arguments_reg: None,
+                    args_count_only: false,
+                    rest_all: !params.is_empty(),
+                };
+            }
+            // The real object is there from the start.
+            for ins in &mut self.code {
+                if let Instr::ArgsObject { f, .. } = *ins {
+                    *ins = Instr::Move { dst: f, src: f };
+                }
+            }
+            return object(areg, false);
+        }
         if self.uses_arguments {
-            return (self.arguments_reg, false);
+            return object(self.arguments_reg, false);
         }
         let Some(r) = self.arguments_reg.filter(|_| self.arguments_lengths) else {
-            return (None, false);
+            return object(None, false);
         };
         for ins in &mut self.code {
             if let Instr::GetProp { dst, obj, .. } = *ins {
@@ -1103,7 +1172,7 @@ impl<'a> FnCompiler<'a> {
                 }
             }
         }
-        (Some(r), true)
+        object(Some(r), true)
     }
 
     pub(crate) fn static_member(&mut self, m: &ast::Member, prop: &str, dst: Reg) -> R<Reg> {
@@ -1185,6 +1254,19 @@ impl<'a> FnCompiler<'a> {
                 return Err("`super[x]` is only valid in a method".into());
             }
             return Ok(dst);
+        }
+        if let Some(r) = self.listed_arguments(&m.object) {
+            // `arguments[i]`. Not where the key may put something else there.
+            if !m.optional
+                && !matches!(key_expr, ast::Expr::Str(_))
+                && concat_key_literal_prefix(key_expr).is_none()
+                && !super::calls::expr_may_assign_name(key_expr, "arguments")
+            {
+                let key = self.expr(key_expr)?;
+                self.use_arguments_list(r, crate::bytecode::ARGS_KEY, key);
+                self.emit(Instr::GetIndex { dst, obj: r, key });
+                return Ok(dst);
+            }
         }
         let obj = self.recv_expr(&m.object)?;
         let obj = self.pin_operand(&m.object, obj, &[key_expr]);
@@ -1576,7 +1658,7 @@ impl<'a> FnCompiler<'a> {
             if elems.len() == 1 {
                 if let Some(ast::ArrayElem::Spread(s)) = &elems[0] {
                     let save = self.next_reg;
-                    let mut v = self.expr(s)?;
+                    let mut v = self.spread_expr(s)?;
                     if v == dst {
                         let tmp = self.temp();
                         self.emit(Instr::Move { dst: tmp, src: v });
@@ -1615,7 +1697,7 @@ impl<'a> FnCompiler<'a> {
                         });
                     }
                     Some(ast::ArrayElem::Spread(s)) => {
-                        let v = self.expr(s)?;
+                        let v = self.spread_expr(s)?;
                         self.emit(Instr::ArrayAppend {
                             arr: dst,
                             val: v,

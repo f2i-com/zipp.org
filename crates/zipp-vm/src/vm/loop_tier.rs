@@ -5129,6 +5129,20 @@ heavy!(
 );
 
 heavy!(
+    /// `ArgsObject`: on where the list in `a` will do for the use `k`, with
+    /// `b`; the interpreter makes the object.
+    h_args_object,
+    b_args_object,
+    |cx, go, out| {
+        if cx.vm().args_list_will_do(cx.k() as u8, Value::from_bits(cx.get(cx.b()))) {
+            go(cx, cx.after(1))
+        } else {
+            out(cx)
+        }
+    }
+);
+
+heavy!(
     /// `LenOf`: `c = len_of(a)`.
     h_len_of,
     b_len_of,
@@ -5844,6 +5858,7 @@ fn decode(
         Instr::Pad2Conditional { dst, src } => op(h_pad2_cond, src, 0, dst, 0, 0),
         Instr::ForInLive { dst, obj, key } => op(h_for_in_live, obj, key, dst, 0, 0),
         Instr::LenOf { dst, obj } => op(h_len_of, obj, 0, dst, 0, 0),
+        Instr::ArgsObject { args, kind, f } => op(h_args_object, args, f, 0, 0, kind as u64),
         Instr::MakeFunc { dst, func_id: fid } => op(h_make_func, 0, 0, dst, fid, 0),
         Instr::TypeOfSame { dst, a, b, neg } => op(h_typeof_same, a, b, dst, 0, neg as u64),
         Instr::TypeOfIs { dst, a, code: c, neg } => op(h_typeof_is, a, 0, dst, 0, c as u64 | (neg as u64) << 8),

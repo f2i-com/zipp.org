@@ -1024,12 +1024,13 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         // fill zeroed it). The window is exposed, so the array is rooted the
         // moment it lands; no safe point runs before the callee's own.
         if let Some(rreg) = rest_reg {
-            let extra_len = argc.saturating_sub(n);
+            let from = self.func(fid as usize).rest_from().min(argc);
+            let extra_len = argc - from;
             let extra = if extra_len == 0 {
                 Vec::new()
             } else {
                 let mut v = self.heap.take_arr_buf(extra_len);
-                for i in n..argc {
+                for i in from..argc {
                     // SAFETY: as above; i < argc.
                     v.push(Value::from_bits(unsafe { *args.add(i) }));
                 }

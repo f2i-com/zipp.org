@@ -766,6 +766,11 @@ fn validate_func_code(
             | Instr::BigIntFrom { dst, arg: src }
             | Instr::ForInKeys { dst, obj: src }
             | Instr::LenOf { dst, obj: src }
+            | Instr::ArgsObject {
+                args: dst,
+                kind: _,
+                f: src,
+            }
             | Instr::ToConcatKey { dst, src }
             | Instr::SetLiteralProto { obj: dst, val: src }
             | Instr::EndFinally {

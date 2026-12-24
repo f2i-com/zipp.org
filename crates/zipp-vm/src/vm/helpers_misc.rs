@@ -3543,6 +3543,18 @@ pub(crate) extern "efiapi" fn jit_iter_probe(vm: *mut core::ffi::c_void) -> u64 
     Value::bool(vm.array_iter_pristine()).bits()
 }
 
+/// `Instr::ArgsObject`'s question for compiled code (`Vm::args_list_will_do`),
+/// as a boolean Value. A pure read, so no call protocol.
+///
+/// # Safety
+/// `vm` is a valid `*mut Vm` and `f_bits` a Value the running code holds.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_args_list_will_do(vm: *mut core::ffi::c_void, kind: u32, f_bits: u64) -> u64 {
+    // SAFETY: read-only view; the running code holds no conflicting borrow.
+    let vm = unsafe { &*(vm as *const Vm) };
+    Value::bool(vm.args_list_will_do(kind as u8, Value::from_bits(f_bits))).bits()
+}
+
 /// Win64 helper for `RegExpLitProbe`: `Vm::regexp_literal_test_probe_known`
 /// as a boolean Value, a pure read (no allocation, no user code), so no
 /// call protocol. `SELF_CALL_DEOPT`, having done nothing, when the

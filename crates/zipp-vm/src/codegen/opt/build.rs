@@ -1362,6 +1362,12 @@ pub(crate) enum Op {
     TryArrSearch { arr: V, needle: V, is_includes: bool, any: bool },
     /// `LenOf` via `heap.len_of` (pure, total).
     LenOf { obj: V },
+    /// Whether a list of the arguments will do for the use `kind`, with `f`
+    /// (`jit_args_list_will_do`; pure).
+    ArgsList { kind: u8, f: V },
+    /// The same for a read at the key: a non-negative int, with nothing at an
+    /// index of the prototypes. Anything else fails.
+    GuardArgsKey(V),
     /// `ForInKeys` via `heap.forin_keys` (allocates; frame state written first).
     ForInKeys { obj: V, ip: u32 },
     /// `ForInLive` via `heap.forin_live` (may run Proxy trap; frame state written first).
@@ -1534,6 +1540,7 @@ impl Op {
                 | Op::HasProp { .. }
                 | Op::TryArrSearch { .. }
                 | Op::LenOf { .. }
+                | Op::ArgsList { .. }
                 | Op::ForInKeys { .. }
                 | Op::ForInLive { .. }
                 | Op::RegExpLitProbe { .. }
@@ -1856,6 +1863,8 @@ impl Op {
             | Op::ToConcatKey { src: a, .. }
             | Op::CellGet { cell: a, .. }
             | Op::LenOf { obj: a }
+            | Op::ArgsList { f: a, .. }
+            | Op::GuardArgsKey(a)
             | Op::ForInKeys { obj: a, .. }
             | Op::UpvalSet(_, a)
             | Op::IterDone(a)
@@ -2216,6 +2225,8 @@ impl Op {
             | Op::ToConcatKey { src: a, .. }
             | Op::CellGet { cell: a, .. }
             | Op::LenOf { obj: a }
+            | Op::ArgsList { f: a, .. }
+            | Op::GuardArgsKey(a)
             | Op::ForInKeys { obj: a, .. }
             | Op::UpvalSet(_, a)
             | Op::IterDone(a)
@@ -3367,6 +3378,8 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             (vec![key, obj], Some(dst))
         }
         Instr::LenOf { dst, obj } => (vec![obj], Some(dst)),
+        // The list stays what it is, or the interpreter goes on.
+        Instr::ArgsObject { args, f, .. } if top => (vec![args, f], None),
         Instr::ForInKeys { dst, obj } if top => (vec![obj], Some(dst)),
         Instr::ForInLive { dst, obj, key } if top => (vec![obj, key], Some(dst)),
         Instr::SuperGet { dst, .. } if top || a.supers.is_some_and(|m| m.get(&ip).is_some_and(|l| l.kind == SuperKind::Method)) => {
@@ -11867,6 +11880,22 @@ fn translate(
         Instr::LenOf { dst, obj } => {
             let o = b.tagged(defs[obj as usize]);
             defs[dst as usize] = b.emit(Op::LenOf { obj: o }, Rep::Tagged);
+        }
+        Instr::ArgsObject { kind, f: other, .. } => {
+            let s = fs.id(b, defs);
+            if kind == crate::bytecode::ARGS_KEY {
+                let k = b.index_key(defs[other as usize]);
+                b.push_out(Op::GuardArgsKey(k), Rep::Void, Some(s));
+            } else {
+                let v = if kind == crate::bytecode::ARGS_ITER {
+                    b.emit(Op::IterProbe, Rep::Tagged)
+                } else {
+                    let o = b.tagged(defs[other as usize]);
+                    b.emit(Op::ArgsList { kind, f: o }, Rep::Tagged)
+                };
+                let bits = Value::TRUE.bits();
+                b.push_out(Op::GuardBits { v, bits, ip: ip as u32, inlined: true }, Rep::Void, Some(s));
+            }
         }
         Instr::ForInKeys { dst, obj } => {
             let o = b.tagged(defs[obj as usize]);

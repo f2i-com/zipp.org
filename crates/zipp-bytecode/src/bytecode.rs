@@ -92,6 +92,20 @@ pub const ITER_PROBE: u32 = 0x8000;
 /// destructured stepwise, as from [`ITER_PROBE`] on.
 pub const ITER_LIST: u32 = 0x7FFF;
 
+/// `ArgsObject.kind`: the list is read at the key in `f`. An element, or a
+/// number past the last one, answers the same from an Array, while neither
+/// prototype has an indexed property.
+pub const ARGS_KEY: u8 = 0;
+/// `ArgsObject.kind`: the list is the second argument of `f.apply(…)`, which
+/// only reads its elements where `apply` is the built-in one.
+pub const ARGS_APPLY: u8 = 1;
+/// `ArgsObject.kind`: the list is iterated at once, by a spread. An
+/// `arguments` object has its own `@@iterator`, the built-in one of Arrays.
+pub const ARGS_ITER: u8 = 2;
+/// `ArgsObject.kind`: the list is `this` of `f.call(…)`, which copies elements
+/// of it where `f` is the built-in `slice` and `call` the built-in one.
+pub const ARGS_SLICE: u8 = 3;
+
 /// Stack slots a `FinalizeObject` build stages its values in — the baked
 /// JIT helper, the interpreter arm, the bytecode validator, and the compiler's
 /// admission cap (`OBJECT_FINALIZE_MAX_FIELDS` is defined from this) share one
@@ -1588,6 +1602,18 @@ pub enum Instr {
     LenOf {
         dst: Reg,
         obj: Reg,
+    },
+    /// `args` holds the call's arguments as a rest parameter's Array, in a
+    /// function that never lets its `arguments` out of sight: make the real
+    /// `arguments` object of it, in the register, unless the use that comes
+    /// next cannot tell one from the other. `kind` is that use (`ARGS_KEY`…)
+    /// and `f` its other operand. With the real object there already this does
+    /// nothing. Compiled code asks the question and leaves the making to the
+    /// interpreter, so `args` is only read there.
+    ArgsObject {
+        args: Reg,
+        kind: u8,
+        f: Reg,
     },
     /// `dst = obj[key]` — computed member read (array element or object prop).
     GetIndex {
@@ -3203,6 +3229,10 @@ pub struct FuncProto {
     /// or `None`. The VM gathers args beyond `param_count` into a fresh array
     /// and stores it here at call setup. Always `param_count + 1` when present.
     pub rest_reg: Option<u16>,
+    /// `rest_reg` is that of `arguments`, in a function that uses it only as a
+    /// list (`Instr::ArgsObject`): its Array holds ALL the arguments, those of
+    /// the parameters too ([`FuncProto::rest_from`]).
+    pub rest_all: bool,
     /// Register receiving the `arguments` object (an array of all actual args),
     /// built at call setup, when the (non-arrow) function references `arguments`.
     /// `None` if unused.
@@ -3312,6 +3342,16 @@ pub struct FuncProto {
 }
 
 impl FuncProto {
+    /// The first argument the rest parameter's Array holds.
+    #[inline]
+    pub fn rest_from(&self) -> usize {
+        if self.rest_all {
+            0
+        } else {
+            self.param_count as usize
+        }
+    }
+
     /// True iff this function's captures are stored as direct immutable `Value`s
     /// inside `Upvals::Vals` (no `HeapObj::Cell` indirection).
     #[inline]
@@ -4494,6 +4534,7 @@ pub fn placeholder(name: &str) -> FuncProto {
         param_count: 0,
         length: 0,
         rest_reg: None,
+        rest_all: false,
         arguments_reg: None,
         args_count_only: false,
         is_generator: false,

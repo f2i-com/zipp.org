@@ -3382,6 +3382,8 @@ impl<'p> Vm<'p> {
             mapped_count: param_count.min(argc),
             unmapped: 0,
             unmapped_hi: Vec::new(),
+            state: u32::MAX,
+            cells: Vec::new(),
         });
         self.arguments_objs.insert(idx, map);
         if obj_proto != 0 {
@@ -3423,12 +3425,76 @@ impl<'p> Vm<'p> {
         Value::heap(idx)
     }
 
+    /// Whether the use `kind` (`bytecode::ARGS_KEY`…) of a list of the
+    /// arguments, with the other operand `f`, is one an `arguments` object
+    /// would answer the same (`Instr::ArgsObject`). A pure read.
+    #[inline]
+    pub(crate) fn args_list_will_do(&self, kind: u8, f: Value) -> bool {
+        match kind {
+            // An index in the list is an own element of both; one past its end
+            // is looked for in the prototypes, which have none.
+            crate::bytecode::ARGS_KEY => f.is_int() && f.as_int() >= 0 && !self.array_proto_has_index,
+            crate::bytecode::ARGS_APPLY => self.fn_call_apply_pristine(f, "apply"),
+            crate::bytecode::ARGS_ITER => self.array_iter_pristine(),
+            crate::bytecode::ARGS_SLICE => {
+                f.is_heap()
+                    && matches!(self.heap.get(f.heap_index()), HeapObj::Native(id) if *id == native::ARRAY_SLICE)
+                    && self.realm_global_objs.is_empty()
+                    && !self.array_proto_has_index
+                    && self.array_species_proto_is_default()
+                    && self.fn_call_apply_pristine(f, "call")
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the running activation of `func_id` has parameters that are
+    /// elements of an `arguments` object [`Self::make_args_object`] made. Its
+    /// compiled code takes them for its own, so a loop of it stays
+    /// interpreted.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn params_shared(&self, func_id: u32) -> bool {
+        self.frames.last().is_some_and(|f| f.args_obj != u32::MAX && f.func == func_id)
+            && self.func(func_id as usize).rest_all
+    }
+
+    /// `Instr::ArgsObject` where the use can tell: the real object of the
+    /// frame's arguments takes the place of the list of them in `args`. No
+    /// one else has seen the list.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn make_args_object(&mut self, frame_idx: usize, args: u16) {
+        let (func, base, callee) = {
+            let fr = &self.frames[frame_idx];
+            (fr.func as usize, fr.base, fr.callee)
+        };
+        let at = base + args as usize;
+        let list = self.regs[at];
+        if !list.is_heap() || self.arguments_objs.contains_key(&list.heap_index()) {
+            return;
+        }
+        let HeapObj::Array(items) = self.heap.get(list.heap_index()) else {
+            return;
+        };
+        let items = items.to_vec();
+        let (strict, simple, params) = {
+            let p = self.func(func);
+            (p.is_strict, p.simple_params, p.param_count as usize)
+        };
+        let mapinfo = (!strict && simple).then_some((frame_idx, base, params));
+        let obj = self.build_arguments_object(items, callee, strict, mapinfo);
+        self.regs[at] = obj;
+        if mapinfo.is_some() {
+            self.frames[frame_idx].args_obj = obj.heap_index();
+        }
+    }
+
     /// Re-link a resumed generator/async activation's MAPPED `arguments`
     /// object (recorded in `gen_args_obj` at allocation) to the frame just
     /// pushed at `frame_idx`/`base`, so its [[ParameterMap]] aliases the live
-    /// register window again for this resumption. While suspended, the
-    /// liveness check in `args_mapped_get`/`_set` fails and the dense store
-    /// (the escape snapshot) answers instead.
+    /// register window again for this resumption. While suspended, the parked
+    /// window answers (`args_formal`).
     #[inline]
     pub(crate) fn relink_mapped_args(&mut self, state_idx: u32, frame_idx: usize, base: usize) {
         if !self.gen_args_obj.is_empty() {
@@ -3456,49 +3522,69 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// Mapped-arguments [[Get]]: if `idx` is a LIVE mapped arguments object
-    /// and `i` a still-mapped formal index, the formal's register (through
-    /// its cell when captured) IS the current value. `None` = not mapped /
-    /// severed / frame dead → ordinary (dense-store) semantics apply.
-    pub(crate) fn args_mapped_get(&self, idx: u32, i: usize) -> Option<Value> {
+    /// Where formal `i` of the arguments object `idx` is, if that is mapped to
+    /// one still and it outlives the store's copy.
+    fn args_formal(&self, idx: u32, i: usize) -> Option<FormalAt> {
         let m = self.arguments_objs.get(&idx)?.as_ref()?;
         if i >= m.mapped_count || m.is_unmapped(i) {
             return None;
         }
-        let f = self.frames.get(m.frame_idx)?;
-        if f.args_obj != idx || f.base != m.base {
-            return None;
+        if self.frames.get(m.frame_idx).is_some_and(|f| f.args_obj == idx && f.base == m.base) {
+            return Some(FormalAt::Reg(m.base + 1 + i));
         }
-        let v = self.regs[m.base + 1 + i];
-        if v.is_heap() {
-            if matches!(self.heap.get(v.heap_index()), HeapObj::Cell) {
-                return Some(self.heap.cell_get(v.heap_index()));
-            }
+        if m.state != u32::MAX && self.parked_regs(m.state).is_some_and(|r| r.len() > 1 + i) {
+            return Some(FormalAt::Parked(m.state, 1 + i));
+        }
+        m.cells.get(i).filter(|c| c.is_heap()).map(|&c| FormalAt::Cell(c))
+    }
+
+    /// The register window parked in the suspended activation `idx`.
+    fn parked_regs(&self, idx: u32) -> Option<&Vec<Value>> {
+        let (state, regs) = match self.heap.get(idx) {
+            HeapObj::Generator(g) => (g.state, &g.regs),
+            HeapObj::AsyncState(a) => (a.state, &a.regs),
+            HeapObj::AsyncGenerator(g) => (g.state, &g.regs),
+            _ => return None,
+        };
+        matches!(state, GenState::Suspended(_)).then_some(regs)
+    }
+
+    /// Whether the activation `idx` is suspended.
+    pub(crate) fn args_state_parked(&self, idx: u32) -> bool {
+        self.parked_regs(idx).is_some()
+    }
+
+    /// What is in the register of the formal at `at`: its value, or its cell.
+    fn args_formal_raw(&self, at: &FormalAt) -> Value {
+        match *at {
+            FormalAt::Reg(r) => self.regs[r],
+            FormalAt::Parked(g, r) => self.parked_regs(g).map_or(Value::UNDEFINED, |w| w[r]),
+            FormalAt::Cell(c) => c,
+        }
+    }
+
+    /// Mapped-arguments [[Get]]: if `idx` is a mapped arguments object and `i`
+    /// a still-mapped formal index, the formal's register (through its cell
+    /// when captured) IS the current value. `None` = not mapped / severed /
+    /// the frame has ended and no closure has the formal → ordinary
+    /// (dense-store) semantics apply.
+    pub(crate) fn args_mapped_get(&self, idx: u32, i: usize) -> Option<Value> {
+        let v = self.args_formal_raw(&self.args_formal(idx, i)?);
+        if v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Cell) {
+            return Some(self.heap.cell_get(v.heap_index()));
         }
         Some(v)
     }
 
     /// Mapped-arguments [[Set]] companion: write the formal's register
-    /// (through its cell) when `idx`/`i` is live-mapped. The caller still
+    /// (through its cell) when `idx`/`i` is mapped still. The caller still
     /// performs the ordinary store into the dense slot / side table, keeping
     /// the escape store in sync. Returns whether the alias write happened.
     pub(crate) fn args_mapped_set(&mut self, idx: u32, i: usize, val: Value) -> bool {
-        let Some(Some(m)) = self.arguments_objs.get(&idx) else {
+        let Some(at) = self.args_formal(idx, i) else {
             return false;
         };
-        if i >= m.mapped_count || m.is_unmapped(i) {
-            return false;
-        }
-        let (frame_idx, base) = (m.frame_idx, m.base);
-        let live = self
-            .frames
-            .get(frame_idx)
-            .map_or(false, |f| f.args_obj == idx && f.base == base);
-        if !live {
-            return false;
-        }
-        let slot = base + 1 + i;
-        let cur = self.regs[slot];
+        let cur = self.args_formal_raw(&at);
         if cur.is_heap() {
             // Nursery barrier: a mapped-arguments write through a captured
             // CELL bypasses `Heap::cell_set` (which carries the usual one) —
@@ -3510,8 +3596,61 @@ impl<'p> Vm<'p> {
                 return true;
             }
         }
-        self.regs[slot] = val;
+        match at {
+            FormalAt::Reg(r) => self.regs[r] = val,
+            FormalAt::Parked(g, r) => {
+                self.heap.clear_leaf(g);
+                self.heap.write_barrier_val(g, val);
+                let regs = match self.heap.get_mut(g) {
+                    HeapObj::Generator(g) => &mut g.regs,
+                    HeapObj::AsyncState(a) => &mut a.regs,
+                    HeapObj::AsyncGenerator(g) => &mut g.regs,
+                    _ => return false,
+                };
+                regs[r] = val;
+            }
+            FormalAt::Cell(_) => return false,
+        }
         true
+    }
+
+    /// The frame of the mapped arguments object `idx` ends: its elements take
+    /// the formals' last values, and those a closure has stay mapped, to
+    /// their cells.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn args_frame_ends(&mut self, idx: u32) {
+        self.args_sync_dense(idx);
+        let Some(Some(m)) = self.arguments_objs.get(&idx) else {
+            return;
+        };
+        let mapped_count = m.mapped_count;
+        let mut cells = Vec::new();
+        for i in 0..mapped_count {
+            let v = self.args_formal(idx, i).map_or(Value::UNDEFINED, |at| self.args_formal_raw(&at));
+            if v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Cell) {
+                cells.resize(i, Value::UNDEFINED);
+                cells.push(v);
+            }
+        }
+        for &c in &cells {
+            self.heap.write_barrier_val(idx, c);
+        }
+        self.heap.clear_leaf(idx);
+        if let Some(Some(m)) = self.arguments_objs.get_mut(&idx) {
+            m.cells = cells;
+        }
+    }
+
+    /// The activation `state` was just parked with the mapped arguments object
+    /// `args`: every resumption links the two again (`relink_mapped_args`).
+    pub(crate) fn args_follow_state(&mut self, state: u32, args: u32) {
+        self.gen_args_obj.insert(state, args);
+        self.heap.clear_leaf(args);
+        self.heap.write_barrier_val(args, Value::heap(state));
+        if let Some(Some(m)) = self.arguments_objs.get_mut(&args) {
+            m.state = state;
+        }
     }
 
     /// Sever formal `i` from `idx`'s [[ParameterMap]] (map.Delete: a deleted
@@ -3544,7 +3683,15 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// Refresh a LIVE-mapped arguments object's dense slots from the formal
+    /// `Object.freeze` of an arguments object: no element is a formal any more.
+    pub(crate) fn args_unmap_all(&mut self, idx: u32) {
+        self.args_sync_dense(idx);
+        if let Some(Some(m)) = self.arguments_objs.get_mut(&idx) {
+            m.mapped_count = 0;
+        }
+    }
+
+    /// Refresh a mapped arguments object's dense slots from the formal
     /// registers (still-mapped indices only). Called before BULK dense reads
     /// (spread / IterToArray fast paths) that bypass the per-index mapped
     /// [[Get]] hooks; a no-op for everything else.
