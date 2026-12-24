@@ -2730,7 +2730,7 @@ struct GvnEnv {
     statics: FxHashMap<(V, u32, u32), V>,
     classes: FxHashSet<(V, u32, u32, u32, u32)>,
     proto_polys: FxHashSet<(V, u16)>,
-    class_consts: FxHashMap<(u64, u32), V>,
+    class_consts: FxHashMap<(u64, super::super::ClassStamp), V>,
     priv_once: FxHashSet<usize>,
     math_guards: FxHashSet<(Option<V>, u32, u8)>,
     /// `GuardSuper` lanes passed since the last store of a slot or reshape.

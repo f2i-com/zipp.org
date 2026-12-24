@@ -149,8 +149,8 @@ pub(crate) const JIT_ROUTE_DIRTY_OFFSET: usize = core::mem::offset_of!(Vm<'stati
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, route_dirty);
 #[cfg(jit_native)]
-pub(crate) const JIT_MI_CLASS_EPOCH_OFFSET: usize =
-    core::mem::offset_of!(Vm<'static>, mi_class_epoch);
+pub(crate) const JIT_CLASS_EPOCHS_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, class_epochs);
 #[cfg(jit_native)]
 pub(crate) const JIT_CLASS_PROTO_EPOCH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, class_proto_epoch);

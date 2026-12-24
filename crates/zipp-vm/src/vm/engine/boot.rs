@@ -484,6 +484,8 @@ impl<'p> Vm<'p> {
             math_method_bits: [0; crate::bytecode::MATH_FN_COUNT],
             class_values: vec![ClassSlot::default(); program.classes.len()],
             mi_class_epoch: 0,
+            #[cfg(jit_native)]
+            class_epochs: [0; 256],
             class_proto_epoch: 0,
             class_member_gc_epoch: 1,
             class_member_cache: (0..crate::vm::props::CLASS_MEMBER_CACHE_SLOTS)

@@ -952,10 +952,29 @@ impl<'p> Vm<'p> {
             .or(slot.latest)
     }
 
+    /// The declaration `class_id`, evaluated once so far, has another value
+    /// from here on.
+    pub(crate) fn note_class_value_moved(&mut self, class_id: u32) {
+        self.mi_class_epoch = self.mi_class_epoch.wrapping_add(1);
+        #[cfg(jit_native)]
+        {
+            let epoch = &mut self.class_epochs[class_id as usize & 255];
+            *epoch = epoch.wrapping_add(1);
+        }
+        #[cfg(not(jit_native))]
+        let _ = class_id;
+    }
+
+    /// What says that `class_id` still has the value it has now
+    /// ([`Self::class_value_fixed`]).
+    #[cfg(jit_native)]
+    pub(crate) fn class_stamp(&self, class_id: u32) -> crate::codegen::ClassStamp {
+        crate::codegen::ClassStamp { slot: class_id as u8, val: self.class_epochs[class_id as usize & 255] }
+    }
+
     /// The value `LoadClassValue` of `class_id` has for all running code
-    /// while no class is evaluated again (`mi_class_epoch` unmoved): a class
-    /// evaluated exactly once, undecorated or with no replacement. Tier O
-    /// bakes it.
+    /// while its stamp stands (`class_stamp`): a class evaluated exactly
+    /// once, undecorated or with no replacement. Tier O bakes it.
     #[cfg(jit_native)]
     pub(crate) fn class_value_fixed(&self, class_id: u32) -> Option<Value> {
         let slot = self.class_values.get(class_id as usize)?;

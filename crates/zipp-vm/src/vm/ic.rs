@@ -3609,6 +3609,8 @@ impl<'p> Vm<'p> {
         let Some(sites) = self.priv_sites.remove(&class_id) else {
             return;
         };
+        // (A site that holds a private method: `ic_private_call_fill`.)
+        let calls = sites.values().any(|&(_, slot)| slot == super::values::BRAND_ENTRY);
         for (func_id, ip) in sites.into_keys() {
             if let Some(cell) = self.ic_cell(func_id, ip as usize) {
                 cell.own_shape.set(crate::shape::DICT);
@@ -3619,7 +3621,9 @@ impl<'p> Vm<'p> {
         }
         // Compiled calls of the class's private methods guard on this
         // (`ic_private_method_fill`), as on a class member's change.
-        self.class_proto_epoch = self.class_proto_epoch.wrapping_add(1);
+        if calls {
+            self.class_proto_epoch = self.class_proto_epoch.wrapping_add(1);
+        }
     }
 
     /// [`Self::ic_private_method_fill`] for a call `recv.#m()` where `recv`'s

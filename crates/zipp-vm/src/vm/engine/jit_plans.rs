@@ -1646,7 +1646,6 @@ impl<'p> Vm<'p> {
                     new_lane: None,
                     inner_new: rustc_hash::FxHashMap::default(),
                     class_values: rustc_hash::FxHashMap::default(),
-                    class_epoch: 0,
                     class_guard: None,
                     own_method_guard: None,
                     prop_shapes: FxHashMap::default(),
@@ -6120,7 +6119,6 @@ impl<'p> Vm<'p> {
                     new_lane: None,
                     inner_new,
                     class_values,
-                    class_epoch: self.mi_class_epoch,
                     class_guard,
                     own_method_guard,
                     prop_shapes,
@@ -7115,7 +7113,7 @@ impl<'p> Vm<'p> {
                 supers.insert(
                     bi,
                     crate::codegen::SuperInline {
-                        epoch_val: self.mi_class_epoch,
+                        stamp: self.class_stamp(home_class_id),
                         hops: sr.hops,
                         holder_vals_ptr: sr.holder_vals_ptr,
                         holder_slot: sr.holder_slot,
@@ -7382,7 +7380,7 @@ impl<'p> Vm<'p> {
             rustc_hash::FxHashMap::default();
         let mut max_super_regs = 0u16;
         for (bi, instr) in body.iter().enumerate() {
-            let (sr, sname, is_store) = match *instr {
+            let (sr, home, is_store) = match *instr {
                 Instr::SuperGet {
                     home_class_id,
                     name: sname,
@@ -7391,7 +7389,7 @@ impl<'p> Vm<'p> {
                     let skey = &callee.string_constants[sname as usize];
                     (
                         self.ic_super_getter_baked(fid, bi, home_class_id, skey)?,
-                        sname,
+                        home_class_id,
                         false,
                     )
                 }
@@ -7403,13 +7401,12 @@ impl<'p> Vm<'p> {
                     let skey = &callee.string_constants[sname as usize];
                     (
                         self.ic_super_setter_baked(fid, bi, home_class_id, skey)?,
-                        sname,
+                        home_class_id,
                         true,
                     )
                 }
                 _ => continue,
             };
-            let _ = sname;
             let scallee = self.func(sr.fid as usize);
             // The parent accessor must itself be inlinable with NO nested
             // super. A parent SETTER ends in its `this.<field> = x` store
@@ -7435,7 +7432,7 @@ impl<'p> Vm<'p> {
             supers.insert(
                 bi,
                 crate::codegen::SuperInline {
-                    epoch_val: self.mi_class_epoch,
+                    stamp: self.class_stamp(home),
                     hops: sr.hops,
                     holder_vals_ptr: sr.holder_vals_ptr,
                     holder_slot: sr.holder_slot,

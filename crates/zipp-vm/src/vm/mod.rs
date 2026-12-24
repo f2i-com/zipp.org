@@ -3858,6 +3858,10 @@ pub struct Vm<'p> {
     /// the discriminator that makes the inline match the interpreter's live
     /// `class_values[id]` resolution (a mismatch falls to the helper).
     mi_class_epoch: u32,
+    /// The same by class, for compiled code: the entry of a class's id (its
+    /// low byte) moves with it (`codegen::ClassStamp`).
+    #[cfg(jit_native)]
+    class_epochs: [u32; 256],
     /// Bumped whenever a class's member tables stop describing live objects:
     /// the first divergence of its `C.prototype` (`ClassData::proto_dirty`) or
     /// the first instance given an explicit `[[Prototype]]`

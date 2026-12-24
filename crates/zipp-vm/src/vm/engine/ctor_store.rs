@@ -644,7 +644,7 @@ impl<'p> Vm<'p> {
         Vec<Instr>,
         u64,
         rustc_hash::FxHashMap<usize, &'static crate::codegen::NewLanePlan>,
-        rustc_hash::FxHashMap<u32, u64>,
+        rustc_hash::FxHashMap<u32, (u64, crate::codegen::ClassStamp)>,
     )> {
         if !alloc_leaf_enabled()
             || !ctor_store_enabled()
@@ -666,7 +666,7 @@ impl<'p> Vm<'p> {
             match *ins {
                 Instr::LoadClassValue { class_id, .. } => {
                     let v = self.class_value_fixed(class_id)?;
-                    classes.insert(class_id, v.bits());
+                    classes.insert(class_id, (v.bits(), self.class_stamp(class_id)));
                 }
                 Instr::New { arg_base, argc: n, .. } => {
                     // The arguments sit in the body's own temporaries, past
@@ -882,7 +882,6 @@ impl<'p> Vm<'p> {
             new_lane: Some(Box::leak(Box::new(lane))),
             inner_new: rustc_hash::FxHashMap::default(),
             class_values: rustc_hash::FxHashMap::default(),
-            class_epoch: 0,
             class_guard: None,
             own_method_guard: None,
             prop_shapes: rustc_hash::FxHashMap::default(),

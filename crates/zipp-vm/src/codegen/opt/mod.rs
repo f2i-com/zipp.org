@@ -174,15 +174,14 @@ pub(crate) struct OptCallees<'a> {
     pub(crate) proto_methods: super::ProtoPolyPlan,
     pub(crate) proto_data: super::ProtoPolyPlan,
     /// The class values `LoadClassValue` has while no class is evaluated
-    /// again (`Vm::class_value_fixed`), by class id, and the
-    /// `Vm::mi_class_epoch` that says so.
-    pub(crate) class_values: FxHashMap<u32, u64>,
+    /// again (`Vm::class_value_fixed`), by class id, and the stamp that says
+    /// so.
+    pub(crate) class_values: FxHashMap<u32, (u64, super::ClassStamp)>,
     /// For `SuperCtorFetch { home_class_id }`: `(home_heap_idx, parent_bits)`
     /// for classes evaluated once (`Vm::class_value_fixed`, undecorated), valid
-    /// while `Vm::mi_class_epoch == class_epoch` (and `proto_of[home_heap_idx]`
-    /// checked live inline).
-    pub(crate) super_parents: FxHashMap<u32, (u32, u64)>,
-    pub(crate) class_epoch: u32,
+    /// while its stamp stands (and `proto_of[home_heap_idx]` checked live
+    /// inline).
+    pub(crate) super_parents: FxHashMap<u32, (u32, u64, super::ClassStamp)>,
     /// `super.name` reads found to be a plain method (`Vm::opt_super_plan`).
     pub(crate) supers: super::SuperPlan,
     /// The `GetProp` sites with no single-shape plan whose cache holds own
@@ -1616,7 +1615,6 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         new_lanes: &new_lanes,
         class_values: &callees.class_values,
         super_parents: &callees.super_parents,
-        class_epoch: callees.class_epoch,
         supers: &callees.supers,
         poly: &callees.poly,
         poly_getters: &callees.poly_getters,

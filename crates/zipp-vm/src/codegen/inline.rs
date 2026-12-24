@@ -1753,12 +1753,11 @@ pub(crate) fn emit_inline_leaf_call(
             // through its lane. Each miss takes the real call: nothing has been
             // committed, and an instance made before it is unreachable.
             Instr::LoadClassValue { dst: d, class_id } => {
-                let Some(&bits) = plan.class_values.get(&class_id) else {
+                let Some(&(bits, stamp)) = plan.class_values.get(&class_id) else {
                     unreachable!("an allocating leaf's class constant was not planned")
                 };
-                let epoch_off = crate::vm::host_api::JIT_MI_CLASS_EPOCH_OFFSET as i32;
                 dynasm!(ops
-                    ; cmp DWORD [rdi + epoch_off], plan.class_epoch as i32
+                    ; cmp DWORD [rdi + stamp.off()], stamp.val as i32
                     ; jne => fallback
                     ; mov rax, QWORD bits as i64
                     ; mov [rbx + dreg(rg(d))], rax
@@ -2095,10 +2094,9 @@ pub(crate) fn emit_mi_body(
                 // chain) without touching the old prototypes the hop guards watch;
                 // the interpreter re-resolves super via the live class_values, so
                 // catch the swap via the VM epoch (→ helper). One load + compare.
-                let epoch_off = crate::vm::host_api::JIT_MI_CLASS_EPOCH_OFFSET as i32;
                 dynasm!(ops
-                    ; mov ecx, [rdi + epoch_off]
-                    ; cmp ecx, DWORD s.epoch_val as i32
+                    ; mov ecx, [rdi + s.stamp.off()]
+                    ; cmp ecx, DWORD s.stamp.val as i32
                     ; jne => fallback
                 );
                 // ── super-chain hop version guards (catch setPrototypeOf / a
@@ -2175,10 +2173,9 @@ pub(crate) fn emit_mi_body(
                 let s = supers
                     .get(&bi)
                     .expect("build_accessor_shape baked a SuperInline for this op");
-                let epoch_off = crate::vm::host_api::JIT_MI_CLASS_EPOCH_OFFSET as i32;
                 dynasm!(ops
-                    ; mov ecx, [rdi + epoch_off]
-                    ; cmp ecx, DWORD s.epoch_val as i32
+                    ; mov ecx, [rdi + s.stamp.off()]
+                    ; cmp ecx, DWORD s.stamp.val as i32
                     ; jne => fallback
                 );
                 for &(idx, ver) in &s.hops {
@@ -2939,7 +2936,7 @@ pub(crate) enum LaneStep {
     /// dst. Emitted with rax/rcx only — the boxed emitter's copy of this
     /// block clobbers rdx and r10, which ARE lane value homes.
     SuperGuard {
-        epoch_val: u32,
+        stamp: super::ClassStamp,
         hops_at: u16,
         hops_len: u16,
         holder_vals_ptr: u64,
@@ -3585,7 +3582,7 @@ impl LaneBuilder<'_> {
 /// flattener instead of by the emitter).
 #[derive(Clone)]
 pub(crate) struct MiSuperGuard {
-    pub(crate) epoch_val: u32,
+    pub(crate) stamp: super::ClassStamp,
     pub(crate) hops: Vec<(u32, u32)>,
     pub(crate) holder_vals_ptr: u64,
     pub(crate) holder_slot: u32,
@@ -3749,7 +3746,7 @@ fn mi_flatten(
                 guards.insert(
                     flat.len(),
                     MiSuperGuard {
-                        epoch_val: s.epoch_val,
+                        stamp: s.stamp,
                         hops: s.hops.clone(),
                         holder_vals_ptr: s.holder_vals_ptr,
                         holder_slot: s.holder_slot,
@@ -4245,7 +4242,7 @@ fn build_lane_inner(
                 }
                 b.hop_pool.extend_from_slice(&g.hops);
                 b.steps.push(LaneStep::SuperGuard {
-                    epoch_val: g.epoch_val,
+                    stamp: g.stamp,
                     hops_at: at as u16,
                     hops_len: g.hops.len() as u16,
                     holder_vals_ptr: g.holder_vals_ptr,
@@ -5093,17 +5090,16 @@ fn emit_typed_lane(
             // would silently corrupt live intermediates. r13 (the version
             // array base) is valid — a v1 lane runs no allocating helper.
             LaneStep::SuperGuard {
-                epoch_val,
+                stamp,
                 hops_at,
                 hops_len,
                 holder_vals_ptr,
                 holder_slot,
                 fn_bits,
             } => {
-                let epoch_off = crate::vm::host_api::JIT_MI_CLASS_EPOCH_OFFSET as i32;
                 dynasm!(ops
-                    ; mov ecx, [rdi + epoch_off]
-                    ; cmp ecx, DWORD epoch_val as i32
+                    ; mov ecx, [rdi + stamp.off()]
+                    ; cmp ecx, DWORD stamp.val as i32
                     ; jne => fallback
                 );
                 for &(idx, ver) in

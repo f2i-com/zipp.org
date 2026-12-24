@@ -4604,7 +4604,7 @@ impl Em<'_> {
                 let lane = &f.super_lanes[lane as usize];
                 let versions = crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32;
                 dynasm!(self.ops
-                    ; cmp DWORD [rdi + crate::vm::host_api::JIT_MI_CLASS_EPOCH_OFFSET as i32], lane.epoch as i32
+                    ; cmp DWORD [rdi + lane.stamp.off()], lane.stamp.val as i32
                     ; jne => stub
                     ; mov r11, [rdi + versions]
                 );
@@ -12318,7 +12318,7 @@ impl Em<'_> {
                 let stub = self.use_stub(fs);
                 let (d, st) = self.dst_gpr(v);
                 dynasm!(self.ops
-                    ; cmp DWORD [rdi + crate::vm::host_api::JIT_MI_CLASS_EPOCH_OFFSET as i32], epoch as i32
+                    ; cmp DWORD [rdi + epoch.off()], epoch.val as i32
                     ; jne => stub
                     ; mov Rq(d), QWORD bits as i64
                 );
@@ -13388,18 +13388,16 @@ impl Em<'_> {
             Op::SuperCtorFetch {
                 home_class_id,
                 baked,
-                epoch,
             } => {
                 let (d, st) = self.dst_gpr(v);
-                if let Some((home_idx, parent_bits)) = baked {
+                if let Some((home_idx, parent_bits, stamp)) = baked {
                     let scf_done = self.ops.new_dynamic_label();
                     let scf_slow = self.ops.new_dynamic_label();
                     let scf_baked = self.ops.new_dynamic_label();
-                    let epoch_off = crate::vm::host_api::JIT_MI_CLASS_EPOCH_OFFSET as i32;
                     let proto_len_off = crate::vm::host_api::JIT_PROTO_LEN_OFFSET as i32;
                     let proto_raw_off = crate::vm::host_api::JIT_PROTO_RAW_OFFSET as i32;
                     dynasm!(self.ops
-                        ; cmp DWORD [rdi + epoch_off], epoch as i32
+                        ; cmp DWORD [rdi + stamp.off()], stamp.val as i32
                         ; jne => scf_slow
                         ; mov eax, home_idx as i32
                         ; cmp rax, QWORD [rdi + proto_len_off]

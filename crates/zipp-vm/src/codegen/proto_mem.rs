@@ -3956,9 +3956,12 @@ pub(crate) fn compile_proto_mem(
     atoms: &crate::codegen::AtomSet,
     lit_shapes: &crate::codegen::LitShapes,
     // `LoadClassValue` constants (`Vm::class_value_fixed`) and `SuperCtorFetch`
-    // `(home_idx, parent_bits)` constants by class id, valid while
-    // `Vm::mi_class_epoch` is the third value.
-    class_consts: (&FxHashMap<u32, u64>, &FxHashMap<u32, (u32, u64)>, u32),
+    // `(home_idx, parent_bits)` constants by class id, valid while their
+    // stamps stand.
+    class_consts: (
+        &FxHashMap<u32, (u64, crate::codegen::ClassStamp)>,
+        &FxHashMap<u32, (u32, u64, crate::codegen::ClassStamp)>,
+    ),
     // Canonical VM-wide property key IDs indexed by `name_idx`.
     prop_key_ids: &[u32],
     // Constant enum-object switch jump-table plans keyed by chain start ip.
@@ -6398,15 +6401,14 @@ pub(crate) fn compile_proto_mem(
                 } else {
                     None
                 };
-                if let Some((home_idx, parent_bits)) = fixed {
+                if let Some((home_idx, parent_bits, stamp)) = fixed {
                     let scf_slow = ops.new_dynamic_label();
                     let scf_baked = ops.new_dynamic_label();
                     let scf_store = ops.new_dynamic_label();
-                    let epoch_off = crate::vm::host_api::JIT_MI_CLASS_EPOCH_OFFSET as i32;
                     let proto_len_off = crate::vm::host_api::JIT_PROTO_LEN_OFFSET as i32;
                     let proto_raw_off = crate::vm::host_api::JIT_PROTO_RAW_OFFSET as i32;
                     dynasm!(ops
-                        ; cmp DWORD [rdi + epoch_off], class_consts.2 as i32
+                        ; cmp DWORD [rdi + stamp.off()], stamp.val as i32
                         ; jne => scf_slow
                         ; mov eax, home_idx as i32
                         ; cmp rax, QWORD [rdi + proto_len_off]
@@ -10293,16 +10295,13 @@ pub(crate) fn compile_proto_mem(
             }
             Instr::LoadClassValue { dst, class_id } => {
                 // A class evaluated once (`Vm::class_value_fixed`): its value
-                // as long as no class has been evaluated since this compile
-                // (`mi_class_epoch`, which every evaluation moves). Otherwise,
-                // and on a moved epoch, the helper below.
+                // until it is evaluated again. Otherwise, the helper below.
                 let fixed = if meter.is_none() { class_consts.0.get(&class_id).copied() } else { None };
                 let done = ops.new_dynamic_label();
-                if let Some(bits) = fixed {
+                if let Some((bits, stamp)) = fixed {
                     let slow = ops.new_dynamic_label();
-                    let epoch_off = crate::vm::host_api::JIT_MI_CLASS_EPOCH_OFFSET as i32;
                     dynasm!(ops
-                        ; cmp DWORD [rdi + epoch_off], class_consts.2 as i32
+                        ; cmp DWORD [rdi + stamp.off()], stamp.val as i32
                         ; jne => slow
                         ; mov rax, QWORD bits as i64
                         ; mov [rbx + dreg(dst)], rax
@@ -11599,7 +11598,6 @@ pub(crate) fn make(
         (
             &plans.opt_callees.class_values,
             &plans.opt_callees.super_parents,
-            plans.opt_callees.class_epoch,
         ),
         &plans.prop_key_ids,
         &plans.enum_switches,

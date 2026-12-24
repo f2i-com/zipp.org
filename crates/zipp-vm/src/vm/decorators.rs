@@ -862,7 +862,10 @@ impl<'p> Vm<'p> {
                 d.replacement = cur;
                 // The class's name reads as that from here on
                 // (`Vm::class_value_fixed`).
-                self.mi_class_epoch = self.mi_class_epoch.wrapping_add(1);
+                if let HeapObj::Class(c) = self.heap.get(class.heap_index()) {
+                    let id = c.class_id;
+                    self.note_class_value_moved(id);
+                }
             }
         }
         // `C[Symbol.metadata]` — non-enumerable, writable, configurable. Defined

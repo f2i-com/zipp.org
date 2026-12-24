@@ -98,5 +98,29 @@ const say = (tag, ...v) => out.push(tag + ' ' + v.map(show).join(','));
   class L extends Array { get size() { return 9; } foo() { } }
   say('subclass', ...reads.map((f) => hot(f, new L(3))));
 }
+// Classes evaluated again while code that relies on them, and on others, is hot.
+{
+function load(tag){
+ class Base{static n=tag+'n';m(){return tag+'m';}get g(){return tag+'g';}set s(v){this.w=tag+v;}}
+ class Der extends Base{constructor(){super();this.t=new.target===Der;}m(){return super.m()+'>';}get g(){return super.g+'>';}set s(v){super.s=v+'>';}name1(){return Der.n;}self(){return new Der().t;}}
+ return Der;
+}
+class Fix{static k=1;m(){return Fix.k;}} class Fix2 extends Fix{m(){return super.m()+1;}}
+const use=(D,n)=>{let r='';const d=new D();for(let i=0;i<n;i++){d.s=i;r=d.m()+d.g+d.w+d.name1()+d.self()+new Fix2().m();}return r;};
+const res=[];const A=load('a');res.push(use(A,3000));const B=load('b');res.push(use(A,3000),use(B,3000));const C=load('c');
+for(let i=0;i<6;i++)res.push(use(A,400),use(B,400),use(C,400));Fix.k=5;res.push(use(A,400));
+out.push(...res);
+}
+
+// Classes built in one loop through one base constructor, their statics changing.
+{
+class Base{static made=0;constructor(v){Base.made++;this.k=new.target.kind;this.v=v;}}
+class P extends Base{static kind='p';}class Q extends Base{static kind='q';}class R extends Q{}class S extends Base{static get kind(){return 's'+(this===S);}}
+const run=()=>{let o='';for(let i=0;i<600;i++){const a=new P(i),b=new Q(i),c=new R(i),d=new S(i);if(i%150===149)o+=a.k+b.k+c.k+d.k+a.v+' ';}return o;};
+const L=[run(),run()];P.kind='P';L.push(run());Q.kind={toString(){return 'obj'}};L.push(run());R.kind='r';L.push(run());delete Q.kind;L.push(run());
+Base.kind='base';L.push(run());Object.setPrototypeOf(R,P);L.push(run());Object.defineProperty(P,'kind',{get(){return 'gp'}});L.push(run());
+function mk(K){const M=class extends Base{static kind=K;};return ()=>{let s='';for(let i=0;i<300;i++){const o=new M(i);if(i%100===0)s+=o.k;}return s;};}
+L.push(mk('m1')(),mk('m2')(),mk('m3')());L.push(Base.made);out.push(...L);
+}
 const print1 = typeof console !== 'undefined' ? (s) => console.log(s) : print;
 print1(out.join('\n'));

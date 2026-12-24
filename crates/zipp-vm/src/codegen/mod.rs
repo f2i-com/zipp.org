@@ -838,11 +838,11 @@ pub(crate) enum SuperKind {
 
 /// `super.name` of a class evaluated once, found to be the plain function
 /// `bits` (`Vm::ic_super_method_baked` and its accessor twins): so while no
-/// class has been evaluated again (`epoch`), every object walked holds its
+/// is not evaluated again (`stamp`), every object walked holds its
 /// version (`hops`), and the holder's slot still holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SuperLane {
-    pub epoch: u32,
+    pub stamp: ClassStamp,
     pub hops: Vec<(u32, u32)>,
     pub slot_addr: u64,
     pub bits: u64,
@@ -1632,6 +1632,24 @@ pub struct NewLanePlan {
     pub vals: Vec<NewLaneVal>,
 }
 
+/// That a class is still the one value its declaration has had: the counter
+/// of `Vm::class_epochs` its id has, and what that was when code came to rely
+/// on it (`Vm::class_stamp`).
+#[cfg(jit_native)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ClassStamp {
+    pub slot: u8,
+    pub val: u32,
+}
+
+#[cfg(jit_native)]
+impl ClassStamp {
+    /// The counter's place in the `Vm`.
+    pub(crate) fn off(self) -> i32 {
+        crate::vm::host_api::JIT_CLASS_EPOCHS_OFFSET as i32 + 4 * i32::from(self.slot)
+    }
+}
+
 /// A static data member a site names (`Vm::plan_statics`).
 #[cfg(jit_native)]
 #[derive(Clone, Debug)]
@@ -2178,10 +2196,9 @@ pub struct LeafInlinePlan {
     /// `New` (`Vm::plan_alloc_leaf`).
     pub inner_new: FxHashMap<usize, &'static NewLanePlan>,
     /// The value a body `LoadClassValue` reads, by class id: the class as
-    /// evaluated once (`Vm::class_value_fixed`), valid while `mi_class_epoch`
-    /// is `class_epoch`, as Tier C's own `LoadClassValue` constant.
-    pub class_values: FxHashMap<u32, u64>,
-    pub class_epoch: u32,
+    /// evaluated once (`Vm::class_value_fixed`), valid while its stamp
+    /// stands, as Tier C's own `LoadClassValue` constant.
+    pub class_values: FxHashMap<u32, (u64, ClassStamp)>,
     /// A `CallMethod` site's class-method lane (`ClassReadLane`): the receiver
     /// in `this_reg` at the lane's shape and class proves the method is
     /// `callee_bits`, so this guard replaces the callee identity check, and a
@@ -2370,7 +2387,7 @@ impl LeafInlinePlan {
 /// version guards re-check the prototype chain each call (a `setPrototypeOf` /
 /// method reassignment on the chain bumps a hop version → fall to the helper).
 pub struct SuperInline {
-    /// Class-redefinition guard: the `mi_class_epoch` value baked at compile
+    /// Class-redefinition guard: the home class's stamp baked at compile
     /// time. Emitted code reads the live field relative to its VM argument;
     /// `ScriptState` may move between persistent entries. A re-executed class declaration swaps
     /// `class_values[home_class_id]` to a new class WITHOUT mutating the old
@@ -2378,7 +2395,7 @@ pub struct SuperInline {
     /// the discriminator that catches it (→ fall to the helper, which resolves
     /// super against the live `class_values[id]`). Mirrors the interpreter's
     /// `ic_super_method` `home == class_values[home_class_id]` check.
-    pub epoch_val: u32,
+    pub stamp: ClassStamp,
     /// Super-chain hop version guards `(heap_idx, version)`, anchor..holder.
     pub hops: Vec<(u32, u32)>,
     /// Holder's `vals` base + the method's slot + its baked function Value bits:

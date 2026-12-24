@@ -27,7 +27,7 @@ use rustc_hash::FxHashMap;
 use crate::bytecode::{BitwiseOp, FuncProto, Instr, MathFn};
 use crate::value::Value;
 
-use super::super::{SuperKind, BIG_LIT_BIT, ELEM_ARRAY, ELEM_INTS, ELEM_NUMS};
+use super::super::{ClassStamp, SuperKind, BIG_LIT_BIT, ELEM_ARRAY, ELEM_INTS, ELEM_NUMS};
 use super::{MathIntrinsicGuard, PropShapePlan};
 
 /// An SSA value: an index into `Func::insts`.
@@ -238,10 +238,9 @@ pub(crate) struct Inputs<'a> {
     pub(crate) generic: Option<&'a rustc_hash::FxHashSet<u32>>,
     /// The `New` sites with Tier C's allocation lane (`CrossSite::new_lane`).
     pub(crate) new_lanes: &'a FxHashMap<usize, &'static super::super::NewLanePlan>,
-    /// `OptCallees::class_values`, `super_parents`, and `class_epoch`.
-    pub(crate) class_values: &'a FxHashMap<u32, u64>,
-    pub(crate) super_parents: &'a FxHashMap<u32, (u32, u64)>,
-    pub(crate) class_epoch: u32,
+    /// `OptCallees::class_values` and `super_parents`.
+    pub(crate) class_values: &'a FxHashMap<u32, (u64, ClassStamp)>,
+    pub(crate) super_parents: &'a FxHashMap<u32, (u32, u64, ClassStamp)>,
     /// `OptCallees::poly`.
     pub(crate) poly: &'a FxHashMap<usize, Vec<(u32, u32)>>,
     pub(crate) supers: &'a super::super::SuperPlan,
@@ -851,9 +850,9 @@ pub(crate) enum Op {
     BigLow64(V),
     /// `<upvalue idx> = v`; a const or TDZ cell fails.
     UpvalSet(u16, V),
-    /// A class value fixed while `Vm::mi_class_epoch` is `epoch`; a class
+    /// A class value fixed while `epoch` stands; a class
     /// evaluated since fails.
-    ClassConst { bits: u64, epoch: u32 },
+    ClassConst { bits: u64, epoch: ClassStamp },
     /// `obj[key]` (`key` an i32, a double or boxed): a present element of a
     /// dense Array through its mirror, else `keyed_get_stub` / `jit_get_index`,
     /// else (when `!inlined`) the whole `GetIndex` at `ip` as a call-out
@@ -1292,11 +1291,10 @@ pub(crate) enum Op {
         arg_reg: u16,
     },
     /// `SuperCtorFetch`: inline `proto_of[home_idx]` / baked `parent_bits` under
-    /// `mi_class_epoch`, else `jit_super_ctor_fetch`.
+    /// its stamp, else `jit_super_ctor_fetch`.
     SuperCtorFetch {
         home_class_id: u32,
-        baked: Option<(u32, u64)>,
-        epoch: u32,
+        baked: Option<(u32, u64, ClassStamp)>,
     },
     /// Native-to-native `SuperCtor` via `<stub:super_ctor>`, falling back to
     /// `jit_super_ctor_ic` when any guard misses.
@@ -5573,9 +5571,9 @@ struct Fn<'a> {
     ta_regs: &'a [u16],
     /// `Jit::ta_site_kinds`.
     ta_kinds: &'a [u8],
-    /// `Inputs::class_values`, `super_parents`, and `class_epoch` (none in a callee).
-    class_values: Option<(&'a FxHashMap<u32, u64>, u32)>,
-    super_parents: Option<(&'a FxHashMap<u32, (u32, u64)>, u32)>,
+    /// `Inputs::class_values` and `super_parents` (none in a callee).
+    class_values: Option<&'a FxHashMap<u32, (u64, ClassStamp)>>,
+    super_parents: Option<&'a FxHashMap<u32, (u32, u64, ClassStamp)>>,
     /// `Inputs::poly` (none in a callee).
     poly: Option<&'a FxHashMap<usize, Vec<(u32, u32)>>>,
     /// The private-name sites' lanes.
@@ -7167,7 +7165,6 @@ fn build_with(
         super_lanes: Vec::new(),
         recv_shape: None,
         class_values: inputs.class_values,
-        class_epoch: inputs.class_epoch,
         new_at,
         virts: Vec::new(),
         ctor_next: None,
@@ -7346,8 +7343,8 @@ fn build_with(
         new_lanes: Some(inputs.new_lanes),
         ta_regs: &top_ta,
         ta_kinds: inputs.ta_kinds,
-        class_values: Some((inputs.class_values, inputs.class_epoch)),
-        super_parents: Some((inputs.super_parents, inputs.class_epoch)),
+        class_values: Some(inputs.class_values),
+        super_parents: Some(inputs.super_parents),
         poly: Some(inputs.poly),
         const_props: Some(inputs.const_props),
         supers: Some(inputs.supers),
@@ -8627,10 +8624,10 @@ fn translate(
             };
             defs[dst as usize] = b.push_out(op, Rep::Tagged, Some(s));
         }
-        Instr::LoadClassValue { dst, class_id } if !f.generic(ip) && f.class_values.is_some_and(|(m, _)| m.contains_key(&class_id)) => {
-            let (m, epoch) = f.class_values.expect("checked");
+        Instr::LoadClassValue { dst, class_id } if !f.generic(ip) && f.class_values.is_some_and(|m| m.contains_key(&class_id)) => {
+            let (bits, epoch) = f.class_values.expect("checked")[&class_id];
             let s = fs.id(b, defs);
-            defs[dst as usize] = b.push_out(Op::ClassConst { bits: m[&class_id], epoch }, Rep::Tagged, Some(s));
+            defs[dst as usize] = b.push_out(Op::ClassConst { bits, epoch }, Rep::Tagged, Some(s));
         }
         Instr::LoadClassValue { dst, class_id } => {
             let s = fs.id(b, defs);
@@ -11437,15 +11434,11 @@ fn translate(
             }
         }
         Instr::SuperCtorFetch { dst, home_class_id } => {
-            let (baked, epoch) = match f.super_parents {
-                Some((m, ep)) => (m.get(&home_class_id).copied(), ep),
-                None => (None, 0),
-            };
+            let baked = f.super_parents.and_then(|m| m.get(&home_class_id).copied());
             defs[dst as usize] = b.push_out(
                 Op::SuperCtorFetch {
                     home_class_id,
                     baked,
-                    epoch,
                 },
                 Rep::Tagged,
                 None,
@@ -11773,9 +11766,8 @@ struct Builder<'a> {
     super_lanes: Vec<super::super::SuperLane>,
     /// The receiver of the setter being inlined and its shape.
     recv_shape: Option<(V, u32)>,
-    /// `Inputs::class_values` and `class_epoch`, for inlined callees.
-    class_values: &'a FxHashMap<u32, u64>,
-    class_epoch: u32,
+    /// `Inputs::class_values`, for inlined callees.
+    class_values: &'a FxHashMap<u32, (u64, ClassStamp)>,
     /// The top level's `New`s to build in line.
     new_at: rustc_hash::FxHashSet<usize>,
     /// The instances under construction, innermost last.
@@ -13156,7 +13148,7 @@ impl Builder<'_> {
             new_lanes: None,
             ta_regs: &[],
             ta_kinds: &callee_info.ta_kinds,
-            class_values: Some((self.class_values, self.class_epoch)),
+            class_values: Some(self.class_values),
             super_parents: None,
             poly: Some(&callee_info.poly),
             const_props: Some(&callee_info.const_props),
@@ -13339,7 +13331,7 @@ impl Builder<'_> {
             new_lanes: None,
             ta_regs: &[],
             ta_kinds: &callee_info.ta_kinds,
-            class_values: Some((self.class_values, self.class_epoch)),
+            class_values: Some(self.class_values),
             super_parents: None,
             poly: Some(&callee_info.poly),
             const_props: Some(&callee_info.const_props),

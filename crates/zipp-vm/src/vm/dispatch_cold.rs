@@ -1046,7 +1046,7 @@ impl<'p> Vm<'p> {
                 // per round (a mixin, a factory) ran the methods and
                 // constructors of all its others through the slow paths.
                 if first.is_some() {
-                    self.mi_class_epoch = self.mi_class_epoch.wrapping_add(1);
+                    self.note_class_value_moved(class_id);
                 }
                 // The class value itself carries the lexical brand chain so the
                 // ctor / field initializers / static blocks (frame.callee = the
@@ -6583,7 +6583,7 @@ impl<'p> Vm<'p> {
                     }
                     Instr::LoadClassValue { class_id, .. } => {
                         if let Some(v) = self.class_value_fixed(class_id) {
-                            opt_callees.class_values.insert(class_id, v.bits());
+                            opt_callees.class_values.insert(class_id, (v.bits(), self.class_stamp(class_id)));
                         }
                     }
                     Instr::SuperCtorFetch { home_class_id, .. } => {
@@ -6594,7 +6594,7 @@ impl<'p> Vm<'p> {
                                     let pbits = c
                                         .parent
                                         .map_or(Value::UNDEFINED.bits(), |p| Value::heap(p).bits());
-                                    opt_callees.super_parents.insert(home_class_id, (hi, pbits));
+                                    opt_callees.super_parents.insert(home_class_id, (hi, pbits, self.class_stamp(home_class_id)));
                                 }
                             }
                         }
@@ -6706,7 +6706,6 @@ impl<'p> Vm<'p> {
                     opt_callees.super_ctors.insert(ip, plan);
                 }
             }
-            opt_callees.class_epoch = self.mi_class_epoch;
             for lane in class_read.values() {
                 if matches!(self.heap.get(lane.class), HeapObj::Class(c)
                     if c.parent.is_none() && !c.proto_dirty && !c.reproto_instances)
@@ -6970,7 +6969,7 @@ impl<'p> Vm<'p> {
                             Instr::LoadClassValue { class_id, .. } => {
                                 match self.class_value_fixed(*class_id) {
                                     Some(v) => {
-                                        opt_callees.class_values.insert(*class_id, v.bits());
+                                        opt_callees.class_values.insert(*class_id, (v.bits(), self.class_stamp(*class_id)));
                                     }
                                     None => classes_known = false,
                                 }
@@ -7108,7 +7107,7 @@ impl<'p> Vm<'p> {
                 match *instr {
                     Instr::LoadClassValue { class_id, .. } => {
                         if let Some(v) = self.class_value_fixed(class_id) {
-                            opt_callees.class_values.insert(class_id, v.bits());
+                            opt_callees.class_values.insert(class_id, (v.bits(), self.class_stamp(class_id)));
                         }
                     }
                     Instr::SuperCtorFetch { home_class_id, .. } => {
@@ -7119,7 +7118,7 @@ impl<'p> Vm<'p> {
                                     let pbits = c
                                         .parent
                                         .map_or(Value::UNDEFINED.bits(), |p| Value::heap(p).bits());
-                                    opt_callees.super_parents.insert(home_class_id, (hi, pbits));
+                                    opt_callees.super_parents.insert(home_class_id, (hi, pbits, self.class_stamp(home_class_id)));
                                 }
                             }
                         }
@@ -7127,7 +7126,6 @@ impl<'p> Vm<'p> {
                     _ => {}
                 }
             }
-            opt_callees.class_epoch = self.mi_class_epoch;
         }
         let main_consts = main_const_fold_enabled() && !self.program.const_globals.is_empty();
         let fn_globals = fn_global_fold_enabled();
@@ -7331,7 +7329,7 @@ impl<'p> Vm<'p> {
             plan.insert(
                 ip,
                 crate::codegen::SuperLane {
-                    epoch: self.mi_class_epoch,
+                    stamp: self.class_stamp(home),
                     hops: m.hops,
                     slot_addr: m.holder_vals_ptr + 8 * u64::from(m.holder_slot),
                     bits: m.fn_bits,
