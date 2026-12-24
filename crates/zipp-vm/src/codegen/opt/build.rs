@@ -1612,6 +1612,8 @@ impl Op {
         matches!(
             self,
             Op::IterPure { .. }
+                // The iterator's own `next` or the collections' stub first.
+                | Op::IterStep { .. }
                 | Op::SetPropAdd { .. }
                 | Op::CallOut {
                     lane: CallLane::Prop { .. } | CallLane::SetProp { .. },
