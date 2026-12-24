@@ -1006,7 +1006,7 @@ pub(crate) fn mem_can_compile(proto: &FuncProto, const_strs: &FxHashMap<u32, u64
         {
             continue;
         }
-        if async_body && matches!(*instr, Instr::Await { .. }) {
+        if async_body && (matches!(*instr, Instr::Await { .. }) || async_iter_op(instr)) {
             continue;
         }
         match *instr {
@@ -1546,6 +1546,14 @@ fn tierc_operands_in_bounds(instr: &Instr, reg_count: u16, code_len: usize) -> b
         Instr::ArrayAppend { arr, val, .. } => return reg(arr) && reg(val),
         Instr::GenStart => return true,
         Instr::Yield { dst, val } | Instr::Await { dst, val } => return reg(dst) && reg(val),
+        Instr::GetAsyncIterator { dst, src, sync_dst } => return reg(dst) && reg(src) && reg(sync_dst),
+        Instr::ForAwaitNext { dst, iter, idx, next, sync } => {
+            return reg(dst) && reg(iter) && reg(idx) && reg(next) && reg(sync)
+        }
+        Instr::AsyncIterReturnStep { dst, has_dst, iter, ret, sync } => {
+            return reg(dst) && reg(has_dst) && reg(iter) && reg(ret) && reg(sync)
+        }
+        Instr::RequireObject { val } => return reg(val),
         Instr::GetIteratorObj { dst, src } => return reg(dst) && reg(src),
         Instr::IterDelegate { value_dst, done_dst, ret_dst, iter, mode, sent } => {
             return [value_dst, done_dst, ret_dst, iter, mode, sent].into_iter().all(reg)
@@ -3512,6 +3520,18 @@ env_off_switch! {
     fn lazy_frame_free_enabled() = "ZIPP_NO_LAZY_FRAME_FREE"
 }
 
+/// The steps of a `for await` loop, which an async function's body makes
+/// through one helper (`jit_async_iter_op`).
+fn async_iter_op(i: &Instr) -> bool {
+    matches!(
+        i,
+        Instr::GetAsyncIterator { .. }
+            | Instr::ForAwaitNext { .. }
+            | Instr::AsyncIterReturnStep { .. }
+            | Instr::RequireObject { .. }
+    )
+}
+
 /// Whether `proto`'s unmetered Tier C body may run with no frame of its own:
 /// every bracket is lazy, so compiled code never holds a handler (the exit
 /// stubs defer a push that finds no frame of the body's, `jit_lazy_push`), no
@@ -4119,6 +4139,15 @@ pub(crate) fn compile_proto_mem(
         if let Instr::PushHandler { catch_target, .. } = *instr {
             if (catch_target as usize) < n {
                 targeted[catch_target as usize] = true;
+            }
+        }
+    }
+    // Such a step writes registers of its own (`Vm::async_iter_op`), so what
+    // follows it starts a block.
+    if proto.is_async {
+        for ip in 1..n {
+            if async_iter_op(&proto.code[ip - 1]) {
+                targeted[ip] = true;
             }
         }
     }
@@ -11288,6 +11317,60 @@ pub(crate) fn compile_proto_mem(
                 if let Some((vb, icb)) = refetch {
                     emit_refetch_pinned(&mut ops, vb, Some(icb));
                 }
+                emit_region_bail(&mut ops, ip, bail, epilogue);
+            }
+            Instr::GetAsyncIterator { .. }
+            | Instr::ForAwaitNext { .. }
+            | Instr::AsyncIterReturnStep { .. }
+            | Instr::RequireObject { .. }
+                if proto.is_async =>
+            {
+                let checked = ops.new_dynamic_label();
+                if let Instr::RequireObject { val } = proto.code[ip] {
+                    // An object with a shape is one.
+                    dynasm!(ops
+                        ; mov rax, [rbx + dreg(val)]
+                        ; mov ecx, eax
+                        ; shr rax, 48
+                        ; cmp eax, 0x7FFD
+                        ; jne >unknown
+                        ; mov r8, [rdi + crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                        ; shl rcx, 4
+                        ; cmp DWORD [r8 + rcx], crate::shape::DICT as i32
+                        ; jne => checked
+                        ; unknown:
+                    );
+                }
+                let packed_fip = ((func_id as u64) << 32) | ip as u64;
+                dynasm!(ops
+                    ; mov rcx, rdi
+                    ; mov rdx, rbx
+                    ; mov r8, QWORD packed_fip as i64
+                    ; mov rax, QWORD crate::vm::jit_async_iter_op as *const () as usize as i64
+                    ; call rax
+                    ; .bytes crate::codegen::CMP_DEOPT
+                    ; je => bail
+                    ; .bytes crate::codegen::CMP_THREW
+                    ; je => bail
+                );
+                if matches!(proto.code[ip], Instr::ForAwaitNext { .. }) && ip + 2 < n {
+                    let go_on = ops.new_dynamic_label();
+                    dynasm!(ops
+                        ; test eax, eax
+                        ; je => go_on
+                    );
+                    if let Some((vb, icb)) = refetch {
+                        emit_refetch_pinned(&mut ops, vb, Some(icb));
+                    }
+                    dynasm!(ops
+                        ; jmp => labels[ip + 2]
+                        ; => go_on
+                    );
+                }
+                if let Some((vb, icb)) = refetch {
+                    emit_refetch_pinned(&mut ops, vb, Some(icb));
+                }
+                dynasm!(ops ; => checked);
                 emit_region_bail(&mut ops, ip, bail, epilogue);
             }
             Instr::GetIteratorObj { dst, .. } if proto.is_generator => {

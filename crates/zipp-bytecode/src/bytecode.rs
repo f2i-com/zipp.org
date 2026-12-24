@@ -678,39 +678,48 @@ pub enum Instr {
     RequireObject {
         val: Reg,
     },
-    /// One async `yield*` THROW-delegation step: `dst = iter.throw(exc)`. Looks up the
-    /// inner iterator's `throw`; if it is absent (undefined/null) or not callable,
-    /// throws a TypeError (the spec's "iterator has no throw" case). Otherwise calls
-    /// it with `exc` and writes the (to-be-awaited) result into `dst`.
+    /// One async `yield*` THROW-delegation step: `dst = iter.throw(exc)`, to be
+    /// awaited. `has_dst` is false, and nothing called, when the inner iterator
+    /// has no `throw`; for a sync one (`sync`) that is its wrapper's to deal
+    /// with (%AsyncFromSyncIteratorPrototype%.throw), whose promise `dst` gets.
     AsyncIterThrowStep {
         dst: Reg,
+        has_dst: Reg,
         iter: Reg,
         exc: Reg,
+        sync: Reg,
     },
     /// One async `yield*` NEXT-delegation step: `dst = next_fn.call(iter, sent)`. Like
     /// `ForAwaitNext` but uses the `next` method CACHED once at GetIterator time
     /// (`next_fn`) — the spec's IteratorRecord.[[NextMethod]] is not re-read each step —
     /// and forwards `sent` (the value passed to the OUTER generator's `.next(v)`) so a
     /// delegated iterator observes it (and `arguments.length === 1`). A built-in
-    /// generator/positional source ignores `next_fn` (cursor via `idx`).
+    /// generator/positional source ignores `next_fn` (cursor via `idx`). `sync`
+    /// as for `ForAwaitNext`.
     AsyncIterNextStep {
         dst: Reg,
         iter: Reg,
         idx: Reg,
         sent: Reg,
         next_fn: Reg,
+        sync: Reg,
     },
     /// One async `yield*` RETURN-delegation step. Looks up the inner iterator's
     /// `return`: if absent (undefined/null), sets `has_dst` to false (the yield* loop
     /// then makes the OUTER generator return `ret`); otherwise calls it with `ret`,
     /// sets `has_dst` true and writes the (to-be-awaited) result into `dst`.
     /// With `ret == dst` the call passes no argument: a `for await` loop's
-    /// AsyncIteratorClose (7.4.13), which calls `return()` bare.
+    /// AsyncIteratorClose (7.4.13), which calls `return()` bare. When `sync`
+    /// says the iterator is a sync one, the method is
+    /// %AsyncFromSyncIteratorPrototype%.return: `has_dst` is true whether or
+    /// not there is a `return`, and what goes wrong rejects the promise in
+    /// `dst` instead of throwing.
     AsyncIterReturnStep {
         dst: Reg,
         has_dst: Reg,
         iter: Reg,
         ret: Reg,
+        sync: Reg,
     },
     /// `yield*` suspension point: yield `val` like `Yield`, but on resume DELIVER
     /// the resume MODE (0 = next, 1 = throw, 2 = return) into `mode_dst` and the
@@ -814,14 +823,18 @@ pub enum Instr {
         src: Reg,
         sync_dst: Reg,
     },
-    /// `for await` step: writes the next RESULT to `dst` — a Promise (async
-    /// iterator / async generator), or a `{value, done}` object (sync iterable,
-    /// positional via the `idx` cursor). The loop then `await`s `dst`, so a sync
-    /// `{value,done}` passes straight through and an async one suspends.
+    /// `for await` step: calls `next`, the method read once as the loop starts,
+    /// and writes to `dst` what the loop then awaits: the promise of an async
+    /// iterator, or for a sync one (`sync`) the promise that
+    /// %AsyncFromSyncIteratorPrototype%.next makes, which becomes
+    /// `{value: await value, done}` or rejects with whatever went wrong. A
+    /// built-in iterable that iterates as made is walked by the cursor `idx`.
     ForAwaitNext {
         dst: Reg,
         iter: Reg,
         idx: Reg,
+        next: Reg,
+        sync: Reg,
     },
     /// `dst = GetSuperConstructor()` for a `super(...)` call — fetched BEFORE the
     /// argument list is evaluated (spec SuperCall order: GetNewTarget,
@@ -1009,20 +1022,6 @@ pub enum Instr {
         val: Reg,
         class_id: u32,
         named: bool,
-    },
-    /// AsyncFromSyncIteratorContinuation(step): from a SYNC iterator's raw
-    /// `{value, done}` result, build the spec's capability promise that
-    /// resolves to `{ value: await value, done }`. Runs in ordinary dispatch
-    /// context, synchronously inside the next() turn — the value's observable
-    /// constructor read (PromiseResolve) happens BEFORE any job runs, and the
-    /// unwrap costs exactly one reaction job (the spec's extra hop). `iter` is
-    /// the SYNC iterator (the record's [[Iterator]]): with done == false it is
-    /// closed when PromiseResolve aborts or the awaited value rejects
-    /// (closeOnRejection — spec steps 7 and 13), before the capability rejects.
-    AsyncFromSyncStep {
-        dst: Reg,
-        step: Reg,
-        iter: Reg,
     },
     /// `dst = Array(args…)` / `new Array(args…)`: a single numeric arg makes an
     /// array of that length (holes → undefined); otherwise an array of the args.

@@ -374,16 +374,6 @@ impl<'a> FnCompiler<'a> {
                         );
                     }
                 };
-                // Iterators of for-of frames BETWEEN here and the target close
-                // (innermost first); the target loop's own exit path closes its.
-                let iters: Vec<(Reg, bool)> = self.loop_ctx[idx + 1..]
-                    .iter()
-                    .rev()
-                    .filter_map(|c| c.iter_close.map(|r| (r, c.iter_async)))
-                    .collect();
-                for (it, is_await) in iters {
-                    self.emit_iter_close(it, is_await);
-                }
                 self.emit_loop_jump(idx, true);
             }
             S::Continue(label) => {
@@ -405,14 +395,6 @@ impl<'a> FnCompiler<'a> {
                         );
                     }
                 };
-                let iters: Vec<(Reg, bool)> = self.loop_ctx[idx + 1..]
-                    .iter()
-                    .rev()
-                    .filter_map(|c| c.iter_close.map(|r| (r, c.iter_async)))
-                    .collect();
-                for (it, is_await) in iters {
-                    self.emit_iter_close(it, is_await);
-                }
                 self.emit_loop_jump(idx, false);
             }
             S::Labeled { label, body } => {

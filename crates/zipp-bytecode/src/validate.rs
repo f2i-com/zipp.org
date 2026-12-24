@@ -841,11 +841,6 @@ fn validate_func_code(
                 val_dst: a,
                 val: b,
             }
-            | Instr::AsyncIterThrowStep {
-                dst,
-                iter: a,
-                exc: b,
-            }
             | Instr::YieldDelegate {
                 mode_dst: dst,
                 val_dst: a,
@@ -855,16 +850,6 @@ fn validate_func_code(
                 dst,
                 src: a,
                 sync_dst: b,
-            }
-            | Instr::ForAwaitNext {
-                dst,
-                iter: a,
-                idx: b,
-            }
-            | Instr::AsyncFromSyncStep {
-                dst,
-                step: a,
-                iter: b,
             }
             | Instr::CallSpread {
                 dst,
@@ -973,12 +958,6 @@ fn validate_func_code(
                 callee: b,
                 this_v: c,
             }
-            | Instr::AsyncIterReturnStep {
-                dst,
-                has_dst: a,
-                iter: b,
-                ret: c,
-            }
             | Instr::CallWithThisSpread {
                 dst,
                 callee: a,
@@ -1035,12 +1014,26 @@ fn validate_func_code(
                 callee: key,
                 this_v: scratch,
             }
-            | Instr::AsyncIterNextStep {
+            | Instr::AsyncIterThrowStep {
+                dst,
+                has_dst: a,
+                iter: obj,
+                exc: key,
+                sync: scratch,
+            }
+            | Instr::ForAwaitNext {
                 dst,
                 iter: a,
                 idx: obj,
-                sent: key,
-                next_fn: scratch,
+                next: key,
+                sync: scratch,
+            }
+            | Instr::AsyncIterReturnStep {
+                dst,
+                has_dst: a,
+                iter: obj,
+                ret: key,
+                sync: scratch,
             }
             | Instr::ArrayFrom {
                 dst,
@@ -1070,6 +1063,11 @@ fn validate_func_code(
                 reg(idx)?;
                 if next != NO_REG {
                     reg(next)?;
+                }
+            }
+            Instr::AsyncIterNextStep { dst, iter, idx, sent, next_fn, sync } => {
+                for r in [dst, iter, idx, sent, next_fn, sync] {
+                    reg(r)?;
                 }
             }
             Instr::IterDelegate {

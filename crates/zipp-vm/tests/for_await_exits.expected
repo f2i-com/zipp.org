@@ -1,0 +1,439 @@
+break array gave b turn 4
+break set gave b turn 4
+break map gave b turn 4
+break string gave b turn 4
+break entries gave b turn 4
+gen closed
+break gen gave b turn 5
+agen closed
+break agen gave b turn 5
+gen closed
+break helper gave b turn 5
+break bare gave b turn 4
+break nullReturn gave b turn 4
+break badReturn threw a TypeError turn 4
+return 0
+break withReturn gave b turn 5
+done read
+value read
+break returnReads gave b turn 5
+break returnPrimitive threw a TypeError turn 4
+break returnUndefined threw a TypeError turn 4
+break returnThrows threw from return turn 4
+return read
+break returnGetter threw from getter turn 0
+break returnRejects threw late turn 5
+break returnPromise gave b turn 5
+break returnDoneThrows threw done threw turn 4
+break asyncBare gave b turn 2
+areturn 0
+break asyncReturn gave b turn 3
+break asyncReturnPrimitive threw a TypeError turn 3
+break asyncReturnPlain gave b turn 3
+break asyncReturnThrows threw from return turn 2
+break asyncReturnRejects threw from return turn 3
+return array gave r turn 4
+return set gave r turn 4
+return map gave r turn 4
+return string gave r turn 4
+return entries gave r turn 4
+gen closed
+return gen gave r turn 5
+agen closed
+return agen gave r turn 5
+gen closed
+return helper gave r turn 5
+return bare gave r turn 4
+return nullReturn gave r turn 4
+return badReturn threw a TypeError turn 4
+return 0
+return withReturn gave r turn 5
+done read
+value read
+return returnReads gave r turn 5
+return returnPrimitive threw a TypeError turn 4
+return returnUndefined threw a TypeError turn 4
+return returnThrows threw from return turn 4
+return read
+return returnGetter threw from getter turn 0
+return returnRejects threw late turn 5
+return returnPromise gave r turn 5
+return returnDoneThrows threw done threw turn 4
+return asyncBare gave r turn 2
+areturn 0
+return asyncReturn gave r turn 3
+return asyncReturnPrimitive threw a TypeError turn 3
+return asyncReturnPlain gave r turn 3
+return asyncReturnThrows threw from return turn 2
+return asyncReturnRejects threw from return turn 3
+throw array threw body turn 4
+throw set threw body turn 4
+throw map threw body turn 4
+throw string threw body turn 4
+throw entries threw body turn 4
+gen closed
+throw gen threw body turn 5
+agen closed
+throw agen threw body turn 5
+gen closed
+throw helper threw body turn 5
+throw bare threw body turn 4
+throw nullReturn threw body turn 4
+throw badReturn threw body turn 4
+return 0
+throw withReturn threw body turn 5
+done read
+value read
+throw returnReads threw body turn 5
+throw returnPrimitive threw body turn 4
+throw returnUndefined threw body turn 4
+throw returnThrows threw body turn 4
+return read
+throw returnGetter threw from getter turn 0
+throw returnRejects threw body turn 5
+throw returnPromise threw body turn 5
+throw returnDoneThrows threw body turn 4
+throw asyncBare threw body turn 2
+areturn 0
+throw asyncReturn threw body turn 3
+throw asyncReturnPrimitive threw body turn 3
+throw asyncReturnPlain threw body turn 3
+throw asyncReturnThrows threw body turn 2
+throw asyncReturnRejects threw body turn 3
+outer array gave o turn 7
+outer set gave o turn 7
+outer map gave o turn 7
+outer string gave o turn 7
+outer entries gave o turn 7
+gen closed
+outer gen gave o turn 7
+agen closed
+outer agen gave o turn 6
+gen closed
+outer helper gave o turn 7
+outer bare gave o turn 7
+outer nullReturn gave o turn 7
+outer badReturn threw a TypeError turn 4
+return 0
+return 0
+outer withReturn gave o turn 9
+done read
+value read
+done read
+value read
+outer returnReads gave o turn 9
+outer returnPrimitive threw a TypeError turn 4
+outer returnUndefined threw a TypeError turn 4
+outer returnThrows threw from return turn 4
+return read
+outer returnGetter threw from getter turn 0
+outer returnRejects threw late turn 5
+outer returnPromise gave o turn 9
+outer returnDoneThrows threw done threw turn 4
+outer asyncBare gave o turn 3
+areturn 0
+areturn 0
+outer asyncReturn gave o turn 5
+outer asyncReturnPrimitive threw a TypeError turn 3
+outer asyncReturnPlain gave o turn 5
+outer asyncReturnThrows threw from return turn 2
+outer asyncReturnRejects threw from return turn 3
+nested array gave n turn 7
+nested set gave n turn 7
+nested map gave n turn 7
+nested string gave n turn 7
+nested entries gave n turn 7
+gen closed
+nested gen gave n turn 8
+agen closed
+nested agen gave n turn 8
+gen closed
+nested helper gave n turn 8
+nested bare gave n turn 7
+nested nullReturn gave n turn 7
+nested badReturn threw a TypeError turn 7
+return 0
+nested withReturn gave n turn 8
+done read
+value read
+nested returnReads gave n turn 8
+nested returnPrimitive threw a TypeError turn 7
+nested returnUndefined threw a TypeError turn 7
+nested returnThrows threw from return turn 7
+return read
+nested returnGetter threw from getter turn 0
+nested returnRejects threw late turn 8
+nested returnPromise gave n turn 8
+nested returnDoneThrows threw done threw turn 7
+nested asyncBare gave n turn 5
+areturn 0
+nested asyncReturn gave n turn 6
+nested asyncReturnPrimitive threw a TypeError turn 6
+nested asyncReturnPlain gave n turn 6
+nested asyncReturnThrows threw from return turn 5
+nested asyncReturnRejects threw from return turn 6
+pattern array threw a TypeError turn 7
+pattern set threw a TypeError turn 7
+pattern map threw a TypeError turn 7
+pattern string threw a TypeError turn 7
+pattern entries threw a TypeError turn 7
+gen closed
+pattern gen threw a TypeError turn 9
+agen closed
+pattern agen threw a TypeError turn 9
+gen closed
+pattern helper threw a TypeError turn 9
+pattern bare threw a TypeError turn 7
+pattern nullReturn threw a TypeError turn 7
+pattern badReturn threw a TypeError turn 7
+return 0
+return 0
+pattern withReturn threw a TypeError turn 9
+done read
+value read
+done read
+value read
+pattern returnReads threw a TypeError turn 9
+pattern returnPrimitive threw a TypeError turn 7
+pattern returnUndefined threw a TypeError turn 7
+pattern returnThrows threw a TypeError turn 7
+return read
+pattern returnGetter threw from getter turn 0
+pattern returnRejects threw a TypeError turn 9
+pattern returnPromise threw a TypeError turn 9
+pattern returnDoneThrows threw a TypeError turn 7
+pattern asyncBare threw a TypeError turn 3
+areturn 0
+areturn 0
+pattern asyncReturn threw a TypeError turn 5
+pattern asyncReturnPrimitive threw a TypeError turn 5
+pattern asyncReturnPlain threw a TypeError turn 5
+pattern asyncReturnThrows threw a TypeError turn 3
+pattern asyncReturnRejects threw a TypeError turn 5
+nextOnce gave 1 turn 6
+nextOnceSync gave 1 turn 11
+nextReplaced gave 0,1,2,3,4 turn 6
+primitiveStep threw a TypeError turn 2
+primitiveStepSync threw a TypeError turn 2
+undefinedStep threw a TypeError turn 2
+nextThrows threw next threw turn 2
+nextThrowsAsync threw next threw turn 1
+nextMissing threw a TypeError turn 2
+nextMissingAsync threw a TypeError turn 1
+emptyArray gave e turn 3
+wholeArray gave 6 turn 9
+promises gave 6 turn 9
+arrayWithReturn gave ok turn 4
+break array gave b turn 4
+break set gave b turn 4
+break map gave b turn 4
+break string gave b turn 4
+break entries gave b turn 4
+gen closed
+break gen gave b turn 5
+agen closed
+break agen gave b turn 5
+gen closed
+break helper gave b turn 5
+break bare gave b turn 4
+break nullReturn gave b turn 4
+break badReturn threw a TypeError turn 4
+return 0
+break withReturn gave b turn 5
+done read
+value read
+break returnReads gave b turn 5
+break returnPrimitive threw a TypeError turn 4
+break returnUndefined threw a TypeError turn 4
+break returnThrows threw from return turn 4
+return read
+break returnGetter threw from getter turn 0
+break returnRejects threw late turn 5
+break returnPromise gave b turn 5
+break returnDoneThrows threw done threw turn 4
+break asyncBare gave b turn 2
+areturn 0
+break asyncReturn gave b turn 3
+break asyncReturnPrimitive threw a TypeError turn 3
+break asyncReturnPlain gave b turn 3
+break asyncReturnThrows threw from return turn 2
+break asyncReturnRejects threw from return turn 3
+return array gave r turn 4
+return set gave r turn 4
+return map gave r turn 4
+return string gave r turn 4
+return entries gave r turn 4
+gen closed
+return gen gave r turn 5
+agen closed
+return agen gave r turn 5
+gen closed
+return helper gave r turn 5
+return bare gave r turn 4
+return nullReturn gave r turn 4
+return badReturn threw a TypeError turn 4
+return 0
+return withReturn gave r turn 5
+done read
+value read
+return returnReads gave r turn 5
+return returnPrimitive threw a TypeError turn 4
+return returnUndefined threw a TypeError turn 4
+return returnThrows threw from return turn 4
+return read
+return returnGetter threw from getter turn 0
+return returnRejects threw late turn 5
+return returnPromise gave r turn 5
+return returnDoneThrows threw done threw turn 4
+return asyncBare gave r turn 2
+areturn 0
+return asyncReturn gave r turn 3
+return asyncReturnPrimitive threw a TypeError turn 3
+return asyncReturnPlain gave r turn 3
+return asyncReturnThrows threw from return turn 2
+return asyncReturnRejects threw from return turn 3
+throw array threw body turn 4
+throw set threw body turn 4
+throw map threw body turn 4
+throw string threw body turn 4
+throw entries threw body turn 4
+gen closed
+throw gen threw body turn 5
+agen closed
+throw agen threw body turn 5
+gen closed
+throw helper threw body turn 5
+throw bare threw body turn 4
+throw nullReturn threw body turn 4
+throw badReturn threw body turn 4
+return 0
+throw withReturn threw body turn 5
+done read
+value read
+throw returnReads threw body turn 5
+throw returnPrimitive threw body turn 4
+throw returnUndefined threw body turn 4
+throw returnThrows threw body turn 4
+return read
+throw returnGetter threw from getter turn 0
+throw returnRejects threw body turn 5
+throw returnPromise threw body turn 5
+throw returnDoneThrows threw body turn 4
+throw asyncBare threw body turn 2
+areturn 0
+throw asyncReturn threw body turn 3
+throw asyncReturnPrimitive threw body turn 3
+throw asyncReturnPlain threw body turn 3
+throw asyncReturnThrows threw body turn 2
+throw asyncReturnRejects threw body turn 3
+outer array gave o turn 7
+outer set gave o turn 7
+outer map gave o turn 7
+outer string gave o turn 7
+outer entries gave o turn 7
+gen closed
+outer gen gave o turn 7
+agen closed
+outer agen gave o turn 6
+gen closed
+outer helper gave o turn 7
+outer bare gave o turn 7
+outer nullReturn gave o turn 7
+outer badReturn threw a TypeError turn 4
+return 0
+return 0
+outer withReturn gave o turn 9
+done read
+value read
+done read
+value read
+outer returnReads gave o turn 9
+outer returnPrimitive threw a TypeError turn 4
+outer returnUndefined threw a TypeError turn 4
+outer returnThrows threw from return turn 4
+return read
+outer returnGetter threw from getter turn 0
+outer returnRejects threw late turn 5
+outer returnPromise gave o turn 9
+outer returnDoneThrows threw done threw turn 4
+outer asyncBare gave o turn 3
+areturn 0
+areturn 0
+outer asyncReturn gave o turn 5
+outer asyncReturnPrimitive threw a TypeError turn 3
+outer asyncReturnPlain gave o turn 5
+outer asyncReturnThrows threw from return turn 2
+outer asyncReturnRejects threw from return turn 3
+nested array gave n turn 7
+nested set gave n turn 7
+nested map gave n turn 7
+nested string gave n turn 7
+nested entries gave n turn 7
+gen closed
+nested gen gave n turn 8
+agen closed
+nested agen gave n turn 8
+gen closed
+nested helper gave n turn 8
+nested bare gave n turn 7
+nested nullReturn gave n turn 7
+nested badReturn threw a TypeError turn 7
+return 0
+nested withReturn gave n turn 8
+done read
+value read
+nested returnReads gave n turn 8
+nested returnPrimitive threw a TypeError turn 7
+nested returnUndefined threw a TypeError turn 7
+nested returnThrows threw from return turn 7
+return read
+nested returnGetter threw from getter turn 0
+nested returnRejects threw late turn 8
+nested returnPromise gave n turn 8
+nested returnDoneThrows threw done threw turn 7
+nested asyncBare gave n turn 5
+areturn 0
+nested asyncReturn gave n turn 6
+nested asyncReturnPrimitive threw a TypeError turn 6
+nested asyncReturnPlain gave n turn 6
+nested asyncReturnThrows threw from return turn 5
+nested asyncReturnRejects threw from return turn 6
+pattern array threw a TypeError turn 7
+pattern set threw a TypeError turn 7
+pattern map threw a TypeError turn 7
+pattern string threw a TypeError turn 7
+pattern entries threw a TypeError turn 7
+gen closed
+pattern gen threw a TypeError turn 9
+agen closed
+pattern agen threw a TypeError turn 9
+gen closed
+pattern helper threw a TypeError turn 9
+pattern bare threw a TypeError turn 7
+pattern nullReturn threw a TypeError turn 7
+pattern badReturn threw a TypeError turn 7
+return 0
+return 0
+pattern withReturn threw a TypeError turn 9
+done read
+value read
+done read
+value read
+pattern returnReads threw a TypeError turn 9
+pattern returnPrimitive threw a TypeError turn 7
+pattern returnUndefined threw a TypeError turn 7
+pattern returnThrows threw a TypeError turn 7
+return read
+pattern returnGetter threw from getter turn 0
+pattern returnRejects threw a TypeError turn 9
+pattern returnPromise threw a TypeError turn 9
+pattern returnDoneThrows threw a TypeError turn 7
+pattern asyncBare threw a TypeError turn 3
+areturn 0
+areturn 0
+pattern asyncReturn threw a TypeError turn 5
+pattern asyncReturnPrimitive threw a TypeError turn 5
+pattern asyncReturnPlain threw a TypeError turn 5
+pattern asyncReturnThrows threw a TypeError turn 3
+pattern asyncReturnRejects threw a TypeError turn 5
+438 1241816856

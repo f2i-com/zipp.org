@@ -169,6 +169,11 @@ impl<'p> Vm<'p> {
         let native = match self.heap.get(cv.heap_index()) {
             HeapObj::Native(id) => Some(*id),
             HeapObj::Object(m) if m.is_ctor && jit_ctor_call_enabled() => None,
+            HeapObj::BoundResolver { .. } => {
+                // SAFETY: the arguments are in the caller's window.
+                let args = unsafe { caller_base_ptr.add(packed_args as u16 as usize) };
+                return self.jit_resolver_call(cv, args, argc);
+            }
             // `pushAll(a, list)`, `apply` bound to `push`.
             HeapObj::Bound { target, this, args } if args.is_empty() => {
                 let (target, this) = (*target, *this);
@@ -180,6 +185,56 @@ impl<'p> Vm<'p> {
             return None;
         }
         self.jit_plain_native_call_run(caller_base_ptr, packed_fip, packed_args, argc, cv, native)
+    }
+
+    /// A compiled call of `cv` when it is a promise's own resolve or reject
+    /// function (`new Promise(r => r(x))`), as the interpreter's Call makes it.
+    #[cfg(jit_native)]
+    #[inline(never)]
+    fn jit_resolver_call(&mut self, cv: Value, args: *const u64, argc: u16) -> Option<u64> {
+        let HeapObj::BoundResolver { promise, is_reject, pair } = *self.heap.get(cv.heap_index()) else {
+            return None;
+        };
+        if self.at_call_cap() {
+            self.osr_deopt_exempt = true;
+            return Some(crate::codegen::SELF_CALL_DEOPT);
+        }
+        self.maybe_gc();
+        // SAFETY: `args` holds `argc` values.
+        let arg = if argc == 0 { Value::UNDEFINED } else { Value::from_bits(unsafe { *args }) };
+        if self.resolver_pair_fire(pair) {
+            if is_reject {
+                self.reject(promise, arg);
+            } else {
+                self.resolve(promise, arg);
+            }
+        }
+        Some(Value::UNDEFINED.bits())
+    }
+
+    /// `p.then(f)` or `p.then(f, g)` from compiled code, the method read as
+    /// `callee`: the intrinsic on a promise nothing was changed about, whose
+    /// species reads no program can see. `None`, with nothing done, for
+    /// anything else.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn jit_promise_then_call(&mut self, this: Value, callee: u64, args: *const u64, argc: u32) -> Option<u64> {
+        if !self.is_promise_then(callee) || argc == 0 || !this.is_heap() || self.jit.metered() {
+            return None;
+        }
+        self.jit_promise_then_run(this.heap_index(), args, argc)
+    }
+
+    #[cfg(jit_native)]
+    #[inline(never)]
+    fn jit_promise_then_run(&mut self, idx: u32, args: *const u64, argc: u32) -> Option<u64> {
+        if !self.realm_global_objs.is_empty() || !self.promise_plain_unobservable(idx) {
+            return None;
+        }
+        self.maybe_gc();
+        // SAFETY: `args` holds `argc` values, in the caller's window.
+        let arg = |i: u32| if i < argc { Value::from_bits(unsafe { *args.add(i as usize) }) } else { Value::UNDEFINED };
+        Some(self.perform_plain_promise_then(idx, arg(0), arg(1)).bits())
     }
 
     /// What a plain call of `callee` enters: the target of a function bound
@@ -733,6 +788,10 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 crate::vm::helpers_misc::crossstats::decline(
                     crate::vm::helpers_misc::crossstats::DECL_NO_ENTRY,
                 );
+                if !SAME_PROTO_ARROW2 && argc <= 8 && self.is_suspending_fid(fid) {
+                    let this = method_this.unwrap_or(Value::UNDEFINED);
+                    return self.jit_start_suspending_args(fid, closure, cv, this, args, argc);
+                }
                 // Read once: this is the decline every call to a callee
                 // without an entry takes, and an environment read per call
                 // (a UTF-16 conversion and a system call on Windows) was a
@@ -1539,6 +1598,20 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 return self.jit_cross_call_impl::<false>(caller_base_ptr, args, packed, callee.bits(), Some(recv));
             }
         }
+        if let Some(callee) = self.jit_suspending_method(packed_fip, recv) {
+            let packed = argc as u64 | ((caller_regs as u64) << 16);
+            return self.jit_cross_call_impl::<false>(caller_base_ptr, args, packed, callee.bits(), Some(recv));
+        }
+        // `p.then(f)` of a promise nothing was changed about.
+        if key == "then"
+            && argc != 0
+            && matches!(self.heap.get(recv.heap_index()), HeapObj::Promise { .. })
+            && !self.jit.metered()
+        {
+            if let Some(bits) = self.jit_promise_then_run(recv.heap_index(), args, argc.into()) {
+                return bits;
+            }
+        }
         // A class value's static data method (`Probe.make(s)`,
         // `Entity.isEntity(o)`): the method cache keeps no way for a class
         // receiver (`ic_recv_map` wants an object), so these declined to the
@@ -1571,15 +1644,24 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         } else if matches!(self.heap.get(recv.heap_index()), HeapObj::Class(_)) {
             match self.jit_class_static_callee(recv, key) {
                 Some(f) => {
-                    crate::vm::helpers_misc::warm_mega_method_memo(self, recv, func_id, name, key);
+                    if !self.is_suspending_fn(f) {
+                        crate::vm::helpers_misc::warm_mega_method_memo(self, recv, func_id, name, key);
+                    }
                     f
                 }
                 None => return SELF_CALL_DEOPT,
             }
-        } else if let Some((_fid, _closure, callee)) = self.ic_call_method(func_id, ip, recv, key) {
+        } else if let Some((_fid, _closure, callee)) = {
+            self.ic_suspending = Value::UNDEFINED;
+            self.ic_call_method(func_id, ip, recv, key)
+        } {
             if !crate::vm::helpers_misc::mega_method_memo_is_warm(self, recv, func_id, name) {
                 crate::vm::helpers_misc::warm_mega_method_memo(self, recv, func_id, name, key);
             }
+            callee
+        } else if !self.ic_suspending.is_undefined() {
+            let callee = self.ic_suspending;
+            self.jit_note_suspending_method(packed_fip, recv, key, callee);
             callee
         } else if let Some(callee) =
             crate::vm::helpers_misc::warm_mega_method_memo(self, recv, func_id, name, key)
@@ -1592,7 +1674,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         self.jit_cross_call_impl::<false>(caller_base_ptr, args, packed, callee.bits(), Some(recv))
     }
 
-    /// The plain user function `recv.#m(...)` calls (`key` the private name,
+    /// The user function `recv.#m(...)` calls (`key` the private name,
     /// `name` its string constant) from compiled code running `func_id` over
     /// the window at `base`: the site's way-0 private method
     /// (`ic_private_method_way0`), else PrivateMethodCall's resolution for
@@ -1601,7 +1683,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
     /// interpreter's CallMethod does. `None`, with nothing observable done,
     /// for a name that is a private accessor or field, a receiver that fails
     /// the brand check (the generic path throws its TypeError) and a callee
-    /// that is not a plain function. The generic helper resolved the method
+    /// that is not a function of the program. The generic helper resolved the method
     /// without the site on every call and ran it through `call_value`.
     #[cfg(jit_native)]
     fn jit_private_method_callee(
@@ -1619,7 +1701,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         let ctx = self.jit_running_callee(func_id, base)?;
         #[cfg(not(feature = "safe-sandbox"))]
         if let Some(m) = self.ic_private_method_way0(func_id, ip, ctx, recv.heap_index()) {
-            return self.ic_plain_fn(m).map(|_| m);
+            return self.is_user_fn(m).then_some(m);
         }
         let site = super::values::private_site(func_id, name);
         let (brand, kind, owner, _) = match self.private_memo_hit(ctx, site) {
@@ -1635,14 +1717,22 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             self.ic_private_method_fill(func_id, ip, ctx, brand, m, recv);
         }
         let _ = ip;
-        self.ic_plain_fn(m).map(|_| m)
+        self.is_user_fn(m).then_some(m)
     }
 
-    /// The plain user function a class value `recv` holds as its static data
+    /// Whether `v` is a function `jit_cross_call_impl` can call: a plain one,
+    /// or one that suspends.
+    #[cfg(jit_native)]
+    #[inline]
+    fn is_user_fn(&self, v: Value) -> bool {
+        self.ic_plain_fn(v).is_some() || self.is_suspending_fn(v)
+    }
+
+    /// The user function a class value `recv` holds as its static data
     /// method `key`, own or through its `extends` chain, as the interpreter's
     /// class-static lane reads it (`class_static_data_read`); `None` for an
-    /// accessor, a getter or setter of the name, a generator, async or
-    /// non-function value, and while that lane is off.
+    /// accessor, a getter or setter of the name, a non-function value, and
+    /// while that lane is off.
     #[cfg(jit_native)]
     #[inline]
     fn jit_class_static_callee(&self, recv: Value, key: &str) -> Option<Value> {
@@ -1656,7 +1746,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             return None;
         }
         let f = self.class_static_data_read(recv, key)?;
-        self.ic_plain_fn(f).map(|_| f)
+        self.is_user_fn(f).then_some(f)
     }
 
     /// The plain user function class `c` holds as its own static data
@@ -4110,6 +4200,9 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             let obj = ((packed_args >> 16) & 0xFFFF) as u16;
             let name = (packed_args >> 32) as u32;
             let recv = self.get(base, obj);
+            if let Some(callee) = self.jit_suspending_method(packed_fip, recv) {
+                return self.jit_start_suspending(callee, recv, base, arg_base, argc);
+            }
             // `func()` borrows &'p (program lifetime) — outlives `&mut self`.
             let key: &str = &self.func(func_id as usize).string_constants[name as usize];
             // `recv.#m()` of a private METHOD: resolved through the site's
@@ -4118,8 +4211,11 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             // `call_value` by the miss arm. A private accessor or field, or a
             // receiver without the brand, keeps that arm.
             let private = if crate::vm::is_private_key(key) {
-                self.jit_private_method_callee(func_id, ip, base, recv, name, key)
-                    .and_then(|m| self.ic_plain_fn(m).map(|(f, c)| (f, c, m)))
+                let m = self.jit_private_method_callee(func_id, ip, base, recv, name, key);
+                if let Some(m) = m.filter(|&m| self.is_suspending_fn(m)) {
+                    return self.jit_start_suspending(m, recv, base, arg_base, argc);
+                }
+                m.and_then(|m| self.ic_plain_fn(m).map(|(f, c)| (f, c, m)))
                     .filter(|&(f, _, _)| !self.func(f as usize).lexical_this)
             } else {
                 None
@@ -4141,6 +4237,14 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 let array_direct = true;
                 if recv.is_heap() {
                     match self.heap.get(recv.heap_index()) {
+                        // `p.then(f)` of a promise nothing was changed about.
+                        HeapObj::Promise { .. } if array_direct && argc != 0 && key == "then" => {
+                            // SAFETY: the arguments are in the caller's window.
+                            let args = unsafe { caller_base_ptr.add(arg_base as usize) };
+                            if let Some(bits) = self.jit_promise_then_run(recv.heap_index(), args, argc.into()) {
+                                return bits;
+                            }
+                        }
                         // 0a. The step of a generator whose body is compiled.
                         HeapObj::Generator(_)
                             if key == "next"
@@ -4305,6 +4409,9 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                             // brand check; never bypass it via `class_static_data_read`.
                             if !crate::vm::helpers_misc::is_private_key(key) {
                                 if let Some(f) = self.class_static_data_read(recv, key) {
+                                    if self.is_suspending_fn(f) {
+                                        return self.jit_start_suspending(f, recv, base, arg_base, argc);
+                                    }
                                     if let Some((fid, closure)) = self.plain_fn_entry(f) {
                                         callable_method = Some((fid, closure, f));
                                         crate::vm::helpers_misc::warm_mega_method_memo(self, recv, func_id, name, key);
@@ -4384,6 +4491,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                     // generator, or runs up to the first `await`.
                     let suspending = self.ic_suspending;
                     if !suspending.is_undefined() {
+                        self.jit_note_suspending_method(packed_fip, recv, key, suspending);
                         return self.jit_start_suspending(suspending, recv, base, arg_base, argc);
                     }
                     if let Some(callee) = crate::vm::helpers_misc::warm_mega_method_memo(
@@ -4492,6 +4600,8 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             // once for an explicit receiver or a polymorphic cache miss.
             let mut resolved = if has_explicit_this {
                 None
+            } else if let Some(bits) = self.jit_plain_suspending_call(cv, caller_base_ptr, arg_base, argc) {
+                return bits;
             } else {
                 self.ic_call(func_id, ip, cv)
                     .map(|call| (call.fid, call.closure))
@@ -4865,6 +4975,111 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             vm.call_value(prop, this_v, argv)
         });
         match called {
+            Ok(v) => v.bits(),
+            Err(t) => self.jit_thrown_to_sentinel(t),
+        }
+    }
+
+    /// Whether `fid` is a generator, async function or async generator.
+    #[cfg(jit_native)]
+    #[inline]
+    fn is_suspending_fid(&self, fid: u32) -> bool {
+        let p = self.func(fid as usize);
+        p.is_async || p.is_generator
+    }
+
+    /// The async or generator method the `CallMethod` at `packed_fip` calls on
+    /// `recv`, from the site's entry (`jit_suspending_memo`) under the method
+    /// cache's own guards; that cache holds only what a frame can call.
+    #[cfg(jit_native)]
+    #[inline]
+    fn jit_suspending_method(&self, packed_fip: u64, recv: Value) -> Option<Value> {
+        let m = self.jit_suspending_memo.get(crate::vm::method_memo_way(packed_fip))?;
+        if m.packed_fip != packed_fip {
+            return None;
+        }
+        if m.class != u32::MAX {
+            return self
+                .ic_class_method_guards_hold(recv, m.recv_shape, m.class, m.ver, m.epoch)
+                .then(|| Value::from_bits(m.callee));
+        }
+        // An own data property: the shape says that slot `ver` holds it.
+        let (_, map) = self.ic_recv_map(recv)?;
+        if map.shape() != m.recv_shape {
+            return None;
+        }
+        let v = map.val_at(m.ver as usize);
+        self.is_suspending_fn(v).then_some(v)
+    }
+
+    /// Remember for `jit_suspending_method` that `recv.key` is `callee`, an
+    /// async or generator method, when it is an own data property or a method
+    /// of the receiver's class.
+    #[cfg(jit_native)]
+    #[inline(never)]
+    fn jit_note_suspending_method(&mut self, packed_fip: u64, recv: Value, key: &str, callee: Value) {
+        let Some((_, map)) = self.ic_recv_map(recv) else {
+            return;
+        };
+        let recv_shape = map.shape();
+        if recv_shape == crate::shape::DICT || !crate::vm::method_memo_enabled() {
+            return;
+        }
+        let (class, ver, epoch) = match self.ic_walk(recv, key) {
+            crate::vm::ic::Walked::OwnData { slot } => (u32::MAX, slot as u32, 0),
+            crate::vm::ic::Walked::ClassMethod { class, callee: c } if c.bits() == callee.bits() => {
+                (class, self.heap.version_of(class), self.class_proto_epoch)
+            }
+            _ => return,
+        };
+        if self.jit_suspending_memo.is_empty() {
+            self.jit_suspending_memo =
+                vec![crate::vm::MethodMemo::default(); crate::vm::METHOD_MEMO_WAYS].into_boxed_slice();
+        }
+        self.jit_suspending_memo[crate::vm::method_memo_way(packed_fip)] =
+            crate::vm::MethodMemo { packed_fip, recv_shape, class, ver, epoch, callee: callee.bits() };
+    }
+
+    /// A plain compiled call of `cv` when it is an async function, a generator
+    /// or a promise's resolve function, before the site's cache is asked.
+    /// `None`: it is none of them.
+    #[cfg(jit_native)]
+    #[inline]
+    fn jit_plain_suspending_call(&mut self, cv: Value, caller_base_ptr: *const u64, arg_base: u16, argc: u16) -> Option<u64> {
+        if !cv.is_heap() || argc > 8 {
+            return None;
+        }
+        // SAFETY: the arguments are in the caller's window.
+        let args = unsafe { caller_base_ptr.add(arg_base as usize) };
+        let (fid, closure) = match self.heap.get(cv.heap_index()) {
+            HeapObj::Func(fid) => (*fid, NO_CLOSURE),
+            HeapObj::Closure { func, .. } => (*func, cv.heap_index()),
+            HeapObj::BoundResolver { .. } => return self.jit_resolver_call(cv, args, argc),
+            _ => return None,
+        };
+        if !self.is_suspending_fid(fid) {
+            return None;
+        }
+        Some(self.jit_start_suspending_args(fid, closure, cv, Value::UNDEFINED, args, argc as usize))
+    }
+
+    /// A compiled call of `fid` (`callee`), an async function or a generator,
+    /// with the `argc` values, at most eight, at `args` in the caller's
+    /// window: as `jit_start_suspending`, before the call site's cache is
+    /// asked, which never holds one.
+    #[cfg(jit_native)]
+    #[inline(never)]
+    fn jit_start_suspending_args(&mut self, fid: u32, closure: u32, callee: Value, this: Value, args: *const u64, argc: usize) -> u64 {
+        // A safe point, as in `jit_cross_call_impl`.
+        self.maybe_gc();
+        let mut argv = [Value::UNDEFINED; 8];
+        for (i, slot) in argv.iter_mut().enumerate().take(argc) {
+            // SAFETY: the caller's window holds `argc` arguments at `args`.
+            // One word at a time, as `get_arg` reads them.
+            *slot = Value::from_bits(unsafe { std::ptr::read_volatile(args.add(i)) });
+        }
+        self.pending_gen_callee = callee;
+        match self.alloc_suspending(fid, closure, this, &argv[..argc]) {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
         }

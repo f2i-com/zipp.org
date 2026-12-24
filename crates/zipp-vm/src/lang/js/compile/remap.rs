@@ -200,16 +200,13 @@ pub(crate) fn remap_regs(i: &mut Instr, m: &dyn Fn(Reg) -> Reg) {
         | Instr::LooseNe { dst: r0, a: r1, b: r2, .. }
         | Instr::ObjectRestDyn { dst: r0, src: r1, keys_base: r2, .. }
         | Instr::AsyncYieldDelegate { mode_dst: r0, val_dst: r1, val: r2, .. }
-        | Instr::AsyncIterThrowStep { dst: r0, iter: r1, exc: r2, .. }
         | Instr::YieldDelegate { mode_dst: r0, val_dst: r1, val: r2, .. }
         | Instr::GetAsyncIterator { dst: r0, src: r1, sync_dst: r2, .. }
-        | Instr::ForAwaitNext { dst: r0, iter: r1, idx: r2, .. }
         | Instr::SuperMethod { dst: r0, base: r1, arg_base: r2, .. }
         | Instr::SuperGetRefComputed { dst: r0, key: r1, receiver: r2, .. }
         | Instr::SuperSetComputed { base: r0, key: r1, val: r2, .. }
         | Instr::SuperMethodObjComputed { dst: r0, key: r1, arg_base: r2, .. }
         | Instr::New { dst: r0, callee: r1, arg_base: r2, .. }
-        | Instr::AsyncFromSyncStep { dst: r0, step: r1, iter: r2, .. }
         | Instr::CallSpread { dst: r0, callee: r1, args: r2, .. }
         | Instr::CallMethodSpread { dst: r0, obj: r1, args: r2, .. }
         | Instr::SuperMethodComputedSpread { dst: r0, key: r1, args: r2, .. }
@@ -243,7 +240,6 @@ pub(crate) fn remap_regs(i: &mut Instr, m: &dyn Fn(Reg) -> Reg) {
         Instr::AddRightPair { dst: r0, a: r1, b: r2, c: r3, .. }
         | Instr::IsArray { dst: r0, a: r1, callee: r2, this_v: r3, .. }
         | Instr::JsonParse { dst: r0, a: r1, callee: r2, this_v: r3, .. }
-        | Instr::AsyncIterReturnStep { dst: r0, has_dst: r1, iter: r2, ret: r3, .. }
         | Instr::SuperMethodComputed { dst: r0, base: r1, key: r2, arg_base: r3, .. }
         | Instr::CallWithThisSpread { dst: r0, callee: r1, this_v: r2, args: r3, .. }
         | Instr::CallMethodComputedSpread { dst: r0, obj: r1, key: r2, args: r3, .. }
@@ -264,7 +260,9 @@ pub(crate) fn remap_regs(i: &mut Instr, m: &dyn Fn(Reg) -> Reg) {
         #[cfg(all())]
         Instr::StrAppendIndex { dst: r0, a: r1, obj: r2, key: r3, scratch: r4, .. }
         | Instr::JsonStringify { dst: r0, val: r1, space: r2, callee: r3, this_v: r4, .. }
-        | Instr::AsyncIterNextStep { dst: r0, iter: r1, idx: r2, sent: r3, next_fn: r4, .. }
+        | Instr::AsyncIterThrowStep { dst: r0, has_dst: r1, iter: r2, exc: r3, sync: r4, .. }
+        | Instr::ForAwaitNext { dst: r0, iter: r1, idx: r2, next: r3, sync: r4, .. }
+        | Instr::AsyncIterReturnStep { dst: r0, has_dst: r1, iter: r2, ret: r3, sync: r4, .. }
         | Instr::IterNext { value_dst: r0, done_dst: r1, iter: r2, idx: r3, next: r4, .. }
         | Instr::ArrayFrom { dst: r0, src: r1, mapfn: r2, callee: r3, this_v: r4, .. }
         | Instr::DirectEval { dst: r0, callee: r1, this_v: r2, arg_base: r3, this_reg: r4, .. } => {
@@ -286,7 +284,8 @@ pub(crate) fn remap_regs(i: &mut Instr, m: &dyn Fn(Reg) -> Reg) {
             if let Some(r) = r1.as_mut() { *r = m(*r); }
         }
         #[cfg(all())]
-        Instr::IterDelegate { value_dst: r0, done_dst: r1, ret_dst: r2, iter: r3, mode: r4, sent: r5, .. } => {
+        Instr::AsyncIterNextStep { dst: r0, iter: r1, idx: r2, sent: r3, next_fn: r4, sync: r5, .. }
+        | Instr::IterDelegate { value_dst: r0, done_dst: r1, ret_dst: r2, iter: r3, mode: r4, sent: r5, .. } => {
             *r0 = m(*r0);
             *r1 = m(*r1);
             *r2 = m(*r2);

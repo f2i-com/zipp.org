@@ -2197,6 +2197,16 @@ pub(crate) enum ReactionKind {
     Reject,
 }
 
+/// Where a run of an async generator's body stopped (`async_gen_run`).
+#[derive(Clone, Copy)]
+pub(crate) enum AsyncGenStop {
+    Yield(Value),
+    /// Suspended at an `await` of this value, not subscribed to yet.
+    Await(Value),
+    Done(Value),
+    Threw(Value),
+}
+
 /// How a suspended async activation is resumed: with an awaited value, or by
 /// throwing a rejection into it at the await point.
 #[derive(Clone, Copy)]
@@ -4183,7 +4193,7 @@ pub struct Vm<'p> {
     /// activation, mirroring `pending_yield`. Unlike generators, async activations
     /// PRESERVE handlers across a suspension so `try { await p } catch` works.
     pending_await: Option<(Value, usize, Vec<Handler>)>,
-    /// The frame index of the async activation `drive_async_inner` is running
+    /// The frame index of the async activation `drive_async` is running
     /// as its own `AsyncResume` job with the settled-await trampoline on
     /// (`usize::MAX`: none). An `Await` in exactly that frame of an
     /// already-fulfilled promise or a primitive, with the microtask queue
@@ -4192,10 +4202,13 @@ pub struct Vm<'p> {
     async_inline_frame: usize,
     /// Settled awaits that activation may still continue without a round
     /// trip through the queue, shared by the `Await` arm and the trampoline
-    /// in `drive_async_inner`: at zero the next await suspends for real, and
+    /// in `drive_async`: at zero the next await suspends for real, and
     /// the job boundary it reaches is the drain's collector and WeakRef
     /// checkpoint.
     async_inline_budget: u32,
+    /// An async generator with requests to go on with once the activation that
+    /// is running has suspended (`async_gen_step_awaited`), or `u32::MAX`.
+    async_gen_deferred: u32,
     /// Scratch slot for NewPromiseCapability: the capturing executor (CAP_EXECUTOR)
     /// writes its (resolve, reject) arguments here during `new C(executor)`, which
     /// `new_promise_capability` `.take()`s immediately after construction. `Some`
@@ -4413,6 +4426,11 @@ pub struct Vm<'p> {
     /// memo: every hit rechecks the cache way's guards live.
     #[cfg(jit_native)]
     jit_method_memo: Box<[MethodMemo]>,
+    /// The async or generator method each compiled `CallMethod` site last
+    /// called, as `jit_method_memo`, with `class` `u32::MAX` for an own data
+    /// property and `ver` its slot (`Vm::jit_suspending_method`).
+    #[cfg(jit_native)]
+    jit_suspending_memo: Box<[MethodMemo]>,
     /// One byte per class declaration a compiled private-field lane baked a
     /// brand of (`codegen::PrivLane::flag`), at an address that never moves:
     /// 1 while that declaration has been evaluated once, cleared by the
@@ -5784,6 +5802,8 @@ pub struct Vm<'p> {
     /// The shape two data appends of `value` and `done` reach, the layout of
     /// an iterator result object, made at the first result (`Vm::iter_result`).
     iter_result_shape: Option<u32>,
+    /// A shape known to have no `then` (`Vm::object_then_absent`), or `DICT`.
+    then_absent_shape: u32,
     /// The same for the two kinds of property descriptor object: a data
     /// property's, and an accessor's.
     descriptor_shapes: [Option<u32>; 2],

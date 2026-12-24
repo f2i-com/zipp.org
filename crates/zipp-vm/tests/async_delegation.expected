@@ -1,0 +1,1619 @@
+--- array walk false
+next {value:1,done:false} @3
+next {value:2,done:false} @7
+next {value:3,done:false} @11
+result u
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- array walk true
+next {value:1,done:false} @3
+next {value:2,done:false} @5
+next {value:3,done:false} @7
+result u
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- array throwFirst false
+throw failed E:in @1
+--- array throwFirst true
+throw failed E:in @1
+--- array throwAfter false
+next {value:1,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- array throwAfter true
+next {value:1,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- array returnAfter false
+next {value:1,done:false} @3
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- array returnAfter true
+next {value:1,done:false} @3
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- array mixed false
+next {value:1,done:false} @3
+next {value:2,done:false} @7
+outer caught TypeError
+throw {value:recovered,done:false} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- array mixed true
+next {value:1,done:false} @3
+next {value:2,done:false} @5
+outer caught TypeError
+throw {value:recovered,done:false} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- set walk false
+next {value:1,done:false} @3
+next {value:2,done:false} @7
+result u
+next {value:over,done:true} @12
+next {value:u,done:true} @14
+next {value:u,done:true} @16
+--- set walk true
+next {value:1,done:false} @3
+next {value:2,done:false} @5
+result u
+next {value:over,done:true} @8
+next {value:u,done:true} @8
+next {value:u,done:true} @8
+--- set throwFirst false
+throw failed E:in @1
+--- set throwFirst true
+throw failed E:in @1
+--- set throwAfter false
+next {value:1,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- set throwAfter true
+next {value:1,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- set returnAfter false
+next {value:1,done:false} @3
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- set returnAfter true
+next {value:1,done:false} @3
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- set mixed false
+next {value:1,done:false} @3
+next {value:2,done:false} @7
+outer caught TypeError
+throw {value:recovered,done:false} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- set mixed true
+next {value:1,done:false} @3
+next {value:2,done:false} @5
+outer caught TypeError
+throw {value:recovered,done:false} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- string walk false
+next {value:a,done:false} @3
+next {value:b,done:false} @7
+result u
+next {value:over,done:true} @12
+next {value:u,done:true} @14
+next {value:u,done:true} @16
+--- string walk true
+next {value:a,done:false} @3
+next {value:b,done:false} @5
+result u
+next {value:over,done:true} @8
+next {value:u,done:true} @8
+next {value:u,done:true} @8
+--- string throwFirst false
+throw failed E:in @1
+--- string throwFirst true
+throw failed E:in @1
+--- string throwAfter false
+next {value:a,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- string throwAfter true
+next {value:a,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- string returnAfter false
+next {value:a,done:false} @3
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- string returnAfter true
+next {value:a,done:false} @3
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- string mixed false
+next {value:a,done:false} @3
+next {value:b,done:false} @7
+outer caught TypeError
+throw {value:recovered,done:false} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- string mixed true
+next {value:a,done:false} @3
+next {value:b,done:false} @5
+outer caught TypeError
+throw {value:recovered,done:false} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- empty walk false
+result u
+next {value:over,done:true} @4
+next {value:u,done:true} @6
+next {value:u,done:true} @8
+next {value:u,done:true} @10
+next {value:u,done:true} @12
+--- empty walk true
+result u
+next {value:over,done:true} @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+--- empty throwFirst false
+throw failed E:in @1
+--- empty throwFirst true
+throw failed E:in @1
+--- empty throwAfter false
+result u
+next {value:over,done:true} @4
+throw failed E:in @6
+next {value:u,done:true} @8
+next {value:u,done:true} @10
+--- empty throwAfter true
+result u
+next {value:over,done:true} @4
+throw failed E:in @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+--- empty returnAfter false
+result u
+next {value:over,done:true} @4
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- empty returnAfter true
+result u
+next {value:over,done:true} @4
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- empty mixed false
+result u
+next {value:over,done:true} @4
+next {value:u,done:true} @6
+throw failed E:in @8
+return {value:ret,done:true} @11
+next {value:u,done:true} @13
+--- empty mixed true
+result u
+next {value:over,done:true} @4
+next {value:u,done:true} @4
+throw failed E:in @4
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- rejecting walk false
+next {value:1,done:false} @3
+outer caught E:elem
+next {value:recovered,done:false} @8
+next {value:over,done:true} @11
+next {value:u,done:true} @13
+next {value:u,done:true} @15
+--- rejecting walk true
+next {value:1,done:false} @3
+outer caught E:elem
+next {value:recovered,done:false} @6
+next {value:over,done:true} @7
+next {value:u,done:true} @7
+next {value:u,done:true} @7
+--- rejecting throwFirst false
+throw failed E:in @1
+--- rejecting throwFirst true
+throw failed E:in @1
+--- rejecting throwAfter false
+next {value:1,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- rejecting throwAfter true
+next {value:1,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- rejecting returnAfter false
+next {value:1,done:false} @3
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- rejecting returnAfter true
+next {value:1,done:false} @3
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- rejecting mixed false
+next {value:1,done:false} @3
+outer caught E:elem
+next {value:recovered,done:false} @8
+throw failed E:in @10
+return {value:ret,done:true} @13
+next {value:u,done:true} @15
+--- rejecting mixed true
+next {value:1,done:false} @3
+outer caught E:elem
+next {value:recovered,done:false} @6
+throw failed E:in @6
+return {value:ret,done:true} @7
+next {value:u,done:true} @7
+--- syncGen walk false
+next {value:1,done:false} @3
+sent s1
+next {value:2,done:false} @8
+syncGen closed
+result end
+next {value:over,done:true} @14
+next {value:u,done:true} @16
+next {value:u,done:true} @18
+--- syncGen walk true
+sent s1
+next {value:1,done:false} @3
+syncGen closed
+next {value:2,done:false} @6
+result end
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+next {value:u,done:true} @10
+--- syncGen throwFirst false
+throw failed E:in @1
+--- syncGen throwFirst true
+throw failed E:in @1
+--- syncGen throwAfter false
+next {value:1,done:false} @3
+syncGen closed
+outer caught E:in
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- syncGen throwAfter true
+syncGen closed
+next {value:1,done:false} @3
+outer caught E:in
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- syncGen returnAfter false
+next {value:1,done:false} @3
+syncGen closed
+return {value:ret,done:true} @8
+next {value:u,done:true} @10
+--- syncGen returnAfter true
+next {value:1,done:false} @3
+syncGen closed
+return {value:ret,done:true} @6
+next {value:u,done:true} @6
+--- syncGen mixed false
+next {value:1,done:false} @3
+sent s1
+next {value:2,done:false} @8
+syncGen closed
+outer caught E:in
+throw {value:recovered,done:false} @12
+return {value:ret,done:true} @15
+next {value:u,done:true} @17
+--- syncGen mixed true
+sent s1
+next {value:1,done:false} @3
+syncGen closed
+next {value:2,done:false} @6
+outer caught E:in
+throw {value:recovered,done:false} @8
+return {value:ret,done:true} @9
+next {value:u,done:true} @9
+--- asyncGen walk false
+next {value:1,done:false} @3
+sent s1
+next {value:2,done:false} @7
+asyncGen closed
+result end
+next {value:over,done:true} @12
+next {value:u,done:true} @14
+next {value:u,done:true} @16
+--- asyncGen walk true
+sent s1
+next {value:1,done:false} @3
+next {value:2,done:false} @5
+asyncGen closed
+result end
+next {value:over,done:true} @8
+next {value:u,done:true} @8
+next {value:u,done:true} @8
+--- asyncGen throwFirst false
+throw failed E:in @1
+--- asyncGen throwFirst true
+throw failed E:in @1
+--- asyncGen throwAfter false
+next {value:1,done:false} @3
+caught E:in
+throw {value:c,done:false} @7
+asyncGen closed
+result u
+next {value:over,done:true} @11
+next {value:u,done:true} @13
+--- asyncGen throwAfter true
+caught E:in
+next {value:1,done:false} @3
+asyncGen closed
+throw {value:c,done:false} @5
+result u
+next {value:over,done:true} @7
+next {value:u,done:true} @7
+--- asyncGen returnAfter false
+next {value:1,done:false} @3
+asyncGen closed
+return {value:ret,done:true} @8
+next {value:u,done:true} @10
+--- asyncGen returnAfter true
+next {value:1,done:false} @3
+asyncGen closed
+return {value:ret,done:true} @6
+next {value:u,done:true} @6
+--- asyncGen mixed false
+next {value:1,done:false} @3
+sent s1
+next {value:2,done:false} @7
+caught E:in
+throw {value:c,done:false} @11
+asyncGen closed
+return {value:ret,done:true} @16
+next {value:u,done:true} @18
+--- asyncGen mixed true
+sent s1
+next {value:1,done:false} @3
+caught E:in
+next {value:2,done:false} @5
+throw {value:c,done:false} @7
+asyncGen closed
+return {value:ret,done:true} @10
+next {value:u,done:true} @10
+--- bareSync walk false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+next 1 s2
+next {value:2,done:false} @11
+next 1 s3
+result 3
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- bareSync walk true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next 1 s2
+next {value:1,done:false} @5
+next 1 s3
+next {value:2,done:false} @7
+result 3
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- bareSync throwFirst false
+throw failed E:in @1
+--- bareSync throwFirst true
+throw failed E:in @1
+--- bareSync throwAfter false
+next 1 u
+next {value:0,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- bareSync throwAfter true
+next 1 u
+next {value:0,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- bareSync returnAfter false
+next 1 u
+next {value:0,done:false} @3
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- bareSync returnAfter true
+next 1 u
+next {value:0,done:false} @3
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- bareSync mixed false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+outer caught TypeError
+throw {value:recovered,done:false} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- bareSync mixed true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next {value:1,done:false} @5
+outer caught TypeError
+throw {value:recovered,done:false} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- bareAsync walk false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+next 1 s2
+next {value:2,done:false} @11
+next 1 s3
+result 3
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- bareAsync walk true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next 1 s2
+next {value:1,done:false} @5
+next 1 s3
+next {value:2,done:false} @7
+result 3
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- bareAsync throwFirst false
+throw failed E:in @1
+--- bareAsync throwFirst true
+throw failed E:in @1
+--- bareAsync throwAfter false
+next 1 u
+next {value:0,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @6
+next {value:over,done:true} @9
+next {value:u,done:true} @11
+--- bareAsync throwAfter true
+next 1 u
+outer caught TypeError
+next {value:0,done:false} @3
+throw {value:recovered,done:false} @4
+next {value:over,done:true} @5
+next {value:u,done:true} @5
+--- bareAsync returnAfter false
+next 1 u
+next {value:0,done:false} @3
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- bareAsync returnAfter true
+next 1 u
+next {value:0,done:false} @3
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- bareAsync mixed false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+outer caught TypeError
+throw {value:recovered,done:false} @10
+return {value:ret,done:true} @13
+next {value:u,done:true} @15
+--- bareAsync mixed true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+outer caught TypeError
+next {value:1,done:false} @5
+throw {value:recovered,done:false} @6
+return {value:ret,done:true} @7
+next {value:u,done:true} @7
+--- syncAll walk false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+next 1 s2
+next {value:2,done:false} @11
+next 1 s3
+result 3
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- syncAll walk true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next 1 s2
+next {value:1,done:false} @5
+next 1 s3
+next {value:2,done:false} @7
+result 3
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- syncAll throwFirst false
+throw failed E:in @1
+--- syncAll throwFirst true
+throw failed E:in @1
+--- syncAll throwAfter false
+next 1 u
+next {value:0,done:false} @3
+throw E:in
+throw {value:t,done:false} @8
+next 1 s2
+next {value:1,done:false} @12
+next 1 s3
+next {value:2,done:false} @16
+--- syncAll throwAfter true
+next 1 u
+throw E:in
+next {value:0,done:false} @3
+next 1 s2
+throw {value:t,done:false} @6
+next 1 s3
+next {value:1,done:false} @8
+next {value:2,done:false} @10
+--- syncAll returnAfter false
+next 1 u
+next {value:0,done:false} @3
+return 1 ret
+return {value:r,done:true} @9
+next {value:u,done:true} @11
+--- syncAll returnAfter true
+next 1 u
+next {value:0,done:false} @3
+return 1 ret
+return {value:r,done:true} @7
+next {value:u,done:true} @7
+--- syncAll mixed false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+throw E:in
+throw {value:t,done:false} @12
+return 1 ret
+return {value:r,done:true} @18
+next {value:u,done:true} @20
+--- syncAll mixed true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+throw E:in
+next {value:1,done:false} @5
+throw {value:t,done:false} @8
+return 1 ret
+return {value:r,done:true} @12
+next {value:u,done:true} @12
+--- asyncAll walk false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+next 1 s2
+next {value:2,done:false} @11
+next 1 s3
+result 3
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- asyncAll walk true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next 1 s2
+next {value:1,done:false} @5
+next 1 s3
+next {value:2,done:false} @7
+result 3
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- asyncAll throwFirst false
+throw failed E:in @1
+--- asyncAll throwFirst true
+throw failed E:in @1
+--- asyncAll throwAfter false
+next 1 u
+next {value:0,done:false} @3
+throw E:in
+result t
+throw {value:over,done:true} @7
+next {value:u,done:true} @9
+next {value:u,done:true} @11
+--- asyncAll throwAfter true
+next 1 u
+throw E:in
+next {value:0,done:false} @3
+result t
+throw {value:over,done:true} @5
+next {value:u,done:true} @5
+next {value:u,done:true} @5
+--- asyncAll returnAfter false
+next 1 u
+next {value:0,done:false} @3
+return ret
+return {value:r,done:false} @7
+next 1 s2
+next {value:1,done:false} @11
+--- asyncAll returnAfter true
+next 1 u
+next {value:0,done:false} @3
+return ret
+next 1 s2
+return {value:r,done:false} @5
+next {value:1,done:false} @7
+--- asyncAll mixed false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+throw E:in
+result t
+throw {value:over,done:true} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- asyncAll mixed true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+throw E:in
+next {value:1,done:false} @5
+result t
+throw {value:over,done:true} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- syncDoneThrow walk false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+next 1 s2
+next {value:2,done:false} @11
+next 1 s3
+result 3
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- syncDoneThrow walk true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next 1 s2
+next {value:1,done:false} @5
+next 1 s3
+next {value:2,done:false} @7
+result 3
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- syncDoneThrow throwFirst false
+throw failed E:in @1
+--- syncDoneThrow throwFirst true
+throw failed E:in @1
+--- syncDoneThrow throwAfter false
+next 1 u
+next {value:0,done:false} @3
+result td
+throw {value:over,done:true} @9
+next {value:u,done:true} @11
+next {value:u,done:true} @13
+--- syncDoneThrow throwAfter true
+next 1 u
+next {value:0,done:false} @3
+result td
+throw {value:over,done:true} @7
+next {value:u,done:true} @7
+next {value:u,done:true} @7
+--- syncDoneThrow returnAfter false
+next 1 u
+next {value:0,done:false} @3
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- syncDoneThrow returnAfter true
+next 1 u
+next {value:0,done:false} @3
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- syncDoneThrow mixed false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+result td
+throw {value:over,done:true} @13
+return {value:ret,done:true} @16
+next {value:u,done:true} @18
+--- syncDoneThrow mixed true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next {value:1,done:false} @5
+result td
+throw {value:over,done:true} @9
+return {value:ret,done:true} @10
+next {value:u,done:true} @10
+--- syncReturnOnly walk false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+next 1 s2
+next {value:2,done:false} @11
+next 1 s3
+result 3
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- syncReturnOnly walk true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next 1 s2
+next {value:1,done:false} @5
+next 1 s3
+next {value:2,done:false} @7
+result 3
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- syncReturnOnly throwFirst false
+throw failed E:in @1
+--- syncReturnOnly throwFirst true
+throw failed E:in @1
+--- syncReturnOnly throwAfter false
+next 1 u
+next {value:0,done:false} @3
+return 0
+outer caught TypeError
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- syncReturnOnly throwAfter true
+next 1 u
+return 0
+next {value:0,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- syncReturnOnly returnAfter false
+next 1 u
+next {value:0,done:false} @3
+return 1
+return {value:u,done:false} @8
+next 1 s2
+next {value:1,done:false} @12
+--- syncReturnOnly returnAfter true
+next 1 u
+next {value:0,done:false} @3
+return 1
+next 1 s2
+return {value:u,done:false} @6
+next {value:1,done:false} @8
+--- syncReturnOnly mixed false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+return 0
+outer caught TypeError
+throw {value:recovered,done:false} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- syncReturnOnly mixed true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+return 0
+next {value:1,done:false} @5
+outer caught TypeError
+throw {value:recovered,done:false} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- syncReturnThrows walk false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+next 1 s2
+next {value:2,done:false} @11
+next 1 s3
+result 3
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- syncReturnThrows walk true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next 1 s2
+next {value:1,done:false} @5
+next 1 s3
+next {value:2,done:false} @7
+result 3
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- syncReturnThrows throwFirst false
+throw failed E:in @1
+--- syncReturnThrows throwFirst true
+throw failed E:in @1
+--- syncReturnThrows throwAfter false
+next 1 u
+next {value:0,done:false} @3
+return
+outer caught E:close
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- syncReturnThrows throwAfter true
+next 1 u
+return
+next {value:0,done:false} @3
+outer caught E:close
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- syncReturnThrows returnAfter false
+next 1 u
+next {value:0,done:false} @3
+return
+outer caught E:close
+return {value:recovered,done:false} @8
+next {value:over,done:true} @11
+--- syncReturnThrows returnAfter true
+next 1 u
+next {value:0,done:false} @3
+return
+outer caught E:close
+return {value:recovered,done:false} @6
+next {value:over,done:true} @7
+--- syncReturnThrows mixed false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+return
+outer caught E:close
+throw {value:recovered,done:false} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- syncReturnThrows mixed true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+return
+next {value:1,done:false} @5
+outer caught E:close
+throw {value:recovered,done:false} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- asyncReturnOnly walk false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+next 1 s2
+next {value:2,done:false} @11
+next 1 s3
+result 3
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- asyncReturnOnly walk true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next 1 s2
+next {value:1,done:false} @5
+next 1 s3
+next {value:2,done:false} @7
+result 3
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- asyncReturnOnly throwFirst false
+throw failed E:in @1
+--- asyncReturnOnly throwFirst true
+throw failed E:in @1
+--- asyncReturnOnly throwAfter false
+next 1 u
+next {value:0,done:false} @3
+return 0
+outer caught TypeError
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- asyncReturnOnly throwAfter true
+next 1 u
+return 0
+next {value:0,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- asyncReturnOnly returnAfter false
+next 1 u
+next {value:0,done:false} @3
+return 1
+return {value:u,done:false} @7
+next 1 s2
+next {value:1,done:false} @11
+--- asyncReturnOnly returnAfter true
+next 1 u
+next {value:0,done:false} @3
+return 1
+next 1 s2
+return {value:u,done:false} @5
+next {value:1,done:false} @7
+--- asyncReturnOnly mixed false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+return 0
+outer caught TypeError
+throw {value:recovered,done:false} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- asyncReturnOnly mixed true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+return 0
+next {value:1,done:false} @5
+outer caught TypeError
+throw {value:recovered,done:false} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- asyncReturnRejects walk false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+next 1 s2
+next {value:2,done:false} @11
+next 1 s3
+result 3
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- asyncReturnRejects walk true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next 1 s2
+next {value:1,done:false} @5
+next 1 s3
+next {value:2,done:false} @7
+result 3
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- asyncReturnRejects throwFirst false
+throw failed E:in @1
+--- asyncReturnRejects throwFirst true
+throw failed E:in @1
+--- asyncReturnRejects throwAfter false
+next 1 u
+next {value:0,done:false} @3
+return
+outer caught E:close
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- asyncReturnRejects throwAfter true
+next 1 u
+return
+next {value:0,done:false} @3
+outer caught E:close
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- asyncReturnRejects returnAfter false
+next 1 u
+next {value:0,done:false} @3
+return
+outer caught E:close
+return {value:recovered,done:false} @8
+next {value:over,done:true} @11
+--- asyncReturnRejects returnAfter true
+next 1 u
+next {value:0,done:false} @3
+return
+outer caught E:close
+return {value:recovered,done:false} @6
+next {value:over,done:true} @7
+--- asyncReturnRejects mixed false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+return
+outer caught E:close
+throw {value:recovered,done:false} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- asyncReturnRejects mixed true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+return
+next {value:1,done:false} @5
+outer caught E:close
+throw {value:recovered,done:false} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- primitiveThrow walk false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+next 1 s2
+next {value:2,done:false} @11
+next 1 s3
+result 3
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- primitiveThrow walk true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next 1 s2
+next {value:1,done:false} @5
+next 1 s3
+next {value:2,done:false} @7
+result 3
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- primitiveThrow throwFirst false
+throw failed E:in @1
+--- primitiveThrow throwFirst true
+throw failed E:in @1
+--- primitiveThrow throwAfter false
+next 1 u
+next {value:0,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- primitiveThrow throwAfter true
+next 1 u
+next {value:0,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- primitiveThrow returnAfter false
+next 1 u
+next {value:0,done:false} @3
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- primitiveThrow returnAfter true
+next 1 u
+next {value:0,done:false} @3
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- primitiveThrow mixed false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+outer caught TypeError
+throw {value:recovered,done:false} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- primitiveThrow mixed true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next {value:1,done:false} @5
+outer caught TypeError
+throw {value:recovered,done:false} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- uncallable walk false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+next 1 s2
+next {value:2,done:false} @11
+next 1 s3
+result 3
+next {value:over,done:true} @16
+next {value:u,done:true} @18
+--- uncallable walk true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next 1 s2
+next {value:1,done:false} @5
+next 1 s3
+next {value:2,done:false} @7
+result 3
+next {value:over,done:true} @10
+next {value:u,done:true} @10
+--- uncallable throwFirst false
+throw failed E:in @1
+--- uncallable throwFirst true
+throw failed E:in @1
+--- uncallable throwAfter false
+next 1 u
+next {value:0,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- uncallable throwAfter true
+next 1 u
+next {value:0,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- uncallable returnAfter false
+next 1 u
+next {value:0,done:false} @3
+outer caught TypeError
+return {value:recovered,done:false} @8
+next {value:over,done:true} @11
+--- uncallable returnAfter true
+next 1 u
+next {value:0,done:false} @3
+outer caught TypeError
+return {value:recovered,done:false} @6
+next {value:over,done:true} @7
+--- uncallable mixed false
+next 1 u
+next {value:0,done:false} @3
+next 1 s1
+next {value:1,done:false} @7
+outer caught TypeError
+throw {value:recovered,done:false} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- uncallable mixed true
+next 1 u
+next 1 s1
+next {value:0,done:false} @3
+next {value:1,done:false} @5
+outer caught TypeError
+throw {value:recovered,done:false} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- rejectingValue walk false
+closed
+outer caught E:value
+next {value:recovered,done:false} @4
+next {value:over,done:true} @7
+next {value:u,done:true} @9
+next {value:u,done:true} @11
+next {value:u,done:true} @13
+--- rejectingValue walk true
+closed
+outer caught E:value
+next {value:recovered,done:false} @4
+next {value:over,done:true} @5
+next {value:u,done:true} @5
+next {value:u,done:true} @5
+next {value:u,done:true} @5
+--- rejectingValue throwFirst false
+throw failed E:in @1
+--- rejectingValue throwFirst true
+throw failed E:in @1
+--- rejectingValue throwAfter false
+closed
+outer caught E:value
+next {value:recovered,done:false} @4
+throw failed E:in @6
+next {value:u,done:true} @8
+next {value:u,done:true} @10
+--- rejectingValue throwAfter true
+closed
+outer caught E:value
+next {value:recovered,done:false} @4
+throw failed E:in @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+--- rejectingValue returnAfter false
+closed
+outer caught E:value
+next {value:recovered,done:false} @4
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- rejectingValue returnAfter true
+closed
+outer caught E:value
+next {value:recovered,done:false} @4
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- rejectingValue mixed false
+closed
+outer caught E:value
+next {value:recovered,done:false} @4
+next {value:over,done:true} @7
+throw failed E:in @9
+return {value:ret,done:true} @12
+next {value:u,done:true} @14
+--- rejectingValue mixed true
+closed
+outer caught E:value
+next {value:recovered,done:false} @4
+next {value:over,done:true} @5
+throw failed E:in @5
+return {value:ret,done:true} @6
+next {value:u,done:true} @6
+--- rejectingDone walk false
+outer caught E:value
+next {value:recovered,done:false} @4
+next {value:over,done:true} @7
+next {value:u,done:true} @9
+next {value:u,done:true} @11
+next {value:u,done:true} @13
+--- rejectingDone walk true
+outer caught E:value
+next {value:recovered,done:false} @4
+next {value:over,done:true} @5
+next {value:u,done:true} @5
+next {value:u,done:true} @5
+next {value:u,done:true} @5
+--- rejectingDone throwFirst false
+throw failed E:in @1
+--- rejectingDone throwFirst true
+throw failed E:in @1
+--- rejectingDone throwAfter false
+outer caught E:value
+next {value:recovered,done:false} @4
+throw failed E:in @6
+next {value:u,done:true} @8
+next {value:u,done:true} @10
+--- rejectingDone throwAfter true
+outer caught E:value
+next {value:recovered,done:false} @4
+throw failed E:in @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+--- rejectingDone returnAfter false
+outer caught E:value
+next {value:recovered,done:false} @4
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- rejectingDone returnAfter true
+outer caught E:value
+next {value:recovered,done:false} @4
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- rejectingDone mixed false
+outer caught E:value
+next {value:recovered,done:false} @4
+next {value:over,done:true} @7
+throw failed E:in @9
+return {value:ret,done:true} @12
+next {value:u,done:true} @14
+--- rejectingDone mixed true
+outer caught E:value
+next {value:recovered,done:false} @4
+next {value:over,done:true} @5
+throw failed E:in @5
+return {value:ret,done:true} @6
+next {value:u,done:true} @6
+--- getters walk false
+done
+value
+next {value:7,done:false} @3
+done
+value
+next {value:7,done:false} @7
+done
+value
+next {value:7,done:false} @11
+done
+value
+next {value:7,done:false} @15
+done
+value
+next {value:7,done:false} @19
+--- getters walk true
+done
+value
+done
+value
+next {value:7,done:false} @3
+done
+value
+next {value:7,done:false} @5
+done
+value
+next {value:7,done:false} @7
+done
+value
+next {value:7,done:false} @9
+next {value:7,done:false} @11
+--- getters throwFirst false
+throw failed E:in @1
+--- getters throwFirst true
+throw failed E:in @1
+--- getters throwAfter false
+done
+value
+next {value:7,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @7
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+--- getters throwAfter true
+done
+value
+next {value:7,done:false} @3
+outer caught TypeError
+throw {value:recovered,done:false} @5
+next {value:over,done:true} @6
+next {value:u,done:true} @6
+--- getters returnAfter false
+done
+value
+next {value:7,done:false} @3
+return {value:ret,done:true} @7
+next {value:u,done:true} @9
+--- getters returnAfter true
+done
+value
+next {value:7,done:false} @3
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- getters mixed false
+done
+value
+next {value:7,done:false} @3
+done
+value
+next {value:7,done:false} @7
+outer caught TypeError
+throw {value:recovered,done:false} @11
+return {value:ret,done:true} @14
+next {value:u,done:true} @16
+--- getters mixed true
+done
+value
+done
+value
+next {value:7,done:false} @3
+next {value:7,done:false} @5
+outer caught TypeError
+throw {value:recovered,done:false} @7
+return {value:ret,done:true} @8
+next {value:u,done:true} @8
+--- doneThrows walk false
+outer caught E:done
+next {value:recovered,done:false} @3
+next {value:over,done:true} @6
+next {value:u,done:true} @8
+next {value:u,done:true} @10
+next {value:u,done:true} @12
+--- doneThrows walk true
+outer caught E:done
+next {value:recovered,done:false} @3
+next {value:over,done:true} @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+--- doneThrows throwFirst false
+throw failed E:in @1
+--- doneThrows throwFirst true
+throw failed E:in @1
+--- doneThrows throwAfter false
+outer caught E:done
+next {value:recovered,done:false} @3
+throw failed E:in @5
+next {value:u,done:true} @7
+next {value:u,done:true} @9
+--- doneThrows throwAfter true
+outer caught E:done
+next {value:recovered,done:false} @3
+throw failed E:in @3
+next {value:u,done:true} @3
+next {value:u,done:true} @3
+--- doneThrows returnAfter false
+outer caught E:done
+next {value:recovered,done:false} @3
+return {value:ret,done:true} @6
+next {value:u,done:true} @8
+--- doneThrows returnAfter true
+outer caught E:done
+next {value:recovered,done:false} @3
+return {value:ret,done:true} @4
+next {value:u,done:true} @4
+--- doneThrows mixed false
+outer caught E:done
+next {value:recovered,done:false} @3
+next {value:over,done:true} @6
+throw failed E:in @8
+return {value:ret,done:true} @11
+next {value:u,done:true} @13
+--- doneThrows mixed true
+outer caught E:done
+next {value:recovered,done:false} @3
+next {value:over,done:true} @4
+throw failed E:in @4
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- primitiveStep walk false
+outer caught TypeError
+next {value:recovered,done:false} @3
+next {value:over,done:true} @6
+next {value:u,done:true} @8
+next {value:u,done:true} @10
+next {value:u,done:true} @12
+--- primitiveStep walk true
+outer caught TypeError
+next {value:recovered,done:false} @3
+next {value:over,done:true} @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+--- primitiveStep throwFirst false
+throw failed E:in @1
+--- primitiveStep throwFirst true
+throw failed E:in @1
+--- primitiveStep throwAfter false
+outer caught TypeError
+next {value:recovered,done:false} @3
+throw failed E:in @5
+next {value:u,done:true} @7
+next {value:u,done:true} @9
+--- primitiveStep throwAfter true
+outer caught TypeError
+next {value:recovered,done:false} @3
+throw failed E:in @3
+next {value:u,done:true} @3
+next {value:u,done:true} @3
+--- primitiveStep returnAfter false
+outer caught TypeError
+next {value:recovered,done:false} @3
+return {value:ret,done:true} @6
+next {value:u,done:true} @8
+--- primitiveStep returnAfter true
+outer caught TypeError
+next {value:recovered,done:false} @3
+return {value:ret,done:true} @4
+next {value:u,done:true} @4
+--- primitiveStep mixed false
+outer caught TypeError
+next {value:recovered,done:false} @3
+next {value:over,done:true} @6
+throw failed E:in @8
+return {value:ret,done:true} @11
+next {value:u,done:true} @13
+--- primitiveStep mixed true
+outer caught TypeError
+next {value:recovered,done:false} @3
+next {value:over,done:true} @4
+throw failed E:in @4
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- primitiveStepAsync walk false
+outer caught TypeError
+next {value:recovered,done:false} @3
+next {value:over,done:true} @6
+next {value:u,done:true} @8
+next {value:u,done:true} @10
+next {value:u,done:true} @12
+--- primitiveStepAsync walk true
+outer caught TypeError
+next {value:recovered,done:false} @3
+next {value:over,done:true} @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+next {value:u,done:true} @4
+--- primitiveStepAsync throwFirst false
+throw failed E:in @1
+--- primitiveStepAsync throwFirst true
+throw failed E:in @1
+--- primitiveStepAsync throwAfter false
+outer caught TypeError
+next {value:recovered,done:false} @3
+throw failed E:in @5
+next {value:u,done:true} @7
+next {value:u,done:true} @9
+--- primitiveStepAsync throwAfter true
+outer caught TypeError
+next {value:recovered,done:false} @3
+throw failed E:in @3
+next {value:u,done:true} @3
+next {value:u,done:true} @3
+--- primitiveStepAsync returnAfter false
+outer caught TypeError
+next {value:recovered,done:false} @3
+return {value:ret,done:true} @6
+next {value:u,done:true} @8
+--- primitiveStepAsync returnAfter true
+outer caught TypeError
+next {value:recovered,done:false} @3
+return {value:ret,done:true} @4
+next {value:u,done:true} @4
+--- primitiveStepAsync mixed false
+outer caught TypeError
+next {value:recovered,done:false} @3
+next {value:over,done:true} @6
+throw failed E:in @8
+return {value:ret,done:true} @11
+next {value:u,done:true} @13
+--- primitiveStepAsync mixed true
+outer caught TypeError
+next {value:recovered,done:false} @3
+next {value:over,done:true} @4
+throw failed E:in @4
+return {value:ret,done:true} @5
+next {value:u,done:true} @5
+--- thenableValue walk false
+then
+next {value:T,done:false} @4
+then
+result T
+next {value:over,done:true} @10
+next {value:u,done:true} @12
+next {value:u,done:true} @14
+next {value:u,done:true} @16
+--- thenableValue walk true
+then
+next {value:T,done:false} @4
+then
+result T
+next {value:over,done:true} @8
+next {value:u,done:true} @8
+next {value:u,done:true} @8
+next {value:u,done:true} @8
+--- thenableValue throwFirst false
+throw failed E:in @1
+--- thenableValue throwFirst true
+throw failed E:in @1
+--- thenableValue throwAfter false
+then
+next {value:T,done:false} @4
+outer caught TypeError
+throw {value:recovered,done:false} @8
+next {value:over,done:true} @11
+next {value:u,done:true} @13
+--- thenableValue throwAfter true
+then
+next {value:T,done:false} @4
+outer caught TypeError
+throw {value:recovered,done:false} @6
+next {value:over,done:true} @7
+next {value:u,done:true} @7
+--- thenableValue returnAfter false
+then
+next {value:T,done:false} @4
+return {value:ret,done:true} @8
+next {value:u,done:true} @10
+--- thenableValue returnAfter true
+then
+next {value:T,done:false} @4
+return {value:ret,done:true} @6
+next {value:u,done:true} @6
+--- thenableValue mixed false
+then
+next {value:T,done:false} @4
+then
+result T
+next {value:over,done:true} @10
+throw failed E:in @12
+return {value:ret,done:true} @15
+next {value:u,done:true} @17
+--- thenableValue mixed true
+then
+next {value:T,done:false} @4
+then
+result T
+next {value:over,done:true} @8
+throw failed E:in @8
+return {value:ret,done:true} @9
+next {value:u,done:true} @9
+6

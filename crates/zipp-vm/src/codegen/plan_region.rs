@@ -5876,12 +5876,11 @@ pub(crate) fn instr_uses_into(i: &Instr, out: &mut Vec<u16>) {
         | Instr::YieldDelegate { val, .. }
         | Instr::AsyncYieldDelegate { val, .. }
         | Instr::RequireObject { val } => out.push(val),
-        Instr::AsyncIterThrowStep { iter, exc, .. } => out.extend_from_slice(&[iter, exc]),
-        Instr::AsyncIterNextStep { iter, idx, sent, next_fn, .. } => {
-            out.extend_from_slice(&[iter, idx, sent, next_fn])
+        Instr::AsyncIterThrowStep { iter, exc, sync, .. } => out.extend_from_slice(&[iter, exc, sync]),
+        Instr::AsyncIterNextStep { iter, idx, sent, next_fn, sync, .. } => {
+            out.extend_from_slice(&[iter, idx, sent, next_fn, sync])
         }
-        Instr::AsyncIterReturnStep { iter, ret, .. } => out.extend_from_slice(&[iter, ret]),
-        Instr::AsyncFromSyncStep { step, iter, .. } => out.extend_from_slice(&[step, iter]),
+        Instr::AsyncIterReturnStep { iter, ret, sync, .. } => out.extend_from_slice(&[iter, ret, sync]),
         Instr::IterDelegate { iter, mode, sent, .. } => out.extend_from_slice(&[iter, mode, sent]),
         // The cursor `idx` is read-modify-write. `next` is the PRIMED next
         // method, or the `u16::MAX` absent sentinel at a destructuring site.
@@ -5892,7 +5891,7 @@ pub(crate) fn instr_uses_into(i: &Instr, out: &mut Vec<u16>) {
                 out.push(next);
             }
         }
-        Instr::ForAwaitNext { iter, idx, .. } => out.extend_from_slice(&[iter, idx]),
+        Instr::ForAwaitNext { iter, idx, next, sync, .. } => out.extend_from_slice(&[iter, idx, next, sync]),
         Instr::IterPrime { iter, .. }
         | Instr::IterClose { iter }
         | Instr::IterCloseQuiet { iter } => out.push(iter),

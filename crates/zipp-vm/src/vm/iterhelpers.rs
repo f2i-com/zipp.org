@@ -250,7 +250,7 @@ impl<'p> Vm<'p> {
                 if throw_m.is_nullish() {
                     let _ = self.iterator_close(iter);
                     return Err(Thrown::from_static(
-                        "TypeError: The iterator does not provide a 'throw' method",
+                        "TypeError: The iterator does not provide a 'throw' method.",
                     ));
                 }
                 if !self.is_callable(throw_m) {

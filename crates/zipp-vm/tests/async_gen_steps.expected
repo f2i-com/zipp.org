@@ -1,0 +1,7568 @@
+--- plain all 0
+make 0
+v 0
+make 1
+v 1
+make 2
+v 2
+make 3
+v 3
+ok
+--- plain all 25
+make 0
+t 0
+t 1
+v 0
+make 1
+t 2
+t 3
+v 1
+make 2
+t 4
+t 5
+v 2
+make 3
+t 6
+t 7
+v 3
+t 8
+t 9
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- plain slow 0
+make 0
+v 0
+make 1
+v 1
+make 2
+v 2
+make 3
+v 3
+ok
+--- plain slow 25
+make 0
+t 0
+t 1
+v 0
+t 2
+t 3
+t 4
+make 1
+t 5
+t 6
+v 1
+t 7
+t 8
+t 9
+make 2
+t 10
+t 11
+v 2
+t 12
+t 13
+t 14
+make 3
+t 15
+t 16
+v 3
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+ok
+t 23
+t 24
+--- plain early 0
+make 0
+v 0
+make 1
+v 1
+make 2
+v 2
+left
+ok
+--- plain early 25
+make 0
+t 0
+t 1
+v 0
+make 1
+t 2
+t 3
+v 1
+make 2
+t 4
+t 5
+v 2
+t 6
+t 7
+left
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- plain queueing 0
+make 0
+v 0
+make 1
+between
+v 1
+make 2
+between
+v 2
+make 3
+between
+v 3
+between
+ok
+--- plain queueing 25
+make 0
+t 0
+t 1
+v 0
+make 1
+t 2
+between
+t 3
+v 1
+make 2
+t 4
+between
+t 5
+v 2
+make 3
+t 6
+between
+t 7
+v 3
+t 8
+between
+t 9
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- plain after 0
+make 0
+v 0
+make 1
+v 1
+make 2
+v 2
+make 3
+v 3
+ok
+--- plain after 25
+t 0
+t 1
+make 0
+t 2
+t 3
+v 0
+make 1
+t 4
+t 5
+v 1
+make 2
+t 6
+t 7
+v 2
+make 3
+t 8
+t 9
+v 3
+t 10
+t 11
+t 12
+ok
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- plain byHand 0
+make 0
+r {"value":0,"done":false}
+make 1
+r {"value":1,"done":false}
+make 2
+r {"value":2,"done":false}
+make 3
+r {"value":3,"done":false}
+r {"value":"end","done":true}
+r {"done":true}
+ok
+--- plain byHand 25
+make 0
+t 0
+t 1
+r {"value":0,"done":false}
+make 1
+t 2
+t 3
+r {"value":1,"done":false}
+make 2
+t 4
+t 5
+r {"value":2,"done":false}
+make 3
+t 6
+t 7
+r {"value":3,"done":false}
+t 8
+t 9
+r {"value":"end","done":true}
+t 10
+r {"done":true}
+t 11
+ok
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- plain together 0
+make 0
+make 1
+r {"value":0,"done":false}
+r {"value":1,"done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- plain together 25
+make 0
+t 0
+make 1
+t 1
+r {"value":0,"done":false}
+t 2
+r {"value":1,"done":false}
+t 3
+r {"value":"q","done":true}
+t 4
+r {"done":true}
+t 5
+ok
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- plain through 0
+make 0
+v 0
+make 1
+v 1
+make 2
+v 2
+make 3
+v 3
+ok
+--- plain through 25
+make 0
+t 0
+t 1
+t 2
+v 0
+make 1
+t 3
+t 4
+t 5
+v 1
+make 2
+t 6
+t 7
+t 8
+v 2
+make 3
+t 9
+t 10
+t 11
+v 3
+t 12
+t 13
+t 14
+t 15
+t 16
+ok
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- awaits all 0
+a 0
+v 0
+a 1
+v 1
+a 2
+v 2
+a 3
+v 3
+ok
+--- awaits all 25
+t 0
+a 0
+t 1
+t 2
+t 3
+v 0
+t 4
+a 1
+t 5
+t 6
+t 7
+v 1
+t 8
+a 2
+t 9
+t 10
+t 11
+v 2
+t 12
+a 3
+t 13
+t 14
+t 15
+v 3
+t 16
+t 17
+ok
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- awaits slow 0
+a 0
+v 0
+a 1
+v 1
+a 2
+v 2
+a 3
+v 3
+ok
+--- awaits slow 25
+t 0
+a 0
+t 1
+t 2
+t 3
+v 0
+t 4
+t 5
+t 6
+t 7
+a 1
+t 8
+t 9
+t 10
+v 1
+t 11
+t 12
+t 13
+t 14
+a 2
+t 15
+t 16
+t 17
+v 2
+t 18
+t 19
+t 20
+t 21
+a 3
+t 22
+t 23
+t 24
+v 3
+ok
+--- awaits early 0
+a 0
+v 0
+a 1
+v 1
+a 2
+v 2
+left
+ok
+--- awaits early 25
+t 0
+a 0
+t 1
+t 2
+t 3
+v 0
+t 4
+a 1
+t 5
+t 6
+t 7
+v 1
+t 8
+a 2
+t 9
+t 10
+t 11
+v 2
+t 12
+t 13
+left
+t 14
+ok
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- awaits queueing 0
+a 0
+v 0
+between
+a 1
+v 1
+between
+a 2
+v 2
+between
+a 3
+v 3
+between
+ok
+--- awaits queueing 25
+t 0
+a 0
+t 1
+t 2
+t 3
+v 0
+t 4
+between
+a 1
+t 5
+t 6
+t 7
+v 1
+t 8
+between
+a 2
+t 9
+t 10
+t 11
+v 2
+t 12
+between
+a 3
+t 13
+t 14
+t 15
+v 3
+t 16
+between
+t 17
+ok
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- awaits after 0
+a 0
+v 0
+a 1
+v 1
+a 2
+v 2
+a 3
+v 3
+ok
+--- awaits after 25
+t 0
+t 1
+t 2
+a 0
+t 3
+t 4
+t 5
+v 0
+t 6
+a 1
+t 7
+t 8
+t 9
+v 1
+t 10
+a 2
+t 11
+t 12
+t 13
+v 2
+t 14
+a 3
+t 15
+t 16
+t 17
+v 3
+t 18
+t 19
+ok
+t 20
+t 21
+t 22
+t 23
+t 24
+--- awaits byHand 0
+a 0
+r {"value":0,"done":false}
+a 1
+r {"value":1,"done":false}
+a 2
+r {"value":2,"done":false}
+a 3
+r {"value":3,"done":false}
+r {"done":true}
+r {"done":true}
+ok
+--- awaits byHand 25
+t 0
+a 0
+t 1
+t 2
+t 3
+r {"value":0,"done":false}
+t 4
+a 1
+t 5
+t 6
+t 7
+r {"value":1,"done":false}
+t 8
+a 2
+t 9
+t 10
+t 11
+r {"value":2,"done":false}
+t 12
+a 3
+t 13
+t 14
+t 15
+r {"value":3,"done":false}
+t 16
+r {"done":true}
+t 17
+r {"done":true}
+t 18
+ok
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- awaits together 0
+a 0
+r {"value":0,"done":false}
+a 1
+r {"value":1,"done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- awaits together 25
+t 0
+a 0
+t 1
+t 2
+t 3
+r {"value":0,"done":false}
+a 1
+t 4
+t 5
+t 6
+r {"value":1,"done":false}
+t 7
+r {"value":"q","done":true}
+t 8
+r {"done":true}
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- awaits through 0
+a 0
+v 0
+a 1
+v 1
+a 2
+v 2
+a 3
+v 3
+ok
+--- awaits through 25
+t 0
+a 0
+t 1
+t 2
+t 3
+t 4
+v 0
+t 5
+a 1
+t 6
+t 7
+t 8
+t 9
+v 1
+t 10
+a 2
+t 11
+t 12
+t 13
+t 14
+v 2
+t 15
+a 3
+t 16
+t 17
+t 18
+t 19
+v 3
+t 20
+t 21
+t 22
+t 23
+ok
+t 24
+--- pending all 0
+p 0
+v 0
+p 1
+v 1
+p 2
+v 2
+p 3
+v 3
+ok
+--- pending all 25
+t 0
+p 0
+t 1
+t 2
+v 0
+t 3
+t 4
+p 1
+t 5
+t 6
+v 1
+t 7
+t 8
+t 9
+p 2
+t 10
+t 11
+v 2
+t 12
+t 13
+t 14
+t 15
+p 3
+t 16
+t 17
+v 3
+t 18
+t 19
+ok
+t 20
+t 21
+t 22
+t 23
+t 24
+--- pending slow 0
+p 0
+v 0
+p 1
+v 1
+p 2
+v 2
+p 3
+v 3
+ok
+--- pending slow 25
+t 0
+p 0
+t 1
+t 2
+v 0
+t 3
+t 4
+t 5
+t 6
+t 7
+p 1
+t 8
+t 9
+v 1
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+p 2
+t 16
+t 17
+v 2
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+p 3
+v 3
+ok
+--- pending early 0
+p 0
+v 0
+p 1
+v 1
+p 2
+v 2
+left
+ok
+--- pending early 25
+t 0
+p 0
+t 1
+t 2
+v 0
+t 3
+t 4
+p 1
+t 5
+t 6
+v 1
+t 7
+t 8
+t 9
+p 2
+t 10
+t 11
+v 2
+t 12
+t 13
+left
+t 14
+ok
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- pending queueing 0
+p 0
+v 0
+between
+p 1
+v 1
+between
+p 2
+v 2
+between
+p 3
+v 3
+between
+ok
+--- pending queueing 25
+t 0
+p 0
+t 1
+t 2
+v 0
+t 3
+between
+t 4
+p 1
+t 5
+t 6
+v 1
+t 7
+between
+t 8
+t 9
+p 2
+t 10
+t 11
+v 2
+t 12
+between
+t 13
+t 14
+t 15
+p 3
+t 16
+t 17
+v 3
+t 18
+between
+t 19
+ok
+t 20
+t 21
+t 22
+t 23
+t 24
+--- pending after 0
+p 0
+v 0
+p 1
+v 1
+p 2
+v 2
+p 3
+v 3
+ok
+--- pending after 25
+t 0
+t 1
+t 2
+p 0
+t 3
+t 4
+v 0
+t 5
+t 6
+p 1
+t 7
+t 8
+v 1
+t 9
+t 10
+t 11
+p 2
+t 12
+t 13
+v 2
+t 14
+t 15
+t 16
+t 17
+p 3
+t 18
+t 19
+v 3
+t 20
+t 21
+ok
+t 22
+t 23
+t 24
+--- pending byHand 0
+p 0
+r {"value":0,"done":false}
+p 1
+r {"value":1,"done":false}
+p 2
+r {"value":2,"done":false}
+p 3
+r {"value":3,"done":false}
+r {"done":true}
+r {"done":true}
+ok
+--- pending byHand 25
+t 0
+p 0
+t 1
+t 2
+r {"value":0,"done":false}
+t 3
+t 4
+p 1
+t 5
+t 6
+r {"value":1,"done":false}
+t 7
+t 8
+t 9
+p 2
+t 10
+t 11
+r {"value":2,"done":false}
+t 12
+t 13
+t 14
+t 15
+p 3
+t 16
+t 17
+r {"value":3,"done":false}
+t 18
+r {"done":true}
+t 19
+r {"done":true}
+t 20
+ok
+t 21
+t 22
+t 23
+t 24
+--- pending together 0
+p 0
+r {"value":0,"done":false}
+p 1
+r {"value":1,"done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- pending together 25
+t 0
+p 0
+t 1
+t 2
+r {"value":0,"done":false}
+t 3
+p 1
+t 4
+t 5
+r {"value":1,"done":false}
+t 6
+r {"value":"q","done":true}
+t 7
+r {"done":true}
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- pending through 0
+p 0
+v 0
+p 1
+v 1
+p 2
+v 2
+p 3
+v 3
+ok
+--- pending through 25
+t 0
+p 0
+t 1
+t 2
+t 3
+v 0
+t 4
+t 5
+p 1
+t 6
+t 7
+t 8
+v 1
+t 9
+t 10
+t 11
+p 2
+t 12
+t 13
+t 14
+v 2
+t 15
+t 16
+t 17
+t 18
+p 3
+t 19
+t 20
+t 21
+v 3
+t 22
+t 23
+t 24
+ok
+--- promises all 0
+v 1
+v 2
+in r
+v after
+ok
+--- promises all 25
+t 0
+t 1
+t 2
+v 1
+t 3
+t 4
+v 2
+t 5
+in r
+t 6
+t 7
+v after
+t 8
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- promises slow 0
+v 1
+v 2
+in r
+v after
+ok
+--- promises slow 25
+t 0
+t 1
+t 2
+v 1
+t 3
+t 4
+t 5
+t 6
+t 7
+v 2
+t 8
+t 9
+t 10
+t 11
+in r
+t 12
+t 13
+v after
+t 14
+t 15
+t 16
+t 17
+t 18
+ok
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- promises early 0
+v 1
+v 2
+left
+ok
+--- promises early 25
+t 0
+t 1
+t 2
+v 1
+t 3
+t 4
+v 2
+t 5
+t 6
+left
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- promises queueing 0
+v 1
+between
+v 2
+between
+in r
+v after
+between
+ok
+--- promises queueing 25
+t 0
+t 1
+t 2
+v 1
+t 3
+between
+t 4
+v 2
+t 5
+between
+in r
+t 6
+t 7
+v after
+t 8
+between
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- promises after 0
+v 1
+v 2
+in r
+v after
+ok
+--- promises after 25
+t 0
+t 1
+t 2
+t 3
+t 4
+v 1
+t 5
+t 6
+v 2
+t 7
+in r
+t 8
+t 9
+v after
+t 10
+t 11
+ok
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- promises byHand 0
+r {"value":1,"done":false}
+r {"value":2,"done":false}
+in r
+r {"value":"after","done":false}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- promises byHand 25
+t 0
+t 1
+t 2
+r {"value":1,"done":false}
+t 3
+t 4
+r {"value":2,"done":false}
+t 5
+in r
+t 6
+t 7
+r {"value":"after","done":false}
+t 8
+r {"done":true}
+t 9
+r {"done":true}
+t 10
+r {"done":true}
+t 11
+ok
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- promises together 0
+r {"value":1,"done":false}
+r {"value":2,"done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- promises together 25
+t 0
+t 1
+t 2
+r {"value":1,"done":false}
+t 3
+r {"value":2,"done":false}
+t 4
+r {"value":"q","done":true}
+t 5
+r {"done":true}
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- promises through 0
+v 1
+v 2
+in r
+v after
+ok
+--- promises through 25
+t 0
+t 1
+t 2
+t 3
+v 1
+t 4
+t 5
+t 6
+v 2
+t 7
+in r
+t 8
+t 9
+t 10
+v after
+t 11
+t 12
+t 13
+t 14
+ok
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throws all 0
+v 1
+caught gen
+--- throws all 25
+t 0
+t 1
+v 1
+t 2
+t 3
+t 4
+caught gen
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throws slow 0
+v 1
+caught gen
+--- throws slow 25
+t 0
+t 1
+v 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+caught gen
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throws early 0
+v 1
+caught gen
+--- throws early 25
+t 0
+t 1
+v 1
+t 2
+t 3
+t 4
+caught gen
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throws queueing 0
+v 1
+between
+caught gen
+--- throws queueing 25
+t 0
+t 1
+v 1
+t 2
+between
+t 3
+t 4
+caught gen
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throws after 0
+v 1
+caught gen
+--- throws after 25
+t 0
+t 1
+t 2
+t 3
+v 1
+t 4
+t 5
+t 6
+caught gen
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throws byHand 0
+r {"value":1,"done":false}
+caught gen
+--- throws byHand 25
+t 0
+t 1
+r {"value":1,"done":false}
+t 2
+t 3
+t 4
+caught gen
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throws together 0
+r {"value":1,"done":false}
+caught gen
+--- throws together 25
+t 0
+t 1
+r {"value":1,"done":false}
+t 2
+t 3
+caught gen
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throws through 0
+v 1
+caught gen
+--- throws through 25
+t 0
+t 1
+t 2
+v 1
+t 3
+t 4
+t 5
+t 6
+caught gen
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throwsFirst all 0
+caught first
+--- throwsFirst all 25
+t 0
+t 1
+caught first
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throwsFirst slow 0
+caught first
+--- throwsFirst slow 25
+t 0
+t 1
+caught first
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throwsFirst early 0
+caught first
+--- throwsFirst early 25
+t 0
+t 1
+caught first
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throwsFirst queueing 0
+caught first
+--- throwsFirst queueing 25
+t 0
+t 1
+caught first
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throwsFirst after 0
+caught first
+--- throwsFirst after 25
+t 0
+t 1
+t 2
+t 3
+caught first
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throwsFirst byHand 0
+caught first
+--- throwsFirst byHand 25
+t 0
+t 1
+caught first
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throwsFirst together 0
+caught first
+--- throwsFirst together 25
+t 0
+t 1
+caught first
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- throwsFirst through 0
+caught first
+--- throwsFirst through 25
+t 0
+t 1
+t 2
+caught first
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- closes all 0
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- closes all 25
+t 0
+t 1
+v 1
+t 2
+t 3
+v 2
+t 4
+t 5
+v 3
+fin
+t 6
+fin2
+t 7
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- closes slow 0
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- closes slow 25
+t 0
+t 1
+v 1
+t 2
+t 3
+t 4
+t 5
+t 6
+v 2
+t 7
+t 8
+t 9
+t 10
+t 11
+v 3
+t 12
+t 13
+t 14
+fin
+t 15
+fin2
+t 16
+t 17
+ok
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- closes early 0
+v 1
+v 2
+fin
+fin2
+left
+ok
+--- closes early 25
+t 0
+t 1
+v 1
+t 2
+t 3
+v 2
+t 4
+fin
+t 5
+fin2
+t 6
+left
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- closes queueing 0
+v 1
+between
+v 2
+between
+v 3
+fin
+between
+fin2
+ok
+--- closes queueing 25
+t 0
+t 1
+v 1
+t 2
+between
+t 3
+v 2
+t 4
+between
+t 5
+v 3
+fin
+t 6
+between
+fin2
+t 7
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- closes after 0
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- closes after 25
+t 0
+t 1
+t 2
+t 3
+v 1
+t 4
+t 5
+v 2
+t 6
+t 7
+v 3
+fin
+t 8
+fin2
+t 9
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- closes byHand 0
+r {"value":1,"done":false}
+r {"value":2,"done":false}
+r {"value":3,"done":false}
+fin
+fin2
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- closes byHand 25
+t 0
+t 1
+r {"value":1,"done":false}
+t 2
+t 3
+r {"value":2,"done":false}
+t 4
+t 5
+r {"value":3,"done":false}
+fin
+t 6
+fin2
+t 7
+r {"done":true}
+t 8
+r {"done":true}
+t 9
+r {"done":true}
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- closes together 0
+r {"value":1,"done":false}
+r {"value":2,"done":false}
+fin
+fin2
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- closes together 25
+t 0
+t 1
+r {"value":1,"done":false}
+t 2
+r {"value":2,"done":false}
+fin
+t 3
+fin2
+t 4
+r {"value":"q","done":true}
+t 5
+r {"done":true}
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- closes through 0
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- closes through 25
+t 0
+t 1
+t 2
+v 1
+t 3
+t 4
+t 5
+v 2
+t 6
+t 7
+t 8
+v 3
+fin
+t 9
+fin2
+t 10
+t 11
+t 12
+t 13
+ok
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queues all 0
+job 0
+v 0
+job 1
+v 1
+job 2
+v 2
+ok
+--- queues all 25
+t 0
+job 0
+t 1
+v 0
+t 2
+job 1
+t 3
+v 1
+t 4
+job 2
+t 5
+v 2
+t 6
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queues slow 0
+job 0
+v 0
+job 1
+v 1
+job 2
+v 2
+ok
+--- queues slow 25
+t 0
+job 0
+t 1
+v 0
+t 2
+t 3
+t 4
+t 5
+job 1
+t 6
+v 1
+t 7
+t 8
+t 9
+t 10
+job 2
+t 11
+v 2
+t 12
+t 13
+t 14
+t 15
+t 16
+ok
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queues early 0
+job 0
+v 0
+job 1
+v 1
+job 2
+v 2
+left
+ok
+--- queues early 25
+t 0
+job 0
+t 1
+v 0
+t 2
+job 1
+t 3
+v 1
+t 4
+job 2
+t 5
+v 2
+t 6
+t 7
+left
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queues queueing 0
+job 0
+v 0
+between
+job 1
+v 1
+between
+job 2
+v 2
+between
+ok
+--- queues queueing 25
+t 0
+job 0
+t 1
+v 0
+t 2
+between
+job 1
+t 3
+v 1
+t 4
+between
+job 2
+t 5
+v 2
+t 6
+between
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queues after 0
+job 0
+v 0
+job 1
+v 1
+job 2
+v 2
+ok
+--- queues after 25
+t 0
+t 1
+t 2
+job 0
+t 3
+v 0
+t 4
+job 1
+t 5
+v 1
+t 6
+job 2
+t 7
+v 2
+t 8
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queues byHand 0
+job 0
+r {"value":0,"done":false}
+job 1
+r {"value":1,"done":false}
+job 2
+r {"value":2,"done":false}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- queues byHand 25
+t 0
+job 0
+t 1
+r {"value":0,"done":false}
+t 2
+job 1
+t 3
+r {"value":1,"done":false}
+t 4
+job 2
+t 5
+r {"value":2,"done":false}
+t 6
+r {"done":true}
+t 7
+r {"done":true}
+t 8
+r {"done":true}
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queues together 0
+job 0
+r {"value":0,"done":false}
+job 1
+r {"value":1,"done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- queues together 25
+t 0
+job 0
+t 1
+r {"value":0,"done":false}
+job 1
+t 2
+r {"value":1,"done":false}
+t 3
+r {"value":"q","done":true}
+t 4
+r {"done":true}
+t 5
+ok
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queues through 0
+job 0
+v 0
+job 1
+v 1
+job 2
+v 2
+ok
+--- queues through 25
+t 0
+job 0
+t 1
+t 2
+v 0
+t 3
+job 1
+t 4
+t 5
+v 1
+t 6
+job 2
+t 7
+t 8
+v 2
+t 9
+t 10
+t 11
+t 12
+ok
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queuesLate all 0
+job 0
+v 0
+job 1
+v 1
+job 2
+v 2
+ok
+--- queuesLate all 25
+t 0
+t 1
+job 0
+t 2
+v 0
+t 3
+t 4
+job 1
+t 5
+v 1
+t 6
+t 7
+job 2
+t 8
+v 2
+t 9
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queuesLate slow 0
+job 0
+v 0
+job 1
+v 1
+job 2
+v 2
+ok
+--- queuesLate slow 25
+t 0
+t 1
+job 0
+t 2
+v 0
+t 3
+t 4
+t 5
+t 6
+t 7
+job 1
+t 8
+v 1
+t 9
+t 10
+t 11
+t 12
+t 13
+job 2
+t 14
+v 2
+t 15
+t 16
+t 17
+t 18
+t 19
+ok
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queuesLate early 0
+job 0
+v 0
+job 1
+v 1
+job 2
+v 2
+left
+ok
+--- queuesLate early 25
+t 0
+t 1
+job 0
+t 2
+v 0
+t 3
+t 4
+job 1
+t 5
+v 1
+t 6
+t 7
+job 2
+t 8
+v 2
+t 9
+t 10
+left
+t 11
+ok
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queuesLate queueing 0
+job 0
+v 0
+between
+job 1
+v 1
+between
+job 2
+v 2
+between
+ok
+--- queuesLate queueing 25
+t 0
+t 1
+job 0
+t 2
+v 0
+t 3
+between
+t 4
+job 1
+t 5
+v 1
+t 6
+between
+t 7
+job 2
+t 8
+v 2
+t 9
+between
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queuesLate after 0
+job 0
+v 0
+job 1
+v 1
+job 2
+v 2
+ok
+--- queuesLate after 25
+t 0
+t 1
+t 2
+t 3
+job 0
+t 4
+v 0
+t 5
+t 6
+job 1
+t 7
+v 1
+t 8
+t 9
+job 2
+t 10
+v 2
+t 11
+t 12
+ok
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queuesLate byHand 0
+job 0
+r {"value":0,"done":false}
+job 1
+r {"value":1,"done":false}
+job 2
+r {"value":2,"done":false}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- queuesLate byHand 25
+t 0
+t 1
+job 0
+t 2
+r {"value":0,"done":false}
+t 3
+t 4
+job 1
+t 5
+r {"value":1,"done":false}
+t 6
+t 7
+job 2
+t 8
+r {"value":2,"done":false}
+t 9
+r {"done":true}
+t 10
+r {"done":true}
+t 11
+r {"done":true}
+t 12
+ok
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queuesLate together 0
+job 0
+r {"value":0,"done":false}
+job 1
+r {"value":1,"done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- queuesLate together 25
+t 0
+t 1
+job 0
+t 2
+r {"value":0,"done":false}
+t 3
+job 1
+t 4
+r {"value":1,"done":false}
+t 5
+r {"value":"q","done":true}
+t 6
+r {"done":true}
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- queuesLate through 0
+job 0
+v 0
+job 1
+v 1
+job 2
+v 2
+ok
+--- queuesLate through 25
+t 0
+t 1
+job 0
+t 2
+t 3
+v 0
+t 4
+t 5
+job 1
+t 6
+t 7
+v 1
+t 8
+t 9
+job 2
+t 10
+t 11
+v 2
+t 12
+t 13
+t 14
+t 15
+ok
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItself all 0
+v x
+sent own
+v a
+sent u
+own {"value":"b","done":false}
+v c
+ok
+--- asksItself all 25
+t 0
+t 1
+v x
+t 2
+sent own
+t 3
+v a
+sent u
+t 4
+own {"value":"b","done":false}
+t 5
+v c
+t 6
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItself slow 0
+v x
+sent own
+v a
+own {"value":"b","done":false}
+sent u
+v c
+ok
+--- asksItself slow 25
+t 0
+t 1
+v x
+t 2
+t 3
+t 4
+t 5
+sent own
+t 6
+v a
+t 7
+own {"value":"b","done":false}
+t 8
+t 9
+sent u
+t 10
+t 11
+v c
+t 12
+t 13
+t 14
+t 15
+t 16
+ok
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItself early 0
+v x
+sent own
+v a
+sent u
+own {"value":"b","done":false}
+v c
+left
+ok
+--- asksItself early 25
+t 0
+t 1
+v x
+t 2
+sent own
+t 3
+v a
+sent u
+t 4
+own {"value":"b","done":false}
+t 5
+v c
+t 6
+left
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItself queueing 0
+v x
+between
+sent own
+v a
+sent u
+between
+own {"value":"b","done":false}
+v c
+between
+ok
+--- asksItself queueing 25
+t 0
+t 1
+v x
+t 2
+between
+sent own
+t 3
+v a
+sent u
+t 4
+between
+own {"value":"b","done":false}
+t 5
+v c
+t 6
+between
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItself after 0
+v x
+sent own
+v a
+sent u
+own {"value":"b","done":false}
+v c
+ok
+--- asksItself after 25
+t 0
+t 1
+t 2
+t 3
+v x
+t 4
+sent own
+t 5
+v a
+sent u
+t 6
+own {"value":"b","done":false}
+t 7
+v c
+t 8
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItself byHand 0
+r {"value":"x","done":false}
+sent own
+r {"value":"a","done":false}
+sent 2
+own {"value":"b","done":false}
+r {"value":"c","done":false}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- asksItself byHand 25
+t 0
+t 1
+r {"value":"x","done":false}
+t 2
+sent own
+t 3
+r {"value":"a","done":false}
+sent 2
+t 4
+own {"value":"b","done":false}
+t 5
+r {"value":"c","done":false}
+t 6
+r {"done":true}
+t 7
+r {"done":true}
+t 8
+r {"done":true}
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItself together 0
+r {"value":"x","done":false}
+r {"value":"a","done":false}
+r {"value":"q","done":true}
+own {"done":true}
+r {"done":true}
+ok
+--- asksItself together 25
+t 0
+t 1
+r {"value":"x","done":false}
+t 2
+r {"value":"a","done":false}
+t 3
+r {"value":"q","done":true}
+own {"done":true}
+t 4
+r {"done":true}
+t 5
+ok
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItself through 0
+v x
+sent own
+v a
+sent u
+own {"value":"b","done":false}
+v c
+ok
+--- asksItself through 25
+t 0
+t 1
+t 2
+v x
+t 3
+sent own
+t 4
+t 5
+v a
+sent u
+own {"value":"b","done":false}
+t 6
+t 7
+t 8
+v c
+t 9
+t 10
+t 11
+t 12
+ok
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItselfLate all 0
+sent own
+v a
+sent own2
+own {"value":"b","done":false}
+own2 {"value":"c","done":false}
+ok
+--- asksItselfLate all 25
+t 0
+t 1
+sent own
+t 2
+v a
+t 3
+sent own2
+t 4
+own {"value":"b","done":false}
+t 5
+own2 {"value":"c","done":false}
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItselfLate slow 0
+sent own
+v a
+sent own2
+own {"value":"b","done":false}
+own2 {"value":"c","done":false}
+ok
+--- asksItselfLate slow 25
+t 0
+t 1
+sent own
+t 2
+v a
+t 3
+sent own2
+t 4
+own {"value":"b","done":false}
+t 5
+own2 {"value":"c","done":false}
+t 6
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItselfLate early 0
+sent own
+v a
+sent own2
+own {"value":"b","done":false}
+own2 {"value":"c","done":false}
+left
+ok
+--- asksItselfLate early 25
+t 0
+t 1
+sent own
+t 2
+v a
+t 3
+sent own2
+t 4
+own {"value":"b","done":false}
+t 5
+own2 {"value":"c","done":false}
+left
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItselfLate queueing 0
+sent own
+v a
+between
+sent own2
+own {"value":"b","done":false}
+own2 {"value":"c","done":false}
+ok
+--- asksItselfLate queueing 25
+t 0
+t 1
+sent own
+t 2
+v a
+t 3
+between
+sent own2
+t 4
+own {"value":"b","done":false}
+t 5
+own2 {"value":"c","done":false}
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItselfLate after 0
+sent own
+v a
+sent own2
+own {"value":"b","done":false}
+own2 {"value":"c","done":false}
+ok
+--- asksItselfLate after 25
+t 0
+t 1
+t 2
+t 3
+sent own
+t 4
+v a
+t 5
+sent own2
+t 6
+own {"value":"b","done":false}
+t 7
+own2 {"value":"c","done":false}
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItselfLate byHand 0
+sent own
+r {"value":"a","done":false}
+sent own2
+own {"value":"b","done":false}
+own2 {"value":"c","done":false}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- asksItselfLate byHand 25
+t 0
+t 1
+sent own
+t 2
+r {"value":"a","done":false}
+t 3
+sent own2
+t 4
+own {"value":"b","done":false}
+t 5
+own2 {"value":"c","done":false}
+r {"done":true}
+t 6
+r {"done":true}
+t 7
+r {"done":true}
+t 8
+r {"done":true}
+t 9
+r {"done":true}
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItselfLate together 0
+sent 2
+r {"value":"a","done":false}
+r {"value":"b","done":false}
+r {"value":"q","done":true}
+own {"done":true}
+own2 {"done":true}
+r {"done":true}
+ok
+--- asksItselfLate together 25
+t 0
+t 1
+sent 2
+t 2
+r {"value":"a","done":false}
+t 3
+t 4
+r {"value":"b","done":false}
+t 5
+r {"value":"q","done":true}
+own {"done":true}
+own2 {"done":true}
+t 6
+r {"done":true}
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksItselfLate through 0
+sent own
+v a
+sent own2
+own {"value":"b","done":false}
+own2 {"value":"c","done":false}
+ok
+--- asksItselfLate through 25
+t 0
+t 1
+sent own
+t 2
+t 3
+v a
+sent own2
+t 4
+own {"value":"b","done":false}
+t 5
+own2 {"value":"c","done":false}
+t 6
+t 7
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenPends all 0
+sent 7
+v a
+own {"value":"b","done":false}
+ok
+--- asksThenPends all 25
+t 0
+t 1
+t 2
+t 3
+t 4
+sent 7
+t 5
+v a
+t 6
+own {"value":"b","done":false}
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenPends slow 0
+sent 7
+v a
+own {"value":"b","done":false}
+ok
+--- asksThenPends slow 25
+t 0
+t 1
+t 2
+t 3
+t 4
+sent 7
+t 5
+v a
+t 6
+own {"value":"b","done":false}
+t 7
+t 8
+t 9
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenPends early 0
+sent 7
+v a
+own {"value":"b","done":false}
+left
+ok
+--- asksThenPends early 25
+t 0
+t 1
+t 2
+t 3
+t 4
+sent 7
+t 5
+v a
+t 6
+own {"value":"b","done":false}
+left
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenPends queueing 0
+sent 7
+v a
+between
+own {"value":"b","done":false}
+ok
+--- asksThenPends queueing 25
+t 0
+t 1
+t 2
+t 3
+t 4
+sent 7
+t 5
+v a
+t 6
+between
+own {"value":"b","done":false}
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenPends after 0
+sent 7
+v a
+own {"value":"b","done":false}
+ok
+--- asksThenPends after 25
+t 0
+t 1
+t 2
+t 3
+t 4
+t 5
+t 6
+sent 7
+t 7
+v a
+t 8
+own {"value":"b","done":false}
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenPends byHand 0
+sent 7
+r {"value":"a","done":false}
+own {"value":"b","done":false}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- asksThenPends byHand 25
+t 0
+t 1
+t 2
+t 3
+t 4
+sent 7
+t 5
+r {"value":"a","done":false}
+t 6
+own {"value":"b","done":false}
+r {"done":true}
+t 7
+r {"done":true}
+t 8
+r {"done":true}
+t 9
+r {"done":true}
+t 10
+r {"done":true}
+t 11
+ok
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenPends together 0
+sent 2
+r {"value":"a","done":false}
+r {"value":"b","done":false}
+r {"value":"q","done":true}
+own {"done":true}
+r {"done":true}
+ok
+--- asksThenPends together 25
+t 0
+t 1
+t 2
+t 3
+t 4
+sent 2
+t 5
+r {"value":"a","done":false}
+t 6
+r {"value":"b","done":false}
+t 7
+r {"value":"q","done":true}
+own {"done":true}
+t 8
+r {"done":true}
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenPends through 0
+sent 7
+v a
+own {"value":"b","done":false}
+ok
+--- asksThenPends through 25
+t 0
+t 1
+t 2
+t 3
+t 4
+sent 7
+t 5
+t 6
+v a
+own {"value":"b","done":false}
+t 7
+t 8
+t 9
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenThrows all 0
+own {"done":true}
+caught t
+--- asksThenThrows all 25
+t 0
+t 1
+own {"done":true}
+t 2
+caught t
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenThrows slow 0
+own {"done":true}
+caught t
+--- asksThenThrows slow 25
+t 0
+t 1
+own {"done":true}
+t 2
+caught t
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenThrows early 0
+own {"done":true}
+caught t
+--- asksThenThrows early 25
+t 0
+t 1
+own {"done":true}
+t 2
+caught t
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenThrows queueing 0
+own {"done":true}
+caught t
+--- asksThenThrows queueing 25
+t 0
+t 1
+own {"done":true}
+t 2
+caught t
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenThrows after 0
+own {"done":true}
+caught t
+--- asksThenThrows after 25
+t 0
+t 1
+t 2
+t 3
+own {"done":true}
+t 4
+caught t
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenThrows byHand 0
+own {"done":true}
+caught t
+--- asksThenThrows byHand 25
+t 0
+t 1
+own {"done":true}
+t 2
+caught t
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenThrows together 0
+caught t
+own {"done":true}
+--- asksThenThrows together 25
+t 0
+t 1
+t 2
+caught t
+own {"done":true}
+t 3
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenThrows through 0
+own {"done":true}
+caught t
+--- asksThenThrows through 25
+t 0
+t 1
+own {"done":true}
+t 2
+t 3
+caught t
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenEnds all 0
+own {"done":true}
+ok
+ret {"value":5,"done":true}
+--- asksThenEnds all 25
+t 0
+t 1
+t 2
+own {"done":true}
+t 3
+ok
+ret {"value":5,"done":true}
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenEnds slow 0
+own {"done":true}
+ok
+ret {"value":5,"done":true}
+--- asksThenEnds slow 25
+t 0
+t 1
+t 2
+own {"done":true}
+t 3
+ok
+ret {"value":5,"done":true}
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenEnds early 0
+left
+own {"done":true}
+ok
+ret {"value":5,"done":true}
+--- asksThenEnds early 25
+t 0
+t 1
+t 2
+left
+own {"done":true}
+t 3
+ok
+ret {"value":5,"done":true}
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenEnds queueing 0
+own {"done":true}
+ok
+ret {"value":5,"done":true}
+--- asksThenEnds queueing 25
+t 0
+t 1
+t 2
+own {"done":true}
+t 3
+ok
+ret {"value":5,"done":true}
+t 4
+t 5
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenEnds after 0
+own {"done":true}
+ok
+ret {"value":5,"done":true}
+--- asksThenEnds after 25
+t 0
+t 1
+t 2
+t 3
+t 4
+own {"done":true}
+t 5
+ok
+ret {"value":5,"done":true}
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenEnds byHand 0
+r {"value":9,"done":true}
+own {"done":true}
+ret {"value":5,"done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- asksThenEnds byHand 25
+t 0
+t 1
+t 2
+r {"value":9,"done":true}
+own {"done":true}
+t 3
+ret {"value":5,"done":true}
+r {"done":true}
+t 4
+r {"done":true}
+t 5
+r {"done":true}
+t 6
+r {"done":true}
+t 7
+r {"done":true}
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenEnds together 0
+r {"value":9,"done":true}
+r {"done":true}
+own {"done":true}
+r {"value":"q","done":true}
+ret {"value":5,"done":true}
+r {"done":true}
+ok
+--- asksThenEnds together 25
+t 0
+t 1
+t 2
+r {"value":9,"done":true}
+t 3
+r {"done":true}
+own {"done":true}
+t 4
+r {"value":"q","done":true}
+ret {"value":5,"done":true}
+t 5
+r {"done":true}
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- asksThenEnds through 0
+own {"done":true}
+ret {"value":5,"done":true}
+ok
+--- asksThenEnds through 25
+t 0
+t 1
+t 2
+own {"done":true}
+t 3
+ret {"value":5,"done":true}
+t 4
+t 5
+ok
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- returnsItself all 0
+v 1
+v 2
+cleanup
+ret {"value":"early","done":true}
+ok
+--- returnsItself all 25
+t 0
+t 1
+v 1
+t 2
+t 3
+t 4
+v 2
+cleanup
+t 5
+ret {"value":"early","done":true}
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- returnsItself slow 0
+v 1
+v 2
+cleanup
+ret {"value":"early","done":true}
+ok
+--- returnsItself slow 25
+t 0
+t 1
+v 1
+t 2
+t 3
+t 4
+t 5
+t 6
+t 7
+v 2
+cleanup
+t 8
+ret {"value":"early","done":true}
+t 9
+t 10
+t 11
+t 12
+ok
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- returnsItself early 0
+v 1
+v 2
+cleanup
+ret {"value":"early","done":true}
+left
+ok
+--- returnsItself early 25
+t 0
+t 1
+v 1
+t 2
+t 3
+t 4
+v 2
+cleanup
+t 5
+ret {"value":"early","done":true}
+t 6
+left
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- returnsItself queueing 0
+v 1
+between
+v 2
+cleanup
+between
+ret {"value":"early","done":true}
+ok
+--- returnsItself queueing 25
+t 0
+t 1
+v 1
+t 2
+between
+t 3
+t 4
+v 2
+cleanup
+t 5
+between
+ret {"value":"early","done":true}
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- returnsItself after 0
+v 1
+v 2
+cleanup
+ret {"value":"early","done":true}
+ok
+--- returnsItself after 25
+t 0
+t 1
+t 2
+t 3
+v 1
+t 4
+t 5
+t 6
+v 2
+cleanup
+t 7
+ret {"value":"early","done":true}
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- returnsItself byHand 0
+r {"value":1,"done":false}
+r {"value":2,"done":false}
+cleanup
+ret {"value":"early","done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- returnsItself byHand 25
+t 0
+t 1
+r {"value":1,"done":false}
+t 2
+t 3
+t 4
+r {"value":2,"done":false}
+cleanup
+t 5
+ret {"value":"early","done":true}
+r {"done":true}
+t 6
+r {"done":true}
+t 7
+r {"done":true}
+t 8
+r {"done":true}
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- returnsItself together 0
+r {"value":1,"done":false}
+r {"value":2,"done":false}
+cleanup
+r {"value":"q","done":true}
+r {"done":true}
+ret {"value":"early","done":true}
+ok
+--- returnsItself together 25
+t 0
+t 1
+r {"value":1,"done":false}
+t 2
+t 3
+r {"value":2,"done":false}
+cleanup
+t 4
+r {"value":"q","done":true}
+t 5
+r {"done":true}
+ret {"value":"early","done":true}
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- returnsItself through 0
+v 1
+cleanup
+v 2
+ret {"value":"early","done":true}
+ok
+--- returnsItself through 25
+t 0
+t 1
+t 2
+v 1
+t 3
+t 4
+t 5
+cleanup
+t 6
+v 2
+ret {"value":"early","done":true}
+t 7
+t 8
+t 9
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- thenables all 0
+then
+v T
+v 2
+ok
+--- thenables all 25
+t 0
+then
+t 1
+t 2
+v T
+t 3
+t 4
+v 2
+t 5
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- thenables slow 0
+then
+v T
+v 2
+ok
+--- thenables slow 25
+t 0
+then
+t 1
+t 2
+v T
+t 3
+t 4
+t 5
+t 6
+t 7
+v 2
+t 8
+t 9
+t 10
+t 11
+t 12
+ok
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- thenables early 0
+then
+v T
+v 2
+left
+ok
+--- thenables early 25
+t 0
+then
+t 1
+t 2
+v T
+t 3
+t 4
+v 2
+t 5
+t 6
+left
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- thenables queueing 0
+then
+v T
+between
+v 2
+between
+ok
+--- thenables queueing 25
+t 0
+then
+t 1
+t 2
+v T
+t 3
+between
+t 4
+v 2
+t 5
+between
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- thenables after 0
+then
+v T
+v 2
+ok
+--- thenables after 25
+t 0
+t 1
+t 2
+then
+t 3
+t 4
+v T
+t 5
+t 6
+v 2
+t 7
+t 8
+ok
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- thenables byHand 0
+then
+r {"value":"T","done":false}
+r {"value":2,"done":false}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- thenables byHand 25
+t 0
+then
+t 1
+t 2
+r {"value":"T","done":false}
+t 3
+t 4
+r {"value":2,"done":false}
+t 5
+r {"done":true}
+t 6
+r {"done":true}
+t 7
+r {"done":true}
+t 8
+r {"done":true}
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- thenables together 0
+then
+r {"value":"T","done":false}
+r {"value":2,"done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- thenables together 25
+t 0
+then
+t 1
+t 2
+r {"value":"T","done":false}
+t 3
+r {"value":2,"done":false}
+t 4
+r {"value":"q","done":true}
+t 5
+r {"done":true}
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- thenables through 0
+then
+v T
+v 2
+ok
+--- thenables through 25
+t 0
+then
+t 1
+t 2
+t 3
+v T
+t 4
+t 5
+t 6
+v 2
+t 7
+t 8
+t 9
+t 10
+ok
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- nested all 0
+a 0
+n 0
+v 0
+a 1
+n 1
+v 2
+a 2
+n 2
+v 4
+a 3
+n 3
+v 6
+ok
+--- nested all 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+v 0
+t 6
+a 1
+t 7
+t 8
+t 9
+n 1
+t 10
+t 11
+v 2
+t 12
+a 2
+t 13
+t 14
+t 15
+n 2
+t 16
+t 17
+v 4
+t 18
+a 3
+t 19
+t 20
+t 21
+n 3
+t 22
+t 23
+v 6
+t 24
+ok
+--- nested slow 0
+a 0
+n 0
+v 0
+a 1
+n 1
+v 2
+a 2
+n 2
+v 4
+a 3
+n 3
+v 6
+ok
+--- nested slow 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+v 0
+t 6
+t 7
+t 8
+t 9
+a 1
+t 10
+t 11
+t 12
+n 1
+t 13
+t 14
+v 2
+t 15
+t 16
+t 17
+t 18
+a 2
+t 19
+t 20
+t 21
+n 2
+t 22
+t 23
+v 4
+t 24
+a 3
+n 3
+v 6
+ok
+--- nested early 0
+a 0
+n 0
+v 0
+a 1
+n 1
+v 2
+left
+ok
+--- nested early 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+v 0
+t 6
+a 1
+t 7
+t 8
+t 9
+n 1
+t 10
+t 11
+v 2
+t 12
+t 13
+t 14
+t 15
+left
+t 16
+ok
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- nested queueing 0
+a 0
+n 0
+v 0
+between
+a 1
+n 1
+v 2
+between
+a 2
+n 2
+v 4
+between
+a 3
+n 3
+v 6
+between
+ok
+--- nested queueing 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+v 0
+t 6
+between
+a 1
+t 7
+t 8
+t 9
+n 1
+t 10
+t 11
+v 2
+t 12
+between
+a 2
+t 13
+t 14
+t 15
+n 2
+t 16
+t 17
+v 4
+t 18
+between
+a 3
+t 19
+t 20
+t 21
+n 3
+t 22
+t 23
+v 6
+t 24
+between
+ok
+--- nested after 0
+a 0
+n 0
+v 0
+a 1
+n 1
+v 2
+a 2
+n 2
+v 4
+a 3
+n 3
+v 6
+ok
+--- nested after 25
+t 0
+t 1
+t 2
+a 0
+t 3
+t 4
+t 5
+n 0
+t 6
+t 7
+v 0
+t 8
+a 1
+t 9
+t 10
+t 11
+n 1
+t 12
+t 13
+v 2
+t 14
+a 2
+t 15
+t 16
+t 17
+n 2
+t 18
+t 19
+v 4
+t 20
+a 3
+t 21
+t 22
+t 23
+n 3
+t 24
+v 6
+ok
+--- nested byHand 0
+a 0
+n 0
+r {"value":0,"done":false}
+a 1
+n 1
+r {"value":2,"done":false}
+a 2
+n 2
+r {"value":4,"done":false}
+a 3
+n 3
+r {"value":6,"done":false}
+r {"done":true}
+r {"done":true}
+ok
+--- nested byHand 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+r {"value":0,"done":false}
+t 6
+a 1
+t 7
+t 8
+t 9
+n 1
+t 10
+t 11
+r {"value":2,"done":false}
+t 12
+a 2
+t 13
+t 14
+t 15
+n 2
+t 16
+t 17
+r {"value":4,"done":false}
+t 18
+a 3
+t 19
+t 20
+t 21
+n 3
+t 22
+t 23
+r {"value":6,"done":false}
+t 24
+r {"done":true}
+r {"done":true}
+ok
+--- nested together 0
+a 0
+n 0
+r {"value":0,"done":false}
+a 1
+n 1
+r {"value":2,"done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- nested together 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+r {"value":0,"done":false}
+a 1
+t 6
+t 7
+t 8
+n 1
+t 9
+t 10
+r {"value":2,"done":false}
+t 11
+t 12
+t 13
+r {"value":"q","done":true}
+t 14
+r {"done":true}
+t 15
+ok
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- nested through 0
+a 0
+n 0
+v 0
+a 1
+n 1
+v 2
+a 2
+n 2
+v 4
+a 3
+n 3
+v 6
+ok
+--- nested through 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+t 6
+v 0
+t 7
+a 1
+t 8
+t 9
+t 10
+n 1
+t 11
+t 12
+t 13
+v 2
+t 14
+a 2
+t 15
+t 16
+t 17
+n 2
+t 18
+t 19
+t 20
+v 4
+t 21
+a 3
+t 22
+t 23
+t 24
+n 3
+v 6
+ok
+--- delegates all 0
+make 0
+v 0
+make 1
+v 1
+make 2
+v 2
+make 3
+v 3
+got end
+a 0
+v 0
+a 1
+v 1
+a 2
+v 2
+a 3
+v 3
+v 8
+v 9
+ok
+--- delegates all 25
+make 0
+t 0
+t 1
+t 2
+v 0
+make 1
+t 3
+t 4
+t 5
+v 1
+make 2
+t 6
+t 7
+t 8
+v 2
+make 3
+t 9
+t 10
+t 11
+v 3
+t 12
+t 13
+got end
+t 14
+a 0
+t 15
+t 16
+t 17
+t 18
+v 0
+t 19
+a 1
+t 20
+t 21
+t 22
+t 23
+v 1
+t 24
+a 2
+v 2
+a 3
+v 3
+v 8
+v 9
+ok
+--- delegates slow 0
+make 0
+v 0
+make 1
+v 1
+make 2
+v 2
+make 3
+v 3
+got end
+a 0
+v 0
+a 1
+v 1
+a 2
+v 2
+a 3
+v 3
+v 8
+v 9
+ok
+--- delegates slow 25
+make 0
+t 0
+t 1
+t 2
+v 0
+t 3
+t 4
+t 5
+make 1
+t 6
+t 7
+t 8
+v 1
+t 9
+t 10
+t 11
+make 2
+t 12
+t 13
+t 14
+v 2
+t 15
+t 16
+t 17
+make 3
+t 18
+t 19
+t 20
+v 3
+t 21
+t 22
+t 23
+t 24
+got end
+a 0
+v 0
+a 1
+v 1
+a 2
+v 2
+a 3
+v 3
+v 8
+v 9
+ok
+--- delegates early 0
+make 0
+v 0
+make 1
+v 1
+make 2
+v 2
+left
+ok
+--- delegates early 25
+make 0
+t 0
+t 1
+t 2
+v 0
+make 1
+t 3
+t 4
+t 5
+v 1
+make 2
+t 6
+t 7
+t 8
+v 2
+t 9
+t 10
+t 11
+t 12
+left
+t 13
+ok
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- delegates queueing 0
+make 0
+v 0
+make 1
+between
+v 1
+make 2
+between
+v 2
+make 3
+between
+v 3
+between
+got end
+a 0
+v 0
+between
+a 1
+v 1
+between
+a 2
+v 2
+between
+a 3
+v 3
+between
+v 8
+between
+v 9
+between
+ok
+--- delegates queueing 25
+make 0
+t 0
+t 1
+t 2
+v 0
+make 1
+t 3
+between
+t 4
+t 5
+v 1
+make 2
+t 6
+between
+t 7
+t 8
+v 2
+make 3
+t 9
+between
+t 10
+t 11
+v 3
+t 12
+between
+t 13
+got end
+t 14
+a 0
+t 15
+t 16
+t 17
+t 18
+v 0
+t 19
+between
+a 1
+t 20
+t 21
+t 22
+t 23
+v 1
+t 24
+between
+a 2
+v 2
+between
+a 3
+v 3
+between
+v 8
+between
+v 9
+between
+ok
+--- delegates after 0
+make 0
+v 0
+make 1
+v 1
+make 2
+v 2
+make 3
+v 3
+got end
+a 0
+v 0
+a 1
+v 1
+a 2
+v 2
+a 3
+v 3
+v 8
+v 9
+ok
+--- delegates after 25
+t 0
+t 1
+make 0
+t 2
+t 3
+t 4
+v 0
+make 1
+t 5
+t 6
+t 7
+v 1
+make 2
+t 8
+t 9
+t 10
+v 2
+make 3
+t 11
+t 12
+t 13
+v 3
+t 14
+t 15
+got end
+t 16
+a 0
+t 17
+t 18
+t 19
+t 20
+v 0
+t 21
+a 1
+t 22
+t 23
+t 24
+v 1
+a 2
+v 2
+a 3
+v 3
+v 8
+v 9
+ok
+--- delegates byHand 0
+make 0
+r {"value":0,"done":false}
+make 1
+r {"value":1,"done":false}
+make 2
+r {"value":2,"done":false}
+make 3
+r {"value":3,"done":false}
+got end
+a 0
+r {"value":0,"done":false}
+a 1
+r {"value":1,"done":false}
+ok
+--- delegates byHand 25
+make 0
+t 0
+t 1
+t 2
+r {"value":0,"done":false}
+make 1
+t 3
+t 4
+t 5
+r {"value":1,"done":false}
+make 2
+t 6
+t 7
+t 8
+r {"value":2,"done":false}
+make 3
+t 9
+t 10
+t 11
+r {"value":3,"done":false}
+t 12
+t 13
+got end
+t 14
+a 0
+t 15
+t 16
+t 17
+t 18
+r {"value":0,"done":false}
+t 19
+a 1
+t 20
+t 21
+t 22
+t 23
+r {"value":1,"done":false}
+t 24
+ok
+--- delegates together 0
+make 0
+make 1
+r {"value":0,"done":false}
+r {"value":1,"done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- delegates together 25
+make 0
+t 0
+t 1
+make 1
+t 2
+r {"value":0,"done":false}
+t 3
+t 4
+r {"value":1,"done":false}
+t 5
+t 6
+t 7
+r {"value":"q","done":true}
+t 8
+r {"done":true}
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- delegates through 0
+make 0
+v 0
+make 1
+v 1
+make 2
+v 2
+make 3
+v 3
+got end
+a 0
+v 0
+a 1
+v 1
+a 2
+v 2
+a 3
+v 3
+v 8
+v 9
+ok
+--- delegates through 25
+make 0
+t 0
+t 1
+t 2
+t 3
+v 0
+make 1
+t 4
+t 5
+t 6
+t 7
+v 1
+make 2
+t 8
+t 9
+t 10
+t 11
+v 2
+make 3
+t 12
+t 13
+t 14
+t 15
+v 3
+t 16
+t 17
+got end
+t 18
+a 0
+t 19
+t 20
+t 21
+t 22
+t 23
+v 0
+t 24
+a 1
+v 1
+a 2
+v 2
+a 3
+v 3
+v 8
+v 9
+ok
+--- deep all 0
+a 0
+n 0
+v 0
+a 1
+n 1
+v 2
+a 2
+n 2
+v 4
+a 3
+n 3
+v 6
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- deep all 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+t 6
+t 7
+v 0
+t 8
+a 1
+t 9
+t 10
+t 11
+n 1
+t 12
+t 13
+t 14
+t 15
+v 2
+t 16
+a 2
+t 17
+t 18
+t 19
+n 2
+t 20
+t 21
+t 22
+t 23
+v 4
+t 24
+a 3
+n 3
+v 6
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- deep slow 0
+a 0
+n 0
+v 0
+a 1
+n 1
+v 2
+a 2
+n 2
+v 4
+a 3
+n 3
+v 6
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- deep slow 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+t 6
+t 7
+v 0
+t 8
+t 9
+t 10
+t 11
+a 1
+t 12
+t 13
+t 14
+n 1
+t 15
+t 16
+t 17
+t 18
+v 2
+t 19
+t 20
+t 21
+t 22
+a 2
+t 23
+t 24
+n 2
+v 4
+a 3
+n 3
+v 6
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- deep early 0
+a 0
+n 0
+v 0
+a 1
+n 1
+v 2
+left
+ok
+--- deep early 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+t 6
+t 7
+v 0
+t 8
+a 1
+t 9
+t 10
+t 11
+n 1
+t 12
+t 13
+t 14
+t 15
+v 2
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+left
+t 24
+ok
+--- deep queueing 0
+a 0
+n 0
+v 0
+between
+a 1
+n 1
+v 2
+between
+a 2
+n 2
+v 4
+between
+a 3
+n 3
+v 6
+between
+v 1
+between
+v 2
+between
+v 3
+fin
+between
+fin2
+ok
+--- deep queueing 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+t 6
+t 7
+v 0
+t 8
+between
+a 1
+t 9
+t 10
+t 11
+n 1
+t 12
+t 13
+t 14
+t 15
+v 2
+t 16
+between
+a 2
+t 17
+t 18
+t 19
+n 2
+t 20
+t 21
+t 22
+t 23
+v 4
+t 24
+between
+a 3
+n 3
+v 6
+between
+v 1
+between
+v 2
+between
+v 3
+fin
+between
+fin2
+ok
+--- deep after 0
+a 0
+n 0
+v 0
+a 1
+n 1
+v 2
+a 2
+n 2
+v 4
+a 3
+n 3
+v 6
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- deep after 25
+t 0
+t 1
+t 2
+a 0
+t 3
+t 4
+t 5
+n 0
+t 6
+t 7
+t 8
+t 9
+v 0
+t 10
+a 1
+t 11
+t 12
+t 13
+n 1
+t 14
+t 15
+t 16
+t 17
+v 2
+t 18
+a 2
+t 19
+t 20
+t 21
+n 2
+t 22
+t 23
+t 24
+v 4
+a 3
+n 3
+v 6
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- deep byHand 0
+a 0
+n 0
+r {"value":0,"done":false}
+a 1
+n 1
+r {"value":2,"done":false}
+a 2
+n 2
+r {"value":4,"done":false}
+a 3
+n 3
+r {"value":6,"done":false}
+r {"value":1,"done":false}
+r {"value":2,"done":false}
+ok
+--- deep byHand 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+t 6
+t 7
+r {"value":0,"done":false}
+t 8
+a 1
+t 9
+t 10
+t 11
+n 1
+t 12
+t 13
+t 14
+t 15
+r {"value":2,"done":false}
+t 16
+a 2
+t 17
+t 18
+t 19
+n 2
+t 20
+t 21
+t 22
+t 23
+r {"value":4,"done":false}
+t 24
+a 3
+n 3
+r {"value":6,"done":false}
+r {"value":1,"done":false}
+r {"value":2,"done":false}
+ok
+--- deep together 0
+a 0
+n 0
+r {"value":0,"done":false}
+a 1
+n 1
+r {"value":2,"done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- deep together 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+t 6
+t 7
+r {"value":0,"done":false}
+a 1
+t 8
+t 9
+t 10
+n 1
+t 11
+t 12
+t 13
+t 14
+r {"value":2,"done":false}
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+r {"value":"q","done":true}
+t 22
+r {"done":true}
+t 23
+ok
+t 24
+--- deep through 0
+a 0
+n 0
+v 0
+a 1
+n 1
+v 2
+a 2
+n 2
+v 4
+a 3
+n 3
+v 6
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- deep through 25
+t 0
+a 0
+t 1
+t 2
+t 3
+n 0
+t 4
+t 5
+t 6
+t 7
+t 8
+v 0
+t 9
+a 1
+t 10
+t 11
+t 12
+n 1
+t 13
+t 14
+t 15
+t 16
+t 17
+v 2
+t 18
+a 2
+t 19
+t 20
+t 21
+n 2
+t 22
+t 23
+t 24
+v 4
+a 3
+n 3
+v 6
+v 1
+v 2
+v 3
+fin
+fin2
+ok
+--- patched all 0
+v 1
+then read
+v 2
+v 3
+ok
+--- patched all 25
+t 0
+t 1
+v 1
+t 2
+t 3
+then read
+t 4
+v 2
+t 5
+t 6
+t 7
+v 3
+t 8
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- patched slow 0
+v 1
+then read
+v 2
+v 3
+ok
+--- patched slow 25
+t 0
+t 1
+v 1
+t 2
+t 3
+t 4
+t 5
+t 6
+then read
+t 7
+v 2
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+v 3
+t 14
+t 15
+t 16
+t 17
+t 18
+ok
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- patched early 0
+v 1
+then read
+v 2
+then read
+left
+ok
+--- patched early 25
+t 0
+t 1
+v 1
+t 2
+t 3
+then read
+t 4
+v 2
+t 5
+then read
+t 6
+left
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- patched queueing 0
+v 1
+between
+then read
+v 2
+between
+v 3
+between
+ok
+--- patched queueing 25
+t 0
+t 1
+v 1
+t 2
+between
+t 3
+then read
+t 4
+v 2
+t 5
+between
+t 6
+t 7
+v 3
+t 8
+between
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- patched after 0
+v 1
+then read
+v 2
+v 3
+ok
+--- patched after 25
+t 0
+t 1
+t 2
+t 3
+v 1
+t 4
+t 5
+then read
+t 6
+v 2
+t 7
+t 8
+t 9
+v 3
+t 10
+t 11
+ok
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- patched byHand 0
+r {"value":1,"done":false}
+then read
+r {"value":2,"done":false}
+r {"value":3,"done":false}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- patched byHand 25
+t 0
+t 1
+r {"value":1,"done":false}
+t 2
+t 3
+then read
+t 4
+r {"value":2,"done":false}
+t 5
+t 6
+t 7
+r {"value":3,"done":false}
+t 8
+r {"done":true}
+t 9
+r {"done":true}
+t 10
+r {"done":true}
+t 11
+ok
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- patched together 0
+r {"value":1,"done":false}
+then read
+r {"value":2,"done":false}
+then read
+then read
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- patched together 25
+t 0
+t 1
+r {"value":1,"done":false}
+t 2
+then read
+t 3
+r {"value":2,"done":false}
+then read
+then read
+t 4
+r {"value":"q","done":true}
+t 5
+r {"done":true}
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- patched through 0
+v 1
+then read
+then read
+v 2
+v 3
+ok
+--- patched through 25
+t 0
+t 1
+t 2
+v 1
+t 3
+t 4
+then read
+t 5
+then read
+t 6
+v 2
+t 7
+t 8
+t 9
+t 10
+v 3
+t 11
+t 12
+t 13
+t 14
+ok
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- callsBack all 0
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+mid
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+ok
+--- callsBack all 25
+make 0
+t 0
+t 1
+inner 0
+make 1
+t 2
+t 3
+inner 1
+make 2
+t 4
+t 5
+inner 2
+make 3
+t 6
+t 7
+inner 3
+t 8
+t 9
+t 10
+t 11
+v cb
+mid
+make 0
+t 12
+t 13
+inner 0
+make 1
+t 14
+t 15
+inner 1
+make 2
+t 16
+t 17
+inner 2
+make 3
+t 18
+t 19
+inner 3
+t 20
+t 21
+t 22
+t 23
+t 24
+v cb
+ok
+--- callsBack slow 0
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+mid
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+ok
+--- callsBack slow 25
+make 0
+t 0
+t 1
+inner 0
+make 1
+t 2
+t 3
+inner 1
+make 2
+t 4
+t 5
+inner 2
+make 3
+t 6
+t 7
+inner 3
+t 8
+t 9
+t 10
+t 11
+v cb
+t 12
+t 13
+t 14
+mid
+make 0
+t 15
+t 16
+inner 0
+make 1
+t 17
+t 18
+inner 1
+make 2
+t 19
+t 20
+inner 2
+make 3
+t 21
+t 22
+inner 3
+t 23
+t 24
+v cb
+ok
+--- callsBack early 0
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+mid
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+left
+ok
+--- callsBack early 25
+make 0
+t 0
+t 1
+inner 0
+make 1
+t 2
+t 3
+inner 1
+make 2
+t 4
+t 5
+inner 2
+make 3
+t 6
+t 7
+inner 3
+t 8
+t 9
+t 10
+t 11
+v cb
+mid
+make 0
+t 12
+t 13
+inner 0
+make 1
+t 14
+t 15
+inner 1
+make 2
+t 16
+t 17
+inner 2
+make 3
+t 18
+t 19
+inner 3
+t 20
+t 21
+t 22
+t 23
+t 24
+v cb
+left
+ok
+--- callsBack queueing 0
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+mid
+make 0
+between
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+between
+ok
+--- callsBack queueing 25
+make 0
+t 0
+t 1
+inner 0
+make 1
+t 2
+t 3
+inner 1
+make 2
+t 4
+t 5
+inner 2
+make 3
+t 6
+t 7
+inner 3
+t 8
+t 9
+t 10
+t 11
+v cb
+mid
+make 0
+t 12
+between
+t 13
+inner 0
+make 1
+t 14
+t 15
+inner 1
+make 2
+t 16
+t 17
+inner 2
+make 3
+t 18
+t 19
+inner 3
+t 20
+t 21
+t 22
+t 23
+t 24
+v cb
+between
+ok
+--- callsBack after 0
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+mid
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+ok
+--- callsBack after 25
+t 0
+t 1
+make 0
+t 2
+t 3
+inner 0
+make 1
+t 4
+t 5
+inner 1
+make 2
+t 6
+t 7
+inner 2
+make 3
+t 8
+t 9
+inner 3
+t 10
+t 11
+t 12
+t 13
+v cb
+mid
+make 0
+t 14
+t 15
+inner 0
+make 1
+t 16
+t 17
+inner 1
+make 2
+t 18
+t 19
+inner 2
+make 3
+t 20
+t 21
+inner 3
+t 22
+t 23
+t 24
+v cb
+ok
+--- callsBack byHand 0
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+r {"value":"cb","done":false}
+mid
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+r {"value":"cb","done":false}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- callsBack byHand 25
+make 0
+t 0
+t 1
+inner 0
+make 1
+t 2
+t 3
+inner 1
+make 2
+t 4
+t 5
+inner 2
+make 3
+t 6
+t 7
+inner 3
+t 8
+t 9
+t 10
+t 11
+r {"value":"cb","done":false}
+mid
+make 0
+t 12
+t 13
+inner 0
+make 1
+t 14
+t 15
+inner 1
+make 2
+t 16
+t 17
+inner 2
+make 3
+t 18
+t 19
+inner 3
+t 20
+t 21
+t 22
+t 23
+t 24
+r {"value":"cb","done":false}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- callsBack together 0
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+mid
+make 0
+r {"value":"cb","done":false}
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+r {"value":"cb","done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- callsBack together 25
+make 0
+t 0
+t 1
+inner 0
+make 1
+t 2
+t 3
+inner 1
+make 2
+t 4
+t 5
+inner 2
+make 3
+t 6
+t 7
+inner 3
+t 8
+t 9
+t 10
+mid
+make 0
+t 11
+r {"value":"cb","done":false}
+t 12
+inner 0
+make 1
+t 13
+t 14
+inner 1
+make 2
+t 15
+t 16
+inner 2
+make 3
+t 17
+t 18
+inner 3
+t 19
+t 20
+t 21
+t 22
+t 23
+r {"value":"cb","done":false}
+t 24
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- callsBack through 0
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+mid
+make 0
+inner 0
+make 1
+inner 1
+make 2
+inner 2
+make 3
+inner 3
+v cb
+ok
+--- callsBack through 25
+make 0
+t 0
+t 1
+inner 0
+make 1
+t 2
+t 3
+inner 1
+make 2
+t 4
+t 5
+inner 2
+make 3
+t 6
+t 7
+inner 3
+t 8
+t 9
+t 10
+t 11
+t 12
+v cb
+mid
+make 0
+t 13
+t 14
+inner 0
+make 1
+t 15
+t 16
+inner 1
+make 2
+t 17
+t 18
+inner 2
+make 3
+t 19
+t 20
+inner 3
+t 21
+t 22
+t 23
+t 24
+v cb
+ok
+--- stack all 0
+v 1
+v 2
+v 3
+ok
+--- stack all 25
+t 0
+t 1
+v 1
+t 2
+t 3
+v 2
+t 4
+t 5
+v 3
+t 6
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- stack slow 0
+v 1
+v 2
+v 3
+ok
+--- stack slow 25
+t 0
+t 1
+v 1
+t 2
+t 3
+t 4
+t 5
+t 6
+v 2
+t 7
+t 8
+t 9
+t 10
+t 11
+v 3
+t 12
+t 13
+t 14
+t 15
+t 16
+ok
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- stack early 0
+v 1
+v 2
+left
+ok
+--- stack early 25
+t 0
+t 1
+v 1
+t 2
+t 3
+v 2
+t 4
+t 5
+left
+t 6
+ok
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- stack queueing 0
+v 1
+between
+v 2
+between
+v 3
+between
+ok
+--- stack queueing 25
+t 0
+t 1
+v 1
+t 2
+between
+t 3
+v 2
+t 4
+between
+t 5
+v 3
+t 6
+between
+t 7
+ok
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- stack after 0
+v 1
+v 2
+v 3
+ok
+--- stack after 25
+t 0
+t 1
+t 2
+t 3
+v 1
+t 4
+t 5
+v 2
+t 6
+t 7
+v 3
+t 8
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- stack byHand 0
+r {"value":1,"done":false}
+r {"value":2,"done":false}
+r {"value":3,"done":false}
+r {"done":true}
+r {"done":true}
+r {"done":true}
+ok
+--- stack byHand 25
+t 0
+t 1
+r {"value":1,"done":false}
+t 2
+t 3
+r {"value":2,"done":false}
+t 4
+t 5
+r {"value":3,"done":false}
+t 6
+r {"done":true}
+t 7
+r {"done":true}
+t 8
+r {"done":true}
+t 9
+ok
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- stack together 0
+r {"value":1,"done":false}
+r {"value":2,"done":false}
+r {"value":"q","done":true}
+r {"done":true}
+ok
+--- stack together 25
+t 0
+t 1
+r {"value":1,"done":false}
+t 2
+r {"value":2,"done":false}
+t 3
+r {"value":"q","done":true}
+t 4
+r {"done":true}
+t 5
+ok
+t 6
+t 7
+t 8
+t 9
+t 10
+t 11
+t 12
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+--- stack through 0
+v 1
+v 2
+v 3
+ok
+--- stack through 25
+t 0
+t 1
+t 2
+v 1
+t 3
+t 4
+t 5
+v 2
+t 6
+t 7
+t 8
+v 3
+t 9
+t 10
+t 11
+t 12
+ok
+t 13
+t 14
+t 15
+t 16
+t 17
+t 18
+t 19
+t 20
+t 21
+t 22
+t 23
+t 24
+1 true
+2 true
+3 true
+4 true

@@ -216,22 +216,11 @@ impl<'a> FnCompiler<'a> {
         if delegate {
             let arg = arg.ok_or("yield* requires an operand")?;
             if self.in_async {
-                // ASYNC `yield*` (delegation inside an `async function*`): drive the
-                // operand's ASYNC iterator, awaiting each step exactly like the working
-                // `for await` codegen, and async-yield each value; the `yield*`
-                // expression evaluates to the inner iterator's final `{value}` once it
-                // is done. Uses only existing, proven ops (GetAsyncIterator /
-                // ForAwaitNext / Await / Yield) — no VM change, and no ip-0 suspension
-                // so the iter-170 resume-delivery hazard does not apply.
-                //
-                // SCOPE (minimal slice): next-OUT delegation + completion value + async
-                // iterator acquisition + error propagation (an abrupt operand / inner
-                // next() unwinds the async-gen activation, rejecting its front promise).
-                // NOT yet: forwarding the value sent to the OUTER .next(v) into the
-                // inner iterator (ForAwaitNext calls next() with no arg, so the sent
-                // value is discarded into `sink`), nor delegating the outer
-                // .throw()/.return() into the inner iterator (those force-complete the
-                // async gen) — both are a separate, larger follow-up.
+                // ASYNC `yield*` (delegation inside an `async function*`): each
+                // `next`, `throw` and `return` the outer generator is asked for
+                // goes to the operand's async iterator, whose result is awaited
+                // and its value yielded; the `yield*` expression is the final
+                // result's `value`.
                 let save = self.next_reg;
                 // All registers are allocated once and kept stable: the whole window is
                 // saved/restored across each suspension, and the non-linear control flow
@@ -243,8 +232,10 @@ impl<'a> FnCompiler<'a> {
                     self.emit(Instr::Move { dst: iter, src: v });
                 }
                 // Whether the INNER iterator is a sync one (the @@iterator
-                // fallback / a raw array): its values get the AsyncFromSync
-                // await-unwrap before each yield.
+                // fallback / a raw array): each step goes through its async
+                // wrapper, whose promise gives `{value: await value, done}`. An
+                // async one's value is yielded as it is
+                // (yield-star-promise-not-unwrapped).
                 let is_sync = self.alloc_reg();
                 self.emit(Instr::GetAsyncIterator {
                     dst: iter,
@@ -263,7 +254,6 @@ impl<'a> FnCompiler<'a> {
                     name: next_name,
                 });
                 let excr = self.alloc_reg(); // catch reg for an injected outer .throw()
-                let cerr = self.alloc_reg(); // abrupt unwrap completion (close-on-rejection)
                 let step = self.alloc_reg();
                 let r = self.alloc_reg();
                 let done = self.alloc_reg();
@@ -287,6 +277,7 @@ impl<'a> FnCompiler<'a> {
                     idx,
                     sent,
                     next_fn,
+                    sync: is_sync,
                 });
                 self.emit(Instr::Await { dst: r, val: step });
                 self.emit(Instr::RequireObject { val: r });
@@ -305,44 +296,6 @@ impl<'a> FnCompiler<'a> {
                     obj: r,
                     name: value_name,
                 });
-                // AsyncFromSyncIterator unwrap (AsyncFromSyncIteratorContinuation,
-                // closeOnRejection = true): a SYNC inner iterator's stepped value
-                // is AWAITED before the async-yield; an abrupt unwrap — the Await's
-                // observable PromiseResolve (a poisoned `constructor`) or a
-                // rejected value-promise — first does IteratorClose(inner) QUIETLY,
-                // then re-throws the ORIGINAL reason (closing the generator and
-                // rejecting the front promise). An ASYNC inner iterator's value is
-                // yielded as-is (yield-star-promise-not-unwrapped). The
-                // throw-delegation's not-done path re-enters here at `unwrap_pt`.
-                let unwrap_pt = self.here();
-                let jskip_aw = self.here();
-                self.emit(Instr::JumpIfFalse {
-                    cond: is_sync,
-                    target: 0,
-                });
-                let ph_aw = self.here();
-                self.emit(Instr::PushHandler {
-                    catch_target: 0,
-                    catch_reg: cerr,
-                });
-                self.handler_depth += 1;
-                self.emit(Instr::Await {
-                    dst: value,
-                    val: value,
-                });
-                self.emit(Instr::PopHandler);
-                self.handler_depth -= 1;
-                let jaw_ok = self.here();
-                self.emit(Instr::Jump { target: 0 });
-                let close_catch = self.here();
-                if let Instr::PushHandler { catch_target, .. } = &mut self.code[ph_aw as usize] {
-                    *catch_target = close_catch;
-                }
-                self.emit(Instr::IterCloseQuiet { iter });
-                self.emit(Instr::Throw { src: cerr });
-                let after_aw = self.here();
-                self.patch_jump(jskip_aw, after_aw);
-                self.patch_jump(jaw_ok, after_aw);
                 // --- (async-)yield the value, with a handler that delegates an outer
                 //     .throw() into the inner iterator's `throw` ---
                 let yield_pt = self.here();
@@ -377,6 +330,7 @@ impl<'a> FnCompiler<'a> {
                     has_dst: hasret,
                     iter,
                     ret: sent,
+                    sync: is_sync,
                 });
                 let jhas = self.here();
                 self.emit(Instr::JumpIfTrue {
@@ -423,33 +377,32 @@ impl<'a> FnCompiler<'a> {
                     obj: taw,
                     name: value_name,
                 });
-                // A SYNC inner's `return()` result value is unwrapped by the
-                // AsyncFromSync continuation (closeOnRejection = false here):
-                // await it before completing (iterator-result-unwrap-promise).
-                let jrv = self.here();
-                self.emit(Instr::JumpIfFalse {
-                    cond: is_sync,
-                    target: 0,
-                });
-                self.emit(Instr::Await {
-                    dst: value,
-                    val: value,
-                });
-                let after_rv = self.here();
-                self.patch_jump(jrv, after_rv);
                 self.emit(Instr::Return { src: value }); // generator returns inner.return's value
-                                                         // --- catch: an outer .throw(excr) was injected here. Delegate to the
-                                                         //     inner iterator's throw (or TypeError if it has none), await the
-                                                         //     result, then either finish (done) or yield the delegated value. ---
+                // --- catch: an outer .throw(excr) was injected here. Delegate to the
+                //     inner iterator's throw, await the result, then either finish
+                //     (done) or yield the delegated value. ---
                 let catch_label = self.here();
                 if let Instr::PushHandler { catch_target, .. } = &mut self.code[ph as usize] {
                     *catch_target = catch_label;
                 }
                 self.emit(Instr::AsyncIterThrowStep {
                     dst: tstep,
+                    has_dst: hasret,
                     iter,
                     exc: excr,
+                    sync: is_sync,
                 });
+                let jthrow = self.here();
+                self.emit(Instr::JumpIfTrue {
+                    cond: hasret,
+                    target: 0,
+                });
+                // No `throw`: the inner iterator gets to clean up (a failing
+                // close wins), then a TypeError for the protocol violation.
+                self.emit_async_iter_close(iter, is_sync, false);
+                self.emit_type_error("The iterator does not provide a 'throw' method.");
+                let has_throw = self.here();
+                self.patch_jump(jthrow, has_throw);
                 self.emit(Instr::Await {
                     dst: taw,
                     val: tstep,
@@ -470,14 +423,8 @@ impl<'a> FnCompiler<'a> {
                     obj: taw,
                     name: value_name,
                 });
-                // Not done: a SYNC inner's delegated value takes the same
-                // close-on-rejection unwrap as a next() step (the AsyncFromSync
-                // throw() continuation also has closeOnRejection = true), then
-                // the yield at `yield_pt`.
-                self.emit(Instr::Jump { target: unwrap_pt });
-                // done via inner.throw: yield* value = taw.value (awaited for a
-                // SYNC inner — the continuation unwraps it; done == true means
-                // no close-on-rejection, a plain await).
+                self.emit(Instr::Jump { target: yield_pt }); // not done → yield value, continue
+                // done via inner.throw: yield* value = taw.value.
                 let done_label2 = self.here();
                 self.patch_jump(jdone2, done_label2);
                 self.emit(Instr::GetProp {
@@ -485,14 +432,6 @@ impl<'a> FnCompiler<'a> {
                     obj: taw,
                     name: value_name,
                 });
-                let jtv = self.here();
-                self.emit(Instr::JumpIfFalse {
-                    cond: is_sync,
-                    target: 0,
-                });
-                self.emit(Instr::Await { dst, val: dst });
-                let after_tv = self.here();
-                self.patch_jump(jtv, after_tv);
                 let jend = self.here();
                 self.emit(Instr::Jump { target: 0 });
                 // done via next(): yield* value = r.value.

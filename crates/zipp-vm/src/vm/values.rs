@@ -3439,9 +3439,14 @@ impl<'p> Vm<'p> {
     #[cold]
     #[inline(never)]
     fn relink_mapped_args_of(&mut self, state_idx: u32, frame_idx: usize, base: usize) {
-        let Some(&aidx) = self.gen_args_obj.get(&state_idx) else {
-            return;
-        };
+        if let Some(&aidx) = self.gen_args_obj.get(&state_idx) {
+            self.link_mapped_args(aidx, frame_idx, base);
+        }
+    }
+
+    /// Link MAPPED `arguments` object `aidx` to the frame at `frame_idx`, its
+    /// function's, with its window at `base`.
+    pub(crate) fn link_mapped_args(&mut self, aidx: u32, frame_idx: usize, base: usize) {
         if let Some(Some(m)) = self.arguments_objs.get_mut(&aidx) {
             m.frame_idx = frame_idx;
             m.base = base;

@@ -1957,62 +1957,33 @@ impl<'p> Vm<'p> {
         Err(Thrown::join3("TypeError: ", &self.display(v), " is not iterable"))
     }
 
-    /// `for await`: resolve the ASYNC iterator. An async generator is its own
-    /// iterator; a plain object uses `@@asyncIterator` (an async iterable) or, as
-    /// the spec's async-from-sync fallback, `@@iterator`; everything else (arrays,
-    /// strings, Map/Set, sync generators) passes through (ForAwaitNext drives it).
-    /// Returns the iterator and whether it is a SYNC one (the @@iterator
-    /// fallback or a raw array/string) — whose stepped VALUES get the
-    /// AsyncFromSyncIterator await-unwrap in async contexts.
+    /// GetIterator(v, async): the iterator and whether it is a SYNC one, which
+    /// the steps wrap as CreateAsyncFromSyncIterator does. That is what
+    /// `get_iterator` gives when `v` has no `@@asyncIterator`, so a built-in
+    /// iterable that iterates as made comes back as itself.
     pub(crate) fn get_async_iterator(&mut self, v: Value) -> Result<(Value, bool), Thrown> {
-        // An async generator is its OWN async iterator: its yielded values are
-        // already settled by the generator machinery — NOT sync (no extra
-        // value-await, which would shift promise interleaving by a tick).
-        if v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::AsyncGenerator(_)) {
-            return Ok((v, false));
+        if v.is_nullish() {
+            return Err(Thrown::join3("TypeError: ", &self.display(v), " is not iterable"));
         }
-        if v.is_heap()
-            && matches!(
-                self.heap.get(v.heap_index()),
-                HeapObj::Object(_) | HeapObj::Proxy { .. }
-            )
-        {
-            // GetMethod(@@asyncIterator): undefined/null ⇒ absent (fall back to the
-            // sync iterator); present-but-not-callable ⇒ TypeError (do NOT fall back —
-            // reading @@iterator could run a getter the spec must not trigger). A
-            // returned iterator must be an Object.
-            let am = self.get_prop(v, "@@asyncIterator")?;
-            if !am.is_nullish() {
-                if !self.is_callable(am) {
-                    return Err(Thrown::from_static(
-                        "TypeError: [Symbol.asyncIterator] is not a function",
-                    ));
-                }
-                let it = self.call_value(am, v, &[])?;
-                if !self.is_object_value(it) {
-                    return Err(Thrown::from_static(
-                        "TypeError: [Symbol.asyncIterator]() returned a non-object",
-                    ));
-                }
-                return Ok((it, false));
-            }
-            let sm = self.get_prop(v, "@@iterator")?;
-            if !sm.is_nullish() {
-                if !self.is_callable(sm) {
-                    return Err(Thrown::from_static(
-                        "TypeError: [Symbol.iterator] is not a function",
-                    ));
-                }
-                let it = self.call_value(sm, v, &[])?;
-                if !self.is_object_value(it) {
-                    return Err(Thrown::from_static(
-                        "TypeError: [Symbol.iterator]() returned a non-object",
-                    ));
-                }
-                return Ok((it, true));
-            }
+        // GetMethod: undefined/null ⇒ absent (fall back to the sync iterator);
+        // present-but-not-callable ⇒ TypeError (do NOT fall back: reading
+        // @@iterator could run a getter the spec must not trigger).
+        let am = self.get_member(v, "@@asyncIterator", v)?;
+        if am.is_nullish() {
+            return self.get_iterator(v).map(|it| (it, true));
         }
-        Ok((v, true))
+        if !self.is_callable(am) {
+            return Err(Thrown::from_static(
+                "TypeError: [Symbol.asyncIterator] is not a function",
+            ));
+        }
+        let it = self.call_value(am, v, &[])?;
+        if !self.is_object_value(it) {
+            return Err(Thrown::from_static(
+                "TypeError: [Symbol.asyncIterator]() returned a non-object",
+            ));
+        }
+        Ok((it, false))
     }
 
     /// Normalize a destructuring source to a positionally-indexable value: a

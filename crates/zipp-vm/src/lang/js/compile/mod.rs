@@ -987,8 +987,12 @@ struct LoopCtx {
     /// via its own block). `None` for other loops.
     iter_close: Option<Reg>,
     /// A `for await` frame: its iterator closes by awaiting `return()`
-    /// (AsyncIteratorClose) rather than with `IterClose`.
-    iter_async: bool,
+    /// (AsyncIteratorClose) rather than with `IterClose`. The register says
+    /// whether that iterator is a sync one.
+    iter_async: Option<Reg>,
+    /// The jumps out of a `for-of` loop to a frame around it: the instruction,
+    /// that frame, and whether it is a `break`.
+    leaving: Vec<(u32, usize, bool)>,
     /// A label frame whose statement is itself a label chain ending in an
     /// iteration statement (`a: b: for …`): `a` is in that loop's label set, so
     /// `continue a` targets the loop (see `continue_through_label_set`).
@@ -1029,7 +1033,8 @@ impl LoopCtx {
             label,
             handler_depth,
             iter_close: None,
-            iter_async: false,
+            iter_async: None,
+            leaving: Vec::new(),
             labels_iteration: false,
         }
     }
@@ -1042,7 +1047,8 @@ impl LoopCtx {
             label,
             handler_depth,
             iter_close: None,
-            iter_async: false,
+            iter_async: None,
+            leaving: Vec::new(),
             labels_iteration: false,
         }
     }
@@ -1057,7 +1063,8 @@ impl LoopCtx {
             label: Some(label),
             handler_depth,
             iter_close: None,
-            iter_async: false,
+            iter_async: None,
+            leaving: Vec::new(),
             labels_iteration: false,
         }
     }

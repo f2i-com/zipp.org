@@ -2515,6 +2515,23 @@ impl<'p> Vm<'p> {
         slots.is_some()
     }
 
+    /// Whether `callee` is %Promise.prototype.then% as the last proof of
+    /// `promise_proto_pristine` read it.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn is_promise_then(&self, callee: u64) -> bool {
+        self.promise_pristine_slots.as_ref().is_some_and(|c| c.then_val.bits() == callee)
+    }
+
+    /// `p.then` of a promise nothing was changed about, nor its prototype.
+    #[cfg(jit_native)]
+    pub(crate) fn promise_then_read(&mut self, idx: u32) -> Option<Value> {
+        if !self.promise_plain_unobservable(idx) {
+            return None;
+        }
+        self.promise_pristine_slots.as_ref().map(|c| c.then_val)
+    }
+
     /// Answer the pristine question from the resolved slots: `Some(answer)`
     /// when the guards hold, `None` when the cache is cold or a guarded
     /// object's version moved (the caller then re-runs the full proof).
@@ -2675,7 +2692,7 @@ impl<'p> Vm<'p> {
             // object with a callable `then` is adopted — defer
             // `then.call(value, resolveFn, rejectFn)` to a microtask (spec ordering).
             // A throwing `then` GETTER rejects the promise.
-            if self.is_object_value(value) && !self.array_then_absent(value) {
+            if self.is_object_value(value) && !self.array_then_absent(value) && !self.object_then_absent(value) {
                 // A `then` getter runs code, which may collect, and `value`
                 // and `p` may be held by nothing but this call (an async
                 // function's return value, its frame already popped): root
@@ -2710,6 +2727,493 @@ impl<'p> Vm<'p> {
         self.settle(p, PromiseState::Fulfilled, value);
     }
 
+    /// One step of a `for await` loop, or of an async generator's `yield*`:
+    /// instruction `i` of the frame `frame_idx`, its window at `base`, for the
+    /// interpreter and a compiled body (`jit_async_iter_op`). `true`: the
+    /// `Await` after it, `next`, is done too.
+    #[inline(never)]
+    pub(crate) fn async_iter_op(&mut self, base: usize, frame_idx: usize, i: &Instr, next: Option<&Instr>) -> Result<bool, Thrown> {
+        match *i {
+            Instr::GetAsyncIterator { dst, src, sync_dst } => {
+                let s = self.get(base, src);
+                let (it, is_sync) = self.get_async_iterator(s)?;
+                self.set(base, dst, it);
+                self.set(base, sync_dst, Value::bool(is_sync));
+            }
+            Instr::ForAwaitNext { dst, iter, idx, next: method, sync } => {
+                if let Some(done) = self.async_gen_step_awaited(base, frame_idx, [dst, iter, method], Value::UNDEFINED, next) {
+                    return Ok(done);
+                }
+                let step = self.async_iter_next(base, dst, iter, idx, method, &[]);
+                if self.get(base, sync) != Value::TRUE {
+                    self.set(base, dst, step?);
+                    return Ok(false);
+                }
+                // Two jobs come between here and the loop's next instruction:
+                // the unwrap, and the `await` of its promise. With no other job
+                // waiting they are the next two, as in `await_continue_in_place`.
+                if let Some(&Instr::Await { dst: r, val }) = next {
+                    if val == dst
+                        && frame_idx == self.async_inline_frame
+                        && self.async_inline_budget != 0
+                        && self.microtasks.is_empty()
+                        && self.protos_then_absent()
+                    {
+                        if let Some((step, (value, settled, done))) =
+                            step.as_ref().ok().and_then(|&s| Some((s, self.settled_iter_result(s)?)))
+                        {
+                            self.async_inline_budget -= 1;
+                            asyncstats::inline_await();
+                            let same = settled.bits() == value.bits() && (done == Value::TRUE || done == Value::FALSE);
+                            let result = if same {
+                                step
+                            } else {
+                                let done = self.truthy(done);
+                                self.iter_result(settled, done)
+                            };
+                            self.set(base, r, result);
+                            return Ok(true);
+                        }
+                    }
+                }
+                let it = self.get(base, iter);
+                let p = self.wrap_sync_step(step, it, true);
+                self.set(base, dst, p);
+            }
+            Instr::AsyncIterNextStep { dst, iter, idx, sent, next_fn, sync } => {
+                let sent = self.get(base, sent);
+                if let Some(done) = self.async_gen_step_awaited(base, frame_idx, [dst, iter, next_fn], sent, next) {
+                    return Ok(done);
+                }
+                let step = self.async_iter_next(base, dst, iter, idx, next_fn, &[sent]);
+                let step = if self.get(base, sync) == Value::TRUE {
+                    let it = self.get(base, iter);
+                    self.wrap_sync_step(step, it, true)
+                } else {
+                    step?
+                };
+                self.set(base, dst, step);
+            }
+            Instr::AsyncIterThrowStep { dst, has_dst, iter, exc, sync } => {
+                let (it, e) = (self.get(base, iter), self.get(base, exc));
+                let sync = self.get(base, sync) == Value::TRUE;
+                // GetMethod(iterator, "throw"): a poisoned getter propagates.
+                let step = match self.iter_method(it, "throw") {
+                    Ok(Some(m)) => self.call_value(m, it, &[e]),
+                    Ok(None) if !sync => {
+                        self.set(base, has_dst, Value::FALSE);
+                        return Ok(false);
+                    }
+                    // %AsyncFromSyncIteratorPrototype%.throw, step 7: the sync
+                    // iterator is closed first, and a failing close wins.
+                    Ok(None) => self.iterator_close(it).and(Err(Thrown::from_static(
+                        "TypeError: The iterator does not provide a 'throw' method.",
+                    ))),
+                    Err(t) => Err(t),
+                };
+                let step = if sync { self.wrap_sync_step(step, it, true) } else { step? };
+                self.set(base, dst, step);
+                self.set(base, has_dst, Value::TRUE);
+            }
+            Instr::AsyncIterReturnStep { dst, has_dst, iter, ret, sync } => {
+                let (it, r) = (self.get(base, iter), self.get(base, ret));
+                // `ret == dst`: AsyncIteratorClose's bare call.
+                let args: &[Value] = if ret == dst { &[] } else { &[r] };
+                let sync = self.get(base, sync) == Value::TRUE;
+                let step = match self.iter_method(it, "return") {
+                    Ok(Some(m)) => self.call_value(m, it, args),
+                    Ok(None) if sync => {
+                        // Awaited, as the promise made of it would be.
+                        let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+                        let p = self.iter_result(value, true);
+                        self.set(base, dst, p);
+                        self.set(base, has_dst, Value::TRUE);
+                        return Ok(false);
+                    }
+                    Ok(None) => {
+                        self.set(base, has_dst, Value::FALSE);
+                        return Ok(false);
+                    }
+                    Err(t) => Err(t),
+                };
+                let step = if sync { self.wrap_sync_step(step, it, false) } else { step? };
+                self.set(base, dst, step);
+                self.set(base, has_dst, Value::TRUE);
+            }
+            Instr::RequireObject { val } => {
+                self.require_iter_result(self.get(base, val))?;
+            }
+            _ => debug_assert!(false, "not an async iteration step"),
+        }
+        Ok(false)
+    }
+
+    /// `next(...args)` of the async iteration whose iterator, cursor and `next`
+    /// method are in the window at `base`: what it returned, or the step of a
+    /// built-in iterable (`get_async_iterator` left it as itself) as a result
+    /// object. `scratch` is a register the caller writes next.
+    pub(crate) fn async_iter_next(
+        &mut self,
+        base: usize,
+        scratch: u16,
+        iter: u16,
+        idx: u16,
+        next: u16,
+        args: &[Value],
+    ) -> Result<Value, Thrown> {
+        let (it, method) = (self.get(base, iter), self.get(base, next));
+        if !it.is_heap() {
+            return Err(Thrown::join3("TypeError: ", &self.display(it), " is not iterable"));
+        }
+        let native = match method.is_heap().then(|| self.heap.get(method.heap_index())) {
+            Some(HeapObj::Native(id)) => *id,
+            _ => 0,
+        };
+        let i = it.heap_index();
+        match self.heap.get(i) {
+            HeapObj::AsyncGenerator(_) if native == crate::vm::native::ASYNCGEN_NEXT => {
+                Ok(self.async_generator_method(i, "next", args).unwrap_or(Value::UNDEFINED))
+            }
+            HeapObj::Generator(_) if native == crate::vm::native::GEN_NEXT => {
+                Ok(self.generator_method(i, "next", args)?.unwrap_or(Value::UNDEFINED))
+            }
+            HeapObj::Array(_)
+            | HeapObj::Str(_)
+            | HeapObj::Cons { .. }
+            | HeapObj::TypedArray { .. }
+            | HeapObj::Map { .. }
+            | HeapObj::Set(_) => {
+                // The method's register, which nothing else reads here, takes
+                // the step's `done`.
+                self.iter_next_step(base, it, scratch, next, idx, u16::MAX, false)?;
+                let done = self.get(base, next) == Value::TRUE;
+                self.set(base, next, Value::UNDEFINED);
+                let value = if done { Value::UNDEFINED } else { self.get(base, scratch) };
+                Ok(self.iter_result(value, done))
+            }
+            _ if self.is_callable(method) => self.call_value(method, it, args),
+            _ => Err(Thrown::from_static("TypeError: the iterator's 'next' is not a function")),
+        }
+    }
+
+    /// `iter.next(sent)` and the `Await` after it (`next`) for an async
+    /// generator with the intrinsic `next`, when no other job is waiting.
+    ///
+    /// The step's own awaits and the caller's then follow each other in the
+    /// job queue with nothing in between, so the body runs here up to its
+    /// `yield` and the caller goes on with the result, without a request, a
+    /// promise or a suspension (see [`Self::await_continue_in_place`]).
+    /// `Some(true)`: done, the `Await` included. `Some(false)`: something came
+    /// between, and the register has the promise to await. `None`: not run.
+    fn async_gen_step_awaited(
+        &mut self,
+        base: usize,
+        frame_idx: usize,
+        [dst, iter, method]: [u16; 3],
+        sent: Value,
+        next: Option<&Instr>,
+    ) -> Option<bool> {
+        let Some(&Instr::Await { dst: result, val }) = next else { return None };
+        if val != dst
+            || frame_idx != self.async_inline_frame
+            || self.async_inline_budget == 0
+            || !self.microtasks.is_empty()
+        {
+            return None;
+        }
+        let (it, method) = (self.get(base, iter), self.get(base, method));
+        if !it.is_heap()
+            || !method.is_heap()
+            || !matches!(self.heap.get(method.heap_index()), HeapObj::Native(crate::vm::native::ASYNCGEN_NEXT))
+        {
+            return None;
+        }
+        let g = it.heap_index();
+        match self.heap.get(g) {
+            HeapObj::AsyncGenerator(s) if s.queue.is_empty() && !s.awaiting_return => {
+                let GenState::Suspended(ip) = s.state else { return None };
+                if !matches!(
+                    self.func(s.func as usize).code.get(ip),
+                    Some(Instr::GenStart | Instr::Yield { .. } | Instr::AsyncYieldDelegate { .. })
+                ) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let budget = self.async_inline_budget;
+        let stop = self.async_gen_run(g, Resume::Value(sent), true)?;
+        self.async_inline_frame = frame_idx;
+        // Requests the body made of its own generator come after this one.
+        let queued = matches!(self.heap.get(g), HeapObj::AsyncGenerator(s) if !s.queue.is_empty());
+        if let AsyncGenStop::Yield(v) | AsyncGenStop::Done(v) = stop {
+            if !queued && self.async_inline_budget != 0 && self.microtasks.is_empty() && self.protos_then_absent() {
+                self.async_inline_budget -= 1;
+                asyncstats::inline_await();
+                let r = self.iter_result(v, matches!(stop, AsyncGenStop::Done(_)));
+                self.set(base, result, r);
+                return Some(true);
+            }
+        }
+        let p = self.alloc_promise();
+        self.set(base, dst, Value::heap(p));
+        if let AsyncGenStop::Await(v) = stop {
+            self.heap.write_barrier(g);
+            if let HeapObj::AsyncGenerator(s) = self.heap.get_mut(g) {
+                s.queue.push_front(crate::heap::AsyncGenRequest { kind: 0, arg: sent, promise: p });
+            }
+            self.await_operand(v, g);
+            self.service_deferred_async_gen();
+            return Some(false);
+        }
+        self.async_gen_settle(p, stop);
+        if queued {
+            if budget == self.async_inline_budget {
+                // The caller has yet to await: the next request goes first.
+                self.async_gen_service_queue(g);
+            } else {
+                // The caller was waiting when the body got here, so its job is
+                // ahead of the next request: suspend it first.
+                self.async_inline_budget = 0;
+                self.async_gen_deferred = g;
+            }
+        }
+        Some(false)
+    }
+
+    /// Go on with the requests [`Self::async_gen_step_awaited`] left for when
+    /// its caller has suspended.
+    #[inline]
+    fn service_deferred_async_gen(&mut self) {
+        if self.async_gen_deferred != u32::MAX {
+            let g = std::mem::replace(&mut self.async_gen_deferred, u32::MAX);
+            self.async_gen_service_queue(g);
+        }
+    }
+
+    /// Settle the promise of a request with how its step ended.
+    fn async_gen_settle(&mut self, p: u32, stop: AsyncGenStop) {
+        match stop {
+            AsyncGenStop::Yield(v) | AsyncGenStop::Done(v) => {
+                let r = self.iter_result(v, matches!(stop, AsyncGenStop::Done(_)));
+                self.resolve_fresh_promise(p, r);
+            }
+            AsyncGenStop::Threw(e) => self.reject_thrown_job(p, e),
+            AsyncGenStop::Await(_) => {}
+        }
+    }
+
+    /// GetMethod(it, name) of an iterator's optional method.
+    fn iter_method(&mut self, it: Value, name: &str) -> Result<Option<Value>, Thrown> {
+        // As `iterator_close_inner`: a built-in iterable walked as itself has
+        // no method that its iterator would inherit.
+        if matches!(
+            self.heap.get(it.heap_index()),
+            HeapObj::Array(_)
+                | HeapObj::Str(_)
+                | HeapObj::Cons { .. }
+                | HeapObj::TypedArray { .. }
+                | HeapObj::Map { .. }
+                | HeapObj::Set(_)
+        ) && !self.has_own_property(it, name)
+        {
+            return Ok(None);
+        }
+        let m = self.get_member(it, name, it)?;
+        if m.is_nullish() {
+            return Ok(None);
+        }
+        if !self.is_callable(m) {
+            return Err(Thrown::join3("TypeError: the iterator's '", name, "' is not a function"));
+        }
+        Ok(Some(m))
+    }
+
+    /// What a method of the async wrapper of the sync iterator `it` returns:
+    /// a promise of `step`'s result object with its value awaited, or rejected
+    /// with what went wrong. `closes` as for [`Self::async_from_sync_result`].
+    fn wrap_sync_step(&mut self, step: Result<Value, Thrown>, it: Value, closes: bool) -> Value {
+        match step.and_then(|v| self.require_iter_result(v)) {
+            Ok(v) => self.async_from_sync_result(v, it, closes),
+            Err(t) => self.rejected_promise(t),
+        }
+    }
+
+    /// IteratorNext's check of what a step gave.
+    fn require_iter_result(&self, v: Value) -> Result<Value, Thrown> {
+        if self.is_object_value(v) {
+            return Ok(v);
+        }
+        Err(Thrown::from_static("TypeError: iterator result is not an object"))
+    }
+
+    /// A promise rejected with what `t` threw.
+    fn rejected_promise(&mut self, t: Thrown) -> Value {
+        let reason = match self.pending_throw.take() {
+            Some(v) => v,
+            None => self.error_from_thrown(&t.0),
+        };
+        let p = self.alloc_promise();
+        self.reject(p, reason);
+        Value::heap(p)
+    }
+
+    /// The `value` of a sync iterator's result object, what awaiting that value
+    /// gives, and its `done`, when reading and awaiting them runs nothing and
+    /// what comes of it is known now.
+    fn settled_iter_result(&mut self, step: Value) -> Option<(Value, Value, Value)> {
+        let (value, done) = self.iter_result_unwrap(step)?;
+        Some((value, self.await_known(value)?, done))
+    }
+
+    /// What `await v` gives when that is known now, and finding it out runs
+    /// nothing: `v` is no thenable, or a promise nothing was changed about that
+    /// is fulfilled.
+    fn await_known(&mut self, v: Value) -> Option<Value> {
+        if !self.is_object_value(v) {
+            return Some(v);
+        }
+        if let HeapObj::Promise { state: PromiseState::Fulfilled, result, .. } = self.heap.get(v.heap_index()) {
+            let result = *result;
+            return self.promise_plain_unobservable(v.heap_index()).then_some(result);
+        }
+        (self.array_then_absent(v) || self.object_then_absent(v)).then_some(v)
+    }
+
+    /// AsyncFromSyncIteratorContinuation(step): read done/
+    /// value from the SYNC result (IteratorComplete BEFORE
+    /// IteratorValue, spec steps 2/4), PromiseResolve the
+    /// value (observable constructor read for a native
+    /// promise, here in ordinary dispatch context, BEFORE
+    /// any job), and chain the unwrap reaction into a fresh
+    /// capability promise resolving { value: await value,
+    /// done }. IfAbruptRejectPromise: a throw from any step
+    /// here (done/value getters, the constructor read)
+    /// REJECTS the capability — next() returns it normally
+    /// and the following Await surfaces the rejection at
+    /// the await point (with the frame's handlers
+    /// restored). closeOnRejection (steps 7/13): with
+    /// done == false, an abrupt PromiseResolve closes the
+    /// sync iterator FIRST (errors swallowed, the original
+    /// reason wins), and a rejecting awaited value routes
+    /// through AFS_CLOSE_REJECT (close, then re-reject).
+    ///
+    /// `closes` is closeOnRejection: true for a step, false for `return()`.
+    /// `s` is an object. Returns the promise.
+    fn async_from_sync_result(&mut self, s: Value, it: Value, closes: bool) -> Value {
+        let cap = self.alloc_promise();
+        if let Some((_, settled, done)) = self.settled_iter_result(s) {
+            // The unwrap's reaction makes this object and resolves `cap` with
+            // it: the pass-through does the second half.
+            let done = self.truthy(done);
+            let arg = self.iter_result(settled, done);
+            self.microtasks.push_back(Microtask::Reaction {
+                callback: Value::UNDEFINED,
+                arg,
+                dependent: cap,
+                kind: ReactionKind::Fulfill,
+                finally: false,
+            });
+            return Value::heap(cap);
+        }
+        // `cap` is in no register until every observable
+        // done/value/constructor getter below has completed, and
+        // neither is the result itself. Keep them alive while
+        // those getters may re-enter and collect;
+        // all labelled exits converge on the truncation below.
+        let resolution_base = self.promise_resolution_roots.len();
+        self.promise_resolution_roots.extend([cap, s.heap_index()]);
+        let abrupt = |vm: &mut Self, cap: u32, msg: &str| {
+            let reason = vm
+                .pending_throw
+                .take()
+                .unwrap_or_else(|| vm.error_from_thrown(msg));
+            vm.reject(cap, reason);
+        };
+        'cont: {
+            let done_v = match self.get_prop(s, "done") {
+                Ok(v) => v,
+                Err(Thrown(msg)) => {
+                    abrupt(self, cap, &msg);
+                    break 'cont;
+                }
+            };
+            let done = self.truthy(done_v);
+            let value = match self.get_prop(s, "value") {
+                Ok(v) => v,
+                Err(Thrown(msg)) => {
+                    abrupt(self, cap, &msg);
+                    break 'cont;
+                }
+            };
+            // Read by a getter, the value is in no register: the
+            // `constructor` getter below must not lose it.
+            if value.is_heap() {
+                self.promise_resolution_roots.push(value.heap_index());
+            }
+            let wrapper = if value.is_heap()
+                && matches!(
+                    self.heap.get(value.heap_index()),
+                    HeapObj::Promise { .. }
+                ) {
+                match self.get_prop(value, "constructor") {
+                    Ok(c) => {
+                        let intrinsic = self
+                            .global_by_name("Promise")
+                            .unwrap_or(Value::UNDEFINED);
+                        if c == intrinsic {
+                            value.heap_index()
+                        } else {
+                            let p = self.alloc_promise();
+                            self.resolve_fresh_promise(p, value);
+                            p
+                        }
+                    }
+                    Err(Thrown(msg)) => {
+                        // Step 7: IteratorClose(syncIterator,
+                        // valueWrapper) — quiet, the original
+                        // error rejects the capability.
+                        if closes && !done {
+                            self.iterator_close_quiet(it);
+                        }
+                        abrupt(self, cap, &msg);
+                        break 'cont;
+                    }
+                }
+            } else {
+                let p = self.alloc_promise();
+                self.resolve_fresh_promise(p, value);
+                p
+            };
+            let target = Value::heap(
+                self.heap.alloc(HeapObj::Native(native::UNWRAP_ITER_RESULT)),
+            );
+            let unwrap = Value::heap(self.heap.alloc(HeapObj::Bound {
+                target,
+                this: Value::bool(done),
+                args: Vec::new(),
+            }));
+            // Step 13: onRejected closes the sync iterator only
+            // while iteration is incomplete.
+            let on_reject = if done || !closes {
+                Value::UNDEFINED
+            } else {
+                let t = Value::heap(
+                    self.heap.alloc(HeapObj::Native(native::AFS_CLOSE_REJECT)),
+                );
+                Value::heap(self.heap.alloc(HeapObj::Bound {
+                    target: t,
+                    this: Value::UNDEFINED,
+                    args: vec![it],
+                }))
+            };
+            self.then_internal(wrapper, unwrap, on_reject, Some(cap));
+        }
+        debug_assert!(self.promise_resolution_roots.get(resolution_base) == Some(&cap));
+        self.promise_resolution_roots.truncate(resolution_base);
+        Value::heap(cap)
+    }
+
     /// Whether `Get(v, "then")` is `undefined` without running anything: `v`
     /// is an array with no own named property and its default prototype, and
     /// neither %Array.prototype% nor %Object.prototype% (the rest of its
@@ -2730,6 +3234,37 @@ impl<'p> Vm<'p> {
         {
             return false;
         }
+        self.protos_then_absent()
+    }
+
+    /// [`Self::array_then_absent`] of an ordinary object with the default
+    /// prototype and no `then` of its own (`return {a, b}`).
+    fn object_then_absent(&mut self, v: Value) -> bool {
+        if !combinator_lean_enabled() || !self.realm_global_objs.is_empty() {
+            return false;
+        }
+        let Some((idx, m)) = self.ic_recv_map(v) else {
+            return false;
+        };
+        if m.class.is_some() || self.proto_of.contains_key(&idx) || idx == self.obj_proto {
+            return false;
+        }
+        // The shape says which keys an object has, but for those deleted.
+        let shape = m.shape();
+        if shape == crate::shape::DICT || m.has_holes() || shape != self.then_absent_shape {
+            if m.pos("then").is_some() {
+                return false;
+            }
+            if !m.has_holes() {
+                self.then_absent_shape = shape;
+            }
+        }
+        self.protos_then_absent()
+    }
+
+    /// Whether neither %Array.prototype% nor %Object.prototype%, its
+    /// prototype, has a `then`.
+    fn protos_then_absent(&mut self) -> bool {
         let (a, o) = (self.arr_proto, self.obj_proto);
         if a == 0 || o == 0 {
             return false;
@@ -3056,9 +3591,6 @@ impl<'p> Vm<'p> {
 
     // ── async functions ──
 
-    /// Build a suspended `async function` activation and run it synchronously up
-    /// to its first `await` (or to completion / a throw). Returns the activation's
-    /// result Promise — the value an `async` call evaluates to.
     /// A register window of `n` undefined values for a new async function or
     /// generator activation, in a finished one's storage when the pool holds
     /// one: two allocator round trips per `await`-ing call were the
@@ -3101,6 +3633,10 @@ impl<'p> Vm<'p> {
         self.activation_regs_pool.push((v, slots));
     }
 
+    /// A call of async function `func_id`: its body runs at once, up to its
+    /// first `await`, in a window on the register file as any call's does, and
+    /// only that `await` makes it an activation (`HeapObj::AsyncState`). A body
+    /// that ends without one makes nothing but its promise.
     pub(crate) fn alloc_async(
         &mut self,
         func_id: u32,
@@ -3108,7 +3644,21 @@ impl<'p> Vm<'p> {
         this: Value,
         args: &[Value],
     ) -> Result<Value, Thrown> {
-        let gen_callee = std::mem::replace(&mut self.pending_gen_callee, Value::UNDEFINED);
+        // As `drive_async`, to the end of the settling below.
+        let saved = (self.async_inline_frame, self.async_inline_budget);
+        self.async_inline_frame = usize::MAX;
+        self.async_inline_budget = 0;
+        let result = self.start_async(func_id, closure, this, args);
+        self.async_inline_frame = saved.0;
+        self.async_inline_budget = saved.1;
+        result
+    }
+
+    fn start_async(&mut self, func_id: u32, closure: u32, this: Value, args: &[Value]) -> Result<Value, Thrown> {
+        let callee = std::mem::replace(&mut self.pending_gen_callee, Value::UNDEFINED);
+        // A MODULE BODY activation: its result promise settles with undefined
+        // (spec Evaluate() capability), never the body's completion value.
+        let module_body = std::mem::take(&mut self.pending_module_body_marker);
         // An async arrow captures `this` lexically (call sites pass UNDEFINED/recv).
         let this = self.rebind_arrow_this(func_id, closure, this);
         let proto = self.func(func_id as usize);
@@ -3116,81 +3666,145 @@ impl<'p> Vm<'p> {
         let param_count = proto.param_count as usize;
         let rest_reg = proto.rest_reg;
         let arguments_reg = proto.arguments_reg;
+        let (is_strict, simple) = (proto.is_strict, proto.simple_params);
         // OrdinaryCallBindThis: a SLOPPY (non-arrow) generator/async invoked
         // with a nullish `this` binds the global object; a primitive boxes.
-        let this = if !proto.lexical_this
-            && !proto.is_strict
-            && this.is_nullish()
-            && self.global_this != 0
-        {
+        let this = if proto.lexical_this || is_strict || self.global_this == 0 {
+            this
+        } else if this.is_nullish() {
             Value::heap(self.global_this)
-        } else if !proto.lexical_this
-            && !proto.is_strict
-            && !self.is_object_value(this)
-            && self.global_this != 0
-        {
+        } else if !self.is_object_value(this) {
             self.to_object(this).unwrap_or(this)
         } else {
             this
         };
-        let mut regs = self.take_activation_regs(reg_count);
-        regs[0] = this;
-        let n = args.len().min(param_count);
-        regs[1..1 + n].copy_from_slice(&args[..n]);
-        if let Some(rr) = rest_reg {
-            let extra = self.rest_elements(args, param_count)?;
-            regs[rr as usize] = Value::heap(self.heap.alloc(HeapObj::Array(extra)));
-        }
-        // `arguments` (an async function that references it) — the spec-shaped
-        // object, MAPPED for a sloppy callee with simple params. No frame exists
-        // yet (drive_async pushes one per resumption and re-links), so the map
-        // starts parked on a dead frame index.
-        let mut args_obj = u32::MAX;
-        if let Some(areg) = arguments_reg {
-            let (is_strict, simple) = {
-                let p = self.func(func_id as usize);
-                (p.is_strict, p.simple_params)
-            };
-            let mapinfo = (!is_strict && simple).then(|| (usize::MAX, 0usize, param_count));
-            let list = self.copy_arguments(args)?;
-            let arr = self.build_arguments_object(list, gen_callee, is_strict, mapinfo);
-            regs[areg as usize] = arr;
-            if mapinfo.is_some() {
-                args_obj = arr.heap_index();
+        let rest = match rest_reg {
+            Some(rr) => {
+                let extra = self.rest_elements(args, param_count)?;
+                Some((rr, Value::heap(self.heap.alloc(HeapObj::Array(extra)))))
             }
+            None => None,
+        };
+        // `arguments` (an async function that references it) — the spec-shaped
+        // object, MAPPED for a sloppy callee with simple params: linked to the
+        // frame pushed below, and by every resumption to its own.
+        let mut args_obj = u32::MAX;
+        let arguments = match arguments_reg {
+            Some(areg) => {
+                let mapinfo = (!is_strict && simple).then_some((usize::MAX, 0usize, param_count));
+                let list = self.copy_arguments(args)?;
+                let arr = self.build_arguments_object(list, callee, is_strict, mapinfo);
+                if mapinfo.is_some() {
+                    args_obj = arr.heap_index();
+                }
+                Some((areg, arr))
+            }
+            None => None,
+        };
+        let new_base = self.regs.len();
+        if self.regs_would_overflow(new_base + reg_count) {
+            // The window has no room: the call's promise is rejected.
+            let e = self.alloc_error_from_message("RangeError: Maximum call stack size exceeded");
+            let result = self.alloc_promise();
+            self.reject_thrown_job(result, e);
+            return Ok(Value::heap(result));
         }
-        let result = self.alloc_promise();
-        // A MODULE BODY activation: its result promise settles with undefined
-        // (spec Evaluate() capability), never the body's completion value.
-        if std::mem::take(&mut self.pending_module_body_marker) {
-            self.module_body_results.insert(result);
+        self.regs.resize(new_base + reg_count, Value::UNDEFINED);
+        self.regs[new_base] = this;
+        let n = args.len().min(param_count);
+        self.regs[new_base + 1..new_base + 1 + n].copy_from_slice(&args[..n]);
+        for (r, v) in rest.into_iter().chain(arguments) {
+            self.regs[new_base + r as usize] = v;
         }
-        let idx = self
-            .heap
-            .alloc_built(|| HeapObj::AsyncState(Box::new(AsyncStateData {
-                func: func_id,
-                closure,
-                callee: gen_callee,
-                // `usize::MAX` = not-yet-started — distinct from a genuine yield/await
-                // parked at ip 0 (which previously collided with this sentinel and made
-                // the resume re-run from the top).
-                state: GenState::Suspended(usize::MAX),
-                regs: crate::vm::move_vec(regs),
-                result,
-                handlers: Vec::new(),
-            })));
-        // GC roots suspended activations from this registry instead of scanning
-        // the whole heap every collection; see `Vm::async_activations`.
-        self.async_activations.push(idx);
+        self.bump_regs_hw(new_base + reg_count);
+        let stop = self.frames.len();
+        self.frames.push(Frame {
+            super_done: false,
+            args_obj: u32::MAX,
+            eval_scope: u32::MAX,
+            arg_win: u32::MAX,
+            argc: 0,
+            is_eval: false,
+            construct_this: false,
+            gen: u32::MAX,
+            func: func_id,
+            base: new_base,
+            ip: 0,
+            ret_dst: 0,
+            closure,
+            handlers: Vec::new(),
+            new_target: Value::UNDEFINED,
+            callee,
+        });
         if args_obj != u32::MAX {
-            // Mapped arguments: every drive re-links the [[ParameterMap]] to
-            // the freshly spliced window.
-            self.gen_args_obj.insert(idx, args_obj);
+            self.link_mapped_args(args_obj, stop, new_base);
         }
-        // Run from the top until the first await suspends it (or it finishes —
-        // settling `result` either way).
-        self.drive_async(idx, Resume::Value(Value::UNDEFINED));
-        Ok(Value::heap(result))
+        let outcome = self.async_run_body(stop, func_id, new_base);
+        if let Some((awaited, await_ip, handlers)) = self.pending_await.take() {
+            let buf = self.activation_regs_pool.pop().map_or_else(Vec::new, |(v, _)| v);
+            let regs = self.repark_window(buf, new_base);
+            let result = self.alloc_promise();
+            if module_body {
+                self.module_body_results.insert(result);
+            }
+            let idx = self
+                .heap
+                .alloc_built(|| HeapObj::AsyncState(Box::new(AsyncStateData {
+                    func: func_id,
+                    closure,
+                    callee,
+                    state: GenState::Suspended(await_ip),
+                    regs: crate::vm::move_vec(regs),
+                    result,
+                    handlers: crate::vm::move_vec(handlers),
+                })));
+            // GC roots suspended activations from this registry instead of scanning
+            // the whole heap every collection; see `Vm::async_activations`.
+            self.async_activations.push(idx);
+            if args_obj != u32::MAX {
+                self.gen_args_obj.insert(idx, args_obj);
+            }
+            let settled = if awaited.is_heap() { self.settled_await(awaited.heap_index()) } else { None };
+            self.async_wait(idx, awaited, settled);
+            return Ok(Value::heap(result));
+        }
+        Ok(Value::heap(match outcome {
+            Ok(_) if module_body => self.alloc_promise_state(PromiseState::Fulfilled, Value::UNDEFINED),
+            Ok(ret) if !ret.is_heap() => self.alloc_promise_state(PromiseState::Fulfilled, ret),
+            Ok(ret) => {
+                let result = self.alloc_promise();
+                self.resolve_fresh_promise(result, ret);
+                result
+            }
+            Err(_) => {
+                let e = match self.pending_throw.take() {
+                    Some(v) => v,
+                    None => self.alloc_error_from_message("Error"),
+                };
+                // The unwind already truncated the window; keep regs consistent.
+                self.regs.truncate(new_base);
+                let result = self.alloc_promise();
+                self.reject_thrown_job(result, e);
+                result
+            }
+        }))
+    }
+
+    /// Activation `idx`, parked at an `await` of `awaited`, waits for it;
+    /// `settled` is `Vm::settled_await`'s answer for that promise.
+    fn async_wait(&mut self, idx: u32, awaited: Value, settled: Option<Resume>) {
+        // `await` of a primitive (`await null`): PromiseResolve makes a
+        // fresh promise fulfilled with it, and PerformPromiseThen on that
+        // settled promise queues this activation's resume at once. The
+        // promise reaches nothing else (no handler, no rejection to
+        // track), so queue the resume job itself, in the same place.
+        let direct = settled.or_else(|| {
+            (primitive_await_direct_enabled() && !self.is_object_value(awaited)).then_some(Resume::Value(awaited))
+        });
+        match direct {
+            Some(input) => self.microtasks.push_back(Microtask::AsyncResume { activation: idx, input }),
+            None => self.await_operand(awaited, idx),
+        }
     }
 
     /// Calling an `async function*` builds a suspended AsyncGenerator (an async
@@ -3498,7 +4112,23 @@ impl<'p> Vm<'p> {
     /// service any remaining queued requests. `input` delivers the `.next()`
     /// argument, a settled awaited value/throw, or a return completion
     /// (`Resume::Return`, from `.return()` once its argument has been awaited).
-    pub(crate) fn drive_async_gen(&mut self, idx: u32, mut input: Resume) {
+    pub(crate) fn drive_async_gen(&mut self, idx: u32, input: Resume) {
+        self.drive_async_gen_from(idx, input, false)
+    }
+
+    /// [`Self::drive_async_gen`] as a job of its own, whose settled awaits can
+    /// go on in place (see [`Self::await_continue_in_place`]).
+    fn drive_async_gen_job(&mut self, idx: u32, input: Resume) {
+        let saved = (self.async_inline_frame, self.async_inline_budget);
+        let armed = async_settled_trampoline_enabled();
+        self.async_inline_frame = usize::MAX;
+        self.async_inline_budget = if armed { 1024 } else { 0 };
+        self.drive_async_gen_from(idx, input, armed);
+        self.async_inline_frame = saved.0;
+        self.async_inline_budget = saved.1;
+    }
+
+    fn drive_async_gen_from(&mut self, idx: u32, mut input: Resume, armed: bool) {
         // An awaiting-return settlement (AsyncGeneratorAwaitReturn / the Await of
         // UnwrapYieldResumption — `async_gen_await_return`): route per the parked
         // state. Suspended at a yield ⇒ resume the body with a RETURN completion
@@ -3548,25 +4178,52 @@ impl<'p> Vm<'p> {
                 return;
             }
         }
-        let (state, fid, closure) = match self.heap.get(idx) {
-            HeapObj::AsyncGenerator(g) => (g.state, g.func, g.closure),
-            _ => return,
-        };
-        let resume_ip = match state {
-            GenState::Completed => return self.async_gen_service_queue(idx),
-            GenState::Running => return, // re-entrant; will resume when current settles
-            GenState::Suspended(ip) => ip,
-        };
-        // Nothing queued ⇒ idle until a `.next()` arrives.
-        if matches!(self.heap.get(idx), HeapObj::AsyncGenerator(g) if g.queue.is_empty()) {
-            return;
+        match self.heap.get(idx) {
+            HeapObj::AsyncGenerator(g) if matches!(g.state, GenState::Completed) => {
+                return self.async_gen_service_queue(idx);
+            }
+            // Nothing queued ⇒ idle until a `.next()` arrives.
+            HeapObj::AsyncGenerator(g) if g.queue.is_empty() => return,
+            _ => {}
         }
+        // `None`: re-entrant; will resume when the current step settles.
+        let Some(stop) = self.async_gen_run(idx, input, armed) else { return };
+        if let AsyncGenStop::Await(v) = stop {
+            // Parked: subscribe; the front promise stays pending.
+            self.await_operand(v, idx);
+            return self.service_deferred_async_gen();
+        }
+        let front = match self.heap.get_mut(idx) {
+            HeapObj::AsyncGenerator(g) => g.queue.pop_front(),
+            _ => None,
+        };
+        if let Some(req) = front {
+            self.async_gen_settle(req.promise, stop);
+        }
+        // More requests already queued → service the next one now, honoring
+        // its kind (a queued `.next(v)` delivers ITS argument to this yield;
+        // a queued return/throw resumes with that completion).
+        self.async_gen_service_queue(idx);
+    }
+
+    /// Run the body of async generator `idx`, suspended, until it yields,
+    /// awaits or ends, and park it there. `armed`: its settled awaits can go on
+    /// in place; the mark is then cleared, for the caller to set to its own
+    /// frame again. `None`: it is running already.
+    fn async_gen_run(&mut self, idx: u32, input: Resume, armed: bool) -> Option<AsyncGenStop> {
+        let (fid, closure, resume_ip) = match self.heap.get(idx) {
+            HeapObj::AsyncGenerator(g) => match g.state {
+                GenState::Suspended(ip) => (g.func, g.closure, ip),
+                _ => return None,
+            },
+            _ => return None,
+        };
         let (saved, saved_handlers) = match self.heap.get_mut(idx) {
             HeapObj::AsyncGenerator(g) => {
                 g.state = GenState::Running;
                 (std::mem::take(&mut g.regs), std::mem::take(&mut g.handlers))
             }
-            _ => return,
+            _ => return None,
         };
         let reg_count = saved.len();
         let new_base = self.regs.len();
@@ -3575,17 +4232,9 @@ impl<'p> Vm<'p> {
                 g.state = GenState::Completed;
                 g.regs.clear();
             }
-            let e = self.alloc_error_from_message("RangeError: Maximum call stack size exceeded");
-            let front = match self.heap.get(idx) {
-                HeapObj::AsyncGenerator(g) => g.queue.front().map(|r| r.promise),
-                _ => None,
-            };
-            if let Some(p) = front {
-                self.async_gen_pop_front(idx);
-                self.reject_thrown_job(p, e);
-            }
-            self.async_gen_service_queue(idx);
-            return;
+            return Some(AsyncGenStop::Threw(
+                self.alloc_error_from_message("RangeError: Maximum call stack size exceeded"),
+            ));
         }
         self.regs.extend_from_slice(&saved);
         self.bump_regs_hw(new_base + reg_count);
@@ -3614,6 +4263,9 @@ impl<'p> Vm<'p> {
                 .copied()
                 .unwrap_or(Value::UNDEFINED),
         });
+        if armed {
+            self.async_inline_frame = stop;
+        }
         // Resume after the suspending op, delivering the sent/awaited value. The
         // op at `resume_ip` is a Yield (resumed by `.next(v)`) or Await (resumed
         // by a settled promise) — both write the value into the op's `dst`.
@@ -3686,7 +4338,9 @@ impl<'p> Vm<'p> {
                 }
             }
         };
-        // Yielded a value → resolve the front queued promise with {value, done:false}.
+        if armed {
+            self.async_inline_frame = usize::MAX;
+        }
         if let Some((y, yield_ip)) = self.pending_yield.take() {
             // Preserve the body's `try` handlers across the suspension so a later
             // `.throw()`/`.return()` (or a yield* throw-delegation) can unwind into
@@ -3697,26 +4351,13 @@ impl<'p> Vm<'p> {
             let back = self.repark_window(saved, new_base);
             // Nursery barrier: re-parked window into a possibly-old holder.
             self.heap.write_barrier(idx);
-            let front = match self.heap.get_mut(idx) {
-                HeapObj::AsyncGenerator(g) => {
-                    g.state = GenState::Suspended(yield_ip);
-                    g.regs = back;
-                    g.handlers = handlers;
-                    g.queue.pop_front()
-                }
-                _ => None,
-            };
-            if let Some(req) = front {
-                let r = self.iter_result(y, false);
-                self.resolve_fresh_promise(req.promise, r);
+            if let HeapObj::AsyncGenerator(g) = self.heap.get_mut(idx) {
+                g.state = GenState::Suspended(yield_ip);
+                g.regs = back;
+                g.handlers = handlers;
             }
-            // More requests already queued → service the next one now, honoring
-            // its kind (a queued `.next(v)` delivers ITS argument to this yield;
-            // a queued return/throw resumes with that completion).
-            self.async_gen_service_queue(idx);
-            return;
+            return Some(AsyncGenStop::Yield(y));
         }
-        // Awaited → park and subscribe; the front promise stays pending.
         if let Some((awaited, await_ip, handlers)) = self.pending_await.take() {
             let back = self.repark_window(saved, new_base);
             // Nursery barrier: re-parked window into a possibly-old holder.
@@ -3726,48 +4367,19 @@ impl<'p> Vm<'p> {
                 g.regs = back;
                 g.handlers = handlers;
             }
-            self.await_operand(awaited, idx);
-            return;
+            return Some(AsyncGenStop::Await(awaited));
         }
         // Returned / fell off the end, or threw.
-        match outcome {
-            Ok(ret) => {
-                let front = match self.heap.get_mut(idx) {
-                    HeapObj::AsyncGenerator(g) => {
-                        g.state = GenState::Completed;
-                        g.regs.clear();
-                        g.handlers.clear();
-                        g.queue.pop_front()
-                    }
-                    _ => None,
-                };
-                if let Some(req) = front {
-                    let r = self.iter_result(ret, true);
-                    self.resolve_fresh_promise(req.promise, r);
-                }
-                self.async_gen_service_queue(idx);
-            }
+        let stop = match outcome {
+            Ok(ret) => AsyncGenStop::Done(ret),
             Err(t) => {
                 self.regs.truncate(new_base);
-                let reason = self
-                    .pending_throw
-                    .take()
-                    .unwrap_or_else(|| self.alloc_error_from_message(&t.0));
-                let front = match self.heap.get_mut(idx) {
-                    HeapObj::AsyncGenerator(g) => {
-                        g.state = GenState::Completed;
-                        g.regs.clear();
-                        g.handlers.clear();
-                        g.queue.pop_front()
-                    }
-                    _ => None,
-                };
-                if let Some(req) = front {
-                    self.reject_thrown_job(req.promise, reason);
-                }
-                self.async_gen_service_queue(idx);
+                let reason = self.pending_throw.take();
+                AsyncGenStop::Threw(reason.unwrap_or_else(|| self.alloc_error_from_message(&t.0)))
             }
-        }
+        };
+        self.async_gen_complete(idx);
+        Some(stop)
     }
 
     /// PromiseResolve(C, x), the body of `Promise.resolve` and of a normally
@@ -4888,33 +5500,28 @@ impl<'p> Vm<'p> {
     /// the awaited promise), a normal return (resolves the result Promise), or an
     /// uncaught throw (rejects it). Mirrors `generator_method`'s resume path, but
     /// restores the activation's `try` handlers so a rejection can be caught.
-    pub(crate) fn drive_async(&mut self, idx: u32, input: Resume) {
-        self.drive_async_inner(idx, input, false);
-    }
-
-    /// AsyncResume is already a microtask job. If it reaches another settled
-    /// promise while no older job is queued, the next resume job is known to be
-    /// next in FIFO order and can stay inside this bounded trampoline.
-    fn drive_async_resumed(&mut self, idx: u32, input: Resume) {
-        self.drive_async_inner(idx, input, true);
-    }
-
-    /// Every drive installs its own settled-await state (`async_inline_frame`,
-    /// `async_inline_budget`) and puts back the one it found: an activation
-    /// driven from inside another's run (an async call, a nested drain) must
-    /// neither inherit nor consume the outer one's.
-    fn drive_async_inner(&mut self, idx: u32, input: Resume, allow_trampoline: bool) {
+    ///
+    /// The AsyncResume that calls this is a microtask job. If it reaches another
+    /// settled promise while no older job is queued, the next resume job is known
+    /// to be next in FIFO order and stays inside `drive_async_body`'s bounded
+    /// trampoline.
+    ///
+    /// Every drive, and every first run (`alloc_async`), installs its own
+    /// settled-await state (`async_inline_frame`, `async_inline_budget`) and puts
+    /// back the one it found: a body run from inside another's (an async call, a
+    /// nested drain) must neither inherit nor consume the outer one's.
+    fn drive_async(&mut self, idx: u32, input: Resume) {
         let saved = (self.async_inline_frame, self.async_inline_budget);
         self.async_inline_frame = usize::MAX;
         self.async_inline_budget = 0;
-        self.drive_async_body(idx, input, allow_trampoline);
+        self.drive_async_body(idx, input);
         self.async_inline_frame = saved.0;
         self.async_inline_budget = saved.1;
     }
 
     /// The value an `Await` at frame `frame_idx` continues with in place, or
     /// `None` to suspend. `v` is what PromiseResolve gave the `Await` arm. Only
-    /// the activation `drive_async_inner` marked (`async_inline_frame`), with
+    /// the activation `drive_async` marked (`async_inline_frame`), with
     /// budget left and the microtask queue empty, continues.
     ///
     /// Await(v) is PerformPromiseThen on PromiseResolve(%Promise%, v) and a
@@ -4978,7 +5585,7 @@ impl<'p> Vm<'p> {
         }
     }
 
-    fn drive_async_body(&mut self, idx: u32, input: Resume, allow_trampoline: bool) {
+    fn drive_async_body(&mut self, idx: u32, input: Resume) {
         let HeapObj::AsyncState(a) = self.heap.get_mut(idx) else { return };
         let GenState::Suspended(mut resume_ip) = a.state else { return };
         let (fid, closure) = (crate::vm::read_alone(&a.func), crate::vm::read_alone(&a.closure));
@@ -5013,7 +5620,7 @@ impl<'p> Vm<'p> {
         // leaves. The mark is set only while that frame runs: once it is
         // popped, `to_promise` and `resolve` can run a `then` getter whose
         // own frames (an async generator's body) start at `stop` again.
-        let armed = allow_trampoline && async_settled_trampoline_enabled();
+        let armed = async_settled_trampoline_enabled();
         if armed {
             self.async_inline_budget = 1024;
         }
@@ -5046,28 +5653,24 @@ impl<'p> Vm<'p> {
                 self.async_inline_frame = stop;
             }
             // Position the resume point and deliver the awaited value/rejection.
-            let outcome = if resume_ip == usize::MAX {
-                self.async_run_body(stop, fid, new_base)
-            } else {
-                match resume_input {
-                    Resume::Value(v) | Resume::Return(v) => {
-                        if let Instr::Await { dst, .. } = self.func(fid as usize).code[resume_ip] {
-                            self.regs[new_base + dst as usize] = v;
-                        }
-                        self.frames[stop].ip = resume_ip + 1;
-                        self.async_run_body(stop, fid, new_base)
+            let outcome = match resume_input {
+                Resume::Value(v) | Resume::Return(v) => {
+                    if let Instr::Await { dst, .. } = self.func(fid as usize).code[resume_ip] {
+                        self.regs[new_base + dst as usize] = v;
                     }
-                    Resume::Throw(e) => {
-                        // Throw the rejection in at the await point. A caught
-                        // rejection resumes at its parked handler; otherwise it
-                        // becomes the async function's rejected result.
-                        self.pending_throw = Some(e);
-                        if self.unwind_to_handler(e, stop) {
-                            self.pending_throw = None;
-                            self.run_loop(stop)
-                        } else {
-                            Err(Thrown(String::new()))
-                        }
+                    self.frames[stop].ip = resume_ip + 1;
+                    self.async_run_body(stop, fid, new_base)
+                }
+                Resume::Throw(e) => {
+                    // Throw the rejection in at the await point. A caught
+                    // rejection resumes at its parked handler; otherwise it
+                    // becomes the async function's rejected result.
+                    self.pending_throw = Some(e);
+                    if self.unwind_to_handler(e, stop) {
+                        self.pending_throw = None;
+                        self.run_loop(stop)
+                    } else {
+                        Err(Thrown(String::new()))
                     }
                 }
             };
@@ -5101,20 +5704,8 @@ impl<'p> Vm<'p> {
                 a.regs = crate::vm::move_vec(back);
                 a.handlers = crate::vm::move_vec(handlers);
             }
-            // `await` of a primitive (`await null`): PromiseResolve makes a
-            // fresh promise fulfilled with it, and PerformPromiseThen on that
-            // settled promise queues this activation's resume at once. The
-            // promise reaches nothing else (no handler, no rejection to
-            // track), so queue the resume job itself, in the same place.
-            let direct = settled.or_else(|| {
-                (primitive_await_direct_enabled() && !self.is_object_value(awaited))
-                    .then_some(Resume::Value(awaited))
-            });
-            if let Some(input) = direct {
-                self.microtasks.push_back(Microtask::AsyncResume { activation: idx, input });
-                return;
-            }
-            self.await_operand(awaited, idx);
+            self.async_wait(idx, awaited, settled);
+            self.service_deferred_async_gen();
             return;
         };
         if let HeapObj::AsyncState(a) = self.heap.get_mut(idx) {
@@ -5263,9 +5854,9 @@ impl<'p> Vm<'p> {
             // generator routes to its own driver.
             Microtask::AsyncResume { activation, input } => {
                 if matches!(self.heap.get(activation), HeapObj::AsyncGenerator(_)) {
-                    self.drive_async_gen(activation, input);
+                    self.drive_async_gen_job(activation, input);
                 } else {
-                    self.drive_async_resumed(activation, input);
+                    self.drive_async(activation, input);
                 }
             }
             Microtask::CombinatorStep { combinator, index, arg } => {

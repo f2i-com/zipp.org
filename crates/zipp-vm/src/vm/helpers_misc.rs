@@ -4209,6 +4209,12 @@ pub(crate) extern "efiapi" fn jit_call_with_this_ic(
 ) -> u64 {
     catch_effectful_jit_u64(|| unsafe {
         let vm = &mut *(vm as *mut Vm);
+        let reg = |r: u64| *caller_base_ptr.add(r as u16 as usize);
+        let this = Value::from_bits(reg(packed_args >> 32));
+        let args = caller_base_ptr.add(packed_args as u16 as usize);
+        if let Some(bits) = vm.jit_promise_then_call(this, reg(packed_args >> 16), args, argc) {
+            return bits;
+        }
         vm.jit_region_call_impl(caller_base_ptr, packed_fip, packed_args, argc as u16, 2)
     })
 }
@@ -4300,6 +4306,9 @@ pub(crate) extern "efiapi" fn jit_call_with_this_cross(
         let this = Value::from_bits(*caller_base_ptr.add(this_reg));
         let callee_bits = *caller_base_ptr.add(callee_reg);
         let callee = Value::from_bits(callee_bits);
+        if let Some(bits) = vm.jit_promise_then_call(this, callee_bits, caller_base_ptr.add(arg_base as usize), argc) {
+            return bits;
+        }
         // Direct captured Array/String builtin fast path (`arr.map(fn)`,
         // `arr.filter(fn)`, `arr.forEach(fn)`, `s.split(...)` called via
         // `CallWithThis`): skips `note_call_fallback` + `jit_region_call_impl`
@@ -15733,6 +15742,11 @@ pub(crate) extern "efiapi" fn jit_get_prop_miss(
             return re.last_index.bits();
         }
     }
+    if key == "then" {
+        if let Some(then) = vm.promise_then_read(idx) {
+            return then.bits();
+        }
+    }
     if let Some(bits) = subclass_read(vm, idx, key, false) {
         return bits;
     }
@@ -21418,6 +21432,38 @@ pub(crate) extern "efiapi" fn jit_await(vm: *mut core::ffi::c_void, regs: *mut u
     }
     vm.pending_await = Some((awaited, packed as u32 as usize, Vec::new()));
     1
+}
+
+/// Helper for a step of a compiled async function's `for await` loop
+/// (`Vm::async_iter_op`): the interpreter's arm for the instruction at
+/// `packed_fip`, which writes its results in the window. Returns 0, 1 when the
+/// `Await` after it is done too, `CALL_THREW`, or `SELF_CALL_DEOPT` with
+/// nothing done.
+///
+/// # Safety
+/// As [`jit_iter_next`].
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_async_iter_op(vm: *mut core::ffi::c_void, regs: *mut u64, packed_fip: u64) -> u64 {
+    // SAFETY: as documented.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if vm.at_call_cap() {
+        vm.osr_deopt_exempt = true;
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    // Everything live is in a window or parked.
+    vm.maybe_gc();
+    // SAFETY: `regs` lies in the pinned register file.
+    let base = unsafe { regs.offset_from(vm.regs.as_ptr() as *const u64) } as usize;
+    let code = &vm.func((packed_fip >> 32) as usize).code;
+    let ip = packed_fip as u32 as usize;
+    let frame_idx = vm.frames.len().wrapping_sub(1);
+    vm.jit.hot.call_depth += 1;
+    let r = catch_effectful_jit_u64(|| match vm.async_iter_op(base, frame_idx, &code[ip], code.get(ip + 1)) {
+        Ok(awaited) => u64::from(awaited),
+        Err(t) => vm.jit_thrown_to_sentinel(t),
+    });
+    vm.jit.hot.call_depth -= 1;
+    r
 }
 
 /// Helper for `IterDelegate`, a step of a compiled generator's `yield*`: a

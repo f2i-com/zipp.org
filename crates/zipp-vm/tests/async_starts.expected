@@ -1,0 +1,58 @@
+sync end
+none ok undefined
+value ok 2
+throwsFirst err TypeError
+throwsFirst2 ok -1
+tick 1
+late ok 12
+tick 2
+tick 3
+twice ok 20
+tick 4
+tick 5
+loops ok 190
+mapped ok [11,11,7,3,12,12,9,9,"z",9]
+mappedShort ok [11,11,null,1,12,12,7,9,"z",7]
+mappedNoAwait ok [10,10,1]
+mappedThrows err RangeError
+strictArgs ok [6,1]
+rest ok [2,3,1]
+restNone ok [null]
+restNoAwait ok 10
+defaults ok [1,2,4]
+badDefault err TypeError
+okDefault ok 1
+sloppyThis ok true
+strictThis ok true
+primThis ok object
+m ok 7
+arrow ok 5
+nested ok 5
+escaped changed later 2
+adopts ok 3
+thenable ok t
+badThen err SyntaxError
+rejects err 9
+distinct true true true
+class 16200 28200 12600 4200 16200
+sync 17 21
+own method 1200
+deleted 16200
+replaced 7800 19800
+now plain 2400
+own replaced 21000
+own getter 4800
+child shadow 7200
+generators 39600 75600
+items replaced 30
+streams 6300 12300
+static 719400 719400 true
+static replaced 1200 1200
+private 723000 8400 719400
+brand TypeError
+caught 7290
+deep 1500 bottom
+forever RangeError
+after 42
+ai1bi2cfj1j2de
+kept 26994000

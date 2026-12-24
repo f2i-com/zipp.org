@@ -621,9 +621,9 @@ impl<'a> FnCompiler<'a> {
 
     /// IteratorClose for a loop's iterator on a `break` or a `continue` leaving
     /// it: `IterClose`, or for a `for await` loop the awaited close.
-    pub(crate) fn emit_iter_close(&mut self, iter: Reg, is_await: bool) {
-        if is_await {
-            self.emit_async_iter_close(iter, false);
+    pub(crate) fn emit_iter_close(&mut self, iter: Reg, for_await: Option<Reg>) {
+        if let Some(sync) = for_await {
+            self.emit_async_iter_close(iter, sync, false);
         } else {
             self.emit(Instr::IterClose { iter });
         }
@@ -632,8 +632,10 @@ impl<'a> FnCompiler<'a> {
     /// AsyncIteratorClose (7.4.13) of a `for await` loop's iterator: call its
     /// `return()` with no argument and await what it gives back, which must
     /// be an object. `quiet` (a throw leaving the loop) swallows whatever the
-    /// close throws and skips the check, so the original error wins.
-    pub(crate) fn emit_async_iter_close(&mut self, iter: Reg, quiet: bool) {
+    /// close throws and skips the check, so the original error wins. `sync`
+    /// holds whether the iterator is a sync one, which is closed through its
+    /// async wrapper.
+    pub(crate) fn emit_async_iter_close(&mut self, iter: Reg, sync: Reg, quiet: bool) {
         let save = self.next_reg;
         let res = self.alloc_reg();
         let has = self.alloc_reg();
@@ -650,6 +652,7 @@ impl<'a> FnCompiler<'a> {
             has_dst: has,
             iter,
             ret: res,
+            sync,
         });
         let jnone = self.here();
         self.emit(Instr::JumpIfFalse {
@@ -676,11 +679,28 @@ impl<'a> FnCompiler<'a> {
         self.set_next_reg(save);
     }
 
+    /// `throw new TypeError(message)`.
+    pub(crate) fn emit_type_error(&mut self, message: &str) {
+        let save = self.next_reg;
+        let e = self.alloc_reg();
+        let idx = self.add_string_const(message);
+        self.emit(Instr::LoadConst { dst: e, idx });
+        self.emit(Instr::NewError {
+            dst: e,
+            kind: 1,
+            arg: crate::bytecode::OptReg::new(Some(e)),
+            opts: crate::bytecode::OptReg::new(None),
+            errors: crate::bytecode::OptReg::new(None),
+        });
+        self.emit(Instr::Throw { src: e });
+        self.set_next_reg(save);
+    }
+
     /// The close handler's body for a `for await` loop, keyed on the
     /// completion (as `IterCloseFinally` is for a sync loop): a return (1)
     /// closes for real, a throw (2) closes quietly, a break/continue (3,
     /// with the unwind floor in its upper bits) closes nothing here.
-    fn emit_async_close_finally(&mut self, iter: Reg, kind_reg: Reg) {
+    fn emit_async_close_finally(&mut self, iter: Reg, sync: Reg, kind_reg: Reg) {
         let save = self.next_reg;
         let k = self.alloc_reg();
         let c = self.alloc_reg();
@@ -692,7 +712,7 @@ impl<'a> FnCompiler<'a> {
         });
         let jnot_ret = self.here();
         self.emit(Instr::JumpIfFalse { cond: c, target: 0 });
-        self.emit_async_iter_close(iter, false);
+        self.emit_async_iter_close(iter, sync, false);
         let jend = self.here();
         self.emit(Instr::Jump { target: 0 });
         let not_ret = self.here();
@@ -705,7 +725,7 @@ impl<'a> FnCompiler<'a> {
         });
         let jnot_throw = self.here();
         self.emit(Instr::JumpIfFalse { cond: c, target: 0 });
-        self.emit_async_iter_close(iter, true);
+        self.emit_async_iter_close(iter, sync, true);
         let end = self.here();
         self.patch_jump(jend, end);
         self.patch_jump(jnot_throw, end);
@@ -1300,8 +1320,8 @@ impl<'a> FnCompiler<'a> {
         // → @@iterator fallback); plain `for of` uses @@iterator. Built-ins/async
         // generators pass through and are driven by IterNext / ForAwaitNext.
         let sync_reg = if is_await {
-            // The sync flag must survive the whole loop (read each iteration
-            // for the AsyncFromSyncIteratorContinuation value-await below).
+            // The sync flag must survive the whole loop (each step and the
+            // close read it).
             let s = self.declare_local("<forof.sync>");
             self.emit(Instr::GetAsyncIterator {
                 dst: iter_reg,
@@ -1318,19 +1338,23 @@ impl<'a> FnCompiler<'a> {
         };
         // GetIterator's iterator RECORD caches the `next` method ONCE in the
         // prologue (a mid-loop redefinition of `iterator.next` is not observed
-        // — iterator-next-reference). Sync loops only; user-object iterators
-        // only (built-ins keep the registerless cursor fast path, with no
-        // observable prologue get).
-        let next_reg = if is_await {
-            None
+        // — iterator-next-reference). A sync loop reads it of user-object
+        // iterators only (built-ins keep the registerless cursor fast path,
+        // with no observable prologue get).
+        let next_reg = self.declare_local("<forof.next>");
+        if is_await {
+            let name = self.string_name("next");
+            self.emit(Instr::GetProp {
+                dst: next_reg,
+                obj: iter_reg,
+                name,
+            });
         } else {
-            let n = self.declare_local("<forof.next>");
             self.emit(Instr::IterPrime {
-                dst: n,
+                dst: next_reg,
                 iter: iter_reg,
             });
-            Some(n)
-        };
+        }
         let idx_reg = self.declare_local("<forof.idx>");
         self.emit(Instr::LoadInt {
             dst: idx_reg,
@@ -1436,34 +1460,25 @@ impl<'a> FnCompiler<'a> {
             } else {
                 var_reg
             };
-        let jdone = if is_await {
-            // `r = await <next step>; done = r.done; value = r.value`. ForAwaitNext
-            // yields a Promise (async iterator) or a {value,done} (sync) — awaiting
-            // suspends on the former and passes the latter straight through.
+        let jdone = if let Some(sync) = sync_reg {
+            // `r = await <next step>; done = r.done; value = r.value`. What an
+            // async iterator's `next` promised must be an object; the
+            // wrapper of a sync one gives nothing else.
             let step = self.alloc_reg();
             self.emit(Instr::ForAwaitNext {
                 dst: step,
                 iter: iter_reg,
                 idx: idx_reg,
+                next: next_reg,
+                sync,
             });
-            // AsyncFromSyncIteratorContinuation: a SYNC source's raw
-            // {value,done} becomes the spec's capability promise resolving
-            // to { value: await value, done } — built synchronously inside
-            // this turn (observable constructor read + the one-job unwrap
-            // hop), so the single Await below covers both iterator kinds.
-            if let Some(s) = sync_reg {
-                let jskip = self.here();
-                self.emit(Instr::JumpIfFalse { cond: s, target: 0 });
-                self.emit(Instr::AsyncFromSyncStep {
-                    dst: step,
-                    step,
-                    iter: iter_reg,
-                });
-                let after = self.here();
-                self.patch_jump(jskip, after);
-            }
             let r = self.alloc_reg();
             self.emit(Instr::Await { dst: r, val: step });
+            let jwrapped = self.here();
+            self.emit(Instr::JumpIfTrue { cond: sync, target: 0 });
+            self.emit(Instr::RequireObject { val: r });
+            let checked = self.here();
+            self.patch_jump(jwrapped, checked);
             let done_name = self.string_name("done");
             self.emit(Instr::GetProp {
                 dst: done,
@@ -1488,7 +1503,7 @@ impl<'a> FnCompiler<'a> {
                 done_dst: done,
                 iter: iter_reg,
                 idx: idx_reg,
-                next: next_reg.unwrap_or(Reg::MAX),
+                next: next_reg,
                 // (A `var` may be a global whose setter is user code.)
                 pair: head_lexical && pattern.is_some_and(is_pair_pattern),
             });
@@ -1512,7 +1527,7 @@ impl<'a> FnCompiler<'a> {
         // Record the iterator so a `break`/`continue` LEAVING this loop from inside a
         // nested one closes it.
         self.loop_ctx.last_mut().unwrap().iter_close = Some(iter_reg);
-        self.loop_ctx.last_mut().unwrap().iter_async = is_await;
+        self.loop_ctx.last_mut().unwrap().iter_async = sync_reg;
         let close_push = if let (Some(kr), Some(er)) = (kind_reg, exc_reg) {
             // The close handler subsumes the `return` case: `return` emits no
             // close of its own.
@@ -1672,8 +1687,8 @@ impl<'a> FnCompiler<'a> {
         // of those actually closes; `EndFinally` then resumes the completion.
         if let (Some(at), Some(kr), Some(er)) = (close_push, kind_reg, exc_reg) {
             let fin_start = self.here();
-            if is_await {
-                self.emit_async_close_finally(iter_reg, kr);
+            if let Some(sync) = sync_reg {
+                self.emit_async_close_finally(iter_reg, sync, kr);
             } else {
                 self.emit(Instr::IterCloseFinally {
                     iter: iter_reg,
@@ -1690,22 +1705,37 @@ impl<'a> FnCompiler<'a> {
         }
         // A `break` out of the loop closes the (not-yet-exhausted) iterator via a
         // block reached only from break jumps; the normal `done` exit skips it
-        // (the iterator already signalled completion).
-        let end = if ctx.break_jumps.is_empty() {
-            let e = self.here();
-            self.patch_jump(jdone, e);
-            e
-        } else {
+        // (the iterator already signalled completion). So does each jump that
+        // goes on to an enclosing statement, by a block per target.
+        let mut ends = vec![jdone];
+        if !ctx.break_jumps.is_empty() {
             let brk_target = self.here();
-            self.emit_iter_close(iter_reg, is_await);
-            let e = self.here();
-            self.patch_jump(jdone, e);
             for b in ctx.break_jumps {
                 self.patch_jump(b, brk_target);
             }
-            e
-        };
-        let _ = end;
+            self.emit_iter_close(iter_reg, sync_reg);
+            if !ctx.leaving.is_empty() {
+                ends.push(self.here());
+                self.emit(Instr::Jump { target: 0 });
+            }
+        }
+        let mut leaving = ctx.leaving;
+        while let Some(&(_, target, is_break)) = leaving.first() {
+            let exit = self.here();
+            leaving.retain(|&(j, t, b)| {
+                let here = (t, b) == (target, is_break);
+                if here {
+                    self.patch_jump(j, exit);
+                }
+                !here
+            });
+            self.emit_iter_close(iter_reg, sync_reg);
+            self.emit_loop_jump(target, is_break);
+        }
+        let end = self.here();
+        for j in ends {
+            self.patch_jump(j, end);
+        }
         self.pop_scope();
         Ok(())
     }
@@ -2017,7 +2047,15 @@ impl<'a> FnCompiler<'a> {
     /// popping any intervening `catch`); otherwise a plain `Jump` (so loops without
     /// an enclosing `try` stay JIT-eligible). Records the jump ip so the loop
     /// epilogue patches its target.
-    pub(crate) fn emit_loop_jump(&mut self, idx: usize, is_break: bool) {
+    ///
+    /// A `for-of` loop it leaves on the way is left as by a `break` of its own:
+    /// out through the handlers of its body, whose `finally` blocks run, and
+    /// only then closed, where what its `return()` throws is no longer the
+    /// loop's to handle. The innermost one's exits (`LoopCtx::leaving`) close it
+    /// and make the rest of the jump.
+    pub(crate) fn emit_loop_jump(&mut self, target: usize, is_break: bool) {
+        let left = self.loop_ctx.iter().rposition(|c| c.iter_close.is_some()).filter(|&i| i > target);
+        let idx = left.unwrap_or(target);
         let floor = self.loop_ctx[idx].handler_depth;
         let j = self.here();
         if self.handler_depth > floor {
@@ -2028,7 +2066,9 @@ impl<'a> FnCompiler<'a> {
         } else {
             self.emit(Instr::Jump { target: 0 });
         }
-        if is_break {
+        if left.is_some() {
+            self.loop_ctx[idx].leaving.push((j, target, is_break));
+        } else if is_break {
             self.loop_ctx[idx].break_jumps.push(j);
         } else {
             self.loop_ctx[idx].continue_jumps.push(j);

@@ -2589,13 +2589,6 @@ impl<'p> Vm<'p> {
                 self.set(base, res, r.unwrap_or(Value::UNDEFINED));
                 ip += 1;
             }
-            Instr::GetAsyncIterator { dst, src, sync_dst } => {
-                let s = self.get(base, src);
-                let (it, is_sync) = self.get_async_iterator(s)?;
-                self.set(base, dst, it);
-                self.set(base, sync_dst, Value::bool(is_sync));
-                ip += 1;
-            }
             Instr::DateNew {
                 dst,
                 arg_base,
@@ -2615,91 +2608,6 @@ impl<'p> Vm<'p> {
                 let args = self.copy_args_vec(base, arg_base, argc);
                 let ms = self.date_utc_ms(&args)?;
                 self.set(base, dst, Value::num(ms));
-                ip += 1;
-            }
-            Instr::AsyncIterNextStep {
-                dst,
-                iter,
-                idx,
-                sent,
-                next_fn,
-            } => {
-                // Like ForAwaitNext, but CALLS the cached next method (next_fn,
-                // captured once at GetIterator time) with the `.next(v)` sent
-                // value (yield* sent-value forwarding + no re-get of `next`).
-                let it = self.get(base, iter);
-                let sent_v = self.get(base, sent);
-                let nf = self.get(base, next_fn);
-                if !it.is_heap() {
-                    return Err(Thrown::join3("TypeError: ", &self.display(it), " is not iterable"));
-                }
-                let gen_direct = matches!(self.heap.get(it.heap_index()), HeapObj::Generator(_))
-                    && self.gen_method_pristine(it.heap_index(), "next");
-                let result = match self.heap.get(it.heap_index()) {
-                    HeapObj::AsyncGenerator(_) => self
-                        .async_generator_method(it.heap_index(), "next", &[sent_v])
-                        .unwrap_or(Value::UNDEFINED),
-                    HeapObj::Generator(_) if gen_direct => self
-                        .generator_method(it.heap_index(), "next", &[sent_v])?
-                        .unwrap_or(Value::UNDEFINED),
-                    // A generator whose `next` was replaced calls it.
-                    HeapObj::Object(_) | HeapObj::Generator(_) => {
-                        if self.is_callable(nf) {
-                            self.call_value(nf, it, &[sent_v])?
-                        } else {
-                            return Err(Thrown::join3("TypeError: ", &self.display(it), " is not iterable"));
-                        }
-                    }
-                    _ => {
-                        let coll_step = self.coll_loop_step(it, self.get(base, idx), false);
-                        let cursor = array_index(self.get(base, idx)).unwrap_or(0);
-                        // A STRING iterates by CODE POINT (one step per
-                        // scalar) while the cursor advances in UTF-16
-                        // units; flatten a rope first (no-op otherwise).
-                        self.heap.flatten(it.heap_index());
-                        let str_step = match self.heap.get(it.heap_index()) {
-                            HeapObj::Str(s) => Some(s.cp_step(cursor)),
-                            _ => None,
-                        };
-                        if let Some(step) = coll_step {
-                            // The next Set element or Map [k,v], deleted
-                            // entries skipped.
-                            match step {
-                                Some((val, cursor)) => {
-                                    self.set(base, idx, cursor);
-                                    self.iter_result(val, false)
-                                }
-                                None => self.iter_result(Value::UNDEFINED, true),
-                            }
-                        } else if let Some(step) = str_step {
-                            match step {
-                                Some((cp, next)) => {
-                                    // `cp` may be a lone surrogate — a real
-                                    // 1-unit surrogate string, not U+FFFD.
-                                    let val = self.str_from_cp(cp);
-                                    self.set(base, idx, Value::int(next as i32));
-                                    self.iter_result(val, false)
-                                }
-                                None => self.iter_result(Value::UNDEFINED, true),
-                            }
-                        } else {
-                            let len = match self.heap.get(it.heap_index()) {
-                                HeapObj::Array(items) => items.len(),
-                                _ => {
-                                    return Err(Thrown::join3("TypeError: ", &self.display(it), " is not iterable"));
-                                }
-                            };
-                            if cursor < len {
-                                let val = self.get_index(it, Value::int(cursor as i32))?;
-                                self.set(base, idx, Value::int((cursor + 1) as i32));
-                                self.iter_result(val, false)
-                            } else {
-                                self.iter_result(Value::UNDEFINED, true)
-                            }
-                        }
-                    }
-                };
-                self.set(base, dst, result);
                 ip += 1;
             }
             Instr::IterDelegate {
@@ -2756,212 +2664,6 @@ impl<'p> Vm<'p> {
                 self.set(base, value_dst, val);
                 self.set(base, done_dst, Value::bool(done_b));
                 self.set(base, ret_dst, Value::bool(ret_b));
-                ip += 1;
-            }
-            Instr::AsyncFromSyncStep { dst, step, iter } => {
-                // AsyncFromSyncIteratorContinuation(step): read done/
-                // value from the SYNC result (IteratorComplete BEFORE
-                // IteratorValue, spec steps 2/4), PromiseResolve the
-                // value (observable constructor read for a native
-                // promise, here in ordinary dispatch context, BEFORE
-                // any job), and chain the unwrap reaction into a fresh
-                // capability promise resolving { value: await value,
-                // done }. IfAbruptRejectPromise: a throw from any step
-                // here (done/value getters, the constructor read)
-                // REJECTS the capability — next() returns it normally
-                // and the following Await surfaces the rejection at
-                // the await point (with the frame's handlers
-                // restored). closeOnRejection (steps 7/13): with
-                // done == false, an abrupt PromiseResolve closes the
-                // sync iterator FIRST (errors swallowed, the original
-                // reason wins), and a rejecting awaited value routes
-                // through AFS_CLOSE_REJECT (close, then re-reject).
-                let s = self.get(base, step);
-                let it = self.get(base, iter);
-                let cap = self.alloc_promise();
-                // `cap` is not published to `dst` until every observable
-                // done/value/constructor getter below has completed. Keep
-                // it alive while those getters may re-enter and collect;
-                // all labelled exits converge on the truncation below.
-                let resolution_base = self.promise_resolution_roots.len();
-                self.promise_resolution_roots.push(cap);
-                let abrupt = |vm: &mut Self, cap: u32, msg: &str| {
-                    let reason = vm
-                        .pending_throw
-                        .take()
-                        .unwrap_or_else(|| vm.error_from_thrown(msg));
-                    vm.reject(cap, reason);
-                };
-                'cont: {
-                    let done_v = match self.get_prop(s, "done") {
-                        Ok(v) => v,
-                        Err(Thrown(msg)) => {
-                            abrupt(self, cap, &msg);
-                            break 'cont;
-                        }
-                    };
-                    let done = self.truthy(done_v);
-                    let value = match self.get_prop(s, "value") {
-                        Ok(v) => v,
-                        Err(Thrown(msg)) => {
-                            abrupt(self, cap, &msg);
-                            break 'cont;
-                        }
-                    };
-                    // Read by a getter, the value is in no register: the
-                    // `constructor` getter below must not lose it.
-                    if value.is_heap() {
-                        self.promise_resolution_roots.push(value.heap_index());
-                    }
-                    let wrapper = if value.is_heap()
-                        && matches!(
-                            self.heap.get(value.heap_index()),
-                            HeapObj::Promise { .. }
-                        ) {
-                        match self.get_prop(value, "constructor") {
-                            Ok(c) => {
-                                let intrinsic = self
-                                    .global_by_name("Promise")
-                                    .unwrap_or(Value::UNDEFINED);
-                                if c == intrinsic {
-                                    value.heap_index()
-                                } else {
-                                    let p = self.alloc_promise();
-                                    self.resolve_fresh_promise(p, value);
-                                    p
-                                }
-                            }
-                            Err(Thrown(msg)) => {
-                                // Step 7: IteratorClose(syncIterator,
-                                // valueWrapper) — quiet, the original
-                                // error rejects the capability.
-                                if !done {
-                                    self.iterator_close_quiet(it);
-                                }
-                                abrupt(self, cap, &msg);
-                                break 'cont;
-                            }
-                        }
-                    } else {
-                        let p = self.alloc_promise();
-                        self.resolve_fresh_promise(p, value);
-                        p
-                    };
-                    let target = Value::heap(
-                        self.heap.alloc(HeapObj::Native(native::UNWRAP_ITER_RESULT)),
-                    );
-                    let unwrap = Value::heap(self.heap.alloc(HeapObj::Bound {
-                        target,
-                        this: Value::bool(done),
-                        args: Vec::new(),
-                    }));
-                    // Step 13: onRejected closes the sync iterator only
-                    // while iteration is incomplete.
-                    let on_reject = if done {
-                        Value::UNDEFINED
-                    } else {
-                        let t = Value::heap(
-                            self.heap.alloc(HeapObj::Native(native::AFS_CLOSE_REJECT)),
-                        );
-                        Value::heap(self.heap.alloc(HeapObj::Bound {
-                            target: t,
-                            this: Value::UNDEFINED,
-                            args: vec![it],
-                        }))
-                    };
-                    self.then_internal(wrapper, unwrap, on_reject, Some(cap));
-                }
-                self.set(base, dst, Value::heap(cap));
-                debug_assert!(self.promise_resolution_roots.get(resolution_base) == Some(&cap));
-                self.promise_resolution_roots.truncate(resolution_base);
-                ip += 1;
-            }
-            Instr::ForAwaitNext { dst, iter, idx } => {
-                let it = self.get(base, iter);
-                if !it.is_heap() {
-                    return Err(Thrown::join3("TypeError: ", &self.display(it), " is not iterable"));
-                }
-                let result = match self.heap.get(it.heap_index()) {
-                    // Async iterator: `.next()` returns a Promise the loop awaits.
-                    HeapObj::AsyncGenerator(_) => self
-                        .async_generator_method(it.heap_index(), "next", &[])
-                        .unwrap_or(Value::UNDEFINED),
-                    // Sync generator: `.next()` returns {value,done} (awaited = no-op tick).
-                    HeapObj::Generator(_)
-                        if self.gen_method_pristine(it.heap_index(), "next") =>
-                    {
-                        self.generator_method(it.heap_index(), "next", &[])?
-                            .unwrap_or(Value::UNDEFINED)
-                    }
-                    // A user iterator object (sync or async) with `.next()` —
-                    // including a BUILTIN iterator / iterator helper handed
-                    // over by a custom @@asyncIterator (driven through its
-                    // prototype `next`, same protocol), and a generator
-                    // whose `next` was replaced.
-                    HeapObj::Object(_)
-                    | HeapObj::Proxy { .. }
-                    | HeapObj::Iterator { .. }
-                    | HeapObj::IterHelper(_)
-                    | HeapObj::Generator(_) => {
-                        let next = self.get_prop(it, "next")?;
-                        if self.is_callable(next) {
-                            self.call_value(next, it, &[])?
-                        } else {
-                            return Err(Thrown::join3("TypeError: ", &self.display(it), " is not iterable"));
-                        }
-                    }
-                    // Array/Set element, string char, Map [k,v] â€” positional,
-                    // wrapped in a {value, done} the loop awaits (a tick).
-                    _ => {
-                        let coll_step = self.coll_loop_step(it, self.get(base, idx), false);
-                        let cursor = array_index(self.get(base, idx)).unwrap_or(0);
-                        // A STRING iterates by CODE POINT (one step per
-                        // scalar) while the cursor advances in UTF-16
-                        // units; flatten a rope first (no-op otherwise).
-                        self.heap.flatten(it.heap_index());
-                        let str_step = match self.heap.get(it.heap_index()) {
-                            HeapObj::Str(s) => Some(s.cp_step(cursor)),
-                            _ => None,
-                        };
-                        if let Some(step) = coll_step {
-                            // The next Set element or Map [k,v], deleted
-                            // entries skipped.
-                            match step {
-                                Some((val, cursor)) => {
-                                    self.set(base, idx, cursor);
-                                    self.iter_result(val, false)
-                                }
-                                None => self.iter_result(Value::UNDEFINED, true),
-                            }
-                        } else if let Some(step) = str_step {
-                            match step {
-                                Some((cp, next)) => {
-                                    // `cp` may be a lone surrogate — a real
-                                    // 1-unit surrogate string, not U+FFFD.
-                                    let val = self.str_from_cp(cp);
-                                    self.set(base, idx, Value::int(next as i32));
-                                    self.iter_result(val, false)
-                                }
-                                None => self.iter_result(Value::UNDEFINED, true),
-                            }
-                        } else {
-                            let len = match self.heap.get(it.heap_index()) {
-                                HeapObj::Array(items) => items.len(),
-                                _ => {
-                                    return Err(Thrown::join3("TypeError: ", &self.display(it), " is not iterable"));
-                                }
-                            };
-                            if cursor < len {
-                                let val = self.get_index(it, Value::int(cursor as i32))?;
-                                self.set(base, idx, Value::int((cursor + 1) as i32));
-                                self.iter_result(val, false)
-                            } else {
-                                self.iter_result(Value::UNDEFINED, true)
-                            }
-                        }
-                    }
-                };
-                self.set(base, dst, result);
                 ip += 1;
             }
             Instr::LoadClassValue { dst, class_id } => {
@@ -3953,56 +3655,6 @@ impl<'p> Vm<'p> {
                 self.pending_yield = Some((v, ip));
                 return Ok(ColdFlow::Done(v));
             }
-            Instr::AsyncIterReturnStep {
-                dst,
-                has_dst,
-                iter,
-                ret,
-            } => {
-                let it = self.get(base, iter);
-                let r = self.get(base, ret);
-                let m = self.get_member(it, "return", it)?;
-                if m.is_nullish() {
-                    // No `return` method â†’ the outer generator just returns `ret`.
-                    self.set(base, has_dst, Value::bool(false));
-                } else if !self.is_callable(m) {
-                    // GetMethod: present but not callable.
-                    return Err(Thrown::from_static("TypeError: the iterator's 'return' is not a function"));
-                } else {
-                    // `ret == dst`: AsyncIteratorClose's bare call.
-                    let args: &[Value] = if ret == dst { &[] } else { &[r] };
-                    let res = self.call_value(m, it, args)?;
-                    self.set(base, dst, res);
-                    self.set(base, has_dst, Value::bool(true));
-                }
-                ip += 1;
-            }
-            Instr::AsyncIterThrowStep { dst, iter, exc } => {
-                let it = self.get(base, iter);
-                let e = self.get(base, exc);
-                // GetMethod(iterator, "throw"): a poisoned getter propagates
-                // (rejecting the outer request with the thrown value, via the
-                // generator's unwind).
-                let m = self.get_member(it, "throw", it)?;
-                if m.is_nullish() {
-                    // %AsyncFromSyncIteratorPrototype%.throw steps 7.a-h: no
-                    // `throw` method — IteratorClose(iterator, NORMAL) FIRST
-                    // (the iterator gets a chance to clean up; a poisoned /
-                    // throwing `return` or a non-object close result
-                    // propagates INSTEAD of the TypeError), then a TypeError
-                    // for the protocol violation.
-                    self.iterator_close(it)?;
-                    return Err(Thrown::from_static("TypeError: the iterator does not provide a 'throw' method"));
-                }
-                if !self.is_callable(m) {
-                    // GetMethod: present-but-not-callable is a TypeError
-                    // (no close — the abrupt GetMethod rejects directly).
-                    return Err(Thrown::from_static("TypeError: the iterator does not provide a 'throw' method"));
-                }
-                let res = self.call_value(m, it, &[e])?;
-                self.set(base, dst, res);
-                ip += 1;
-            }
             Instr::NewSpread { dst, callee, args } => {
                 let cv = self.get(base, callee);
                 let args_v = self.get(base, args);
@@ -4484,14 +4136,14 @@ impl<'p> Vm<'p> {
                 self.pending_yield = Some((v, ip));
                 return Ok(ColdFlow::Done(v));
             }
-            Instr::RequireObject { val } => {
-                let v = self.get(base, val);
-                if !self.is_object_value(v) {
-                    return Err(Thrown::from_static(
-                        "TypeError: iterator result is not an object",
-                    ));
-                }
-                ip += 1;
+            Instr::GetAsyncIterator { .. }
+            | Instr::ForAwaitNext { .. }
+            | Instr::AsyncIterReturnStep { .. }
+            | Instr::AsyncIterNextStep { .. }
+            | Instr::AsyncIterThrowStep { .. }
+            | Instr::RequireObject { .. } => {
+                let awaited = self.async_iter_op(base, frame_idx, instr, code.get(ip + 1))?;
+                ip += 1 + usize::from(awaited);
             }
             Instr::GenStart => {
                 let f = self.frames.pop().unwrap();
@@ -5191,15 +4843,22 @@ impl<'p> Vm<'p> {
     ) -> Result<Value, Thrown> {
         self.with_argv(base, arg_base, argc, |vm, argv| {
             vm.pending_gen_callee = callee;
-            let fp = vm.func(fid as usize);
-            if !fp.is_generator {
-                vm.alloc_async(fid, closure, recv, argv)
-            } else if fp.is_async {
-                vm.alloc_async_generator(fid, closure, recv, argv)
-            } else {
-                vm.alloc_generator(fid, closure, recv, argv)
-            }
+            vm.alloc_suspending(fid, closure, recv, argv)
         })
+    }
+
+    /// What a call of `fid`, a generator, async function or async generator,
+    /// answers, its callee in `pending_gen_callee`.
+    #[inline]
+    pub(crate) fn alloc_suspending(&mut self, fid: u32, closure: u32, recv: Value, argv: &[Value]) -> Result<Value, Thrown> {
+        let fp = self.func(fid as usize);
+        if !fp.is_generator {
+            self.alloc_async(fid, closure, recv, argv)
+        } else if fp.is_async {
+            self.alloc_async_generator(fid, closure, recv, argv)
+        } else {
+            self.alloc_generator(fid, closure, recv, argv)
+        }
     }
 
     #[inline(never)]

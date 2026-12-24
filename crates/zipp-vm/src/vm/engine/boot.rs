@@ -578,6 +578,7 @@ impl<'p> Vm<'p> {
             pending_await: None,
             async_inline_frame: usize::MAX,
             async_inline_budget: 0,
+            async_gen_deferred: u32::MAX,
             cap_capture: None,
             microtasks: std::collections::VecDeque::new(),
             active_microtasks: Vec::new(),
@@ -650,6 +651,8 @@ impl<'p> Vm<'p> {
             jit_leaf_reads: Box::default(),
             #[cfg(jit_native)]
             jit_method_memo: Box::default(),
+            #[cfg(jit_native)]
+            jit_suspending_memo: Box::default(),
             #[cfg(jit_native)]
             jit_private_class_flags: rustc_hash::FxHashMap::default(),
             #[cfg(jit_native)]
@@ -1009,6 +1012,7 @@ impl<'p> Vm<'p> {
             spreadable_memo: core::cell::Cell::new((u32::MAX, u32::MAX)),
             obj_proto_add_clear_ver: core::cell::Cell::new(u32::MAX),
             iter_result_shape: None,
+            then_absent_shape: crate::shape::DICT,
             descriptor_shapes: [None; 2],
             step_tokens: vec![(u32::MAX, 0, 0); crate::vm::STEP_TOKEN_SLOTS].into_boxed_slice(),
             from_async_fn: None,
