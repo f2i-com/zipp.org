@@ -30,6 +30,27 @@ pub(crate) struct StaticUses {
     /// The class a static method was found on, and the method, by its
     /// function: what its `this` and its captures are likely to be.
     methods: rustc_hash::FxHashMap<u32, (u32, u64)>,
+    /// The classes constructed by a `new` Tier O builds in line, by the
+    /// functions that `new` runs: what `new.target` may be there. The last
+    /// [`BUILT_MAX`], in the order they were first noted.
+    built: rustc_hash::FxHashMap<u32, Vec<u32>>,
+}
+
+const BUILT_MAX: usize = 8;
+
+impl StaticUses {
+    /// `new` of the class at `class` runs the bodies `fids`.
+    pub(crate) fn note_built(&mut self, class: u32, fids: impl Iterator<Item = u32>) {
+        for fid in fids {
+            let classes = self.built.entry(fid).or_default();
+            if !classes.contains(&class) {
+                if classes.len() == BUILT_MAX {
+                    classes.remove(0);
+                }
+                classes.push(class);
+            }
+        }
+    }
 }
 
 impl<'p> Vm<'p> {
@@ -57,7 +78,15 @@ impl<'p> Vm<'p> {
         let class_of = |vm: &Self, v: Value| {
             (v.is_heap() && matches!(vm.heap.get(v.heap_index()), HeapObj::Class(_))).then(|| v.heap_index())
         };
-        let frame = self.frames.iter().rev().find(|f| f.func == func_id).map(|f| (f.base, f.closure));
+        let live = self.frames.iter().rev().find(|f| f.func == func_id);
+        // (An arrow's is the enclosing function's, which its frame lacks.)
+        let mut new_targets: Vec<u32> = live.and_then(|f| class_of(self, f.new_target)).into_iter().collect();
+        for &c in self.static_uses.built.get(&func_id).into_iter().flatten() {
+            if class_of(self, Value::heap(c)).is_some() && !new_targets.contains(&c) {
+                new_targets.push(c);
+            }
+        }
+        let frame = live.map(|f| (f.base, f.closure));
         let method = self.static_uses.methods.get(&func_id).copied();
         let mut regs: Vec<Option<u32>> = vec![None; proto.reg_count as usize];
         if let Some(r) = regs.first_mut() {
@@ -85,11 +114,16 @@ impl<'p> Vm<'p> {
                 }
                 Instr::LoadClassValue { dst, class_id } => (dst, self.class_value_fixed(class_id).map(|v| v.heap_index())),
                 Instr::UpvalGet { dst, idx } => (dst, captured(self, idx)),
+                Instr::LoadNewTarget { dst } => (dst, new_targets.first().copied()),
                 Instr::Move { dst, src } => (dst, regs.get(src as usize).copied().flatten()),
                 Instr::GetProp { dst, obj, name } => {
                     let site = self.static_member(func_id, regs.get(obj as usize).copied().flatten(), proto, name);
                     let v = site.as_ref().and_then(|(_, v)| class_of(self, *v));
-                    if let Some((site, _)) = site {
+                    if let Some((mut site, _)) = site {
+                        if matches!(ip.checked_sub(1).map(|p| &code[p]), Some(Instr::LoadNewTarget { dst }) if *dst == obj) {
+                            let of = |&c: &u32| self.static_member(func_id, Some(c), proto, name).map(|(s, _)| s);
+                            site.others = new_targets.iter().skip(1).filter_map(of).collect();
+                        }
                         out.insert(ip, site);
                     }
                     (dst, v)
@@ -160,12 +194,12 @@ impl<'p> Vm<'p> {
             let HeapObj::Class(c) = self.heap.get(class) else { return None };
             let (v, vals) = (c.statics.val_at(slot as usize), c.statics.vals_ptr_raw() as u64);
             let ver = self.heap.version_of(class);
-            return Some((StaticSite { class, ver, hops: Box::default(), vals, slot }, v));
+            return Some((StaticSite { class, ver, hops: Box::default(), vals, slot, others: Vec::new() }, v));
         }
         let (bits, vals, slot, n, hops) = self.callable_or_class_ic_read(class, key)?;
         let hops = hops[..n].to_vec().into_boxed_slice();
         let ver = self.heap.version_of(class);
-        Some((StaticSite { class, ver, hops, vals, slot }, Value::from_bits(bits)))
+        Some((StaticSite { class, ver, hops, vals, slot, others: Vec::new() }, Value::from_bits(bits)))
     }
 
     /// Whether `C.key = v` is a plain store into the slot

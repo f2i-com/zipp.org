@@ -1039,7 +1039,15 @@ impl<'p> Vm<'p> {
                 // class value (+ new prototype chain) without mutating the
                 // OLD prototype objects a JIT method-inline `super` arm's
                 // hop guards watch — so bump the epoch the inline re-checks.
-                self.mi_class_epoch = self.mi_class_epoch.wrapping_add(1);
+                // The second evaluation only: before the first there was no
+                // value to rely on, and nothing relies on a repeated class's
+                // (`class_value_fixed`, `class_repeated`). It moved at every
+                // evaluation of any class, and a program that made a class
+                // per round (a mixin, a factory) ran the methods and
+                // constructors of all its others through the slow paths.
+                if first.is_some() {
+                    self.mi_class_epoch = self.mi_class_epoch.wrapping_add(1);
+                }
                 // The class value itself carries the lexical brand chain so the
                 // ctor / field initializers / static blocks (frame.callee = the
                 // class value) resolve the same brands.
@@ -6492,7 +6500,9 @@ impl<'p> Vm<'p> {
             for ip in 0..self.func(func_id as usize).code.len() {
                 if matches!(self.func(func_id as usize).code[ip], Instr::New { .. }) {
                     if let Some(plan) = self.plan_ctor_inline(func_id, ip) {
-                        opt_callees.news.insert(ip, crate::codegen::NewSite::new(plan));
+                        let site = crate::codegen::NewSite::new(plan);
+                        self.static_uses.note_built(plan.lane.callee_bits as u32, site.fids());
+                        opt_callees.news.insert(ip, site);
                     }
                 }
             }
@@ -6883,6 +6893,7 @@ impl<'p> Vm<'p> {
                         if depth <= 2 && matches!(ins, Instr::New { .. }) {
                             if let Some(plan) = self.plan_ctor_inline(fid, cip) {
                                 let site = crate::codegen::NewSite::new(plan);
+                                self.static_uses.note_built(plan.lane.callee_bits as u32, site.fids());
                                 queue.extend(site.fids().map(|b| (b, depth + 1)));
                                 c_news.insert(cip, site);
                             }

@@ -3848,7 +3848,9 @@ pub struct Vm<'p> {
     /// `super` call can reach its lexical superclass value at runtime, and
     /// whether the class was evaluated before (`Vm::class_value_for`).
     class_values: Vec<ClassSlot>,
-    /// Bumped on every `class_values` write (class declaration / redefinition).
+    /// Bumped when a class evaluated once is evaluated again (`class_values`),
+    /// or a decorator replaces it: nothing relies on the value of one that has
+    /// not been evaluated, or that has been twice.
     /// The JIT method-inline `super.m()` arm bakes this epoch + a pointer to it
     /// and re-checks it each call: a re-executed class declaration swaps
     /// `class_values[home_class_id]` to a new class WITHOUT mutating the old

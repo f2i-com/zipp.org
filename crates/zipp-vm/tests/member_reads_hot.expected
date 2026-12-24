@@ -1,0 +1,174 @@
+shapes shape0- shape80- shape160- shape240- shape320- ,circle0- circle80- circle160- circle240- circle320- ,square0true square80true square160true square240true square320true ,square0false square80false square160false square240false square320false ,shapecirclesquaresquaretruefalse shapecirclesquaresquaretruefalse shapecirclesquaresquaretruefalse shapecirclesquaresquaretruefalse ,shape399
+changed SHAPE0- SHAPE80- SHAPE160- SHAPE240- SHAPE320- ,SHAPE0- SHAPE80- SHAPE160- SHAPE240- SHAPE320- ,SHAPESHAPEsquaresquaretruefalse SHAPESHAPEsquaresquaretruefalse SHAPESHAPEsquaresquaretruefalse SHAPESHAPEsquaresquaretruefalse ,SHAPE399
+getter gtrue0- gtrue80- gtrue160- gtrue240- gtrue320- ,gfalse0- gfalse80- gfalse160- gfalse240- gfalse320- ,gtruegfalsesquaresquaretruefalse gtruegfalsesquaresquaretruefalse gtruegfalsesquaresquaretruefalse gtruegfalsesquaresquaretruefalse ,gtrue399,2000
+gone NaN- NaN- NaN- NaN- NaN- ,square0true square80true square160true square240true square320true ,NaNsquaresquaretruefalse NaNsquaresquaretruefalse NaNsquaresquaretruefalse NaNsquaresquaretruefalse ,NaN,12000
+reflect square,true,undefined
+function T,undefined
+function U,undefined
+constructor 1/1/f:A 2/2/f:B 1/1/f:A
+written 5/5/f:A 2/2/f:B 5/5/f:A
+override 5/5/f:A 2/own2/f:B 5/5/f:A
+inherited 5/5/f:A 5/5/f:B 5/5/f:A
+replaced 5/5/f:A 9/obj/o 5/5/f:A
+deleted 5/5/f:A 5/5/f:A 5/5/f:A
+accessor 5/5/f:B 5/5/f:B 5/5/f:A
+m true,1,true,2,D,3,3,TypeError
+m set arrow1,set2,set3
+m bad TypeError
+m getter got1,true
+m gone TypeError
+m proto proto1,proto1,proto1
+m none TypeError,TypeError
+call mycall
+call undefined
+apply TypeError
+chain chain4
+frozen frozen5
+sites 2100,2100
+sites 2400,2400
+sites NaN,NaN
+start arr f:Array undefined undefined undefined 2 f:toString f:at
+start map f:Map undefined undefined 1 undefined f:toString undefined
+start set f:Set undefined undefined 1 undefined f:toString undefined
+start wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+start ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+start date f:Date undefined undefined undefined undefined f:toString undefined
+start prom f:Promise undefined f:then undefined undefined f:toString undefined
+start str f:String undefined undefined undefined 3 f:toString f:at
+start re f:RegExp undefined undefined undefined undefined f:toString undefined
+start num f:Number undefined undefined undefined undefined f:toString undefined
+object arr f:Array O undefined undefined 2 f:toString f:at
+object map f:Map O undefined 1 undefined f:toString undefined
+object set f:Set O undefined 1 undefined f:toString undefined
+object wm f:WeakMap O undefined undefined undefined f:toString undefined
+object ws f:WeakSet O undefined undefined undefined f:toString undefined
+object date f:Date O undefined undefined undefined f:toString undefined
+object prom f:Promise O f:then undefined undefined f:toString undefined
+object str f:String O undefined undefined 3 f:toString f:at
+object re f:RegExp O undefined undefined undefined f:toString undefined
+object num f:Number O undefined undefined undefined f:toString undefined
+object foo f:String O undefined undefined 1 f:toString f:at
+own level arr f:Array A undefined undefined 2 f:toString f:at
+own level map f:Map M undefined 1 undefined f:toString undefined
+own level set f:Set O undefined 1 undefined f:toString undefined
+own level wm f:WeakMap O undefined undefined undefined f:toString undefined
+own level ws f:WeakSet O undefined undefined undefined f:toString undefined
+own level date f:Date O undefined undefined undefined f:toString undefined
+own level prom f:Promise O f:then undefined undefined f:toString undefined
+own level str f:String S undefined undefined 3 f:toString f:at
+own level re f:RegExp O undefined undefined undefined f:toString undefined
+own level num f:Number O undefined undefined undefined f:toString undefined
+own level foo f:String S undefined undefined 1 f:toString f:at
+less arr f:Array A undefined undefined 2 f:toString f:at
+less map f:Map M undefined 1 undefined f:toString undefined
+less set f:Set undefined undefined 1 undefined f:toString undefined
+less wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+less ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+less date f:Date undefined undefined undefined undefined f:toString undefined
+less prom f:Promise undefined f:then undefined undefined f:toString undefined
+less str f:String S undefined undefined 3 f:toString f:at
+less re f:RegExp undefined undefined undefined undefined f:toString undefined
+less num f:Number undefined undefined undefined undefined f:toString undefined
+none arr f:Array undefined undefined undefined 2 f:toString f:at
+none map f:Map undefined undefined 1 undefined f:toString undefined
+none set f:Set undefined undefined 1 undefined f:toString undefined
+none wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+none ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+none date f:Date undefined undefined undefined undefined f:toString undefined
+none prom f:Promise undefined f:then undefined undefined f:toString undefined
+none str f:String undefined undefined undefined 3 f:toString f:at
+none re f:RegExp undefined undefined undefined undefined f:toString undefined
+none num f:Number undefined undefined undefined undefined f:toString undefined
+own arr f:Array own undefined undefined 2 f:toString f:at
+own map f:Map own undefined 1 undefined f:toString undefined
+own set f:Set undefined undefined 1 undefined f:toString undefined
+own wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+own ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+own date 1 undefined undefined undefined undefined f:toString undefined
+own prom f:Promise undefined 2 undefined undefined f:toString undefined
+own str f:String undefined undefined undefined 3 f:toString f:at
+own re f:RegExp undefined undefined undefined undefined f:toString undefined
+own num f:Number undefined undefined undefined undefined f:toString undefined
+own gone arr f:Array undefined undefined undefined 2 f:toString f:at
+own gone map f:Map undefined undefined 1 undefined f:toString undefined
+own gone set f:Set undefined undefined 1 undefined f:toString undefined
+own gone wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+own gone ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+own gone date f:Date undefined undefined undefined undefined f:toString undefined
+own gone prom f:Promise undefined f:then undefined undefined f:toString undefined
+own gone str f:String undefined undefined undefined 3 f:toString f:at
+own gone re f:RegExp undefined undefined undefined undefined f:toString undefined
+own gone num f:Number undefined undefined undefined undefined f:toString undefined
+prototype arr f:Object P undefined undefined 2 f:toString undefined
+prototype map f:Map undefined undefined 1 undefined f:toString undefined
+prototype set undefined undefined undefined undefined undefined undefined undefined
+prototype wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+prototype ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+prototype date f:Date undefined undefined undefined undefined f:toString undefined
+prototype prom f:Promise undefined f:then undefined undefined f:toString undefined
+prototype str f:String undefined undefined undefined 3 f:toString f:at
+prototype re f:RegExp undefined undefined undefined undefined f:toString undefined
+prototype num f:Number undefined undefined undefined undefined f:toString undefined
+back arr f:Array undefined undefined undefined 2 f:toString f:at
+back map f:Map undefined undefined 1 undefined f:toString undefined
+back set f:Set undefined undefined 1 undefined f:toString undefined
+back wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+back ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+back date f:Date undefined undefined undefined undefined f:toString undefined
+back prom f:Promise undefined f:then undefined undefined f:toString undefined
+back str f:String undefined undefined undefined 3 f:toString f:at
+back re f:RegExp undefined undefined undefined undefined f:toString undefined
+back num f:Number undefined undefined undefined undefined f:toString undefined
+getter arr f:Array object2 undefined undefined 2 f:toString f:at
+getter map f:Map objectundefined undefined 1 undefined f:toString undefined
+getter set f:Set undefined undefined 1 undefined f:toString undefined
+getter wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+getter ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+getter date f:Date undefined undefined undefined undefined f:toString undefined
+getter prom f:Promise undefined f:then undefined undefined f:toString undefined
+getter str f:String object3 undefined undefined 3 f:toString f:at
+getter re f:RegExp undefined undefined undefined undefined f:toString undefined
+getter num f:Number undefined undefined undefined undefined f:toString undefined
+no getter arr f:Array undefined undefined undefined 2 f:toString f:at
+no getter map f:Map undefined undefined 1 undefined f:toString undefined
+no getter set f:Set undefined undefined 1 undefined f:toString undefined
+no getter wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+no getter ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+no getter date f:Date undefined undefined undefined undefined f:toString undefined
+no getter prom f:Promise undefined f:then undefined undefined f:toString undefined
+no getter str f:String undefined undefined undefined 3 f:toString f:at
+no getter re f:RegExp undefined undefined undefined undefined f:toString undefined
+no getter num f:Number undefined undefined undefined undefined f:toString undefined
+constructor arr f:Map undefined undefined undefined 2 f:toString f:at
+constructor map f:Map undefined undefined 1 undefined f:toString undefined
+constructor set f:Set undefined undefined 1 undefined f:toString undefined
+constructor wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+constructor ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+constructor date f:Date undefined undefined undefined undefined f:toString undefined
+constructor prom f:Promise undefined f:then undefined undefined f:toString undefined
+constructor str f:String undefined undefined undefined 3 f:toString f:at
+constructor re f:RegExp undefined undefined undefined undefined f:toString undefined
+constructor num f:Number undefined undefined undefined undefined f:toString undefined
+link arr f:Array undefined undefined undefined 2 f:toString f:at
+link map f:Map link undefined 1 undefined f:toString undefined
+link set f:Set undefined undefined 1 undefined f:toString undefined
+link wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+link ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+link date f:Date undefined undefined undefined undefined f:toString undefined
+link prom f:Promise undefined f:then undefined undefined f:toString undefined
+link str f:String undefined undefined undefined 3 f:toString f:at
+link re f:RegExp undefined undefined undefined undefined f:toString undefined
+link num f:Number undefined undefined undefined undefined f:toString undefined
+unlink arr f:Array undefined undefined undefined 2 f:toString f:at
+unlink map f:Map undefined undefined 1 undefined f:toString undefined
+unlink set f:Set undefined undefined 1 undefined f:toString undefined
+unlink wm f:WeakMap undefined undefined undefined undefined f:toString undefined
+unlink ws f:WeakSet undefined undefined undefined undefined f:toString undefined
+unlink date f:Date undefined undefined undefined undefined f:toString undefined
+unlink prom f:Promise undefined f:then undefined undefined f:toString undefined
+unlink str f:String undefined undefined undefined 3 f:toString f:at
+unlink re f:RegExp undefined undefined undefined undefined f:toString undefined
+unlink num f:Number undefined undefined undefined undefined f:toString undefined
+arguments f:Object,undefined,undefined,undefined,2,f:toString,undefined
+match 1,xay,undefined,undefined
+subclass f:L,f:foo,undefined,9,3,f:toString,f:at

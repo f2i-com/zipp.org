@@ -5676,6 +5676,14 @@ impl Fn<'_> {
         self.statics.get(&ip).filter(|_| !self.is_top || !self.generic(ip))
     }
 
+    /// [`Self::static_site`] for a read of `obj`: a constant (`new.target` in
+    /// a constructor built in line) says itself which class that is.
+    fn static_site_of(&self, ip: usize, b: &Builder, obj: V) -> Option<&super::super::StaticSite> {
+        let site = self.static_site(ip)?;
+        let Op::ConstTagged(bits) = b.insts[obj as usize].op else { return Some(site) };
+        std::iter::once(site).chain(&site.others).find(|s| Value::heap(s.class).bits() == bits)
+    }
+
     /// Whether exact-int32 speculation is disabled at `ip`.
     fn i32_spec_off(&self, ip: usize) -> bool {
         is_i32_spec_off(self.generic, ip as u32)
@@ -8212,7 +8220,7 @@ fn translate_virt(
                 if !b.static_pending() {
                     return None;
                 }
-                let Some(site) = f.static_site(ip) else {
+                let Some(site) = f.static_site_of(ip, b, defs[obj as usize]) else {
                     let shaped = f.plan.contains_key(&ip)
                         || f.poly.is_some_and(|m| m.contains_key(&ip))
                         || f.const_props.is_some_and(|m| m.contains_key(&ip))
@@ -9513,7 +9521,7 @@ fn translate(
                     Some(s),
                 );
                 b.konst(Op::ConstTagged(value), Rep::Tagged)
-            } else if let Some(site) = f.static_site(ip) {
+            } else if let Some(site) = f.static_site_of(ip, b, defs[obj as usize]) {
                 let o = b.tagged(defs[obj as usize]);
                 let vals = b.static_vals(o, site, s);
                 b.push_out(Op::LoadSlot { vals, slot: site.slot }, Rep::Tagged, None)

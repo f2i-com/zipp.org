@@ -860,6 +860,9 @@ impl<'p> Vm<'p> {
             self.heap.write_barrier_val(class.heap_index(), cur);
             if let Some(d) = self.dec_of_mut(class) {
                 d.replacement = cur;
+                // The class's name reads as that from here on
+                // (`Vm::class_value_fixed`).
+                self.mi_class_epoch = self.mi_class_epoch.wrapping_add(1);
             }
         }
         // `C[Symbol.metadata]` — non-enumerable, writable, configurable. Defined

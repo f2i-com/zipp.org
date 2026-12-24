@@ -13428,6 +13428,89 @@ fn es5_proto_memo_get(vm: &Vm, first_proto: u32, key_id: u32) -> Option<u64> {
     (!v.is_uninitialized()).then(|| v.bits())
 }
 
+/// The prototype object where a read of `key` on the built-in object `idx`
+/// begins: the kind's default one, when the object has no property of its own
+/// (none beside its slots, and `key` is none of those) and no [[Prototype]] of
+/// its own. `None` for any other receiver.
+#[cfg(jit_native)]
+#[inline]
+fn builtin_default_proto(vm: &Vm, idx: u32, key: &str) -> Option<u32> {
+    let proto = match vm.heap.get(idx) {
+        HeapObj::Array(_) => {
+            if matches!(key, "length" | "raw" | "index" | "input" | "groups" | "indices")
+                || key.as_bytes().first().is_none_or(|b| b.is_ascii_digit())
+                || (!vm.arguments_objs.is_empty() && vm.arguments_objs.contains_key(&idx))
+            {
+                return None;
+            }
+            vm.arr_proto
+        }
+        HeapObj::Str(_) | HeapObj::Cons { .. } => {
+            if key == "length" || key.as_bytes().first().is_none_or(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            vm.str_proto
+        }
+        // (`size` is an accessor, which the walk would find again each time.)
+        HeapObj::Map { .. } if key != "size" => vm.map_proto,
+        HeapObj::Set(_) if key != "size" => vm.set_proto,
+        HeapObj::WeakMap { .. } => vm.weakmap_proto,
+        HeapObj::WeakSet(_) => vm.weakset_proto,
+        HeapObj::Date(_) => vm.date_proto,
+        HeapObj::Promise { .. } => vm.promise_proto,
+        _ => return None,
+    };
+    (proto != 0
+        && !vm.proto_of.has(idx)
+        && (vm.arr_props.is_empty() || !vm.arr_props.has(idx))
+        && vm.active_realm.is_none()
+        && vm.realm_global_objs.is_empty())
+    .then_some(proto)
+}
+
+/// `key` read from the prototype object `first`, by the rules of
+/// `Vm::ic_walk_chain`, and remembered for `es5_proto_memo_get`: a data
+/// property or a proved absence. `None` for an accessor or a level that is not
+/// an ordinary object.
+#[cfg(jit_native)]
+#[inline(never)]
+fn builtin_proto_read_fill(vm: &mut Vm, first: u32, key: &str, key_id: u32) -> Option<u64> {
+    let mut hops = [0u32; 4];
+    let mut n = 0usize;
+    let mut cur = first;
+    let (bits, vals_ptr, slot) = loop {
+        // %Array.prototype% is set apart for its `length` alone, which no
+        // caller asks for.
+        if n == hops.len() || !(vm.ic_obj_ok(cur) || cur == vm.arr_proto) {
+            return None;
+        }
+        let HeapObj::Object(m) = vm.heap.get(cur) else {
+            return None;
+        };
+        if m.is_ctor || m.class.is_some() {
+            return None;
+        }
+        hops[n] = cur;
+        n += 1;
+        if let Some(i) = m.pos(key) {
+            let v = m.val_at(i);
+            if m.attr_at(i).accessor || v.is_uninitialized() {
+                return None;
+            }
+            break (v.bits(), m.vals_ptr_raw() as u64, i as u32);
+        }
+        cur = match vm.proto_of.get_copied(cur) {
+            Some(p) if p.is_heap() => p.heap_index(),
+            None if vm.obj_proto != 0 && cur != vm.obj_proto => vm.obj_proto,
+            _ => break (Value::UNDEFINED.bits(), 0, u32::MAX),
+        };
+    };
+    if key_id != 0 {
+        es5_proto_memo_put(vm, first, key_id, &hops[..n], vals_ptr, slot);
+    }
+    Some(bits)
+}
+
 /// Guard every prototype hop in `chain_hops` and store the resolved ES5
 /// prototype-chain lookup (`slot == u32::MAX` for proved absence, else live
 /// holder `vals_ptr` + `slot`) into `Vm::es5_proto_memo`.
@@ -13893,6 +13976,27 @@ pub(crate) fn warm_mega_method_memo(
         return None;
     }
     let idx = recv.heap_index();
+    // A function or a class (`_.map(xs)`, `Shape.of(p)`, `this.make()` in a
+    // static method): its own members answer by its version, as a read's do
+    // (`mega_get_prop_by_key`); a parent's are found again each time.
+    if vm.heap.hot_mirror_of(idx).fid < crate::heap::FID_MIRROR_FUNC_MAX
+        || matches!(vm.heap.get(idx), HeapObj::Class(_))
+    {
+        let (bits, vals_ptr, slot, n_hops, _) = vm.callable_or_class_ic_read(idx, key)?;
+        let v = Value::from_bits(bits);
+        vm.ic_plain_fn(v)?;
+        let key_id = vm.prop_key_id(func_id, name);
+        if n_hops == 0 && key_id != 0 {
+            let mir = vm.heap.hot_mirror_of(idx);
+            if mir.shape == crate::shape::DICT
+                && (crate::heap::fid_mirror_plain(mir.fid) || mir.fid < crate::heap::FID_MIRROR_FUNC_MAX)
+            {
+                let ver = vm.heap.version_of(idx);
+                dict_prop_memo_put(vm, idx, key_id, ver, vals_ptr, slot, false);
+            }
+        }
+        return Some(v);
+    }
     if !vm.ic_obj_ok(idx) {
         return None;
     }
@@ -15642,6 +15746,15 @@ pub(crate) extern "efiapi" fn jit_get_prop_miss(
         // O(1) version-guarded memo for dictionary-mode own DATA properties
         // (avoids `Heap::objs[idx]`, `Box<ObjMap>`, and `ObjMap::pos` hashing).
         if let Some(bits) = dict_prop_memo_get(vm, idx, key_id) {
+            // Another site read it first. This one keeps it too: code whose
+            // emitted probe reads only its site's own ways came here every
+            // time (`K.n` in a loop, 14 ns against 1).
+            if !vm.jit.direct_miss_active(site_idx) && !vm.jit.ic_thrashing(site_idx) {
+                let e = vm.dict_prop_memo[dict_prop_memo_slot(idx, key_id)];
+                if let Some(entry) = crate::codegen::IcEntry::own(obj_bits, e.vals_ptr, e.ver, e.slot) {
+                    vm.jit.set_ic(site_idx, entry);
+                }
+            }
             return bits;
         }
         // Fast single-read path for dictionary-mode objects (plain, `Object.create(null)`,
@@ -15923,6 +16036,17 @@ pub(crate) extern "efiapi" fn jit_get_prop_miss(
     // the key scan and the shape memo.
     if let Some(bits) = jit_class_read_hit(vm, idx, site_idx, func_id, name_idx) {
         return bits;
+    }
+
+    // A built-in's own prototype answers for every one of its kind that has no
+    // property of its own (`arr.then`, `x.constructor`).
+    if let Some(first) = builtin_default_proto(vm, idx, key) {
+        if let Some(bits) = es5_proto_memo_get(vm, first, key_id) {
+            return bits;
+        }
+        if let Some(bits) = builtin_proto_read_fill(vm, first, key, key_id) {
+            return bits;
+        }
     }
 
     // `s.slice` / `s.indexOf` / ... on a primitive string: the method a

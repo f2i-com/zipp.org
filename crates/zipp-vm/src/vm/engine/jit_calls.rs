@@ -1521,14 +1521,19 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         if !recv.is_heap() {
             return SELF_CALL_DEOPT;
         }
-        // A `Func`/`Closure` receiver (e.g. `fn.apply`, `fn.bind`, or a
-        // declined `fn.call`) is never an `ObjMap` object — decline immediately
-        // before probing method ICs (`ic_call_method_mirror`/`ic_call_method`).
+        // A `Func`/`Closure` receiver is never an `ObjMap` object, so no method
+        // IC holds it. A function it carries as a property (`_.map(xs)`) is
+        // called as a method; anything else (`fn.apply`, `fn.bind`, or a
+        // declined `fn.call`) declines before those ICs are probed.
         #[cfg(not(feature = "safe-sandbox"))]
         {
             let rmir = self.heap.hot_mirror_of(recv.heap_index());
             if rmir.fid < crate::heap::FID_MIRROR_STR {
-                return SELF_CALL_DEOPT;
+                let Some(callee) = crate::vm::helpers_misc::warm_mega_method_memo(self, recv, func_id, name, key) else {
+                    return SELF_CALL_DEOPT;
+                };
+                let packed = argc as u64 | ((caller_regs as u64) << 16);
+                return self.jit_cross_call_impl::<false>(caller_base_ptr, args, packed, callee.bits(), Some(recv));
             }
         }
         // A class value's static data method (`Probe.make(s)`,
@@ -1562,7 +1567,10 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             }
         } else if matches!(self.heap.get(recv.heap_index()), HeapObj::Class(_)) {
             match self.jit_class_static_callee(recv, key) {
-                Some(f) => f,
+                Some(f) => {
+                    crate::vm::helpers_misc::warm_mega_method_memo(self, recv, func_id, name, key);
+                    f
+                }
                 None => return SELF_CALL_DEOPT,
             }
         } else if let Some((_fid, _closure, callee)) = self.ic_call_method(func_id, ip, recv, key) {
@@ -4293,6 +4301,9 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                                 if let Some(f) = self.fn_own_data_read(recv, key) {
                                     if let Some((fid, closure)) = self.plain_fn_entry(f) {
                                         callable_method = Some((fid, closure, f));
+                                        // The site's next call finds it from
+                                        // compiled code.
+                                        crate::vm::helpers_misc::warm_mega_method_memo(self, recv, func_id, name, key);
                                     }
                                 }
                             }
@@ -4304,6 +4315,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                                 if let Some(f) = self.class_static_data_read(recv, key) {
                                     if let Some((fid, closure)) = self.plain_fn_entry(f) {
                                         callable_method = Some((fid, closure, f));
+                                        crate::vm::helpers_misc::warm_mega_method_memo(self, recv, func_id, name, key);
                                     }
                                 }
                             }

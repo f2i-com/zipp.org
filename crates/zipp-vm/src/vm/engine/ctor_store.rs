@@ -534,10 +534,9 @@ fn new_site_at(key: u64, len: usize) -> usize {
     (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & (len - 1)
 }
 
-/// One remembered `new` site: `(func << 32) | ip`, the callee's bits and its
-/// slot's version.
+/// One remembered `new` site: `(func << 32) | ip` and the callee's bits.
 #[cfg(jit_native)]
-pub(crate) type NewSite = (u64, u64, u32);
+pub(crate) type NewSite = (u64, u64);
 
 impl<'p> Vm<'p> {
     /// The interpreter ran `new` at this ip of the running function with the
@@ -553,31 +552,37 @@ impl<'p> Vm<'p> {
         };
         let key = ((frame.func as u64) << 32) | ip as u64;
         if self.new_sites.is_empty() {
-            self.new_sites = vec![(u64::MAX, 0, 0); NEW_SITES];
+            self.new_sites = vec![(u64::MAX, 0); NEW_SITES];
         }
         let mut at = new_site_at(key, self.new_sites.len());
         while ![u64::MAX, key].contains(&self.new_sites[at].0) && self.new_sites.len() < NEW_SITES_MAX {
             let len = 2 * self.new_sites.len();
-            let mut grown = vec![(u64::MAX, 0, 0); len];
+            let mut grown = vec![(u64::MAX, 0); len];
             for site in self.new_sites.iter().filter(|s| s.0 != u64::MAX) {
                 grown[new_site_at(site.0, len)] = *site;
             }
             self.new_sites = grown;
             at = new_site_at(key, len);
         }
-        self.new_sites[at] = (key, cv.bits(), self.heap.version_of(cv.heap_index()));
+        self.new_sites[at] = (key, cv.bits());
     }
 
-    /// The callee [`Vm::note_new_site`] last saw at a `New`, and its slot's
-    /// version, if it is still that object.
+    /// The callee [`Vm::note_new_site`] last saw at a `New`, and the version
+    /// its slot has now.
+    ///
+    /// A guess: what a plan says of it is read from the slot as it is now and
+    /// guarded at that version. The note used to keep the version it was made
+    /// at and be dropped with it, but compiled code makes no notes, so a class
+    /// that changed once after its loop was compiled (its first static write,
+    /// its first cached read) lost its sites for good.
     #[cfg(jit_native)]
     pub(super) fn noted_new_site(&self, func_id: u32, ip: usize) -> Option<(u64, u32)> {
         if self.new_sites.is_empty() {
             return None;
         }
         let key = ((func_id as u64) << 32) | ip as u64;
-        let (site, bits, ver) = self.new_sites[new_site_at(key, self.new_sites.len())];
-        (site == key && self.heap.version_of(Value::from_bits(bits).heap_index()) == ver).then_some((bits, ver))
+        let (site, bits) = self.new_sites[new_site_at(key, self.new_sites.len())];
+        (site == key).then(|| (bits, self.heap.version_of(Value::from_bits(bits).heap_index())))
     }
 
     /// Plan a lane for each `New` site of `func_id` whose constructor, as last
@@ -606,11 +611,9 @@ impl<'p> Vm<'p> {
             })
             .collect();
         for (ip, argc) in sites {
-            let key = ((func_id as u64) << 32) | ip as u64;
-            let (site, bits, ver) = self.new_sites[new_site_at(key, self.new_sites.len())];
-            if site != key || self.heap.version_of(Value::from_bits(bits).heap_index()) != ver {
+            let Some((bits, ver)) = self.noted_new_site(func_id, ip) else {
                 continue;
-            }
+            };
             if let Some(lane) = self.plan_new_lane(bits, ver, argc) {
                 if crate::jitlog_enabled() {
                     eprintln!("[new] fn{func_id}@{ip} NEW-LANE {} stores, class {:?}", lane.vals.len(), lane.class);
@@ -674,11 +677,7 @@ impl<'p> Vm<'p> {
                     }
                     // The body is the callee's code prefix: a body index is
                     // the callee's ip, which keys the site table.
-                    let key = ((fid as u64) << 32) | bi as u64;
-                    let (site, bits, ver) = self.new_sites[new_site_at(key, self.new_sites.len())];
-                    if site != key || self.heap.version_of(Value::from_bits(bits).heap_index()) != ver {
-                        return None;
-                    }
+                    let (bits, ver) = self.noted_new_site(fid, bi)?;
                     let lane = self.plan_new_lane(bits, ver, n)?;
                     if lane.vals.iter().any(|v| matches!(v, crate::codegen::NewLaneVal::Reg(_))) {
                         return None;

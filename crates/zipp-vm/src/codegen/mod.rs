@@ -1644,6 +1644,9 @@ pub(crate) struct StaticSite {
     /// The holder's values, where they are at these versions, and which one.
     pub(crate) vals: u64,
     pub(crate) slot: u32,
+    /// For a read of `new.target`, the member on the other classes a
+    /// constructor is known to construct.
+    pub(crate) others: Vec<StaticSite>,
 }
 
 /// A construction Tier O may build in line (`Vm::plan_ctor_inline`): the

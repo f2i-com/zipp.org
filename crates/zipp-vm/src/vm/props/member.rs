@@ -1089,7 +1089,8 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// `o.key` on a string, an Array or a RegExp where the property caches
+    /// `o.key` on a string, an Array, a RegExp or a collection, date or
+    /// promise, where the property caches
     /// cannot help (they have no shape) and `shapeless_read`'s intrinsic
     /// proof declined: answered as `get_member_slow` answers it, without its
     /// twenty receiver-kind tests first. A string's own properties are its
@@ -1155,9 +1156,41 @@ impl<'p> Vm<'p> {
                     None => self.regexp_proto,
                 }
             }
+            // Their own properties are side-table data too; `size` is an
+            // accessor of the prototype, which the walk leaves alone.
+            HeapObj::Map { .. }
+            | HeapObj::Set(_)
+            | HeapObj::WeakMap { .. }
+            | HeapObj::WeakSet(_)
+            | HeapObj::Date(_)
+            | HeapObj::Promise { .. } => {
+                if let Some(m) = self.arr_props.get(&idx) {
+                    if let Some(i) = m.pos(key) {
+                        let v = m.val_at(i);
+                        return (!m.attr_at(i).accessor && !v.is_uninitialized()).then_some(v);
+                    }
+                }
+                match self.proto_of.get_copied(idx) {
+                    Some(p) if p.is_heap() => p.heap_index(),
+                    Some(_) => return None,
+                    None => match self.heap.get(idx) {
+                        HeapObj::Map { .. } => self.map_proto,
+                        HeapObj::Set(_) => self.set_proto,
+                        HeapObj::WeakMap { .. } => self.weakmap_proto,
+                        HeapObj::WeakSet(_) => self.weakset_proto,
+                        HeapObj::Date(_) => self.date_proto,
+                        _ => self.promise_proto,
+                    },
+                }
+            }
             _ => return None,
         };
-        self.plain_chain_data(start, key)
+        match self.chain_cached(start, key) {
+            Some(ChainHit::Data(v)) => Some(v),
+            Some(ChainHit::Absent) => Some(Value::UNDEFINED),
+            Some(ChainHit::Getter(_)) => None,
+            None => self.plain_chain_data(start, key),
+        }
     }
 
     /// A Proxy handler's trap `name` when the handler is an ordinary object
@@ -1592,6 +1625,25 @@ impl<'p> Vm<'p> {
                     setter: s,
                 };
             }
+            // This level's prototype has the class as its `constructor`, made
+            // or not: a change of that property retires the level's tables
+            // (`class_chain_declares`).
+            if key == "constructor" {
+                let v = Value::heap(cidx);
+                if let Some((slot_idx, w)) = cache_key {
+                    self.class_member_cache[slot_idx].set(ClassMemberSlot {
+                        class,
+                        proto_epoch: self.class_proto_epoch,
+                        gc_epoch: self.class_member_gc_epoch,
+                        len: b.len() as u16,
+                        kind: 2,
+                        w,
+                        v0: v.bits(),
+                        v1: 0,
+                    });
+                }
+                return ClassLookup::Method(v);
+            }
             cur = c.parent;
         }
         if cacheable {
@@ -1649,8 +1701,11 @@ impl<'p> Vm<'p> {
     }
 
     /// Does `key` name a declared member (method, getter or setter) of `class`
-    /// or of any class it extends?
+    /// or of any class it extends? `constructor` is one of every class.
     pub(crate) fn class_chain_declares(&self, class: u32, key: &str) -> bool {
+        if key == "constructor" {
+            return true;
+        }
         let mut cur = Some(class);
         while let Some(cidx) = cur {
             match self.heap.get(cidx) {
