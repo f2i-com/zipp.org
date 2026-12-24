@@ -239,8 +239,11 @@ impl<'p> Vm<'p> {
         if jit_call_log() {
             eprintln!("[call] CALL MISS fn{func_id}@{ip}");
         }
-        if let Some(bits) = self.jit_builtin_ctor_call(cv, base, arg_base, argc) {
-            return Some(bits);
+        // (`native` is not one of the functions this answers for.)
+        if native.is_none() {
+            if let Some(bits) = self.jit_builtin_ctor_call(cv, base, arg_base, argc) {
+                return Some(bits);
+            }
         }
         let main_realm = self.realm_global_objs.nonempty_raw == 0 && self.realm_fns.is_empty();
         // `keys(o)` of an object or an array: the native's own steps for

@@ -20094,6 +20094,20 @@ impl Heap {
         self.hot_mirror[idx as usize] = hot;
     }
 
+    /// [`Heap::bump_version`] and [`Heap::refresh_mirror`] of a plain object
+    /// that was given a data property.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn note_plain_add(&mut self, idx: u32) {
+        self.version_step(idx);
+        if let HeapObj::Object(m) = &self.objs[idx as usize] {
+            debug_assert!(fid_mirror_plain(self.hot_mirror[idx as usize].fid));
+            let hot = &mut self.hot_mirror[idx as usize];
+            hot.shape = m.shape();
+            hot.vals = m.vals.as_ptr() as u64;
+        }
+    }
+
     /// Builds without the JIT have no native probes that consume the
     /// hot/closure mirrors, so their settling hook compiles away entirely.
     #[cfg(not(feature = "jit"))]

@@ -75,7 +75,23 @@ impl<'p> Vm<'p> {
             let idx = obj.heap_index();
             if let Some(m) = self.plain_enum_map(idx) {
                 if matches!(what, EnumWhat::Keys) && m.shape_guardable() {
-                    if let Some(out) = self.shaped_own_enum_keys(idx, m.shape(), 0) {
+                    let shape = m.shape();
+                    // A few keys listed before for this shape go straight
+                    // into a ready array.
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    if self.native_callee_realm.is_none() {
+                        let keys = if shape == crate::shape::EMPTY {
+                            Some(&[][..])
+                        } else {
+                            self.enum_key_cache.get(shape as usize).and_then(|k| k.as_deref())
+                        };
+                        if let Some(keys) = keys.filter(|k| k.len() <= crate::heap::READY_ARRAY_CAP) {
+                            if let Some(arr) = self.heap.alloc_array_ready(keys) {
+                                return Ok(Value::heap(arr));
+                            }
+                        }
+                    }
+                    if let Some(out) = self.shaped_own_enum_keys(idx, shape, &[]) {
                         return Ok(self.alloc_array_current_realm(out));
                     }
                 }
@@ -266,24 +282,23 @@ impl<'p> Vm<'p> {
     /// Snapshot a plain object's enumerable own keys in spec order. Both
     /// Object.keys and for-in copy the same immutable list. Allocate the
     /// private for-in prefix and its keys together, even on a cache hit.
-    fn shaped_own_enum_keys(&mut self, idx: u32, shape: u32, prefix: usize) -> Option<Vec<Value>> {
+    fn shaped_own_enum_keys(&mut self, idx: u32, shape: u32, prefix: &[Value]) -> Option<Vec<Value>> {
         let slot = shape as usize;
-        if shape == crate::shape::EMPTY && enum_keys_pool_enabled() {
-            return Some(vec![Value::UNDEFINED; prefix]);
-        }
-        let keys = if let Some(Some(keys)) = self.enum_key_cache.get(slot) {
+        let keys: &[Value] = if shape == crate::shape::EMPTY && enum_keys_pool_enabled() {
+            &[]
+        } else if let Some(Some(keys)) = self.enum_key_cache.get(slot) {
             keys
         } else {
             self.cache_enum_keys(idx, slot)?;
             self.enum_key_cache[slot].as_ref()?
         };
-        let len = prefix + keys.len();
+        let len = prefix.len() + keys.len();
         let mut out = if enum_keys_pool_enabled() {
             self.heap.take_arr_buf(len)
         } else {
             Vec::with_capacity(len)
         };
-        out.resize(prefix, Value::UNDEFINED);
+        out.extend_from_slice(prefix);
         out.extend_from_slice(keys);
         Some(out)
     }
@@ -897,28 +912,29 @@ impl<'p> Vm<'p> {
         if !self.for_in_level_barren(self.obj_proto) {
             return None;
         }
-        let mut out = if let Some(shape) = shape {
-            self.shaped_own_enum_keys(idx, shape, FORIN_SNAPSHOT_PREFIX)?
-        } else {
-            // A dictionary has no cacheable shape but can still take the
-            // version licence below.
-            let mut out = vec![Value::UNDEFINED; FORIN_SNAPSHOT_PREFIX];
-            self.own_enum_keys_uncached(idx, &mut out);
-            out
-        };
-        out[0] = obj;
+        let mut prefix = [Value::UNDEFINED; FORIN_SNAPSHOT_PREFIX];
+        prefix[0] = obj;
         if crate::codegen::forin_version_fast_enabled() {
             // A delete or redefinition revokes the licence. Both anchor
             // pairs describe the only prototype in this chain.
             let anchor = Value::heap(self.obj_proto);
             let version = Value::int(self.heap.version_of(self.obj_proto) as i32);
-            out[1] = Value::int(self.heap.version_of(idx) as i32);
-            out[2] = anchor;
-            out[3] = version;
-            out[4] = anchor;
-            out[5] = version;
+            prefix[1] = Value::int(self.heap.version_of(idx) as i32);
+            prefix[2] = anchor;
+            prefix[3] = version;
+            prefix[4] = anchor;
+            prefix[5] = version;
         }
-        Some(Value::heap(self.heap.alloc(HeapObj::Array(out))))
+        let out = if let Some(shape) = shape {
+            self.shaped_own_enum_keys(idx, shape, &prefix)?
+        } else {
+            // A dictionary has no cacheable shape but can still take the
+            // version licence.
+            let mut out = prefix.to_vec();
+            self.own_enum_keys_uncached(idx, &mut out);
+            out
+        };
+        Some(Value::heap(self.heap.alloc_array_settled(out)))
     }
 
     /// A present own data slot proves both that the key is still live and

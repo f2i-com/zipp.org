@@ -1,0 +1,160 @@
+keys 0: []
+Object.keys 0: []
+for-in 0: []
+for-of 0: []
+same 0: 0
+keys 1: ["a"]
+Object.keys 1: ["a"]
+for-in 1: ["a"]
+for-of 1: ["a"]
+same 1: 3
+keys 2: ["a","b","c"]
+Object.keys 2: ["a","b","c"]
+for-in 2: ["a","b","c"]
+for-of 2: ["a","b","c"]
+same 2: 9
+keys 3: ["a","b","c","d"]
+Object.keys 3: ["a","b","c","d"]
+for-in 3: ["a","b","c","d"]
+for-of 3: ["a","b","c","d"]
+same 3: 12
+keys 4: ["a","b","c","d","e"]
+Object.keys 4: ["a","b","c","d","e"]
+for-in 4: ["a","b","c","d","e"]
+for-of 4: ["a","b","c","d","e"]
+same 4: 15
+keys 5: ["2","10","z","y"]
+Object.keys 5: ["2","10","z","y"]
+for-in 5: ["2","10","z","y"]
+for-of 5: ["2","10","z","y"]
+same 5: 12
+keys 6: ["a"]
+Object.keys 6: ["a"]
+for-in 6: ["a"]
+for-of 6: ["a"]
+same 6: 3
+keys 7: ["a","b"]
+Object.keys 7: ["a","b"]
+for-in 7: ["a","b"]
+for-of 7: ["a","b"]
+same 7: 6
+keys 8: ["s"]
+Object.keys 8: ["s"]
+for-in 8: ["s"]
+for-of 8: ["s"]
+same 8: 3
+keys 9: ["0","1","2"]
+Object.keys 9: ["0","1","2"]
+for-in 9: ["0","1","2"]
+for-of 9: ["0","1","2"]
+same 9: 9
+keys 10: ["0","2"]
+Object.keys 10: ["0","2"]
+for-in 10: ["0","2"]
+for-of 10: ["0","2"]
+same 10: 6
+keys 11: ["0","q"]
+Object.keys 11: ["0","q"]
+for-in 11: ["0","q"]
+for-of 11: ["0","q"]
+same 11: 6
+keys 12: ["own"]
+Object.keys 12: ["own"]
+for-in 12: ["own","inherited"]
+for-of 12: ["own"]
+same 12: 4
+keys 13: ["n","m"]
+Object.keys 13: ["n","m"]
+for-in 13: ["n","m"]
+for-of 13: ["n","m"]
+same 13: 6
+keys 14: ["f","g"]
+Object.keys 14: ["f","g"]
+for-in 14: ["f","g"]
+for-of 14: ["f","g"]
+same 14: 6
+keys 15: []
+Object.keys 15: []
+for-in 15: []
+for-of 15: []
+same 15: 0
+keys 16: []
+Object.keys 16: []
+for-in 16: []
+for-of 16: []
+same 16: 0
+keys 17: ["b","c"]
+Object.keys 17: ["b","c"]
+for-in 17: ["b","c"]
+for-of 17: ["b","c"]
+same 17: 6
+keys 18: ["k0","k1","k2","k3","k4","k5","k6","k7","k8","k9","k10","k11","k12","k13","k14","k15","k16","k17","k18","k19","k20","k21","k22","k23","k24","k25","k26","k27","k28","k29","k30","k31","k32","k33","k34","k35","k36","k37","k38","k39"]
+Object.keys 18: ["k0","k1","k2","k3","k4","k5","k6","k7","k8","k9","k10","k11","k12","k13","k14","k15","k16","k17","k18","k19","k20","k21","k22","k23","k24","k25","k26","k27","k28","k29","k30","k31","k32","k33","k34","k35","k36","k37","k38","k39"]
+for-in 18: ["k0","k1","k2","k3","k4","k5","k6","k7","k8","k9","k10","k11","k12","k13","k14","k15","k16","k17","k18","k19","k20","k21","k22","k23","k24","k25","k26","k27","k28","k29","k30","k31","k32","k33","k34","k35","k36","k37","k38","k39"]
+for-of 18: ["k0","k1","k2","k3","k4","k5","k6","k7","k8","k9","k10","k11","k12","k13","k14","k15","k16","k17","k18","k19","k20","k21","k22","k23","k24","k25","k26","k27","k28","k29","k30","k31","k32","k33","k34","k35","k36","k37","k38","k39"]
+same 18: 120
+keys 19: ["b","a"]
+Object.keys 19: ["b","a"]
+for-in 19: ["b","a"]
+for-of 19: ["b","a"]
+same 19: 6
+keys 20: ["0","1","2"]
+Object.keys 20: ["0","1","2"]
+for-in 20: ["0","1","2"]
+for-of 20: ["0","1","2"]
+same 20: 9
+keys 21: []
+Object.keys 21: []
+for-in 21: []
+for-of 21: []
+same 21: 0
+keys 22: ["0","1"]
+Object.keys 22: ["0","1"]
+for-in 22: ["0","1"]
+for-of 22: ["0","1"]
+same 22: 6
+keys 23: ["0","1","2"]
+Object.keys 23: ["0","1","2"]
+for-in 23: ["0","1","2"]
+for-of 23: ["0","1","2"]
+same 23: 9
+keys 24: ["g","h"]
+Object.keys 24: ["g","h"]
+for-in 24: ["g","h"]
+for-of 24: ["g","h"]
+same 24: 6
+keys 25: ["0","1"]
+Object.keys 25: ["0","1"]
+for-in 25: ["0","1"]
+for-of 25: ["0","1"]
+same 25: 6
+fresh lists: [["q","b","c"],[],["a","b"],["a","b"],false,["a","b"]]
+empty lists: [1,[],[],[]]
+grown list: [21,"a",19,["a"]]
+list methods: z,cc,bb,aa
+deleted ahead: ["a","c"]
+added while running: ["a","b"]
+nested: aaabcacb
+nested, inner delete: aaaccacc
+throws out: b1
+values: 6
+nullish: [[],[],[],["0","1"],[]]
+prototype: ["own","up"]
+empty, then not: xxxxxxyxyxyxy
+grows while running: 5
+hole: [true,false]
+before: a
+during: a,extra,extra
+keys during: []
+after: a
+own proto before: ["m"]
+own proto after: ["m","up"]
+hidden: [[],["up"]]
+sum before: 3
+sum counted: 3
+calls: 400
+own iterator: 7
+replaced: ["replaced","a"]
+errors: ["TypeError","TypeError"]
+with a receiver: ["a","b","c"]
+new: TypeError

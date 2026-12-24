@@ -1,0 +1,50 @@
+one: {"title":7}
+two: {"title":1,"id":2}
+many: {"id":2,"class":5,"href":4,"title":5,"x-y":3,"a":1}
+again: {"id":2,"class":2,"href":2,"title":2,"x-y":2,"a":2}
+sixty: 119
+grows a literal: {"p":1,"q":2,"r":{"z":1}}
+sliced: {"id":1,"class":2}
+joined: {"data-3":3}
+numbers: {"3":3,"7":2,"b":1}
+symbol: 5
+odd names: [true,true,true,true,true,true,true,true,true,true,true]
+__proto__: [0,1]
+own __proto__: ["__proto__",1]
+both: [1,0]
+literal then store: [{"id":1},{"id":2},{"class":1},{"class":2}]
+literal symbol: ["@@s",2,true]
+not extensible: ["TypeError","TypeError","TypeError"]
+unchanged: [{},{"a":1},{"b":1}]
+inherited setter: 0
+stored: 3000
+inherited getter: TypeError
+inherited read-only: TypeError
+inherited other: ["title"]
+no prototype: ["class"]
+clear: 1
+a setter there: [300,100]
+gone again: 1
+read-only there: TypeError
+writable again: 1
+plain data there: 1
+warm: 1
+then with a setter: 0
+and plain: 1
+instance: {"a":1,"class":1,"b":4}
+subclass: {"a":1,"class":1,"b":4}
+function: 5
+constructed: {"id":1}
+array: 1
+map: 1
+class itself: 1
+its prototype: 1
+proxy: ["id",1]
+primitive: TypeError
+attributes kept: [["id"],false]
+after delete: {"b":2,"id":1,"a":3}
+read back: 8
+named read: 9
+kept: [[0,0],[1000,1000],[2000,2000],[3000,3000],[4000,4000],[5000,5000],[6000,6000],[7000,7000],[8000,8000],[9000,9000],[10000,10000],[11000,11000],[12000,12000],[13000,13000],[14000,14000],[15000,15000],[16000,16000],[17000,17000],[18000,18000],[19000,19000]]
+global: 3
+for global: 2997

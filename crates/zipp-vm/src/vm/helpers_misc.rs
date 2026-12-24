@@ -5668,6 +5668,56 @@ pub(crate) extern "efiapi" fn jit_get_index(
     }
 }
 
+/// `o[k] = v` where string `k` is new to plain object `o`, when a step like it
+/// was taken before: `init_prop_cache` names the layout it leads to, whose
+/// plan spells the key, so `o` has no such property, and nothing on
+/// `Object.prototype`, the whole of its chain, answers a store. The append is
+/// the one below, which finds the same facts one at a time. `false`: nothing
+/// was done. The caller ran the write barrier.
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+#[inline(always)]
+fn plain_str_add_quick(vm: &mut Vm, oidx: u32, kidx: u32, val: Value) -> bool {
+    let mir = vm.heap.hot_mirror_of(oidx);
+    if mir.shape == crate::shape::DICT || !crate::heap::fid_mirror_plain(mir.fid) {
+        return false;
+    }
+    let (HeapObj::Object(m), HeapObj::Str(js)) = (vm.heap.get(oidx), vm.heap.get(kidx)) else { return false };
+    let before = m.shape();
+    let (from, after) = vm.init_prop_cache[init_prop_cache_slot_hashed(before, js.seeded_hash())];
+    if from != before || after == crate::shape::DICT || before == crate::shape::DICT {
+        return false;
+    }
+    let n = m.slot_len();
+    let Some(plan) = vm.shape_key_plans.get(after as usize).and_then(Option::as_ref).filter(|p| p.len() == n + 1)
+    else {
+        return false;
+    };
+    let k = plan.keys()[n].as_str();
+    if !js.is_wellformed() || js.as_bytes() != k.as_bytes()
+        // (A symbol's key and `__proto__` can be a literal's.)
+        || k.starts_with("@@") || k == "__proto__"
+        || m.class.is_some() || m.class_proto || m.is_ctor || !m.extensible || m.may_deviate_attrs()
+    {
+        return false;
+    }
+    let proto = vm.obj_proto;
+    if proto == 0 || oidx == vm.global_this || vm.is_indexed_proto_anchor(oidx)
+        || vm.proto_of.raw_bits(oidx) != 0 || vm.proto_of.raw_bits(proto) != 0
+        || vm.obj_proto_add_clear_ver.get() != vm.heap.version_of(proto)
+        || !vm.realm_global_objs.is_empty()
+    {
+        return false;
+    }
+    vm.heap.ensure_slab_room_for_push(oidx);
+    if let HeapObj::Object(m) = vm.heap.get_mut(oidx) {
+        let borrow = crate::bytecode::plan_borrow_enabled();
+        // SAFETY: VM's shape plans outlive the heap's maps.
+        unsafe { m.append_data_planned(k, val, after, plan, borrow) };
+    }
+    vm.heap.note_plain_add(oidx);
+    true
+}
+
 /// Win64 helper for a JIT'd computed write `a[i] = v` (`SetIndex`). Dense arrays
 /// and numeric TypedArray writes stay in their narrow fast paths. Ordinary
 /// objects also update an existing writable string-key slot in place. All
@@ -5726,6 +5776,10 @@ pub(crate) extern "efiapi" fn jit_set_index(
     // and module/deferred namespaces (live bindings).
     if key.is_heap() {
         let oidx = arr.heap_index();
+        #[cfg(not(feature = "safe-sandbox"))]
+        if jit_strkey_lane_enabled() && plain_str_add_quick(vm, oidx, key.heap_index(), Value::from_bits(val_bits)) {
+            return 0;
+        }
         // A rope key is flattened where it is (see `jit_get_index`).
         if jit_strkey_lane_enabled() && matches!(vm.heap.get(oidx), HeapObj::Object(_)) {
             vm.heap.flatten(key.heap_index());
@@ -21531,6 +21585,17 @@ fn jit_iter_step_raw_inner(vm: &mut Vm, regs: *mut u64, packed: u64, res: Value)
     })
 }
 
+/// The dense store of Array `idx` answered a for-of step alone: settle its
+/// mirror entry, under `jit_get_index`'s conditions, so the emitted step
+/// (`emit_arr_mirror_iter_step`) serves the next ones.
+#[cfg(jit_native)]
+#[inline(always)]
+fn settle_arr_mirror_after_step(vm: &mut Vm, idx: u32) {
+    if vm.arr_props.is_empty() || !vm.arr_props.contains_key(&idx) {
+        settle_arr_mirror_after_store(vm, idx);
+    }
+}
+
 /// [`jit_iter_next`] of every other iterator.
 #[cfg(jit_native)]
 #[inline(never)]
@@ -21612,17 +21677,7 @@ fn jit_iter_next_builtin(vm: &mut Vm, regs: *mut u64, packed: u64, idx_reg: u32)
                     *regs.add(done_dst) = Value::bool(false).bits();
                     *regs.add(idx_reg) = Value::int((cur + 1) as i32).bits();
                 }
-                // The dense store answered alone: settle the array's mirror
-                // entry, under `jit_get_index`'s conditions (the test above
-                // has excluded a virtual length), so the emitted step
-                // (`emit_arr_mirror_iter_step`) serves the next ones.
-                if (vm.arr_props.is_empty() || !vm.arr_props.contains_key(&it_heap_idx))
-                    && (vm.arguments_objs.is_empty() || !vm.arguments_objs.contains_key(&it_heap_idx))
-                    && (vm.array_length_nonwritable.is_empty()
-                        || !vm.array_length_nonwritable.contains(&it_heap_idx))
-                {
-                    vm.heap.repair_arr_mirror(it_heap_idx);
-                }
+                settle_arr_mirror_after_step(vm, it_heap_idx);
                 iterstats::native_step();
                 return 0;
             }
@@ -21630,6 +21685,8 @@ fn jit_iter_next_builtin(vm: &mut Vm, regs: *mut u64, packed: u64, idx_reg: u32)
                 unsafe {
                     *regs.add(done_dst) = Value::bool(true).bits();
                 }
+                // An array with no elements has only this step.
+                settle_arr_mirror_after_step(vm, it_heap_idx);
                 iterstats::native_step();
                 return 0;
             }
@@ -22476,6 +22533,8 @@ pub(crate) extern "efiapi" fn jit_forin_keys(vm: *mut core::ffi::c_void, obj_bit
     let o = Value::from_bits(obj_bits);
     let r = if o.is_nullish() {
         Ok(Value::heap(vm.heap.alloc(HeapObj::Array(Vec::new()))))
+    } else if o.is_heap() && matches!(vm.heap.get(o.heap_index()), HeapObj::Object(_)) {
+        vm.for_in_keys(o)
     } else {
         vm.to_object(o).and_then(|o| vm.for_in_keys(o))
     };
