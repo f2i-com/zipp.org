@@ -4,39 +4,70 @@ The goal is to beat Node.js on the unmodified [application suite](bench/apps/REA
 (LinkeDOM, Defuddle, WebforAI): first call, warm calls and whole process. Check
 Python, PHP, Rust and Lua when you change shared VM code.
 
-Round 90 (23 December 2026) followed v0.0.52: speed work, and two serious bugs.
-The Round 88 measurements and experiments are in
-[the archive](docs/archive/HANDOFF-round88.md).
+Round 91 (24 December 2026) followed v0.0.53: speed work in Tier O, and `serde`
+code that Rust programs write themselves. The Round 88 measurements and
+experiments are in [the archive](docs/archive/HANDOFF-round88.md).
 
 ## Where things stand
 
 Windows x86-64, lower quartile in milliseconds over 64 (LinkeDOM) or 32 processes
-per engine, release build of `3d7eead7` against v0.0.52:
+per engine, release build of `90daf5a9` against v0.0.53:
 
-| App | Warm v0.0.52 / now / Node | First v0.0.52 / now / Node |
+| App | Warm v0.0.53 / now / Node | First v0.0.53 / now / Node |
 | --- | --- | --- |
-| LinkeDOM | 0.91 / 0.90 / 1.10 | 9.1 / 9.0 / 7.2 |
-| Defuddle | 22.5 / 22.7 / 23.0 | 75.7 / 76.1 / 85.6 |
-| WebforAI | 18.4 / 18.1 / 23.9 | 71.6 / 72.0 / 84.0 |
+| LinkeDOM | 0.97 / 0.97 / 1.37 | 9.1 / 9.3 / 7.3 |
+| Defuddle | 22.4 / 23.0 / 22.6 | 76.4 / 78.7 / 86.2 |
+| WebforAI | 18.0 / 17.9 / 23.3 | 72.3 / 73.1 / 85.0 |
 
-The Round 90 work does not show in the applications on x86-64. Over 132 smaller
-programs `hostile17` takes 6% less time than in v0.0.52, generators 30% less and
-class features 15% to 23% less. `long/string` takes 5 ms longer: a Tier O loop
-body appends to a string more slowly than a region does. Other work on the
-computer moved single comparisons by up to 30%: repeat a difference before you
-trust it.
+The Round 91 work does not show in the applications. Over 106 smaller programs it
+takes 2% less time than v0.0.53: `dataview-binary` 45% less, `recursion-shapes` 22%,
+`numbers-format-parse` 15%, `old-to-young` 12%. `generators-iterators` takes 8%
+longer. The 30 small Python programs take 4% longer; nobody has looked at why.
+Other work on the computer moved single comparisons by up to 30%: repeat a
+difference before you trust it.
 
-Linux ARM64, GitHub runner, built as released, `9732cf99` against v0.0.52, median
+Linux ARM64, GitHub runner, built as released, `90daf5a9` against v0.0.53, median
 in milliseconds:
 
-| App | Warm v0.0.52 / now / Node | First v0.0.52 / now / Node |
+| App | Warm v0.0.53 / now / Node | First v0.0.53 / now / Node |
 | --- | --- | --- |
-| LinkeDOM | 2.4 / 2.4 / 2.2 | 25.3 / 18.4 / 10.4 |
-| Defuddle | 77.2 / 59.2 / 45.1 | 221.9 / 167.7 / 143.8 |
-| WebforAI | 65.9 / 59.9 / 48.8 | 203.4 / 168.9 / 139.6 |
+| LinkeDOM | 2.4 / 2.2 / 2.2 | 18.7 / 18.8 / 10.6 |
+| Defuddle | 59.8 / 58.6 / 45.1 | 166.9 / 169.4 / 144.7 |
+| WebforAI | 57.2 / 56.4 / 48.5 | 167.3 / 166.1 / 137.8 |
 
 Runners differ by half between runs, so compare only within one:
 `gh workflow run arm64-native.yml --ref dev -f compare=<full commit id>`.
+
+## What Round 91 changed
+
+- **Elements in Tier O** (`ZIPP_NO_OPT_TA_LANE=1` turns it off). Typed arrays, plain
+  arrays and `DataView` are read and written by the optimised code itself: address
+  and length are looked up once and hoisted. A loop that such a loop encloses waits
+  for its body instead of becoming a region.
+- **Arrays that change kind.** An element access is compiled for the one kind it
+  met. When it meets another it gives up only that (`ELEM_KIND_BIT`), and such
+  evictions do not count towards `ALL_SITES`, which makes a whole body slow.
+- **Vector loops stay in regions** (`vector_loop_shape`). Products and sums over
+  `Float32Array` and `Float64Array` run several elements at a time there. Tier O
+  has no such code, and when it took those loops first WebforAI ran at a third of
+  its speed.
+- **Constructors in Tier O** (`ZIPP_NO_OPT_CTOR_INLINE=1`). The bodies are written
+  into the caller, the fields stay plain values, and the instance is allocated at
+  the end. Everything held there must be safe to run again, because a failed guard
+  runs the whole `new` as a call. A write a constructor makes to anything else is
+  held back until the instance exists, so nothing between the two may read it.
+- **Static members** (`vm/engine/statics.rs`, `ZIPP_NO_OPT_STATICS=1`). The slot is
+  found at compile time and guarded by the class and the version of its statics.
+  Overwriting a static that holds a function has to step the version.
+- **Narrowed numbers.** An element that is read straight as an int32 must stay whole
+  when a frame state other than the operation's own holds it: the interpreter may
+  continue with a function that is not the built-in one.
+- **Serde in the Rust plugin** (`lang/rust/frontend/serde.rs`, `runtime/serde.js`).
+  JSON is read and written by type descriptors. Functions that take a `Deserializer`
+  or `Serializer` get an object with its methods, and generic ones are compiled for
+  each JSON type. `tests/rust_programs/*.txt` is the output of rustc with the real
+  crates. A new runtime file must also be listed in
+  `plugins/zipp-lang-rust/build.rs`.
 
 ## What Round 90 changed
 
@@ -97,7 +128,7 @@ Runners differ by half between runs, so compare only within one:
    and closures, mainly css-what's `parseSelector`, and `toMarkdown` (Domino and
    Turndown).
 2. **First calls.** LinkeDOM's first call is behind Node.
-3. **ARM64.** Warm calls take 1.1 to 1.3 times Node's time and first calls 1.2 to
+3. **ARM64.** Warm calls take 1.0 to 1.3 times Node's time and first calls 1.2 to
    1.8 times. Most of the translation runs on the helper threads now
    (`ZIPP_A64_STATS=1`). Regular expressions
    and Python have no native code there. On Windows ARM64 the JIT is off by
@@ -105,8 +136,11 @@ Runners differ by half between runs, so compare only within one:
 4. **Languages.** PHP `BigInt` paths in the JIT, PHP start-up, inline leaf calls
    in Python, and `bench/rust` before and after the Rust changes.
 5. **Wasm.** Superinstructions in the metered interpreter.
-6. **Benchmarks behind Node.** `expansion` takes about 1.5 times Node's time: private
-   fields, typed arrays in Tier O and DataView are the largest parts.
+6. **Benchmarks behind Node.** Of 106 programs these take more than 1.15 times
+   Node's time, whole process: `class-features` 1.9, `old-to-young` 1.7,
+   `generators-iterators` 1.6, `numbers-format-parse` 1.3, `await-sustained`,
+   `large-heap-churn`, `recursion-shapes`, `destructuring-spread` and
+   `regex-unicode-sticky` 1.2.
 
 ## Do not repeat
 
@@ -133,6 +167,9 @@ foreach ($app in "defuddle", "webforai", "linkedom") {
         --verify-output --imports all --mask 0xFFFF --kinds $app --reps 12 --iters 64
 }
 ```
+
+Run it after every change to the compiler: the small benchmarks did not show that
+WebforAI had become three times slower.
 
 Clear inherited `ZIPP_*` variables, run on an idle computer and alternate the
 engines, as `bench.py` does.
