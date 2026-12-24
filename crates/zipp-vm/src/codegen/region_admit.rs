@@ -1949,6 +1949,8 @@ pub(crate) struct HeapHelpers {
     pub(crate) arr_proto_slot_ptrs: [u64; super::ARR_PROTO_FAST_COUNT],
     pub(crate) kind_proto_vers: [u32; super::KIND_PROTO_KIND_COUNT],
     pub(crate) kind_proto_slot_ptrs: [[u64; super::KIND_PROTO_FAST_COUNT]; super::KIND_PROTO_KIND_COUNT],
+    /// See `HeapHelperAddrs::coll_size`.
+    pub(crate) coll_size: [(u64, u64); 2],
     /// See `HeapHelperAddrs::boolean_fn_bits`.
     pub(crate) boolean_fn_bits: u64,
     /// See `HeapHelperAddrs::number_fn_bits`.

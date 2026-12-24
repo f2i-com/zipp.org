@@ -2644,6 +2644,7 @@ pub(crate) struct ProtoSlots {
     pub(crate) arr_proto_slot_ptrs: [u64; ARR_PROTO_FAST_COUNT],
     pub(crate) kind_proto_vers: [u32; KIND_PROTO_KIND_COUNT],
     pub(crate) kind_proto_slot_ptrs: [[u64; KIND_PROTO_FAST_COUNT]; KIND_PROTO_KIND_COUNT],
+    pub(crate) coll_size: [(u64, u64); 2],
 }
 
 #[derive(Clone, Copy)]
@@ -2732,6 +2733,9 @@ pub struct HeapHelperAddrs {
     /// The same for Map, Set, WeakMap, WeakSet, RegExp prototypes and `KIND_PROTO_FAST_NAMES`.
     pub kind_proto_vers: [u32; KIND_PROTO_KIND_COUNT],
     pub kind_proto_slot_ptrs: [[u64; KIND_PROTO_FAST_COUNT]; KIND_PROTO_KIND_COUNT],
+    /// Map's and Set's `size`: where the prototype keeps its getter, and the
+    /// built-in one's bits (0 = not there).
+    pub coll_size: [(u64, u64); 2],
     /// Value bits of the boot `Boolean` global function (0 = unavailable). A
     /// `Boolean(x)` whose captured callee is still that one is ToBoolean of
     /// `x`, which the emitted code does itself (`GlobalFn::Boolean`).
@@ -2982,6 +2986,7 @@ impl HeapHelperAddrs {
             arr_proto_slot_ptrs: self.arr_proto_slot_ptrs,
             kind_proto_vers: self.kind_proto_vers,
             kind_proto_slot_ptrs: self.kind_proto_slot_ptrs,
+            coll_size: self.coll_size,
             boolean_fn_bits: self.boolean_fn_bits,
             number_fn_bits: self.number_fn_bits,
             bigint_fn_bits: self.bigint_fn_bits,
@@ -9154,6 +9159,15 @@ impl Jit {
                 .push((base, flags.len() as u32));
         }
         flags
+    }
+
+    /// Whether a loop that read a collection's `size` at `site` through the
+    /// miss helper is to be compiled again, as one that reads an accessor
+    /// ([`Self::acc_way_gate`]): the number tier has no lane for it, and the
+    /// tier such a loop then goes to has (`emit_coll_size`).
+    pub fn size_site_gate(&mut self, site: u32) -> bool {
+        let in_loop = self.ic_site_meta.get(site as usize).is_some_and(|m| m.region_entry != u32::MAX && !m.acc_emitted);
+        in_loop && self.acc_way_gate(site) == AccWayGate::Recompile
     }
 
     /// May the miss helper fill an ACCESSOR way at `site`? [`AccWayGate::Fill`]

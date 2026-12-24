@@ -365,6 +365,7 @@ pub(crate) enum CallLane {
         is_call: bool,
         is_apply: bool,
         is_last_index: bool,
+        is_size: bool,
         is_groups: bool,
         str_char_code_at: bool,
         str_slot_ptr: u64,
@@ -9522,6 +9523,7 @@ fn translate(
                 let is_call = prop_name == Some("call");
                 let is_apply = prop_name == Some("apply");
                 let is_last_index = prop_name == Some("lastIndex");
+                let is_size = prop_name == Some("size");
                 let is_groups = prop_name == Some("groups");
                 let str_char_code_at = prop_name == Some("charCodeAt");
                 let str_slot_ptr = prop_name
@@ -9562,6 +9564,7 @@ fn translate(
                         is_call,
                         is_apply,
                         is_last_index,
+                        is_size,
                         is_groups,
                         str_char_code_at,
                         str_slot_ptr,

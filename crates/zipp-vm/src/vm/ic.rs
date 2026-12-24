@@ -6238,7 +6238,7 @@ impl<'p> Vm<'p> {
     /// The SETTER a write of `key` on class instance `idx` resolves to through
     /// its class's member tables, when that resolution may be cached by class
     /// (see `ic_walk` for why a class with re-prototyped instances may not).
-    fn ic_class_setter(&self, idx: u32, class: u32, key: &str) -> Option<Value> {
+    pub(crate) fn ic_class_setter(&self, idx: u32, class: u32, key: &str) -> Option<Value> {
         if matches!(self.heap.get(class), HeapObj::Class(c) if c.reproto_instances) {
             return None;
         }

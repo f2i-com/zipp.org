@@ -622,6 +622,10 @@ impl<'p> Vm<'p> {
             sym_add_memo: Vec::new(),
             #[cfg(jit_native)]
             class_set_memo: Vec::new(),
+            #[cfg(jit_native)]
+            class_set_memo_raw: 0,
+            #[cfg(jit_native)]
+            jit_accessor_bits: 0,
             keyed_literals: None,
             #[cfg(jit_native)]
             keyed_literal_pins: Default::default(),

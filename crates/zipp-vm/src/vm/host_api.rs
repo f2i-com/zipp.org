@@ -808,6 +808,11 @@ pub(crate) const JIT_CLASS_PROP_MEMO_RAW_OFFSET: usize =
 pub(crate) const JIT_COLL_LOOKUP_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, coll_lookup_memo_raw);
 #[cfg(jit_native)]
+pub(crate) const JIT_ACCESSOR_BITS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit_accessor_bits);
+#[cfg(jit_native)]
+pub(crate) const JIT_CLASS_SET_MEMO_RAW_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, class_set_memo_raw);
+#[cfg(jit_native)]
 pub(crate) const JIT_ADD_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, jit_add_memo_raw);
 #[cfg(jit_native)]

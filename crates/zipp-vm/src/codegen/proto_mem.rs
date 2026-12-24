@@ -8578,6 +8578,9 @@ pub(crate) fn compile_proto_mem(
                                 }
                             }
                         }
+                        if prop_name == "size" && !prop_shape.contains_key(&ip) {
+                            super::inline::emit_coll_size_reg(&mut ops, &heap, obj, dst, cont);
+                        }
                         if !prop_shape.contains_key(&ip) {
                             if let Some(k) = super::emit_misc::kind_proto_fast_index(prop_name) {
                                 if super::emit_misc::kind_proto_has_arms(
@@ -8798,6 +8801,8 @@ pub(crate) fn compile_proto_mem(
                         dict_lbl
                     }
                 });
+                let dyn_setter = (can_cross3_dyn && mega_target.is_some())
+                    .then(|| *cross3_dyn_stub.get_or_insert_with(|| ops.new_dynamic_label()));
                 deferred_prop_cold.push(DeferredPropCold::Set {
                     miss_lbl,
                     cont,
@@ -8805,6 +8810,7 @@ pub(crate) fn compile_proto_mem(
                     acc,
                     acc_lane_join,
                     mega_target,
+                    dyn_setter,
                     key_id,
                     obj,
                     val,
@@ -12063,6 +12069,7 @@ enum DeferredPropCold {
         acc: Option<dynasmrt::DynamicLabel>,
         acc_lane_join: Option<dynasmrt::DynamicLabel>,
         mega_target: Option<dynasmrt::DynamicLabel>,
+        dyn_setter: Option<dynasmrt::DynamicLabel>,
         key_id: u32,
         obj: u16,
         val: u16,
@@ -14160,10 +14167,16 @@ fn emit_mega_get_prop_body(
             ; or r8, rcx
         );
     }
+    // `jit_get_prop_miss_acc`: a getter to call is in `Vm::jit_accessor_bits`,
+    // wanted in r11 with the answer `PROP_CLASS_GETTER`.
     dynasm!(ops
         ; mov rcx, rdi
         ; mov rax, QWORD get_prop_miss_helper as i64
-        ; jmp rax
+        ; sub rsp, 40
+        ; call rax
+        ; add rsp, 40
+        ; mov r11, [rdi + crate::vm::host_api::JIT_ACCESSOR_BITS_OFFSET as i32]
+        ; ret
 
         ; => ret_deopt
         ; mov rax, QWORD SELF_CALL_DEOPT as i64
@@ -14178,6 +14191,10 @@ fn emit_mega_get_prop_body(
 ///   `rax = 0`; otherwise tail-jumps to `jit_set_prop_miss`.
 /// - `dict_lbl` (`direct_miss == false` sites): probes `dict_prop_memo` only
 ///   for settled DICT objects, then tail-jumps to `jit_set_prop_miss`.
+/// Both, for a class instance whose class chain is known to answer the store
+/// with a setter (`Vm::class_set_memo`), return `PROP_CLASS_GETTER` with the
+/// setter in `r11`, nothing done: the caller calls it, or takes its general
+/// path.
 /// Input: `rdx = obj_bits`, `r8 = val_bits`, `r9 = (func_id<<32)|name_idx`,
 /// `ecx = key_id`, `[rsp + 40] = ic_site` (5th Win64 arg placed by caller at
 /// `[rsp + 32]` before `call => stub`), `rdi = vm`.
@@ -14190,8 +14207,9 @@ pub(crate) fn emit_mega_set_prop_stub(
 ) {
     use crate::vm::host_api::{
         JIT_ADD_MEMO_RAW_OFFSET, JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET,
-        JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF,
-        JIT_OBJ_PROTO_IDX_OFFSET, JIT_OBJS_RAW_OFFSET, JIT_PROTO_BLOOM_RAW_OFFSET,
+        JIT_CLASS_SET_MEMO_RAW_OFFSET, JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF,
+        JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_OBJ_PROTO_IDX_OFFSET, JIT_OBJS_RAW_OFFSET,
+        JIT_PROTO_BLOOM_RAW_OFFSET,
         JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
     };
     let rl = crate::heap::ready_layout();
@@ -14206,6 +14224,7 @@ pub(crate) fn emit_mega_set_prop_stub(
     let barrier = ops.new_dynamic_label();
     let ret_ok = ops.new_dynamic_label();
     let slow = ops.new_dynamic_label();
+    let setter = ops.new_dynamic_label();
     let pass_key_id = crate::vm::mega_pass_key_id_enabled();
     let compact_memo = crate::vm::mega_memo_compact_enabled();
     let shape_shift: i8 = if compact_memo { 21 } else { 19 };
@@ -14283,7 +14302,7 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; cmp edx, DWORD [rdi + JIT_OBJ_PROTO_IDX_OFFSET as i32]
         ; je => slow
         ; cmp QWORD [rdi + JIT_ADD_MEMO_RAW_OFFSET as i32], 0
-        ; je => slow
+        ; je => setter
         // Check `HotMirror.fid` before `proto_of`: class instances skip
         // `proto_of` completely while `JIT_SLOW_CLASS_REPROTO == 0`, and plain
         // objects pre-filter via the L1D-resident `proto_of` bloom bitmap.
@@ -14358,12 +14377,12 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; add r11, rax
         ; mov eax, DWORD [r10]
         ; cmp DWORD [r11], eax
-        ; jne => slow
+        ; jne => setter
         ; mov eax, DWORD [rsp + 8]
         ; cmp DWORD [r11 + 4], eax
-        ; jne => slow
+        ; jne => setter
         ; cmp DWORD [r11 + 8], ecx
-        ; jne => slow
+        ; jne => setter
         ; cmp QWORD [r11 + 32], 0
         ; je => slow
         ; mov DWORD [rsp + 24], ecx
@@ -14464,6 +14483,43 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; xor eax, eax
         ; ret
 
+        // No append is known for this layout, class and key: the setter that
+        // is (`Vm::class_set_memo`, `class_set_memo_slot`). r10 is the
+        // receiver's mirror, whose shape and class the entry begins with.
+        ; => setter
+        ; mov r11, [rdi + JIT_CLASS_SET_MEMO_RAW_OFFSET as i32]
+        ; test r11, r11
+        ; jz => slow
+        ; mov eax, DWORD [r10 + JIT_HOT_FID_OFF as i32]
+        ; add eax, DWORD [r10]
+        ; imul eax, eax, 0x9E37_79B1u32 as i32
+        ; mov DWORD [rsp + 24], ecx
+        ; imul ecx, ecx, 0xC2B2_AE35u32 as i32
+        ; xor eax, ecx
+        ; mov ecx, DWORD [rsp + 24]
+        ; shr eax, (32 - crate::vm::CLASS_SET_MEMO_SLOTS.ilog2()) as i8
+        ; shl rax, 5
+        ; add r11, rax
+        ; mov rax, [r10]
+        ; cmp [r11], rax
+        ; jne => slow
+        ; cmp DWORD [r11 + 8], ecx
+        ; jne => slow
+        ; mov eax, DWORD [rdi + JIT_CLASS_PROTO_EPOCH_OFFSET as i32]
+        ; cmp DWORD [r11 + 16], eax
+        ; jne => slow
+        ; mov eax, DWORD [r10 + JIT_HOT_FID_OFF as i32]
+        ; and eax, 0x7FFF_FFFF
+        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+        ; mov eax, DWORD [r10 + rax * 4]
+        ; cmp DWORD [r11 + 12], eax
+        ; jne => slow
+        ; mov r11, [r11 + 24]
+        ; test r11, r11
+        ; jz => slow
+        ; mov rax, QWORD crate::codegen::PROP_CLASS_GETTER as i64
+        ; ret
+
         ; => add_slow
         ; mov ecx, DWORD [rsp + 24]
         ; => slow
@@ -14477,6 +14533,40 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; mov rcx, rdi
         ; mov rax, QWORD set_prop_miss_helper as i64
         ; jmp rax
+    );
+}
+
+/// After `emit_mega_set_prop_stub`: the call of the setter it answered with
+/// (`PROP_CLASS_GETTER`), through the direct-call stub `dyn_setter`, to
+/// `done`; to `via_ic` without one, and when the setter cannot be entered so.
+/// Any other answer falls through.
+pub(crate) fn emit_setter_answer(
+    ops: &mut crate::codegen::X64Asm,
+    dyn_setter: Option<dynasmrt::DynamicLabel>,
+    obj: u16,
+    val: u16,
+    via_ic: dynasmrt::DynamicLabel,
+    bail: dynasmrt::DynamicLabel,
+    done: dynasmrt::DynamicLabel,
+) {
+    dynasm!(ops
+        ; mov r10, QWORD crate::codegen::PROP_CLASS_GETTER as i64
+        ; cmp rax, r10
+    );
+    let Some(call) = dyn_setter else {
+        dynasm!(ops ; je => via_ic);
+        return;
+    };
+    dynasm!(ops
+        ; jne > other
+        ; mov rax, r11
+        ; mov rdx, [rbx + dreg(obj)]
+        ; lea r8, [rbx + dreg(val)]
+        ; mov ecx, 0x101
+        ; call => call
+        ;; crate::codegen::emit_call_exits(ops, via_ic, bail)
+        ; jmp => done
+        ; other:
     );
 }
 
@@ -16044,6 +16134,7 @@ fn emit_deferred_prop_cold(
             acc,
             acc_lane_join,
             mega_target,
+            dyn_setter,
             key_id,
             obj,
             val,
@@ -16073,12 +16164,17 @@ fn emit_deferred_prop_cold(
                     ; call rax
                 );
             }
+            let via_ic = ops.new_dynamic_label();
+            if mega_target.is_some() {
+                emit_setter_answer(ops, dyn_setter, obj, val, via_ic, bail, cont);
+            }
             dynasm!(ops
                 ; .bytes crate::codegen::CMP_DEOPT
                 ; je => bail
                 ; mov r10, QWORD PROP_VIA_IC as i64
                 ; cmp rax, r10
                 ; jne => cont
+                ; => via_ic
                 ; mov rcx, rdi
                 ; mov rdx, rbx
                 ; mov r8, QWORD packed_fip as i64
@@ -16160,7 +16256,7 @@ pub(crate) fn emit_mem_property_stubs(
             emit_keyed_memo_set_stub(ops, l, heap.inline_store_lane_ok, heap.set_index);
         }
         if let Some((full, dict)) = read {
-            emit_mega_get_prop_stub(ops, full, dict, heap.get_prop_miss);
+            emit_mega_get_prop_stub(ops, full, dict, crate::vm::jit_get_prop_miss_acc as *const () as usize);
         }
         if let Some((full, dict)) = write {
             emit_mega_set_prop_stub(ops, full, dict, heap.inline_store_lane_ok, heap.set_prop_miss);
@@ -16345,7 +16441,7 @@ impl SharedStubs {
         let o_mega_prop_dict = ops.offset();
         dynasm!(ops ; jmp => l_mega_prop_dict);
         let o_mega_prop_full = ops.offset();
-        emit_mega_get_prop_stub(&mut ops, l_mega_prop_full, l_mega_prop_dict, heap.get_prop_miss);
+        emit_mega_get_prop_stub(&mut ops, l_mega_prop_full, l_mega_prop_dict, crate::vm::jit_get_prop_miss_acc as *const () as usize);
         let o_mega_prop_probe = ops.offset();
         dynasm!(ops ; => l_mega_prop_probe);
         emit_mega_get_prop_body(&mut ops, None);

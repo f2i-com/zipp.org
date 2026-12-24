@@ -757,6 +757,31 @@ pub(crate) const SHAPE_PROP_ES5_PROTO: u32 = 0x8000_0001;
 #[cfg(jit_native)]
 pub(crate) const SHAPE_PROP_CLASS_MISS: u32 = 0x8000_0002;
 
+/// One way of `Vm::class_set_memo`, for an instance of this shape (so: these
+/// own keys, `key_id`'s not among them) and this class, while the class has
+/// this version and the class prototypes this epoch.
+#[cfg(jit_native)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClassSetMemo {
+    /// The first two words of the receiver's `HotMirror`, compared as one.
+    pub shape: u32,
+    pub mirror_fid: u32,
+    pub key_id: u32,
+    pub class_ver: u32,
+    pub epoch: u32,
+    pub _pad: u32,
+    /// The setter the store calls, 0 for a store only the general path makes
+    /// (no setter, a native one, an arrow).
+    pub setter: u64,
+}
+#[cfg(jit_native)]
+const _: () = assert!(core::mem::size_of::<ClassSetMemo>() == 32);
+
+/// Ways of `Vm::class_set_memo`.
+#[cfg(jit_native)]
+pub(crate) const CLASS_SET_MEMO_SLOTS: usize = 512;
+
 /// Buckets of `Vm::class_prop_memo` (2-way set-associative, 2 × 32B = 64B cache line
 /// per bucket) keyed by `(class_id, key_id)`.
 #[cfg(jit_native)]
@@ -4323,13 +4348,19 @@ pub struct Vm<'p> {
     /// Direct-mapped Symbol-keyed class-instance property-append memo for
     /// `jit_set_index` and interpreter `set_index` (`this[NEXT] = ...` in LinkeDOM).
     sym_add_memo: Vec<SymAddMemoEntry>,
-    /// `(shape, class, key id, class version, class epoch)` of a class
-    /// instance's named store that its class chain answers (a setter, a
-    /// method to shadow): `helpers_misc::class_set_memo_hit`. Empty until
-    /// the first such store. A hint: a hit only sends the store to the
-    /// general path sooner.
+    /// A class instance's named stores that its class chain answers (a
+    /// setter, a method to shadow): `helpers_misc::class_set_memo_hit` and
+    /// the shared store stub's setter probe (`emit_mega_set_prop_stub`).
+    /// Empty until the first such store.
     #[cfg(jit_native)]
-    class_set_memo: Vec<[u32; 5]>,
+    class_set_memo: Vec<ClassSetMemo>,
+    /// The getter a read is to call (`helpers_misc::jit_get_prop_miss_acc`),
+    /// read by the compiled code that asked, before anything else runs.
+    #[cfg(jit_native)]
+    pub(crate) jit_accessor_bits: u64,
+    /// `class_set_memo`'s address, 0 while it is empty.
+    #[cfg(jit_native)]
+    pub(crate) class_set_memo_raw: u64,
     /// The shapes the keys of `FinalizeObjectKeyed` sites made
     /// (`helpers_misc::KeyedLiterals`); none until the first such literal.
     /// Pure memo: every hit compares the keys it is given with the shape's

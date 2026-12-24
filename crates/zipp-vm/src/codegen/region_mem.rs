@@ -2353,6 +2353,9 @@ pub(crate) fn compile_region_mem(
                                 }
                             }
                         }
+                        if prop_name == "size" {
+                            super::inline::emit_coll_size_reg(&mut ops, &heap, obj, dst, cont);
+                        }
                         if let Some(k) = super::emit_misc::kind_proto_fast_index(prop_name) {
                             if super::emit_misc::kind_proto_has_arms(
                                 k,
@@ -2522,7 +2525,10 @@ pub(crate) fn compile_region_mem(
                         dict_lbl
                     }
                 });
+                let dyn_setter = (can_cross3_dyn && mega_target.is_some())
+                    .then(|| *cross3_dyn_stub.get_or_insert_with(|| ops.new_dynamic_label()));
                 deferred_prop_cold.push(RegionDeferredPropCold::Set {
+                    dyn_setter,
                     is_length: proto.string_constants.get(name as usize).is_some_and(|k| k == "length"),
                     miss_lbl,
                     method_write_cont,
@@ -6209,6 +6215,7 @@ enum RegionDeferredPropCold {
         acc: Option<dynasmrt::DynamicLabel>,
         acc_lane_join: Option<dynasmrt::DynamicLabel>,
         mega_target: Option<dynasmrt::DynamicLabel>,
+        dyn_setter: Option<dynasmrt::DynamicLabel>,
         key_id: u32,
         obj: u16,
         val: u16,
@@ -6355,6 +6362,7 @@ fn emit_region_deferred_prop_cold(
             dynasm!(ops ; jmp => cont);
         }
         RegionDeferredPropCold::Set {
+            dyn_setter,
             is_length,
             miss_lbl,
             method_write_cont,
@@ -6396,12 +6404,18 @@ fn emit_region_deferred_prop_cold(
                     ; call rax
                 );
             }
+            let via_ic = ops.new_dynamic_label();
+            if mega_target.is_some() {
+                // The setter is user code: all the pins are read again.
+                super::proto_mem::emit_setter_answer(ops, dyn_setter, obj, val, via_ic, bail, refetch);
+            }
             dynasm!(ops
                 ; .bytes crate::codegen::CMP_DEOPT
                 ; je => bail
                 ; mov r10, QWORD PROP_VIA_IC as i64
                 ; cmp rax, r10
                 ; jne => written
+                ; => via_ic
                 ; mov rcx, rdi
                 ; mov rdx, rbx
                 ; mov r8, QWORD packed_fip as i64

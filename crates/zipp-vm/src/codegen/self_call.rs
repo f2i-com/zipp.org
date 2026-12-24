@@ -46,7 +46,9 @@ pub const CONCAT_SET_PURE: u64 = 0x7FFE_DEAD_BEEF_0003;
 /// deopt, the interpreter) performs the access.
 pub const PROP_VIA_IC: u64 = 0x7FFE_DEAD_BEEF_0002;
 
-/// Sentinel returned by `emit_get_prop_miss_stub` when `class_prop_memo` hits
+/// Sentinel of the shared property stubs for a read or a store that calls the
+/// accessor in `r11` (`emit_mega_set_prop_stub`'s setter probe). For a read it is
+/// returned by `emit_get_prop_miss_stub` when `class_prop_memo` hits
 /// a cached `CLASS_PROP_GETTER` (with `r11` holding the getter `Value` bits).
 /// `DeferredPropCold::Get` invokes `cross3_dyn_stub` directly with `this = obj`
 /// and falls back to `jit_get_prop_slow` (`via_ic`) if `cross3_dyn_stub` declines.

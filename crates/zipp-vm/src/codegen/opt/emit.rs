@@ -20,6 +20,7 @@ use super::build::{
     BigArith, CallLane, Cmp, Func, JumpFinallyMode, MethodIntr, Op, PropSlow, RegExpExecMode, Rep, Term, V,
 };
 use crate::bytecode::{BitwiseOp, MathFn};
+use crate::codegen::inline::{emit_coll_size, CollAsk};
 use crate::codegen::{emit_class_guard, IcProbe, JitFn};
 use crate::value::Value;
 
@@ -829,6 +830,7 @@ enum ColdTask {
     CallOutSetPropMiss {
         lbl: DynamicLabel,
         done: DynamicLabel,
+        obj: u16,
         obj_v: V,
         val: u16,
         name: u32,
@@ -2467,6 +2469,7 @@ impl Em<'_> {
             MethodIntr::Get | MethodIntr::Has => {
                 // 0 = Map/WeakMap.get, 3 = unified Map/WeakMap/Set/WeakSet.has.
                 let is_get = matches!(m, MethodIntr::Get);
+                let ask = if is_get { CollAsk::Get } else { CollAsk::Has };
                 let op: i32 = if is_get { 0 } else { 3 };
                 super::super::proto_mem::emit_guard_hot_mirror_clear(&mut self.ops, o, decline);
                 let general = self.ops.new_dynamic_label();
@@ -2475,7 +2478,7 @@ impl Em<'_> {
                 if super::super::inline::emit_coll_lookup_proved(
                     &mut self.ops,
                     &heap,
-                    is_get,
+                    ask,
                     general,
                     Some(self.shared.coll_lookup),
                 ) {
@@ -4945,6 +4948,7 @@ impl Em<'_> {
                             is_call,
                             is_apply,
                             is_last_index,
+                            is_size,
                             str_char_code_at,
                             str_slot_ptr,
                             arr_slot_ptr,
@@ -4974,6 +4978,16 @@ impl Em<'_> {
                             let prop_done = self.ops.new_dynamic_label();
                             let ro = self.gpr(obj_v, RDX);
                             dynasm!(self.ops ; mov rdx, Rq(ro));
+                            if let Some(heap) = self.f.heap.filter(|_| is_size) {
+                                // A read is not a call here: what lives
+                                // across it may be in the volatile registers.
+                                let (got, other) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                                self.save_vol();
+                                emit_coll_size(&mut self.ops, &heap, got, Some(self.shared.coll_lookup));
+                                dynasm!(self.ops ; jmp => other ; => got);
+                                self.restore_vol();
+                                dynasm!(self.ops ; jmp => prop_done ; => other);
+                            }
                             if is_last_index {
                                 use crate::vm::host_api::{
                                     JIT_HOT_MIRROR_RAW_OFFSET,
@@ -6130,6 +6144,7 @@ impl Em<'_> {
                                             }
                                             _ => {
                                                 let is_get = matches!(m, MethodIntr::Get);
+                                                let ask = if is_get { CollAsk::Get } else { CollAsk::Has };
                                                 let op: i32 = if is_get { 0 } else { 3 };
                                                 // A pristine Map or Set is proved here and looked
                                                 // up with no proof in Rust; anything else asks
@@ -6139,7 +6154,7 @@ impl Em<'_> {
                                                 if super::super::inline::emit_coll_lookup_proved(
                                                     &mut self.ops,
                                                     &heap,
-                                                    is_get,
+                                                    ask,
                                                     general,
                                                     Some(self.shared.coll_lookup),
                                                 ) {
@@ -6529,6 +6544,7 @@ impl Em<'_> {
                         self.deferred_cold.push(ColdTask::CallOutSetPropMiss {
                             lbl: miss,
                             done,
+                            obj,
                             obj_v,
                             val,
                             name,
@@ -6566,6 +6582,7 @@ impl Em<'_> {
                     is_call,
                     is_apply,
                     is_last_index,
+                    is_size,
                     is_groups: _,
                     str_char_code_at,
                     str_slot_ptr,
@@ -6588,6 +6605,11 @@ impl Em<'_> {
                         let done = self.ops.new_dynamic_label();
                         let join = self.ops.new_dynamic_label();
                         let miss = self.ops.new_dynamic_label();
+                        if is_size && self.rep(obj_v) == Rep::Tagged {
+                            let ro = self.gpr(obj_v, RDX);
+                            dynasm!(self.ops ; mov rdx, Rq(ro));
+                            emit_coll_size(&mut self.ops, &heap, join, Some(self.shared.coll_lookup));
+                        }
                         if is_last_index && self.rep(obj_v) == Rep::Tagged {
                             use crate::vm::host_api::{
                                 JIT_HOT_MIRROR_RAW_OFFSET,
@@ -6745,7 +6767,7 @@ impl Em<'_> {
                         self.invalidate_window_state(s);
                         self.invalidate_window_reg(dst);
                         // The fast paths can bypass ensure_window_reg above.
-                        if class_ssa || array_first || (is_last_index && self.rep(obj_v) == Rep::Tagged) {
+                        if class_ssa || array_first || ((is_last_index || is_size) && self.rep(obj_v) == Rep::Tagged) {
                             self.invalidate_window_reg(obj);
                         }
                         if i.rep != Rep::Void {
@@ -16309,6 +16331,7 @@ impl Em<'_> {
                     let packed_fn = ((f.func_id as u64) << 32) | name as u64;
                     let can_getter = Self::can_cross3_dyn();
                     let class_getter = can_getter.then(|| self.ops.new_dynamic_label());
+                    let miss_getter = self.ops.new_dynamic_label();
                     dynasm!(self.ops ; mov rdx, Rq(ro2));
                     self.probe_mega_prop(key_id, slow_miss, class_getter);
                     if self.f.harvest_poly && !self.stress && ways_len < 8 {
@@ -16349,14 +16372,39 @@ impl Em<'_> {
                             ; jmp => got_vol
                         );
                     }
+                    if let Some(cg) = class_getter {
+                        // A getter the miss helper found, to call as above.
+                        dynasm!(self.ops ; => miss_getter);
+                        self.restore_vol();
+                        let ro4 = self.gpr(obj, RDX);
+                        dynasm!(self.ops
+                            ; mov rdx, Rq(ro4)
+                            ; mov r11, [rdi + crate::vm::host_api::JIT_ACCESSOR_BITS_OFFSET as i32]
+                            ; jmp => cg
+                        );
+                    }
+                    let miss_fn = if class_getter.is_some() {
+                        crate::vm::jit_get_prop_miss_acc as *const () as usize
+                    } else {
+                        heap.get_prop_miss
+                    };
                     dynasm!(self.ops ; => slow_miss);
                     self.save_vol();
                     dynasm!(self.ops
                         ; mov rcx, rdi
                         ; mov r8d, ic_site as i32
                         ; mov r9, QWORD packed_fn as i64
-                        ; mov rax, QWORD heap.get_prop_miss as i64
+                        ; mov rax, QWORD miss_fn as i64
                         ; call rax
+                    );
+                    if class_getter.is_some() {
+                        dynasm!(self.ops
+                            ; mov r10, QWORD crate::codegen::PROP_CLASS_GETTER as i64
+                            ; cmp rax, r10
+                            ; je => miss_getter
+                        );
+                    }
+                    dynasm!(self.ops
                         ; .bytes crate::codegen::CMP_DEOPT
                         ; je => slow_call_saved
                         ; mov r10, QWORD crate::codegen::PROP_VIA_IC as i64
@@ -16657,6 +16705,7 @@ impl Em<'_> {
             ColdTask::CallOutSetPropMiss {
                 lbl,
                 done,
+                obj,
                 obj_v,
                 val,
                 name,
@@ -16696,6 +16745,35 @@ impl Em<'_> {
                         ; call rax
                     );
                 }
+                let slow_written = self.ops.new_dynamic_label();
+                if mega_addr.is_some() {
+                    // A class's setter, in r11, to call.
+                    dynasm!(self.ops
+                        ; mov r10, QWORD crate::codegen::PROP_CLASS_GETTER as i64
+                        ; cmp rax, r10
+                    );
+                    if Self::can_cross3_dyn() {
+                        let other = self.ops.new_dynamic_label();
+                        let threw = self.add_raw_bail(ip);
+                        let (reg_hi, c3) = (self.reg_hi(), self.c3);
+                        dynasm!(self.ops
+                            ; jne => other
+                            ; mov [rsp + c3 + 48], r11
+                        );
+                        self.write_state_full(s);
+                        dynasm!(self.ops
+                            ; mov rax, [rsp + c3 + 48]
+                            ; mov rdx, [rbx + 8 * obj as i32]
+                            ; lea r8, [rbx + 8 * val as i32]
+                            ; mov ecx, (reg_hi | 0x101)
+                            ;; self.call_cross3_dyn(slow_written, threw)
+                            ; jmp => done
+                            ; => other
+                        );
+                    } else {
+                        dynasm!(self.ops ; je => decline);
+                    }
+                }
                 dynasm!(self.ops
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; je => decline
@@ -16716,6 +16794,7 @@ impl Em<'_> {
                     ; => decline
                 );
                 self.write_state_full(s);
+                dynasm!(self.ops ; => slow_written);
                 self.call_written(helper, ip, packed, argc);
                 dynasm!(self.ops ; jmp => done);
             }

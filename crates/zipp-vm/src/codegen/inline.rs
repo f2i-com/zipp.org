@@ -155,6 +155,10 @@ env_off_switch! {
 /// `jit_coll_lookup` for the same proof in Rust on every call (a third of
 /// such a lookup).
 ///
+/// `Size` answers `c.size` the same way, by the getter's bits, with the key 0
+/// (the memo's fourth operation, which a Map or a Set has no other use for),
+/// which it puts in r8 itself, once every fact held.
+///
 /// In: rdx = the receiver (a heap value), r8 = the key. Any fact that fails
 /// jumps to `general` with both intact and nothing done. Otherwise the code
 /// falls through after the call with the helper's answer in rax
@@ -164,7 +168,7 @@ env_off_switch! {
 pub(crate) fn emit_coll_lookup_proved(
     ops: &mut crate::codegen::X64Asm,
     heap: &HeapHelpers,
-    is_get: bool,
+    ask: CollAsk,
     general: dynasmrt::DynamicLabel,
     coll_lookup_stub: Option<usize>,
 ) -> bool {
@@ -175,34 +179,43 @@ pub(crate) fn emit_coll_lookup_proved(
         JIT_VERSIONS_RAW_OFFSET, JIT_WEAKMAP_PROTO_IDX_OFFSET,
     };
     // (the kind's mirror tag, where the VM keeps its prototype's index, its
-    // row and the method's column in the compile's slot table, the boot
+    // row in the compile's slot table, the method's slot, the boot
     // intrinsic's bits, `jit_coll_lookup_direct`'s op)
-    type Arm = (u32, usize, usize, usize, u64, i32);
+    type Arm = (u32, usize, usize, u64, u64, i32);
     const NONE: Arm = (0, 0, 0, 0, 0, 0);
-    let arms: [Arm; 2] = if is_get {
-        let wm_arm = if crate::vm::weakmap_get_memo_enabled() {
-            (
-                FID_MIRROR_WEAKMAP,
-                JIT_WEAKMAP_PROTO_IDX_OFFSET,
-                2,
-                0,
-                heap.coll_boot_bits[7],
-                3,
-            )
-        } else {
-            NONE
-        };
-        [
-            (FID_MIRROR_MAP, JIT_MAP_PROTO_IDX_OFFSET, 0, 0, heap.coll_boot_bits[0], 0),
-            wm_arm,
-        ]
-    } else {
-        [
-            (FID_MIRROR_SET, JIT_SET_PROTO_IDX_OFFSET, 1, 1, heap.coll_boot_bits[2], 2),
-            (FID_MIRROR_MAP, JIT_MAP_PROTO_IDX_OFFSET, 0, 1, heap.coll_boot_bits[1], 1),
-        ]
+    let slots = &heap.kind_proto_slot_ptrs;
+    let arms: [Arm; 2] = match ask {
+        CollAsk::Get => {
+            let wm_arm = if crate::vm::weakmap_get_memo_enabled() {
+                (
+                    FID_MIRROR_WEAKMAP,
+                    JIT_WEAKMAP_PROTO_IDX_OFFSET,
+                    2,
+                    slots[2][0],
+                    heap.coll_boot_bits[7],
+                    3,
+                )
+            } else {
+                NONE
+            };
+            [
+                (FID_MIRROR_MAP, JIT_MAP_PROTO_IDX_OFFSET, 0, slots[0][0], heap.coll_boot_bits[0], 0),
+                wm_arm,
+            ]
+        }
+        CollAsk::Has => [
+            (FID_MIRROR_SET, JIT_SET_PROTO_IDX_OFFSET, 1, slots[1][1], heap.coll_boot_bits[2], 2),
+            (FID_MIRROR_MAP, JIT_MAP_PROTO_IDX_OFFSET, 0, slots[0][1], heap.coll_boot_bits[1], 1),
+        ],
+        CollAsk::Size => {
+            let [(map, map_get), (set, set_get)] = heap.coll_size;
+            [
+                (FID_MIRROR_SET, JIT_SET_PROTO_IDX_OFFSET, 1, set, set_get, 3),
+                (FID_MIRROR_MAP, JIT_MAP_PROTO_IDX_OFFSET, 0, map, map_get, 3),
+            ]
+        }
     };
-    let live = |a: &Arm| a.4 != 0 && heap.kind_proto_vers[a.2] != u32::MAX && heap.kind_proto_slot_ptrs[a.2][a.3] != 0;
+    let live = |a: &Arm| a.4 != 0 && heap.kind_proto_vers[a.2] != u32::MAX && a.3 != 0;
     if !coll_site_proof_enabled()
         || !coll_direct_lane_enabled()
         || heap.coll_lookup_direct == 0
@@ -229,7 +242,7 @@ pub(crate) fn emit_coll_lookup_proved(
     // The last live kind branches to the general lookup on a mismatch
     // and falls directly into the call on success.
     let mut kinds = arms.iter().filter(|a| live(a)).peekable();
-    while let Some(&(fid, proto_off, kind, name, bits, direct_op)) = kinds.next() {
+    while let Some(&(fid, proto_off, kind, slot, bits, direct_op)) = kinds.next() {
         let last = kinds.peek().is_none();
         let next = if last { general } else { ops.new_dynamic_label() };
         dynasm!(ops
@@ -239,7 +252,7 @@ pub(crate) fn emit_coll_lookup_proved(
             ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
             ; cmp DWORD [r10 + r11 * 4], heap.kind_proto_vers[kind] as i32
             ; jne => general
-            ; mov r10, QWORD heap.kind_proto_slot_ptrs[kind][name] as i64
+            ; mov r10, QWORD slot as i64
             ; mov r11, QWORD bits as i64
             ; cmp [r10], r11
             ; jne => general
@@ -250,6 +263,9 @@ pub(crate) fn emit_coll_lookup_proved(
         }
     }
     dynasm!(ops ; => call);
+    if ask == CollAsk::Size {
+        dynasm!(ops ; mov r8, QWORD crate::value::Value::int(0).bits() as i64);
+    }
     if let Some(stub) = coll_lookup_stub.filter(|&s| s != 0 && crate::vm::coll_lookup_memo_enabled()) {
         dynasm!(ops
             ; mov rax, QWORD stub as i64
@@ -264,6 +280,64 @@ pub(crate) fn emit_coll_lookup_proved(
         );
     }
     true
+}
+
+/// What a proved lookup asks of its collection.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CollAsk {
+    Get,
+    Has,
+    Size,
+}
+
+env_off_switch! {
+    /// Read `size` of a Map or a Set through the generic property path.
+    fn coll_size_lane_enabled() = "ZIPP_NO_COLL_SIZE_LANE"
+}
+
+/// `size` of the value in rdx when it is a plain Map or Set, into rax and
+/// on to `done` (after a call: no volatile register is kept); anything else
+/// goes on with only rax, rcx, r10 and r11 written.
+pub(crate) fn emit_coll_size(
+    ops: &mut crate::codegen::X64Asm,
+    heap: &HeapHelpers,
+    done: dynasmrt::DynamicLabel,
+    coll_lookup_stub: Option<usize>,
+) {
+    if !coll_size_lane_enabled() || heap.coll_size.iter().all(|&(_, bits)| bits == 0) {
+        return;
+    }
+    let other = ops.new_dynamic_label();
+    dynasm!(ops
+        ; mov rax, rdx
+        ; shr rax, 48
+        ; cmp eax, crate::codegen::TAG_HEAP_HI as i32
+        ; jne => other
+    );
+    if emit_coll_lookup_proved(ops, heap, CollAsk::Size, other, coll_lookup_stub) {
+        dynasm!(ops ; jmp => done);
+    }
+    dynasm!(ops ; => other);
+}
+
+/// [`emit_coll_size`] of register `obj`, stored to register `dst`.
+pub(crate) fn emit_coll_size_reg(
+    ops: &mut crate::codegen::X64Asm,
+    heap: &HeapHelpers,
+    obj: u16,
+    dst: u16,
+    cont: dynasmrt::DynamicLabel,
+) {
+    let (got, other) = (ops.new_dynamic_label(), ops.new_dynamic_label());
+    dynasm!(ops ; mov rdx, [rbx + dreg(obj)]);
+    emit_coll_size(ops, heap, got, None);
+    dynasm!(ops
+        ; jmp => other
+        ; => got
+        ; mov [rbx + dreg(dst)], rax
+        ; jmp => cont
+        ; => other
+    );
 }
 
 env_off_switch! {

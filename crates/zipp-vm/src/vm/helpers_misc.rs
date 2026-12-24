@@ -1032,6 +1032,14 @@ pub(crate) extern "efiapi" fn jit_coll_lookup_direct(
             return crate::codegen::SELF_CALL_DEOPT;
         }
         return match (vm.heap.get(idx), op) {
+            // `size` (`emit_coll_size`), its key a constant.
+            (HeapObj::Map { .. } | HeapObj::Set(_), 3) => {
+                let ans = crate::vm::helpers_numeric::len_value(vm.coll_live_len(idx)).bits();
+                if crate::vm::coll_lookup_memo_enabled() && idx < (1 << 30) {
+                    coll_lookup_memo_put(vm, idx, 3, key_bits, 0, ans);
+                }
+                ans
+            }
             (HeapObj::WeakMap { .. }, 3) => {
                 // A fresh key cannot be in any weak collection. Avoid writing a
                 // negative memo entry that an immediate set would invalidate.
@@ -4919,15 +4927,22 @@ env_off_switch! {
     fn class_set_memo_enabled() = "ZIPP_NO_CLASS_SET_MEMO"
 }
 
-/// Ways of `Vm::class_set_memo`.
-#[cfg(jit_native)]
-const CLASS_SET_MEMO_SLOTS: usize = 512;
+env_off_switch! {
+    /// Same-binary switch: `ZIPP_NO_DIRECT_SETTER=1` makes a compiled store a
+    /// class's setter answers go through the general path each time, instead
+    /// of calling the setter found last time.
+    #[cfg(jit_native)]
+    #[inline]
+    fn direct_setter_enabled() = "ZIPP_NO_DIRECT_SETTER"
+}
 
+/// The way of `Vm::class_set_memo`: the shared store stub's setter probe
+/// (`emit_mega_set_prop_stub`) computes the same.
 #[cfg(jit_native)]
 #[inline(always)]
-fn class_set_memo_slot(shape: u32, class: u32, key_id: u32) -> usize {
-    let h = shape.wrapping_mul(0x9E37_79B1) ^ class.wrapping_mul(0x85EB_CA77) ^ key_id.wrapping_mul(0xC2B2_AE35);
-    (h.wrapping_mul(0x27D4_EB2F) >> 21) as usize & (CLASS_SET_MEMO_SLOTS - 1)
+fn class_set_memo_slot(shape: u32, mirror_fid: u32, key_id: u32) -> usize {
+    let h = shape.wrapping_add(mirror_fid).wrapping_mul(0x9E37_79B1) ^ key_id.wrapping_mul(0xC2B2_AE35);
+    (h >> (32 - crate::vm::CLASS_SET_MEMO_SLOTS.ilog2())) as usize
 }
 
 /// Whether `obj.key = v` on the class instance `idx` is known to be a store
@@ -4942,8 +4957,9 @@ fn class_set_memo_slot(shape: u32, class: u32, key_id: u32) -> usize {
 /// The memo holds what that walk concluded, for an instance of this shape
 /// (so: these own keys, `key` not among them) and this class, stamped with
 /// the class's version and the epoch every change to a class prototype
-/// advances. It is a hint in the safe direction: a hit only returns
-/// `PROP_VIA_IC` sooner, which is always a correct answer for a store.
+/// advances. Here it is a hint in the safe direction: a hit only returns
+/// `PROP_VIA_IC` sooner, which is always a correct answer for a store. The
+/// shared store stub, which asks the same first, calls the setter.
 #[cfg(jit_native)]
 #[inline]
 fn class_set_memo_hit(vm: &Vm, idx: u32, key_id: u32) -> bool {
@@ -4960,29 +4976,44 @@ fn class_set_memo_hit(vm: &Vm, idx: u32, key_id: u32) -> bool {
     if shape == crate::shape::DICT || m.class_proto {
         return false;
     }
-    let e = vm.class_set_memo[class_set_memo_slot(shape, class, key_id)];
-    e[0] == shape
-        && e[1] == class
-        && e[2] == key_id
-        && e[3] == vm.heap.version_of(class)
-        && e[4] == vm.class_proto_epoch
+    let mirror_fid = crate::heap::class_mirror_fid(class);
+    let e = &vm.class_set_memo[class_set_memo_slot(shape, mirror_fid, key_id)];
+    e.shape == shape
+        && e.mirror_fid == mirror_fid
+        && e.key_id == key_id
+        && e.class_ver == vm.heap.version_of(class)
+        && e.epoch == vm.class_proto_epoch
 }
 
 /// Record for [`class_set_memo_hit`] that the class chain of `class`
-/// declares the key of id `key_id`, for instances of `shape`.
+/// declares `key`, of id `key_id`, for instances of `shape` such as `idx`.
+/// With the setter that makes it one the store can call: one the site cache
+/// would hold (`IcEntry::ClassSetter`), whose `this` is the receiver.
 #[cfg(jit_native)]
 #[cold]
 #[inline(never)]
-fn class_set_memo_put(vm: &mut Vm, shape: u32, class: u32, key_id: u32) {
-    if key_id == 0 || shape == crate::shape::DICT {
+fn class_set_memo_put(vm: &mut Vm, idx: u32, shape: u32, class: u32, key: &str, key_id: u32) {
+    let mirror_fid = crate::heap::class_mirror_fid(class);
+    if key_id == 0 || shape == crate::shape::DICT || mirror_fid == crate::heap::FID_MIRROR_NONE {
         return;
     }
+    let setter = vm
+        .ic_class_setter(idx, class, key)
+        .filter(|&s| direct_setter_enabled() && vm.ic_plain_fn(s).is_some_and(|(fid, _)| !vm.func(fid as usize).lexical_this))
+        .map_or(0, |s| s.bits());
     if vm.class_set_memo.is_empty() {
-        vm.class_set_memo = vec![[0u32; 5]; CLASS_SET_MEMO_SLOTS];
+        vm.class_set_memo = vec![Default::default(); crate::vm::CLASS_SET_MEMO_SLOTS];
+        vm.class_set_memo_raw = vm.class_set_memo.as_ptr() as u64;
     }
-    let class_ver = vm.heap.version_of(class);
-    let epoch = vm.class_proto_epoch;
-    vm.class_set_memo[class_set_memo_slot(shape, class, key_id)] = [shape, class, key_id, class_ver, epoch];
+    vm.class_set_memo[class_set_memo_slot(shape, mirror_fid, key_id)] = crate::vm::ClassSetMemo {
+        shape,
+        mirror_fid,
+        key_id,
+        class_ver: vm.heap.version_of(class),
+        epoch: vm.class_proto_epoch,
+        _pad: 0,
+        setter,
+    };
 }
 
 env_off_switch! {
@@ -15529,6 +15560,64 @@ pub(crate) extern "efiapi" fn jit_dv_method_call(
     }
 }
 
+/// `recv.key` of an instance of a class that extends a built-in, answered
+/// ahead of everything a receiver without a shape is asked in
+/// [`jit_get_prop_miss`]: an own data property, what the class declares
+/// (`Vm::subclass_chain_hit`), a Map's or Set's `size`. With `call`, a getter
+/// is left in `Vm::jit_accessor_bits` for the caller to call
+/// (`PROP_CLASS_GETTER`). `None`: ask the rest.
+#[cfg(jit_native)]
+#[inline]
+fn subclass_read(vm: &mut Vm, idx: u32, key: &str, call: bool) -> Option<u64> {
+    use crate::vm::props::ChainHit;
+    if vm.heap.hot_mirror_of(idx).shape != crate::shape::DICT || vm.proto_of.raw_bits(idx) == 0 {
+        return None;
+    }
+    let getter = match vm.subclass_chain_hit(idx, key)? {
+        ChainHit::Data(v) => return Some(v.bits()),
+        ChainHit::Absent => return Some(Value::UNDEFINED.bits()),
+        ChainHit::Getter(g) if g == Value::UNDEFINED => return Some(g.bits()),
+        ChainHit::Getter(g) => g,
+    };
+    if let HeapObj::Native(n) = vm.heap.get(getter.heap_index()) {
+        return match vm.heap.get(idx) {
+            HeapObj::Map { .. } => *n == native::MAP_SIZE_GET,
+            HeapObj::Set(_) => *n == native::SET_SIZE_GET,
+            _ => false,
+        }
+        .then(|| crate::vm::helpers_numeric::len_value(vm.coll_live_len(idx)).bits());
+    }
+    if call && vm.ic_plain_fn(getter).is_some_and(|(fid, _)| !vm.func(fid as usize).lexical_this) {
+        vm.jit_accessor_bits = getter.bits();
+        return Some(crate::codegen::PROP_CLASS_GETTER);
+    }
+    None
+}
+
+/// [`jit_get_prop_miss`] for a caller that calls a getter itself: it may
+/// answer `PROP_CLASS_GETTER` too, the getter in `Vm::jit_accessor_bits`.
+///
+/// # Safety
+/// As [`jit_get_prop_miss`].
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_get_prop_miss_acc(
+    vm: *mut core::ffi::c_void,
+    obj_bits: u64,
+    site_and_key: u64,
+    packed: u64,
+) -> u64 {
+    let obj = Value::from_bits(obj_bits);
+    if obj.is_heap() {
+        // SAFETY: as in `jit_get_prop_miss`, before whose view this one ends.
+        let vm = unsafe { &mut *(vm as *mut Vm) };
+        let key = &vm.func((packed >> 32) as usize).string_constants[packed as u32 as usize];
+        if let Some(bits) = subclass_read(vm, obj.heap_index(), key, true) {
+            return bits;
+        }
+    }
+    jit_get_prop_miss(vm, obj_bits, site_and_key, packed)
+}
+
 #[cfg(jit_native)]
 pub(crate) extern "efiapi" fn jit_get_prop_miss(
     vm: *mut core::ffi::c_void,
@@ -15569,6 +15658,17 @@ pub(crate) extern "efiapi" fn jit_get_prop_miss(
     if key == "lastIndex" {
         if let HeapObj::RegExp(re) = vm.heap.get(idx) {
             return re.last_index.bits();
+        }
+    }
+    if let Some(bits) = subclass_read(vm, idx, key, false) {
+        return bits;
+    }
+    if key == "size" && matches!(vm.heap.get(idx), HeapObj::Map { .. } | HeapObj::Set(_)) {
+        if let Some(n) = vm.shapeless_read(obj, key) {
+            if vm.jit.size_site_gate(site_idx) {
+                return crate::codegen::SELF_CALL_DEOPT;
+            }
+            return n.bits();
         }
     }
     if let Some(bits) = vm.jit_native_call_apply_read(obj, key, site_idx) {
@@ -18999,7 +19099,7 @@ fn jit_set_prop_miss_cold(
             _ => None,
         };
         if let Some((shape, class)) = declared {
-            class_set_memo_put(vm, shape, class, key_id);
+            class_set_memo_put(vm, idx, shape, class, key, key_id);
             return crate::codegen::PROP_VIA_IC;
         }
     }

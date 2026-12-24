@@ -387,10 +387,10 @@ impl<'p> Vm<'p> {
 
     /// `recv.key` for an instance of a class that extends Array, Map, Set,
     /// WeakMap, WeakSet, Date or Promise (the built-in's heap object with a
-    /// [[Prototype]] of its own in `proto_of`), as the member walk answers it
-    /// once the receiver itself has nothing for the key: `chain_cached` from
-    /// that prototype. `None` when the walk has more to consult first: an own
-    /// property of the name in the side table, an Array's `length`, index
+    /// [[Prototype]] of its own in `proto_of`), as the member walk answers it:
+    /// its own data property of the name in the side table, else
+    /// `chain_cached` from that prototype. `None` when the walk has more to
+    /// consult first: an own accessor of the name, an Array's `length`, index
     /// keys and template `raw`, an arguments object, a match result's named
     /// fields, a `null` or default [[Prototype]], a private name, and while a
     /// realm or a deferred namespace exists.
@@ -424,10 +424,13 @@ impl<'p> Vm<'p> {
             | HeapObj::Promise { .. } => {}
             _ => return None,
         }
-        if !self.arr_props.is_empty()
-            && self.arr_props.get(&idx).is_some_and(|m| m.pos(key).is_some())
-        {
-            return None;
+        if !self.arr_props.is_empty() {
+            if let Some(m) = self.arr_props.get(&idx) {
+                if let Some(i) = crate::vm::ic::own_pos_in(&self.own_slot_cache, m, key) {
+                    let v = m.val_at(i);
+                    return (!m.attr_at(i).accessor && !v.is_uninitialized()).then_some(ChainHit::Data(v));
+                }
+            }
         }
         self.chain_cached(first, key)
     }

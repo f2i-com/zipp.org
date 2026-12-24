@@ -2209,13 +2209,17 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
 
     #[cfg(jit_native)]
     #[inline(never)]
-    fn super_array_direct(
+    fn super_collection_direct(
         &mut self,
+        ctor: u32,
         obj: Value,
         base: usize,
         arg_base: u16,
         argc: u16,
     ) -> Option<Result<Value, Thrown>> {
+        if ctor != self.array_ctor && argc != 0 && !self.get(base, arg_base).is_nullish() {
+            return None;
+        }
         if self.arr_proto == 0
             || !self.realm_ctor_main.is_empty()
             || (!self.pending_ctor_proto.is_empty()
@@ -2249,6 +2253,19 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         } else {
             Value::NULL
         };
+        if ctor != self.array_ctor {
+            let empty = if ctor == self.set_ctor {
+                HeapObj::Set(Vec::new())
+            } else {
+                HeapObj::Map { keys: Vec::new(), vals: Vec::new() }
+            };
+            self.heap.replace(oidx, empty);
+            self.coll_index_invalidate(oidx);
+            if sub_proto.is_heap() {
+                self.proto_of.insert(oidx, sub_proto);
+            }
+            return Some(Ok(obj));
+        }
         let mut virtual_len: Option<u32> = None;
         let items = if argc == 0 {
             Vec::new()
@@ -2314,14 +2331,16 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         {
             return None;
         }
-        // `class Sub extends Array`: direct `super(...)` fast path skipping
-        // `resolve_ctor_chain_cached`, `is_constructor`, `arg_window`,
-        // `run_class_ctor`, `brand_builtin_subclass`, and `object_get_prototype_of`.
-        if self.array_ctor != 0
-            && cval.heap_index() == self.array_ctor
+        // `class Sub extends Array` (or `Map`, `Set`): direct `super(...)` fast
+        // path skipping `resolve_ctor_chain_cached`, `is_constructor`,
+        // `arg_window`, `run_class_ctor`, `brand_builtin_subclass`, and
+        // `object_get_prototype_of`.
+        let ctor = cval.heap_index();
+        if ctor != 0
+            && (ctor == self.array_ctor || ctor == self.set_ctor || ctor == self.map_ctor)
             && crate::vm::array_subclass_super_fast_enabled()
         {
-            if let Some(res) = self.super_array_direct(obj, base, arg_base, argc) {
+            if let Some(res) = self.super_collection_direct(ctor, obj, base, arg_base, argc) {
                 return Some(res);
             }
         }

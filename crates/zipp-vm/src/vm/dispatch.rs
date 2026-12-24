@@ -4692,6 +4692,18 @@ impl<'p> Vm<'p> {
             }
             (vers, ptrs)
         };
+        let coll_size = [(self.map_proto, crate::vm::native::MAP_SIZE_GET), (self.set_proto, crate::vm::native::SET_SIZE_GET)]
+            .map(|(proto, getter)| {
+                let HeapObj::Object(p) = self.heap.get(proto) else { return (0, 0) };
+                let slot = p.pos("size").filter(|&s| p.is_accessor_at(s));
+                let own = |v: Value| {
+                    v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Native(n) if *n == getter)
+                };
+                // SAFETY: an own slot, read behind the version's guard as the
+                // methods' above.
+                slot.filter(|&s| own(p.val_at(s)))
+                    .map_or((0, 0), |s| (unsafe { p.vals_ptr().add(s) as u64 }, p.val_at(s).bits()))
+            });
         crate::codegen::ProtoSlots {
             str_proto_ver,
             str_proto_slot_ptrs,
@@ -4699,6 +4711,7 @@ impl<'p> Vm<'p> {
             arr_proto_slot_ptrs,
             kind_proto_vers,
             kind_proto_slot_ptrs,
+            coll_size,
         }
     }
 
@@ -4712,6 +4725,7 @@ impl<'p> Vm<'p> {
             arr_proto_slot_ptrs,
             kind_proto_vers,
             kind_proto_slot_ptrs,
+            coll_size,
         } = *self.jit_proto_slots();
         crate::codegen::HeapHelperAddrs {
             get_prop_miss: jit_get_prop_miss as *const () as usize,
@@ -4792,6 +4806,7 @@ impl<'p> Vm<'p> {
             arr_proto_slot_ptrs,
             kind_proto_vers,
             kind_proto_slot_ptrs,
+            coll_size,
             boolean_fn_bits: match self.global_fn_intrinsics[crate::bytecode::GlobalFn::Boolean.index()] {
                 0 => 0,
                 idx => Value::heap(idx).bits(),
