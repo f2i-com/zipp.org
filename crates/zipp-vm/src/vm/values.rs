@@ -1198,7 +1198,7 @@ impl<'p> Vm<'p> {
         };
         let has_instance_privates = names.iter().any(|(_, k)| k & 8 == 0);
         if has_instance_privates {
-            if is_override && self.instance_has_brand(inst, own) {
+            if is_override && self.has_brand_entry(inst.heap_index(), own) {
                 return Err(Thrown::from_static(
                     "TypeError: cannot initialize the same private elements twice on an object",
                 ));
@@ -1336,16 +1336,71 @@ impl<'p> Vm<'p> {
         self.private_field_get_id(inst, brand, *self.private_name_ids.get(key)?)
     }
 
+    /// The map heap `idx` keeps the private elements of `brand` in: an
+    /// ordinary object its own, and the class the brand is of its statics.
+    /// `None`: the table on the side has them.
+    #[inline]
+    fn priv_map_of(&self, idx: u32, brand: u64) -> Option<&ObjMap> {
+        if !brand_in_map(brand) {
+            return None;
+        }
+        match self.heap.get(idx) {
+            HeapObj::Object(m) => Some(&**m),
+            HeapObj::Class(c) if c.private_brand == brand => Some(&c.statics),
+            _ => None,
+        }
+    }
+
+    /// Store `v` in slot `at` of that map.
+    fn priv_map_store(&mut self, idx: u32, at: usize, v: Value) {
+        if v.is_heap() {
+            self.heap.write_barrier_val(idx, v);
+        }
+        // (As `class_static_data_write`: a call may have it as a constant.)
+        #[cfg(jit_native)]
+        if matches!(self.heap.get(idx), HeapObj::Class(c) if self.class_slot_called(c.statics.val_at(at))) {
+            self.heap.bump_version(idx);
+        }
+        match self.heap.get_mut(idx) {
+            HeapObj::Object(m) => m.set_val_at(at, v),
+            HeapObj::Class(c) => c.statics.set_val_at(at, v),
+            _ => {}
+        }
+    }
+
+    /// The slot of its owner's statics a private static member's site in
+    /// `func_id`'s code names, `key` being the name: a field's, or a method's.
+    /// `None` when `class` is not the class that declares it, or was evaluated
+    /// more than once, each with members of its own: the second evaluation
+    /// steps the first one's version (`exec_make_class`).
+    #[cfg(jit_native)]
+    pub(crate) fn priv_static_slot(&self, func_id: u32, class: u32, key: &str) -> Option<u32> {
+        let (brand, kind) = self.priv_chains.get(&func_id)?.iter().find_map(|b| {
+            let names = self.brand_private_names.get(b)?;
+            names.iter().find(|(n, _)| n == key).map(|&(_, k)| (*b, k))
+        })?;
+        let HeapObj::Class(c) = self.heap.get(class) else {
+            return None;
+        };
+        if c.private_brand != brand || !brand_in_map(brand) || self.class_repeated(c.class_id) {
+            return None;
+        }
+        let slot = match kind {
+            8 => self.priv_slot(&c.statics, brand, *self.private_name_ids.get(key)?)?,
+            9 => c.statics.pos(key)?,
+            _ => return None,
+        };
+        u32::try_from(slot).ok()
+    }
+
     /// `private_field_get` with the name's id in `private_name_ids` known.
     #[inline]
     pub(crate) fn private_field_get_id(&self, inst: Value, brand: u64, id: u32) -> Option<Value> {
         if !inst.is_heap() {
             return None;
         }
-        if brand_in_map(brand) {
-            if let HeapObj::Object(m) = self.heap.get(inst.heap_index()) {
-                return self.priv_slot(m, brand, id).map(|s| m.val_at(s));
-            }
+        if let Some(m) = self.priv_map_of(inst.heap_index(), brand) {
+            return self.priv_slot(m, brand, id).map(|s| m.val_at(s));
         }
         let fields = self.private_fields.get(&inst.heap_index())?;
         fields
@@ -1360,10 +1415,8 @@ impl<'p> Vm<'p> {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub(crate) fn private_field_at(&self, idx: u32, brand: u64, id: u32, pos: u32) -> Option<(usize, Value)> {
-        if brand_in_map(brand) {
-            if let HeapObj::Object(m) = self.heap.get(idx) {
-                return self.priv_slot(m, brand, id).map(|s| (s, m.val_at(s)));
-            }
+        if let Some(m) = self.priv_map_of(idx, brand) {
+            return self.priv_slot(m, brand, id).map(|s| (s, m.val_at(s)));
         }
         let fields = self.private_fields.get(&idx)?;
         if let Some(&(b, n, v)) = fields.get(pos as usize) {
@@ -1380,13 +1433,8 @@ impl<'p> Vm<'p> {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub(crate) fn private_field_write(&mut self, idx: u32, brand: u64, at: usize, v: Value) {
-        if brand_in_map(brand) && matches!(self.heap.get(idx), HeapObj::Object(_)) {
-            if v.is_heap() {
-                self.heap.write_barrier_val(idx, v);
-            }
-            if let HeapObj::Object(m) = self.heap.get_mut(idx) {
-                m.set_val_at(at, v);
-            }
+        if self.priv_map_of(idx, brand).is_some() {
+            self.priv_map_store(idx, at, v);
             return;
         }
         // No holder barrier: the collector roots private field values; a
@@ -1503,23 +1551,24 @@ impl<'p> Vm<'p> {
         if !inst.is_heap() {
             return false;
         }
-        if brand_in_map(brand) {
-            if let HeapObj::Object(m) = self.heap.get(inst.heap_index()) {
-                let idx = inst.heap_index();
-                let slot = self.priv_slot(m, brand, id);
-                if let Some(slot) = slot {
-                    if v.is_heap() {
-                        self.heap.write_barrier_val(idx, v);
-                    }
-                    if let HeapObj::Object(m) = self.heap.get_mut(idx) {
-                        m.set_val_at(slot, v);
-                    }
-                } else if add {
-                    let key = self.priv_key(brand, id);
+        let idx = inst.heap_index();
+        if let Some(m) = self.priv_map_of(idx, brand) {
+            let slot = self.priv_slot(m, brand, id);
+            if let Some(slot) = slot {
+                self.priv_map_store(idx, slot, v);
+            } else if add {
+                let key = self.priv_key(brand, id);
+                if matches!(self.heap.get(idx), HeapObj::Object(_)) {
                     self.append_own_data(idx, &key, v);
+                } else {
+                    self.heap.write_barrier_val(idx, v);
+                    if let HeapObj::Class(c) = self.heap.get_mut(idx) {
+                        c.statics.set(&key, v);
+                    }
+                    self.heap.bump_version(idx);
                 }
-                return add || slot.is_some();
             }
+            return add || slot.is_some();
         }
         #[cfg(feature = "instrument")]
         let reserved = if add {
@@ -1605,10 +1654,13 @@ impl<'p> Vm<'p> {
             return None;
         }
         let id = *self.private_name_ids.get(key)?;
-        if let HeapObj::Object(m) = self.heap.get(inst.heap_index()) {
-            if let Some((i, _)) = m.slot_keys().find(|(_, k)| priv_key_of_name(k, id)) {
-                return Some(m.val_at(i));
-            }
+        let own = match self.heap.get(inst.heap_index()) {
+            HeapObj::Object(m) => Some(&**m),
+            HeapObj::Class(c) => Some(&c.statics),
+            _ => None,
+        };
+        if let Some((i, m)) = own.and_then(|m| Some((m.slot_keys().find(|(_, k)| priv_key_of_name(k, id))?.0, m))) {
+            return Some(m.val_at(i));
         }
         let m = self.private_fields.get(&inst.heap_index())?;
         m.iter().find(|&&(_, n, _)| n == id).map(|&(_, _, v)| v)
@@ -1628,13 +1680,11 @@ impl<'p> Vm<'p> {
         };
         let at = match self.heap.get(inst.heap_index()) {
             HeapObj::Object(m) => m.slot_keys().find(|(_, k)| priv_key_of_name(k, id)).map(|(i, _)| i),
+            HeapObj::Class(c) => c.statics.slot_keys().find(|(_, k)| priv_key_of_name(k, id)).map(|(i, _)| i),
             _ => None,
         };
         if let Some(at) = at {
-            self.heap.write_barrier_val(inst.heap_index(), v);
-            if let HeapObj::Object(m) = self.heap.get_mut(inst.heap_index()) {
-                m.set_val_at(at, v);
-            }
+            self.priv_map_store(inst.heap_index(), at, v);
             return true;
         }
         let Some(m) = self.private_fields.get_mut(&inst.heap_index()) else {
@@ -1699,6 +1749,13 @@ impl<'p> Vm<'p> {
         self.private_brands_of(ctx)?.first()?;
         let (brand, kind, owner) = self.resolve_private_in(ctx, key)?;
         let id = self.private_name_id(key);
+        let func_id = (site >> 32) as u32;
+        if brand_in_map(brand) && !self.priv_chains.contains_key(&func_id) {
+            if let Some(chain) = self.private_brands_of(ctx) {
+                let chain = chain.clone().into_boxed_slice();
+                self.priv_chains.insert(func_id, chain);
+            }
+        }
         if self.private_memo.is_empty() {
             self.private_memo = vec![PrivateMemo::EMPTY; PRIVATE_MEMO_SLOTS];
         }

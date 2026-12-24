@@ -46,7 +46,10 @@ impl<'p> Vm<'p> {
         if !statics_enabled() || self.jit.metered() || self.class_values.is_empty() {
             return out;
         }
-        let member = |i: &Instr| matches!(i, Instr::GetProp { .. } | Instr::SetProp { .. } | Instr::CallMethod { .. });
+        let member = |i: &Instr| matches!(
+            i,
+            Instr::GetProp { .. } | Instr::SetProp { .. } | Instr::SetPrivate { .. } | Instr::CallMethod { .. }
+        );
         if !code.iter().any(member) {
             return out;
         }
@@ -84,16 +87,16 @@ impl<'p> Vm<'p> {
                 Instr::UpvalGet { dst, idx } => (dst, captured(self, idx)),
                 Instr::Move { dst, src } => (dst, regs.get(src as usize).copied().flatten()),
                 Instr::GetProp { dst, obj, name } => {
-                    let site = self.static_member(regs.get(obj as usize).copied().flatten(), proto, name);
+                    let site = self.static_member(func_id, regs.get(obj as usize).copied().flatten(), proto, name);
                     let v = site.as_ref().and_then(|(_, v)| class_of(self, *v));
                     if let Some((site, _)) = site {
                         out.insert(ip, site);
                     }
                     (dst, v)
                 }
-                Instr::SetProp { obj, name, .. } => {
+                Instr::SetProp { obj, name, .. } | Instr::SetPrivate { obj, name, .. } => {
                     let class = regs.get(obj as usize).copied().flatten();
-                    if let Some((site, v)) = self.static_member(class, proto, name) {
+                    if let Some((site, v)) = self.static_member(func_id, class, proto, name) {
                         let at = (site.class, site.slot);
                         if self.static_slot_writable(&site)
                             && !self.class_slot_called(v)
@@ -107,7 +110,7 @@ impl<'p> Vm<'p> {
                 }
                 Instr::CallMethod { dst, obj, name, .. } => {
                     let class = regs.get(obj as usize).copied().flatten();
-                    if let Some((site, v)) = self.static_member(class, proto, name) {
+                    if let Some((site, v)) = self.static_member(func_id, class, proto, name) {
                         let (holder, _) = site.hops.last().copied().unwrap_or((site.class, 0));
                         let fid = match v.is_heap().then(|| self.heap.get(v.heap_index())) {
                             Some(HeapObj::Func(f) | HeapObj::Closure { func: f, .. }) => *f,
@@ -142,11 +145,22 @@ impl<'p> Vm<'p> {
 
     /// The data member `name` names on `class`, its own or one it inherits
     /// from the classes it extends, and its value.
-    fn static_member(&self, class: Option<u32>, proto: &crate::bytecode::FuncProto, name: u32) -> Option<(StaticSite, Value)> {
+    fn static_member(
+        &self,
+        func_id: u32,
+        class: Option<u32>,
+        proto: &crate::bytecode::FuncProto,
+        name: u32,
+    ) -> Option<(StaticSite, Value)> {
         let class = class?;
         let key = proto.string_constants.get(name as usize)?;
         if crate::vm::is_private_key(key) {
-            return None;
+            // Its own, or nothing: a private name is not inherited.
+            let slot = self.priv_static_slot(func_id, class, key).filter(|_| self.callable_member_lane_ok(key))?;
+            let HeapObj::Class(c) = self.heap.get(class) else { return None };
+            let (v, vals) = (c.statics.val_at(slot as usize), c.statics.vals_ptr_raw() as u64);
+            let ver = self.heap.version_of(class);
+            return Some((StaticSite { class, ver, hops: Box::default(), vals, slot }, v));
         }
         let (bits, vals, slot, n, hops) = self.callable_or_class_ic_read(class, key)?;
         let hops = hops[..n].to_vec().into_boxed_slice();

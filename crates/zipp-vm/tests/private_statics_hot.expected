@@ -1,0 +1,21 @@
+serial [4501500,3000]
+derived [13801500,[3100,3000,3000]]
+methods [true,true,118,"function","#m",true] TypeError
+receivers ["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError",[true,true,true],[false,false,false],[false,false,false],true]
+late sub ["number","TypeError","TypeError"]
+writes [2,4,5,4,16,16,16,3,4,5,"s","st",{"z":1},null,[7],1.5,"n10","",""]
+callback 7000000 TypeError
+reflect [["a"],["length","name","prototype","g","a"],0,5,["length","name","prototype","g","a"],["a"],"{\"a\":1}",false]
+forin ["a"]
+frozen 62 true TypeError 1
+sealed first TypeError
+too early TypeError ["TypeError",5,6,9]
+changing 6000
+twice [500,"w500"] 1000 1000 TypeError TypeError w1000 w1000 1001 1001 1001 wq
+thirty [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30] 465
+mid-loop 7500 5000
+nested [3000,3000]
+kinds [true,3,2] true true
+tagged classes [3,"m",4,"m",7,"TypeError",["x"],["length","name","prototype","t","m","t2"]]
+objects 12797920
+loop [4999950000,955773408] [4999950045,955773409]

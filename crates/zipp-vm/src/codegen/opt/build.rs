@@ -3306,7 +3306,11 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             }
             (u, Some(dst))
         }
-        Instr::SetProp { obj, val, .. } if a.statics.is_some_and(|m| m.contains_key(&ip)) => (vec![obj, val], None),
+        Instr::SetProp { obj, val, .. } | Instr::SetPrivate { obj, val, .. }
+            if a.statics.is_some_and(|m| m.contains_key(&ip)) =>
+        {
+            (vec![obj, val], None)
+        }
         Instr::Move { dst, src } => (vec![src], Some(dst)),
         Instr::Add { dst, a, b }
         | Instr::Sub { dst, a, b }
@@ -3329,6 +3333,7 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
                 && !a.poly.contains_key(&ip)
                 && !fused
                 && is_private(p, name)
+                && !a.statics.is_some_and(|m| m.contains_key(&ip))
                 && !(is_priv_hash(p, name) && (top || priv_shaped(a.priv_lanes, ip)))
             {
                 return None;
@@ -3997,7 +4002,7 @@ fn ctor_body_ops(
         has_str_from_char,
         plain_closures: Some(&callee.plain_closures),
         news: Some(callee),
-        statics: None,
+        statics: Some(&callee.statics),
         priv_lanes: Some(&callee.priv_lanes),
     };
     let throws = throw_runs(&c.code);
@@ -4060,7 +4065,7 @@ fn ctor_body_ops(
             Instr::StoreGlobal { src, .. } | Instr::StoreGlobalStrict { src, .. } | Instr::StoreGlobalResolved { src, .. } => {
                 (kind.top && regs(&[src])).then_some(0)
             }
-            Instr::SetProp { obj, val, .. } if callee.statics.contains_key(&ip) => {
+            Instr::SetProp { obj, val, .. } | Instr::SetPrivate { obj, val, .. } if callee.statics.contains_key(&ip) => {
                 (kind.top && regs(&[obj, val])).then_some(0)
             }
             Instr::UpvalSet { .. } | Instr::Return { .. } => None,
@@ -8188,15 +8193,8 @@ fn translate_virt(
     match *ins {
         Instr::SetProp { obj, name, val, .. } | Instr::DefineField { obj, name, val } => {
             let Some(k) = virt(b, defs[obj as usize]) else {
-                let Some(site) = f.static_site(ip).filter(|_| b.virts[0].top && matches!(ins, Instr::SetProp { .. })) else {
-                    return Some(None);
-                };
-                let s = fs.id(b, defs);
-                let o = b.tagged(defs[obj as usize]);
-                let v = b.tagged(defs[val as usize]);
-                b.static_vals(o, site, s);
-                b.write_later(Dest::of(site), v);
-                return next;
+                let site = f.static_site(ip).filter(|_| matches!(ins, Instr::SetProp { .. }));
+                return Some(b.static_store_later(site, obj, val, defs, fs));
             };
             let Some(key) = virt_key(b, k, f, name) else {
                 return Some(None);
@@ -8241,7 +8239,7 @@ fn translate_virt(
         // Only a field that is there can be assigned.
         Instr::SetPrivate { obj, name, val } => {
             let Some(k) = virt(b, defs[obj as usize]) else {
-                return Some(None);
+                return Some(b.static_store_later(f.static_site(ip), obj, val, defs, fs));
             };
             let Some(key) = virt_key(b, k, f, name) else {
                 return Some(None);
@@ -8414,7 +8412,7 @@ fn translate(
             let s = fs.id(b, defs);
             b.push_out(Op::StoreGlobal(idx, x), Rep::Void, Some(s));
         }
-        Instr::SetProp { obj, name, val, .. } if is_priv_hash(f.p, name) => {
+        Instr::SetProp { obj, name, val, .. } if is_priv_hash(f.p, name) && f.static_site(ip).is_none() => {
             let o = b.tagged(defs[obj as usize]);
             let x = b.tagged(defs[val as usize]);
             let s = fs.id_priv(b, defs, f);
@@ -8438,7 +8436,7 @@ fn translate(
                 Some(s),
             );
         }
-        Instr::SetPrivate { obj, name, val } => {
+        Instr::SetPrivate { obj, name, val } if f.static_site(ip).is_none() => {
             let o = b.tagged(defs[obj as usize]);
             let x = b.tagged(defs[val as usize]);
             let s = fs.id_priv(b, defs, f);
@@ -8462,7 +8460,7 @@ fn translate(
                 Some(s),
             );
         }
-        Instr::SetProp { obj, val, .. } if f.static_site(ip).is_some() => {
+        Instr::SetProp { obj, val, .. } | Instr::SetPrivate { obj, val, .. } if f.static_site(ip).is_some() => {
             let site = f.static_site(ip)?;
             let s = fs.id(b, defs);
             let o = b.tagged(defs[obj as usize]);
@@ -9266,7 +9264,7 @@ fn translate(
                 b.emit(Op::Bit(op, x, y), Rep::I32)
             };
         }
-        Instr::GetProp { dst, obj, name } if is_priv_hash(f.p, name) => {
+        Instr::GetProp { dst, obj, name } if is_priv_hash(f.p, name) && f.static_site(ip).is_none() => {
             let o = b.tagged(defs[obj as usize]);
             let s = fs.id_priv(b, defs, f);
             if let Some(l) = f.priv_site(ip) {
@@ -11887,6 +11885,25 @@ impl Builder<'_> {
             let c = self.konst(Op::ConstTagged(Value::heap(class).bits()), Rep::Tagged);
             self.guard_const_obj(c, class, ver, fs);
         }
+    }
+
+    /// A store to a static member while an instance is under construction
+    /// (`Builder::virts`), which waits for it. `None`: not one that can.
+    fn static_store_later(
+        &mut self,
+        site: Option<&super::super::StaticSite>,
+        obj: u16,
+        val: u16,
+        defs: &[V],
+        fs: &mut FsCtx,
+    ) -> Option<Flow> {
+        let site = site.filter(|_| self.virts[0].top)?;
+        let s = fs.id(self, defs);
+        let o = self.tagged(defs[obj as usize]);
+        let v = self.tagged(defs[val as usize]);
+        self.static_vals(o, site, s);
+        self.write_later(Dest::of(site), v);
+        Some(Flow::Next)
     }
 
     /// Where the values of `site`'s holder are, `obj` being the class it names.

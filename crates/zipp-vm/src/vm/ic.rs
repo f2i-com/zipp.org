@@ -3500,12 +3500,6 @@ impl<'p> Vm<'p> {
             return;
         }
         if self.ic_private_shape_fill(func_id, ip, brand, id, recv) {
-            if !self.priv_chains.contains_key(&func_id) {
-                if let Some(chain) = self.private_brands_of(ctx) {
-                    let chain = chain.clone().into_boxed_slice();
-                    self.priv_chains.insert(func_id, chain);
-                }
-            }
             return;
         }
         let Some(head) = self.private_memo_key(ctx) else {

@@ -1014,6 +1014,7 @@ impl<'p> Vm<'p> {
                 // (`class_value_for`).
                 let slot = &mut self.class_values[class_id as usize];
                 let again = slot.latest.is_some();
+                let first = slot.latest.filter(|_| !slot.repeated);
                 slot.repeated |= again;
                 slot.latest = Some(v);
                 // A second evaluation mints a second brand for the same
@@ -1023,6 +1024,10 @@ impl<'p> Vm<'p> {
                 // shared compiled methods (`codegen::PrivLane::flag`).
                 if again {
                     self.ic_private_stand_down(class_id);
+                }
+                // Its private static members too (`Vm::priv_static_slot`).
+                if let Some(first) = first.filter(|_| has_private_names) {
+                    self.heap.version_step(first.heap_index());
                 }
                 #[cfg(jit_native)]
                 if again {
