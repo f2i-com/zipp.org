@@ -19655,15 +19655,30 @@ pub(crate) fn perf_map_ops() -> bool {
 /// directory.
 pub(crate) fn write_op_offsets(func_id: u32, start: u64, code: &[Instr], offsets: &[(usize, usize)]) {
     use std::io::Write;
-    let path = match crate::env_var_os("ZIPP_PROF_PC_CODE") {
-        Some(dir) => std::path::PathBuf::from(dir).join("ops.txt"),
-        None => std::path::PathBuf::from(format!("/tmp/zipp-ops-{}.txt", std::process::id())),
-    };
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Some(mut f) = op_offsets_file() {
         for &(ip, off) in offsets {
             let op = format!("{:?}", code[ip]);
             let name = op.split([' ', '{', '(']).next().unwrap_or("");
             let _ = writeln!(f, "{func_id} {start:x} {ip} {off:x} {name}");
         }
     }
+}
+
+/// As `write_op_offsets`, a Tier O body's ops, already named. They are not
+/// bytecodes: the `ip` column holds their order.
+pub(crate) fn write_op_names(func_id: u32, start: u64, ops: &[(usize, String)]) {
+    use std::io::Write;
+    if let Some(mut f) = op_offsets_file() {
+        for (k, (off, name)) in ops.iter().enumerate() {
+            let _ = writeln!(f, "{func_id} {start:x} {k} {off:x} {name}");
+        }
+    }
+}
+
+fn op_offsets_file() -> Option<std::io::BufWriter<std::fs::File>> {
+    let path = match crate::env_var_os("ZIPP_PROF_PC_CODE") {
+        Some(dir) => std::path::PathBuf::from(dir).join("ops.txt"),
+        None => std::path::PathBuf::from(format!("/tmp/zipp-ops-{}.txt", std::process::id())),
+    };
+    std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(std::io::BufWriter::new)
 }

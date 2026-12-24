@@ -4083,6 +4083,7 @@ impl Em<'_> {
     fn inst(&mut self, v: V, guarded_obj: Option<V>) {
         let f = self.f;
         let i = &f.insts[v as usize];
+        mark_op(self.ops.offset(), || op_name(&i.op));
         let fs = i.fs;
         if let Some(s) = fs {
             self.stress_check(s);
@@ -15547,6 +15548,7 @@ impl Em<'_> {
 
     fn emit_cold_task(&mut self, task: ColdTask) {
         let f = self.f;
+        mark_op(self.ops.offset(), || "cold".to_string());
         match task {
             ColdTask::StoreBarrierNoVol { lbl, done, obj } => {
                 dynasm!(self.ops ; => lbl);
@@ -21921,6 +21923,7 @@ impl Em<'_> {
                 continue;
             }
             self.d3_in_switch_arm = false;
+            mark_op(self.ops.offset(), || "term".to_string());
             if bi == 0 && f.osr {
                 self.release_loop_entry();
             }
@@ -25136,6 +25139,8 @@ pub(crate) fn emit(
     shared: &super::super::proto_mem::SharedStubAddrs,
 ) -> Option<Assembled> {
     let mut ops = crate::codegen::new_x64_body_asm(f.states.len());
+    MARKS.with(|m| m.borrow_mut().clear());
+    mark_op(ops.offset(), || "prologue".to_string());
     let block_labels: Vec<DynamicLabel> = f.blocks.iter().map(|_| ops.new_dynamic_label()).collect();
     let stubs: Vec<DynamicLabel> = f.states.iter().map(|_| ops.new_dynamic_label()).collect();
     let stub_used = vec![false; f.states.len()];
@@ -25450,6 +25455,7 @@ pub(crate) fn emit(
             em.emit_cold_task(task);
         }
     }
+    mark_op(em.ops.offset(), || "exits".to_string());
     // ── deopt stubs (emitted only for frame states jumped to by a guard) ──
     em.deopt.pool = pool && em.stub_used.iter().filter(|&&used| used).nth(1).is_some();
     for k in 0..f.states.len() {
@@ -25551,6 +25557,7 @@ pub(crate) fn emit(
         dynasm!(em.ops ; mov rax, [rsp + 40]);
     }
     // ── epilogue ──
+    mark_op(em.ops.offset(), || "epilogue".to_string());
     dynasm!(em.ops ; => epilogue);
     if let Some(plan) = walk {
         let (join, bail) = em.window_resume?;
@@ -25602,6 +25609,7 @@ pub(crate) fn emit(
             dynasm!(ops ; nop);
         }
         let d3_off = ops.offset();
+        mark_op(d3_off, || "d3-prologue".to_string());
         // An `iter_result` body returns no result object: a call it makes to
         // its own function is to the ordinary body.
         let d3_self_entry_lbl = (d3_kind != D3Kind::CommitTailMut && !f.iter_result).then(|| {
@@ -26386,12 +26394,14 @@ pub(crate) fn emit(
             }
         }
         d3_em.emit_all_blocks(&d3_block_labels, &d3_uses, predicate);
+        mark_op(d3_em.ops.offset(), || "d3-returns".to_string());
         while !d3_em.deferred_cold.is_empty() {
             let d3_cold = std::mem::take(&mut d3_em.deferred_cold);
             for task in d3_cold {
                 d3_em.emit_cold_task(task);
             }
         }
+        mark_op(d3_em.ops.offset(), || "d3-exits".to_string());
         let d3_jtabs = std::mem::take(&mut d3_em.pending_jtabs);
         for (jtab, slot_labels) in d3_jtabs {
             dynasm!(d3_em.ops ; => jtab);
@@ -26739,6 +26749,7 @@ pub(crate) fn emit(
         code: crate::codegen::take_code(ops)?,
         link: near.then_some((stub_calls, end)),
         d3: d3_offset.map(|(off, mask, tail)| (off, mask, tail, d3_kind == D3Kind::CommitTailMut)),
+        marks: MARKS.with(|m| std::mem::take(&mut *m.borrow_mut())),
     })
 }
 
@@ -26753,6 +26764,29 @@ pub(crate) struct Assembled {
     /// The D3 entry's offset, argument mask, switch-tail flag, and whether
     /// it commits a mutation in its tail.
     d3: Option<(dynasmrt::AssemblyOffset, u8, bool, bool)>,
+    /// For a profile (`perf_map_ops`): what the code from each offset on does.
+    marks: Vec<(usize, String)>,
+}
+
+thread_local! {
+    /// `Assembled::marks` of the body this thread is making.
+    static MARKS: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Note that the code from `at` on is `what`'s, when a profile asks for it.
+fn mark_op(at: dynasmrt::AssemblyOffset, what: impl FnOnce() -> String) {
+    if super::super::proto_mem::perf_map_ops() {
+        MARKS.with(|m| m.borrow_mut().push((at.0, what())));
+    }
+}
+
+/// An op's name for a profile, a call's with its lane.
+fn op_name(op: &Op) -> String {
+    let word = |s: String| s.split([' ', '{', '(']).next().unwrap_or("").to_string();
+    match op {
+        Op::CallOut { lane, .. } => format!("CallOut:{}", word(format!("{lane:?}"))),
+        _ => word(format!("{op:?}")),
+    }
 }
 
 impl Assembled {
@@ -26771,6 +26805,9 @@ pub(crate) fn publish(a: Assembled) -> Option<(JitFn, u64, u8, bool)> {
         _ => bytes.len(),
     })?;
     let entry = buf.ptr(dynasmrt::AssemblyOffset(0));
+    if !a.marks.is_empty() {
+        super::super::proto_mem::write_op_names(a.func_id, entry as u64, &a.marks);
+    }
     let (d3_entry, d3_arg_mask, d3_switch_tail) = match a.d3 {
         Some((off, mask, tail, commits)) => (buf.ptr(off) as u64 | commits as u64, mask, tail),
         None => (0, 0b111, false),
