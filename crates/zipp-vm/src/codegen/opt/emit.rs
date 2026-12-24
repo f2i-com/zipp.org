@@ -649,6 +649,12 @@ enum ColdTask {
         d: u8,
         stub: DynamicLabel,
     },
+    /// ToInt32 of the double in xmm`x` that no i64 holds, into eax.
+    WideToI32 {
+        lbl: DynamicLabel,
+        done: DynamicLabel,
+        x: u8,
+    },
     TaggedToI32Prim {
         lbl: DynamicLabel,
         done: DynamicLabel,
@@ -4146,6 +4152,7 @@ impl Em<'_> {
                 let (d, st) = self.dst_gpr(v);
                 let dbl = self.ops.new_dynamic_label();
                 let done = self.ops.new_dynamic_label();
+                let (wide, narrow) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
                 let non_dbl = if super::opt_tagged_to_i32_prim_enabled() {
                     let lbl = self.ops.new_dynamic_label();
                     self.deferred_cold.push(ColdTask::TaggedToI32Prim {
@@ -4174,10 +4181,12 @@ impl Em<'_> {
                     ; cvttsd2si rax, xmm0
                     ; mov rcx, QWORD SIGN as i64
                     ; cmp rax, rcx
-                    ; je => stub
+                    ; je => wide
+                    ; => narrow
                     ; mov Rd(d), eax
                     ; => done
                 );
+                self.deferred_cold.push(ColdTask::WideToI32 { lbl: wide, done: narrow, x: 0 });
                 self.done_gpr(d, st);
             }
             Op::TaggedToI32Exact(a) => {
@@ -4251,16 +4260,18 @@ impl Em<'_> {
                 self.done_gpr(d, st);
             }
             Op::F64ToI32(a) => {
-                let stub = self.use_stub(fs);
                 let xa = self.xmm(a, X1);
                 let (d, st) = self.dst_gpr(v);
+                let (wide, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
                 dynasm!(self.ops
                     ; cvttsd2si rax, Rx(xa)
                     ; mov rcx, QWORD SIGN as i64
                     ; cmp rax, rcx
-                    ; je => stub
+                    ; je => wide
+                    ; => done
                     ; mov Rd(d), eax
                 );
+                self.deferred_cold.push(ColdTask::WideToI32 { lbl: wide, done, x: xa });
                 self.done_gpr(d, st);
             }
             Op::Box(a) => {
@@ -18256,6 +18267,11 @@ impl Em<'_> {
                     ; mov Rq(d), rax
                     ; jmp => done
                 );
+            }
+            ColdTask::WideToI32 { lbl, done, x } => {
+                dynasm!(self.ops ; => lbl ; movq rax, Rx(x));
+                super::super::emit_misc::emit_wide_to_int32(&mut self.ops);
+                dynasm!(self.ops ; jmp => done);
             }
             ColdTask::TaggedToI32Prim {
                 lbl,

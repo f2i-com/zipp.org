@@ -7534,7 +7534,7 @@ pub(crate) fn compile_proto_mem(
                     None => dynasm!(ops ; jmp => done_ai),
                 }
                 dynasm!(ops ; => f64_path);
-                load_num_xmm(&mut ops, a, 0, bail);
+                load_tonum_xmm(&mut ops, a, 0, bail);
                 emit_add_int_f64(&mut ops, imm, upd);
                 store_xmm(&mut ops, dst);
                 dynasm!(ops ; => done_ai);
@@ -7544,7 +7544,7 @@ pub(crate) fn compile_proto_mem(
                 // JS unary minus flips the IEEE-754 sign bit. Subtracting from
                 // +0 would incorrectly turn `-(+0)` into +0, so share the exact
                 // region-memory sequence and bail before effects on non-number.
-                load_num_xmm(&mut ops, a, 1, bail);
+                load_tonum_xmm(&mut ops, a, 1, bail);
                 dynasm!(ops
                     ; mov rax, QWORD (1u64 << 63) as i64
                     ; movq xmm0, rax
@@ -12631,6 +12631,8 @@ pub(crate) fn emit_loose_eq_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmr
     let equal = ops.new_dynamic_label();
     let not_equal = ops.new_dynamic_label();
     let slow_call = ops.new_dynamic_label();
+    let (a_int, a_num) = (ops.new_dynamic_label(), ops.new_dynamic_label());
+    let (b_int, b_num) = (ops.new_dynamic_label(), ops.new_dynamic_label());
     dynasm!(ops
         ; => stub
         ; mov rcx, rdx
@@ -12655,7 +12657,37 @@ pub(crate) fn emit_loose_eq_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmr
         ; je => b_nullish
         ; cmp r8, r10
         ; je => b_nullish
-        ; jmp => slow_call
+        // Numbers and booleans compare as Numbers.
+        ; mov rax, rdx
+        ; shr rax, 48
+        ; sub eax, INT_TAG_HI as i32
+        ; cmp eax, 1
+        ; jbe => a_int
+        ; cmp eax, 4
+        ; jbe => slow_call
+        ; movq xmm0, rdx
+        ; jmp => a_num
+        ; => a_int
+        ; xorps xmm0, xmm0
+        ; cvtsi2sd xmm0, edx
+        ; => a_num
+        ; mov rax, r8
+        ; shr rax, 48
+        ; sub eax, INT_TAG_HI as i32
+        ; cmp eax, 1
+        ; jbe => b_int
+        ; cmp eax, 4
+        ; jbe => slow_call
+        ; movq xmm1, r8
+        ; jmp => b_num
+        ; => b_int
+        ; xorps xmm1, xmm1
+        ; cvtsi2sd xmm1, r8d
+        ; => b_num
+        ; ucomisd xmm0, xmm1
+        ; jp => not_equal
+        ; je => equal
+        ; jmp => not_equal
         ; => a_nullish
         ; mov rax, r8
         ; jmp => check_other

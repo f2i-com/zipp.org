@@ -1800,6 +1800,7 @@ fn dce_pure(f: &mut Func) {
                         | Op::BitNotI(_)
                         | Op::NegF(_)
                         | Op::I32ToF64(_)
+                        | Op::F64ToI32(_)
                         | Op::AddF(..)
                         | Op::SubF(..)
                         | Op::MulF(..)
@@ -2118,6 +2119,7 @@ fn is_pure_licm_op(op: &Op, loop_stores_slot: bool) -> bool {
         | Op::IsIdentityVal(_)
         | Op::IsFid { .. }
         | Op::I32ToF64(_)
+        | Op::F64ToI32(_)
         | Op::Box(_)
         | Op::NotB(_)
         | Op::BitNotI(_)
@@ -2242,8 +2244,7 @@ fn is_guard_licm_op(
         Op::GuardFid { .. }
         | Op::TaggedToF64(_)
         | Op::TaggedToI32(_)
-        | Op::TaggedToI32Exact(_)
-        | Op::F64ToI32(_) => true,
+        | Op::TaggedToI32Exact(_) => true,
         _ => false,
     }
 }
@@ -10249,7 +10250,7 @@ fn fold_unboxing(f: &mut Func) {
                     continue;
                 }
                 (Op::TaggedToF64(_), Rep::I32) => (Op::I32ToF64(x), false),
-                (Op::TaggedToI32(_), Rep::F64) => (Op::F64ToI32(x), true),
+                (Op::TaggedToI32(_), Rep::F64) => (Op::F64ToI32(x), false),
                 (Op::TaggedTruthy(_), Rep::F64) => (Op::F64Truthy(x), false),
                 (Op::TaggedTruthy(_), Rep::I32) => (Op::I32Truthy(x), false),
                 _ => continue,

@@ -1490,26 +1490,27 @@ pub(crate) enum DOp {
 /// Int-tagged payload directly, or a DOUBLE that is exactly integral in
 /// (-2^63, 2^63) — for which ToInt32 is simply the low 32 bits of the i64
 /// (modulo-2^32 wrap, signed), exactly what `(x + y) | 0` accumulators rely on
-/// when the f64 sum crosses i32 range. Anything else — fractional / NaN / Inf /
-/// |x| ≥ 2^63 (rare; ToInt32 still defined but not via i64) / bool / null /
-/// undefined / heap — jumps to `bail` so the interpreter applies complete
-/// ToInt32 semantics. Clobbers rax/r10/xmm0/xmm1.
+/// when the f64 sum crosses i32 range. NaN, the infinities and |x| ≥ 2^63 have
+/// their low bits shifted out of the mantissa; null and undefined are 0 and a
+/// boolean 0 or 1 (`(o.n | 0) + 1` on a missing `n`: bailing left the loop to
+/// the interpreter for good). A heap value or a BigInt jumps to `bail`.
+/// Clobbers rax/rcx/r10/xmm0/xmm1.
 pub(crate) fn load_toint32(
     ops: &mut crate::codegen::X64Asm,
     reg: u16,
     bail: dynasmrt::DynamicLabel,
 ) {
-    let int_path = ops.new_dynamic_label();
+    let other = ops.new_dynamic_label();
     let done = ops.new_dynamic_label();
     dynasm!(ops
         ; mov rax, [rbx + dreg(reg)]
         ; mov r10, rax
         ; shr r10, 48
         ; cmp r10d, INT_TAG_HI as i32
-        ; je => int_path
+        ; je => done                             // eax: the i32 payload
         ; sub r10d, (INT_TAG_HI + 1) as i32      // 0x7FFA (bool tag)
         ; cmp r10d, 3                            // high16 ∈ [0x7FFA,0x7FFD] ⇒ not a number
-        ; jbe => bail
+        ; jbe => other
         // A double. ToInt32 TRUNCATES toward zero, so a fractional value is
         // perfectly representable — this used to demand an exactly-integral
         // double and bail otherwise, which sent the single most common
@@ -1522,20 +1523,53 @@ pub(crate) fn load_toint32(
         // (3.7 -> 3) and for large ones alike (5e9 -> 705032704, 2^31 ->
         // -2147483648, 2^32 -> 0).
         //
-        // The one case that must bail is `cvttsd2si` OVERFLOWING, which it
-        // signals with the 0x8000_0000_0000_0000 indefinite: NaN, ±Inf, and
-        // |x| >= 2^63. Their low 32 bits would be 0, which is right for NaN/±Inf
-        // by luck but wrong for e.g. 1e21 (-559939584), so all three go to the
-        // interpreter. A true -2^63 is folded in with them; harmless, it is the
-        // same value the sentinel denotes.
+        // The one case left is `cvttsd2si` OVERFLOWING, which it signals with
+        // the 0x8000_0000_0000_0000 indefinite: NaN, ±Inf, and |x| >= 2^63.
+        // Their low 32 bits would be 0, which is right for NaN/±Inf by luck but
+        // wrong for e.g. 1e21 (-559939584). A true -2^63 is folded in with them.
         ; movq xmm0, rax
         ; cvttsd2si rax, xmm0                    // i64 trunc toward zero
         ; mov r10, QWORD i64::MIN
         ; cmp rax, r10
-        ; je => bail                             // NaN / ±Inf / |x| >= 2^63
+        ; jne => done
+        ; movq rax, xmm0
+    );
+    emit_wide_to_int32(ops);
+    dynasm!(ops
         ; jmp => done
-        ; => int_path
-        // eax already holds the i32 payload (low 32 of the boxed Value).
+        ; => other
+        ; je => bail                             // a heap value
+        ; test r10d, r10d
+        ; jz => done                             // a boolean: its payload
+        ; shl rax, 16
+        ; test rax, rax
+        ; jnz => bail                            // a BigInt, or no JS value
+        ; => done                                // null, undefined: 0
+    );
+}
+
+/// ToInt32 of the double in rax that no i64 holds, into eax: with an exponent
+/// this large the value is its mantissa shifted left, by 11 bits or more, and
+/// from 32 on nothing of it is left (as of NaN and the infinities). Clobbers
+/// rcx and r10.
+pub(crate) fn emit_wide_to_int32(ops: &mut crate::codegen::X64Asm) {
+    let zero = ops.new_dynamic_label();
+    let done = ops.new_dynamic_label();
+    dynasm!(ops
+        ; mov r10, rax
+        ; mov rcx, rax
+        ; shr rcx, 52
+        ; and ecx, 0x7FF
+        ; sub ecx, 1075
+        ; cmp ecx, 31
+        ; ja => zero
+        ; shl eax, cl
+        ; test r10, r10
+        ; jns => done
+        ; neg eax
+        ; jmp => done
+        ; => zero
+        ; xor eax, eax
         ; => done
     );
 }
@@ -1560,6 +1594,48 @@ pub(crate) fn load_num_xmm(
         ; cmp r10d, 3                            // high16 ∈ [0x7FFA, 0x7FFD] ⇒ not a number
         ; jbe => bail
         ; movq Rx(which), rax                    // double: raw f64 bits
+        ; jmp => done
+        ; => int_path
+        ; xorps Rx(which), Rx(which)             // break cvtsi2sd's false dep
+        ; cvtsi2sd Rx(which), eax                 // int: low-32 i32 payload
+        ; => done
+    );
+}
+
+/// `load_num_xmm` for an operand of arithmetic, which ToNumber converts: null
+/// is 0, undefined NaN, a boolean 0 or 1. A heap value or a BigInt jumps to
+/// `bail`. Not for a comparison for equality, which converts nothing.
+pub(crate) fn load_tonum_xmm(
+    ops: &mut crate::codegen::X64Asm,
+    reg: u16,
+    which: u8,
+    bail: dynasmrt::DynamicLabel,
+) {
+    let int_path = ops.new_dynamic_label();
+    let other = ops.new_dynamic_label();
+    let done = ops.new_dynamic_label();
+    dynasm!(ops
+        ; mov rax, [rbx + dreg(reg)]
+        ; mov r10, rax
+        ; shr r10, 48
+        ; cmp r10d, INT_TAG_HI as i32
+        ; je => int_path
+        ; sub r10d, (INT_TAG_HI + 1) as i32      // 0x7FFA (bool tag)
+        ; cmp r10d, 3                            // high16 ∈ [0x7FFA, 0x7FFD] ⇒ not a number
+        ; jbe => other
+        ; movq Rx(which), rax                    // double: raw f64 bits
+        ; jmp => done
+        ; => other
+        ; je => bail                             // a heap value
+        ; test r10d, r10d
+        ; jz => int_path                         // a boolean: its payload
+        ; shl rax, 16
+        ; test rax, rax
+        ; jnz => bail                            // a BigInt, or no JS value
+        ; cmp r10d, 1
+        ; je => int_path                         // null: eax is 0
+        ; mov rax, QWORD f64::NAN.to_bits() as i64
+        ; movq Rx(which), rax
         ; jmp => done
         ; => int_path
         ; xorps Rx(which), Rx(which)             // break cvtsi2sd's false dep
@@ -1684,8 +1760,8 @@ pub(crate) fn emit_mod(
         }
         dynasm!(ops ; => dbl_mod);
     }
-    load_num_xmm(ops, a, 0, bail);
-    load_num_xmm(ops, b, 1, bail);
+    load_tonum_xmm(ops, a, 0, bail);
+    load_tonum_xmm(ops, b, 1, bail);
     dynasm!(ops
         ; cvttsd2si rax, xmm0
         ; cvttsd2si rcx, xmm1
@@ -1918,7 +1994,7 @@ pub(crate) fn emit_math_op(
         && emit_math_clz32(ops, arg_base, dst, bail, math_unary)
     {
     } else if argc == 1 {
-        load_num_xmm(ops, arg_base, 0, bail);
+        load_tonum_xmm(ops, arg_base, 0, bail);
         if !emit_math_unary_inline(ops, op) {
             dynasm!(ops
                 ; movq rdx, xmm0                  // arg f64 bits (arg1)
@@ -1943,8 +2019,8 @@ pub(crate) fn emit_math_op(
         box_eax(ops, dst);
     } else {
         // EXACTLY two args (the admission check gated the op set).
-        load_num_xmm(ops, arg_base, 0, bail);
-        load_num_xmm(ops, arg_base + 1, 1, bail);
+        load_tonum_xmm(ops, arg_base, 0, bail);
+        load_tonum_xmm(ops, arg_base + 1, 1, bail);
         dynasm!(ops
             ; movq rdx, xmm0                  // arg0 f64 bits (arg1)
             ; movq r8, xmm1                   // arg1 f64 bits (arg2)
@@ -2152,6 +2228,7 @@ pub(crate) fn dbinop(
     fb: ArithFb,
 ) {
     let f64_path = ops.new_dynamic_label();
+    let reload = ops.new_dynamic_label();
     let done = ops.new_dynamic_label();
     // Mul takes it too unless `ZIPP_NO_INT_MUL=1`: an f64 product of two
     // Ints left `2 * i + 1` a double, so every element key, compare and add
@@ -2232,24 +2309,24 @@ pub(crate) fn dbinop(
         dynasm!(ops ; jmp => done);
         if split {
             dynasm!(ops
-                // `a` an Int, `b` not: `b` must be a double (high16 in
-                // [0x7FFA, 0x7FFD] is a non-number tag, `load_num_xmm`'s rule).
+                // `a` an Int, `b` not: a double unless its high16 is in
+                // [0x7FFA, 0x7FFD], which `load_tonum_xmm` converts.
                 ; => b_not_int
                 ; sub r10d, (INT_TAG_HI + 1) as i32
                 ; cmp r10d, 3
-                ; jbe => bail
+                ; jbe => reload
                 ; xorps xmm0, xmm0
                 ; cvtsi2sd xmm0, eax
                 ; movq xmm1, rcx
                 ; jmp => f64_op
-                // `a` not an Int: it must be a double; `b` loads as either.
+                // `a` not an Int, `b` as either.
                 ; => a_not_int
                 ; sub r10d, (INT_TAG_HI + 1) as i32
                 ; cmp r10d, 3
-                ; jbe => bail
+                ; jbe => reload
                 ; movq xmm0, rax
             );
-            load_num_xmm(ops, b, 1, bail);
+            load_tonum_xmm(ops, b, 1, bail);
             dynasm!(ops ; jmp => f64_op);
         }
         if ovf != f64_path {
@@ -2262,10 +2339,9 @@ pub(crate) fn dbinop(
         // clobbered eax (wrapped overflow value) is irrelevant.
         dynasm!(ops ; => f64_path);
     }
-    let reload = ops.new_dynamic_label();
     dynasm!(ops ; => reload);
-    load_num_xmm(ops, a, 0, bail);
-    load_num_xmm(ops, b, 1, bail);
+    load_tonum_xmm(ops, a, 0, bail);
+    load_tonum_xmm(ops, b, 1, bail);
     if split {
         dynasm!(ops ; => f64_op);
     }

@@ -15332,11 +15332,19 @@ pub(crate) extern "efiapi" fn jit_bitwise_slow(
     use crate::bytecode::BitwiseOp as B;
     // SAFETY: the running Tier C body holds no borrow of the VM.
     let vm = unsafe { &mut *(vm as *mut Vm) };
-    let (a, b) = (Value::from_bits(a_bits), Value::from_bits(b_bits));
-    let numbers = a.is_number() && b.is_number();
-    if !numbers && !(vm.is_bigint_prim(a) && vm.is_bigint_prim(b)) {
-        return crate::codegen::SELF_CALL_DEOPT;
+    let (mut a, mut b) = (Value::from_bits(a_bits), Value::from_bits(b_bits));
+    if !(vm.is_bigint_prim(a) && vm.is_bigint_prim(b)) {
+        // Strings and the other primitives, whose conversion no one sees.
+        let vm_ptr = vm as *mut Vm as *mut core::ffi::c_void;
+        for v in [&mut a, &mut b] {
+            let n = super::object_literal_jit::jit_to_num_slow(vm_ptr, v.bits());
+            if n == crate::codegen::SELF_CALL_DEOPT {
+                return n;
+            }
+            *v = Value::from_bits(n);
+        }
     }
+    let numbers = a.is_number() && b.is_number();
     let op = match op {
         0 => B::And,
         1 => B::Or,

@@ -1180,7 +1180,7 @@ pub(crate) fn compile_region_mem(
                 }
                 box_eax(&mut ops, dst);
                 dynasm!(ops ; jmp => done_ai ; => f64_path);
-                load_num_xmm(&mut ops, a, 0, bail);
+                load_tonum_xmm(&mut ops, a, 0, bail);
                 emit_add_int_f64(&mut ops, imm, upd);
                 store_xmm(&mut ops, dst);
                 dynasm!(ops ; => done_ai);
@@ -1191,7 +1191,7 @@ pub(crate) fn compile_region_mem(
                 // round-to-nearest `0.0 - 0.0` is `+0.0`, so `-(+0)` produced `+0`
                 // and `1 / -0` gave `Infinity`. JS negation is defined on the sign
                 // bit, and the literal `-0` lowers to `LoadInt 0; Neg`.
-                load_num_xmm(&mut ops, a, 1, bail);
+                load_tonum_xmm(&mut ops, a, 1, bail);
                 dynasm!(ops
                     ; mov rax, QWORD (1u64 << 63) as i64
                     ; movq xmm0, rax

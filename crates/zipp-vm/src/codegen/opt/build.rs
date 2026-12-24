@@ -7199,6 +7199,8 @@ fn build_with(
                     .flatten();
                 let over = if addt.contains(&ip) || (big.contains(&ip) && big_operands(&code[ip]).is_some()) {
                     Some(Rep::Tagged)
+                } else if matches!(code[ip], Instr::Pow { .. }) && !generic(ip) {
+                    Some(Rep::F64)
                 } else if let Some(kind) = element {
                     Some(ta_rep(kind))
                 } else if ushr_i.contains(&ip) {
@@ -7744,7 +7746,7 @@ fn build_with(
         if leaves[bb] {
             let ip = starts[bb] as u32;
             let live = live_before[starts[bb]].as_ref().expect("every reachable position has liveness");
-            let mut fs = FsCtx { ip, live: Some(live), readonly_param: &readonly_param, id: None };
+            let mut fs = FsCtx { ip, live: Some(live), readonly_param: &readonly_param, id: None, to_number: false };
             let s = fs.id(&mut b, &defs);
             b.push_out(Op::BailOnly { ip }, Rep::Void, Some(s));
             term = Some(TopTerm::Exit);
@@ -7756,6 +7758,7 @@ fn build_with(
                 live: Some(live),
                 readonly_param: &readonly_param,
                 id: None,
+                to_number: to_number_operands(&code[ip]) && is_generic(inputs.generic, ip as u32),
             };
             if let Some(&plan) = active_switches.get(&ip) {
                 let s = fs.id(&mut b, &defs);
@@ -10710,6 +10713,15 @@ fn translate(
                         Some(s),
                     )
                 }
+            } else if [va, vc].iter().all(|&v| matches!(b.rep(v), Rep::I32 | Rep::F64)) {
+                let cmp = if is_ne { Cmp::Ne } else { Cmp::Eq };
+                if b.rep(va) == Rep::I32 && b.rep(vc) == Rep::I32 {
+                    b.emit(Op::CmpI(cmp, va, vc), Rep::Bool)
+                } else {
+                    let x = b.f64(va, fs, defs);
+                    let y = b.f64(vc, fs, defs);
+                    b.emit(Op::CmpF(cmp, x, y), Rep::Bool)
+                }
             } else {
                 let x = b.tagged(va);
                 let y = b.tagged(vc);
@@ -11784,7 +11796,10 @@ fn translate(
                 Some(s),
             );
         }
-        Instr::Pow { dst, a, b: c } if pow_of_numbers(b.rep(defs[a as usize]), b.rep(defs[c as usize])) => {
+        Instr::Pow { dst, a, b: c }
+            if f.is_top && !f.generic(ip)
+                || pow_of_numbers(b.rep(defs[a as usize]), b.rep(defs[c as usize])) =>
+        {
             let x = b.f64(defs[a as usize], fs, defs);
             let y = b.f64(defs[c as usize], fs, defs);
             defs[dst as usize] = b.pow(x, y);
@@ -11822,6 +11837,24 @@ fn translate(
     Some(Flow::Next)
 }
 
+/// Whether `i` is arithmetic that converts its operands with ToNumber. An
+/// `Add` may be a concatenation, and a comparison one of strings.
+fn to_number_operands(i: &Instr) -> bool {
+    matches!(
+        i,
+        Instr::Sub { .. }
+            | Instr::Mul { .. }
+            | Instr::Div { .. }
+            | Instr::Mod { .. }
+            | Instr::Pow { .. }
+            | Instr::AddInt { .. }
+            | Instr::Neg { .. }
+            | Instr::Bitwise { .. }
+            | Instr::BitNot { .. }
+            | Instr::MathOp { .. }
+    )
+}
+
 /// The frame state of the op being built, made on its first guard (or one
 /// given: an inlined body's guards all take its call's).
 struct FsCtx<'a> {
@@ -11829,6 +11862,10 @@ struct FsCtx<'a> {
     live: Option<&'a Bits>,
     readonly_param: &'a [bool],
     id: Option<u32>,
+    /// The op at `ip` is arithmetic whose operands ToNumber converts, and a
+    /// body built for Numbers has left here: `Builder::f64` and `i32` convert
+    /// any primitive.
+    to_number: bool,
 }
 
 impl FsCtx<'_> {
@@ -13381,6 +13418,7 @@ impl Builder<'_> {
             live: None,
             readonly_param: &[],
             id: Some(call_fs),
+            to_number: false,
         };
         for &ip in path {
             match translate(self, &callee, ip, &c.code[ip], &mut defs, &mut fs, None, None)? {
@@ -13564,6 +13602,7 @@ impl Builder<'_> {
             live: None,
             readonly_param: &[],
             id: Some(call_fs),
+            to_number: false,
         };
         let lexical_this_val = if c.lexical_this && callee_reads_this(callee_info, math.as_ref()) {
             let cv = callee_v?;
@@ -14042,6 +14081,16 @@ impl Builder<'_> {
         }
     }
 
+    /// The Number that boxed operand `v` of arithmetic converts to: any
+    /// primitive's, where a guard for Numbers has failed (`FsCtx::to_number`).
+    fn number(&mut self, v: V, fs: &mut FsCtx, defs: &[V]) -> V {
+        if !fs.to_number {
+            return v;
+        }
+        let s = fs.id(self, defs);
+        self.push_out(Op::ToNum { src: v, ip: fs.ip, number: false }, Rep::Tagged, Some(s))
+    }
+
     /// `v` as an f64; a boxed value is unboxed behind a guard.
     fn f64(&mut self, v: V, fs: &mut FsCtx, defs: &[V]) -> V {
         if let Op::ConstI32(c) = self.insts[v as usize].op {
@@ -14055,15 +14104,12 @@ impl Builder<'_> {
                 }
                 let c = match r {
                     Rep::I32 => self.emit(Op::I32ToF64(v), Rep::F64),
-                    Rep::Tagged => {
-                        let s = fs.id(self, defs);
-                        self.push_out(Op::TaggedToF64(v), Rep::F64, Some(s))
-                    }
                     // `true + 1` is a Number, but rare: the frame takes it.
                     _ => {
                         let t = self.tagged(v);
+                        let n = self.number(t, fs, defs);
                         let s = fs.id(self, defs);
-                        self.push_out(Op::TaggedToF64(t), Rep::F64, Some(s))
+                        self.push_out(Op::TaggedToF64(n), Rep::F64, Some(s))
                     }
                 };
                 self.memo.push((v, Rep::F64, c));
@@ -14121,12 +14167,12 @@ impl Builder<'_> {
         }
         let c = if self.rep(v) == Rep::Tagged && self.memo_get(v, Rep::F64).is_none() {
             // A boxed Int needs no double on its way.
+            let n = self.number(v, fs, defs);
             let s = fs.id(self, defs);
-            self.push_out(Op::TaggedToI32(v), Rep::I32, Some(s))
+            self.push_out(Op::TaggedToI32(n), Rep::I32, Some(s))
         } else {
             let x = self.f64(v, fs, defs);
-            let s = fs.id(self, defs);
-            self.push_out(Op::F64ToI32(x), Rep::I32, Some(s))
+            self.emit(Op::F64ToI32(x), Rep::I32)
         };
         self.memo.push((v, Rep::I32, c));
         c
