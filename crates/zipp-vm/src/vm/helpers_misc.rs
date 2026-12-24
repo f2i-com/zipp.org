@@ -4335,7 +4335,14 @@ pub(crate) extern "efiapi" fn jit_call_with_this_cross(
                 && argc >= 1
             {
                 if let HeapObj::Native(nid) = *vm.heap.get(this.heap_index()) {
-                    let real_this = Value::from_bits(*caller_base_ptr.add(arg_base as usize));
+                    let args = caller_base_ptr.add(arg_base as usize);
+                    let real_this = Value::from_bits(*args);
+                    if argc <= 3 && vm.native_quick_ok() {
+                        let arg = |i: u32| if i < argc { Value::from_bits(*args.add(i as usize)) } else { Value::UNDEFINED };
+                        if let Some(v) = vm.native_direct(nid, real_this, arg(1), arg(2), argc as u16 - 1) {
+                            return v.bits();
+                        }
+                    }
                     if real_this.is_heap() {
                         let is_arr = match vm.heap.get(real_this.heap_index()) {
                             HeapObj::Array(_) => Some(true),
@@ -5945,7 +5952,9 @@ pub(crate) extern "efiapi" fn jit_set_index(
                                 {
                                     let mut hops = [(0u32, 0u32); ADD_WAY_HOPS];
                                     if let Some(n) = vm.class_add_chain(oidx, class, k, &mut hops) {
-                                        if is_symbol && m.shape() != crate::shape::DICT {
+                                        // (A string's entry holds while it
+                                        // is frozen: `keyed_memo_put`.)
+                                        if m.shape() != crate::shape::DICT {
                                             sym_proof = Some((m.shape(), class, n, hops));
                                         }
                                         new_key = copy_key(k, is_symbol);
@@ -6006,6 +6015,7 @@ pub(crate) extern "efiapi" fn jit_set_index(
                 };
                 #[cfg(not(feature = "safe-sandbox"))]
                 let sym_plan = if let Some((before, _, _, _)) = sym_proof {
+                    let _data = (!is_symbol).then(crate::shape::data_keys);
                     let after = crate::shape::add(
                         before,
                         k_ref,
@@ -18317,7 +18327,18 @@ fn sym_add_memo_put(
     };
 }
 
-/// Serve a Symbol-keyed class-instance append in `jit_set_index` or interpreter
+/// The internal property key of an entry's key, a symbol or a string (one that
+/// `jit_set_index` found needs no escape).
+fn sym_add_key_text(vm: &Vm, kidx: u32) -> Option<String> {
+    match vm.heap.get(kidx) {
+        HeapObj::Symbol { prop_key, .. } => Some(prop_key.to_string()),
+        HeapObj::Str(js) if js.is_wellformed() => Some(js.as_str_wf().to_string()),
+        _ => None,
+    }
+}
+
+/// Serve a class instance's append of a symbol or an unchanging string as key
+/// (an entry's version names both) in `jit_set_index` or interpreter
 /// `set_index` directly from `Vm::sym_add_memo` without re-walking
 /// `class_add_chain` or allocating a key `String`. Returns `true` if committed,
 /// `false` leaving state unchanged.
@@ -18326,7 +18347,7 @@ pub(crate) fn sym_add_memo_hit(vm: &mut Vm, oidx: u32, kidx: u32, val_bits: u64)
     if vm.sym_add_memo.is_empty() {
         return false;
     }
-    if !matches!(vm.heap.get(kidx), HeapObj::Symbol { .. }) {
+    if !matches!(vm.heap.get(kidx), HeapObj::Symbol { .. } | HeapObj::Str(_)) {
         return false;
     }
     let (before, class) = match vm.heap.get(oidx) {
@@ -18382,10 +18403,7 @@ pub(crate) fn sym_add_memo_hit(vm: &mut Vm, oidx: u32, kidx: u32, val_bits: u64)
             _ => return false,
         }
     } else {
-        let key = match vm.heap.get(kidx) {
-            HeapObj::Symbol { prop_key, .. } => prop_key.to_string(),
-            _ => return false,
-        };
+        let Some(key) = sym_add_key_text(vm, kidx) else { return false };
         match vm.heap.get_mut(oidx) {
             HeapObj::Object(map) => {
                 map.append_data_shaped(&key, Value::from_bits(val_bits), e.after, None);
@@ -18396,10 +18414,7 @@ pub(crate) fn sym_add_memo_hit(vm: &mut Vm, oidx: u32, kidx: u32, val_bits: u64)
     };
     #[cfg(feature = "safe-sandbox")]
     let slot = {
-        let key = match vm.heap.get(kidx) {
-            HeapObj::Symbol { prop_key, .. } => prop_key.to_string(),
-            _ => return false,
-        };
+        let Some(key) = sym_add_key_text(vm, kidx) else { return false };
         match vm.heap.get_mut(oidx) {
             HeapObj::Object(map) => {
                 map.append_data_shaped(&key, Value::from_bits(val_bits), e.after, None);

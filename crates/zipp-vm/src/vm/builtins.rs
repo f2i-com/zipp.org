@@ -3838,12 +3838,12 @@ impl<'p> Vm<'p> {
         // prototype (`Boolean.prototype[Symbol.toStringTag] = 'x'` retags `true`).
         // String/Symbol/BigInt primitives are heap values here and walk their
         // prototype chain through get_prop directly.
+        // (A getter there is called with the number's wrapper, not with
+        // `Number.prototype`.)
         let tag_src = if this.is_heap() {
             Some(this)
-        } else if this.is_number() && self.num_proto != 0 {
-            Some(Value::heap(self.num_proto))
-        } else if this.is_bool() && self.bool_proto != 0 {
-            Some(Value::heap(self.bool_proto))
+        } else if this.is_number() || this.is_bool() {
+            Some(self.to_object(this)?)
         } else if this.is_small_bigint() && self.bigint_proto != 0 {
             Some(Value::heap(self.bigint_proto))
         } else {

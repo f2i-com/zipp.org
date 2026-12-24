@@ -83,6 +83,13 @@ impl<'p> Vm<'p> {
         }
         let this = if argc == 0 { Value::UNDEFINED } else { self.get(base, arg_base) };
         if !apply {
+            if let 1..=3 = argc {
+                let arg = |vm: &Self, i: u16| if i < argc { vm.get(base, arg_base + i) } else { Value::UNDEFINED };
+                let (a0, a1) = (arg(self, 1), arg(self, 2));
+                if let Some(v) = self.native_direct(id, this, a0, a1, argc - 1) {
+                    return Some(v.bits());
+                }
+            }
             if let Some(it) = self.interp_array_values_call(id, this) {
                 return Some(it.bits());
             }
@@ -180,6 +187,136 @@ impl<'p> Vm<'p> {
             out.push(v);
         }
         true
+    }
+
+    /// Builtin `id` for `this` and the `n` arguments `a0`, `a1`, where it is
+    /// one that programs keep in a variable and call through `call`
+    /// (`has.call(set, v)`, `toString.call(x)`), and the receiver one it
+    /// answers without running code of the program or making an object.
+    /// `None`, with nothing done, for the rest. The caller has seen that
+    /// builtins are called as themselves (`native_quick_ok`).
+    #[inline]
+    pub(crate) fn native_direct(&mut self, id: u16, this: Value, a0: Value, a1: Value, n: u16) -> Option<Value> {
+        match id {
+            native::PROTO_TO_STRING => {
+                let text = self.object_tag_text(this)?;
+                Some(match self.cached_key_str_front(text) {
+                    Some(v) => v,
+                    None => self.alloc_key_str(text.to_string()),
+                })
+            }
+            native::PROTO_HAS_OWN => self.has_own_str_fast(this, a0).map(Value::bool),
+            native::ARR_PUSH if n == 1 => self.push_plain(this, &[a0])?.ok(),
+            native::SET_ADD | native::SET_HAS => {
+                let idx = this.is_heap().then(|| this.heap_index())?;
+                if !matches!(self.heap.get(idx), HeapObj::Set(_)) {
+                    return None;
+                }
+                if id == native::SET_HAS {
+                    return Some(Value::bool(self.coll_find(idx, a0).is_some()));
+                }
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                    self.set_add_fast(idx, normalize_zero(a0));
+                    Some(this)
+                }
+                #[cfg(feature = "safe-sandbox")]
+                None
+            }
+            native::MAP_GET | native::MAP_HAS | native::MAP_SET => {
+                let idx = this.is_heap().then(|| this.heap_index())?;
+                if !matches!(self.heap.get(idx), HeapObj::Map { .. }) {
+                    return None;
+                }
+                if id == native::MAP_SET {
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    {
+                        self.map_set_fast(idx, normalize_zero(a0), a1);
+                        return Some(this);
+                    }
+                    #[cfg(feature = "safe-sandbox")]
+                    return None;
+                }
+                let at = self.coll_find(idx, a0);
+                if id == native::MAP_HAS {
+                    return Some(Value::bool(at.is_some()));
+                }
+                match (at, self.heap.get(idx)) {
+                    (Some(i), HeapObj::Map { vals, .. }) => Some(vals[i]),
+                    _ => Some(Value::UNDEFINED),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `Object.prototype.toString.call(x)`, for an `x` whose
+    /// `Symbol.toStringTag` nothing can answer: a primitive other than a
+    /// Symbol or a BigInt, and an ordinary array, function or object with no
+    /// such property on it or on its prototypes.
+    fn object_tag_text(&self, x: Value) -> Option<&'static str> {
+        use crate::vm::props::ChainHit;
+        if x.is_undefined() || x.is_null() {
+            return Some(if x.is_null() { "[object Null]" } else { "[object Undefined]" });
+        }
+        let (text, proto) = if x.is_number() {
+            ("[object Number]", self.num_proto)
+        } else if x.is_bool() {
+            ("[object Boolean]", self.bool_proto)
+        } else if x.is_heap() {
+            let idx = x.heap_index();
+            let (text, usual) = match self.heap.get(idx) {
+                HeapObj::Str(_) | HeapObj::Cons { .. } => ("[object String]", self.str_proto),
+                HeapObj::Array(_) if !self.arguments_objs.contains_key(&idx) => ("[object Array]", self.arr_proto),
+                HeapObj::Date(_) => ("[object Date]", self.date_proto),
+                HeapObj::RegExp(_) => ("[object RegExp]", self.regexp_proto),
+                HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. } => {
+                    let f = self.func(*fid as usize);
+                    if f.is_generator || f.is_async || self.fn_props.contains_key(&idx) {
+                        return None;
+                    }
+                    ("[object Function]", self.fn_proto)
+                }
+                HeapObj::Object(m) => {
+                    if m.class_proto
+                        || m.is_ctor
+                        || !self.ic_obj_ok(idx)
+                        || idx == self.obj_proto
+                        || idx == self.fn_proto
+                        || idx == self.num_proto
+                        || idx == self.str_proto
+                        || idx == self.bool_proto
+                        || idx == self.arr_proto
+                        || self.error_stacks.contains_key(&idx)
+                        || crate::vm::ic::own_pos_in(&self.own_slot_cache, m, "@@toStringTag").is_some()
+                    {
+                        return None;
+                    }
+                    if let Some(class) = m.class {
+                        // An instance: no class of its chain and no object
+                        // past them has the property either.
+                        let mut hops = [(0, 0); 8];
+                        return self
+                            .class_chain_proof(idx, class, "@@toStringTag", &mut hops, true)
+                            .map(|_| "[object Object]");
+                    }
+                    ("[object Object]", self.obj_proto)
+                }
+                _ => return None,
+            };
+            let object = matches!(self.heap.get(idx), HeapObj::Object(_));
+            if !object && self.arr_props.contains_key(&idx) {
+                return None;
+            }
+            match self.proto_of.get_copied(idx) {
+                None => (text, usual),
+                Some(p) if p.is_heap() => (text, p.heap_index()),
+                Some(_) => return None,
+            }
+        } else {
+            return None;
+        };
+        matches!(self.chain_cached(proto, "@@toStringTag")?, ChainHit::Absent).then_some(text)
     }
 
     /// Builtin `id` for `this` and `args`, where it is one of a few whose
