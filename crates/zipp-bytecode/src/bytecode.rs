@@ -760,12 +760,17 @@ pub enum Instr {
     /// observed (spec: the iterator record snapshots it). `Reg::MAX` = no
     /// cache (destructuring sites): a user-object iterator's `next` is
     /// re-fetched per step there.
+    /// `pair`: the value is taken apart at once by an array pattern of at most
+    /// two names (`for (const [k, v] of m)`), and no user code runs in
+    /// between, so a `[key, value]` the step itself makes may be the same
+    /// array each time (`Vm::iter_pair`).
     IterNext {
         value_dst: Reg,
         done_dst: Reg,
         iter: Reg,
         idx: Reg,
         next: Reg,
+        pair: bool,
     },
     /// Cache a USER-OBJECT iterator's `next` method into `dst` for the loop's
     /// `IterNext` steps (one observable Get, per GetIterator). Built-in fast

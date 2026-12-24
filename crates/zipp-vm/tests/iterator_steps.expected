@@ -1,0 +1,50 @@
+entries 0a1b2c3d
+keys 0123
+values abcd
+map x1y2z3
+map entries x1y2z3
+map keys xyz
+map values 6
+set 1,two,3.5,null,
+set entries true1truetwotrue3.5truenull
+kept pairs [[["x","changed"],["y",2],["z",3]],true]
+kept array pairs [[0,"a"],[1,"b","more"],[2,"c"],[3,"d"]]
+one of three names x1undefinedy2undefinedz3undefined
+rest 1,x2,y3,z
+defaults pq1
+skipped name 123xyz...
+let names x2y3z4
+closures ["x1","y2","z3"]
+nested x1x1x2y1x3z1y1x2y2y2y3z2z1x3z2y3z3z3
+nested in value 001;012;103;114;
+swap 1x2y3z
+push during 0:1 1:2 2:10 3:20 4:100 5:200 
+shrink during 123
+map add during 820
+map delete during 0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,0,14,28,42,56,0
+map delete others 2715
+map clear during 156
+set move to end 12312312
+holes 011undefined231undefined3012
+inherited hole 011got23
+length property 12undefinedundefined
+arguments 0p1q
+typed 0:71:8
+array-like 0p1q
+resumed {"value":["x",1],"done":false}y2|z3{"done":true}0
+array resumed 12|3{"done":true}
+stepped inside 01 23 45 
+own next 012
+generator pairs 12;3,34,4;ab;
+return value y
+thrown out y
+mixed sources 78
+setter x1y2z3g1g2g3xyyyzy
+long 
+long 1
+big 1000494450 [["k0",[0]],["k5000",[5000]],["k10000",[10000]],["k15000",[15000]],["k1",[1]],["k5001",[5001]],["k10001",[10001]],["k15001",[15001]],["k2",[2]],["k5002",[5002]],["k10002",[10002]],["k15002",[15002]],["k3",[3]],["k5003",[5003]],["k10003",[10003]],["k15003",[15003]],["k4",[4]],["k5004",[5004]],["k10004",[10004]],["k15004",[15004]]]
+patched next x1y2z30a1b2c3d 19
+patched iterator "x1y2z3"
+pairs kept 180 180 [["own",1],["y",2],["z",3],["x",1]]
+restored iterator "x1y2z3"
+patched map next x1y2z3xyz 8

@@ -980,6 +980,7 @@ pub(crate) enum Op {
         done_dst: u16,
         iter: u16,
         idx: u16,
+        pair: bool,
     },
     /// The window's register, as a call-out left it.
     WindowLoad(u16),
@@ -3078,6 +3079,7 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             iter,
             idx,
             next,
+            ..
         } if top => {
             let mut u = vec![iter, idx, done_dst];
             if next != u16::MAX {
@@ -9079,6 +9081,7 @@ fn translate(
             iter,
             idx,
             next,
+            pair,
         } => {
             let s = fs.id(b, defs);
             let packed = (iter as u64) << 48 | (next as u64) << 32 | (value_dst as u64) << 16 | done_dst as u64;
@@ -9090,6 +9093,7 @@ fn translate(
                     done_dst,
                     iter,
                     idx,
+                    pair,
                 },
                 Rep::Void,
                 Some(s),

@@ -3814,6 +3814,7 @@ impl<'p> Vm<'p> {
     /// other was answered by the own hit first. (Nothing to settle without
     /// the JIT's mirrors: `refresh_mirror` is empty there.)
     #[cfg(not(feature = "safe-sandbox"))]
+    #[cfg_attr(feature = "meter-only", allow(dead_code))]
     #[inline(always)]
     pub(crate) fn ic_proto_hit_settle(&mut self, recv: Value) {
         // A module namespace's or a dictionary-mode object's map has no shape

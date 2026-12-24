@@ -869,6 +869,8 @@ impl<'p> Vm<'p> {
             .unwrap_or(Value::UNDEFINED);
         self.map_iter_proto = self.setup_build(&[("next", ITER_NEXT)], None);
         self.set_iter_proto = self.setup_build(&[("next", ITER_NEXT)], None);
+        self.iter_next_bits = [array_iter_proto, self.map_iter_proto, self.set_iter_proto]
+            .map(|p| self.setup_prop_val(p, "next").map_or(0, |f| f.bits()));
         self.string_iter_proto = self.setup_build(&[("next", ITER_NEXT)], None);
         {
             let it = self.setup_native(STR_ITERATOR);

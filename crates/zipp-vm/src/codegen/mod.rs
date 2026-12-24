@@ -512,6 +512,12 @@ env_off_switch!(
 );
 
 env_off_switch!(
+    /// `ZIPP_NO_ITER_LIVE_STEP=1` sends the compiled steps over Maps, Sets and
+    /// iterator objects to `jit_iter_next` again (`emit_iter_live_stub`).
+    fn iter_live_step_enabled() = "ZIPP_NO_ITER_LIVE_STEP"
+);
+
+env_off_switch!(
     /// `ZIPP_NO_CALL_CROSS=1` makes an inlined leaf's fallback take the call
     /// IC at once, without first trying the native cross call
     /// (`jit_call_ic_cross`).
@@ -9833,7 +9839,7 @@ mod opt;
 pub(crate) use opt::worker::{Guard as OptWorkerGuard, Worker as OptWorker};
 pub(crate) use opt::{opt_ta_lane_enabled, plain_loop_op, result_reg, site_ip};
 pub(crate) use opt::{
-    admits as opt_admits, numeric_operands, opt_bigint_enabled, opt_builtin_const_prop_enabled, opt_call_computed_stub_enabled,
+    admits as opt_admits, numeric_operands, opt_bigint_enabled, opt_builtin_const_prop_enabled,
     opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,
     has_partial_tail as opt_has_partial_tail, opt_counter_candidate, opt_dispatch_site, opt_keyed_harvest_enabled,
     opt_str_from_char_enabled, plan_callee_ids as opt_plan_callee_ids,

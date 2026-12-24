@@ -738,6 +738,7 @@ impl Vm<'_> {
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Gc);
         #[cfg(not(feature = "safe-sandbox"))]
         self.heap.ready_abandon();
+        self.iter_pair = Default::default();
         let n = self.heap.len();
         let floor = self.gc_floor as usize;
         if floor == 0 || n <= floor {

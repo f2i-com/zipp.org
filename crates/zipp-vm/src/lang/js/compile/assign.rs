@@ -722,6 +722,7 @@ impl<'a> FnCompiler<'a> {
                 iter: iter_reg,
                 idx: idx_reg,
                 next: next_reg,
+                pair: false,
             });
             let jexh = self.here();
             self.emit(Instr::JumpIfTrue {
@@ -777,6 +778,7 @@ impl<'a> FnCompiler<'a> {
                 iter: iter_reg,
                 idx: idx_reg,
                 next: next_reg,
+                pair: false,
             });
             let jout = self.here();
             self.emit(Instr::JumpIfTrue {

@@ -3959,6 +3959,7 @@ impl<'p> Vm<'p> {
                         iter,
                         idx,
                         next,
+                        pair,
                     } => {
                         let it = self.get(base, iter);
                         if !it.is_heap() {
@@ -4012,7 +4013,7 @@ impl<'p> Vm<'p> {
                                 }
                                 _ => {}
                             }
-                            self.iter_next_step(base, it, value_dst, done_dst, idx, next)?;
+                            self.iter_next_step(base, it, value_dst, done_dst, idx, next, pair)?;
                             ip += 1;
                             continue;
                         }
@@ -4067,7 +4068,7 @@ impl<'p> Vm<'p> {
                         {
                             break;
                         }
-                        self.iter_next_step(base, it, value_dst, done_dst, idx, next)?;
+                        self.iter_next_step(base, it, value_dst, done_dst, idx, next, pair)?;
                         ip += 1;
                     }
                     // Instructions no measured workload executes run in `dispatch_cold`,

@@ -89,6 +89,23 @@ fn cursor_number(v: Value) -> usize {
     }
 }
 
+/// `Vm::iter_pair`: the array's bits (0: none) and its elements' address,
+/// which stays while nothing but the steps knows the array. `repr(C)`:
+/// `<stub:iter_live>` reads both.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(crate) struct IterPair {
+    pub(crate) bits: u64,
+    pub(crate) buf: u64,
+}
+
+impl IterPair {
+    /// Whether `v` is that array.
+    pub(crate) fn is(&self, v: Value) -> bool {
+        self.bits == v.bits()
+    }
+}
+
 impl<'p> Vm<'p> {
     /// The slot where the walk of Map or Set `idx` standing at `number` goes
     /// on. It may be a tombstone, or one past the last slot.
@@ -163,9 +180,10 @@ impl<'p> Vm<'p> {
 
     /// A positional loop's step over `it`, whose register holds `cursor`:
     /// `None` when `it` is no Map or Set, `Some(None)` at the end, else the
-    /// value the loop binds and the register's next content.
+    /// value the loop binds and the register's next content. `pair` as in
+    /// [`Vm::iter_pair`].
     #[inline]
-    pub(crate) fn coll_loop_step(&mut self, it: Value, cursor: Value) -> Option<Option<(Value, Value)>> {
+    pub(crate) fn coll_loop_step(&mut self, it: Value, cursor: Value, pair: bool) -> Option<Option<(Value, Value)>> {
         let idx = it.heap_index();
         // Most steps: slots that are numbers, and a live entry at the cursor.
         let at = if cursor.is_int() && cursor.as_int() < i32::MAX && self.coll_numbers.is_empty() {
@@ -198,10 +216,89 @@ impl<'p> Vm<'p> {
                 (k, v, next)
             }
         };
+        Some(Some((self.iter_pair(k, v, pair), next)))
+    }
+
+    /// The `[k, v]` an iterator's step answers with. For a consumer that takes
+    /// it apart at once (`reuse`: `Instr::IterNext`'s `pair`) it is one array,
+    /// filled anew each time. That array is made after a collection and given
+    /// up before the next, so it is young whenever it is written and the
+    /// writes need no barrier.
+    pub(crate) fn iter_pair(&mut self, k: Value, v: Value, reuse: bool) -> Value {
+        if reuse && self.iter_pair.bits != 0 {
+            let pair = Value::from_bits(self.iter_pair.bits);
+            let idx = pair.heap_index();
+            if self.heap.array_overwrite_present(idx, 0, k) && self.heap.array_overwrite_present(idx, 1, v) {
+                return pair;
+            }
+        }
         let mut pair = self.heap.take_arr_buf(2);
         pair.push(k);
         pair.push(v);
-        Some(Some((Value::heap(self.heap.alloc_array_settled(pair)), next)))
+        let idx = self.heap.alloc_array_settled(pair);
+        let pair = Value::heap(idx);
+        if reuse && self.realm_global_objs.is_empty() {
+            self.iter_pair = IterPair { bits: pair.bits(), buf: 0 };
+            // Compiled code reads the pair, and writes it, where it lies.
+            #[cfg(jit_native)]
+            {
+                self.heap.repair_arr_mirror(idx);
+                self.iter_pair.buf = self.heap.arr_mirror_base(idx);
+            }
+        }
+        pair
+    }
+
+    /// Whether `f` is the `next` of the built-in iterators.
+    #[inline]
+    pub(crate) fn is_iter_next(&self, f: Value) -> bool {
+        f.is_heap() && matches!(self.heap.get(f.heap_index()), HeapObj::Native(super::native::ITER_NEXT))
+    }
+
+    /// One step of iterator object `it`, whose `next` is the intrinsic, over
+    /// a dense Array, a Map or a Set: `None`, nothing done, for any other or
+    /// for an entry that is not simply there, `Some(None)` at the end.
+    /// `pair` as in [`Vm::iter_pair`].
+    pub(crate) fn iter_live_step(&mut self, it: u32, pair: bool) -> Option<Option<Value>> {
+        let HeapObj::Iterator { live: Some((coll, kind)), index, .. } = *self.heap.get(it) else {
+            return None;
+        };
+        if !self.realm_global_objs.is_empty() {
+            return None;
+        }
+        let entry = match self.heap.get(coll) {
+            HeapObj::Array(items) => {
+                if (!self.array_js_len.is_empty() && self.array_js_len.has(coll))
+                    || (!self.arr_props.is_empty() && self.arr_props.has(coll))
+                    || (!self.arguments_objs.is_empty() && self.arguments_objs.has(coll))
+                {
+                    return None;
+                }
+                items.get(index).map(|&v| (Value::num(index as f64), v, v))
+            }
+            HeapObj::Map { keys, vals } if self.coll_numbers.is_empty() => {
+                keys.get(index).map(|&k| (k, vals.get(index).copied().unwrap_or(Value::HOLE), k))
+            }
+            HeapObj::Set(items) if self.coll_numbers.is_empty() => items.get(index).map(|&v| (v, v, v)),
+            _ => return None,
+        };
+        // (The end stays the end, whatever is added later.)
+        let (step, index) = match entry {
+            Some((_, _, present)) if present.is_hole() => return None,
+            Some((k, v, _)) => {
+                let value = match kind {
+                    0 => k,
+                    1 => v,
+                    _ => self.iter_pair(k, v, pair),
+                };
+                (Some(value), index + 1)
+            }
+            None => (None, usize::MAX),
+        };
+        if let HeapObj::Iterator { index: i, .. } = self.heap.get_mut(it) {
+            *i = index;
+        }
+        Some(step)
     }
 
     /// Whether something keeps slots, or slot counts, of the program's

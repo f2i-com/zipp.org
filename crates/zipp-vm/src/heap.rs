@@ -431,12 +431,16 @@ pub(crate) const FID_MIRROR_WEAKMAP: u32 = FID_MIRROR_STR - 3;
 pub(crate) const FID_MIRROR_WEAKSET: u32 = FID_MIRROR_STR - 4;
 #[cfg(feature = "jit")]
 pub(crate) const FID_MIRROR_REGEXP: u32 = FID_MIRROR_STR - 5;
+/// An iterator object over a live Array, Map or Set (`live` is `Some`, which
+/// it stays): what `<stub:iter_live>` steps.
+#[cfg(feature = "jit")]
+pub(crate) const FID_MIRROR_ITER: u32 = FID_MIRROR_STR - 6;
 
 /// Exclusive upper bound for real `Func`/`Closure` function ids in
-/// `HotMirror::fid`. Every sentinel (`FID_MIRROR_REGEXP` ..= `FID_MIRROR_NONE`)
+/// `HotMirror::fid`. Every sentinel (`FID_MIRROR_ITER` ..= `FID_MIRROR_NONE`)
 /// sits at or above this value.
 #[cfg(feature = "jit")]
-pub(crate) const FID_MIRROR_FUNC_MAX: u32 = FID_MIRROR_REGEXP;
+pub(crate) const FID_MIRROR_FUNC_MAX: u32 = FID_MIRROR_ITER;
 
 /// The fid-mirror bit of a class instance's map: the word is the bit and its
 /// class's heap index (`object_mirror_fid`), so Tier C's class-method lane
@@ -3430,6 +3434,70 @@ pub(crate) fn closure_layout() -> Option<ClosureLayout> {
             vals_len_off,
             vals_off,
         })
+    })
+}
+
+/// Byte offsets, in a heap slot, of what `<stub:iter_live>` reads: the
+/// position, collection and kind of an iterator object, and the entries of a
+/// Map and a Set.
+#[cfg(jit_native)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IterLayout {
+    pub(crate) index: i32,
+    pub(crate) coll: i32,
+    pub(crate) kind: i32,
+    pub(crate) keys_ptr: i32,
+    pub(crate) keys_len: i32,
+    pub(crate) vals_ptr: i32,
+    pub(crate) set_ptr: i32,
+    pub(crate) set_len: i32,
+}
+
+/// Probe [`IterLayout`] once; `None` if this binary's layout has no such
+/// answer, and the steps stay calls.
+#[cfg(jit_native)]
+pub(crate) fn iter_layout() -> Option<IterLayout> {
+    /// The offsets of `v`'s pointer and length in `obj`. No other word may
+    /// equal them, so every vector of a probe has numbers of its own (what an
+    /// object does not use keeps the words of an earlier one).
+    fn vec_at(obj: &HeapObj, ptr: usize, len: usize) -> Option<(i32, i32)> {
+        // SAFETY: a slot is 64 bytes (checked by the caller) and aligned to 8.
+        let words = unsafe { std::slice::from_raw_parts(std::ptr::from_ref(obj).cast::<usize>(), 8) };
+        let at = |w: usize| {
+            let mut found = words.iter().enumerate().filter(|&(_, &x)| x == w).map(|(i, _)| i as i32 * 8);
+            found.next().filter(|_| found.next().is_none())
+        };
+        Some((at(ptr)?, at(len)?))
+    }
+    fn vec_of(cap: usize, len: usize) -> Vec<Value> {
+        let mut v = Vec::with_capacity(cap);
+        v.resize(len, Value::UNDEFINED);
+        v
+    }
+    fn probe(n: usize) -> Option<IterLayout> {
+        let it = HeapObj::Iterator { items: Vec::new(), index: 5, proto: 7, live: Some((9, 1)) };
+        let HeapObj::Iterator { index, live: Some((coll, kind)), .. } = &it else {
+            return None;
+        };
+        let base = std::ptr::from_ref(&it).cast::<u8>().expose_provenance();
+        let off = |p: *const u8| i32::try_from(p.expose_provenance() - base).ok().filter(|&o| o < 64);
+        let (index, coll, kind) =
+            (off(std::ptr::from_ref(index).cast())?, off(std::ptr::from_ref(coll).cast())?, off(std::ptr::from_ref(kind))?);
+        let (keys, vals) = (vec_of(n + 40, n), vec_of(n + 90, n + 20));
+        let (k, v) = (keys.as_ptr().expose_provenance(), vals.as_ptr().expose_provenance());
+        let map = HeapObj::Map { keys, vals };
+        let ((keys_ptr, keys_len), (vals_ptr, _)) = (vec_at(&map, k, n)?, vec_at(&map, v, n + 20)?);
+        let items = vec_of(n + 60, n + 7);
+        let p = items.as_ptr().expose_provenance();
+        let (set_ptr, set_len) = vec_at(&HeapObj::Set(items), p, n + 7)?;
+        Some(IterLayout { index, coll, kind, keys_ptr, keys_len, vals_ptr, set_ptr, set_len })
+    }
+    static LAYOUT: std::sync::OnceLock<Option<IterLayout>> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(|| {
+        if std::mem::size_of::<HeapObj>() != 64 || std::mem::size_of::<usize>() != 8 {
+            return None;
+        }
+        probe(1001).filter(|&l| probe(1002) == Some(l))
     })
 }
 
@@ -14086,6 +14154,12 @@ impl HotMirror {
         fid: FID_MIRROR_REGEXP,
         vals: 0,
     };
+
+    pub(crate) const ITER: HotMirror = HotMirror {
+        shape: crate::shape::DICT,
+        fid: FID_MIRROR_ITER,
+        vals: 0,
+    };
 }
 
 #[cfg(feature = "jit")]
@@ -16306,6 +16380,13 @@ impl Heap {
     /// virtual length).
     #[cfg(jit_native)]
     #[inline(always)]
+    pub(crate) fn arr_mirror_base(&self, idx: u32) -> u64 {
+        self.arr_mirror[idx as usize][0]
+    }
+
+    /// Whether the entry of slot `idx` is live.
+    #[cfg(jit_native)]
+    #[inline]
     pub(crate) fn arr_mirror_live(&self, idx: u32) -> bool {
         self.arr_mirror[idx as usize][0] != 0
     }
@@ -20082,6 +20163,7 @@ impl Heap {
             HeapObj::WeakMap { .. } => HotMirror::WEAKMAP,
             HeapObj::WeakSet(_) => HotMirror::WEAKSET,
             HeapObj::RegExp(_) => HotMirror::REGEXP,
+            HeapObj::Iterator { live: Some(_), .. } => HotMirror::ITER,
             // Python attribute storage: its layout and values (see the JIT
             // contract in `vm::py_table::layout`).
             #[cfg(feature = "python")]
@@ -20178,6 +20260,8 @@ impl Heap {
             HeapObj::WeakSet(_) => kind_hot_mirror(HotMirror::WEAKSET),
             #[cfg(feature = "jit")]
             HeapObj::RegExp(_) => kind_hot_mirror(HotMirror::REGEXP),
+            #[cfg(feature = "jit")]
+            HeapObj::Iterator { live: Some(_), .. } => kind_hot_mirror(HotMirror::ITER),
             HeapObj::Str(_) | HeapObj::Cons { len: 0, .. } | HeapObj::BigInt(0) => {
                 self.hot.has_non_interned_falsy = 1;
                 self.hot.jit_slow_flags |= JIT_SLOW_TRUTHY_HEAP;

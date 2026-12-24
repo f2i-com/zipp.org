@@ -4679,6 +4679,11 @@ pub struct Vm<'p> {
     /// index: what a walk of one keeps instead of a slot (`vm/coll_compact.rs`).
     /// Holds no `Value`s; swept like `collection_index`.
     coll_numbers: crate::slot_table::SlotTable<coll_compact::CollNumbers>,
+    /// The array [`Vm::iter_pair`] fills anew for each step. Not a root: a
+    /// collection forgets it first (`Vm::gc`).
+    iter_pair: coll_compact::IterPair,
+    /// The `next` of the built-in Array, Map and Set iterators.
+    iter_next_bits: [u64; 3],
     /// Monotone counter minting a fresh private brand per class evaluation (1 = first;
     /// 0 = unbranded).
     next_private_brand: u64,

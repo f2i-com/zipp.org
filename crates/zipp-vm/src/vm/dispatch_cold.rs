@@ -300,7 +300,21 @@ impl<'p> Vm<'p> {
         done_dst: u16,
         idx: u16,
         next: u16,
+        pair: bool,
     ) -> Result<(), Thrown> {
+        // An iterator object over an Array, a Map or a Set.
+        if next != u16::MAX && matches!(self.heap.get(it.heap_index()), HeapObj::Iterator { .. }) {
+            let next = self.get(base, next);
+            if self.is_iter_next(next) {
+                if let Some(step) = self.iter_live_step(it.heap_index(), pair) {
+                    if let Some(v) = step {
+                        self.set(base, value_dst, v);
+                    }
+                    self.set(base, done_dst, Value::bool(step.is_none()));
+                    return Ok(());
+                }
+            }
+        }
         // A generator is driven by `.next()`; the cursor is unused.
         // The step is taken without its `{value, done}` result
         // object, which nothing could see: built, read back and
@@ -413,7 +427,7 @@ impl<'p> Vm<'p> {
             }
         }
         // The next Set element or Map [k,v], deleted entries skipped.
-        if let Some(step) = self.coll_loop_step(it, self.get(base, idx)) {
+        if let Some(step) = self.coll_loop_step(it, self.get(base, idx), pair) {
             if let Some((val, cursor)) = step {
                 self.set(base, value_dst, val);
                 self.set(base, idx, cursor);
@@ -2637,7 +2651,7 @@ impl<'p> Vm<'p> {
                         }
                     }
                     _ => {
-                        let coll_step = self.coll_loop_step(it, self.get(base, idx));
+                        let coll_step = self.coll_loop_step(it, self.get(base, idx), false);
                         let cursor = array_index(self.get(base, idx)).unwrap_or(0);
                         // A STRING iterates by CODE POINT (one step per
                         // scalar) while the cursor advances in UTF-16
@@ -2899,7 +2913,7 @@ impl<'p> Vm<'p> {
                     // Array/Set element, string char, Map [k,v] â€” positional,
                     // wrapped in a {value, done} the loop awaits (a tick).
                     _ => {
-                        let coll_step = self.coll_loop_step(it, self.get(base, idx));
+                        let coll_step = self.coll_loop_step(it, self.get(base, idx), false);
                         let cursor = array_index(self.get(base, idx)).unwrap_or(0);
                         // A STRING iterates by CODE POINT (one step per
                         // scalar) while the cursor advances in UTF-16

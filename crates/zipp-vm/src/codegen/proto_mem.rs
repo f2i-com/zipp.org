@@ -1563,6 +1563,7 @@ fn tierc_operands_in_bounds(instr: &Instr, reg_count: u16, code_len: usize) -> b
             iter,
             idx,
             next,
+            ..
         } => {
             reg(value_dst)
                 && reg(done_dst)
@@ -4365,6 +4366,7 @@ pub(crate) fn compile_proto_mem(
     let mut fn_get_call_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut fn_get_apply_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut is_array_stub: Option<dynasmrt::DynamicLabel> = None;
+    let mut iter_live_stub: Option<dynasmrt::DynamicLabel> = None;
     let mut keyed_get_stub: Option<dynasmrt::DynamicLabel> = None;
     // The index sites compiled with the whole operation (`INDEX_FB_FULL`),
     // and where the others' bails go to be counted, per way out.
@@ -5977,10 +5979,12 @@ pub(crate) fn compile_proto_mem(
                 iter,
                 idx,
                 next,
+                pair,
             } => {
                 // The REGION path's `jit_iter_next` verbatim. The helper runs
                 // the loop safe point, can allocate, and a user `next` runs
                 // anything, so pinned tables re-derive afterwards.
+                let step_helper = if pair { crate::vm::jit_iter_next_pair as *const () as usize as i64 } else { heap.iter_next as i64 };
                 let packed = ((iter as u64) << 48)
                     | ((next as u64) << 32)
                     | ((value_dst as u64) << 16)
@@ -5990,13 +5994,25 @@ pub(crate) fn compile_proto_mem(
                 let native_step = crate::codegen::iter_mirror_step_enabled();
                 if native_step {
                     emit_arr_mirror_iter_step(&mut ops, value_dst, done_dst, iter, idx, step_done);
+                    // Then a Map, a Set or a built-in iterator, by the shared stub.
+                    if next != crate::bytecode::NO_REG && iter_live_step_ready() {
+                        let stub = *iter_live_stub.get_or_insert_with(|| ops.new_dynamic_label());
+                        dynasm!(ops
+                            ; mov rax, [rbx + dreg(iter)]
+                            ; mov rcx, [rbx + dreg(next)]
+                            ; mov rdx, QWORD iter_live_operands(value_dst, done_dst, idx)
+                            ; mov r10d, i32::from(pair)
+                            ; call => stub
+                            ; jz => step_done
+                        );
+                    }
                 }
                 dynasm!(ops
                     ; mov rcx, rdi                        // vm
                     ; mov rdx, rbx                        // frame register window
                     ; mov r8, QWORD packed as i64         // iter/next/value/done regs
                     ; mov r9d, (idx as u32 | (proto.reg_count.max(1) as u32) << 16) as i32 // cursor reg | window size << 16
-                    ; mov rax, QWORD heap.iter_next as i64
+                    ; mov rax, QWORD step_helper as i64
                     ; call rax
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // non-intrinsic → redo in interp
@@ -11440,6 +11456,7 @@ pub(crate) fn compile_proto_mem(
     link(truthy_stub, |s| s.truthy)?;
     link(loose_eq_stub, |s| s.loose_eq)?;
     link(is_array_stub, |s| s.is_array)?;
+    link(iter_live_stub, |s| s.iter_live)?;
     link(has_prop_stub, |s| s.has_prop)?;
     #[cfg(not(feature = "safe-sandbox"))]
     link(instanceof_pair_stub, |s| s.instanceof_pair)?;
@@ -16343,6 +16360,8 @@ pub(crate) struct SharedStubAddrs {
     pub(crate) arr_pop: usize,
     pub(crate) arr_at: usize,
     pub(crate) coll_lookup: usize,
+    /// 0 without [`crate::heap::iter_layout`].
+    pub(crate) iter_live: usize,
 }
 
 pub(crate) struct SharedStubs {
@@ -16411,6 +16430,7 @@ impl SharedStubs {
         let l_arr_pop = ops.new_dynamic_label();
         let l_arr_at = ops.new_dynamic_label();
         let l_coll_lookup = ops.new_dynamic_label();
+        let l_iter_live = ops.new_dynamic_label();
 
         let o_ta_read = ops.offset();
         emit_ta_read_stub(&mut ops, l_ta_read);
@@ -16511,6 +16531,8 @@ impl SharedStubs {
         emit_arr_at_stub(&mut ops, l_arr_at);
         let o_coll_lookup = ops.offset();
         emit_coll_lookup_stub(&mut ops, l_coll_lookup, heap.coll_lookup_direct);
+        let o_iter_live = ops.offset();
+        let iter_live = emit_iter_live_stub(&mut ops, l_iter_live);
 
         let buf = crate::codegen::finalize_code(ops)?;
         let base = buf.ptr(dynasmrt::AssemblyOffset(0)) as u64;
@@ -16551,6 +16573,7 @@ impl SharedStubs {
             ("<stub:arr_pop>", o_arr_pop.0),
             ("<stub:arr_at>", o_arr_at.0),
             ("<stub:coll_lookup>", o_coll_lookup.0),
+            ("<stub:iter_live>", o_iter_live.0),
         ]);
         for i in 0..stub_spans.len() {
             let (name, start) = stub_spans[i];
@@ -16601,9 +16624,239 @@ impl SharedStubs {
             arr_pop: buf.ptr(o_arr_pop) as usize,
             arr_at: buf.ptr(o_arr_at) as usize,
             coll_lookup: buf.ptr(o_coll_lookup) as usize,
+            iter_live: if iter_live { buf.ptr(o_iter_live) as usize } else { 0 },
         };
         Some(Self { _buf: buf, addrs })
     }
+}
+
+/// Whether there is an `<stub:iter_live>`.
+pub(crate) fn iter_live_step_ready() -> bool {
+    crate::codegen::iter_live_step_enabled() && crate::heap::iter_layout().is_some()
+}
+
+/// The operands of `<stub:iter_live>` in one word.
+pub(crate) fn iter_live_operands(value_dst: u16, done_dst: u16, idx: u16) -> i64 {
+    i64::from(value_dst) | i64::from(done_dst) << 16 | i64::from(idx) << 32
+}
+
+/// `<stub:iter_live>`: `Vm::coll_loop_step` and `Vm::iter_live_step` for what
+/// needs neither a collection nor an allocation, i.e. one step over a Map or a
+/// Set (`idx` holds the position), or of a built-in iterator over an Array, a
+/// Map or a Set, to an entry that is there or to the end.
+///
+/// In: rax = the `iter` register's bits, rcx = the `next` register's, rdx =
+/// [`iter_live_operands`], r10d = `Instr::IterNext`'s `pair`; rbx the window,
+/// rdi the VM. Out: ZF for a step made, its registers written; else nothing
+/// has been done. Clobbers rax, rcx, rdx, r10 and r11 alone. `false`, with no
+/// code emitted, without the layout.
+fn emit_iter_live_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::DynamicLabel) -> bool {
+    use crate::heap::{FID_MIRROR_ITER, FID_MIRROR_MAP, FID_MIRROR_SET};
+    use crate::vm::host_api::{
+        JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_COLL_NUMBERS_NONEMPTY_OFFSET, JIT_HOT_FID_OFF,
+        JIT_HOT_MIRROR_RAW_OFFSET, JIT_ITER_NEXT_BITS_OFFSET, JIT_ITER_PAIR_OFFSET, JIT_OBJS_RAW_OFFSET,
+        JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SLOW_FLAGS_OFFSET,
+    };
+    let Some(l) = crate::heap::iter_layout().filter(|_| crate::codegen::iter_live_step_enabled()) else {
+        return false;
+    };
+    const GC_MASK: i8 = (crate::heap::JIT_SLOW_GC_REQUESTED | crate::heap::JIT_SLOW_GC_STRESS) as i8;
+    const PAIR: i32 = JIT_ITER_PAIR_OFFSET as i32;
+    const NEXT: i32 = JIT_ITER_NEXT_BITS_OFFSET as i32;
+    // The last position with an int after it.
+    const LAST: i32 = i32::MAX - 1;
+    let [miss, miss_pop, iterator, ours, unpaired, map, set, raw_set, end, raw_end, pick, entry, value] =
+        std::array::from_fn(|_| ops.new_dynamic_label());
+    dynasm!(ops
+        ; => stub
+        ; mov r11, rax
+        ; shr r11, 48
+        ; cmp r11d, TAG_HEAP_HI as i32
+        ; jne => miss
+        ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], GC_MASK
+        ; jnz => miss
+        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+        ; jne => miss
+        ; cmp BYTE [rdi + JIT_COLL_NUMBERS_NONEMPTY_OFFSET as i32], 0
+        ; jne => miss
+        ; push r8
+        ; push r9
+        ; mov eax, eax
+        ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; lea r8, [rax + rax]
+        ; mov r9d, DWORD [r11 + r8 * 8 + JIT_HOT_FID_OFF as i32]
+        ; mov r11, rax
+        ; shl r11, 6
+        ; add r11, [rdi + JIT_OBJS_RAW_OFFSET as i32]    // the slot
+        ; cmp r9d, FID_MIRROR_ITER as i32
+        ; je => iterator
+
+        // ── a Map or a Set itself ── rcx the position, r8 its register
+        ; mov r8, rdx
+        ; shr r8, 32
+        ; mov rcx, [rbx + r8 * 8]
+        ; mov rax, rcx
+        ; shr rax, 48
+        ; cmp eax, INT_TAG_HI as i32
+        ; jne => miss_pop
+        ; mov ecx, ecx
+        ; cmp ecx, LAST
+        ; ja => miss_pop
+        ; cmp r9d, FID_MIRROR_SET as i32
+        ; je => raw_set
+        ; cmp r9d, FID_MIRROR_MAP as i32
+        ; jne => miss_pop
+        ; test r10d, r10d
+        ; jz => miss_pop
+        ; cmp QWORD [rdi + PAIR], 0
+        ; je => miss_pop
+        ; cmp rcx, [r11 + l.keys_len]
+        ; jae => raw_end
+        ; mov r9, [r11 + l.keys_ptr]
+        ; mov r9, [r9 + rcx * 8]
+        ; mov r10, QWORD Value::HOLE.bits() as i64
+        ; cmp r9, r10
+        ; je => miss_pop
+        ; mov r10, [r11 + l.vals_ptr]
+        ; mov r10, [r10 + rcx * 8]
+        ; inc ecx
+        ; mov r11, QWORD INT_TAG as i64
+        ; or rcx, r11
+        ; mov [rbx + r8 * 8], rcx
+        ; jmp => entry
+        ; => raw_set
+        ; cmp rcx, [r11 + l.set_len]
+        ; jae => raw_end
+        ; mov rax, [r11 + l.set_ptr]
+        ; mov rax, [rax + rcx * 8]
+        ; mov r10, QWORD Value::HOLE.bits() as i64
+        ; cmp rax, r10
+        ; je => miss_pop
+        ; inc ecx
+        ; mov r11, QWORD INT_TAG as i64
+        ; or rcx, r11
+        ; mov [rbx + r8 * 8], rcx
+        ; jmp => value
+
+        // ── an iterator ── r11 its slot, r8 the collection, rcx the position, eax the kind
+        ; => iterator
+        ; cmp rcx, [rdi + NEXT]
+        ; je => ours
+        ; cmp rcx, [rdi + NEXT + 8]
+        ; je => ours
+        ; cmp rcx, [rdi + NEXT + 16]
+        ; jne => miss_pop
+        ; => ours
+        ; movzx eax, BYTE [r11 + l.kind]
+        ; cmp eax, 2
+        ; jne => unpaired
+        ; test r10d, r10d
+        ; jz => miss_pop
+        ; cmp QWORD [rdi + PAIR], 0
+        ; je => miss_pop
+        ; => unpaired
+        ; mov r8d, DWORD [r11 + l.coll]
+        ; mov rcx, [r11 + l.index]
+        ; mov r9, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; lea r10, [r8 + r8]
+        ; mov r9d, DWORD [r9 + r10 * 8 + JIT_HOT_FID_OFF as i32]
+        ; cmp r9d, FID_MIRROR_MAP as i32
+        ; je => map
+        ; cmp r9d, FID_MIRROR_SET as i32
+        ; je => set
+        // An Array whose store answers alone (`emit_arr_mirror_iter_step`).
+        ; cmp r8d, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
+        ; jae => miss_pop
+        ; shl r8, 4
+        ; add r8, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+        ; mov r10, [r8]
+        ; test r10, r10
+        ; jz => miss_pop
+        ; cmp rcx, [r8 + 8]
+        ; jae => end
+        ; cmp rcx, LAST
+        ; ja => miss_pop
+        ; mov r10, [r10 + rcx * 8]
+        ; mov r9, QWORD Value::HOLE.bits() as i64
+        ; cmp r10, r9
+        ; je => miss_pop
+        ; lea r9, [rcx + 1]
+        ; mov [r11 + l.index], r9
+        ; mov r9, QWORD INT_TAG as i64
+        ; or r9, rcx
+        ; jmp => pick
+        ; => map
+        ; shl r8, 6
+        ; add r8, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+        ; cmp rcx, [r8 + l.keys_len]
+        ; jae => end
+        ; mov r9, [r8 + l.keys_ptr]
+        ; mov r9, [r9 + rcx * 8]
+        ; mov r10, QWORD Value::HOLE.bits() as i64
+        ; cmp r9, r10
+        ; je => miss_pop
+        ; mov r10, [r8 + l.vals_ptr]
+        ; mov r10, [r10 + rcx * 8]
+        ; inc rcx
+        ; mov [r11 + l.index], rcx
+        ; jmp => pick
+        ; => set
+        ; shl r8, 6
+        ; add r8, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+        ; cmp rcx, [r8 + l.set_len]
+        ; jae => end
+        ; mov r9, [r8 + l.set_ptr]
+        ; mov r9, [r9 + rcx * 8]
+        ; mov r10, QWORD Value::HOLE.bits() as i64
+        ; cmp r9, r10
+        ; je => miss_pop
+        ; mov r10, r9
+        ; inc rcx
+        ; mov [r11 + l.index], rcx
+
+        // ── the answer ── r9 the key, r10 the value
+        ; => pick
+        ; cmp eax, 2
+        ; je => entry
+        ; test eax, eax
+        ; mov rax, r10
+        ; jnz => value
+        ; mov rax, r9
+        ; jmp => value
+        ; => entry
+        ; mov rcx, [rdi + PAIR + 8]
+        ; mov [rcx], r9
+        ; mov [rcx + 8], r10
+        ; mov rax, [rdi + PAIR]
+        ; => value
+        ; movzx ecx, dx
+        ; mov [rbx + rcx * 8], rax
+        ; mov r9, QWORD Value::FALSE.bits() as i64
+        ; shr edx, 16
+        ; mov [rbx + rdx * 8], r9
+        ; pop r9
+        ; pop r8
+        ; xor eax, eax
+        ; ret
+        // (The end stays the end, whatever is added later.)
+        ; => end
+        ; mov QWORD [r11 + l.index], -1
+        ; => raw_end
+        ; mov r9, QWORD Value::TRUE.bits() as i64
+        ; shr edx, 16
+        ; mov [rbx + rdx * 8], r9
+        ; pop r9
+        ; pop r8
+        ; xor eax, eax
+        ; ret
+        ; => miss_pop
+        ; pop r9
+        ; pop r8
+        ; => miss
+        ; or eax, -1
+        ; ret
+    );
+    true
 }
 
 /// Shared zero-FFI dense `Array.prototype.includes` / `Array.prototype.indexOf`

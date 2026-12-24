@@ -5680,6 +5680,7 @@ pub(crate) fn compile_region_mem(
                 iter,
                 idx,
                 next,
+                pair,
             } => {
                 if let Some(plan) = scalar_matchall.filter(|p| p.iter_next_ip == ip) {
                     // Three admission-proved register indices plus eight u16
@@ -5737,6 +5738,7 @@ pub(crate) fn compile_region_mem(
                 // user `next` runs anything, and the helper runs `maybe_gc`
                 // (the loop's safe point), so re-derive the pinned r13/r14 and
                 // TypedArray snapshots afterward: the StrConcat discipline.
+                let step_helper = if pair { crate::vm::jit_iter_next_pair as *const () as usize as i64 } else { heap.iter_next as i64 };
                 let packed = ((iter as u64) << 48)
                     | ((next as u64) << 32)
                     | ((value_dst as u64) << 16)
@@ -5753,7 +5755,7 @@ pub(crate) fn compile_region_mem(
                     ; mov rdx, rbx                        // frame register window
                     ; mov r8, QWORD packed as i64         // iter/next/value/done regs
                     ; mov r9d, (idx as u32 | (proto.reg_count.max(1) as u32) << 16) as i32 // cursor reg | window size << 16
-                    ; mov rax, QWORD heap.iter_next as i64
+                    ; mov rax, QWORD step_helper as i64
                     ; call rax
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // non-intrinsic → redo in interp

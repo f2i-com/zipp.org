@@ -1108,6 +1108,7 @@ enum ColdTask {
         s: u32,
         packed: u64,
         idx: u16,
+        pair: bool,
         ip: u32,
     },
     EndFinallySlow {
@@ -2769,6 +2770,33 @@ impl Em<'_> {
             ; call rax
         );
         self.leave_on_sentinel(ip);
+    }
+
+    /// The step over a Map, a Set or a built-in iterator by `<stub:iter_live>`,
+    /// then on to `done`; falls through, with nothing done, for any other.
+    /// `iter` and `idx` are in the window (`Op::IterStep`).
+    fn emit_iter_live_step(&mut self, s: u32, packed: u64, idx: u16, pair: bool, done: DynamicLabel) {
+        let reg = |shift: u32| ((packed >> shift) & 0xFFFF) as u16;
+        let (iter, next, value_dst, done_dst) = (reg(48), reg(32), reg(16), reg(0));
+        if next == u16::MAX || self.shared.iter_live == 0 {
+            return;
+        }
+        match self.f.states[s as usize].regs.iter().find(|&&(r, _)| r == next) {
+            Some(&(_, v)) if self.rep(v) == Rep::Tagged => {
+                let r = self.gpr(v, RAX);
+                dynasm!(self.ops ; mov rcx, Rq(r));
+            }
+            Some(_) => return,
+            None => dynasm!(self.ops ; mov rcx, [rbx + 8 * i32::from(next)]),
+        }
+        dynasm!(self.ops
+            ; mov rax, [rbx + 8 * i32::from(iter)]
+            ; mov rdx, QWORD crate::codegen::iter_live_operands(value_dst, done_dst, idx)
+            ; mov r10d, i32::from(pair)
+            ; mov r11, QWORD self.shared.iter_live as i64
+            ; call r11
+            ; jz => done
+        );
     }
 
     /// After a helper of the call protocol (the frame state already in the
@@ -8307,6 +8335,7 @@ impl Em<'_> {
                 done_dst,
                 iter,
                 idx,
+                pair,
             } => {
                 let s = i.fs.expect("a step has a frame state");
                 if let Some(&req_masks) = f.iter_spans.get(&v) {
@@ -8348,6 +8377,7 @@ impl Em<'_> {
                         s,
                         packed,
                         idx,
+                        pair,
                         ip,
                     });
                 } else {
@@ -8357,7 +8387,7 @@ impl Em<'_> {
                         ; mov rdx, rbx
                         ; mov r8, QWORD packed as i64
                         ; mov r9d, idx as i32
-                        ; mov rax, QWORD heap.iter_next as i64
+                        ; mov rax, QWORD if pair { crate::vm::jit_iter_next_pair as *const () as usize as i64 } else { heap.iter_next as i64 }
                         ; call rax
                     );
                     self.leave_on_sentinel(ip);
@@ -18188,18 +18218,20 @@ impl Em<'_> {
                 s,
                 packed,
                 idx,
+                pair,
                 ip,
             } => {
                 let heap = f.heap.expect("Tier O bodies have their helpers");
                 dynasm!(self.ops ; => lbl);
                 self.emit_iter_direct_step(s, packed, ip, done);
+                self.emit_iter_live_step(s, packed, idx, pair, done);
                 self.write_state_full(s);
                 dynasm!(self.ops
                     ; mov rcx, rdi
                     ; mov rdx, rbx
                     ; mov r8, QWORD packed as i64
                     ; mov r9d, idx as i32
-                    ; mov rax, QWORD heap.iter_next as i64
+                    ; mov rax, QWORD if pair { crate::vm::jit_iter_next_pair as *const () as usize as i64 } else { heap.iter_next as i64 }
                     ; call rax
                 );
                 self.leave_on_sentinel(ip);

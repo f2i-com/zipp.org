@@ -1062,6 +1062,7 @@ fn validate_func_code(
                 iter,
                 idx,
                 next,
+                pair: _,
             } => {
                 reg(value_dst)?;
                 reg(done_dst)?;
@@ -2539,6 +2540,7 @@ mod tests {
                     iter: 1,
                     idx: 1,
                     next: NO_REG,
+                    pair: false,
                 },
                 Instr::Return { src: 1 },
             ],

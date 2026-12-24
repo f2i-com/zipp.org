@@ -724,6 +724,8 @@ impl<'p> Vm<'p> {
             regex_program_audit_scratch: std::cell::RefCell::new(Vec::new()),
             collection_index: crate::slot_table::SlotTable::default(),
             coll_numbers: crate::slot_table::SlotTable::default(),
+            iter_pair: Default::default(),
+            iter_next_bits: [0; 3],
             next_private_brand: 2,
             method_brand: crate::slot_table::SlotTable::default(),
             func_needs_brands: Vec::new(),

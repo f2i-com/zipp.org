@@ -96,6 +96,13 @@ fn switch_tdz_names(cases: &[ast::SwitchCase]) -> rustc_hash::FxHashSet<String> 
     early
 }
 
+/// An array pattern of at most two plain names or holes: it takes a
+/// `[key, value]` apart and leaves nothing of it.
+fn is_pair_pattern(p: &ast::Pattern) -> bool {
+    matches!(p, ast::Pattern::Array(elems)
+        if elems.len() <= 2 && elems.iter().flatten().all(|e| matches!(e.pat, ast::Pattern::Ident(_))))
+}
+
 /// Whether a for-in/of head expression can make nothing that keeps a view of
 /// the loop's lexical names while they are in their dead zone: no function,
 /// arrow or class, and no direct `eval`. Such a head needs no runtime TDZ
@@ -1482,6 +1489,8 @@ impl<'a> FnCompiler<'a> {
                 iter: iter_reg,
                 idx: idx_reg,
                 next: next_reg.unwrap_or(Reg::MAX),
+                // (A `var` may be a global whose setter is user code.)
+                pair: head_lexical && pattern.is_some_and(is_pair_pattern),
             });
             let j = self.here();
             self.emit(Instr::JumpIfTrue {

@@ -429,6 +429,7 @@ pub(crate) fn rx_scalar_matchall_plan(
             iter: it,
             idx,
             next: nx,
+            ..
         } if it == iter && idx == cursor && nx == next => (value_dst, done_dst),
         _ => return None,
     };

@@ -2088,6 +2088,10 @@ impl<'p> Vm<'p> {
                 let it = if fast {
                     Value::UNDEFINED // unread: the Get is unobservable
                 } else {
+                    // (A getter is user code too, as below.)
+                    if self.iter_pair.is(v) {
+                        self.iter_pair = Default::default();
+                    }
                     self.get_prop(v, "@@iterator")?
                 };
                 if fast || self.builtin_iter_pristine(v, it, true) {
@@ -2149,6 +2153,10 @@ impl<'p> Vm<'p> {
                 }
             }
         };
+        // User code may keep an array it is handed.
+        if self.iter_pair.is(v) && !matches!(drain, DestructureIter::Positional) {
+            self.iter_pair = Default::default();
+        }
         let iter = match drain {
             DestructureIter::Positional => return Ok(v),
             // The [key, value] pairs of a Map or the values of a Set, in

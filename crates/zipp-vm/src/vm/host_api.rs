@@ -714,6 +714,16 @@ pub(crate) const JIT_FN_APPLY_NATIVE_BITS_OFFSET: usize =
 #[cfg(jit_native)]
 pub(crate) const JIT_FN_PROPS_HAS_APPLY_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, fn_props_has_apply);
+/// What `<stub:iter_live>` reads of the VM: the pair the steps share, the
+/// built-in iterators' `next` functions, and whether a compacted collection
+/// is alive (`Vm::coll_numbers`).
+#[cfg(jit_native)]
+pub(crate) const JIT_ITER_PAIR_OFFSET: usize = core::mem::offset_of!(Vm<'static>, iter_pair);
+#[cfg(jit_native)]
+pub(crate) const JIT_ITER_NEXT_BITS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, iter_next_bits);
+#[cfg(jit_native)]
+pub(crate) const JIT_COLL_NUMBERS_NONEMPTY_OFFSET: usize = core::mem::offset_of!(Vm<'static>, coll_numbers)
+    + core::mem::offset_of!(crate::slot_table::SlotTable<crate::vm::coll_compact::CollNumbers>, nonempty);
 #[cfg(jit_native)]
 pub(crate) const JIT_ARRAY_CTOR_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, array_ctor_bits);

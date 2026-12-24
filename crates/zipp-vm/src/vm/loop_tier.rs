@@ -4631,14 +4631,14 @@ heavy!(
                 }
             }
         }
-        let Instr::IterNext { next, .. } = *(vm.lite.loops.code as *const Instr).add(cx.ip()) else {
+        let Instr::IterNext { next, pair, .. } = *(vm.lite.loops.code as *const Instr).add(cx.ip()) else {
             return out(cx);
         };
         let base = cx.frame_base();
         if vm.iter_generator_direct(base, it, next) {
             return out(cx);
         }
-        let r = vm.iter_next_step(base, it, cx.c() as u16, cx.d() as u16, cx.b() as u16, next);
+        let r = vm.iter_next_step(base, it, cx.c() as u16, cx.d() as u16, cx.b() as u16, next, pair);
         finish_unit(cx, r)
     }
 );

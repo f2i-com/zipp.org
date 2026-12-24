@@ -21517,6 +21517,35 @@ pub(crate) extern "efiapi" fn jit_iter_next(
     packed: u64,
     idx_reg: u32,
 ) -> u64 {
+    // SAFETY: as documented.
+    unsafe { jit_iter_next_any::<false>(vm, regs, packed, idx_reg) }
+}
+
+/// [`jit_iter_next`] for a step whose value is a pair taken apart at once
+/// (`Instr::IterNext`'s `pair`).
+///
+/// # Safety
+/// As [`jit_iter_next`].
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_next_pair(
+    vm: *mut core::ffi::c_void,
+    regs: *mut u64,
+    packed: u64,
+    idx_reg: u32,
+) -> u64 {
+    // SAFETY: as documented.
+    unsafe { jit_iter_next_any::<true>(vm, regs, packed, idx_reg) }
+}
+
+/// The two of them.
+#[cfg(jit_native)]
+#[inline(always)]
+unsafe fn jit_iter_next_any<const PAIR: bool>(
+    vm: *mut core::ffi::c_void,
+    regs: *mut u64,
+    packed: u64,
+    idx_reg: u32,
+) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     // ── a generator with the intrinsic `next` ── (`IterPrime` left the
     // register undefined; without one there is no such register). Each kind
@@ -21532,7 +21561,7 @@ pub(crate) extern "efiapi" fn jit_iter_next(
             return jit_iter_next_generator(vm, regs, packed, it.heap_index());
         }
     }
-    jit_iter_next_builtin(vm, regs, packed, idx_reg)
+    jit_iter_next_builtin::<PAIR>(vm, regs, packed, idx_reg)
 }
 
 /// [`jit_iter_next`] of generator `idx`, whose `next` is the intrinsic.
@@ -21620,7 +21649,7 @@ fn settle_arr_mirror_after_step(vm: &mut Vm, idx: u32) {
 /// [`jit_iter_next`] of every other iterator.
 #[cfg(jit_native)]
 #[inline(never)]
-fn jit_iter_next_builtin(vm: &mut Vm, regs: *mut u64, packed: u64, idx_reg: u32) -> u64 {
+fn jit_iter_next_builtin<const PAIR: bool>(vm: &mut Vm, regs: *mut u64, packed: u64, idx_reg: u32) -> u64 {
     // The region loop's safe point (see above) — everything live is in
     // `vm.regs`, which the GC traces.
     vm.maybe_gc();
@@ -21646,9 +21675,43 @@ fn jit_iter_next_builtin(vm: &mut Vm, regs: *mut u64, packed: u64, idx_reg: u32)
         return crate::codegen::SELF_CALL_DEOPT;
     }
     let it_heap_idx = it.heap_index();
+    let next = Value::from_bits(unsafe { *regs.add(next_reg) });
+    // An iterator object over an Array, a Map or a Set, and a Map or a Set
+    // itself: the rest of the function is for the others.
+    match vm.heap.get(it_heap_idx) {
+        HeapObj::Iterator { .. } if vm.is_iter_next(next) => {
+            if let Some(step) = vm.iter_live_step(it_heap_idx, PAIR) {
+                // SAFETY: registers of this activation.
+                unsafe {
+                    if let Some(v) = step {
+                        *regs.add(value_dst) = v.bits();
+                    }
+                    *regs.add(done_dst) = Value::bool(step.is_none()).bits();
+                }
+                iterstats::native_step();
+                return 0;
+            }
+        }
+        HeapObj::Map { .. } | HeapObj::Set(_) => {
+            // SAFETY: as above.
+            let cursor = Value::from_bits(unsafe { *regs.add(idx_reg as usize) });
+            if let Some(step) = vm.coll_loop_step(it, cursor, PAIR) {
+                // SAFETY: as above.
+                unsafe {
+                    if let Some((v, cursor)) = step {
+                        *regs.add(value_dst) = v.bits();
+                        *regs.add(idx_reg as usize) = cursor.bits();
+                    }
+                    *regs.add(done_dst) = Value::bool(step.is_none()).bits();
+                }
+                iterstats::native_step();
+                return 0;
+            }
+        }
+        _ => {}
+    }
     // A user iterator whose `next` (cached by IterPrime) has an entry that
     // makes the step without its result object.
-    let next = Value::from_bits(unsafe { *regs.add(next_reg) });
     if next.is_heap() && matches!(vm.heap.get(it_heap_idx), HeapObj::Object(_)) {
         let (value, done) = match vm.iter_direct_step(it, next) {
             Some(IterStep::Value(v)) => (v, Value::FALSE),
@@ -21713,21 +21776,6 @@ fn jit_iter_next_builtin(vm: &mut Vm, regs: *mut u64, packed: u64, idx_reg: u32)
             }
             None => {}
         }
-    }
-    // ── plain Set or Map positional walk ── skips tombstones (`Value::HOLE`)
-    // without leaving native code or requiring a frame.
-    // A Map's `[k, v]` comes from the pooled array allocator.
-    let cursor = Value::from_bits(unsafe { *regs.add(idx_reg as usize) });
-    if let Some(step) = vm.coll_loop_step(it, cursor) {
-        unsafe {
-            if let Some((v, cursor)) = step {
-                *regs.add(value_dst) = v.bits();
-                *regs.add(idx_reg as usize) = cursor.bits();
-            }
-            *regs.add(done_dst) = Value::bool(step.is_none()).bits();
-        }
-        iterstats::native_step();
-        return 0;
     }
     // ── plain flat-ASCII String positional walk ── yields interned 1-byte
     // strings (`0..128`) without allocation or requiring a frame.
@@ -21876,7 +21924,7 @@ fn jit_iter_next_builtin(vm: &mut Vm, regs: *mut u64, packed: u64, idx_reg: u32)
                     return r;
                 }
                 if r == crate::codegen::SELF_CALL_DEOPT {
-                    return match vm.iter_next_step(base, it, value_dst, done_dst, idx_reg as u16, next_reg as u16) {
+                    return match vm.iter_next_step(base, it, value_dst, done_dst, idx_reg as u16, next_reg as u16, PAIR) {
                         Ok(()) => {
                             iterstats::native_step();
                             0
@@ -21897,7 +21945,7 @@ fn jit_iter_next_builtin(vm: &mut Vm, regs: *mut u64, packed: u64, idx_reg: u32)
     // A user `next` runs here: past this point a Rust unwind must not reach the
     // native frames, and the step must not replay.
     catch_effectful_jit_u64(|| {
-        match vm.iter_next_step(base, it, value_dst, done_dst, idx_reg as u16, next_reg as u16) {
+        match vm.iter_next_step(base, it, value_dst, done_dst, idx_reg as u16, next_reg as u16, PAIR) {
             Ok(()) => {
                 iterstats::native_step();
                 0
