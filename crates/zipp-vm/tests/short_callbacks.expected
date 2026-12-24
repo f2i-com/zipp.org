@@ -1,0 +1,171 @@
+map
+ inc:[] [2] [2,3,4] [2,3,4,5,6,7,8,9] [2,3,4,5,6,7,8,9,10] [2.5,3.5,1] [2,2147483648,2] [2,'a1',4] [2,1,3,NaN] [2,-,4] [-,-,2] [2,1] ['x1','1','yz1'] ['[object Object]1','[object Object]1','[object Object]1'] TypeError TypeError [NaN,2] [4,5,8]
+ odd:[] [true] [true,false,true] [true,false,true,false,true,false,true,false] [true,false,true,false,true,false,true,false,true] [false,false,false] [true,true,true] [true,false,true] [true,false,false,false] [true,-,true] [-,-,true] [true,false] [false,false,false] [false,false,false] TypeError TypeError [false,true] [true,false,true]
+ big:[] [false] [false,false,true] [false,false,true,true,true,true,true,true] [false,false,true,true,true,true,true,true,true] [false,true,false] [false,true,false] [false,false,true] [false,false,false,false] [false,-,true] [-,-,false] [false,false] [false,false,false] [false,false,false] [false,false] TypeError [false,false] [true,true,true]
+ id:[] [1] [1,2,3] [1,2,3,4,5,6,7,8] [1,2,3,4,5,6,7,8,9] [1.5,2.5,-0] [1,2147483647,1] [1,'a',3] [1,null,2,undefined] [1,-,3] [-,-,1] [true,false] ['x','','yz'] [{"q":1},{"q":0,"z":1},{"z":1,"q":"k"}] [1,2] [1,Symbol(Symbol.iterator)] [NaN,1] [3,4,{}]
+ nth:[] [1] [1,4,7] [1,4,7,10,13,16,19,22] [1,4,7,10,13,16,19,22,25] [1.5,4.5,4] [1,2147483649,5] [1,'2a',7] [1,2,6,NaN] [1,-,7] [-,-,5] [1,2] ['0x','2','4yz'] ['0[object Object]','2[object Object]','4[object Object]'] TypeError TypeError [NaN,3] [3,6,11]
+ last:[] [true] [false,false,true] [false,false,false,false,false,false,false,true] [false,false,false,false,false,false,false,false,true] [false,false,true] [false,false,true] [false,false,true] [false,false,false,true] [false,-,true] [-,-,true] [false,true] [false,false,true] [false,false,true] [false,true] [false,true] [false,true] [false,false,true]
+ sum:[] [1] [1,3,5] [1,3,5,7,9,11,13,15] [1,3,5,7,9,11,13,15,17] [1.5,3.5,2] [1,2147483648,3] [1,'a1',5] [1,1,4,NaN] [1,-,5] [-,-,3] [1,1] ['x0','1','yz2'] ['[object Object]0','[object Object]1','[object Object]2'] TypeError TypeError [NaN,2] [3,5,9]
+ sumAt:[] [1] [NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN] [NaN,NaN,NaN] [NaN,NaN,NaN] [NaN,'aNaN',NaN] [NaN,NaN,NaN,NaN] [NaN,-,NaN] [-,-,NaN] [NaN,NaN] ['xNaN','NaN','yzNaN'] ['[object Object]NaN','[object Object]NaN','[object Object]NaN'] TypeError TypeError [NaN,NaN] [NaN,NaN,NaN]
+ prop:[] [undefined] [undefined,undefined,undefined] [undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined] [undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined] [undefined,undefined,undefined] [undefined,undefined,undefined] [undefined,undefined,undefined] TypeError [undefined,-,undefined] [-,-,undefined] [undefined,undefined] [undefined,undefined,undefined] [1,0,'k'] [undefined,undefined] [undefined,undefined] [undefined,undefined] [undefined,undefined,undefined]
+ neg:[] [-1] [-1,-2,-3] [-1,-2,-3,-4,-5,-6,-7,-8] [-1,-2,-3,-4,-5,-6,-7,-8,-9] [-1.5,-2.5,0] [-1,-2147483647,-1] [-1,NaN,-3] [-1,-0,-2,NaN] [-1,-,-3] [-,-,-1] [-1,-0] [NaN,-0,NaN] [NaN,NaN,NaN] [-1,-2] TypeError [NaN,-1] [-3,-4,-7]
+ str:[] ['v1'] ['v1','v2','v3'] ['v1','v2','v3','v4','v5','v6','v7','v8'] ['v1','v2','v3','v4','v5','v6','v7','v8','v9'] ['v1.5','v2.5','v0'] ['v1','v2147483647','v1'] ['v1','va','v3'] ['v1','vnull','v2','vundefined'] ['v1',-,'v3'] [-,-,'v1'] ['vtrue','vfalse'] ['vx','v','vyz'] ['v[object Object]','v[object Object]','v[object Object]'] ['v1','v2'] TypeError ['vNaN','v1'] ['v3','v4','v7']
+ obj:[] [{"v":1}] [{"v":1},{"v":2},{"v":3}] [{"v":1},{"v":2},{"v":3},{"v":4},{"v":5},{"v":6},{"v":7},{"v":8}] [{"v":1},{"v":2},{"v":3},{"v":4},{"v":5},{"v":6},{"v":7},{"v":8},{"v":9}] [{"v":1.5},{"v":2.5},{"v":0}] [{"v":1},{"v":2147483647},{"v":1}] [{"v":1},{"v":"a"},{"v":3}] [{"v":1},{"v":null},{"v":2},{}] [{"v":1},-,{"v":3}] [-,-,{"v":1}] [{"v":true},{"v":false}] [{"v":"x"},{"v":""},{"v":"yz"}] [{"v":{"q":1}},{"v":{"q":0,"z":1}},{"v":{"z":1,"q":"k"}}] TypeError [{"v":1},{}] [{"v":null},{"v":1}] [{"v":3},{"v":4},{"v":{}}]
+filter
+ inc:[] [1] [1,2,3] [1,2,3,4,5,6,7,8] [1,2,3,4,5,6,7,8,9] [1.5,2.5,-0] [1,2147483647,1] [1,'a',3] [1,null,2] [1,3] [1] [true,false] ['x','','yz'] [{"q":1},{"q":0,"z":1},{"z":1,"q":"k"}] TypeError TypeError [1] [3,4,{}]
+ odd:[] [1] [1,3] [1,3,5,7] [1,3,5,7,9] [] [1,2147483647,1] [1,3] [1] [1,3] [1] [true] [] [] TypeError TypeError [1] [3,{}]
+ big:[] [] [3] [3,4,5,6,7,8] [3,4,5,6,7,8,9] [2.5] [2147483647] [3] [] [3] [] [] [] [] [] TypeError [] [3,4,{}]
+ id:[] [1] [1,2,3] [1,2,3,4,5,6,7,8] [1,2,3,4,5,6,7,8,9] [1.5,2.5] [1,2147483647,1] [1,'a',3] [1,2] [1,3] [1] [true] ['x','yz'] [{"q":1},{"q":0,"z":1},{"z":1,"q":"k"}] [1,2] [1,Symbol(Symbol.iterator)] [1] [3,4,{}]
+ nth:[] [1] [1,2,3] [1,2,3,4,5,6,7,8] [1,2,3,4,5,6,7,8,9] [1.5,2.5,-0] [1,2147483647,1] [1,'a',3] [1,null,2] [1,3] [1] [true,false] ['x','','yz'] [{"q":1},{"q":0,"z":1},{"z":1,"q":"k"}] TypeError TypeError [1] [3,4,{}]
+ last:[] [1] [3] [8] [9] [-0] [1] [3] [undefined] [3] [1] [false] ['yz'] [{"z":1,"q":"k"}] [2] [Symbol(Symbol.iterator)] [1] [{}]
+ sum:[] [1] [1,2,3] [1,2,3,4,5,6,7,8] [1,2,3,4,5,6,7,8,9] [1.5,2.5,-0] [1,2147483647,1] [1,'a',3] [1,null,2] [1,3] [1] [true,false] ['x','','yz'] [{"q":1},{"q":0,"z":1},{"z":1,"q":"k"}] TypeError TypeError [1] [3,4,{}]
+ sumAt:[] [1] [] [] [] [] [] ['a'] [] [] [] [] ['x','','yz'] [{"q":1},{"q":0,"z":1},{"z":1,"q":"k"}] TypeError TypeError [] []
+ prop:[] [] [] [] [] [] [] [] TypeError [] [] [] [] [{"q":1},{"z":1,"q":"k"}] [] [] [] []
+ neg:[] [1] [1,2,3] [1,2,3,4,5,6,7,8] [1,2,3,4,5,6,7,8,9] [1.5,2.5] [1,2147483647,1] [1,3] [1,2] [1,3] [1] [true] [] [] [1,2] TypeError [1] [3,4,{}]
+ str:[] [1] [1,2,3] [1,2,3,4,5,6,7,8] [1,2,3,4,5,6,7,8,9] [1.5,2.5,-0] [1,2147483647,1] [1,'a',3] [1,null,2,undefined] [1,3] [1] [true,false] ['x','','yz'] [{"q":1},{"q":0,"z":1},{"z":1,"q":"k"}] [1,2] TypeError [NaN,1] [3,4,{}]
+ obj:[] [1] [1,2,3] [1,2,3,4,5,6,7,8] [1,2,3,4,5,6,7,8,9] [1.5,2.5,-0] [1,2147483647,1] [1,'a',3] [1,null,2,undefined] [1,3] [1] [true,false] ['x','','yz'] [{"q":1},{"q":0,"z":1},{"z":1,"q":"k"}] [1,2] [1,Symbol(Symbol.iterator)] [NaN,1] [3,4,{}]
+forEach
+ inc:undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined TypeError TypeError undefined undefined
+ odd:undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined TypeError TypeError undefined undefined
+ big:undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined TypeError undefined undefined
+ id:undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined
+ nth:undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined TypeError TypeError undefined undefined
+ last:undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined
+ sum:undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined TypeError TypeError undefined undefined
+ sumAt:undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined TypeError TypeError undefined undefined
+ prop:undefined undefined undefined undefined undefined undefined undefined undefined TypeError undefined undefined undefined undefined undefined undefined undefined undefined undefined
+ neg:undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined TypeError undefined undefined
+ str:undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined TypeError undefined undefined
+ obj:undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined
+some
+ inc:false true true true true true true true true true true true true true true true true true
+ odd:false true true true true false true true true true true true false false true true true true
+ big:false false true true true true true true false true false false false false false TypeError false true
+ id:false true true true true true true true true true true true true true true true true true
+ nth:false true true true true true true true true true true true true true true true true true
+ last:false true true true true true true true true true true true true true true true true true
+ sum:false true true true true true true true true true true true true true true true true true
+ sumAt:false true false false false false false true false false false false true true TypeError TypeError false false
+ prop:false false false false false false false false TypeError false false false false true false false false false
+ neg:false true true true true true true true true true true true false false true true true true
+ str:false true true true true true true true true true true true true true true true true true
+ obj:false true true true true true true true true true true true true true true true true true
+every
+ inc:true true true true true true true true false true true true true true TypeError TypeError false true
+ odd:true true false false false false true false false true true false false false TypeError TypeError false false
+ big:true false false false false false false false false false false false false false false false false true
+ id:true true true true true false true true false true true false false true true true false true
+ nth:true true true true true true true true false true true true true true TypeError TypeError false true
+ last:true true false false false false false false false false true false false false false false false false
+ sum:true true true true true true true true false true true true true true TypeError TypeError false true
+ sumAt:true true false false false false false false false false false false true true false TypeError false false
+ prop:true false false false false false false false false false false false false false false false false false
+ neg:true true true true true false true false false true true false false false true TypeError false true
+ str:true true true true true true true true true true true true true true true TypeError true true
+ obj:true true true true true true true true true true true true true true true true true true
+find
+ inc:undefined 1 1 1 1 1.5 1 1 1 1 1 true 'x' {"q":1} 1 1 1 3
+ odd:undefined 1 1 1 1 undefined 1 1 1 1 1 true undefined undefined 1 1 1 3
+ big:undefined undefined 3 3 3 2.5 2147483647 3 undefined 3 undefined undefined undefined undefined undefined TypeError undefined 3
+ id:undefined 1 1 1 1 1.5 1 1 1 1 1 true 'x' {"q":1} 1 1 1 3
+ nth:undefined 1 1 1 1 1.5 1 1 1 1 1 true 'x' {"q":1} 1 1 1 3
+ last:undefined 1 3 8 9 -0 1 3 undefined 3 1 false 'yz' {"z":1,"q":"k"} 2 Symbol(Symbol.iterator) 1 {}
+ sum:undefined 1 1 1 1 1.5 1 1 1 1 1 true 'x' {"q":1} 1 1 1 3
+ sumAt:undefined 1 undefined undefined undefined undefined undefined 'a' undefined undefined undefined undefined 'x' {"q":1} TypeError TypeError undefined undefined
+ prop:undefined undefined undefined undefined undefined undefined undefined undefined TypeError TypeError TypeError undefined undefined {"q":1} undefined undefined undefined undefined
+ neg:undefined 1 1 1 1 1.5 1 1 1 1 1 true undefined undefined 1 1 1 3
+ str:undefined 1 1 1 1 1.5 1 1 1 1 undefined true 'x' {"q":1} 1 1 NaN 3
+ obj:undefined 1 1 1 1 1.5 1 1 1 1 undefined true 'x' {"q":1} 1 1 NaN 3
+findIndex
+ inc:-1 0 0 0 0 0 0 0 0 0 2 0 0 0 0 0 1 0
+ odd:-1 0 0 0 0 -1 0 0 0 0 2 0 -1 -1 0 0 1 0
+ big:-1 -1 2 2 2 1 1 2 -1 2 -1 -1 -1 -1 -1 TypeError -1 0
+ id:-1 0 0 0 0 0 0 0 0 0 2 0 0 0 0 0 1 0
+ nth:-1 0 0 0 0 0 0 0 0 0 2 0 0 0 0 0 1 0
+ last:-1 0 2 7 8 2 2 2 3 2 2 1 2 2 1 1 1 2
+ sum:-1 0 0 0 0 0 0 0 0 0 2 0 0 0 0 0 1 0
+ sumAt:-1 0 -1 -1 -1 -1 -1 1 -1 -1 -1 -1 0 0 TypeError TypeError -1 -1
+ prop:-1 -1 -1 -1 -1 -1 -1 -1 TypeError TypeError TypeError -1 -1 0 -1 -1 -1 -1
+ neg:-1 0 0 0 0 0 0 0 0 0 2 0 -1 -1 0 0 1 0
+ str:-1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+ obj:-1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+reduce
+ inc:10 11 13 18 19 13 13 13 14 12 11 12 13 13 12 12 12 13
+ odd:10 false false false false false false false false false false false false false false false false false
+ big:10 true false false false false false false false false true false false false false false false false
+ id:10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10
+ nth:10 12 22 82 100 18 4294967308 NaN NaN 18 12 12 NaN NaN TypeError TypeError NaN 38
+ last:10 false false false false false false false false false false false false false TypeError TypeError false false
+ sum:10 11 16 46 55 14 2147483659 '11a3' NaN 14 11 11 '10xyz' '10[object Object][object Object][object Object]' TypeError TypeError NaN 24
+ sumAt:10 10 18 178 250 12.5 2147483659 NaN NaN 16 12 10 NaN NaN TypeError TypeError NaN 28
+ prop:10 undefined TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError undefined TypeError TypeError TypeError TypeError TypeError TypeError TypeError
+ neg:10 -10 -10 10 -10 -10 -10 -10 10 10 -10 10 -10 -10 10 10 10 -10
+ str:10 'v10' 'vvv10' 'vvvvvvvv10' 'vvvvvvvvv10' 'vvv10' 'vvv10' 'vvv10' 'vvvv10' 'vv10' 'v10' 'vv10' 'vvv10' 'vvv10' 'vv10' 'vv10' 'vv10' 'vvv10'
+ obj:10 {"v":10} {"v":{"v":{"v":10}}} {"v":{"v":{"v":{"v":{"v":{"v":{"v":{"v":10}}}}}}}} {"v":{"v":{"v":{"v":{"v":{"v":{"v":{"v":{"v":10}}}}}}}}} {"v":{"v":{"v":10}}} {"v":{"v":{"v":10}}} {"v":{"v":{"v":10}}} {"v":{"v":{"v":{"v":10}}}} {"v":{"v":10}} {"v":10} {"v":{"v":10}} {"v":{"v":{"v":10}}} {"v":{"v":{"v":10}}} {"v":{"v":10}} {"v":{"v":10}} {"v":{"v":10}} {"v":{"v":{"v":10}}}
+fold
+ inc:TypeError 1 3 8 9 3.5 3 3 4 2 1 2 'x11' '[object Object]11' 2 2 NaN 5
+ odd:TypeError 1 true true true false true true true true 1 true false false true true false true
+ big:TypeError 1 false false false false false false false false 1 false false false false false false false
+ id:TypeError 1 1 1 1 1.5 1 1 1 1 1 true 'x' {"q":1} 1 1 NaN 3
+ nth:TypeError 1 11 71 89 6.5 4294967297 NaN NaN 7 1 1 'NaN0x' 'NaNNaN[object Object]' TypeError TypeError NaN 25
+ last:TypeError 1 false false false false false false false false 1 false false false TypeError TypeError false false
+ sum:TypeError 1 6 36 45 4 2147483649 '1a3' NaN 4 1 1 'xyz' '[object Object][object Object][object Object]' TypeError TypeError NaN 14
+ sumAt:TypeError 1 9 169 241 4 2147483650 NaN NaN 7 1 1 'x0NaN' '[object Object]NaNNaN' TypeError TypeError NaN 21
+ prop:TypeError 1 TypeError TypeError TypeError TypeError TypeError TypeError TypeError undefined 1 undefined TypeError undefined undefined undefined undefined TypeError
+ neg:TypeError 1 1 -1 1 1.5 1 1 -1 -1 1 -1 NaN NaN -1 -1 NaN 3
+ str:TypeError 1 'vv1' 'vvvvvvv1' 'vvvvvvvv1' 'vv1.5' 'vv1' 'vv1' 'vvv1' 'v1' 1 'vtrue' 'vvx' 'vv[object Object]' 'v1' 'v1' 'vNaN' 'vv3'
+ obj:TypeError 1 {"v":{"v":1}} {"v":{"v":{"v":{"v":{"v":{"v":{"v":1}}}}}}} {"v":{"v":{"v":{"v":{"v":{"v":{"v":{"v":1}}}}}}}} {"v":{"v":1.5}} {"v":{"v":1}} {"v":{"v":1}} {"v":{"v":{"v":1}}} {"v":1} 1 {"v":true} {"v":{"v":"x"}} {"v":{"v":{"q":1}}} {"v":1} {"v":1} {"v":null} {"v":{"v":3}}
+[11,12] [11,12] true
+TypeError TypeError TypeError TypeError
+TypeError TypeError TypeError TypeError
+TypeError TypeError TypeError TypeError
+TypeError TypeError TypeError TypeError
+TypeError TypeError TypeError TypeError
+[] false TypeError 'seed'
+[] false TypeError 'seed'
+[] false TypeError 'seed'
+[] false TypeError 'seed'
+[] false TypeError 'seed'
+[] false TypeError 'seed'
+TypeError TypeError TypeError TypeError
+TypeError TypeError TypeError TypeError
+TypeError TypeError TypeError TypeError
+TypeError TypeError TypeError TypeError
+TypeError TypeError TypeError TypeError
+TypeError TypeError 1 TypeError
+[1] true 1 NaN
+[1] true 1 'seed'
+['1'] true 1 'seed'
+[true] true 1 true
+[1] true 1 'seed'
+TypeError TypeError undefined 5
+grow [true,true,true,true]/5 [1,2,3,4]/5 true/4 true/5 1/4 0/4
+shrink [true,true,-,-]/2 [1,2]/2 true/4 true/2 1/4 0/4
+empty [1,-,-,-]/0 [1]/0 true/0 true/0 1/0 0/0
+later [1,2,'new',4]/4 [1,2,'new',4]/4 true/4 true/4 1/4 0/4
+hole [1,-,3,4]/4 [1,3,4]/4 true/4 true/4 1/4 0/4
+proto [1,2,3,4]/4 [1,2,3,4]/4 true/4 true/4 1/4 0/4
+own [1,2,'got',4]/4 [1,2,'got',4]/4 true/4 true/4 1/4 0/4
+sort [1,3,2,1]/4 [1,3,2,1]/4 true/4 true/4 1/4 0/4
+itself [1,2,3,4]/4 [1,2,3,4]/4 true/4 true/4 1/4 0/4
+33
+map:at 2:3 filter:at 2:3 forEach:at 2:3 some:none:1 every:none:2 find:none:1 reduce:none:4
+TypeError TypeError [1,undefined]
+[0,2,0] [598,600,299] 400
+['p399'] [] []
+['1s','2s']
+[2]
+[{"x":1,"s":"a1399"},{"x":2,"s":"a2399"},{"x":3,"s":"a3399"}]
+[3,4]
+|b399b399|cc
+true [2,3,4]
+[2,3] [5,6] ['11','21']
+own
+proto 2
+{"0":2,"1":3,"made":2}
+{"0":6,"1":7,"all":2}
+[6,7]
+[2,'up1',4] ['up']
+[2,-,4]
+patched 2
+[2,3]

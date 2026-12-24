@@ -62,6 +62,31 @@ env_off_switch! {
     fn map_one_prefetch_enabled() = "ZIPP_NO_MAP_ONE_PREFETCH"
 }
 
+env_off_switch! {
+    /// Send a callback method of a short Array to the driver of any length.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    fn short_cb_enabled() = "ZIPP_NO_SHORT_ARRAY_CB"
+}
+
+/// The longest Array `Vm::array_cb_short` runs itself.
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) const SHORT_CB: usize = 8;
+
+/// The elements of short Arrays a callback is called for, one by one, while
+/// it has no register entry, before the fused kernels take it back.
+#[cfg(jit_native)]
+const SHORT_CB_WARM: u16 = 4096;
+
+/// A callback method under way: the elements before `at` were handled, of an
+/// Array of `len` when it began.
+#[derive(Clone, Copy)]
+pub(crate) struct CbDone<'a> {
+    at: usize,
+    len: usize,
+    /// What `map` or `filter` kept so far, or `reduce`'s accumulator.
+    kept: &'a [Value],
+}
+
 /// A callback method `Vm::array_cb_lane` sends straight to its driver.
 #[derive(Clone, Copy)]
 pub(crate) enum CbLane {
@@ -1485,7 +1510,7 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         mode: EachMode,
         this_arg: Value,
     ) -> Result<Option<Value>, Thrown> {
-        self.array_each_inner(idx, cb, mode, this_arg, false, false)
+        self.array_each_inner(idx, cb, mode, this_arg, false, false, None)
     }
 
     pub(crate) fn array_each_plain<const SHORT_EXIT: bool>(
@@ -1526,10 +1551,172 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
                     return Ok(Some(Value::heap(self.heap.alloc_array_single_thin(value))));
                 }
                 drop(_gc);
-                return self.array_each_inner(idx, cb, mode, this_arg, true, deopted);
+                return self.array_each_inner(idx, cb, mode, this_arg, true, deopted, None);
             }
         }
-        self.array_each_inner(idx, cb, mode, this_arg, plain, false)
+        self.array_each_inner(idx, cb, mode, this_arg, plain, false, None)
+    }
+
+    /// A callback method of plain Array `idx`, of at most [`SHORT_CB`]
+    /// elements, over a callback with a register entry (`d3_cb_target`): a
+    /// loop of those calls, without the fused kernel, the buffer, the window
+    /// and the roots the drivers of any length set up (the callback of a
+    /// `some` over three elements was a fifth of its time). An element that
+    /// cannot go that way sends the rest to those drivers. `None`: nothing
+    /// ran, and they do it all. `second` is `reduce`'s seed, or `thisArg`.
+    /// The answer is `jit_array_callback`'s, in a register: a `Result` goes
+    /// through memory, written in parts and read whole.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn array_cb_short(
+        &mut self,
+        idx: u32,
+        lane: CbLane,
+        cb: Value,
+        second: Option<Value>,
+    ) -> Option<u64> {
+        let len = self.heap.arr_mirror_len_fast(idx).filter(|&n| n <= SHORT_CB)?;
+        if !cb.is_heap() || !short_cb_enabled() || self.native_callee_realm.is_some() {
+            return None;
+        }
+        let fid = self.heap.hot_mirror_of(cb.heap_index()).fid;
+        if len == 0 {
+            // Nothing to call, but only a function may be asked to.
+            if fid >= crate::heap::FID_MIRROR_FUNC_MAX {
+                return None;
+            }
+            return Some(
+                match lane {
+                    CbLane::Scan(kind) => kind.rest(),
+                    CbLane::Each(EachMode::ForEach) => Value::UNDEFINED,
+                    CbLane::Each(_) if self.array_species_proto_is_default() => {
+                        Value::heap(self.heap.alloc_array_ready(&[])?)
+                    }
+                    CbLane::Each(_) => return None,
+                    CbLane::Reduce => second?,
+                }
+                .bits(),
+            );
+        }
+        if self.jit.d3_table.get(fid as usize).is_none_or(|&e| e == 0) {
+            return None;
+        }
+        let (bridge, entry, cb_idx) = self.d3_cb_target(cb)?;
+        // `map` and `filter` make their result before the first call, by a
+        // species lookup nothing can observe here.
+        if matches!(lane, CbLane::Each(EachMode::Map | EachMode::Filter)) && !self.array_species_proto_is_default() {
+            return None;
+        }
+        let reduce = matches!(lane, CbLane::Reduce);
+        let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+        let recv = Value::heap(idx);
+        let mut kept = [Value::UNDEFINED; SHORT_CB];
+        let (mut n, mut at) = (0usize, 0usize);
+        let this_bits = if reduce { Value::UNDEFINED } else { second.unwrap_or(Value::UNDEFINED) }.bits();
+        if reduce {
+            n = 1;
+            kept[0] = match second {
+                Some(seed) => seed,
+                None => {
+                    at = 1;
+                    self.heap.arr_mirror_get_fast(idx, 0)?
+                }
+            };
+        }
+        let gc = self.gc_lock_guard();
+        while at < len {
+            let Some(v) = self.array_live_element(idx, at).filter(|_| !self.heap.gc_requested()) else { break };
+            let i = Value::int(at as i32).bits();
+            let r = if reduce {
+                bridge(entry, vm_ptr, this_bits, cb_idx, kept[0].bits(), v.bits(), i)
+            } else {
+                bridge(entry, vm_ptr, this_bits, cb_idx, v.bits(), i, recv.bits())
+            };
+            if r == crate::codegen::SELF_CALL_DEOPT {
+                break;
+            }
+            let r = Value::from_bits(r);
+            match lane {
+                CbLane::Reduce => kept[0] = r,
+                CbLane::Each(EachMode::ForEach) => {}
+                CbLane::Each(EachMode::Map) => {
+                    kept[at & (SHORT_CB - 1)] = r;
+                    n = at + 1;
+                }
+                CbLane::Each(EachMode::Filter) => {
+                    kept[n & (SHORT_CB - 1)] = v;
+                    n += self.truthy(r) as usize;
+                }
+                CbLane::Scan(kind) => {
+                    if let Some(answer) = kind.hit(self.truthy(r), v, at) {
+                        return Some(answer.bits());
+                    }
+                }
+            }
+            at += 1;
+        }
+        let kept = &kept[..n.min(SHORT_CB)];
+        if at < len {
+            drop(gc);
+            return Some(self.array_cb_rest(idx, lane, cb, this_bits, CbDone { at, len, kept }));
+        }
+        let answer = match lane {
+            CbLane::Reduce => kept[0],
+            CbLane::Each(EachMode::ForEach) => Value::UNDEFINED,
+            CbLane::Each(_) => {
+                let ready = if n <= crate::heap::READY_ARRAY_CAP { self.heap.alloc_array_ready(kept) } else { None };
+                Value::heap(ready.unwrap_or_else(|| {
+                    let out = self.heap.take_arr_from_slice(kept);
+                    self.heap.alloc_array_settled(out)
+                }))
+            }
+            CbLane::Scan(kind) => kind.rest(),
+        };
+        Some(answer.bits())
+    }
+
+    /// Whether a fused kernel may run `cb` over an Array of `len`. Making one
+    /// ready costs more than a register entry's calls over a short Array, and
+    /// a callback only ever fused is never called, so it never gets that
+    /// entry: over short Arrays it is called until it has one, or has had
+    /// [`SHORT_CB_WARM`] elements.
+    #[cfg(jit_native)]
+    fn cb_kernel_ok(&mut self, cb: Value, len: usize) -> bool {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if len <= SHORT_CB && short_cb_enabled() && cb.is_heap() {
+            let fid = self.heap.hot_mirror_of(cb.heap_index()).fid;
+            let seen = &mut self.short_cb_warm[(fid & 255) as usize];
+            if *seen < SHORT_CB_WARM && self.jit.d3_table.get(fid as usize).is_none_or(|&e| e == 0) {
+                *seen += len as u16;
+                return false;
+            }
+        }
+        let _ = (cb, len);
+        true
+    }
+
+    /// The elements `array_cb_short` left.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    #[cold]
+    #[inline(never)]
+    fn array_cb_rest(
+        &mut self,
+        idx: u32,
+        lane: CbLane,
+        cb: Value,
+        this_bits: u64,
+        done: CbDone,
+    ) -> u64 {
+        let this_arg = Value::from_bits(this_bits);
+        let answer = match lane {
+            CbLane::Reduce => self.array_reduce(idx, &[cb], Some(done)),
+            CbLane::Scan(kind) => self.array_scan(idx, kind, &[cb, this_arg], Some(done)),
+            CbLane::Each(mode) => self.array_each_inner(idx, cb, mode, this_arg, true, true, Some(done)),
+        };
+        match answer {
+            Ok(v) => v.expect("a callback method under way answers").bits(),
+            Err(t) => self.jit_thrown_to_sentinel(t),
+        }
     }
 
     /// Return the single mapped element. The caller holds the GC lock and
@@ -1573,6 +1760,7 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         this_arg: Value,
         plain_proto: bool,
         _map_one_deopted: bool,
+        done: Option<CbDone>,
     ) -> Result<Option<Value>, Thrown> {
         // IsCallable(callback) precedes iteration: map/filter/forEach on an EMPTY
         // array with a non-callable callback must still throw TypeError.
@@ -1595,8 +1783,9 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         // under `_gc`. Only the initial length is captured here (no throwaway
         // `array_snapshot` clone). The callback-family routing gate admits only a
         // real, non-overlaid, non-virtual Array. Holes are handled live.
-        let snapshot_len = match self.heap.get(idx) {
-            HeapObj::Array(items) => items.len(),
+        let snapshot_len = match (done, self.heap.get(idx)) {
+            (Some(d), _) => d.len,
+            (None, HeapObj::Array(items)) => items.len(),
             _ => 0,
         };
         // The receiver passed to the callback as its 3rd argument.
@@ -1624,6 +1813,8 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         // accessors on `Sub.prototype`); only arbitrary custom species yield a
         // pre-allocated `species_target`.
         let (species_target, species_sub_proto) = match mode {
+            // `array_cb_short` proved the default species when it began.
+            _ if done.is_some() => (None, None),
             EachMode::ForEach => (None, None),
             EachMode::Map | EachMode::Filter => {
                 let slen = if matches!(mode, EachMode::Map) {
@@ -1672,6 +1863,7 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         // (`arr.filter(Boolean)` and all-string `arr.map(String)`): zero JS
         // callback dispatch, zero register window, zero rooting overhead.
         if species_target.is_none()
+            && done.is_none()
             && matches!(mode, EachMode::Filter)
             && self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::Boolean, cb)
             && !self.array_elements_overlaid(idx)
@@ -1690,6 +1882,7 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
             return Ok(Some(finish(self, filtered)));
         }
         if species_target.is_none()
+            && done.is_none()
             && matches!(mode, EachMode::Map)
             && self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::String, cb)
             && !self.array_elements_overlaid(idx)
@@ -1730,13 +1923,16 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         // A species target also rules them out: they fill `out` densely instead of
         // running CreateDataPropertyOrThrow per element.
         #[cfg(jit_native)]
-        let kernel_ok = this_arg.is_undefined() && species_target.is_none();
+        let kernel_ok = this_arg.is_undefined() && species_target.is_none() && done.is_none();
         let collect = matches!(mode, EachMode::Map | EachMode::Filter);
         let mut out: Vec<Value> = if collect && species_target.is_none() {
             self.heap.take_arr_buf(snapshot_len)
         } else {
             Vec::new()
         };
+        if let Some(d) = done {
+            out.extend_from_slice(d.kept);
+        }
         #[cfg(not(jit_native))]
         let numeric_callback = if species_target.is_none() {
             use NumericCallback::*;
@@ -1758,9 +1954,9 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         // per-element loop below finishes `[start, len)` correctly (handling
         // coercions and other non-numeric inputs), so a mixed array can never give a wrong answer.
         #[cfg(jit_native)]
-        let mut start = 0usize;
+        let mut start = done.map_or(0, |d| d.at);
         #[cfg(not(jit_native))]
-        let start = 0usize;
+        let start = done.map_or(0, |d| d.at);
         // A species getter can install indexed descriptors. The kernels
         // borrow raw elements, so check overlays after that getter. Both
         // kernels guard number operands individually and accept doubles,
@@ -1768,8 +1964,10 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         #[cfg(jit_native)]
         let first_is_number = kernel_ok
             && snapshot_len >= 2
+            && !matches!(mode, EachMode::ForEach)
             && matches!(self.heap.get(idx), HeapObj::Array(items) if items.first().is_some_and(|v| v.is_number()))
-            && !self.array_elements_overlaid(idx);
+            && !self.array_elements_overlaid(idx)
+            && self.cb_kernel_ok(cb, snapshot_len);
         #[cfg(jit_native)]
         if matches!(mode, EachMode::Map)
             && first_is_number
@@ -3872,7 +4070,13 @@ let kernel: extern "efiapi" fn(
     /// readable where they are. It holds the collector's lock itself, as
     /// `array_each` does, and each predicate call releases it.
     #[inline(never)]
-    pub(crate) fn array_scan(&mut self, idx: u32, kind: ScanKind, args: &[Value]) -> Result<Option<Value>, Thrown> {
+    pub(crate) fn array_scan(
+        &mut self,
+        idx: u32,
+        kind: ScanKind,
+        args: &[Value],
+        done: Option<CbDone>,
+    ) -> Result<Option<Value>, Thrown> {
         let _gc = self.gc_lock_guard();
         let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
         // IsCallable(callback) is checked before any iteration, so an empty
@@ -3886,8 +4090,9 @@ let kernel: extern "efiapi" fn(
         // mutate it or shorten the array). For an index now past the live
         // length: `find`/`findIndex` still visit it with `undefined` (they do
         // not HasProperty-skip), while `some`/`every` skip it.
-        let len = match self.heap.get(idx) {
-            HeapObj::Array(items) => items.len(),
+        let len = match (done, self.heap.get(idx)) {
+            (Some(d), _) => d.len,
+            (None, HeapObj::Array(items)) => items.len(),
             _ => 0,
         };
         if len == 0 {
@@ -3902,7 +4107,8 @@ let kernel: extern "efiapi" fn(
         // Pure-Rust fast lane for intrinsic `Boolean` predicates
         // (e.g. `arr.find(Boolean)`, `arr.some(Boolean)`): `Boolean`
         // ignores `thisArg`, never allocates, and cannot mutate `arr`.
-        if self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::Boolean, cb)
+        if done.is_none()
+            && self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::Boolean, cb)
             && !self.array_proto_has_index
             && !self.proto_of.contains_key(&idx)
         {
@@ -3927,12 +4133,16 @@ let kernel: extern "efiapi" fn(
         // natively; the loop below goes on where it stopped short
         // (a hole, a non-number, a non-Bool result).
         #[cfg(jit_native)]
-        let start = match self.scan_kernel_run(kind.name(), idx, cb, this_arg, len) {
-            ScanRun::Answer(v) => return Ok(Some(v)),
-            ScanRun::From(i) => i,
+        let start = match done {
+            Some(d) => d.at,
+            None if !self.cb_kernel_ok(cb, len) => 0,
+            None => match self.scan_kernel_run(kind.name(), idx, cb, this_arg, len) {
+                ScanRun::Answer(v) => return Ok(Some(v)),
+                ScanRun::From(i) => i,
+            },
         };
         #[cfg(jit_native)]
-        let start = if start < len && len <= i32::MAX as usize {
+        let start = if done.is_none() && start < len && len <= i32::MAX as usize {
             if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
                 let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
                 let this_bits = this_arg.bits();
@@ -3974,7 +4184,7 @@ let kernel: extern "efiapi" fn(
             start
         };
         #[cfg(not(jit_native))]
-        let start = 0usize;
+        let start = done.map_or(0, |d| d.at);
         // A completed native scan needs no callback window.
         if start >= len {
             return Ok(Some(kind.rest()));
@@ -4041,7 +4251,7 @@ let kernel: extern "efiapi" fn(
 
     /// Forward reduction on a real array without overlaid or virtual elements.
     /// Keep the original argument count so an explicit undefined seeds the fold.
-    fn array_reduce(&mut self, idx: u32, args: &[Value]) -> Result<Option<Value>, Thrown> {
+    fn array_reduce(&mut self, idx: u32, args: &[Value], done: Option<CbDone>) -> Result<Option<Value>, Thrown> {
         let gc = self.gc_lock_guard();
         let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
         if !self.is_callable(cb) {
@@ -4052,8 +4262,9 @@ let kernel: extern "efiapi" fn(
         let has_init = args.len() >= 2;
         // A hole at index zero with no seed needs the full
         // HasProperty search for the first present element.
-        let (snapshot_len, first) = match self.heap.get(idx) {
-            HeapObj::Array(items) => (items.len(), items.first().copied()),
+        let (snapshot_len, first) = match (done, self.heap.get(idx)) {
+            (Some(d), _) => (d.len, None),
+            (None, HeapObj::Array(items)) => (items.len(), items.first().copied()),
             _ => (0, None),
         };
         if usize::BITS > 32 && snapshot_len > i32::MAX as usize {
@@ -4062,11 +4273,14 @@ let kernel: extern "efiapi" fn(
         }
         // Seed + first index to process: with an initial value, start at
         // element 0; otherwise the first element seeds and we start at 1.
+        let first_at = done.map_or(if has_init { 0 } else { 1 }, |d| d.at);
         #[cfg(jit_native)]
-        let mut start = if has_init { 0 } else { 1 };
+        let mut start = first_at;
         #[cfg(not(jit_native))]
-        let start = if has_init { 0 } else { 1 };
-        let mut acc = if has_init {
+        let start = first_at;
+        let mut acc = if let Some(d) = done {
+            d.kept[0]
+        } else if has_init {
             args[1]
         } else if let Some(first) = first {
             if first.is_hole() {
@@ -4090,8 +4304,10 @@ let kernel: extern "efiapi" fn(
         // and the accumulated value (via the in/out acc pointer); the
         // per-element tail below finishes `[start, len)` correctly.
         #[cfg(jit_native)]
-        if self.jit_fused_ok()
+        if done.is_none()
+            && self.jit_fused_ok()
             && self.jit_recurse_depth == 0
+            && self.cb_kernel_ok(cb, snapshot_len)
             && cb.is_heap()
             && start < snapshot_len
             && acc.is_number()
@@ -4172,7 +4388,7 @@ let kernel: extern "efiapi" fn(
         // `param_count <= 3`, `rest_reg.is_none()`, and `arguments_reg.is_none()`,
         // so a D3 reducer can never observe the 4th `array` argument).
         #[cfg(jit_native)]
-        if start < snapshot_len && snapshot_len <= i32::MAX as usize {
+        if done.is_none() && start < snapshot_len && snapshot_len <= i32::MAX as usize {
             if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
                 let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
                 let undef_bits = Value::UNDEFINED.bits();
@@ -4319,8 +4535,8 @@ let kernel: extern "efiapi" fn(
     #[inline(always)]
     pub(crate) fn array_cb_run_plain(&mut self, idx: u32, lane: CbLane, args: &[Value]) -> Result<Option<Value>, Thrown> {
         match lane {
-            CbLane::Reduce => self.array_reduce(idx, args),
-            CbLane::Scan(kind) => self.array_scan(idx, kind, args),
+            CbLane::Reduce => self.array_reduce(idx, args, None),
+            CbLane::Scan(kind) => self.array_scan(idx, kind, args, None),
             CbLane::Each(mode) => self.array_each_plain::<false>(
                 idx,
                 args.first().copied().unwrap_or(Value::UNDEFINED),
@@ -4333,8 +4549,8 @@ let kernel: extern "efiapi" fn(
     #[inline(always)]
     pub(crate) fn array_cb_run(&mut self, idx: u32, lane: CbLane, args: &[Value]) -> Result<Option<Value>, Thrown> {
         match lane {
-            CbLane::Reduce => self.array_reduce(idx, args),
-            CbLane::Scan(kind) => self.array_scan(idx, kind, args),
+            CbLane::Reduce => self.array_reduce(idx, args, None),
+            CbLane::Scan(kind) => self.array_scan(idx, kind, args, None),
             CbLane::Each(mode) => self.array_each(
                 idx,
                 args.first().copied().unwrap_or(Value::UNDEFINED),
@@ -5604,11 +5820,11 @@ let kernel: extern "efiapi" fn(
                 // The driver holds its own lock, released around each callback.
                 drop(gc);
                 let kind = ScanKind::of(name).expect("a predicate search");
-                self.array_scan(idx, kind, args)
+                self.array_scan(idx, kind, args, None)
             }
             "reduce" => {
                 drop(gc);
-                self.array_reduce(idx, args)
+                self.array_reduce(idx, args, None)
             }
             "sort" => {
                 let cmp = arg0;

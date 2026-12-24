@@ -622,6 +622,8 @@ impl<'p> Vm<'p> {
             sym_add_memo: Vec::new(),
             #[cfg(jit_native)]
             class_set_memo: Vec::new(),
+            #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+            short_cb_warm: Box::new([0; 256]),
             #[cfg(jit_native)]
             class_set_memo_raw: 0,
             #[cfg(jit_native)]

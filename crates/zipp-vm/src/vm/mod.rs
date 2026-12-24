@@ -4354,6 +4354,10 @@ pub struct Vm<'p> {
     /// Empty until the first such store.
     #[cfg(jit_native)]
     class_set_memo: Vec<ClassSetMemo>,
+    /// Elements of short Arrays a callback was called for while it had no
+    /// register entry, by its function's low bits (`Vm::cb_kernel_ok`).
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    short_cb_warm: Box<[u16; 256]>,
     /// The getter a read is to call (`helpers_misc::jit_get_prop_miss_acc`),
     /// read by the compiled code that asked, before anything else runs.
     #[cfg(jit_native)]

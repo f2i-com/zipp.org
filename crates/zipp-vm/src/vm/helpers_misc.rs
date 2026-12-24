@@ -7439,6 +7439,14 @@ pub(crate) extern "efiapi" fn jit_array_callback(
             return DECLINE;
         }
         super::builtins::builtin_stats_count(vm, recv, name);
+        #[cfg(not(feature = "safe-sandbox"))]
+        if !vm.heap.arr_mirror_live(idx) {
+            settle_arr_mirror_after_store(vm, idx);
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if let Some(bits) = vm.array_cb_short(idx, lane, cb, (argc == 2).then_some(second)) {
+            return bits;
+        }
         match vm.array_cb_run_plain(idx, lane, &[cb, second][..argc as usize]) {
             Ok(Some(v)) => v.bits(),
             Ok(None) => DECLINE,
