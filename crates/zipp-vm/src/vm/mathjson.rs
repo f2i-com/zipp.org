@@ -821,6 +821,28 @@ impl<'p> Vm<'p> {
         Ok(value)
     }
 
+    /// `JSON.stringify` of a short ASCII string with nothing in it to escape.
+    /// A string has no `toJSON` asked of it, being neither an object nor a
+    /// BigInt, so this is the whole of it.
+    pub(crate) fn json_quote_short(&mut self, v: Value) -> Option<Value> {
+        const MOST: usize = 62;
+        if !v.is_heap() {
+            return None;
+        }
+        let HeapObj::Str(js) = self.heap.get(v.heap_index()) else {
+            return None;
+        };
+        let b = js.as_bytes();
+        if b.len() > MOST || b.iter().any(|&c| c < 0x20 || c >= 0x80 || c == b'"' || c == b'\\') {
+            return None;
+        }
+        let mut buf = [b'"'; MOST + 2];
+        buf[1..=b.len()].copy_from_slice(b);
+        let js = crate::heap::JsStr::from_ascii_slice(&buf[..b.len() + 2]);
+        self.preflight_guest_string_size(MOST + 2).ok()?;
+        Some(Value::heap(self.heap.alloc_js(js)))
+    }
+
     /// Serialize the closed plain-data subset without paying the general
     /// serializer's per-node `toJSON` lookup, key snapshot, version probe and
     /// generic Array length/index dispatch. `None` is a side-effect-free

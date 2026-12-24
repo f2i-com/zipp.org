@@ -1619,12 +1619,45 @@ impl<'p> Vm<'p> {
         hint: &str,
         order: [&str; 2],
     ) -> Result<Value, Thrown> {
+        #[cfg(not(feature = "meter-only"))]
+        if let Some(text) = self.plain_array_text(v) {
+            return Ok(text);
+        }
         self.with_host_roots(&[v], |vm| {
             if let Some(p) = vm.symbol_to_primitive(v, hint)? {
                 return Ok(p);
             }
             vm.ordinary_to_primitive(v, order)
         })
+    }
+
+    /// ToPrimitive, for any hint, of an ordinary array of primitives: the text
+    /// of its `join()`, when there is no `@@toPrimitive` on its chain, its
+    /// `valueOf` is `Object.prototype`'s (which answers the array itself) and
+    /// its `toString` and `join` are the built-in ones. No step of that runs
+    /// code of the program. `None`, with nothing done, for any other object.
+    #[cfg(not(feature = "meter-only"))]
+    fn plain_array_text(&mut self, v: Value) -> Option<Value> {
+        use crate::vm::props::ChainHit;
+        const TO_STRING: usize = 31;
+        if !matches!(self.heap.get(v.heap_index()), HeapObj::Array(_)) || !self.realm_global_objs.is_empty() {
+            return None;
+        }
+        let proto = self.arr_proto;
+        if !matches!(self.chain_cached(proto, "@@toPrimitive")?, ChainHit::Absent) {
+            return None;
+        }
+        let ChainHit::Data(value_of) = self.chain_cached(proto, "valueOf")? else {
+            return None;
+        };
+        if !value_of.is_heap()
+            || !matches!(self.heap.get(value_of.heap_index()), HeapObj::Native(crate::vm::native::PROTO_VALUE_OF))
+            || !self.array_memo_is_intrinsic(TO_STRING, "toString")
+        {
+            return None;
+        }
+        let join = crate::vm::helpers_misc::arr_lane_memo("join", 0)?;
+        self.array_read_fast(v, join, &[])
     }
 
     /// Two operands coerced by `coerce` in evaluation order. The first result

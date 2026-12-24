@@ -1007,6 +1007,7 @@ impl<'p> Vm<'p> {
             spreadable_memo: core::cell::Cell::new((u32::MAX, u32::MAX)),
             obj_proto_add_clear_ver: core::cell::Cell::new(u32::MAX),
             iter_result_shape: None,
+            descriptor_shapes: [None; 2],
             step_tokens: vec![(u32::MAX, 0, 0); crate::vm::STEP_TOKEN_SLOTS].into_boxed_slice(),
             from_async_fn: None,
             async_dispose_fn: None,

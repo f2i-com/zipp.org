@@ -1340,6 +1340,9 @@ impl<'p> Vm<'p> {
             HeapObj::Class(_) | HeapObj::Func(_) | HeapObj::Closure { .. } if key == "prototype" => {
                 self.fn_prototype_read(o)
             }
+            HeapObj::Class(_) | HeapObj::Func(_) | HeapObj::Closure { .. } | HeapObj::Native(_) if key == "name" => {
+                self.callable_name_read(o)
+            }
             HeapObj::Class(_) => self.class_static_data_read(o, key),
             HeapObj::Func(_)
             | HeapObj::Closure { .. }

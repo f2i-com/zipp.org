@@ -15736,6 +15736,11 @@ pub(crate) extern "efiapi" fn jit_get_prop_miss(
     if let Some(bits) = subclass_read(vm, idx, key, false) {
         return bits;
     }
+    if key == "name" {
+        if let Some(name) = vm.callable_name_read(obj) {
+            return name.bits();
+        }
+    }
     if key == "size" && matches!(vm.heap.get(idx), HeapObj::Map { .. } | HeapObj::Set(_)) {
         if let Some(n) = vm.shapeless_read(obj, key) {
             if vm.jit.size_site_gate(site_idx) {

@@ -1328,14 +1328,14 @@ impl<'p> Vm<'p> {
             HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. } => {
                 let raw = self.func(*fid as usize).name.as_str();
                 let name = if raw.starts_with('<') { "" } else { raw };
-                return Some(Value::heap(self.heap.alloc_str_copy(name)));
+                return Some(self.shared_name_str(name));
             }
             HeapObj::BoundResolver { .. } | HeapObj::CombinatorResolver { .. } => {
                 return Some(Value::heap(crate::heap::INTERN_EMPTY));
             }
             HeapObj::NativeClosure { name, .. } => {
                 let name = *name;
-                return Some(Value::heap(self.heap.alloc_str_copy(name)));
+                return Some(self.shared_name_str(name));
             }
             HeapObj::Native(id) => {
                 let id = *id;
@@ -1352,7 +1352,7 @@ impl<'p> Vm<'p> {
                     .map(|(n, _, _)| n)
                     .or_else(|| native::math_method(id).map(|(n, _, _)| n))
                     .or_else(|| native::static_name_length(id).map(|(n, _)| n))?;
-                return Some(Value::heap(self.heap.alloc_str_copy(name)));
+                return Some(self.shared_name_str(name));
             }
             HeapObj::Class(c) => {
                 let name = if c.name.starts_with('<') {
@@ -1376,7 +1376,34 @@ impl<'p> Vm<'p> {
             _ => return None,
         }
         let s = core::str::from_utf8(&stack_buf[..stack_len]).ok()?;
-        Some(Value::heap(self.heap.alloc_str_copy(s)))
+        Some(self.shared_name_str(s))
+    }
+
+    /// The string `name` of a function or a class: the one the key cache holds
+    /// for that text, where it can. Each read of `f.name` made a new one.
+    #[inline]
+    fn shared_name_str(&mut self, name: &str) -> Value {
+        // The cache is keyed by a property's internal text, which spells a
+        // string beginning "@@" another way.
+        if name.starts_with("@@") {
+            return Value::heap(self.heap.alloc_str_copy(name));
+        }
+        match self.cached_key_str_front(name) {
+            Some(v) => v,
+            None => self.alloc_key_str(name.to_string()),
+        }
+    }
+
+    /// `f.name` of a function or class that has the name it was made with.
+    /// `None` for any other value, and where the program changed or removed
+    /// the property.
+    pub(crate) fn callable_name_read(&mut self, f: Value) -> Option<Value> {
+        match self.heap.get(f.heap_index()) {
+            HeapObj::Func(_) | HeapObj::Closure { .. } | HeapObj::Class(_) | HeapObj::Native(_) => {
+                self.callable_intrinsic_value(f, "name")
+            }
+            _ => None,
+        }
     }
 
     /// The current value of a callable's `name`/`length` own property (allocating

@@ -5085,6 +5085,11 @@ impl<'p> Vm<'p> {
             return self.call_value(callee, this_v, &[v]);
         }
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::JsonStringify);
+        if space_v.is_undefined() {
+            if let Some(text) = self.json_quote_short(v) {
+                return Ok(text);
+            }
+        }
         let indent = self.json_indent(space_v);
         let plain = self.json_plain_stringify(v, &indent);
         Ok(match plain {

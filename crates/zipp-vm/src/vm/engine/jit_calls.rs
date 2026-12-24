@@ -2211,6 +2211,15 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 return v.bits();
             }
         }
+        if argc == 2
+            && matches!(op, crate::bytecode::StaticFn::ObjectGetOwnPropertyDescriptor)
+            && self.static_fn_is_intrinsic(op, callee, this_v)
+        {
+            let (o, k) = (self.get_arg(base, arg_base), self.get_arg(base, arg_base + 1));
+            if let Some(d) = self.plain_own_descriptor(o, k) {
+                return d.bits();
+            }
+        }
         let mut small = [Value::UNDEFINED; 8];
         let spill: Vec<Value>;
         let args: &[Value] = if (argc as usize) <= small.len() {
@@ -4303,6 +4312,19 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                                 }
                             }
                         }
+                        // 0c. A builtin that a constructor or a namespace
+                        //     object holds itself (`Object.is(a, b)`,
+                        //     `Reflect.ownKeys(o)`): the site remembers which,
+                        //     as the interpreter's does.
+                        HeapObj::Object(m)
+                            if array_direct
+                                && (m.is_ctor || self.ic_site_native(func_id, ip))
+                                && !crate::vm::is_private_key(key) =>
+                        {
+                            if let Some(id) = self.ic_call_native(func_id, ip, recv, key) {
+                                return self.jit_call_held_native(id, recv, base, arg_base, argc);
+                            }
+                        }
                         // 3. An instance of a class that extends a built-in
                         //    (`tokens.contains(t)`, `nodes.item(i)`,
                         //    `tokens.clear()`): no call cache holds it (it has
@@ -4393,6 +4415,15 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                                 }
                             }
                             return self.jit_frame_call(fid, closure, recv, base, arg_base, argc, ip, callee);
+                        }
+                    }
+                    if array_direct
+                        && recv.is_heap()
+                        && matches!(self.heap.get(recv.heap_index()), HeapObj::Object(m) if m.class.is_none())
+                        && !crate::vm::is_private_key(key)
+                    {
+                        if let Some(id) = self.ic_call_native(func_id, ip, recv, key) {
+                            return self.jit_call_held_native(id, recv, base, arg_base, argc);
                         }
                     }
                     if jit_call_log() {

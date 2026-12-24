@@ -2109,6 +2109,9 @@ impl<'p> Vm<'p> {
                 a0
             }
             OBJ_GET_OWN_DESC => {
+                if let Some(d) = self.plain_own_descriptor(a0, a1) {
+                    return Ok(d);
+                }
                 let key = self.to_property_key(a1)?;
                 self.require_object_coercible(a0)?; // ToObject(O)
                 let o = self.to_object(a0)?;
@@ -3517,6 +3520,9 @@ impl<'p> Vm<'p> {
                 }
             }
             REFLECT_GET_OWN_DESC => {
+                if let Some(d) = self.plain_own_descriptor(a0, a1) {
+                    return Ok(d);
+                }
                 if !self.is_object_value(a0) {
                     return Err(Thrown::from_static(
                         "TypeError: Reflect.getOwnPropertyDescriptor called on non-object",

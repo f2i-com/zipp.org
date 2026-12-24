@@ -471,6 +471,9 @@ impl<'p> Vm<'p> {
 
     /// `Object.getOwnPropertyNames(obj)` — all own string keys (enumerable or not).
     pub(crate) fn object_own_property_names(&mut self, obj: Value) -> Result<Value, Thrown> {
+        if let Some(names) = self.plain_own_names(obj, false) {
+            return Ok(names);
+        }
         self.defer_check_all(obj)?;
         if obj.is_heap() {
             // Own-key reflection observes ordering and descriptors, so this is
@@ -912,6 +915,9 @@ impl<'p> Vm<'p> {
     /// followed by the Symbol keys in creation order. A Proxy's ownKeys trap
     /// already returns the full Strings+Symbols list, so pass it through.
     pub(crate) fn object_own_keys(&mut self, obj: Value) -> Result<Value, Thrown> {
+        if let Some(names) = self.plain_own_names(obj, true) {
+            return Ok(names);
+        }
         if let Some(keys) = self.proxy_own_keys(obj)? {
             return Ok(self.alloc_array_current_realm(keys));
         }

@@ -137,6 +137,21 @@ impl<'p> Vm<'p> {
         (bits != 0 && self.fn_call_apply_pristine(f, key)).then_some(bits)
     }
 
+    /// Builtin `id`, the own method of `this` that a call names.
+    pub(crate) fn jit_call_held_native(&mut self, id: u16, this: Value, base: usize, arg_base: u16, argc: u16) -> u64 {
+        if let (1 | 2, true) = (argc, native_quick_has(id) && self.native_quick_ok()) {
+            let mut args = [Value::UNDEFINED; 2];
+            for (i, a) in args[..argc as usize].iter_mut().enumerate() {
+                *a = self.get_arg(base, arg_base + i as u16);
+            }
+            if let Some(r) = self.native_quick(id, this, &args[..argc as usize]) {
+                return self.jit_native_result(r);
+            }
+        }
+        let r = self.call_native_regs(id, this, base, arg_base, argc);
+        self.jit_native_result(r)
+    }
+
     fn jit_native_result(&mut self, r: Result<Value, Thrown>) -> u64 {
         match r {
             Ok(v) => v.bits(),
@@ -347,6 +362,18 @@ impl<'p> Vm<'p> {
                 };
                 self.map_method(idx, name, args).transpose()
             }
+            native::OBJ_IS => {
+                let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
+                Some(Ok(Value::bool(self.same_value(arg(0), arg(1)))))
+            }
+            native::REFLECT_OWN_KEYS => match args {
+                [o, ..] if self.is_object_value(*o) => Some(self.object_own_keys(*o)),
+                _ => None,
+            },
+            native::REFLECT_GET_OWN_DESC => match args {
+                [o, k, ..] => self.plain_own_descriptor(*o, *k).map(Ok),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -410,5 +437,8 @@ fn native_quick_has(id: u16) -> bool {
             | native::MAP_GET
             | native::MAP_HAS
             | native::MAP_SET
+            | native::OBJ_IS
+            | native::REFLECT_OWN_KEYS
+            | native::REFLECT_GET_OWN_DESC
     )
 }

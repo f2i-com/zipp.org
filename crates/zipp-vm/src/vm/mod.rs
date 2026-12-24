@@ -5779,6 +5779,9 @@ pub struct Vm<'p> {
     /// The shape two data appends of `value` and `done` reach, the layout of
     /// an iterator result object, made at the first result (`Vm::iter_result`).
     iter_result_shape: Option<u32>,
+    /// The same for the two kinds of property descriptor object: a data
+    /// property's, and an accessor's.
+    descriptor_shapes: [Option<u32>; 2],
     /// The result object each step register last got from the bound-next
     /// fast path (`Vm::bound_step_call`), direct-mapped by the register's
     /// absolute index: (absolute register, heap index, heap version), with

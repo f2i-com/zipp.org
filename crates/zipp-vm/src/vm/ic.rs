@@ -6806,6 +6806,14 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Whether a `CallMethod` site's last remembered callee is a native its
+    /// receiver holds ([`Vm::ic_call_native`]).
+    #[cfg(jit_native)]
+    pub(crate) fn ic_site_native(&self, func_id: u32, ip: usize) -> bool {
+        self.ic_site(func_id, ip)
+            .is_some_and(|site| site.n != 0 && matches!(site.entries[0], IcEntry::OwnNative { .. }))
+    }
+
     /// The native a `CallMethod` site's ordinary-object receiver `recv`
     /// holds as its own data method `key`, from the site's `OwnNative` way,
     /// filled here on a miss: what the builtin dispatcher's

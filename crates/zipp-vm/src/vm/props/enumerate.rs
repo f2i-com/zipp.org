@@ -76,24 +76,13 @@ impl<'p> Vm<'p> {
             if let Some(m) = self.plain_enum_map(idx) {
                 if matches!(what, EnumWhat::Keys) && m.shape_guardable() {
                     let shape = m.shape();
-                    // A few keys listed before for this shape go straight
-                    // into a ready array.
-                    #[cfg(not(feature = "safe-sandbox"))]
-                    if self.native_callee_realm.is_none() {
-                        let keys = if shape == crate::shape::EMPTY {
-                            Some(&[][..])
-                        } else {
-                            self.enum_key_cache.get(shape as usize).and_then(|k| k.as_deref())
-                        };
-                        if let Some(keys) = keys.filter(|k| k.len() <= crate::heap::READY_ARRAY_CAP) {
-                            if let Some(arr) = self.heap.alloc_array_ready(keys) {
-                                return Ok(Value::heap(arr));
-                            }
-                        }
+                    if let Some(keys) = self.shaped_keys_array(idx, shape) {
+                        return Ok(keys);
                     }
-                    if let Some(out) = self.shaped_own_enum_keys(idx, shape, &[]) {
-                        return Ok(self.alloc_array_current_realm(out));
-                    }
+                }
+                #[cfg(not(feature = "safe-sandbox"))]
+                if let Some(v) = self.shaped_values_quick(idx, what) {
+                    return Ok(v);
                 }
                 if let Some(v) = self.plain_data_enum(idx, what) {
                     return Ok(v);
@@ -104,6 +93,137 @@ impl<'p> Vm<'p> {
             }
         }
         self.with_host_roots(&[obj], |vm| vm.object_enum_own_inner(obj, what))
+    }
+
+    /// The enumerable own string keys of the plain object `idx`, whose layout
+    /// is `shape`, as a new array.
+    fn shaped_keys_array(&mut self, idx: u32, shape: u32) -> Option<Value> {
+        // A few keys listed before for this shape go straight into a ready
+        // array.
+        #[cfg(not(feature = "safe-sandbox"))]
+        if self.native_callee_realm.is_none() {
+            let keys = Self::shape_enum_keys(&self.enum_key_cache, shape);
+            if let Some(keys) = keys.filter(|k| k.len() <= crate::heap::READY_ARRAY_CAP) {
+                if let Some(arr) = self.heap.alloc_array_ready(keys) {
+                    return Some(Value::heap(arr));
+                }
+            }
+        }
+        let out = self.shaped_own_enum_keys(idx, shape, &[])?;
+        Some(self.alloc_array_current_realm(out))
+    }
+
+    /// The keys listed before for `shape`.
+    #[inline]
+    fn shape_enum_keys(cache: &[Option<Box<[Value]>>], shape: u32) -> Option<&[Value]> {
+        if shape == crate::shape::EMPTY {
+            return Some(&[]);
+        }
+        cache.get(shape as usize)?.as_deref()
+    }
+
+    /// `Object.getOwnPropertyNames` of a plain object whose every property is
+    /// a default data property, so that its names are the keys `Object.keys`
+    /// lists; with `symbols`, `Reflect.ownKeys` of one with no Symbol key.
+    /// `None` for any other object.
+    pub(super) fn plain_own_names(&mut self, obj: Value, symbols: bool) -> Option<Value> {
+        if !obj.is_heap() {
+            return None;
+        }
+        let idx = obj.heap_index();
+        if idx == self.arr_proto || idx == self.fn_proto {
+            return None;
+        }
+        let m = self.plain_enum_map(idx)?;
+        if m.may_deviate_attrs() || !m.shape_guardable() {
+            return None;
+        }
+        let (shape, n) = (m.shape(), m.slots().len());
+        if symbols && Self::shape_enum_keys(&self.enum_key_cache, shape).is_none_or(|keys| keys.len() != n) {
+            // Listed for the first time, or with keys that are no strings.
+            self.cache_enum_keys(idx, shape as usize)?;
+            if Self::shape_enum_keys(&self.enum_key_cache, shape)?.len() != n {
+                return None;
+            }
+        }
+        self.shaped_keys_array(idx, shape)
+    }
+
+    /// `Object.values` / `entries` of a plain object of a few properties, all
+    /// default data properties named by strings that are no indices (so that
+    /// the slots are in the order of the listing), once its keys have been
+    /// listed: into ready arrays.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn shaped_values_quick(&mut self, idx: u32, what: EnumWhat) -> Option<Value> {
+        const CAP: usize = crate::heap::READY_ARRAY_CAP;
+        let HeapObj::Object(m) = self.heap.get(idx) else {
+            return None;
+        };
+        let n = m.slots().len();
+        if n > CAP
+            || m.may_deviate_attrs()
+            || m.has_element_key()
+            || !m.shape_guardable()
+            || self.native_callee_realm.is_some()
+        {
+            return None;
+        }
+        let mut vals = [Value::UNDEFINED; CAP];
+        for (i, v) in vals.iter_mut().enumerate().take(n) {
+            *v = m.val_at(i);
+            if v.is_uninitialized() {
+                return None;
+            }
+        }
+        let shape = m.shape();
+        if Self::shape_enum_keys(&self.enum_key_cache, shape).is_none() {
+            self.cache_enum_keys(idx, shape as usize)?;
+        }
+        let mut keys = [Value::UNDEFINED; CAP];
+        let listed = Self::shape_enum_keys(&self.enum_key_cache, shape)?;
+        if listed.len() != n {
+            return None;
+        }
+        for (k, listed) in keys.iter_mut().zip(listed) {
+            *k = *listed;
+        }
+        if matches!(what, EnumWhat::Entries) {
+            for (k, v) in keys.into_iter().zip(&mut vals).take(n) {
+                *v = Value::heap(self.heap.alloc_array_ready(&[k, *v])?);
+            }
+        }
+        self.heap.alloc_array_ready(&vals[..n]).map(Value::heap)
+    }
+
+    /// `Object.getOwnPropertyDescriptor(obj, key)` for a flat string or a
+    /// Symbol key of an ordinary object, whose properties are all in its map.
+    /// `None`, with nothing done, for any other.
+    pub(crate) fn plain_own_descriptor(&mut self, obj: Value, key: Value) -> Option<Value> {
+        if !obj.is_heap() || !key.is_heap() {
+            return None;
+        }
+        let idx = obj.heap_index();
+        if idx == self.arr_proto || idx == self.fn_proto {
+            return None;
+        }
+        let m = self.plain_enum_map(idx)?;
+        let key = match self.heap.get(key.heap_index()) {
+            HeapObj::Str(js) if js.is_wellformed() && !js.as_bytes().starts_with(b"@@") => js.as_str_wf(),
+            HeapObj::Symbol { prop_key, .. } => prop_key.as_str(),
+            _ => return None,
+        };
+        let Some(at) = self.own_pos(m, key) else {
+            return Some(Value::UNDEFINED);
+        };
+        let (a, v) = (m.attr_at(at), m.val_at(at));
+        if v.is_uninitialized() {
+            return None;
+        }
+        Some(if a.accessor {
+            self.make_accessor_descriptor(v, a.setter, a.enumerable, a.configurable)
+        } else {
+            self.make_data_descriptor(v, a.writable, a.enumerable, a.configurable)
+        })
     }
 
     /// `Object.keys` / `values` of an Array whose own properties are its
@@ -214,6 +334,13 @@ impl<'p> Vm<'p> {
             EnumWhat::Entries => {
                 let mut pairs = Vec::with_capacity(keys.len());
                 for (k, v) in keys.into_iter().zip(vals) {
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    if self.native_callee_realm.is_none() {
+                        if let Some(pair) = self.heap.alloc_array_ready(&[k, v]) {
+                            pairs.push(Value::heap(pair));
+                            continue;
+                        }
+                    }
                     pairs.push(self.alloc_array_current_realm(vec![k, v]));
                 }
                 pairs
@@ -1341,12 +1468,35 @@ impl<'p> Vm<'p> {
         e: bool,
         c: bool,
     ) -> Value {
-        let mut m = ObjMap::new();
-        m.set("value", value);
-        m.set("writable", Value::bool(w));
-        m.set("enumerable", Value::bool(e));
-        m.set("configurable", Value::bool(c));
-        self.alloc_object_current_realm(m)
+        static PLAN: std::sync::OnceLock<crate::bytecode::StaticKeyPlan> = std::sync::OnceLock::new();
+        let names = ["value", "writable", "enumerable", "configurable"];
+        self.make_descriptor(0, &PLAN, names, [value, Value::bool(w), Value::bool(e), Value::bool(c)])
+    }
+
+    /// A descriptor object of `kind` (`Vm::descriptor_shapes`), made as an
+    /// object literal is: from one key plan and the layout the four appends
+    /// reach, as [`Vm::iter_result`] is.
+    fn make_descriptor(
+        &mut self,
+        kind: usize,
+        plan: &'static std::sync::OnceLock<crate::bytecode::StaticKeyPlan>,
+        names: [&'static str; 4],
+        vals: [Value; 4],
+    ) -> Value {
+        if !crate::bytecode::static_key_plans_enabled() {
+            let mut m = ObjMap::new();
+            for (name, v) in names.into_iter().zip(vals) {
+                m.set(name, v);
+            }
+            return self.alloc_object_current_realm(m);
+        }
+        let plan = crate::bytecode::StaticKeyPlan::get_or_init_keys(plan, &names);
+        let shape = *self.descriptor_shapes[kind].get_or_insert_with(|| {
+            let data = crate::shape::attr_bits(true, true, true, false);
+            names.iter().fold(crate::shape::EMPTY, |shape, name| crate::shape::add(shape, name, data))
+        });
+        let idx = self.heap.alloc_finalized_static(plan, &vals, shape);
+        self.adopt_current_realm_object(idx)
     }
 
     /// Build an accessor descriptor object `{get, set, enumerable, configurable}`.
@@ -1357,11 +1507,8 @@ impl<'p> Vm<'p> {
         e: bool,
         c: bool,
     ) -> Value {
-        let mut m = ObjMap::new();
-        m.set("get", get);
-        m.set("set", set);
-        m.set("enumerable", Value::bool(e));
-        m.set("configurable", Value::bool(c));
-        self.alloc_object_current_realm(m)
+        static PLAN: std::sync::OnceLock<crate::bytecode::StaticKeyPlan> = std::sync::OnceLock::new();
+        let names = ["get", "set", "enumerable", "configurable"];
+        self.make_descriptor(1, &PLAN, names, [get, set, Value::bool(e), Value::bool(c)])
     }
 }
