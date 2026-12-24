@@ -15194,7 +15194,8 @@ pub struct Heap {
     /// is only refilled at a GC, so no slot is handed out twice per epoch).
     allocs_epoch: u64,
     /// Latched `ZIPP_GCSTATS` presence (read once at construction) — the single
-    /// gate on every oracle field above. `false` = the default build's behavior,
+    /// gate on every oracle field above, and off under `ZIPP_GCSTATS=time`, which
+    /// reports the phase times alone: the bookkeeping changes what it times. `false` = the default build's behavior,
     /// bit for bit.
     oracle: bool,
     /// Stage-1 nursery alloc log (docs/archive/NURSERY_DESIGN.md §6, step 2): the slots
@@ -15868,7 +15869,7 @@ impl Heap {
         let resident_payload_high_water = objs
             .iter()
             .fold(0usize, |n, obj| n.saturating_add(obj.resident_payload_bytes()));
-        let oracle = crate::env_var_os("ZIPP_GCSTATS").is_some();
+        let oracle = crate::env_var_os("ZIPP_GCSTATS").is_some_and(|v| v != "time");
         let born = if oracle {
             vec![0; objs.len()]
         } else {
