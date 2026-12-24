@@ -479,7 +479,10 @@ console.log(kernel(120));
 #[test]
 fn boolhome_all_modes_answer_identically() {
     let exe = std::env::current_exe().expect("test exe path");
-    let modes: [&[(&str, &str)]; 7] = [
+    let modes: [&[(&str, &str)]; 8] = [
+        // The regions these kernels are written for: by default a loop of
+        // arithmetic over elements goes straight to Tier O.
+        &[("ZIPP_NO_OPT", "1")],
         &[("ZIPP_NO_FUSED_CMPJUMP", "1")],
         &[("ZIPP_NO_GPR_HOMES", "1")],
         &[("ZIPP_NO_GPR_SPILL_SLOTS", "1")],
@@ -515,7 +518,8 @@ fn boolhome_all_modes_answer_identically() {
 
 /// Run `src` in a child under `ZIPP_JITLOG=1` and hand back its stderr. The
 /// child is this same test binary running [`boolhome_jitlog_child`], with the
-/// program passed through the environment.
+/// program passed through the environment. Tier O is off there: it takes these
+/// loops before a region is made, and the regions are what is tested.
 fn jitlog_of(src: &str) -> String {
     jitlog_of_mode(src, &[])
 }
@@ -528,6 +532,7 @@ fn jitlog_of_mode(src: &str, mode: &[(&str, &str)]) -> String {
         .arg("--ignored")
         .arg("--nocapture") // libtest swallows a PASSING child's stderr otherwise
         .env("ZIPP_JITLOG", "1")
+        .env("ZIPP_NO_OPT", "1")
         .env("ZIPP_BOOLHOME_SRC", src)
         .env_remove("ZIPP_GPR_SPILL_SLOTS")
         .env_remove("ZIPP_NO_GPR_SPILL_SLOTS");

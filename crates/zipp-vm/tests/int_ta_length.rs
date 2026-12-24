@@ -251,6 +251,8 @@ fn ta_len_mechanism_and_uint32_element_decline() {
             // Uint32 element reads have their own INTEGER lane now; with it
             // switched off, the length marker alone must not admit them.
             .env("ZIPP_NO_INT_TA_U32", "1")
+            // Tier O takes such a loop before a region is made.
+            .env("ZIPP_NO_OPT", "1")
             .env_remove("ZIPP_NOJIT")
             .env_remove("ZIPP_NO_INT_TA_LENGTH");
         if off {
@@ -383,6 +385,7 @@ fn ta_len_all_modes_answer_identically() {
     let exe = std::env::current_exe().expect("test exe path");
     for (name, mode) in [
         ("off", ("ZIPP_NO_INT_TA_LENGTH", "1")),
+        ("region", ("ZIPP_NO_OPT", "1")),
         ("eager", ("ZIPP_JIT_THRESHOLD", "1")),
         ("gc", ("ZIPP_GC_STRESS", "1")),
         ("nojit", ("ZIPP_NOJIT", "1")),

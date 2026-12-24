@@ -316,6 +316,8 @@ fn logged_child(test: &str) -> String {
         .arg("--exact")
         .arg("--nocapture")
         .env("ZIPP_JITLOG", "1")
+        // Tier O takes such a loop before a region is made.
+        .env("ZIPP_NO_OPT", "1")
         .env_remove("ZIPP_NOJIT")
         .env_remove("ZIPP_JIT_THRESHOLD")
         .env_remove("ZIPP_NO_GUARD_HOIST")
@@ -469,8 +471,9 @@ fn coldrecv_mechanism_str_charcodeat_oob() {
 #[test]
 fn coldrecv_all_modes_answer_identically() {
     let exe = std::env::current_exe().expect("test exe path");
-    let modes: [&[(&str, &str)]; 8] = [
+    let modes: [&[(&str, &str)]; 9] = [
         &[("ZIPP_NOJIT", "1")],
+        &[("ZIPP_NO_OPT", "1")],
         &[("ZIPP_JIT_THRESHOLD", "1")],
         &[("ZIPP_NO_GUARD_HOIST", "1")],
         &[("ZIPP_NO_GPR_HOMES", "1")],

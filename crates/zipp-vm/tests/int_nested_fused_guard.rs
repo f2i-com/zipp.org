@@ -540,7 +540,8 @@ fn intguard_parity_matrix_not_spelled_guards() {
 #[test]
 fn intguard_all_modes_answer_identically() {
     let exe = std::env::current_exe().expect("test exe path");
-    let modes: [&[(&str, &str)]; 4] = [
+    let modes: [&[(&str, &str)]; 5] = [
+        &[("ZIPP_NO_OPT", "1")],
         &[("ZIPP_NO_FUSED_CMPJUMP", "1")],
         &[("ZIPP_NO_GPR_HOMES", "1")],
         &[("ZIPP_JIT_THRESHOLD", "1")],
@@ -574,6 +575,8 @@ fn jitlog_of(test_name: &str) -> String {
         .arg("--exact")
         .arg("--nocapture") // libtest swallows a PASSING child's stderr otherwise
         .env("ZIPP_JITLOG", "1")
+        // Tier O takes such a loop before a region is made.
+        .env("ZIPP_NO_OPT", "1")
         .output()
         .expect("spawn the test binary");
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();

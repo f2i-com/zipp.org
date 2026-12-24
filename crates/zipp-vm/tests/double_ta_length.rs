@@ -85,6 +85,7 @@ fn double_loop_length_probe_modes() {
     let exe = std::env::current_exe().expect("test exe path");
     for (label, key) in [
         ("arm-off", "ZIPP_NO_DOUBLE_TA_LENGTH"),
+        ("region", "ZIPP_NO_OPT"),
         ("interpreter", "ZIPP_NOJIT"),
         ("forced-jit", "ZIPP_JIT_THRESHOLD"),
         ("gc-stress", "ZIPP_GC_STRESS"),
@@ -136,6 +137,8 @@ fn length_bounded_double_loop_stays_on_the_double_tier() {
             .env_remove("ZIPP_NOJIT")
             .env_remove("ZIPP_JIT_THRESHOLD")
             .env_remove("ZIPP_NO_DOUBLE_TA_LENGTH")
+            // Tier O takes such a loop before a region is made.
+            .env("ZIPP_NO_OPT", "1")
             .env("ZIPP_JITLOG", "1");
         if off {
             cmd.env("ZIPP_NO_DOUBLE_TA_LENGTH", "1");

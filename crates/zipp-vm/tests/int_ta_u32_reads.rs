@@ -165,6 +165,8 @@ fn u32_mechanism_and_kill_switch() {
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg("u32_parity_mechanism_probe")
             .arg("--nocapture")
+            // Tier O takes such a loop before a region is made.
+            .env("ZIPP_NO_OPT", "1")
             .env("ZIPP_JITLOG", "1")
             .env("ZIPP_JITDECLINE", "1");
         for &(k, v) in extra {
@@ -195,6 +197,7 @@ fn u32_all_modes_answer_identically() {
     let exe = std::env::current_exe().expect("test exe path");
     for mode in [
         ("ZIPP_NO_INT_TA_U32", "1"),
+        ("ZIPP_NO_OPT", "1"),
         ("ZIPP_NO_GPR_HOMES", "1"),
         ("ZIPP_NO_GPR_LAZYSX", "1"),
         ("ZIPP_JIT_THRESHOLD", "1"),
