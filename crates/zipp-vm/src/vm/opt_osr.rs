@@ -90,7 +90,7 @@ impl Vm<'_> {
                 let p = self.func(func_id as usize);
                 if !crate::codegen::opt_ta_lane_enabled()
                     || !self.jit.opt_may_compile(func_id)
-                    || !crate::codegen::opt_loop_ok(p, func_id)
+                    || !crate::codegen::opt_loop_ok(p, func_id, head as usize, end)
                 {
                     return None;
                 }

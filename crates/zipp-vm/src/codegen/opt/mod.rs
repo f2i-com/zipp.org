@@ -1814,10 +1814,15 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
     })
 }
 
-/// Whether a loop of `func_id` may have a body of its own (`osr`), as far as
-/// its function decides.
-pub(crate) fn opt_loop_ok(p: &FuncProto, func_id: u32) -> bool {
-    opt_enabled() && opt_osr_enabled() && only_fns().is_none_or(|only| only.contains(&func_id)) && build::osr_fn_ok(p)
+/// Whether the loop `head..=end` of `func_id` may have a body of its own
+/// (`osr`), as far as its function and kind decide. A Python loop has its own
+/// tier, and an op Tier O takes none of: asking for one costs the wait.
+pub(crate) fn opt_loop_ok(p: &FuncProto, func_id: u32, head: usize, end: usize) -> bool {
+    opt_enabled()
+        && opt_osr_enabled()
+        && only_fns().is_none_or(|only| only.contains(&func_id))
+        && build::osr_fn_ok(p)
+        && !super::has_py_ops(&p.code[head..=end])
 }
 
 /// Entries of a Tier C body between its looks for the Tier O code that will

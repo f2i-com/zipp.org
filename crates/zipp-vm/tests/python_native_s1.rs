@@ -65,3 +65,50 @@ fn vms_on_several_threads_at_once() {
         h.join().expect("thread");
     }
 }
+
+/// Python loops have a tier of their own. The optimizing tier takes none of
+/// their instructions, and asking it first left each loop interpreted while
+/// it said so.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[test]
+fn python_loops_go_straight_to_their_own_tier() {
+    const CHILD: &str = "ZIPP_PY_LOOPS_CHILD";
+    const LOOPS: &str = "
+def mix(words):
+    total = 0
+    for w in words:
+        h = 14695981039346656037
+        for c in w:
+            h = ((h ^ ord(c)) * 1099511628211) % 18446744073709551616
+        total = (total + h) % 1000003
+    return total
+
+def count(n):
+    seen = {}
+    for i in range(n):
+        seen[i % 7] = seen.get(i % 7, 0) + 1
+    return sorted(seen.items())
+
+print(mix([str(i) for i in range(3000)]), count(20000)[0])
+";
+    if std::env::var_os(CHILD).is_some() {
+        on_big_stack(|| {
+            let mut s = compile_source(LOOPS, Frontend::Python { mode: PythonMode::Module }).expect("compiles").into_state();
+            s.enable_vm_jit();
+            s.run_init().expect("runs");
+            println!("{}", s.take_output().join("\n"));
+        });
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["python_loops_go_straight_to_their_own_tier", "--exact", "--nocapture"])
+        .env(CHILD, "1")
+        .env("ZIPP_JITLOG", "1")
+        .output()
+        .expect("child runs");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}\n{log}", String::from_utf8_lossy(&out.stdout));
+    assert!(log.contains("PY region"), "no Python loop was compiled:\n{log}");
+    let asked: Vec<&str> = log.lines().filter(|l| l.contains("Tier O") && l.contains(" loop at ")).collect();
+    assert!(asked.is_empty(), "{asked:#?}");
+}

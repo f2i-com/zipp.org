@@ -605,7 +605,7 @@ pub(crate) fn compile_region_mem(
         && !py
         && scalar_matchall.is_none()
         && scalar_exec.is_none()
-        && crate::codegen::opt_loop_ok(proto, heap.func_id);
+        && crate::codegen::opt_loop_ok(proto, heap.func_id, s, e);
     let mut osr_cold: Vec<(u32, dynasmrt::DynamicLabel, dynasmrt::DynamicLabel)> = Vec::new();
 
     // One label per in-region ip (offset by `start`). Out-of-region jump targets

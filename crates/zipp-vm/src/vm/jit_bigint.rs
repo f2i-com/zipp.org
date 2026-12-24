@@ -262,7 +262,7 @@ impl Vm<'_> {
             OsrState::Off => return None,
             OsrState::Idle | OsrState::Wanted => {
                 let p = self.func(func_id as usize);
-                if !self.jit.opt_takes_bigints(func_id) || !crate::codegen::opt_loop_ok(p, func_id) {
+                if !self.jit.opt_takes_bigints(func_id) || !crate::codegen::opt_loop_ok(p, func_id, head as usize, end) {
                     return None;
                 }
                 let span = head as usize..end + 1;
