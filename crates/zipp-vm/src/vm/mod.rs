@@ -6949,6 +6949,7 @@ pub(crate) mod helpers_num2;
 pub(crate) mod js_pow;
 pub(crate) mod helpers_numeric;
 mod index_walk;
+mod collate;
 mod intl;
 #[cfg(jit_native)]
 mod iter_jit;

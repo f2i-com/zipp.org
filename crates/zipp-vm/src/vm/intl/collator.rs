@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::vm::collate::{self, CollateOptions};
 use crate::bytecode::{Instr, Program, UpvalSource};
 use crate::heap::{
     AsyncGenState, AsyncStateData, ClassData, GenState, Handler, Heap, HeapObj, ObjMap,
@@ -27,9 +28,11 @@ impl<'p> Vm<'p> {
     /// which is the DUCET tertiary weight ordering (0x0002 for small letters,
     /// 0x0008 for capitals) and what `caseFirst: "upper"` exists to reverse.
     ///
-    /// The primary level still orders base characters **by code point**, because
-    /// zipp ships no `allkeys_CLDR.txt`. That agrees with the root collation
-    /// across ASCII Latin and any script whose code points already run in
+    /// The primary level has the root collation's order for ASCII
+    /// ([`super::super::collate`]), puts what is no letter or digit before the
+    /// digits, and orders the letters of every other script **by code point**,
+    /// because zipp ships no `allkeys_CLDR.txt`. That agrees with the root
+    /// collation across any script whose code points already run in
     /// alphabetical order, and is not guaranteed to elsewhere — a real weight
     /// table is the only fix for that, and
     /// `Collator/prototype/compare/non-normative-*.js` are the tests that would
@@ -51,14 +54,26 @@ impl<'p> Vm<'p> {
             .checked_add(b.len())
             .ok_or_else(|| Thrown::from_static("RangeError: native builtin iteration limit exceeded"))?;
         self.preflight_native_iteration_work(work as u64)?;
-        let ignore_punct = self.intl_slot(resolved, "ignorePunctuation") == Value::bool(true);
-        let sens = self.display(self.intl_slot(resolved, "sensitivity"));
-        let upper_first = self.display(self.intl_slot(resolved, "caseFirst")) == "upper";
-        let numeric = self.intl_slot(resolved, "numeric") == Value::bool(true);
-        let opts = KeyOptions {
-            ignore_punct,
-            numeric,
+        let is = |key: &str, text: &str| {
+            let v = self.intl_slot(resolved, key);
+            v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Str(s) if s.as_bytes() == text.as_bytes())
         };
+        let variant = is("sensitivity", "variant");
+        let opts = CollateOptions {
+            ignore_punct: self.intl_slot(resolved, "ignorePunctuation") == Value::bool(true),
+            numeric: self.intl_slot(resolved, "numeric") == Value::bool(true),
+            accents: variant || is("sensitivity", "accent"),
+            case: variant || is("sensitivity", "case"),
+            upper_first: is("caseFirst", "upper"),
+        };
+        self.collate(a, b, opts).map(|ord| f64::from(ord as i8))
+    }
+
+    /// CompareStrings under `opts`, the work already charged.
+    pub(crate) fn collate(&mut self, a: &str, b: &str, opts: CollateOptions) -> Result<std::cmp::Ordering, Thrown> {
+        if a.is_ascii() && b.is_ascii() && !opts.numeric {
+            return Ok(collate::ascii(a.as_bytes(), b.as_bytes(), opts));
+        }
         let a_lengths = collation_key_lengths(a, opts)?;
         let b_lengths = collation_key_lengths(b, opts)?;
         let key_bytes = a_lengths
@@ -75,56 +90,24 @@ impl<'p> Vm<'p> {
             collation_key(a, opts, a_lengths)?,
             collation_key(b, opts, b_lengths)?,
         );
-        let ord = match ka.0.cmp(&kb.0) {
+        Ok(match ka.0.cmp(&kb.0) {
             std::cmp::Ordering::Equal => {
                 // Secondary (accents) is skipped by "base" and "case"; tertiary
                 // (case) is skipped by "base" and "accent".
-                let sec = if sens == "accent" || sens == "variant" {
-                    ka.1.cmp(&kb.1)
+                let sec = if opts.accents { ka.1.cmp(&kb.1) } else { std::cmp::Ordering::Equal };
+                if sec != std::cmp::Ordering::Equal || !opts.case {
+                    return Ok(sec);
+                }
+                let t = ka.2.cmp(&kb.2);
+                if opts.upper_first {
+                    t.reverse()
                 } else {
-                    std::cmp::Ordering::Equal
-                };
-                if sec != std::cmp::Ordering::Equal {
-                    sec
-                } else if sens == "case" || sens == "variant" {
-                    let t = ka.2.cmp(&kb.2);
-                    if upper_first {
-                        t.reverse()
-                    } else {
-                        t
-                    }
-                } else {
-                    std::cmp::Ordering::Equal
+                    t
                 }
             }
             other => other,
-        };
-        Ok(match ord {
-            std::cmp::Ordering::Less => -1.0,
-            std::cmp::Ordering::Greater => 1.0,
-            std::cmp::Ordering::Equal => 0.0,
         })
     }
-}
-
-/// The characters CLDR's root collation gives *variable* (shifted) weights —
-/// whitespace, punctuation and general symbols. `Intl.Collator`'s
-/// `ignorePunctuation` drops exactly these before comparing. Approximated from
-/// std's Unicode predicates: anything that is neither a letter/number nor a
-/// combining mark is variable. (Currency symbols and digits are variable in
-/// UCA only above variable-top; without weight tables the distinction is not
-/// observable through a code-point comparison.)
-pub(crate) fn is_variable_collation_char(c: char) -> bool {
-    !c.is_alphanumeric() && !crate::unorm::is_combining_mark(c)
-}
-
-/// The resolved options that shape a sort key.
-#[derive(Clone, Copy)]
-struct KeyOptions {
-    ignore_punct: bool,
-    /// `numeric: true` / `-u-kn`: a run of decimal digits is ONE primary
-    /// element ordered by its numeric value (CLDR/UTS #10 numeric collation).
-    numeric: bool,
 }
 
 /// The value of a decimal digit (Unicode `Nd`) — ASCII, or any digit of the
@@ -155,7 +138,7 @@ fn push_numeric_run(primary: &mut String, digits: &[u8]) {
         Some(i) => &digits[i..],
         None => &[0][..],
     };
-    primary.push('0');
+    primary.push(collate::ASCII[b'0' as usize] as char);
     let n = sig.len() as u32;
     for shift in (0..8).rev() {
         primary.push((b'A' + ((n >> (shift * 4)) & 0xF) as u8) as char);
@@ -175,13 +158,13 @@ fn numeric_run_len(digits: &[u8]) -> usize {
 /// The (primary, secondary, tertiary) sort key `collator_compare` documents:
 /// NFD, then split each scalar into its base-letter, accent and case
 /// contributions. `ignore_punct` drops the variable characters first, so they
-/// affect no level at all.
+/// affect no level at all, as the characters with no weight never do.
 ///
 /// The case level records one flag per BASE character rather than per scalar of
 /// the lowercased primary, because a full case mapping can change length
 /// (U+0130 lowercases to two scalars) and the two levels must stay independent.
 /// Under `numeric` a digit run is one primary element with no case flag.
-fn collation_key_lengths(s: &str, opts: KeyOptions) -> Result<(usize, usize, usize), Thrown> {
+fn collation_key_lengths(s: &str, opts: CollateOptions) -> Result<(usize, usize, usize), Thrown> {
     let mut primary = 0usize;
     let mut secondary = 0usize;
     let mut case = 0usize;
@@ -199,7 +182,7 @@ fn collation_key_lengths(s: &str, opts: KeyOptions) -> Result<(usize, usize, usi
                 run.clear();
             }
         }
-        if opts.ignore_punct && is_variable_collation_char(c) {
+        if collate::ignorable(c) || opts.ignore_punct && collate::variable(c) {
             continue;
         }
         if crate::unorm::is_combining_mark(c) {
@@ -209,8 +192,10 @@ fn collation_key_lengths(s: &str, opts: KeyOptions) -> Result<(usize, usize, usi
             continue;
         }
         for mapped in crate::vm::special_casing::to_lower(c) {
+            let mut len = 0;
+            collate::push_primary(mapped, |c| len += c.len_utf8());
             primary = primary
-                .checked_add(mapped.len_utf8())
+                .checked_add(len)
                 .ok_or_else(|| Thrown::from_static("RangeError: Invalid string length"))?;
         }
         case = case
@@ -232,7 +217,7 @@ fn collation_key_lengths(s: &str, opts: KeyOptions) -> Result<(usize, usize, usi
 
 fn collation_key(
     s: &str,
-    opts: KeyOptions,
+    opts: CollateOptions,
     lengths: (usize, usize, usize),
 ) -> Result<(String, String, Vec<u8>), Thrown> {
     let mut primary = String::new();
@@ -258,14 +243,16 @@ fn collation_key(
                 run.clear();
             }
         }
-        if opts.ignore_punct && is_variable_collation_char(c) {
+        if collate::ignorable(c) || opts.ignore_punct && collate::variable(c) {
             continue;
         }
         if crate::unorm::is_combining_mark(c) {
             secondary.push(c);
             continue;
         }
-        primary.extend(crate::vm::special_casing::to_lower(c));
+        for mapped in crate::vm::special_casing::to_lower(c) {
+            collate::push_primary(mapped, |c| primary.push(c));
+        }
         case.push(u8::from(c.is_uppercase()));
     }
     if !run.is_empty() {

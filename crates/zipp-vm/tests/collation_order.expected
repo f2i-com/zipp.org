@@ -1,0 +1,28 @@
+\x0=\x1=\x2=\x3=\x4=\x5=\x6=\x7=\x8=\xe=\xf=\x10=\x11=\x12=\x13=\x14=\x15=\x16=\x17=\x18=\x19=\x1a=\x1b=\x1c=\x1d=\x1e=\x1f=\x7f \x9 \xa \xb \xc \xd \x20 _ - , ; : ! ? . ' " ( ) [ ] { } @ * / \ & # % ` ^ + < = > | ~ $ 0 1 2 3 4 5 6 7 8 9 a A b B c C d D e E f F g G h H i I j J k K l L m M n N o O p P q Q r R s S t T u U v V w W x X y Y z Z
+ _a -a … “a” {a @a-b @a/b ~a 😀 $a €5 1a a b a_b a-b a.b a/b a+b a😀 a1 A1 a10 a2 a\0b ab aB Ab AB a中 co-op CO-OP coop ea Ea éa Éa eb n ñ o resume Resume résumé Résumé zebra Zebra α β а я 中
+true true true
+{"sensitivity":"base"}  _a -a … “a” {a @a-b @a/b ~a 😀 $a €5 1a a b a_b a-b a.b a/b a+b a😀 A1 a1 a10 a2 AB Ab a\0b aB ab a中 CO-OP co-op coop Ea ea Éa éa eb n ñ o Resume Résumé resume résumé Zebra zebra α β а я 中
+0 0 0 0 0 -1 -1 1 1 -1 1 0 -1
+{"sensitivity":"accent"}  _a -a … “a” {a @a-b @a/b ~a 😀 $a €5 1a a b a_b a-b a.b a/b a+b a😀 A1 a1 a10 a2 AB Ab a\0b aB ab a中 CO-OP co-op coop Ea ea Éa éa eb n ñ o Resume resume Résumé résumé Zebra zebra α β а я 中
+0 0 -1 -1 0 -1 -1 1 1 -1 1 0 -1
+{"sensitivity":"case"}  _a -a … “a” {a @a-b @a/b ~a 😀 $a €5 1a a b a_b a-b a.b a/b a+b a😀 a1 A1 a10 a2 a\0b ab aB Ab AB a中 co-op CO-OP coop ea éa Ea Éa eb n ñ o resume résumé Resume Résumé zebra Zebra α β а я 中
+-1 -1 0 1 0 -1 -1 1 1 -1 1 0 -1
+{"caseFirst":"upper"}  _a -a … “a” {a @a-b @a/b ~a 😀 $a €5 1a a b a_b a-b a.b a/b a+b a😀 A1 a1 a10 a2 AB Ab aB a\0b ab a中 CO-OP co-op coop Ea ea Éa éa eb n ñ o Resume resume Résumé résumé Zebra zebra α β а я 中
+1 1 -1 -1 0 -1 -1 1 1 -1 1 0 -1
+{"ignorePunctuation":true}  … ~a 😀 $a €5 1a -a _a {a “a” a+b a😀 a1 A1 a10 a2 @a-b @a/b a\0b a b a-b a.b a/b a_b ab aB Ab AB a中 co-op coop CO-OP ea Ea éa Éa eb n ñ o resume Resume résumé Résumé zebra Zebra α β а я 中
+-1 -1 -1 -1 0 -1 0 1 1 -1 1 0 0
+{"numeric":true}  _a -a … “a” {a @a-b @a/b ~a 😀 $a €5 1a a b a_b a-b a.b a/b a+b a😀 a1 A1 a2 a10 a\0b ab aB Ab AB a中 co-op CO-OP coop ea Ea éa Éa eb n ñ o resume Resume résumé Résumé zebra Zebra α β а я 中
+-1 -1 -1 -1 0 -1 -1 1 -1 0 1 0 -1
+{"numeric":true,"ignorePunctuation":true,"sensitivity":"base"}  … ~a 😀 $a €5 1a -a _a {a “a” a+b a😀 A1 a1 a2 a10 @a-b @a/b AB Ab a\0b a b a-b a.b a/b aB a_b ab a中 CO-OP co-op coop Ea ea Éa éa eb n ñ o Resume Résumé resume résumé Zebra zebra α β а я 中
+0 0 0 0 0 -1 0 1 -1 0 -1 0 0
+0 901001114
+0
+0 0 0 0 1
+TypeError
+RangeError
+TypeError
+RangeError
+RangeError
+42
+-1
+-1 1 0

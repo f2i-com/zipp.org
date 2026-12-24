@@ -8095,6 +8095,7 @@ pub(crate) fn str_lane_memo(key: &str, argc: u16) -> Option<u8> {
         "toLowerCase" => 20,
         "concat" => 21,
         "normalize" => 25,
+        "localeCompare" if argc == 1 => 26,
         "substr" => 28,
         _ => return None,
     })
@@ -8180,6 +8181,7 @@ fn str_lane_name(memo: u8) -> Option<&'static str> {
         20 => "toLowerCase",
         21 => "concat",
         25 => "normalize",
+        26 => "localeCompare",
         28 => "substr",
         _ => return None,
     })
@@ -8365,6 +8367,15 @@ fn str_quick(vm: &mut Vm<'_>, idx: u32, memo: u8, args: &[Value]) -> Option<Valu
     }
     let bytes = s.as_bytes();
     match (memo, args) {
+        (26, [that]) if that.is_heap() => {
+            let HeapObj::Str(t) = vm.heap.get(that.heap_index()) else { return None };
+            // Longer ones are charged for (`string_method`).
+            if !t.is_ascii() || bytes.len() + t.as_bytes().len() > 4096 {
+                return None;
+            }
+            let ord = crate::vm::collate::ascii(bytes, t.as_bytes(), crate::vm::collate::CollateOptions::DEFAULT);
+            Some(Value::int(ord as i32))
+        }
         (13, [at]) if at.is_int() => Some(match bytes.get(at.as_int() as usize) {
             Some(&b) => Value::int(i32::from(b)),
             None => Value::UNDEFINED,

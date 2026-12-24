@@ -1598,7 +1598,11 @@ impl<'p> Vm<'p> {
             "localeCompare" => {
                 let that = self.to_js_str_owned(arg0)?;
                 self.charge_native_work(js_recv.as_bytes().len() as u64)?;
-                let ord = lite_collation_units(&js_recv).cmp(lite_collation_units(&that));
+                let ord = if js_recv.is_ascii() && that.is_ascii() {
+                    super::collate::ascii(js_recv.as_bytes(), that.as_bytes(), super::collate::CollateOptions::DEFAULT)
+                } else {
+                    super::collate::lite(|| lite_collation_units(&js_recv), || lite_collation_units(&that))
+                };
                 Ok(Some(Value::int(ord as i32)))
             }
             #[cfg(not(feature = "wasm-lite"))]
@@ -1619,6 +1623,14 @@ impl<'p> Vm<'p> {
                 self.charge_native_work(js_recv.as_bytes().len() as u64)?;
                 let locales = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let options = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+                // A Collator made of neither has the default options, and
+                // nothing can see it made.
+                if locales.is_undefined() && options.is_undefined() {
+                    let (a, b) = (collation_view(&js_recv), collation_view(&that));
+                    self.preflight_native_iteration_work((a.len() + b.len()) as u64)?;
+                    let ord = self.collate(&a, &b, super::collate::CollateOptions::DEFAULT)?;
+                    return Ok(Some(Value::int(ord as i32)));
+                }
                 let coll = self.make_intl(crate::vm::native::INTL_COLLATOR, locales, options)?;
                 let resolved = self.intl_this(coll, crate::vm::native::INTL_COLLATOR, "compare")?;
                 let (a, b) = (collation_view(&js_recv), collation_view(&that));
