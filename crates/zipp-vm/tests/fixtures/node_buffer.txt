@@ -183,3 +183,16 @@ s8 02000300,0100,2,24,0,0,01ff070000
 s9 <Buffer >| 00 ... 1 more byte>|00 ... 3 more bytes>
 s10 30,9a78563412123456789abc6687a9cbedfffffffffffe3f8ccccdcdcc8cbf00000000000000000000,78187493530,20015998343868,-78187493530,-2,1.100000023841858,-1.100000023841858,878082202,305419896
 1592237279
+ true
+YQ== true
+YWI= true
+YWJj true
+aGVsbG8gd29ybGQ= true
+/wD+ true
+NQ== true
+bnVsbA== true
+dW5kZWZpbmVk true
+dHJ1ZQ== true
+eA== true
+dHM= true
+TypeError TypeError InvalidCharacterError InvalidCharacterError InvalidCharacterError a TypeError 1 1 YQ== cm9yb3Jvcm9yb3Jvcm9yb3JvcGU=

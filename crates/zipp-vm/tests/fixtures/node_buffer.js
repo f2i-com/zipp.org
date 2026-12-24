@@ -84,3 +84,11 @@ for (let n = 0; n < 1000; n++) {
   try { mix(btoa(s)); } catch (e) { mix(e.name + e.code + e.message); }
 }
 console.log(h);
+
+// btoa and atob in compiled code: strings as they are, everything else by ToString.
+{
+  const line = (f) => { try { return String(f()); } catch (e) { return e.name; } };
+  const bt = (s) => btoa(s), at = (s) => atob(s); for (let i = 0; i < 2000; i++) at(bt('s' + i));
+  for (const s of ['', 'a', 'ab', 'abc', 'hello world', '\xff\x00\xfe', 5, null, undefined, true, ['x'], { toString: () => 'ts' }]) console.log(line(() => bt(s)), line(() => at(bt(s)) === String(s))); 
+  console.log(line(() => btoa()), line(() => atob()), line(() => bt('日')), line(() => at('a')), line(() => at('a*b=')), line(() => at(' YQ = = ')), line(() => bt(Symbol())), btoa.length, atob.length, line(() => btoa('a', 1)), line(() => btoa('ro'.repeat(9) + 'pe')));
+}

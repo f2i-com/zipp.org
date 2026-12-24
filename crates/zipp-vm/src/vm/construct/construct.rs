@@ -470,6 +470,23 @@ impl<'p> Vm<'p> {
         })
     }
 
+    /// `new Map(from)` or `new Set(from)` by the main realm's constructor as
+    /// it is called: its `prototype` cannot be written.
+    pub(crate) fn new_collection_from(&mut self, map: bool, from: Value) -> Result<Value, Thrown> {
+        let made = Value::heap(if map { self.heap.alloc_map_settled() } else { self.heap.alloc_set_settled() });
+        if !from.is_nullish() {
+            // (Holds both itself where it runs code of the program.)
+            self.add_entries_via_adder(made, from, map)?;
+        }
+        Ok(made)
+    }
+
+    /// `new Date(...args)`, likewise.
+    pub(crate) fn new_date(&mut self, args: &[Value]) -> Result<Value, Thrown> {
+        let ms = self.date_new_ms(args)?;
+        Ok(Value::heap(self.heap.alloc(HeapObj::Date(ms))))
+    }
+
     fn construct_with_newtarget_rooted(
         &mut self,
         cv: Value,
@@ -582,6 +599,15 @@ impl<'p> Vm<'p> {
                     self.register_weak_container(ws_idx);
                     return Ok(Value::heap(ws_idx));
                 }
+            }
+        }
+        if new_target == cv && cv.heap_index() != 0 {
+            let ci = cv.heap_index();
+            if ci == self.date_ctor {
+                return self.new_date(args);
+            }
+            if let (&[from], true) = (args, ci == self.map_ctor || ci == self.set_ctor) {
+                return self.new_collection_from(ci == self.map_ctor, from);
             }
         }
         // A built-in error constructor used as a VALUE (`var E = TypeError; new E()`,

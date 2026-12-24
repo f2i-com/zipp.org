@@ -1,0 +1,115 @@
+empty  
+one a:1wec 
+many 380
+dup a:3wec b:2wec 
+index 1:3wec 2:2wec b:1wec 01:4wec 
+nums 1:"x"wec -1:"y"wec 1.5:"z"wec 
+sym a:2wec Symbol(k):1wec 
+at @@iterator:1wec @x:2wec @@:3wec 
+proto __proto__:5wec x:1wec 
+uni é:1wec 日本:2wec �:3wec 😀:4wec 
+long xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:1wec 
+emptyKey :1wec 
+keys null:1wec undefined:2wec true:3wec tk:4wec ts
+hole TypeError 
+short a:undefinedwec 
+pairHole undefined:1wec 
+ext a:1wec 
+own own:1wec 
+sub s:1wec t:2wec 
+gone a:1wec c:3wec d:4wec 
+set a:1wec 
+acc gk:"v"wec get0
+objPair o:"p"wec 
+strs TypeError 
+gen g:1wec h:2wec 
+map m:{"n":1}wec n:undefinedwec 
+numMap 1:2wec 
+bad TypeError 
+badMap TypeError 
+nul TypeError 
+und TypeError 
+str TypeError 
+entries p:1wec q:[2]wec 
+rope ropepepek:1wec 
+Set none 
+Set nul 
+Set empty 
+Set a number1,number2,number3
+Set dup number1,string1,stringa1
+Set zero number0
+Set nan numberNaN
+Set eight number1,number2,number3,number4,number5,number6,number7,number8
+Set nine number1,number2,number3,number4,number5,number6,number7,number8,number9
+Set dupl number0,number1,number2,number3
+Set many stringv0,stringv1,stringv2,stringv3,stringv4,stringv5,stringv6,stringv7,stringv8,stringv9,stringv10,stringv11,stringv12,stringv13,stringv14,stringv15,stringv16,stringv17,stringv18,stringv19,stringv20,stringv21,stringv22,stringv23,stringv24,stringv25,stringv26,stringv27,stringv28,stringv29,stringv30,stringv31,stringv32,stringv33,stringv34,stringv35,stringv36,stringv37,stringv38,stringv39,stringv40,stringv41,stringv42,stringv43,stringv44,stringv45,stringv46,stringv47,stringv48,stringv49
+Set hole number1,undefinedundefined,number3
+Set big bigint1,bigint1180591620717411303424
+Set objs object,b,2,objecta
+Set str stringh,stringe,stringl,stringo
+Set set number3,number2
+Set mixed objectnull,undefinedundefined,booleantrue,booleanfalse,stringnull
+Set num TypeError
+Set obj TypeError
+Set own objectown,1
+Set map object1,2
+Map empty 
+Map one a>1
+Map many k0>0,k1>1,k2>2,k3>3,k4>4,k5>5,k6>6,k7>7,k8>8,k9>9,k10>10,k11>11,k12>12,k13>13,k14>14,k15>15,k16>16,k17>17,k18>18,k19>19,k20>20,k21>21,k22>22,k23>23,k24>24,k25>25,k26>26,k27>27,k28>28,k29>29,k30>30,k31>31,k32>32,k33>33,k34>34,k35>35,k36>36,k37>37,k38>38,k39>39
+Map dup a>3,b>2
+Map index b>1,2>2,1>3,01>4
+Map nums 1>x,-1>y,1.5>z
+Map sym Symbol(k)>1,a>2
+Map at @@iterator>1,@x>2,@@>3
+Map proto __proto__>5,x>1
+Map uni é>1,日本>2,�>3,😀>4
+Map long xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>1
+Map emptyKey >1
+Map keys null>1,undefined>2,true>3,tk>4
+Map hole TypeError
+Map short a>undefined
+Map pairHole undefined>1
+Map ext a>1
+Map own own>1
+Map sub s>1,t>2
+Map gone a>1,c>3,d>4
+Map set a>1
+Map acc gk>v
+Map objPair o>p
+Map strs TypeError
+Map gen g>1,h>2
+Map map m>[object Object],n>undefined
+Map numMap 1>2
+Map bad TypeError
+Map badMap TypeError
+Map nul 
+Map und 
+Map str TypeError
+Map entries p>1,q>2
+Map rope ropepepek>1
+sets 0
+true 100
+2,4
+a,2
+TypeError []
+2 true 1,2!
+true true true
+1970-01-01T00:00:00.000Z
+1970-01-01T00:00:00.000Z
+1970-01-01T00:00:00.001Z
+1969-12-31T23:59:59.999Z
+2001-09-09T01:46:40.000Z
++275760-09-13T00:00:00.000Z
+Invalid
+Invalid
+Invalid
+2020-01-02T00:00:00.000Z
+2020-01-02T03:04:05.000Z
+Invalid
+1970-01-01T00:00:00.000Z
+1970-01-01T00:00:00.001Z
+1970-01-01T00:00:00.077Z
+1970-01-01T00:00:01.000Z
+1970-01-01T00:00:02.000Z
+Invalid TypeError TypeError true 24 true true string 0
+7 1 true

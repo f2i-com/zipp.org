@@ -5199,6 +5199,7 @@ pub struct Vm<'p> {
     /// `Map` / `Set` constructor heap indices for fast 0-arg `new Map()` / `new Set()`.
     map_ctor: u32,
     set_ctor: u32,
+    date_ctor: u32,
     /// B183: memo for `collection_method_is_intrinsic`'s prototype half —
     /// per (kind: 0=Set,1=Map) × (method-name id) the proven
     /// `(proto_version, slot, method fn bits)`. A hit re-checks the LIVE

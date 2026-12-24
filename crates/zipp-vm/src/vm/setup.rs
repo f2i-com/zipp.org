@@ -804,6 +804,7 @@ impl<'p> Vm<'p> {
             &[("now", DATE_NOW), ("parse", DATE_PARSE), ("UTC", DATE_UTC)],
             Some(date_proto),
         );
+        self.date_ctor = date_ctor;
         let promise_ctor = self.setup_build(
             &[
                 ("resolve", PROMISE_RESOLVE),

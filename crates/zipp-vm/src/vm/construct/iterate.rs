@@ -84,6 +84,15 @@ env_off_switch! {
     fn spread_append_enabled() = "ZIPP_NO_SPREAD_APPEND"
 }
 
+/// Where a fill takes its pairs from, and how many places it has.
+#[cfg(not(feature = "safe-sandbox"))]
+enum PairSrc {
+    Array(usize),
+    /// A Map, whose deleted entries keep a hole for a key.
+    Map(usize),
+    No,
+}
+
 impl<'p> Vm<'p> {
     /// `Object.assign(target, ...sources)`: copy each source's own enumerable
     /// keys (object keys, or an array's index strings) onto `target`; returns
@@ -2347,6 +2356,10 @@ impl<'p> Vm<'p> {
     /// (keeping the original thrown value), per IfAbruptCloseIterator.
     pub(crate) fn object_from_entries(&mut self, src: Value) -> Result<Value, Thrown> {
         self.require_object_coercible(src)?;
+        #[cfg(not(feature = "safe-sandbox"))]
+        if let Some(made) = self.object_from_plain_entries(src)? {
+            return Ok(made);
+        }
         // get_iterator_object (not get_iterator) so an array yields a real, steppable
         // iterator object rather than the dense fast-path value.
         let iter = self.get_iterator_object(src)?;
@@ -2407,6 +2420,130 @@ impl<'p> Vm<'p> {
         Ok(self.alloc_object_current_realm(map))
     }
 
+    /// Fill the empty Set `set` with the `len` elements of the plain array
+    /// `from`, when there are too few for an index to be kept of them: the
+    /// store is made once, whole. False, with nothing done, for more.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn set_fill_small(&mut self, set: u32, from: u32, len: usize) -> bool {
+        if len >= crate::vm::collections::INDEX_THRESHOLD
+            || !matches!(self.heap.get(set), HeapObj::Set(items) if items.is_empty())
+        {
+            return false;
+        }
+        let mut items = self.heap.take_arr_buf(len);
+        for i in 0..len {
+            let HeapObj::Array(a) = self.heap.get(from) else { break };
+            let v = crate::vm::helpers_num2::normalize_zero(a[i]);
+            if v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Cons { .. }) {
+                self.heap.flatten(v.heap_index());
+            }
+            if crate::vm::collections::svz_position(&self.heap, &items, v).is_none() {
+                items.push(v);
+            }
+        }
+        self.heap.clear_leaf(set);
+        for &v in &items {
+            self.store_barrier(crate::heap::gcoracle::COLL_INSERT, set, v);
+        }
+        if let HeapObj::Set(to) = self.heap.get_mut(set) {
+            *to = items;
+        }
+        true
+    }
+
+    /// The entries of `src`, whose iteration is the built-in one, when each
+    /// is a pair that can be read where it lies.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn plain_pairs(&self, src: u32) -> PairSrc {
+        let arr_proto_bits = Value::heap(self.arr_proto).bits();
+        match self.heap.get(src) {
+            HeapObj::Array(items) if self.arguments_objs.is_empty() || !self.arguments_objs.has(src) => {
+                let all_pairs = items.iter().all(|&entry| {
+                    if !entry.is_heap() {
+                        return false;
+                    }
+                    let eidx = entry.heap_index();
+                    if (!self.arr_props.is_empty() && self.arr_props.has(eidx))
+                        || (!self.arguments_objs.is_empty() && self.arguments_objs.has(eidx))
+                    {
+                        return false;
+                    }
+                    if !self.proto_of.is_empty() {
+                        let pb = self.proto_of.raw_bits(eidx);
+                        if pb != 0 && pb != arr_proto_bits {
+                            return false;
+                        }
+                    }
+                    matches!(
+                        self.heap.get(eidx),
+                        HeapObj::Array(p) if p.len() >= 2 && !p[0].is_hole() && !p[1].is_hole()
+                    )
+                });
+                if all_pairs {
+                    PairSrc::Array(items.len())
+                } else {
+                    PairSrc::No
+                }
+            }
+            HeapObj::Map { keys, .. } => PairSrc::Map(keys.len()),
+            _ => PairSrc::No,
+        }
+    }
+
+    /// Entry `i` of a source `plain_pairs` accepted.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn plain_pair(&self, src: u32, i: usize) -> Option<(Value, Value)> {
+        match self.heap.get(src) {
+            HeapObj::Array(a) => match self.heap.get(a[i].heap_index()) {
+                HeapObj::Array(p) => Some((p[0], p[1])),
+                _ => None,
+            },
+            HeapObj::Map { keys, vals } => Some((keys[i], vals[i])),
+            _ => None,
+        }
+    }
+
+    /// `Object.fromEntries` of an array of pairs or a Map with nothing to run
+    /// on the way: every key a string that names no element. `None`, with
+    /// nothing done, for any other source.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn object_from_plain_entries(&mut self, src: Value) -> Result<Option<Value>, Thrown> {
+        const LONGEST: usize = 64;
+        if !self.builtin_iter_fast(src, true) {
+            return Ok(None);
+        }
+        let sidx = src.heap_index();
+        let len = match self.plain_pairs(sidx) {
+            PairSrc::Array(len) | PairSrc::Map(len) => len,
+            PairSrc::No => return Ok(None),
+        };
+        let named = |vm: &Self, k: Value| {
+            matches!(k.is_heap().then(|| vm.heap.get(k.heap_index())), Some(HeapObj::Str(js))
+                if js.is_wellformed()
+                    && js.as_bytes().len() <= LONGEST
+                    && !js.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+                    && !js.as_bytes().starts_with(b"@@"))
+        };
+        if !(0..len).all(|i| self.plain_pair(sidx, i).is_some_and(|(k, _)| k.is_hole() || named(self, k))) {
+            return Ok(None);
+        }
+        self.admit_collection_fill(len)?;
+        let made = self.heap.alloc_empty_object_pooled();
+        for i in 0..len {
+            let Some((k, v)) = self.plain_pair(sidx, i) else { break };
+            if k.is_hole() {
+                continue;
+            }
+            let HeapObj::Str(js) = self.heap.get(k.heap_index()) else { break };
+            let (mut buf, n) = ([0u8; LONGEST], js.as_bytes().len());
+            buf[..n].copy_from_slice(js.as_bytes());
+            let Ok(key) = std::str::from_utf8(&buf[..n]) else { break };
+            self.init_data_prop_static_object(made, key, v);
+        }
+        Ok(Some(Value::heap(made)))
+    }
+
     /// Bound, charge and admit a fill of a Set or Map from the `count` entries
     /// of a pristine source, which runs inside one instruction.
     #[cfg(not(feature = "safe-sandbox"))]
@@ -2462,6 +2599,9 @@ impl<'p> Vm<'p> {
                         SetSrc::Arr(len) => {
                             if len > 0 {
                                 self.admit_collection_fill(len)?;
+                                if self.set_fill_small(cidx, sidx, len) {
+                                    return Ok(());
+                                }
                                 if let HeapObj::Set(dst) = self.heap.get_mut(cidx) {
                                     if dst.is_empty() && len > 4 {
                                         dst.reserve(len);
@@ -2510,51 +2650,8 @@ impl<'p> Vm<'p> {
                     && self.collection_method_is_intrinsic_id(cidx, 1, "set", 4)
                     && self.builtin_iter_fast(iterable, true)
                 {
-                    enum MapSrc {
-                        Arr(usize),
-                        Map(usize),
-                        Slow,
-                    }
-                    let arr_proto_bits = Value::heap(self.arr_proto).bits();
-                    let src_kind = match self.heap.get(sidx) {
-                        HeapObj::Array(items)
-                            if self.arguments_objs.is_empty()
-                                || !self.arguments_objs.has(sidx) =>
-                        {
-                            let all_pairs = items.iter().all(|&entry| {
-                                if !entry.is_heap() {
-                                    return false;
-                                }
-                                let eidx = entry.heap_index();
-                                if (!self.arr_props.is_empty() && self.arr_props.has(eidx))
-                                    || (!self.arguments_objs.is_empty()
-                                        && self.arguments_objs.has(eidx))
-                                {
-                                    return false;
-                                }
-                                if !self.proto_of.is_empty() {
-                                    let pb = self.proto_of.raw_bits(eidx);
-                                    if pb != 0 && pb != arr_proto_bits {
-                                        return false;
-                                    }
-                                }
-                                matches!(
-                                    self.heap.get(eidx),
-                                    HeapObj::Array(p)
-                                        if p.len() >= 2 && !p[0].is_hole() && !p[1].is_hole()
-                                )
-                            });
-                            if all_pairs {
-                                MapSrc::Arr(items.len())
-                            } else {
-                                MapSrc::Slow
-                            }
-                        }
-                        HeapObj::Map { keys, .. } => MapSrc::Map(keys.len()),
-                        _ => MapSrc::Slow,
-                    };
-                    match src_kind {
-                        MapSrc::Arr(len) => {
+                    match self.plain_pairs(sidx) {
+                        PairSrc::Array(len) => {
                             if len > 0 {
                                 self.admit_collection_fill(len)?;
                                 if let HeapObj::Map { keys, vals } = self.heap.get_mut(cidx) {
@@ -2581,7 +2678,7 @@ impl<'p> Vm<'p> {
                             }
                             return Ok(());
                         }
-                        MapSrc::Map(len) => {
+                        PairSrc::Map(len) => {
                             if len > 0 {
                                 self.admit_collection_fill(len)?;
                                 if let HeapObj::Map { keys, vals } = self.heap.get_mut(cidx) {
@@ -2606,7 +2703,7 @@ impl<'p> Vm<'p> {
                             }
                             return Ok(());
                         }
-                        MapSrc::Slow => {}
+                        PairSrc::No => {}
                     }
                 }
             }

@@ -1986,6 +1986,38 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                         Err(t) => self.jit_thrown_to_sentinel(t),
                     };
                 }
+                HeapObj::Object(m)
+                    if m.is_ctor
+                        && ci == self.date_ctor
+                        && self.obj_realm.is_empty()
+                        && ci != 0
+                        && (argc == 0 || argc == 1 && self.get(base, arg_base).is_number()) =>
+                {
+                    if self.heap.gc_requested() {
+                        self.maybe_gc();
+                    }
+                    let first = if argc == 0 { None } else { Some(self.get(base, arg_base)) };
+                    let r = self.new_date(first.as_slice());
+                    return self.jit_native_result(r);
+                }
+                HeapObj::Object(m)
+                    if m.is_ctor
+                        && argc == 1
+                        && self.obj_realm.is_empty()
+                        && ci != 0
+                        && (ci == self.map_ctor || ci == self.set_ctor) =>
+                {
+                    if self.heap.gc_requested() {
+                        self.maybe_gc();
+                    }
+                    let from = self.get(base, arg_base);
+                    self.jit.hot.call_depth += 1;
+                    let site = std::mem::replace(&mut self.jit_new_site, (packed_fip, self.frames.len()));
+                    let r = self.new_collection_from(ci == self.map_ctor, from);
+                    self.jit_new_site = site;
+                    self.jit.hot.call_depth -= 1;
+                    return self.jit_native_result(r);
+                }
                 HeapObj::Object(m) if m.is_ctor && argc == 0 && self.obj_realm.is_empty() && ci != 0 => {
                     if ci == self.map_ctor {
                         if self.heap.gc_requested() {

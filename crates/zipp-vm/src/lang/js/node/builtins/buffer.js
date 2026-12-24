@@ -619,23 +619,23 @@
     if (ArrayBufferIsView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     throw errInvalidArgType("input", "an instance of ArrayBuffer, Buffer, or TypedArray", input);
   }
-  function webArgument(args) {
-    if (args.length === 0) {
+  function webArgument(input, given) {
+    if (given === 0) {
       throw nodeError(TypeError, "ERR_MISSING_ARGS", 'The "input" argument must be specified');
     }
-    return `${args[0]}`;
+    return `${input}`;
   }
   function invalidCharacter(message) {
     const { DOMException } = host.part("web_events");
     return new DOMException(message, "InvalidCharacterError");
   }
   function atob(input) {
-    const s = host.atob(webArgument(arguments));
+    const s = host.atob(typeof input === "string" ? input : webArgument(input, arguments.length));
     if (typeof s === "string") return s;
     throw invalidCharacter(s === null ? "The string to be decoded is not correctly encoded." : "Invalid character");
   }
   function btoa(input) {
-    const s = host.btoa(webArgument(arguments));
+    const s = host.btoa(typeof input === "string" ? input : webArgument(input, arguments.length));
     if (typeof s === "string") return s;
     throw invalidCharacter("Invalid character");
   }
