@@ -245,12 +245,12 @@ import re, textwrap
 
 HTML = """
 <article>
-  <h1>ZIPP v0.0.53 Release Notes</h1>
+  <h1>ZIPP v0.0.54 Release Notes</h1>
   <p>One <strong>Rust register VM</strong> running <em>JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust</em> and <em>Lua</em>.</p>
   <ul>
-    <li>Shortening an array in a loop no longer loses elements</li>
-    <li>JavaScript generators and async functions compile to machine code</li>
-    <li>PHP runs FastRoute patterns as they are written</li>
+    <li>Rust programs can bring their own serde code</li>
+    <li>Classes, typed arrays and BigInt run faster</li>
+    <li>Array indexes past 4 billion work in compiled code</li>
   </ul>
   <p>Read more at <a href="https://www.zipp.org/benchmarks/">zipp.org/benchmarks</a>.</p>
 </article>
@@ -666,7 +666,7 @@ fn main() {
         Task::new(1, "Compile Rust to ZIPP bytecode", "vm", true),
         Task::new(2, "Add PHP & Rust playground samples", "web", true),
         Task::new(3, "Embed FormLogic SoftN container", "web", true),
-        Task::new(4, "Ship v0.0.53 release binaries", "ci", true),
+        Task::new(4, "Ship v0.0.54 release binaries", "ci", true),
         Task::new(5, "Explore next JIT optimizations", "vm", false),
     ];
 

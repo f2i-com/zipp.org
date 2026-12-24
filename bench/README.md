@@ -1,11 +1,19 @@
 # ZIPP benchmark guide
 
+## Published v0.0.54 binaries
+
+The [v0.0.54 comparison](comparison/0.0.54.md) covers the published Windows
+downloads of v0.0.54 and v0.0.53, measured on 24 December 2026. Explore the [interactive charts](https://www.zipp.org/#benchmarks)
+or inspect the [runtime captures](homepage/README.md), [web applications](comparison/0.0.54-apps.json),
+[Rust programs](rust/README.md) and [WebAssembly sizes](comparison/0.0.54.md#webassembly-downloads).
+The [release notes](../docs/releases/0.0.54.md#performance) also compare both
+releases on Linux ARM64.
+
 ## Published v0.0.53 binaries
 
-The [24 December comparison](comparison/0.0.53.md) covers the published Windows
-downloads of v0.0.53 and v0.0.52. Explore the [interactive charts](https://www.zipp.org/#benchmarks)
-or inspect the [runtime captures](homepage/README.md), [web applications](comparison/0.0.53-apps.json),
-[Rust programs](rust/README.md) and [WebAssembly sizes](comparison/0.0.53.md#webassembly-downloads).
+The [v0.0.53 comparison](comparison/0.0.53.md) covers the published Windows
+downloads of v0.0.53 and v0.0.52, with [web applications](comparison/0.0.53-apps.json)
+and [WebAssembly sizes](comparison/0.0.53.md#webassembly-downloads).
 The [release notes](../docs/releases/0.0.53.md#performance) also compare both
 releases on Linux ARM64.
 

@@ -36,7 +36,7 @@ into the stock playground, as described in the main README.
 and selected examples into `public/` before dev/build. The paired engine files
 under `public/playground-runtime/` are committed and SHA-256 checked against their
 manifest, so a clean checkout can build without Rust or downloading WASM.
-Use the [published release files](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.53)
+Use the [published release files](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.54)
 and verify each download with `SHA256SUMS`. Extract the embed kit ZIP in
 the same directory. Set `zippEngineRelease` in `package.json` and
 `EMBED_RELEASE` in `src/embed-data.mjs` to the same version. Run these
@@ -94,7 +94,7 @@ the barista queue. A running worker alone does not verify routing.
 `/playground/`) edits JavaScript and runs it in a sandbox made by the embed kit's
 loader, `zipp.mjs`, with a switch for each permission (storage, files, network,
 host functions) and each limit (steps, time), and shows the output and any
-refusal or timeout. The checked-in sandbox uses the v0.0.53 single-file
+refusal or timeout. The checked-in sandbox uses the v0.0.54 single-file
 JavaScript engine. To refresh it, point the sync script at the release files.
 
 ```sh
@@ -213,8 +213,8 @@ cannot fetch live repository facts. Normal builds work without network access.
 
 ## Evidence and engine provenance
 
-The [Windows comparisons](../bench/homepage/README.md) use v0.0.53 by default.
-Choose v0.0.52 to compare the previous published CLI and matching plugins on
+The [Windows comparisons](../bench/homepage/README.md) use v0.0.54 by default.
+Choose v0.0.53 to compare the previous published CLI and matching plugins on
 the same inputs. The URL saves the suite, release, measurement, reference and
 workload. For example, `/?bench=python&build=release&measure=wall#benchmarks`
 opens the whole-process Python chart. PHP and Python also show timed work
@@ -222,7 +222,7 @@ and the startup cost of printing a single line in a fresh process.
 
 JavaScript measures full process time. The [Rust chart](../bench/rust/README.md)
 compares both releases with optimized `rustc` executables and shows native
-build time separately. The [Web apps chart](../bench/comparison/0.0.53.md)
+build time separately. The [Web apps chart](../bench/comparison/0.0.54.md)
 shows first calls, warm calls and whole processes for LinkeDOM, Defuddle
 and WebforAI against Node.js. Each chart links to its raw capture.
 
@@ -232,8 +232,8 @@ without modifying it. See [the benchmark guide](../bench/README.md) for the
 underlying evidence and reproduction steps.
 
 The JavaScript editor at the top of the page and the story scratchpad share
-the same Worker implementation. The browser engine is v0.0.53, 4,327,998 raw bytes, SHA-256
-`e36447452f76ad54ebf4d6082e2fc309cd2063415ecc39e4a914ad0552c43b2f`.
+the same Worker implementation. The browser engine is v0.0.54, 4,328,422 raw bytes, SHA-256
+`3cafac545a55e9fb4394862e1d4b81613e00d05290b5b5066060e05d3bc72488`.
 Its file pair is fingerprinted together in Vite configuration to avoid loading
 mismatched glue and WASM files. Each run uses a disposable Worker, a 6-second
 host deadline, and the module's instruction and heap limits.

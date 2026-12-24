@@ -1,6 +1,8 @@
 *.sh text eol=lf
 docs/validation/*.patch text eol=lf
 bench/pgo-training/** text eol=lf
+# The benchmark captures pin these scripts by SHA-256.
+bench/homepage/php/*.php text eol=lf
 
 # The Python frontend's library and runtime, and the embedding's JavaScript
 # preamble, are compiled into the engine as text. A CRLF checkout puts one

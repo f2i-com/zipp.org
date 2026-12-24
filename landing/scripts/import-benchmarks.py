@@ -307,20 +307,20 @@ def interp_section() -> dict:
 
 # Pin the published Windows CLI and the DLLs inside each release's plugin ZIP.
 # Preview builds can report the same version as the published binaries.
-CURRENT, PREVIOUS = "0.0.53", "0.0.52"
+CURRENT, PREVIOUS = "0.0.54", "0.0.53"
 APPS_DATE = "2026-12-24"  # The application harness records no timestamp.
 RELEASES = {
     CURRENT: {
+        "exe": "6f7e57ec3911a158c7c11969847cc6350539c3805a912ef641460e734afd0a5a",
+        "php": "b807aebde10ae3d2c14630192555c1637ec5308288da6f10073599c8a6132b4b",
+        "python": "b80ce0f16347d2ae12e8fa2c388eae589afbbfc50c4daebf6554aefc86e1e58d",
+        "rust": "14202b0492cc23f89395b4fe5860a649a211657fa5f495cc104d68c4d8eca3ee",
+    },
+    PREVIOUS: {
         "exe": "ecabf67e9b4e7ba085dedf73928a7b426fb07be060e7745be8597b335c46d219",
         "php": "9a3164fba16f03f548004466c09c874960b1ef6d7d4fa92bfd205912dd953509",
         "python": "b5e5e2212d3e27b9e5abddabcc57af17218fec658085ea75622708cea01ea827",
         "rust": "9279926095864eb696b35ece514622629b5997d5134272a173cd2c013c6d52f7",
-    },
-    PREVIOUS: {
-        "exe": "d56efa3e1a64e8ab7316d3202e9994d2cd5bbcde9c33c88ebaefadd3133da81a",
-        "php": "cce5087c085ec2a3ad879f5a383d1dd9174e7a001beb691b25bc45cacbea9e0e",
-        "python": "12fd1588b8506acdd2c222352028d044a089a2de91305977e357b033f47d6008",
-        "rust": "97c9ce828fbe36d24d969d3f876a5a84d4281c576b122f79bbe1c0f52a1258f2",
     },
 }
 
@@ -530,13 +530,13 @@ def latest_section() -> dict:
     }, "release app executable hashes changed")
     return {
         "version": CURRENT, "previous": PREVIOUS, "measuredAt": APPS_DATE, "node": node["version"],
-        "source": "3c926a03", "notes": f"docs/releases/{CURRENT}.md", "report": f"bench/comparison/{CURRENT}.md",
+        "source": "594a3f45", "notes": f"docs/releases/{CURRENT}.md", "report": f"bench/comparison/{CURRENT}.md",
         "reps": capture["reps"], "iters": capture["iters"], "apps": app_medians(capture),
         "runtimes": runtime_comparisons(), "rust": rust_comparison(), "startup": startup_checks(),
         # Exact byte sizes from the two GitHub release asset lists, including the served Brotli files.
         "wasm": [
-            {"name": "Full", "previous": 4349183, "current": 4349680, "previousBr": 1257697, "currentBr": 1258300},
-            {"name": "Lite", "previous": 2759141, "current": 2760350, "previousBr": 837158, "currentBr": 837785},
+            {"name": "Full", "previous": 4349680, "current": 4350104, "previousBr": 1258300, "currentBr": 1258162},
+            {"name": "Lite", "previous": 2760350, "current": 2760668, "previousBr": 837785, "currentBr": 838175},
         ],
     }
 
