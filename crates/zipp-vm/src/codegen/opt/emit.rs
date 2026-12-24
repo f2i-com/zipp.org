@@ -1415,6 +1415,9 @@ impl Em<'_> {
                 self.invalidate_window_reg(r);
             }
         }
+        for &r in f.states[s as usize].virt_objs.iter().flat_map(|o| &o.regs) {
+            self.invalidate_window_reg(r);
+        }
     }
 
     fn add_plain_bail(&mut self, s: u32, ip: u32) -> DynamicLabel {
@@ -3523,6 +3526,66 @@ impl Em<'_> {
                 self.invalidate_window_reg(arg_reg);
             }
         }
+        #[cfg(not(feature = "safe-sandbox"))]
+        let nested = st.virt_objs.iter().any(|o| !o.inner.is_empty());
+        #[cfg(not(feature = "safe-sandbox"))]
+        for (k, o) in st.virt_objs.iter().enumerate() {
+            let scratch = self.flat_scratch_off;
+            // Those that others hold, past the staged values.
+            let made = scratch + 128;
+            self.stage_flat_vals(&o.vals);
+            for &(slot, which) in &o.inner {
+                dynasm!(self.ops
+                    ; mov r10, [rsp + made + 8 * i32::from(which)]
+                    ; mov [rsp + scratch + 8 * i32::from(slot)], r10
+                );
+            }
+            self.save_vol();
+            dynasm!(self.ops
+                ; mov rcx, rdi
+                ; lea r9, [rsp + scratch]
+            );
+            let helper = match o.make {
+                super::build::VirtMake::Literal { plan_ptr, shape } => {
+                    let packed = (u64::from(shape) << 32) | (o.vals.len() as u64);
+                    dynasm!(self.ops
+                        ; mov rdx, QWORD plan_ptr as i64
+                        ; mov r8, QWORD packed as i64
+                    );
+                    crate::vm::jit_opt_materialize_literal as *const ()
+                }
+                super::build::VirtMake::Inst(plan) => {
+                    dynasm!(self.ops
+                        ; mov rdx, QWORD std::ptr::from_ref(plan) as i64
+                        ; mov r8d, o.vals.len() as i32
+                    );
+                    crate::vm::jit_opt_materialize_inst as *const ()
+                }
+                super::build::VirtMake::Array(n) => {
+                    dynasm!(self.ops
+                        ; mov rdx, r9
+                        ; mov r8d, n as i32
+                    );
+                    crate::vm::jit_opt_new_flat_array as *const ()
+                }
+            };
+            dynasm!(self.ops
+                ; mov rax, QWORD helper as i64
+                ; call rax
+            );
+            for &r in &o.regs {
+                frame_mov!(self.ops, rbx, 8 * i32::from(r), RAX, store);
+            }
+            if nested {
+                dynasm!(self.ops ; mov [rsp + made + 8 * k as i32], rax);
+            }
+            self.restore_vol();
+            if invalidate_window {
+                for &r in &o.regs {
+                    self.invalidate_window_reg(r);
+                }
+            }
+        }
         if st.virt_cells.is_empty() && st.virt_closures.is_empty() {
             return;
         }
@@ -3802,7 +3865,7 @@ impl Em<'_> {
         // D3 must decline before effects. Likewise if publishing the caller
         // could allocate while intermediate arguments are still unrooted.
         if self.d3_deopt.is_some() || !Self::can_cross3_dyn()
-            || !fs.virt_cells.is_empty() || !fs.virt_closures.is_empty()
+            || fs.has_virtuals()
             || fs.regs.iter().any(|&(_, v)| f.span_vals.contains(&v)
                 || matches!(f.insts[v as usize].op,
                     Op::RegExpMethod { exec_mode: RegExpExecMode::Spans { .. }, .. }
@@ -7551,6 +7614,40 @@ impl Em<'_> {
                         ; jne => stub
                     );
                 }
+            }
+            Op::GuardArrIter => {
+                use crate::vm::host_api::{
+                    JIT_ARRAY_REPROTO_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+                };
+                let stub = self.use_stub(fs);
+                let w = f.heap.and_then(|h| h.arr_iter_witness).expect("the pass that made it had one");
+                dynasm!(self.ops
+                    ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+                    ; jne => stub
+                    ; cmp BYTE [rdi + JIT_ARRAY_REPROTO_OFFSET as i32], 0
+                    ; jne => stub
+                    ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                    ; cmp DWORD [r10 + 4 * w.arr_proto as i32], w.holder_ver as i32
+                    ; jne => stub
+                    ; cmp DWORD [r10 + 4 * w.array_iter_proto as i32], w.proto_ver as i32
+                    ; jne => stub
+                );
+                for &(ci, cver) in &w.chain[..w.chain_len as usize] {
+                    dynasm!(self.ops
+                        ; cmp DWORD [r10 + 4 * ci as i32], cver as i32
+                        ; jne => stub
+                    );
+                }
+                dynasm!(self.ops
+                    ; mov r10, QWORD w.iter_slot as i64
+                    ; mov r11, QWORD w.iter_bits as i64
+                    ; cmp [r10], r11
+                    ; jne => stub
+                    ; mov r10, QWORD w.next_slot as i64
+                    ; mov r11, QWORD w.next_bits as i64
+                    ; cmp [r10], r11
+                    ; jne => stub
+                );
             }
             Op::InitInst { obj, vals } => {
                 // An object no collection and no program code has met since it
@@ -22881,7 +22978,7 @@ fn window_walk_plan(f: &Func, a: &Alloc) -> Option<WindowWalk> {
         || !f.readonly_param[1]
         || [callee, arg_base, saved].iter().any(|&r| r < 2 || r >= f.reg_count)
         || callee == arg_base || saved == callee || saved == arg_base
-        || !s.virt_cells.is_empty() || !s.virt_closures.is_empty()
+        || s.has_virtuals()
         || !s.regs.iter().all(|&(r, v)| [(0, this), (1, x), (callee, lhs), (arg_base, x)].contains(&(r, v)))
         || f.states.iter().any(|state| state.ip != s.ip &&
             state.regs.iter().any(|&(_, v)| v == this || v == lhs))
@@ -23499,7 +23596,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         } => d3_literal_ok(*plan_ptr, *shape, *count),
         Op::NewArrayLit { vals, .. } => d3_new_array_lit_ok(vals.len()),
         Op::NewObject { hint, .. } => d3_new_object_ok(*hint),
-        Op::GuardNew { .. } | Op::InitInst { .. } => true,
+        Op::GuardNew { .. } | Op::GuardArrIter | Op::InitInst { .. } => true,
         Op::NewInst { vals, .. } => d3_new_object_ok(vals.len() as u16),
         Op::AddStrPure(..) => true,
         Op::AddT(a, b) => d3_add_t_ok(f, *a, *b),
@@ -25117,12 +25214,15 @@ pub(crate) fn emit(
         frame += 8;
     }
     #[cfg(not(feature = "safe-sandbox"))]
-    let (virt_stack_base, flat_scratch_off) = if f.virt_obj_stacks.is_empty() {
+    let (virt_stack_base, flat_scratch_off) = if f.virt_obj_stacks.is_empty()
+        && f.states.iter().all(|s| s.virt_objs.is_empty())
+    {
         (0, 0)
     } else {
         let vsb = frame;
         let fso = vsb + 8 * f.virt_obj_stacks.len() as i32;
-        frame = fso + 128;
+        let nested = f.states.iter().filter(|s| s.virt_objs.iter().any(|o| !o.inner.is_empty()));
+        frame = fso + 128 + 8 * nested.map(|s| s.virt_objs.len()).max().unwrap_or(0) as i32;
         (vsb, fso)
     };
     if (8 + 8 * pushes + frame) % 16 != 0 {

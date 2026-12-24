@@ -1,0 +1,63 @@
+literal9000: plain{"a":9000,"b":2.5,"c":"s"}a,b,ctruefunction
+literal9001: 9003.5s
+literal9004: 9006.5s
+written9000: plain{"a":9004,"b":9002,"c":"t0"}a,b,ctruefunction
+written9001: 9004,4502,t1
+written9004: 9007,4503.5,t0
+instance9000: V{"x":18004,"y":8}x,ytruetrue18012function
+instance9001: 324234114
+instance9004: 324450228
+derived9000: W{"x":9000,"y":1,"z":2}x,y,ztruetruetrue9003function
+derived9001: 81027006
+derived9004: 81081024
+function9000: P{"a":9000,"b":1}a,btruetrue9001function
+function9001: 18003
+function9004: 18009
+array9000: array[9000,9003,"z",1]0,1,2,3true4function
+array9001: 18005z
+array9004: 18011z
+destructured9000: 9000,18000,9000,18000,18000,9000function
+destructured9001: 63007
+destructured9004: 63028
+nested9000: plain{"at":{"x":9001,"y":[9000,{"deep":"changed"}]},"n":1}at,ntrue plain{"x":9001,"y":[9000,{"deep":"changed"}]}x,ytrue array[9000,{"deep":"changed"}]0,1truetrue{"at":{"x":9001,"y":[9000,{"deep":"changed"}]},"n":1}function
+nested9001: 27006
+nested9004: 27015
+aliases9000: trueoneonefunction
+aliases9001: 27003
+aliases9004: 27012
+either9000: plain{"a":3,"b":9001}a,btruefunction
+either9001: plain{"a":9001,"b":3}a,btruefunction
+either9004: 27015
+mixed values9000: plain{}vtruefunction
+mixed values9001: numberfalse
+mixed values9004: numberfalse
+turns: ["60,1770.5odd60null","plain{\"n\":41,\"sum\":820.5,\"tag\":\"odd\"}n,sum,tagtrue41function","plain{\"n\":0,\"sum\":0.5,\"tag\":\"\"}n,sum,tagtrue0function","0,0.50null","plain{\"n\":60,\"sum\":1770.5,\"tag\":\"odd\"}n,sum,tagtrue60function"]
+counts: ["20,1770,59","plain{\"hits\":-11,\"total\":465,\"last\":29}hits,total,lasttruefunction","1,0,undefined","0,0,undefined"]
+kept: [17711,2,1]
+typed: ["a/a1/a1","1.5/2.5/2.5","2147483647/2147483648/2147483648","[object Object]/[object Object]1/[object Object]1","1/3/3",5,15,8589934595,null,"1q1"]
+guarded: [3,"plain{\"i\":5,\"step\":1}i,steptrueTypeError"]
+inherited9000: [object Object]1function
+inherited9001: 9003
+inherited9004: 9006
+tests9000: 4
+tests9001: 4
+tests9004: 4
+options9000: 18000px1em
+options9001: 27003px1em
+options9004: 18008px1em
+stored9000: 9000
+stored9001: 9001
+stored9004: 9004
+captured9000: 27005
+captured9001: 27008
+captured9004: 27017
+thrown9000: 9000
+thrown9001: 9001
+thrown9004: 9004
+sink: [5,1029,2053,3077,4101,5125,6149,7173,8197]
+before: 24
+after: patched44
+again: other1
+split: 5
+patched: pq
+restored: 5

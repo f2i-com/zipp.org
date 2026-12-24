@@ -529,6 +529,36 @@ pub(crate) extern "efiapi" fn jit_opt_materialize_literal(
     Value::heap(idx).bits()
 }
 
+/// Cold bail helper for `FrameState::virt_objs`: the instance `plan` stands
+/// for, with the values at `vals_ptr`, as its construction would have made it
+/// (`Vm::ctor_store_make`).
+#[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+pub(crate) extern "efiapi" fn jit_opt_materialize_inst(
+    vm: *mut core::ffi::c_void,
+    plan: *const crate::codegen::NewLanePlan,
+    count: u64,
+    vals_ptr: *const u64,
+) -> u64 {
+    // SAFETY: compiled code passes its VM, a plan that outlives it and the
+    // `count` values it staged.
+    let (vm, plan) = unsafe { (&mut *(vm as *mut Vm), &*plan) };
+    let vals = unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, count as usize) };
+    let _gc = vm.gc_lock_guard();
+    let keys = vm.shape_key_plans[plan.shape as usize].clone().expect("a construction's shape has its key list");
+    debug_assert_eq!(keys.len(), vals.len());
+    // SAFETY: the VM's own plan for the shape, never removed or replaced.
+    let idx = unsafe { vm.heap.alloc_finalized_borrowed(&keys, vals, plan.shape) };
+    if let Some(class) = plan.class {
+        if let crate::heap::HeapObj::Object(m) = vm.heap.get_mut(idx) {
+            m.class = Some(class);
+        }
+        vm.heap.note_instance_class(idx, class);
+    } else if let Some(proto) = plan.proto {
+        vm.proto_of.insert(idx, Value::heap(proto));
+    }
+    Value::heap(idx).bits()
+}
+
 /// Cold bail helper for `Func::virt_obj_stacks`: expand a flat stride-`count`
 /// `HeapObj::Array` (`[f0, f1, ...]`) in place into finalized objects
 /// (`[{k0: f0, k1: f1}, ...]`) preserving its exact `heap_index`.

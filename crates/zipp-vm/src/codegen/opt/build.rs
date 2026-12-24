@@ -51,7 +51,7 @@ pub(crate) enum Rep {
 impl Rep {
     /// The representation that holds both: i32 widens to f64, anything else
     /// mixed is boxed.
-    fn join(a: Rep, b: Rep) -> Rep {
+    pub(crate) fn join(a: Rep, b: Rep) -> Rep {
         match (a, b) {
             (x, y) if x == y => x,
             (Rep::I32, Rep::F64) | (Rep::F64, Rep::I32) => Rep::F64,
@@ -667,6 +667,9 @@ pub(crate) enum Op {
         callee: Option<V>,
         plan: &'static super::super::NewLanePlan,
     },
+    /// A plain Array iterates as the built-in one does: what `Op::IterToArray`
+    /// asks of one made in this body (`hoist::local_array_lists`).
+    GuardArrIter,
     /// `StoreGlobal` of the slot may be made as it is: it is routed where it
     /// was and out of its TDZ. The store itself follows with no frame state
     /// (`Virt::stores`).
@@ -1704,7 +1707,7 @@ impl Op {
             | Op::RouteGuard
             | Op::PrivOnce { .. }
             | Op::MathGuard { recv: None, .. } => {}
-            Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardNew { callee: None, .. } => {}
+            Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardArrIter | Op::GuardNew { callee: None, .. } => {}
             Op::GuardNew { callee: Some(a), .. } => f(a),
             Op::InitInst { obj, ref vals } => {
                 f(obj);
@@ -2040,7 +2043,7 @@ impl Op {
             | Op::RouteGuard
             | Op::PrivOnce { .. }
             | Op::MathGuard { recv: None, .. } => {}
-            Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardNew { callee: None, .. } => {}
+            Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardArrIter | Op::GuardNew { callee: None, .. } => {}
             Op::GuardNew { callee: Some(a), .. } => *a = f(*a),
             Op::InitInst { obj, vals } => {
                 *obj = f(*obj);
@@ -2470,9 +2473,67 @@ pub(crate) struct FrameState {
     /// Scalar-replaced local `MakeClosure`/`MakeArrow`/`MakeFunc`s live at this
     /// bail point: `(clos_reg, make_ip, non_cell_captures)`.
     pub(crate) virt_closures: Vec<(u16, u32, Vec<(u16, V)>)>,
+    /// The objects live here that were never made
+    /// (`hoist::scalarize_local_objects`): a bail makes them.
+    pub(crate) virt_objs: Vec<VirtObj>,
+}
+
+/// An object whose fields are kept as values of their own.
+#[derive(Clone, PartialEq)]
+pub(crate) struct VirtObj {
+    /// The registers it is in.
+    pub(crate) regs: Vec<u16>,
+    pub(crate) make: VirtMake,
+    /// What its fields hold, in slot order.
+    pub(crate) vals: Vec<V>,
+    /// The fields that hold one of the state's others instead, which is before
+    /// it: the slot, and which.
+    pub(crate) inner: Vec<(u8, u16)>,
+}
+
+/// How to make a [`VirtObj`].
+#[derive(Clone, Copy)]
+pub(crate) enum VirtMake {
+    /// `Op::Literal`'s plan and shape.
+    Literal { plan_ptr: u64, shape: u32 },
+    /// `Op::NewInst`'s.
+    Inst(&'static super::super::NewLanePlan),
+    /// An Array of this many elements (`Op::NewArrayLit`).
+    Array(usize),
+}
+
+impl VirtMake {
+    /// Its layout; no op tests an Array for one.
+    pub(crate) fn shape(self) -> u32 {
+        match self {
+            VirtMake::Literal { shape, .. } => shape,
+            VirtMake::Inst(plan) => plan.shape,
+            VirtMake::Array(_) => u32::MAX,
+        }
+    }
+}
+
+/// Whether both make objects no program can tell apart (two literals of one
+/// shape may have plans of their own).
+impl PartialEq for VirtMake {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (VirtMake::Literal { shape: a, .. }, VirtMake::Literal { shape: b, .. }) => a == b,
+            (VirtMake::Array(a), VirtMake::Array(b)) => a == b,
+            (VirtMake::Inst(a), VirtMake::Inst(b)) => {
+                a.shape == b.shape && a.class == b.class && a.proto == b.proto && a.keys == b.keys
+            }
+            _ => false,
+        }
+    }
 }
 
 impl FrameState {
+    /// Whether a bail here makes something first.
+    pub(crate) fn has_virtuals(&self) -> bool {
+        !self.virt_cells.is_empty() || !self.virt_closures.is_empty() || !self.virt_objs.is_empty()
+    }
+
     #[inline]
     pub(crate) fn for_each_val(&self, mut f: impl FnMut(V)) {
         for &(_, v) in &self.regs {
@@ -2485,6 +2546,9 @@ impl FrameState {
             for &(_, v) in caps {
                 f(v);
             }
+        }
+        for &v in self.virt_objs.iter().flat_map(|o| &o.vals) {
+            f(v);
         }
     }
 
@@ -2500,6 +2564,9 @@ impl FrameState {
             for (_, v) in caps {
                 f(v);
             }
+        }
+        for v in self.virt_objs.iter_mut().flat_map(|o| &mut o.vals) {
+            f(v);
         }
     }
 }
@@ -2822,6 +2889,8 @@ struct Admit<'a> {
     statics: Option<&'a FxHashMap<usize, super::super::StaticSite>>,
     /// An inlined callee's private-name sites (`OptCallee::priv_lanes`).
     priv_lanes: Option<&'a FxHashMap<usize, super::super::PrivLane>>,
+    /// Whether an inlined callee may make object and array literals.
+    lits: bool,
 }
 
 fn collect_cell_regs(p: &FuncProto) -> Vec<u16> {
@@ -3014,7 +3083,9 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             }
             (u, Some(value_dst))
         }
-        Instr::NewArray { dst, arg_base, argc } if top => ((arg_base..arg_base + argc).collect(), Some(dst)),
+        Instr::NewArray { dst, arg_base, argc } if top || (a.lits && callee_literals_enabled() && inlined_array_ok(argc)) => {
+            ((arg_base..arg_base + argc).collect(), Some(dst))
+        }
         Instr::ArrayCtor {
             dst,
             callee,
@@ -3042,8 +3113,10 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             }
         }
         Instr::FinalizeObject {
-            dst, val_base, count, ..
-        } if top => ((val_base..val_base + count).collect(), Some(dst)),
+            dst, plan, val_base, count,
+        } if top || (a.lits && inlined_literal_ok(p, plan, val_base, count)) => {
+            ((val_base..val_base + count).collect(), Some(dst))
+        }
         Instr::FinalizeObjectKeyed {
             dst, key_base, count, ..
         } if top => ((key_base..key_base + count.saturating_mul(2)).collect(), Some(dst)),
@@ -3667,6 +3740,7 @@ fn inlinable_ops(
         || (depth == 1 && c.code.len() <= 16 && super::opt_closure_inline_enabled()))
         && !callee.sites.is_empty();
     let admit = Admit {
+        lits: true,
         p: c,
         plan: &callee.prop_shape,
         top: None,
@@ -3984,6 +4058,7 @@ fn ctor_body_ops(
     }
     let reads = math_reads_known(&c.code, math);
     let admit = Admit {
+        lits: false,
         p: c,
         plan: &callee.prop_shape,
         top: None,
@@ -4120,6 +4195,33 @@ fn inlined_array_ok(argc: u16) -> bool {
         && crate::heap::array_layout().is_some()
 }
 
+/// Whether the literal of `plan` in a callee's body is `Op::Literal`, from
+/// the ready objects.
+fn inlined_literal_ok(p: &FuncProto, plan: u16, val_base: u16, count: u16) -> bool {
+    callee_literals_enabled()
+        && count != 0
+        && inlined_object_ok(count)
+        && super::super::finalize_baked_enabled()
+        && crate::heap::thin_alloc_enabled()
+        && crate::bytecode::plan_borrow_enabled()
+        && val_base as u32 + count as u32 <= p.reg_count as u32
+        && p.static_key_plans.get(plan as usize).is_some_and(|pl| {
+            let data = crate::shape::attr_bits(true, true, true, false);
+            pl.runtime_valid()
+                && !pl.has_element_key()
+                && pl.len() == count as usize
+                && (count as usize) < crate::heap::PROP_INDEX_THRESHOLD
+                && pl.keys().iter().fold(crate::shape::EMPTY, |s, key| crate::shape::add(s, key, data))
+                    != crate::shape::DICT
+        })
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_CALLEE_LITERALS=1`: a function that makes an object or
+    /// array literal is called, not built into its callers.
+    fn callee_literals_enabled() = "ZIPP_NO_OPT_CALLEE_LITERALS"
+}
+
 /// Whether `{}` with room for `hint` values comes from the ready objects.
 fn inlined_object_ok(hint: u16) -> bool {
     crate::heap::ready_objects_enabled() && crate::heap::val_slab_class((hint as usize).max(1)).is_some()
@@ -4168,6 +4270,7 @@ fn setter_ops(
     }
     let reads = math_reads_known(&c.code, math);
     let admit = Admit {
+        lits: false,
         p: c,
         plan: &callee.prop_shape,
         top: None,
@@ -4593,6 +4696,7 @@ fn counter_path(
     // The whitelist below restricts the ordinary top-level operand forms.
     let reads = FxHashMap::default();
     let admit = Admit {
+        lits: false,
         p: c,
         plan: &callee.prop_shape,
         top: Some(&callee.sites),
@@ -4781,6 +4885,7 @@ fn partial_inline_cold(
     }
     let reads = math_reads_known(&c.code, math);
     let admit = Admit {
+        lits: false,
         p: c,
         plan: &callee.prop_shape,
         top: None,
@@ -5066,6 +5171,7 @@ fn callee_reads_this(callee: &super::OptCallee, math: Option<&MathIntrinsicGuard
     let c = callee.proto;
     let reads = math_reads_known(&c.code, math);
     let admit = Admit {
+        lits: false,
         p: c,
         plan: &callee.prop_shape,
         top: None,
@@ -5876,6 +5982,7 @@ pub(crate) fn admits(p: &FuncProto, const_strs: &FxHashMap<u32, u64>, math: Opti
         FxHashMap::default(),
     );
     let admit = Admit {
+        lits: false,
         p,
         plan: &plan,
         top: Some(&sites),
@@ -5921,6 +6028,19 @@ fn field_callback(code: &[Instr], ip: usize, inputs: &Inputs, seen: &[(u16, u32,
         && !is_generic(inputs.generic, (ip + 1) as u32)
         && !inputs.poly.contains_key(&(ip + 1))
         && (owner == obj || seen.iter().any(|&(r, sh, _)| r == *owner && sh == shape))
+}
+
+/// Whether the method the `GetProp` at `ip` reads (`code` starts there) is
+/// only for a call in this block that is built in line.
+fn inlined_method_read(code: &[Instr], ip: usize, inputs: &Inputs) -> bool {
+    let Some(&Instr::GetProp { obj, dst, .. }) = code.first() else { return false };
+    if !callee_literals_enabled() || is_generic(inputs.generic, ip as u32) {
+        return false;
+    }
+    let call = code.iter().take(16).position(|i| {
+        matches!(*i, Instr::CallWithThis { callee, this_v, .. } if callee == dst && this_v == obj)
+    });
+    call.is_some_and(|k| inputs.sites.contains_key(&(ip + k)) && !is_generic(inputs.generic, (ip + k) as u32))
 }
 
 /// The IR of `proto`, or `None` when Tier O does not admit it.
@@ -5984,6 +6104,7 @@ fn build_with(
         && inputs.heap.str_from_code_point_bits != 0
         && inputs.heap.str_from_char_code_bits != 0;
     let admit = Admit {
+        lits: false,
         p,
         plan: inputs.prop_shape,
         top: Some(inputs.sites),
@@ -7259,6 +7380,12 @@ fn build_with(
                         // field proof and let the argument read share it.
                         multi_prop[ip] = true;
                         multi_prop[ip + 1] = true;
+                    } else if inputs.class_read.contains_key(&ip)
+                        && inlined_method_read(&code[ip..end_of(bb)], ip, inputs)
+                    {
+                        // The call this method is read for is built in line,
+                        // on the same evidence.
+                        multi_prop[ip] = true;
                     } else if !is_generic(inputs.generic, ip as u32)
                         && p.string_constants.get(name as usize).is_some_and(|k| k == "length")
                     {
@@ -7496,6 +7623,7 @@ fn build_with(
                         regs: Vec::new(),
                         virt_cells: Vec::new(),
                         virt_closures: Vec::new(),
+                        virt_objs: Vec::new(),
                     });
                     b.states.len() as u32 - 1
                 });
@@ -7528,6 +7656,7 @@ fn build_with(
                     .collect(),
                 virt_cells: Vec::new(),
                 virt_closures: Vec::new(),
+                virt_objs: Vec::new(),
             });
             for r in unbox {
                 let c = if spec[r] == Rep::I32 {
@@ -11722,6 +11851,7 @@ impl FsCtx<'_> {
             regs,
             virt_cells: Vec::new(),
             virt_closures: Vec::new(),
+            virt_objs: Vec::new(),
         });
         self.id = Some(id);
         id
@@ -11750,6 +11880,7 @@ impl FsCtx<'_> {
             regs,
             virt_cells: Vec::new(),
             virt_closures: Vec::new(),
+            virt_objs: Vec::new(),
         });
         id
     }

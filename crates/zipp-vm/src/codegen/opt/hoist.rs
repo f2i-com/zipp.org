@@ -16,6 +16,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::build::{Block, CallLane, Cmp, FrameState, Func, Inst, Op, PropSlow, RegExpExecMode, Rep, Term, B, V};
+#[cfg(not(feature = "safe-sandbox"))]
+use super::build::{VirtMake, VirtObj};
 use crate::value::Value;
 
 /// Run trivial-phi elimination, short-circuit threading, dominance-based GVN
@@ -62,6 +64,16 @@ pub(crate) fn optimize(f: &mut Func, generic: Option<&FxHashSet<u32>>) {
             blk.entry_state = None;
         }
         simplify_phis(f);
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        local_array_lists(f, generic);
+        // Once an object is not made, what was in it may not be either.
+        let passes = (0..4).take_while(|_| scalarize_local_objects(f)).count();
+        if passes != 0 {
+            // A loop that makes nothing may let its guards out.
+            licm(f, &empty_virts, generic);
+        }
     }
     if super::opt_array_length_reuse_enabled() {
         guard_repeated_length_reads(f, generic);
@@ -2220,7 +2232,9 @@ fn is_guard_licm_op(
         | Op::ClassConst { .. }
         | Op::PrivOnce { .. }
         | Op::Length { pure_deopt: true, .. } => !loop_reshapes,
-        Op::GuardCharCodeStr(_) | Op::GuardSuper { .. } | Op::DvIntrinsic { .. } => !loop_reshapes && !loop_stores_slot,
+        Op::GuardCharCodeStr(_) | Op::GuardSuper { .. } | Op::GuardNew { .. } | Op::DvIntrinsic { .. } => {
+            !loop_reshapes && !loop_stores_slot
+        }
         Op::DvBase(_) | Op::DvLen { .. } | Op::TaBase { .. } | Op::TaLen { .. } | Op::ArrBase(_) | Op::ArrLen { .. } => {
             !loop_reshapes
         }
@@ -2650,6 +2664,7 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
                         regs: regs.clone(),
                         virt_cells: vcells.clone(),
                         virt_closures: vclos.clone(),
+                        virt_objs: Vec::new(),
                     });
                     id
                 });
@@ -2669,6 +2684,7 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
                     regs: regs.clone(),
                     virt_cells: vcells.clone(),
                     virt_closures: vclos.clone(),
+                    virt_objs: Vec::new(),
                 });
                 id
             });
@@ -2719,6 +2735,8 @@ struct GvnEnv {
     /// nothing that changes (a string that grows in place is a new value).
     truthy: FxHashMap<V, V>,
     fids: FxHashSet<(V, u32)>,
+    /// Constructors proved to be this value.
+    new_callees: FxHashSet<(V, u64)>,
     // Reshape-sensitive expressions.
     shapes: FxHashMap<(V, u32), V>,
     try_shapes: FxHashMap<(V, u32), V>,
@@ -2735,6 +2753,8 @@ struct GvnEnv {
     math_guards: FxHashSet<(Option<V>, u32, u8)>,
     /// `GuardSuper` lanes passed since the last store of a slot or reshape.
     supers: Vec<u16>,
+    /// The constructions proved still to be what they were, since then.
+    news: Vec<&'static super::super::NewLanePlan>,
     lengths: FxHashMap<V, V>,
     // Global-sensitive expressions.
     globals: FxHashMap<u32, V>,
@@ -2804,6 +2824,7 @@ impl GvnEnv {
         self.priv_once.clear();
         self.math_guards.clear();
         self.supers.clear();
+        self.news.clear();
         self.lengths.clear();
         self.globals.clear();
         self.globals_undef.clear();
@@ -2830,6 +2851,7 @@ impl GvnEnv {
         self.slots.clear();
         self.proto_polys.clear();
         self.supers.clear();
+        self.news.clear();
         self.char_code_strs.clear();
         self.guard_char_code_strs.clear();
         self.dv_slots.clear();
@@ -3330,6 +3352,23 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                         Some(None)
                     } else {
                         seen.push(lane);
+                        None
+                    }
+                }
+                Op::GuardNew { callee, plan } => {
+                    let known = env.news.iter().any(|p| {
+                        p.callee_bits == plan.callee_bits
+                            && p.callee_ver == plan.callee_ver
+                            && p.epoch == plan.epoch
+                            && plan.hops.iter().all(|h| p.hops.contains(h))
+                    });
+                    let callee = callee.map(|c| resolve(&subst, c));
+                    let same = callee.is_none_or(|c| env.new_callees.contains(&(c, plan.callee_bits)));
+                    if known && same {
+                        Some(None)
+                    } else {
+                        env.news.push(plan);
+                        env.new_callees.extend(callee.map(|c| (c, plan.callee_bits)));
                         None
                     }
                 }
@@ -6579,6 +6618,7 @@ pub(crate) fn optimize_regexp_exec(
                 st.regs.clear();
                 st.virt_cells.clear();
                 st.virt_closures.clear();
+                st.virt_objs.clear();
             }
         }
     }
@@ -6631,7 +6671,7 @@ fn fuse_str_slice_match(f: &mut Func, proto: &crate::bytecode::FuncProto) -> boo
                 for &(_, u) in &st.regs {
                     fs_users[u as usize].push((bi, pos));
                 }
-                if !st.virt_cells.is_empty() || !st.virt_closures.is_empty() {
+                if st.has_virtuals() {
                     // Conservative: skip if scalarized cells/closures appear in a FrameState.
                     for &(_, u) in &st.regs {
                         fs_users[u as usize].push((usize::MAX, usize::MAX));
@@ -9130,6 +9170,7 @@ fn scalarize_local_closures_and_cells(f: &mut Func) -> Option<EntryVirts> {
                             regs: new_regs,
                             virt_cells: new_vcells,
                             virt_closures: new_vclos,
+                            virt_objs: Vec::new(),
                         });
                         id
                     });
@@ -9249,6 +9290,7 @@ fn scalarize_local_closures_and_cells(f: &mut Func) -> Option<EntryVirts> {
             st.regs.clear();
             st.virt_cells.clear();
             st.virt_closures.clear();
+            st.virt_objs.clear();
         }
     }
     for st in &mut f.states {
@@ -9257,6 +9299,972 @@ fn scalarize_local_closures_and_cells(f: &mut Func) -> Option<EntryVirts> {
 
     let _ = changed;
     Some(entry_virts)
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_LOCAL_OBJECTS=1`: a body makes every object its code does,
+    /// also those that never leave it (`scalarize_local_objects`).
+    fn local_objects_enabled() = "ZIPP_NO_OPT_LOCAL_OBJECTS"
+}
+
+/// What an op does to an object of known fields, to the one that object is.
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Clone, Copy)]
+enum ObjUse {
+    /// Nothing that is needed once the fields are values: a proven guard, or
+    /// the pointer a read or a write of a field goes through.
+    None,
+    Load(usize),
+    Store(usize, V),
+    /// A test with this answer.
+    Is(bool),
+    /// Its length, this.
+    Len(usize),
+    /// A test of the instance's class, which its construction proved.
+    Class,
+}
+
+/// Whether the frame state of `op` reaches the window only where the op fails
+/// or takes its slow path: an object that is not made is made there, for the
+/// interpreter or, unseen by any code, for as long as the slow path runs.
+#[cfg(not(feature = "safe-sandbox"))]
+fn op_allows_unmade_objects(op: &Op) -> bool {
+    op_allows_virt_fs(op)
+        || matches!(
+            op,
+            Op::GuardNew { .. }
+                | Op::GuardGlobalSet(_)
+                | Op::GuardCallee { .. }
+                | Op::GuardArrIter
+                | Op::ClassConst { .. }
+                | Op::LoadProtoSlot { .. }
+                | Op::TaggedTruthy(_)
+                | Op::CmpT(..)
+                | Op::BigCmp(..)
+                | Op::StrictEqT(..)
+                | Op::ToNum { .. }
+                | Op::PrivIn { .. }
+                | Op::CellSet { .. }
+                | Op::StoreGlobal(..)
+                | Op::LooseEq { .. }
+                | Op::IsNullish { .. }
+                | Op::IsArray { .. }
+                | Op::Literal { .. }
+                | Op::NewInst { .. }
+                | Op::NewArrayLit { .. }
+                | Op::GetPropShape { .. }
+                | Op::GetPropPoly { .. }
+                | Op::LoadSlotOrSlow { .. }
+        )
+}
+
+/// The object `op` is about, one of `objs` or behind a pointer taken from one
+/// (`raw_of`), and what it does to it: `None` where it needs the object made.
+#[cfg(not(feature = "safe-sandbox"))]
+fn object_use(f: &Func, op: &Op, make: &[Option<VirtMake>], raw_of: &[V]) -> Option<(V, Option<ObjUse>)> {
+    let about = |obj: V, then: &dyn Fn(VirtMake) -> Option<ObjUse>| {
+        make.get(obj as usize).copied().flatten().map(|m| (obj, then(m)))
+    };
+    // A field through a pointer taken from this very object.
+    let through = |vals: V, obj: V, what: ObjUse| about(obj, &|_| (raw_of[vals as usize] == obj).then_some(what));
+    let way = |ways: &[(u32, u32)], m: VirtMake| ways.iter().find(|w| w.0 == m.shape()).map(|w| w.1 as usize);
+    // The element a constant key names.
+    let at = |key: V, m: VirtMake| match (m, &f.insts[key as usize].op) {
+        (VirtMake::Array(n), &Op::ConstI32(k)) => usize::try_from(k).ok().filter(|&k| k < n),
+        _ => None,
+    };
+    let array = |m: VirtMake| matches!(m, VirtMake::Array(_));
+    match *op {
+        Op::ShapeVals { obj, shape } | Op::TryShapeVals { obj, shape } => {
+            about(obj, &|m| (m.shape() == shape).then_some(ObjUse::None))
+        }
+        Op::ShapeValsAny { obj, ref set } => about(obj, &|m| set.contains(&m.shape()).then_some(ObjUse::None)),
+        Op::HotVals(obj) => about(obj, &|m| (!array(m)).then_some(ObjUse::None)),
+        Op::ArrBase(obj) => about(obj, &|m| array(m).then_some(ObjUse::None)),
+        Op::ArrLen { obj, base } => through(base, obj, ObjUse::None),
+        Op::ArrGet { obj, base, len, key } => about(obj, &|m| {
+            at(key, m).filter(|_| raw_of[base as usize] == obj && raw_of[len as usize] == obj).map(ObjUse::Load)
+        }),
+        Op::ArrSet { obj, base, len, key, val } => about(obj, &|m| {
+            at(key, m)
+                .filter(|_| raw_of[base as usize] == obj && raw_of[len as usize] == obj)
+                .map(|k| ObjUse::Store(k, val))
+        }),
+        Op::GetIndex { obj, key, .. } => about(obj, &|m| at(key, m).map(ObjUse::Load)),
+        Op::SetIndex { obj, key, val, .. } => about(obj, &|m| at(key, m).map(|k| ObjUse::Store(k, val))),
+        Op::Length { obj, .. } => about(obj, &|m| match m {
+            VirtMake::Array(n) => Some(ObjUse::Len(n)),
+            _ => None,
+        }),
+        Op::IsArray { val, .. } => about(val, &|m| Some(ObjUse::Is(array(m)))),
+        Op::LoadSlot { vals, slot } if raw_of[vals as usize] != V::MAX => {
+            Some((raw_of[vals as usize], Some(ObjUse::Load(slot as usize))))
+        }
+        Op::LoadSlotOrSlow { vals, obj, slot, .. } => through(vals, obj, ObjUse::Load(slot as usize)),
+        Op::GetPropShape { obj, shape, slot, .. } => {
+            about(obj, &|m| (m.shape() == shape).then_some(ObjUse::Load(slot as usize)))
+        }
+        Op::GetPropPoly { obj, ref ways, .. } => about(obj, &|m| way(ways, m).map(ObjUse::Load)),
+        Op::StoreSlot { vals, obj, val, slot } | Op::StoreSlotOrSlow { vals, obj, val, slot, .. } => {
+            through(vals, obj, ObjUse::Store(slot as usize, val))
+        }
+        Op::SetPropShape { obj, val, shape, slot, .. } => {
+            about(obj, &|m| (m.shape() == shape).then_some(ObjUse::Store(slot as usize, val)))
+        }
+        Op::SetPropPoly { obj, val, ref ways, .. } => {
+            about(obj, &|m| way(ways, m).map(|slot| ObjUse::Store(slot, val)))
+        }
+        Op::TaggedTruthy(obj) => about(obj, &|_| Some(ObjUse::Is(true))),
+        Op::TruthyShape { obj, shape } => about(obj, &|m| (m.shape() == shape).then_some(ObjUse::Is(true))),
+        Op::TruthyVals { obj, vals } => through(vals, obj, ObjUse::Is(true)),
+        Op::IsNullish { is_ne, a, .. } => about(a, &|_| Some(ObjUse::Is(is_ne))),
+        Op::StrictEqBits(eq, a, bits) => {
+            about(a, &|_| (!Value::from_bits(bits).is_heap()).then_some(ObjUse::Is(!eq)))
+        }
+        Op::CheckCoercible { src, .. } => about(src, &|_| Some(ObjUse::None)),
+        Op::GuardClass { obj, recv_shape, class, ver, epoch } => about(obj, &|m| match m {
+            VirtMake::Inst(p) => (p.shape == recv_shape
+                && p.class == Some(class)
+                && Value::from_bits(p.callee_bits).heap_index() == class
+                && p.callee_ver == ver
+                && p.epoch == epoch)
+                .then_some(ObjUse::Class),
+            VirtMake::Literal { .. } | VirtMake::Array(_) => None,
+        }),
+        _ => None,
+    }
+}
+
+/// Destructuring (`const [a, b] = pair()`) of an Array this body made: the
+/// Array itself, while Arrays iterate as built in.
+#[cfg(not(feature = "safe-sandbox"))]
+fn local_array_lists(f: &mut Func, generic: Option<&FxHashSet<u32>>) {
+    if !local_objects_enabled() || f.heap.is_none_or(|h| h.arr_iter_witness.is_none()) {
+        return;
+    }
+    let mut subst: Vec<V> = Vec::new();
+    for bi in 0..f.blocks.len() {
+        for idx in 0..f.blocks[bi].insts.len() {
+            let v = f.blocks[bi].insts[idx];
+            let Op::IterToArray { src, packed, .. } = f.insts[v as usize].op else { continue };
+            let src = subst.get(src as usize).copied().unwrap_or(src);
+            // An argument list asks more of the Array (`Op::IterToArray`).
+            let list = (packed >> 16) as u32 == crate::bytecode::ITER_LIST;
+            let failed = f.insts[v as usize].fs.is_none_or(|s| {
+                generic.is_some_and(|g| g.contains(&f.states[s as usize].why) || g.contains(&super::build::ALL_SITES))
+            });
+            if list || failed || !matches!(f.insts[src as usize].op, Op::NewArrayLit { .. }) {
+                continue;
+            }
+            if subst.is_empty() {
+                subst = (0..f.insts.len() as V).collect();
+            }
+            subst[v as usize] = src;
+            f.insts[v as usize].op = Op::GuardArrIter;
+            f.insts[v as usize].rep = Rep::Void;
+        }
+    }
+    if !subst.is_empty() {
+        apply_subst(f, &subst);
+    }
+}
+
+/// Keep the fields of an object that never leaves the body as values of their
+/// own, and do not make it: a literal or an instance only read, written and
+/// tested here, also where one of several is (`c ? {a, b} : {a, b}`, `acc =
+/// {n: acc.n + 1}`). A bail out of the body makes the ones that are live
+/// there (`FrameState::virt_objs`).
+///
+/// The objects that reach the same phis are one variable, which holds one of
+/// them at a time, and so each of their fields is a variable too: an
+/// allocation sets them all, a write one, and the values they have at each
+/// read and bail are found as for any variable.
+#[cfg(not(feature = "safe-sandbox"))]
+fn scalarize_local_objects(f: &mut Func) -> bool {
+    const MAX_FIELDS: usize = 16;
+    const MAX_OBJECTS: usize = 64;
+    if !local_objects_enabled() || !crate::heap::thin_alloc_enabled() || !crate::bytecode::plan_borrow_enabled() {
+        return false;
+    }
+    let nv = f.insts.len();
+    // ── The objects, and the phis of nothing else ──
+    let mut make: Vec<Option<VirtMake>> = Vec::new();
+    let mut phis = Vec::new();
+    let mut objs = 0;
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        let (made, n) = match f.insts[v as usize].op {
+            Op::Literal { plan_ptr, shape, count, ref vals, .. } => {
+                // SAFETY: a literal's plan belongs to the bytecode, which
+                // outlives its bodies.
+                let plan = unsafe { &*(plan_ptr as *const crate::bytecode::StaticKeyPlan) };
+                let known = shape != crate::shape::DICT
+                    && vals.len() == count as usize
+                    && plan.len() == vals.len()
+                    && plan.runtime_valid()
+                    && !plan.has_element_key();
+                (known.then_some(VirtMake::Literal { plan_ptr, shape }), vals.len())
+            }
+            Op::NewInst { ref vals, plan, .. } => {
+                ((plan.names.len() == vals.len()).then_some(VirtMake::Inst(plan)), vals.len())
+            }
+            Op::NewArrayLit { ref vals, .. } => {
+                let hole = |v: V| matches!(f.insts[v as usize].op, Op::ConstTagged(b) if b == Value::HOLE.bits());
+                let full = !vals.iter().any(|&v| hole(v));
+                (full.then_some(VirtMake::Array(vals.len())), vals.len())
+            }
+            Op::Phi(_) => {
+                phis.push(v);
+                continue;
+            }
+            _ => continue,
+        };
+        if made.is_some() && (1..=MAX_FIELDS).contains(&n) && objs < MAX_OBJECTS {
+            make.resize(nv, None);
+            make[v as usize] = made;
+            objs += 1;
+        }
+    }
+    if objs == 0 {
+        return false;
+    }
+    // Each object's group, by its first member.
+    let mut group: Vec<V> = (0..nv as V).collect();
+    fn root(group: &mut [V], mut v: V) -> V {
+        while group[v as usize] != v {
+            group[v as usize] = group[group[v as usize] as usize];
+            v = group[v as usize];
+        }
+        v
+    }
+    let mut kept = vec![true; nv];
+    loop {
+        let mut grew = false;
+        for &p in &phis {
+            let Op::Phi(ref ins) = f.insts[p as usize].op else { continue };
+            for &u in ins.iter().filter(|&&u| u != p) {
+                let Some(m) = make[u as usize] else { continue };
+                if make[p as usize].is_none() {
+                    make[p as usize] = Some(m);
+                    grew = true;
+                }
+                let (a, b) = (root(&mut group, u), root(&mut group, p));
+                if a != b {
+                    group[a.max(b) as usize] = a.min(b);
+                    kept[a.min(b) as usize] &= make[u as usize] == make[p as usize];
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let members: Vec<V> = (0..nv as V).filter(|&v| make[v as usize].is_some()).collect();
+    if members.len() > MAX_OBJECTS {
+        return false;
+    }
+    for &v in &members {
+        let r = root(&mut group, v);
+        group[v as usize] = r;
+    }
+    for &v in &members {
+        let r = group[v as usize];
+        kept[r as usize] &= make[v as usize] == make[r as usize];
+    }
+    // The pointers to their values.
+    let mut raw_of = vec![V::MAX; nv];
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Op::ShapeVals { obj, .. }
+        | Op::ShapeValsAny { obj, .. }
+        | Op::TryShapeVals { obj, .. }
+        | Op::HotVals(obj)
+        | Op::ArrBase(obj)
+        | Op::ArrLen { obj, .. } = f.insts[v as usize].op
+        {
+            if make[obj as usize].is_some() {
+                raw_of[v as usize] = obj;
+            }
+        }
+    }
+    // ── Those that stay here ──
+    let fields = |f: &Func, v: V| match f.insts[v as usize].op {
+        Op::Literal { ref vals, .. } | Op::NewInst { ref vals, .. } | Op::NewArrayLit { ref vals, .. } => vals.len(),
+        _ => unreachable!("a group has an allocation"),
+    };
+    let mut count = vec![0; nv];
+    for &v in &members {
+        if !matches!(f.insts[v as usize].op, Op::Phi(_)) {
+            count[group[v as usize] as usize] = fields(f, v);
+        }
+    }
+    let say = crate::jitlog_enabled();
+    let at = std::cell::Cell::new(0);
+    loop {
+        let mut lost: Vec<V> = Vec::new();
+        {
+            let mut leaves = |v: V| {
+                let obj = if make[v as usize].is_some() { v } else { raw_of[v as usize] };
+                if obj != V::MAX && kept[group[obj as usize] as usize] {
+                    if say && !lost.contains(&group[obj as usize]) {
+                        eprintln!("[obj] fn{} v{obj} is made for {:?}", f.func_id, f.insts[at.get() as usize].op);
+                    }
+                    lost.push(group[obj as usize]);
+                }
+            };
+            for blk in &f.blocks {
+                for &v in &blk.insts {
+                    let inst = &f.insts[v as usize];
+                    at.set(v);
+                    let about = object_use(f, &inst.op, &make, &raw_of);
+                    let gone = match about {
+                        Some((obj, Some(what))) => {
+                            let g = group[obj as usize];
+                            match what {
+                                ObjUse::Load(k) if k >= count[g as usize] => leaves(obj),
+                                ObjUse::Store(k, val) => {
+                                    if k >= count[g as usize] {
+                                        leaves(obj);
+                                    }
+                                    leaves(val);
+                                }
+                                _ => {}
+                            }
+                            kept[g as usize]
+                        }
+                        Some((obj, None)) => {
+                            leaves(obj);
+                            inst.op.for_each_operand(&mut leaves);
+                            false
+                        }
+                        None => {
+                            if let Op::Phi(ref ins) = inst.op {
+                                if make[v as usize].is_none() {
+                                    ins.iter().copied().for_each(&mut leaves);
+                                } else if !ins.iter().all(|&u| make[u as usize].is_some()) {
+                                    leaves(v);
+                                }
+                            }
+                            inst.op.for_each_operand(&mut leaves);
+                            make[v as usize].is_some() && kept[group[v as usize] as usize]
+                        }
+                    };
+                    let Some(sid) = inst.fs else { continue };
+                    let st = &f.states[sid as usize];
+                    let inner = st.virt_cells.iter().map(|&(_, u)| u);
+                    inner
+                        .chain(st.virt_closures.iter().flat_map(|(_, _, caps)| caps.iter().map(|&(_, u)| u)))
+                        .for_each(&mut leaves);
+                    // (An op of an object that is not made is not run.)
+                    if !gone && !op_allows_unmade_objects(&inst.op) {
+                        let outer = st.virt_objs.iter().flat_map(|o| &o.vals);
+                        st.regs.iter().map(|(_, u)| u).chain(outer).for_each(|&u| leaves(u));
+                    }
+                }
+                match blk.term {
+                    Term::Branch { cond: u, .. } | Term::Switch { val: u, .. } | Term::Return(u) => leaves(u),
+                    Term::Jump(_) | Term::Exit => {}
+                }
+            }
+        }
+        if lost.is_empty() {
+            // Of a group, one at a time.
+            lost = object_overlaps(f, &members, &group, &kept, &make, &raw_of);
+        }
+        if lost.is_empty() {
+            break;
+        }
+        for g in lost {
+            kept[g as usize] = false;
+        }
+    }
+    let live = |v: V| make.get(v as usize).is_some_and(|m| m.is_some()) && kept[group[v as usize] as usize];
+    if !members.iter().any(|&v| live(v)) {
+        return false;
+    }
+    if say {
+        eprintln!("[obj] fn{} keeps {} apart", f.func_id, members.iter().filter(|&&v| live(v)).count());
+    }
+    // ── Their fields at each read and bail ──
+    let live_in = object_live_in(f, &members, &make, &raw_of).0;
+    let mut groups: Vec<V> = members.iter().filter(|&&v| live(v)).map(|&v| group[v as usize]).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    let nb = f.blocks.len();
+    // A read, and the value it reads; what each bail holds of each group.
+    let mut reads: FxHashMap<V, V> = FxHashMap::default();
+    let mut held: FxHashMap<(V, V), Vec<V>> = FxHashMap::default();
+    // The phis of the fields: block, field values' place in `outs`, phi.
+    let mut new_phis: Vec<(usize, V, Vec<V>)> = Vec::new();
+    for &g in &groups {
+        let mine = |v: V| v != V::MAX && make.get(v as usize).is_some_and(|m| m.is_some()) && group[v as usize] == g;
+        let mut outs: Vec<Option<Vec<V>>> = vec![None; nb];
+        for b in 0..nb {
+            let is_live = members.iter().enumerate().any(|(i, &v)| live_in[b] >> i & 1 != 0 && mine(v))
+                || f.blocks[b].insts.iter().take_while(|&&v| matches!(f.insts[v as usize].op, Op::Phi(_))).any(|&v| mine(v));
+            let mut cur = if !is_live {
+                None
+            } else if let [p] = f.blocks[b].preds[..] {
+                if p as usize >= b {
+                    return false;
+                }
+                outs[p as usize].clone()
+            } else {
+                let vals: Vec<V> = (0..count[g as usize])
+                    .map(|_| {
+                        f.insts.push(Inst { op: Op::Phi(Vec::new()), rep: Rep::Tagged, fs: None, block: b as B });
+                        f.insts.len() as V - 1
+                    })
+                    .collect();
+                new_phis.push((b, g, vals.clone()));
+                Some(vals)
+            };
+            for idx in 0..f.blocks[b].insts.len() {
+                let v = f.blocks[b].insts[idx];
+                let inst = &f.insts[v as usize];
+                if let Some(sid) = inst.fs {
+                    let st = &f.states[sid as usize];
+                    let outer = st.virt_objs.iter().flat_map(|o| &o.vals);
+                    if st.regs.iter().map(|(_, u)| u).chain(outer).any(|&u| mine(u)) {
+                        let Some(ref vals) = cur else { return false };
+                        held.insert((v, g), vals.clone());
+                    }
+                }
+                if mine(v) {
+                    if let Op::Literal { ref vals, .. } | Op::NewInst { ref vals, .. } | Op::NewArrayLit { ref vals, .. } =
+                        inst.op
+                    {
+                        cur = Some(vals.clone());
+                    }
+                    continue;
+                }
+                match object_use(f, &inst.op, &make, &raw_of) {
+                    Some((obj, Some(ObjUse::Load(k)))) if mine(obj) => {
+                        let Some(ref vals) = cur else { return false };
+                        reads.insert(v, vals[k]);
+                    }
+                    Some((obj, Some(ObjUse::Store(k, val)))) if mine(obj) => {
+                        let Some(ref mut vals) = cur else { return false };
+                        vals[k] = val;
+                    }
+                    _ => {}
+                }
+            }
+            outs[b] = cur;
+        }
+        for (b, _, vals) in new_phis.iter().filter(|p| p.1 == g) {
+            for (k, &phi) in vals.iter().enumerate() {
+                let mut ins = Vec::with_capacity(f.blocks[*b].preds.len());
+                for &p in &f.blocks[*b].preds {
+                    let Some(ref out) = outs[p as usize] else { return false };
+                    ins.push(out[k]);
+                }
+                f.insts[phi as usize].op = Op::Phi(ins);
+            }
+        }
+    }
+    // Nothing above has changed the body. The value of a field, unboxed where
+    // it was boxed only to be put there.
+    let peel = |f: &Func, mut v: V| loop {
+        if let Some(&u) = reads.get(&v) {
+            v = u;
+        } else if let Op::Box(u) = f.insts[v as usize].op {
+            v = u;
+        } else {
+            break v;
+        }
+    };
+    let field_phis: Vec<V> = new_phis.iter().flat_map(|p| p.2.iter().copied()).collect();
+    let mut rep: FxHashMap<V, Option<Rep>> = field_phis.iter().map(|&p| (p, None)).collect();
+    loop {
+        let mut moved = false;
+        for &p in &field_phis {
+            let Op::Phi(ref ins) = f.insts[p as usize].op else { continue };
+            let mut now = rep[&p];
+            for &u in ins {
+                let u = peel(f, u);
+                let have = rep.get(&u).copied().unwrap_or(Some(f.insts[u as usize].rep));
+                now = match (now, have) {
+                    (Some(a), Some(b)) => Some(Rep::join(a, b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            if now != rep[&p] {
+                rep.insert(p, now);
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    for (&p, r) in &rep {
+        f.insts[p as usize].rep = r.unwrap_or(Rep::Tagged);
+    }
+    for (b, _, vals) in &new_phis {
+        for &p in vals {
+            let Op::Phi(mut ins) = f.insts[p as usize].op.clone() else { continue };
+            let want = f.insts[p as usize].rep;
+            for (pi, u) in ins.iter_mut().enumerate() {
+                *u = peel(f, *u);
+                let have = f.insts[*u as usize].rep;
+                if have != want {
+                    let op = if (have, want) == (Rep::I32, Rep::F64) { Op::I32ToF64(*u) } else { Op::Box(*u) };
+                    let pred = f.blocks[*b].preds[pi];
+                    *u = f.insts.len() as V;
+                    f.insts.push(Inst { op, rep: want, fs: None, block: pred });
+                    f.blocks[pred as usize].insts.push(*u);
+                }
+            }
+            f.insts[p as usize].op = Op::Phi(ins);
+        }
+    }
+    // ── The bails ──
+    let orig = f.states.clone();
+    let undefined = f.insts.len() as V;
+    f.insts.push(Inst { op: Op::ConstTagged(Value::UNDEFINED.bits()), rep: Rep::Tagged, fs: None, block: 0 });
+    let mut clones: FxHashMap<(u32, Vec<V>), u32> = FxHashMap::default();
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            let Some(sid) = f.insts[v as usize].fs else { continue };
+            let st = &orig[sid as usize];
+            let outer = st.virt_objs.iter().flat_map(|o| &o.vals);
+            if !st.regs.iter().map(|(_, u)| u).chain(outer).any(|&u| live(u)) {
+                continue;
+            }
+            let mut virt_objs: Vec<VirtObj> = Vec::new();
+            let mut key = Vec::new();
+            let mut of: Vec<V> = Vec::new();
+            let mut unmade = |u: V, r: Option<u16>| {
+                let g = group[u as usize];
+                let at = of.iter().position(|&o| o == g).unwrap_or_else(|| {
+                    let vals: Vec<V> = held[&(v, g)].iter().map(|&u| peel(f, u)).collect();
+                    key.extend_from_slice(&vals);
+                    of.push(g);
+                    let make = make[g as usize].expect("a group's object");
+                    virt_objs.push(VirtObj { regs: Vec::new(), make, vals, inner: Vec::new() });
+                    virt_objs.len() - 1
+                });
+                virt_objs[at].regs.extend(r);
+                at as u16
+            };
+            for &(r, u) in st.regs.iter().filter(|&&(_, u)| live(u)) {
+                unmade(u, Some(r));
+            }
+            // The ones before, which may hold one of these, come after them.
+            let mut outer = st.virt_objs.clone();
+            let mut found: Vec<(usize, u8, u16)> = Vec::new();
+            for (k, o) in outer.iter_mut().enumerate() {
+                for (slot, u) in o.vals.iter_mut().enumerate().filter(|(_, u)| live(**u)) {
+                    found.push((k, slot as u8, unmade(*u, None)));
+                    *u = undefined;
+                }
+            }
+            for i in outer.iter_mut().flat_map(|o| &mut o.inner) {
+                i.1 += virt_objs.len() as u16;
+            }
+            for (k, slot, at) in found {
+                outer[k].inner.push((slot, at));
+            }
+            virt_objs.append(&mut outer);
+            let new = *clones.entry((sid, key)).or_insert_with(|| {
+                f.states.push(FrameState {
+                    ip: st.ip,
+                    why: st.why,
+                    regs: st.regs.iter().copied().filter(|&(_, u)| !live(u)).collect(),
+                    virt_cells: st.virt_cells.clone(),
+                    virt_closures: st.virt_closures.clone(),
+                    virt_objs,
+                });
+                f.states.len() as u32 - 1
+            });
+            f.insts[v as usize].fs = Some(new);
+        }
+    }
+    // ── The ops ──
+    let mut subst: Vec<V> = (0..f.insts.len() as V).collect();
+    let mut dead = vec![false; f.insts.len()];
+    // Boxes made for the op they stand before.
+    let mut boxes: Vec<(usize, V, V)> = Vec::new();
+    for bi in 0..nb {
+        for idx in 0..f.blocks[bi].insts.len() {
+            let v = f.blocks[bi].insts[idx];
+            if live(v) {
+                dead[v as usize] = true;
+                continue;
+            }
+            let Some((obj, Some(what))) = object_use(f, &f.insts[v as usize].op, &make, &raw_of) else { continue };
+            if !live(obj) {
+                continue;
+            }
+            match what {
+                ObjUse::None | ObjUse::Store(..) => dead[v as usize] = true,
+                ObjUse::Load(_) => {
+                    let u = peel(f, v);
+                    let (have, want) = (f.insts[u as usize].rep, f.insts[v as usize].rep);
+                    let mut boxed = |f: &mut Func| match have {
+                        Rep::Tagged => u,
+                        _ => {
+                            f.insts.push(Inst { op: Op::Box(u), rep: Rep::Tagged, fs: None, block: bi as B });
+                            boxes.push((bi, v, f.insts.len() as V - 1));
+                            f.insts.len() as V - 1
+                        }
+                    };
+                    let (op, fails) = match (have, want) {
+                        (a, b) if a == b => {
+                            subst[v as usize] = u;
+                            dead[v as usize] = true;
+                            continue;
+                        }
+                        (_, Rep::Tagged) => (Op::Box(u), false),
+                        (Rep::I32, Rep::F64) => (Op::I32ToF64(u), false),
+                        // An element read as the Number it has always been.
+                        (_, Rep::F64) => (Op::TaggedToF64(boxed(f)), true),
+                        _ => (Op::TaggedToI32Exact(boxed(f)), true),
+                    };
+                    f.insts[v as usize].op = op;
+                    if !fails {
+                        f.insts[v as usize].fs = None;
+                    }
+                }
+                ObjUse::Len(n) => {
+                    let inst = &mut f.insts[v as usize];
+                    inst.op = match inst.rep {
+                        Rep::Tagged => Op::ConstTagged(Value::int(n as i32).bits()),
+                        _ => Op::ConstI32(n as i32),
+                    };
+                    inst.fs = None;
+                }
+                ObjUse::Is(yes) => {
+                    let inst = &mut f.insts[v as usize];
+                    inst.op = match inst.rep {
+                        Rep::Tagged => Op::ConstTagged(Value::bool(yes).bits()),
+                        _ => Op::ConstBool(yes),
+                    };
+                    inst.fs = None;
+                }
+                ObjUse::Class => {
+                    let Some(VirtMake::Inst(plan)) = make[obj as usize] else { unreachable!("an instance's class") };
+                    f.insts[v as usize].op = Op::GuardNew { callee: None, plan };
+                }
+            }
+        }
+    }
+    for (b, before, v) in boxes {
+        let at = f.blocks[b].insts.iter().position(|&u| u == before).expect("an op of the block");
+        f.blocks[b].insts.insert(at, v);
+    }
+    subst.extend(subst.len() as V..f.insts.len() as V);
+    dead.resize(f.insts.len(), false);
+    for (b, _, vals) in &new_phis {
+        f.blocks[*b].insts.splice(0..0, vals.iter().copied());
+    }
+    for blk in &mut f.blocks {
+        blk.insts.retain(|&v| !dead[v as usize]);
+        if blk.entry_state.as_ref().is_some_and(|(_, regs)| regs.iter().any(|&(_, u)| live(u))) {
+            blk.entry_state = None;
+        }
+    }
+    // (The states of before name objects that are not made.)
+    let mut used = vec![false; f.states.len()];
+    for sid in f.blocks.iter().flat_map(|b| &b.insts).filter_map(|&v| f.insts[v as usize].fs) {
+        used[sid as usize] = true;
+    }
+    for (st, _) in f.states.iter_mut().zip(used).filter(|(_, used)| !used) {
+        st.regs.clear();
+        st.virt_cells.clear();
+        st.virt_closures.clear();
+        st.virt_objs.clear();
+    }
+    apply_subst(f, &subst);
+    fold_unboxing(f);
+    simplify_phis(f);
+    if unbox_phis(f) {
+        fold_unboxing(f);
+        simplify_phis(f);
+    }
+    true
+}
+
+/// Keep a phi of values that are all boxed Numbers or booleans, and that some
+/// op unboxes, as one of what is in the boxes, and box it after the phi for
+/// what reads it as it was.
+#[cfg(not(feature = "safe-sandbox"))]
+fn unbox_phis(f: &mut Func) -> bool {
+    let inside = |f: &Func, v: V| match f.insts[v as usize].op {
+        Op::Box(u) => u,
+        _ => v,
+    };
+    let mut rep: FxHashMap<V, Option<Rep>> = FxHashMap::default();
+    let mut phis = Vec::new();
+    let mut wanted: FxHashSet<V> = FxHashSet::default();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for &v in &blk.insts {
+            match f.insts[v as usize].op {
+                Op::Phi(_) if f.insts[v as usize].rep == Rep::Tagged => {
+                    phis.push((b, v));
+                    rep.insert(v, None);
+                }
+                Op::TaggedToF64(a) | Op::TaggedToI32(a) | Op::TaggedToI32Exact(a) | Op::TaggedTruthy(a) => {
+                    wanted.insert(a);
+                }
+                _ => {}
+            }
+        }
+    }
+    loop {
+        let mut moved = false;
+        for &(_, p) in &phis {
+            let Op::Phi(ref ins) = f.insts[p as usize].op else { continue };
+            let mut now = rep[&p];
+            for &u in ins {
+                let u = inside(f, u);
+                let have = rep.get(&u).copied().unwrap_or(Some(f.insts[u as usize].rep));
+                now = match (now, have) {
+                    (Some(a), Some(b)) => Some(Rep::join(a, b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            moved |= now != rep[&p];
+            rep.insert(p, now);
+            // What a phi that is unboxed reads is, too.
+            if wanted.contains(&p) {
+                for &u in ins {
+                    moved |= rep.contains_key(&u) && wanted.insert(u);
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    phis.retain(|(_, p)| wanted.contains(p) && matches!(rep[p], Some(Rep::I32 | Rep::F64 | Rep::Bool)));
+    if phis.is_empty() {
+        return false;
+    }
+    let mut subst: Vec<V> = (0..f.insts.len() as V).collect();
+    let mut boxed = Vec::new();
+    for &(b, p) in &phis {
+        f.insts[p as usize].rep = rep[&p].expect("retained");
+        let v = f.insts.len() as V;
+        f.insts.push(Inst { op: Op::Box(p), rep: Rep::Tagged, fs: None, block: b as B });
+        subst[p as usize] = v;
+        boxed.push((b, v, p));
+    }
+    subst.extend(subst.len() as V..f.insts.len() as V);
+    let raw: Vec<(V, Vec<V>)> = phis
+        .iter()
+        .map(|&(_, p)| {
+            let Op::Phi(ref ins) = f.insts[p as usize].op else { unreachable!("a phi") };
+            (p, ins.iter().map(|&u| inside(f, u)).collect())
+        })
+        .collect();
+    apply_subst(f, &subst);
+    for &(_, v, p) in &boxed {
+        f.insts[v as usize].op = Op::Box(p);
+    }
+    for (p, mut ins) in raw {
+        let want = f.insts[p as usize].rep;
+        let b = f.insts[p as usize].block as usize;
+        for (pi, u) in ins.iter_mut().enumerate() {
+            let have = f.insts[*u as usize].rep;
+            if have != want {
+                debug_assert!((have, want) == (Rep::I32, Rep::F64));
+                let pred = f.blocks[b].preds[pi];
+                f.insts.push(Inst { op: Op::I32ToF64(*u), rep: want, fs: None, block: pred });
+                *u = f.insts.len() as V - 1;
+                f.blocks[pred as usize].insts.push(*u);
+            }
+        }
+        f.insts[p as usize].op = Op::Phi(ins);
+    }
+    for &(b, v, _) in &boxed {
+        let at = f.blocks[b].insts.iter().take_while(|&&u| matches!(f.insts[u as usize].op, Op::Phi(_))).count();
+        f.blocks[b].insts.insert(at, v);
+    }
+    // A bail boxes by itself.
+    let back: FxHashMap<V, V> = boxed.iter().map(|&(_, v, p)| (v, p)).collect();
+    for st in &mut f.states {
+        st.for_each_val_mut(|u| *u = back.get(u).copied().unwrap_or(*u));
+    }
+    true
+}
+
+/// The objects of `members` live at each block's start and end, as bits by
+/// place. One is read where a pointer to its values is.
+#[cfg(not(feature = "safe-sandbox"))]
+fn object_live_in(f: &Func, members: &[V], make: &[Option<VirtMake>], raw_of: &[V]) -> (Vec<u64>, Vec<u64>) {
+    let nb = f.blocks.len();
+    let mut place = vec![u8::MAX; make.len()];
+    for (i, &v) in members.iter().enumerate() {
+        place[v as usize] = i as u8;
+    }
+    let bit = |v: V| match place.get(v as usize) {
+        Some(&p) if p != u8::MAX => 1u64 << p,
+        _ => 0,
+    };
+    // Read before any definition here, defined here, and read by the phis of
+    // the blocks after.
+    let (mut reads, mut defs, mut ends) = (vec![0u64; nb], vec![0u64; nb], vec![0u64; nb]);
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for &v in &blk.insts {
+            reads[b] |= object_reads(f, v, raw_of, &bit) & !defs[b];
+            defs[b] |= bit(v);
+            if let Op::Phi(ref ins) = f.insts[v as usize].op {
+                for (&u, &p) in ins.iter().zip(&blk.preds) {
+                    ends[p as usize] |= bit(u);
+                }
+            }
+        }
+    }
+    let (mut live_in, mut live_out) = (reads.clone(), ends.clone());
+    loop {
+        let mut grew = false;
+        for b in (0..nb).rev() {
+            let out = f.blocks[b].term.succs().fold(ends[b], |out, s| out | live_in[s as usize]);
+            let now = reads[b] | (out & !defs[b]);
+            grew |= out != live_out[b] || now != live_in[b];
+            (live_out[b], live_in[b]) = (out, now);
+        }
+        if !grew {
+            return (live_in, live_out);
+        }
+    }
+}
+
+/// The objects the op `v` reads, itself or in its frame state.
+#[cfg(not(feature = "safe-sandbox"))]
+fn object_reads(f: &Func, v: V, raw_of: &[V], bit: &impl Fn(V) -> u64) -> u64 {
+    let inst = &f.insts[v as usize];
+    let mut seen = 0;
+    let mut read = |u: V| {
+        seen |= bit(u);
+        if let Some(&obj) = raw_of.get(u as usize).filter(|&&obj| obj != V::MAX) {
+            seen |= bit(obj);
+        }
+    };
+    inst.op.for_each_operand(&mut read);
+    if let Some(sid) = inst.fs {
+        f.states[sid as usize].for_each_val(&mut read);
+    }
+    seen
+}
+
+/// The groups two of whose objects are live at once, or one of whose is made
+/// while another is still read: no variable holds them in turn.
+#[cfg(not(feature = "safe-sandbox"))]
+fn object_overlaps(
+    f: &Func,
+    members: &[V],
+    group: &[V],
+    kept: &[bool],
+    make: &[Option<VirtMake>],
+    raw_of: &[V],
+) -> Vec<V> {
+    let mut place = vec![u8::MAX; make.len()];
+    // By place, the others of its group.
+    let mut others = vec![0u64; members.len()];
+    for (i, &v) in members.iter().enumerate() {
+        place[v as usize] = i as u8;
+        for (j, &u) in members.iter().enumerate() {
+            if i != j && group[u as usize] == group[v as usize] && kept[group[v as usize] as usize] {
+                others[i] |= 1 << j;
+            }
+        }
+    }
+    if others.iter().all(|&o| o == 0) {
+        return Vec::new();
+    }
+    let bit = |v: V| match place.get(v as usize) {
+        Some(&p) if p != u8::MAX => 1u64 << p,
+        _ => 0,
+    };
+    let (live_in, live_out) = object_live_in(f, members, make, raw_of);
+    let mut lost = Vec::new();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        let mut live = live_out[b];
+        for &v in blk.insts.iter().rev() {
+            if let Some(&p) = place.get(v as usize).filter(|&&p| p != u8::MAX) {
+                // The phis of a block are all made at its start.
+                let with = if matches!(f.insts[v as usize].op, Op::Phi(_)) {
+                    let phis = blk.insts.iter().take_while(|&&u| matches!(f.insts[u as usize].op, Op::Phi(_)));
+                    live_in[b] | live | phis.fold(0, |m, &u| m | bit(u))
+                } else {
+                    live
+                };
+                if with & others[p as usize] != 0 {
+                    lost.push(group[v as usize]);
+                }
+                live &= !(1 << p);
+            }
+            live |= object_reads(f, v, raw_of, &bit);
+        }
+    }
+    lost
+}
+
+/// Read each value through `subst`, everywhere.
+#[cfg(not(feature = "safe-sandbox"))]
+fn apply_subst(f: &mut Func, subst: &[V]) {
+    for blk in &mut f.blocks {
+        match &mut blk.term {
+            Term::Branch { cond, .. } => *cond = resolve(subst, *cond),
+            Term::Switch { val, .. } => *val = resolve(subst, *val),
+            Term::Return(v) => *v = resolve(subst, *v),
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, regs)) = &mut blk.entry_state {
+            regs.iter_mut().for_each(|(_, u)| *u = resolve(subst, *u));
+        }
+    }
+    for inst in &mut f.insts {
+        inst.op.map_operands(|u| resolve(subst, u));
+    }
+    for st in &mut f.states {
+        st.for_each_val_mut(|u| *u = resolve(subst, *u));
+    }
+}
+
+/// Unbox what was boxed in this very body: the value itself.
+#[cfg(not(feature = "safe-sandbox"))]
+fn fold_unboxing(f: &mut Func) {
+    let mut subst: Vec<V> = (0..f.insts.len() as V).collect();
+    let mut dead = vec![false; f.insts.len()];
+    for bi in 0..f.blocks.len() {
+        for idx in 0..f.blocks[bi].insts.len() {
+            let v = f.blocks[bi].insts[idx];
+            let (Op::TaggedToF64(a) | Op::TaggedToI32(a) | Op::TaggedToI32Exact(a) | Op::TaggedTruthy(a)) =
+                f.insts[v as usize].op
+            else {
+                continue;
+            };
+            let Op::Box(x) = f.insts[resolve(&subst, a) as usize].op else { continue };
+            let x = resolve(&subst, x);
+            let have = f.insts[x as usize].rep;
+            // The op it is of the value itself, and whether that can fail.
+            let (op, fails) = match (&f.insts[v as usize].op, have) {
+                (Op::TaggedToF64(_), Rep::F64)
+                | (Op::TaggedToI32(_) | Op::TaggedToI32Exact(_), Rep::I32)
+                | (Op::TaggedTruthy(_), Rep::Bool) => {
+                    subst[v as usize] = x;
+                    dead[v as usize] = true;
+                    continue;
+                }
+                (Op::TaggedToF64(_), Rep::I32) => (Op::I32ToF64(x), false),
+                (Op::TaggedToI32(_), Rep::F64) => (Op::F64ToI32(x), true),
+                (Op::TaggedTruthy(_), Rep::F64) => (Op::F64Truthy(x), false),
+                (Op::TaggedTruthy(_), Rep::I32) => (Op::I32Truthy(x), false),
+                _ => continue,
+            };
+            let inst = &mut f.insts[v as usize];
+            inst.op = op;
+            if !fails {
+                inst.fs = None;
+            }
+        }
+    }
+    for blk in &mut f.blocks {
+        blk.insts.retain(|&v| !dead[v as usize]);
+    }
+    apply_subst(f, &subst);
 }
 
 /// Specialize non-escaping single-element `NewArrayLit` branches that feed a
@@ -10137,9 +11145,7 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
             if init_vals.iter().any(|vl| fs_refs[*vl as usize].contains(&init_fs)) {
                 continue;
             }
-            if !f.states[init_fs as usize].virt_cells.is_empty()
-                || !f.states[init_fs as usize].virt_closures.is_empty()
-            {
+            if f.states[init_fs as usize].has_virtuals() {
                 continue;
             }
 
@@ -10207,9 +11213,7 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
                             all_ok = false;
                             break;
                         };
-                        if !f.states[pop_fs as usize].virt_cells.is_empty()
-                            || !f.states[pop_fs as usize].virt_closures.is_empty()
-                        {
+                        if f.states[pop_fs as usize].has_virtuals() {
                             all_ok = false;
                             break;
                         }
@@ -10316,9 +11320,7 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
                             all_ok = false;
                             break;
                         };
-                        if !f.states[pfs as usize].virt_cells.is_empty()
-                            || !f.states[pfs as usize].virt_closures.is_empty()
-                        {
+                        if f.states[pfs as usize].has_virtuals() {
                             all_ok = false;
                             break;
                         }
@@ -10375,9 +11377,7 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
                     all_ok = false;
                     break;
                 };
-                if !f.states[push_fs as usize].virt_cells.is_empty()
-                    || !f.states[push_fs as usize].virt_closures.is_empty()
-                {
+                if f.states[push_fs as usize].has_virtuals() {
                     all_ok = false;
                     break;
                 }
@@ -10948,7 +11948,7 @@ fn split_summary_plan(
                 let mut count = 0;
                 state.for_each_val(|u| count += usize::from(u == call));
                 if count != 0 {
-                    if count != 1 || !state.virt_cells.is_empty() || !state.virt_closures.is_empty() {
+                    if count != 1 || state.has_virtuals() {
                         return None;
                     }
                     let &(reg, _) = state.regs.iter().find(|&&(_, u)| u == call)?;
@@ -11342,6 +12342,7 @@ pub(crate) fn elide_regexp_literals(
                                 .virt_closures
                                 .iter()
                                 .any(|(_, _, caps)| caps.iter().any(|&(_, u)| u == v_re))
+                            || st.virt_objs.iter().any(|o| o.vals.contains(&v_re))
                         {
                             escapes = true;
                             break 'fs_check;
