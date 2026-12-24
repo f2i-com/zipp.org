@@ -1545,22 +1545,11 @@ impl<'p> Vm<'p> {
         self.to_str_value(v)
     }
 
-    /// ToString of an Int as a heap string, the way `String(n)`'s compiled
-    /// lane makes it (`jit_int_string`): the interned single digit or
-    /// two-digit string for 0..=99, else one flat ASCII string formatted on
-    /// the stack. The general path formatted into a `String` and copied it
-    /// into the heap: two allocations for every `${i}`. No safe point here
-    /// (a caller may hold unrooted values); a compiled caller polls first.
+    /// ToString of an Int as a heap string (`Heap::int_str`). No safe point
+    /// here (a caller may hold unrooted values); a compiled caller polls first.
+    #[inline]
     pub(crate) fn int_str_value(&mut self, n: i32) -> Value {
-        if (0..=9).contains(&n) {
-            return Value::heap((b'0' as i32 + n) as u32);
-        }
-        if (10..=99).contains(&n) {
-            return Value::heap(crate::heap::INTERN_PAD2_START + n as u32);
-        }
-        let (digits, start) = fmt_i32_buf(n);
-        let text = crate::heap::JsStr::from_ascii(digits[start..].to_vec());
-        Value::heap(self.heap.alloc_js(text))
+        Value::heap(self.heap.int_str(n))
     }
 
     pub(crate) fn to_js_string(&mut self, v: Value) -> Result<String, Thrown> {
@@ -2021,6 +2010,9 @@ impl<'p> Vm<'p> {
         // built flat in ONE allocation with the int's decimal form written
         // straight into the buffer — no intermediate heap string for the number.
         if vb.is_int() && va.is_heap() {
+            if va.heap_index() == crate::heap::INTERN_EMPTY {
+                return Ok(self.int_str_value(vb.as_int()));
+            }
             // B212: the hot `"prefix" + i` shape repeats a small key set, and
             // JS strings have no observable identity — serve a version-guarded
             // memoized result before formatting anything. A hit skips the
@@ -2044,6 +2036,9 @@ impl<'p> Vm<'p> {
             }
         }
         if va.is_int() && vb.is_heap() {
+            if vb.heap_index() == crate::heap::INTERN_EMPTY {
+                return Ok(self.int_str_value(va.as_int()));
+            }
             if let Some(ru) = self.heap.str_units(vb.heap_index()) {
                 let (buf, start) = fmt_i32_buf(va.as_int());
                 if (buf.len() - start) + ru <= SMALL_CONCAT_FLAT_UNITS {
@@ -3223,6 +3218,9 @@ impl<'p> Vm<'p> {
         // A BigInt's numeric value (see the heap BigInt arm below).
         if let Some(n) = v.small_bigint_val() {
             return Ok(n as f64);
+        }
+        if let Some(n) = self.heap.str_digits(v.heap_index()) {
+            return Ok(f64::from(n));
         }
         // A Date coerces to its epoch ms (so `d2 - d1`, `+d`, `d1 < d2` work).
         if let HeapObj::Date(ms) = self.heap.get(v.heap_index()) {

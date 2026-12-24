@@ -6892,6 +6892,7 @@ mod cldr_zh;
 #[cfg(jit_native)]
 mod closure_make_jit;
 mod coerce;
+pub(crate) use coerce::fmt_i32_buf;
 mod coll_compact;
 mod collections;
 mod const_cache;

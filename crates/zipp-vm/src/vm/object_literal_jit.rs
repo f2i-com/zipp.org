@@ -656,11 +656,8 @@ pub(crate) extern "efiapi" fn jit_int_string(
         return crate::codegen::SELF_CALL_DEOPT;
     }
     let n = value.as_int();
-    if (0..=9).contains(&n) {
-        return Value::heap((b'0' as i32 + n) as u32).bits();
-    }
-    if (10..=99).contains(&n) {
-        return Value::heap(crate::heap::INTERN_PAD2_START + n as u32).bits();
+    if let Some(kept) = vm.heap.int_str_kept(n) {
+        return Value::heap(kept).bits();
     }
 
     crate::vm::helpers_misc::catch_effectful_jit_u64(|| {
@@ -668,9 +665,7 @@ pub(crate) extern "efiapi" fn jit_int_string(
         // native frame's vm.regs window, so collection is safe before copying
         // the stack-local decimal bytes into the new heap string.
         vm.maybe_gc();
-        let (digits, start) = super::coerce::fmt_i32_buf(n);
-        let text = crate::heap::JsStr::from_ascii(digits[start..].to_vec());
-        Value::heap(vm.heap.alloc_js(text)).bits()
+        vm.int_str_value(n).bits()
     })
 }
 
@@ -799,6 +794,9 @@ pub(crate) extern "efiapi" fn jit_to_num_slow(
         return Value::num(if a.as_bool() { 1.0 } else { 0.0 }).bits();
     }
     if a.is_heap() && vm.heap.is_str_like(a.heap_index()) {
+        if let Some(n) = vm.heap.str_digits(a.heap_index()) {
+            return Value::int(n).bits();
+        }
         return match vm.to_number_strict(a) {
             Ok(v) => Value::num(v).bits(),
             Err(_) => crate::codegen::SELF_CALL_DEOPT,

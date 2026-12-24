@@ -14850,6 +14850,9 @@ impl HeapHot {
     }
 }
 
+/// How many decimal strings of Ints are kept (`Heap::int_str`).
+const INT_STRS: usize = 1024;
+
 pub struct Heap {
     /// Cache-line-co-located hot JIT mirror pointers, lengths, and slow flags.
     pub(crate) hot: HeapHot,
@@ -14891,6 +14894,8 @@ pub struct Heap {
     /// freed or reused since has another version, so a stale entry is seen
     /// and replaced; the cache roots nothing. Empty until first used.
     cp_strs: Vec<(u32, u32, u32)>,
+    /// The same for the decimal strings of Ints ([`Heap::int_str`]).
+    int_strs: Vec<(i32, u32, u32)>,
     /// B244: one coarse invalidation epoch for emitted dense-Array snapshots.
     ///
     /// A native region may hold an Array's raw `Vec<Value>` base and length in
@@ -16160,6 +16165,7 @@ impl Heap {
             chain_epoch: 1,
             str_proto_idx: u32::MAX,
             cp_strs: Vec::new(),
+            int_strs: Vec::new(),
             #[cfg(jit_native)]
             array_snapshot_epoch: 0,
             free: Vec::new(),
@@ -22327,6 +22333,7 @@ impl Heap {
     fn resident_table_bytes(&self) -> usize {
         self.charged_slot_bytes(&self.objs)
             .saturating_add(vec_capacity_bytes(&self.cp_strs))
+            .saturating_add(vec_capacity_bytes(&self.int_strs))
             .saturating_add(self.resident_payload_charged.get().map_or_else(
                 // Quote the table that a ceiling would materialize. It
                 // grows in lockstep with the other slot tables.
@@ -24395,6 +24402,62 @@ impl Heap {
         }
         self.cp_strs[k] = (cp, idx, self.versions[idx as usize].get());
         idx
+    }
+
+    /// The string of the Int `n`, when one is at hand: a pinned one for 0 to
+    /// 99, else the last one made of it, if its slot still holds that.
+    #[inline]
+    pub(crate) fn int_str_kept(&self, n: i32) -> Option<u32> {
+        match n {
+            0..=9 => return Some((b'0' as i32 + n) as u32),
+            10..=99 => return Some(INTERN_PAD2_START + n as u32),
+            _ => {}
+        }
+        let &(kept, idx, version) = self.int_strs.get(n as usize & (INT_STRS - 1))?;
+        (kept == n
+            && self.versions.get(idx as usize).map(Cell::get) == Some(version)
+            && matches!(self.objs.get(idx as usize), Some(HeapObj::Str(_))))
+        .then_some(idx)
+    }
+
+    /// The string of the Int `n`: a kept one, else a fresh one, which is kept
+    /// (and frozen, every holder sharing it, as [`Heap::cp_str`]'s are).
+    pub(crate) fn int_str(&mut self, n: i32) -> u32 {
+        if let Some(idx) = self.int_str_kept(n) {
+            return idx;
+        }
+        let (digits, start) = crate::vm::fmt_i32_buf(n);
+        let mut js = JsStr::from_str_slice(std::str::from_utf8(&digits[start..]).unwrap_or_default());
+        js.freeze_shared();
+        let idx = self.alloc_str_settled(js);
+        if self.int_strs.is_empty() {
+            self.int_strs = vec![(0, 0, 0); INT_STRS];
+        }
+        self.int_strs[n as usize & (INT_STRS - 1)] = (n, idx, self.versions[idx as usize].get());
+        idx
+    }
+
+    /// The Int that the string at `idx` spells in one to nine decimal digits
+    /// and nothing else: what `Number`, `parseInt` and `parseFloat` all make
+    /// of it.
+    #[inline]
+    pub(crate) fn str_digits(&self, idx: u32) -> Option<i32> {
+        let HeapObj::Str(js) = self.get(idx) else {
+            return None;
+        };
+        let b = js.as_bytes();
+        if b.is_empty() || b.len() > 9 {
+            return None;
+        }
+        let mut n = 0;
+        for &c in b {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            n = n * 10 + i32::from(d);
+        }
+        Some(n)
     }
 
     #[inline]

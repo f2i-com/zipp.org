@@ -1,0 +1,92 @@
+0 0 0 0 0
+0 0 0 0 0
+7 7 7 7 7
+42 42 42 42 42
+99 99 99 99 99
+100 100 100 100 100
+101 101 101 101 101
+1023 1023 1023 1023 1023
+1024 1024 1024 1024 1024
+1123 1123 1123 1123 1123
+1124 1124 1124 1124 1124
+2147483647 2147483647 2147483647 2147483647 2147483647
+-1 -1 -1 -1 -1
+-99 -99 -99 -99 -99
+-100 -100 -100 -100 -100
+-1024 -1024 -1024 -1024 -1024
+-2147483648 -2147483648 -2147483648 -2147483648 -2147483648
+4294967296 4294967296 4294967296 4294967296 4294967296
+1.5 1.5 1.5 1.5 1.5
+-1e-7 -1e-7 -1e-7 -1e-7 -1e-7
+1e+21 1e+21 1e+21 1e+21 1e+21
+NaN NaN NaN NaN NaN
+Infinity Infinity Infinity Infinity Infinity
+0 1715
+5000xy 5000 5000
+60000123456701234567012345670123456701234567 6000
+3000 2999 2999 3000 23 3 1-2-3-4
+"" 0 NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN 0 0 0 false false false
+"0" 0 0 0 0 0 0 NaN 0 0 0 0 0 0 0 false false false
+"00" 0 0 0 0 0 0 NaN 0 0 0 0 0 0 0 false false false
+"007" 7 7 7 7 7 0 NaN 7 7 7 7 7 7 7 false false false
+"12" 12 12 12 12 18 1 NaN 12 12 12 12 12 12 12 false false false
+"999999999" 999999999 999999999 999999999 999999999 41231686041 NaN NaN 999999999 999999999 999999999 999999999 999999999 999999999 999999999 false false false
+"1000000000" 1000000000 1000000000 1000000000 1000000000 68719476736 512 NaN 1000000000 1000000000 1000000000 1000000000 1000000000 1000000000 1000000000 false false false
+"4294967296" 4294967296 4294967296 4294967296 4294967296 285960729238 NaN NaN 4294967296 4294967296 4294967296 4294967296 4294967296 4294967296 4294967296 false false false
+"12345678901234567890" 12345678901234567000 12345678901234567000 12345678901234567000 12345678901234567000 8.596805827197883e+22 1 NaN 12345678901234567000 12345678901234567000 12345678901234567000 12345678901234567000 12345678901234567000 12345678901234567000 12345678901234567000 false false false
+"-5" -5 -5 -5 -5 -5 NaN NaN -5 -5 -5 -5 -5 -5 -5 false false false
+"+5" 5 5 5 5 5 NaN NaN 5 5 5 5 5 5 5 false false false
+"-0" -0 -0 -0 -0 -0 -0 NaN -0 -0 -0 -0 -0 -0 -0 true true true
+" 12 " 12 12 12 12 18 1 NaN 12 12 12 12 12 12 12 false false false
+"1 2" NaN 1 1 1 1 1 NaN 1 1 1 1 NaN NaN NaN false false false
+"12px" NaN 12 12 12 18 1 NaN 12 12 12 12 NaN NaN NaN false false false
+"0x1f" 31 31 0 31 31 0 NaN 31 31 0 0 31 31 31 false false false
+"0b11" 3 0 0 0 2833 0 NaN 0 0 0 0 3 3 3 false false false
+"0o17" 15 0 0 0 0 0 NaN 0 0 0 0 15 15 15 false false false
+"1e3" 1000 1 1 1 483 1 NaN 1 1 1 1000 1000 1000 1000 false false false
+"1.5" 1.5 1 1 1 1 1 NaN 1 1 1 1.5 1.5 1.5 1.5 false false false
+".5" 0.5 NaN NaN NaN NaN NaN NaN NaN NaN NaN 0.5 0.5 0.5 0.5 false false false
+"5." 5 5 5 5 5 NaN NaN 5 5 5 5 5 5 5 false false false
+"-.5e-2" -0.005 NaN NaN NaN NaN NaN NaN NaN NaN NaN -0.005 -0.005 -0.005 -0.005 false false false
+"Infinity" Infinity NaN NaN NaN NaN NaN NaN NaN NaN NaN Infinity Infinity Infinity Infinity false false false
+"-Infinity" -Infinity NaN NaN NaN NaN NaN NaN NaN NaN NaN -Infinity -Infinity -Infinity -Infinity false false false
+"x" NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN false false false
+"１２" NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN false false false
+" 12" 12 12 12 12 18 1 NaN 12 12 12 12 12 12 12 false false false
+"﻿12" 12 12 12 12 18 1 NaN 12 12 12 12 12 12 12 false false false
+"12" NaN 12 12 12 18 1 NaN 12 12 12 12 NaN NaN NaN false false false
+"1_000" NaN 1 1 1 1 1 NaN 1 1 1 1 NaN NaN NaN false false false
+"١" NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN false false false
+"é1" NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN false false false
+"1\ud800" NaN 1 1 1 1 1 NaN 1 1 1 1 NaN NaN NaN false false false
+"\ud8001" NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN false false false
+12 12 12 10 12 false false
+-12 -12 -12 -10 -12 false false
+0 0 0 0 0 false false
+-0 0 0 0 0 false false
+1.9 1 1 1 1.9 false false
+-1.9 -1 -1 -1 -1.9 false false
+1e+21 1 1 1 1e+21 false false
+1e-7 1 1 1 1e-7 false false
+2147483648 2147483648 2147483648 9020 2147483648 false false
+NaN NaN NaN NaN NaN false false
+Infinity NaN NaN NaN Infinity false false
+0 NaN NaN NaN NaN false false
+NaN NaN NaN NaN NaN false false
+1 NaN NaN NaN NaN false false
+12 12 12 10 12 false false
+12 12 12 10 12 false false
+NaN 7 7 7 7 false false
+NaN NaN NaN NaN NaN false false
+33 33 33 27 33 false false
+44 55 55 45 55 false false
+63 s,rv
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError 2
+1.2345678901234568e+298 1.2345678901234568e+298 1.2345678901234568e+298 22875 345678 345678
+mine
+5

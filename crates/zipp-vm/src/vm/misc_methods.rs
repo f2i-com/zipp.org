@@ -220,6 +220,25 @@ impl<'p> Vm<'p> {
                 }
                 if r == 10 {
                     self.to_str_value(nv).map(Some)
+                } else if nv.is_int() {
+                    // At most 32 digits and a sign.
+                    let (mut left, radix) = (nv.as_int().unsigned_abs(), r as u32);
+                    let mut buf = [0u8; 33];
+                    let mut at = buf.len();
+                    loop {
+                        at -= 1;
+                        buf[at] = char::from_digit(left % radix, radix).unwrap_or('0') as u8;
+                        left /= radix;
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                    if nv.as_int() < 0 {
+                        at -= 1;
+                        buf[at] = b'-';
+                    }
+                    let text = std::str::from_utf8(&buf[at..]).unwrap_or_default();
+                    Ok(Some(Value::heap(self.heap.alloc_str_copy(text))))
                 } else {
                     Ok(Some(self.alloc_str(num_to_radix(n, r as u32))))
                 }

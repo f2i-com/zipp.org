@@ -4670,6 +4670,15 @@ impl<'p> Vm<'p> {
     /// `GlobalFn` instruction once its callee is known to be the intrinsic
     /// (`global_fn_is_intrinsic`). Shared by the interpreter and compiled
     /// code (`jit_global_fn_ic`).
+    /// The text of `v` where it lies, when `v` is a flat well-formed string.
+    #[inline]
+    fn plain_text(&self, v: Value) -> Option<&str> {
+        match v.is_heap().then(|| self.heap.get(v.heap_index())) {
+            Some(HeapObj::Str(js)) if js.is_wellformed() => Some(js.as_str_wf()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn global_fn_value(
         &mut self,
         op: crate::bytecode::GlobalFn,
@@ -4684,6 +4693,21 @@ impl<'p> Vm<'p> {
         } else {
             Value::UNDEFINED
         };
+        // One to nine digits, or an Int, are the number they spell to all
+        // three of these (in base ten).
+        if matches!(op, G::Number | G::ParseFloat)
+            || op == G::ParseInt && (argc < 2 || {
+                let radix = self.get(base, arg_base + 1);
+                radix.is_undefined() || radix.is_int() && matches!(radix.as_int(), 0 | 10)
+            })
+        {
+            if a0.is_int() {
+                return Ok(a0);
+            }
+            if let Some(n) = a0.is_heap().then(|| self.heap.str_digits(a0.heap_index())).flatten() {
+                return Ok(Value::int(n));
+            }
+        }
         let v = match op {
             G::Number => {
                 if argc == 0 {
@@ -4717,7 +4741,10 @@ impl<'p> Vm<'p> {
                 // ToString(string) FIRST (observable toString, abrupt),
                 // then radix = ToInt32(ToNumber(radix)) (NaN/±Infinity
                 // → 0 = default base).
-                let s = self.to_js_string(a0)?;
+                let s = match self.plain_text(a0) {
+                    Some(_) => None,
+                    None => Some(self.to_js_string(a0)?),
+                };
                 // ToInt32 WRAPS mod 2^32; Rust's `as i32` on a
                 // float saturates, which turned
                 // `parseInt("0x10", 1e308)` into an
@@ -4729,13 +4756,20 @@ impl<'p> Vm<'p> {
                 } else {
                     0
                 };
-                self.charge_native_work(s.len() as u64 / 8)?;
-                Value::num(parse_int(&s, radix))
+                let text = s.as_deref().or_else(|| self.plain_text(a0)).unwrap_or_default();
+                let (n, len) = (parse_int(text, radix), text.len());
+                self.charge_native_work(len as u64 / 8)?;
+                Value::num(n)
             }
             G::ParseFloat => {
-                let s = self.to_js_string(a0)?;
-                self.charge_native_work(s.len() as u64 / 8)?;
-                Value::num(parse_float(&s))
+                let s = match self.plain_text(a0) {
+                    Some(_) => None,
+                    None => Some(self.to_js_string(a0)?),
+                };
+                let text = s.as_deref().or_else(|| self.plain_text(a0)).unwrap_or_default();
+                let (n, len) = (parse_float(text), text.len());
+                self.charge_native_work(len as u64 / 8)?;
+                Value::num(n)
             }
             // isNaN/isFinite are `Number::isNaN/isFinite(? ToNumber(x))`:
             // ToNumber coerces objects (@@toPrimitive/valueOf/toString)
