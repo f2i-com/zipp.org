@@ -525,6 +525,9 @@ fn tierc_closure_rotating_mechanism_engages() {
         // Eight rotations fill the live IC with multiple identities before
         // OSR selection; threshold one is intentionally still monomorphic.
         .env("ZIPP_JIT_THRESHOLD", "8")
+        // The optimizing tier takes the loop over soon after, and its calls
+        // are not counted.
+        .env("ZIPP_NO_OPT", "1")
         .env_remove("ZIPP_NOJIT")
         .env_remove("ZIPP_NO_TIERC_UPVAL")
         .env_remove("ZIPP_NO_POLY_CROSSCALL")
