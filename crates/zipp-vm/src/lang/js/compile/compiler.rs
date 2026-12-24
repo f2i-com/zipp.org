@@ -1722,6 +1722,7 @@ impl Compiler {
                     key_index: i as u16,
                     val: v,
                     class_id: fc.super_class.unwrap_or(u32::MAX),
+                    named: finit.is_some_and(is_anonymous_fn_def),
                 }),
             }
             // InitializeFieldOrAccessor runs the element's OWN extraInitializers

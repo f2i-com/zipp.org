@@ -19,6 +19,7 @@ env_off_switch! {
 #[derive(Clone, Copy)]
 struct MakeFuncPlan {
     child: u32,
+    active: u32,
     eval_scope: Option<u32>,
     realm: u32,
 }
@@ -69,6 +70,7 @@ fn make_func_preflight(vm: &Vm<'_>, packed_fip: u64) -> Option<MakeFuncPlan> {
     let active_value = Value::heap(active);
     Some(MakeFuncPlan {
         child,
+        active,
         // A Func as well as a Closure can carry an EvalScope: MakeFunc stamps
         // every callable created under one, independent of captured upvalues.
         eval_scope: vm.closure_eval_scope.get(&active).copied(),
@@ -100,6 +102,8 @@ pub(crate) extern "efiapi" fn jit_make_func(vm: *mut core::ffi::c_void, packed_f
         // B257: the mirror (`{DICT, fid, 0}`) is settled directly; the heap
         // falls back to the re-reading `alloc` when the thin fold is off.
         let idx = vm.heap.alloc_func_ready(plan.child);
+        // A function written inside a class body keeps its private scope.
+        vm.inherit_private_brands(Value::heap(plan.active), idx, plan.child);
         if let Some(scope) = plan.eval_scope {
             vm.heap.clear_leaf(idx);
             vm.closure_eval_scope.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, idx, scope);
@@ -114,7 +118,8 @@ pub(crate) extern "efiapi" fn jit_make_func(vm: *mut core::ffi::c_void, packed_f
 /// B257: the PLAIN `MakeFunc` lane. The emitted site reaches it only after
 /// proving, at compile time from immutable bytecode, that `child` is a
 /// JIT-eligible capture-free non-arrow proto (`build_plain_makefunc_plan`
-/// — the same facts `make_func_preflight` re-derives per call) and, at run
+/// — the same facts `make_func_preflight` re-derives per call) that uses no
+/// name of a surrounding class (`func_needs_private_brands`) and, at run
 /// time, that the realm and eval-scope side tables are both EMPTY (two VM
 /// bytes: `JIT_OBJ_REALM_NONEMPTY_OFFSET`, `JIT_EVAL_SCOPE_NONEMPTY_OFFSET`).
 /// Under those facts the full helper's answer is fixed — realm 0, no
@@ -176,7 +181,7 @@ pub(crate) extern "efiapi" fn jit_set_home_object(
         }
         // Includes the old-method -> young-home generational barrier before
         // publishing the keyed strong edge.
-        vm.record_closure_home(method.heap_index(), home);
+        vm.set_function_home(method.heap_index(), home);
         Value::UNDEFINED.bits()
     })
 }

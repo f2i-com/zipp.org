@@ -2663,6 +2663,10 @@ impl<'p> Vm<'p> {
 
                     Instr::MakeFunc { dst, func_id } => {
                         let v = Value::heap(self.heap.alloc(HeapObj::Func(func_id)));
+                        // A function written inside a class body keeps that
+                        // body's private scope, whether or not it captures.
+                        let callee = self.frames[frame_idx].callee;
+                        self.inherit_private_brands(callee, v.heap_index(), func_id);
                         // A function created under a dynamic EvalScope keeps
                         // resolving its bindings (Dyn global ops consult it).
                         if let Some(sc) = self.ensure_frame_eval_scope(frame_idx) {

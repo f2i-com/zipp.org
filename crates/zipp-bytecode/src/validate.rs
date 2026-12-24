@@ -1363,6 +1363,7 @@ fn validate_func_code(
                 key_index: _,
                 val,
                 class_id,
+                named: _,
             } => {
                 reg(val)?;
                 if class_id != u32::MAX {

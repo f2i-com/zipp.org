@@ -1,5 +1,6 @@
 // Private members, hot: what a program can see of them. One line per case.
 const N = 60;
+const clone = globalThis.structuredClone ?? (o => ({ ...o }));
 const out=[];const log=(...a)=>out.push(a.map(x=>typeof x==='string'?x:JSON.stringify(x)).join(' '));
 const err=f=>{try{return f();}catch(e){return e.constructor.name;}};
 function warm(f,n=N){let r;for(let i=0;i<n;i++)r=f(i);return r;}
@@ -10,9 +11,9 @@ log('basic',warm(i=>new A(i).get()),warm(i=>new A(i).set(5).inc()),warm(i=>new A
   const seen=()=>[Object.keys(a),Object.getOwnPropertyNames(a),Object.getOwnPropertySymbols(a).length,Reflect.ownKeys(a).length,JSON.stringify(a),Object.entries(a),Object.keys(Object.getOwnPropertyDescriptors(a)),Object.keys({...a}),Reflect.ownKeys(Object.assign({},a)).length,Object.values(a)];
   log('reflect',warm(seen)); const k=[];for(const p in a)k.push(p);log('forin',k); const {y,...rest}=a;log('rest',Reflect.ownKeys(rest).length,rest.y===undefined);
   log('names',a['#x']===undefined,a.hasOwnProperty('#x'),'#x' in a,a['@@#3:0']===undefined,Object.hasOwn(a,'y'),Object.getOwnPropertyDescriptor(a,'#x')===undefined); a['#x']='pub';log('public #x',a['#x'],a.get(),Object.keys(a));
-  log('eq',err(()=>structuredClone(a).y)); }
+  log('eq',err(()=>clone(a).y)); }
 // copies are not branded
-{ const a=new A(1);for(const c of [{...a},Object.assign({},a),Object.create(a),structuredClone(a),new Proxy(a,{}),Object.create(A.prototype)])log('copy',A.has(c),err(()=>A.peek(c)),err(()=>A.poke(c,1)),A.isM(c),err(()=>typeof A.mOf(c))); log('orig',A.has(a),A.isM(a),A.peek(a)); }
+{ const a=new A(1);for(const c of [{...a},Object.assign({},a),Object.create(a),clone(a),new Proxy(a,{}),Object.create(A.prototype)])log('copy',A.has(c),err(()=>A.peek(c)),err(()=>A.poke(c,1)),A.isM(c),err(()=>typeof A.mOf(c))); log('orig',A.has(a),A.isM(a),A.peek(a)); }
 log('non-objects',[1,'s',null,undefined,true].map(v=>err(()=>A.peek(v))+err(()=>A.has(v))));
 // every form of write, on a branded object and on others
 { class P{#x=1;static f=[(o)=>{o.#x=2;},o=>{o.#x+=2;},o=>{o.#x++;},o=>{--o.#x;},o=>{o.#x??=3;},o=>{o.#x||=3;},o=>{o.#x&&=3;},o=>{[o.#x]=[4];},o=>{({a:o.#x}={a:5});},o=>{[...o.#x]=[6];},o=>{for(o.#x of [7,8]);},o=>{for(o.#x in {z:1});},o=>{o.#x**=2;},o=>{o.#x=o.#x;}];static v(o){return o.#x;}}

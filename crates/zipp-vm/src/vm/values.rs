@@ -873,6 +873,21 @@ impl<'p> Vm<'p> {
         needs
     }
 
+    /// `SetHomeObject`: the function at `f` belongs to `home`, an object
+    /// literal whose `super` it is or a class whose static element it runs. A
+    /// class hands it the scope its methods have.
+    pub(crate) fn set_function_home(&mut self, f: u32, home: Value) {
+        if home.is_heap() && matches!(self.heap.get(home.heap_index()), HeapObj::Class(_)) {
+            let func_id = match self.heap.get(f) {
+                HeapObj::Func(id) | HeapObj::Closure { func: id, .. } => *id,
+                _ => return,
+            };
+            self.inherit_private_brands(home, f, func_id);
+        } else {
+            self.record_closure_home(f, home);
+        }
+    }
+
     pub(crate) fn inherit_private_brands(&mut self, defining: Value, closure: u32, func_id: u32) {
         if self.method_brand.is_empty() || !defining.is_heap() {
             return;

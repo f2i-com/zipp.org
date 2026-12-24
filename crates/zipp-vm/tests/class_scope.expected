@@ -1,0 +1,50 @@
+1 2 1 2 1 2 1 2 1 2 1 2
+true true 1 2 1 2 1 2
+t [true,true,1,"am","TypeError"] [false,false,"TypeError","TypeError","TypeError"]
+u [3,true,true] [3,false,false]
+v [true,true] [false,false]
+w [true,true] [false,false]
+y [true,true] [false,false]
+z 1 "TypeError"
+e1[[true,1],[false,"TypeError"]]
+e2[[true,1],[false,"TypeError"]]
+e3[[true,"ag"],[false,"TypeError"]]
+e4[true,false]
+e5[[1,true],[1,false]]
+g1[true,false]
+n5[true,false]
+fld[[true,"am"],[false,"TypeError"]]
+ck[true,false]
+df[true,false]
+[[true,1],[false,"TypeError"],[true,false],[false,false],[false,true],true,false]
+true,false,false,true
+true false [ 1, true ] [ 1, false ] [ 2, true ] [ 2, false ]
+["a1","[q]","kk","2","i1","[q]","kk","nn","own",2]
+[1,11,true,1,1,12,[2,12,1,true],true,true,103,true,202,102,1,1,1,103,1,1,1,1,true,1,"Object",12,1,"anon","anonA","anonC","anon1",[1],1,1,"Object",[1,true],[1,2,3],"1-1",[2,12]]
+[2,21,true,2,2,22,[2,22,2,true],true,true,104,true,204,103,2,2,2,104,2,2,2,2,true,2,"Object",23,2,"anon","anonA","anonC","anon1",[2],2,2,"Object",[2,true],[2,4,6],"2-2",[2,22]]
+[3,31,true,3,3,32,[2,32,3,true],true,true,105,true,206,104,3,3,3,105,3,3,3,3,true,3,"bb",34,3,"anon","anonA","anonC","anon1",[3],3,3,"bb",[3,true],[3,6,9],"3-3",[2,32]]
+[4,41,true,4,4,42,[2,42,4,true],true,true,106,true,208,105,4,4,4,106,4,4,4,4,true,4,"C",45,4,"anon","anonA","anonC","anon1",[4],4,4,"C",[4,true],[4,8,12],"4-4",[2,42]]
+true,103
+false,TypeError
+false,TypeError
+false,TypeError
+false,TypeError
+true,104
+false,TypeError
+false,TypeError
+false,TypeError
+false,TypeError
+true,105
+false,TypeError
+false,TypeError
+false,TypeError
+false,TypeError
+true,106
+length,name,prototype,getp,n,plain,self,selfn,thisn,bump,inc,nt,nt2,has,pp,upd,nested,ob,c1,d,ev,ev2,anon,anonA,anonC,anon1,gen,as,blk,bf,bsup,nb,arr,tpl,cur
+[9,5,6,7,2,[1,2],"function",true,9]
+TypeError
+ReferenceError
+fails 0
+true
+async true,false
+1,2,3,4

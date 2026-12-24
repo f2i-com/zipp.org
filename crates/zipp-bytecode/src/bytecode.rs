@@ -997,10 +997,13 @@ pub enum Instr {
     /// resolved by the EXECUTING class, not `this`'s class, because a parent
     /// constructor's return-override makes `this` a foreign object.
     /// `class_id == u32::MAX` falls back to `this`'s class. `this` is reg 0.
+    /// `named`: the initializer is an anonymous function or class, which takes
+    /// the key as its name.
     FieldInit {
         key_index: u16,
         val: Reg,
         class_id: u32,
+        named: bool,
     },
     /// AsyncFromSyncIteratorContinuation(step): from a SYNC iterator's raw
     /// `{value, done}` result, build the spec's capability promise that

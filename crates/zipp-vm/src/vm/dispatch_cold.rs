@@ -3261,7 +3261,7 @@ impl<'p> Vm<'p> {
                 let m = self.get(base, method);
                 if m.is_heap() {
                     let h = self.get(base, home);
-                    self.record_closure_home(m.heap_index(), h);
+                    self.set_function_home(m.heap_index(), h);
                 }
                 ip += 1;
             }
@@ -4261,8 +4261,9 @@ impl<'p> Vm<'p> {
                 key_index,
                 val,
                 class_id,
+                named,
             } => {
-                self.exec_field_init(base, key_index, val, class_id)?;
+                self.exec_field_init(base, key_index, val, class_id, named)?;
                 ip += 1;
             }
             Instr::ThisCheck { src } => {
@@ -6206,6 +6207,7 @@ impl<'p> Vm<'p> {
         key_index: u16,
         val: u16,
         class_id: u32,
+        named: bool,
     ) -> Result<(), Thrown> {
         let this = self.get(base, 0);
         let v = self.get(base, val);
@@ -6226,6 +6228,9 @@ impl<'p> Vm<'p> {
             }
         };
         if let Some(key) = key {
+            if named {
+                self.set_fn_name_from_key(v, key, 0);
+            }
             let ks = self.key_of(key);
             self.define_field(this, &ks, v)?;
         }

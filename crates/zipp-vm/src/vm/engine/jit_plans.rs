@@ -3731,13 +3731,14 @@ impl<'p> Vm<'p> {
         // Collect candidate sites first so we can call `&mut self`
         // `func_needs_private_brands` without borrowing `self.funcs`.
         let mut candidates: Vec<(usize, u32, Option<u16>)> = Vec::new();
+        let mut plain: Vec<(usize, u32)> = Vec::new();
         for (ip, instr) in self.func(func_id as usize).code.iter().enumerate() {
             match *instr {
                 Instr::MakeFunc { func_id: child, .. } if plain_mf_ok => {
                     if (child as usize) < func_count && self.jit_func_eligible(child) {
                         let cp = self.func(child as usize);
                         if !cp.lexical_this && cp.upvalues.is_empty() {
-                            out.plain_makefunc.insert(ip, child);
+                            plain.push((ip, child));
                         }
                     }
                 }
@@ -3756,6 +3757,13 @@ impl<'p> Vm<'p> {
                     }
                 }
                 _ => {}
+            }
+        }
+        // A child that may use a private name takes its class's brands from the
+        // function making it, which only the full helper copies.
+        for (ip, child) in plain {
+            if !self.func_needs_private_brands(child) {
+                out.plain_makefunc.insert(ip, child);
             }
         }
         let parent_is_vals = self.func(func_id as usize).upvalues_are_vals();

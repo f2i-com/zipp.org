@@ -698,6 +698,15 @@ impl<'a> FnCompiler<'a> {
             }
         }
         drop(elem_decs);
+        // The class as its body knows it: a class decorator may put another
+        // value in `cls`, whose scope is not this body's.
+        let scope_cls = if has_dec && !static_order.is_empty() {
+            let t = self.temp();
+            self.emit(Instr::Move { dst: t, src: cls });
+            t
+        } else {
+            cls
+        };
         // PHASE 1c — the CLASS decorators, then the static `addInitializer`
         // callbacks. Both precede the static field initializers: a class
         // decorator may REPLACE the class, and `@dec class C { static x = 1 }`
@@ -760,7 +769,7 @@ impl<'a> FnCompiler<'a> {
                             let saved = (self.cx.new_target_ok, self.cx.in_field_init);
                             self.cx.new_target_ok = true;
                             self.cx.in_field_init = true;
-                            let r = self.expr(e);
+                            let r = self.static_initializer(class, e, cls, scope_cls);
                             (self.cx.new_target_ok, self.cx.in_field_init) = saved;
                             r?
                         }
@@ -865,7 +874,14 @@ impl<'a> FnCompiler<'a> {
                         self.cx.static_init_element = Some((class_id, self.enclosing.len() + 1));
                     }
                     let vr = match init {
-                        Some(e) => self.expr(e)?,
+                        Some(e) => {
+                            let saved = (self.cx.new_target_ok, self.cx.in_field_init);
+                            self.cx.new_target_ok = true;
+                            self.cx.in_field_init = true;
+                            let r = self.static_initializer(class, e, cls, scope_cls);
+                            (self.cx.new_target_ok, self.cx.in_field_init) = saved;
+                            r?
+                        }
                         None => {
                             let t = self.temp();
                             self.emit(Instr::LoadUndefined { dst: t });
@@ -882,6 +898,11 @@ impl<'a> FnCompiler<'a> {
                     self.cx.in_strict = prev_strict;
                     self.cx.strict_expr_region -= 1;
                     self.this_override = None;
+                    // The key names an anonymous function or class; it has been
+                    // a property key since the key phase.
+                    if init.is_some_and(is_anonymous_fn_def) {
+                        self.emit(Instr::SetFnNameFromKey { func: vr, key: kr, prefix: 0 });
+                    }
                     let vr = match dec_computed.get(idx).copied().flatten() {
                         Some(elem) => {
                             let t = self.temp();
@@ -923,6 +944,7 @@ impl<'a> FnCompiler<'a> {
                     // indexing a missing upvalue, which panicked the engine.
                     let has_upvalues = !self.cx.functions[fid as usize].upvalues.is_empty();
                     self.emit_make_callable(f, fid, has_upvalues);
+                    self.emit(Instr::SetHomeObject { method: f, home: scope_cls });
                     let trash = self.temp();
                     // A static block executes the compiler-created function
                     // with the class as its this-value; it must not perform an
@@ -953,6 +975,52 @@ impl<'a> FnCompiler<'a> {
         }
         self.cx.private_names_stack.pop();
         Ok(())
+    }
+
+    /// The value of a static field's initializer `e`, for the class in `cls`.
+    ///
+    /// An initializer is a method body of the class. One that names nothing of
+    /// the class's own compiles in line, in the function around the class. Any
+    /// other needs the class's scope at run time, which says whose `#x` a name
+    /// is and, for a class evaluated more than once, which of its evaluations
+    /// `super` and the class's own name mean: it runs as an arrow of its own,
+    /// carrying the scope of `scope_cls`, and hands it on to every function it
+    /// makes.
+    fn static_initializer(
+        &mut self,
+        class: &ast::Class,
+        e: &ast::Expr,
+        cls: Reg,
+        scope_cls: Reg,
+    ) -> R<Reg> {
+        if !uses_class_scope(e, class.name.as_deref()) {
+            return self.expr(e);
+        }
+        let arrow = ast::Arrow {
+            params: ast::Params { items: Vec::new(), simple: true },
+            body: ast::ArrowBody::Expr(Box::new(e.clone())),
+            is_async: false,
+            span: class.span,
+        };
+        // A memo of its own: this arrow is gone when the call returns, and the
+        // class's next one may take its address and has its span.
+        let memo = crate::capture::Session::new_with_source(self.cx.source.clone());
+        let compiled = self.compile_arrow(&arrow, "<static_initializer>");
+        drop(memo);
+        let (id, _) = compiled?;
+        let dst = self.temp();
+        let f = self.temp();
+        self.emit_make_arrow(f, id);
+        self.emit(Instr::SetHomeObject { method: f, home: scope_cls });
+        self.emit(Instr::CallWithThis {
+            dst,
+            callee: f,
+            this_v: cls,
+            arg_base: f,
+            argc: 0,
+            name: crate::bytecode::NO_NAME,
+        });
+        Ok(dst)
     }
 
     /// Evaluate a DecoratorList left to right into a CONTIGUOUS register block of
@@ -2585,6 +2653,37 @@ impl<'a> FnCompiler<'a> {
             this_reg,
         });
     }
+}
+
+/// Whether a static initializer of a class called `own_name` may need the
+/// class's scope: it names a private member, `super` or the class, makes a
+/// function or a class, which could, or may be a direct `eval`.
+fn uses_class_scope(e: &ast::Expr, own_name: Option<&str>) -> bool {
+    use crate::parse::visit::{self, Flow, Node};
+    let named = |n: &ast::Name| &**n == "eval" || own_name == Some(&**n);
+    let private = |m: &ast::Member| matches!(m.prop, ast::MemberProp::Private(_));
+    !visit::expr(e, visit::arg(&mut |n| {
+        let uses = match n {
+            Node::Function(_) | Node::Arrow(_) | Node::Class(_) => true,
+            Node::Expr(e) => match e {
+                ast::Expr::Function(_)
+                | ast::Expr::Arrow(_)
+                | ast::Expr::Class(_)
+                | ast::Expr::Super
+                | ast::Expr::PrivateIn { .. } => true,
+                ast::Expr::Ident(n) => named(n),
+                ast::Expr::Member(m) => private(m),
+                _ => false,
+            },
+            Node::Target(t) => match t {
+                ast::Target::Ident { name, .. } => named(name),
+                ast::Target::Member(m) => private(m),
+                _ => false,
+            },
+            _ => false,
+        };
+        Flow::from(!uses)
+    }))
 }
 
 /// Whether a base class's instance-field initializers may run inline at the
