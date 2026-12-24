@@ -3147,13 +3147,13 @@ impl Em<'_> {
             ; test r10, r10
             ; jz => slow
         );
-        if fresh {
-            dynasm!(self.ops ; cmp BYTE [rdi + JIT_ARRAY_REPROTO_OFFSET as i32], 0 ; jne => slow);
-        } else {
-            let (lbl, ok) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
-            dynasm!(self.ops ; cmp BYTE [rdi + JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET as i32], 0 ; jne => lbl ; => ok);
-            self.deferred_cold.push(ColdTask::ArrFnProto { lbl, ok, slow });
-        }
+        // A new Array has a prototype of its own only by `setPrototypeOf`. The
+        // flags are for any Array there ever was: this one's is looked up, as
+        // `slow` may come back here once there is room.
+        let some_has = if fresh { JIT_ARRAY_REPROTO_OFFSET } else { JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET };
+        let (lbl, ok) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        dynasm!(self.ops ; cmp BYTE [rdi + some_has as i32], 0 ; jne => lbl ; => ok);
+        self.deferred_cold.push(ColdTask::ArrFnProto { lbl, ok, slow });
     }
 
     /// `Op::ArrPop`: `<stub:arr_pop>` in line.

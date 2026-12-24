@@ -71,3 +71,23 @@ fn every_mode_prints_what_node_prints() {
         );
     }
 }
+
+/// Compiled before any Array had a prototype of its own, then run once one
+/// has: a new Array still grows (it asked for room for ever).
+#[test]
+fn grows_after_another_array_got_a_prototype() {
+    let out = run(r#"
+        const copyOf = from => { const a = []; let i = -1; while (++i < from.length) a[i] = from[i]; return a; };
+        const pairs = from => { const a = []; for (let i = 0; i < from.length; i++) a.push(i, from[i]); return a; };
+        const some = ['a', 'b', 'c', 'd', 'e', 'f'];
+        for (let i = 0; i < 3000; i++) { copyOf(some); pairs(some); }
+        const own = Object.setPrototypeOf(['x', 'y'], Object.create(Array.prototype, { 2: { value: 'z' } }));
+        console.log(copyOf(own).join(), pairs(own).join(), copyOf(some).join(), pairs(some).join());
+        own.length = 3;
+        console.log(copyOf(own).join(), pairs(own).join());
+    "#);
+    assert_eq!(
+        out.output,
+        ["x,y 0,x,1,y a,b,c,d,e,f 0,a,1,b,2,c,3,d,4,e,5,f", "x,y,z 0,x,1,y,2,z"]
+    );
+}
