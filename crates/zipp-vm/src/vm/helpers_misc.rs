@@ -1590,10 +1590,13 @@ pub(crate) extern "efiapi" fn jit_captured_method(
                 // and every two-argument `f.call(a, b)` site is handed to it.
                 // The receiver's kind is one load, so it is asked first: the
                 // `%Function.prototype%.call` proof came before it and was
-                // over half of what an ordinary `f.call(obj, x)` cost.
+                // over half of what an ordinary `f.call(obj, x)` cost. The
+                // callee in hand is `call` itself or it is not: what a Get
+                // would find now does not matter to the call.
                 if argc != 2
                     || !matches!(vm.heap.get(idx), HeapObj::Native(id) if *id == native::PROTO_HAS_OWN)
-                    || vm.fn_call_apply_bits(recv, "call") != Some(callee_bits)
+                    || callee_bits != vm.fn_call_native_bits
+                    || !vm.realm_global_objs.is_empty()
                 {
                     return SELF_CALL_DEOPT;
                 }
@@ -1646,10 +1649,8 @@ pub(crate) extern "efiapi" fn jit_captured_method(
         // own proof of the same method by name is not asked again.
         Lane::Substring(mode) => jit_str_substring_direct(vm, recv_bits, args as u64, mode),
         Lane::HasOwnCall => {
-            // SAFETY: as above. `fn_call_apply_bits` is `jit_has_own_call`'s
-            // proof (the receiver is the native, has no own `call`, inherits
-            // from the main `%Function.prototype%`, whose `call` is pristine)
-            // and the captured callee is that slot's value.
+            // SAFETY: as above. The captured callee is the boot
+            // `%Function.prototype%.call` and the receiver `hasOwnProperty`.
             let vm = unsafe { &mut *(vm as *mut Vm) };
             has_own_call_proven(vm, arg(0), arg(1))
         }

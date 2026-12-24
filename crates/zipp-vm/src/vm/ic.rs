@@ -2233,12 +2233,34 @@ pub(crate) fn own_pos_in(cache: &[std::cell::Cell<OwnSlot>], m: &ObjMap, key: &s
     let sl = pack_shape_len(sh, b.len());
     let (w0, w1, w2) = key_words3(b);
     let cell = &cache[own_slot_index(sl, w0, w1)];
-    let e = cell.get();
+    // The entry is compared where it lies: a copy of it on the stack was
+    // written and read back on every probe.
+    // SAFETY: the table is the VM's own and this thread's; the entry is only
+    // read here and is not written until this borrow has ended.
+    #[cfg(not(feature = "safe-sandbox"))]
+    let e = unsafe { &*cell.as_ptr() };
+    // (The hardened profile has no `unsafe`.)
+    #[cfg(feature = "safe-sandbox")]
+    let e = &cell.get();
     if e.shape_len == sl && e.w0 == w0 && e.w1 == w1 && e.w2 == w2 {
         let r = (e.slot != u32::MAX).then_some((e.slot & !OwnSlot::FLAGS) as usize);
         debug_assert_eq!(r, m.pos(key), "own_slot_cache: a stale answer for {key:?}");
         return r;
     }
+    own_pos_fill(cell, sl, (w0, w1, w2), m, key)
+}
+
+/// [`own_pos_in`]'s miss: the slot found in the map, and remembered. Out of
+/// line, so that a hit saves none of the registers this needs.
+#[cold]
+#[inline(never)]
+fn own_pos_fill(
+    cell: &std::cell::Cell<OwnSlot>,
+    sl: u32,
+    (w0, w1, w2): (u64, u64, u64),
+    m: &ObjMap,
+    key: &str,
+) -> Option<usize> {
     let r = m.pos(key);
     cell.set(OwnSlot {
         shape_len: sl,
