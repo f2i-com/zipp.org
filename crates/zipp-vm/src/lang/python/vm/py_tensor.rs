@@ -56,6 +56,9 @@ mod args;
 #[cfg(not(feature = "python-no-torch"))]
 #[path = "py_tensor/fft.rs"]
 mod fft;
+// Beside the kernels, where the torch package has it too.
+#[cfg(not(feature = "python-no-torch"))]
+use crate::vm::js_pow;
 #[cfg(not(feature = "python-no-torch"))]
 #[path = "py_tensor/jsmath.rs"]
 mod jsmath;

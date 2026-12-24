@@ -10,6 +10,7 @@
 //! through [`Host::admits`] / [`Host::charge`]. See `lang/python/vm/py_tensor.rs` for
 //! the contract (same values or decline) and the budget.
 #![allow(clippy::too_many_arguments)]
+use super::js_pow::js_pow;
 use super::jsmath::{f16_bits_to_f64, f64_to_f16_bits, math_unary, to_uint_modular, M};
 use super::args::*;
 use super::{fft, linalg, quant, sparse};
@@ -97,12 +98,6 @@ fn stored(kind: u8, x: f64) -> f64 {
 #[inline]
 fn truthy(x: f64) -> bool {
     x != 0.0 && !x.is_nan()
-}
-
-/// `Math.pow`, as the interpreter computes it (`vm::mathjson`).
-#[inline]
-fn js_pow(a: f64, b: f64) -> f64 {
-    crate::vm::helpers_num2::js_pow(a, b)
 }
 
 /// `Math.max(x, y)` for non-NaN x, y: +0 wins a tie of zeros.

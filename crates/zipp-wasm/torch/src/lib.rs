@@ -22,6 +22,8 @@ mod fft;
 #[allow(dead_code)]
 #[path = "../../../zipp-vm/src/lang/python/vm/py_tensor/jsmath.rs"]
 mod jsmath;
+#[path = "../../../zipp-vm/src/vm/js_pow.rs"]
+mod js_pow;
 #[allow(dead_code)]
 #[path = "../../../zipp-vm/src/lang/python/vm/py_tensor/kernels.rs"]
 mod kernels;
