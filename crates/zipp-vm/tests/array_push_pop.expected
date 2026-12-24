@@ -1,0 +1,233 @@
+ints [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39] 1
+doubles [0,0.25,0.5,0.75,1,1.25,1.5,1.75,2,2.25,2.5,2.75,3,3.25,3.5,3.75,4,4.25,4.5,4.75] 1
+zeros ["0","-0","-0","0","NaN","NaN","Infinity","-Infinity"] 1
+bools [false,false,false,false,false,true,true,true,true,true] 1
+strings ["s0","s1","s2","s3","s4","s5","s6","s7","s8","s9"] 1
+objects [{"k":0},{"k":1},{"k":2},{"k":3},{"k":4},{"k":5},{"k":6},{"k":7},{"k":8},{"k":9}] 1
+nothing ["null","undefined","null"] 1
+closures [0,1,2,3,4,5,6,7,8] 1
+two [0,0.5,1,1.5,2,2.5,3,3.5,4,4.5,5,5.5,6,6.5,7,7.5,8,8.5,9,9.5,10,10.5,11,11.5,12,12.5,13,13.5,14,14.5] 1
+three [0,"x",{"i":0},1,"x",{"i":1},2,"x",{"i":2},3,"x",{"i":3},4,"x",{"i":4},5,"x",{"i":5},6,"x",{"i":6},7,"x",{"i":7},8,"x",{"i":8}] 1
+four 36 1
+none 1111111111 1
+spread [0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8] 1
+answers 1,3;4,6;7,9;10,12;13,15;16,18;19,21;22,24;25,27; 1
+answer is an int 90 1
+pop {"four":4},null,three,2.5,1,undefined,undefined0 1
+stack 1900:0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48 1
+drained [6,5,4,3,2,1] 1
+pop until undefined 1230 1
+pop holes undefined,3,undefined,1,0 1
+pop inherited [3,"inherited",1,1,null] 1
+pop accessor [1,2,1] 1
+pop fixed element TypeError1,5 1
+pop with an argument 321 1
+length after 21440 1
+element after 500112233445566778899101011 1
+gone after 3,undefined;undefined,undefined;undefined,undefined;undefined,undefined; 1
+refilled 3n0n1n2n3n4n5n6n7 1
+other array 150 1
+same array 960 1
+sometimes the same 99 2
+copy 3 1
+onto itself 50:1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2 1
+pop another 10:4 1
+pop the same 3:2 1
+for of grows 465 1
+for of pops 6 1
+push plain 3 4 5 5|1,2,9,9,9 1
+push two plain 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+pop plain 2 1 undefined 0| 1
+push frozen TypeError TypeError TypeError 2|1,2 1
+push two frozen TypeError TypeError TypeError 2|1,2 1
+pop frozen TypeError TypeError TypeError 2|1,2 1
+push sealed TypeError TypeError TypeError 2|1,2 1
+push two sealed TypeError TypeError TypeError 2|1,2 1
+pop sealed TypeError TypeError TypeError 2|1,2 1
+push closed TypeError TypeError TypeError 2|1,2 1
+push two closed TypeError TypeError TypeError 2|1,2 1
+pop closed 2 1 undefined 0| 1
+push fixed length TypeError TypeError TypeError 2|1,2 1
+push two fixed length TypeError TypeError TypeError 2|1,2 1
+pop fixed length TypeError TypeError TypeError 2|1, 1
+push named 3 4 5 5|1,2,9,9,9 1
+push two named 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+pop named 2 1 undefined 0| 1
+push own push mine9 mine9 mine9 2|1,2 1
+push two own push mine8 mine8 mine8 2|1,2 1
+pop own push 2 1 undefined 0| 1
+push own pop 3 4 5 5|1,2,9,9,9 1
+push two own pop 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+pop own pop mine mine mine 2|1,2 1
+push own both later 3 4 5 5|1,2,9,9,9 1
+push two own both later 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+pop own both later q q q 2|1,2 1
+push no prototype methods TypeError TypeError TypeError 2|1,2 1
+push two no prototype methods TypeError TypeError TypeError 2|1,2 1
+pop no prototype methods TypeError TypeError TypeError 2|1,2 1
+push other prototype other9 other9 other9 2|1,2 1
+push two other prototype other8 other8 other8 2|1,2 1
+pop other prototype 2 1 undefined 0| 1
+push long 71 72 73 73|1,2,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,9,9,9 1
+push two long 72 74 76 76|1,2,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,8,9.5,8,9.5,8,9.5 1
+pop long undefined undefined undefined 67|1,2,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,, 1
+push args TypeError TypeError TypeError 2|1,2 1
+push two args TypeError TypeError TypeError 2|1,2 1
+pop args TypeError TypeError TypeError 2|1,2 1
+push like 3 4 5 5|1,2,9,9,9 1
+push two like 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+pop like 2 1 undefined 0| 1
+push proxy 3 4 5 5|1,2,9,9,9 1
+push two proxy 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+pop proxy 2 1 undefined 0| 1
+push mine m9 m9 m9 0| 1
+push two mine m8 m8 m8 0| 1
+pop mine mp mp mp 0| 1
+push typed TypeError TypeError TypeError 2|0,0 1
+push two typed TypeError TypeError TypeError 2|0,0 1
+pop typed TypeError TypeError TypeError 2|0,0 1
+one site push plain 3 4 5 5|1,2,9,9,9 1
+one site push two plain 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+one site pop plain 2 1 undefined 0| 1
+one site push frozen TypeError TypeError TypeError 2|1,2 1
+one site push two frozen TypeError TypeError TypeError 2|1,2 1
+one site pop frozen TypeError TypeError TypeError 2|1,2 1
+one site push sealed TypeError TypeError TypeError 2|1,2 1
+one site push two sealed TypeError TypeError TypeError 2|1,2 1
+one site pop sealed TypeError TypeError TypeError 2|1,2 1
+one site push closed TypeError TypeError TypeError 2|1,2 1
+one site push two closed TypeError TypeError TypeError 2|1,2 1
+one site pop closed 2 1 undefined 0| 1
+one site push fixed length TypeError TypeError TypeError 2|1,2 1
+one site push two fixed length TypeError TypeError TypeError 2|1,2 1
+one site pop fixed length TypeError TypeError TypeError 2|1, 1
+one site push named 3 4 5 5|1,2,9,9,9 1
+one site push two named 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+one site pop named 2 1 undefined 0| 1
+one site push own push mine9 mine9 mine9 2|1,2 1
+one site push two own push mine8 mine8 mine8 2|1,2 1
+one site pop own push 2 1 undefined 0| 1
+one site push own pop 3 4 5 5|1,2,9,9,9 1
+one site push two own pop 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+one site pop own pop mine mine mine 2|1,2 1
+one site push own both later 3 4 5 5|1,2,9,9,9 1
+one site push two own both later 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+one site pop own both later q q q 2|1,2 1
+one site push no prototype methods TypeError TypeError TypeError 2|1,2 1
+one site push two no prototype methods TypeError TypeError TypeError 2|1,2 1
+one site pop no prototype methods TypeError TypeError TypeError 2|1,2 1
+one site push other prototype other9 other9 other9 2|1,2 1
+one site push two other prototype other8 other8 other8 2|1,2 1
+one site pop other prototype 2 1 undefined 0| 1
+one site push long 71 72 73 73|1,2,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,9,9,9 1
+one site push two long 72 74 76 76|1,2,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,8,9.5,8,9.5,8,9.5 1
+one site pop long undefined undefined undefined 67|1,2,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,, 1
+one site push args TypeError TypeError TypeError 2|1,2 1
+one site push two args TypeError TypeError TypeError 2|1,2 1
+one site pop args TypeError TypeError TypeError 2|1,2 1
+one site push like 3 4 5 5|1,2,9,9,9 1
+one site push two like 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+one site pop like 2 1 undefined 0| 1
+one site push proxy 3 4 5 5|1,2,9,9,9 1
+one site push two proxy 4 6 8 8|1,2,8,9.5,8,9.5,8,9.5 1
+one site pop proxy 2 1 undefined 0| 1
+one site push mine m9 m9 m9 0| 1
+one site push two mine m8 m8 m8 0| 1
+one site pop mine mp mp mp 0| 1
+one site push typed TypeError TypeError TypeError 2|0,0 1
+one site push two typed TypeError TypeError TypeError 2|0,0 1
+one site pop typed TypeError TypeError TypeError 2|0,0 1
+no object TypeError 1
+a string TypeError 1
+a number TypeError 1
+too long RangeError42949672957 1
+sparse [100002,3,2,100000] 1
+subclass 11,10,9,9Plain 1
+subclass with its own own 22,own 20,own 18,9Own 1
+subclass of a subclass under,under,under,12Under 1
+an array again 11,10,9,9Array 1
+subclass changed c4,c3,c2,2Plain 2
+argument reads [2,3,2,3,2,3,2,3,2] 1
+argument replaces push [2,2,"new"] 1
+argument pushes [1,0,4,1,8,2,12,3,16,4,20] 1
+argument swaps the array [[2],[1,3]] 1
+argument throws x1 1
+argument freezes TypeError1 1
+argument empties [4] 1
+method [0,1,2,3,4,5,6,7,8,9,10,11] 1
+method answers 78:0,0.5,1,1.5,2,2.5,3,3.5,4,4.5,5,5.5 1
+method pushes two [0,"0",0,0,1,"1",1,1,2,"2",2,2,3,"3",3,3,4,"4",4,4,5,"5",5,5] 1
+method pops 51321:0,1,4,5,8,9 1
+method counts [31,[0,0,1,1,1,2,2,2,3,3,4,4,4,5,5,5,6,6,7,7,7,8,8,8,9,9,10,10,10,11,11,11]] 1
+method, other lists TypeErrorTypeErrorTypeErrorTypeError 2
+function 1852:1,2,4,5,7,8,10,11 1
+function, other receivers 1:own 8 3
+once 20:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19 1
+once in a method 20 1
+popped once 10:390 1
+kept 20000 true 120000
+nested true
+fill [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39] 1
+fill doubles [0,0.5,1,1.5,2,2.5,3,3.5,4,4.5,5,5.5] 1
+fill objects [{"i":0},{"i":1},{"i":2},{"i":3},{"i":4},{"i":5},{"i":6},{"i":7},{"i":8}] 1
+fill strings ["a","s1","s2","s3","s4","s5","s6","s7","s8"] 1
+fill over [0,2,4,6,8,10,12,14,16] 1
+fill holes [1,2,3,4,5,6,7,8,9,10,11,12] 1
+fill a few holes [1,"h1","h2","h3","h4","h5","h6","h7"] 1
+fill past the end 8:0,1,5,6,7 1
+at the length [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19] 1
+at the length, answers 0,3,6,9,12,1,0,3,6,9,12 1
+backwards [0,1,2,3,4,5,6,7,8,9] 1
+double keys 9:18 1
+whole double keys [0,1,2,3,4,5,6,7,8] 1
+negative keys 4:0,1,2,3,-2,-1 1
+string keys 5:0,1,2,3,4,k0,k1,k2,k3,k4 1
+read back 071123354759611713815 1
+the other array [2,4,6] 1
+the same by index [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21] 1
+put 3,3,3,3,0,1,2 4
+index plain undefined undefined undefined 4|1,w1,w2,w3 1
+one site index plain undefined undefined undefined 4|1,v1,v2,v3 1
+index frozen TypeError TypeError TypeError 2|1,2 1
+one site index frozen TypeError TypeError TypeError 2|1,2 1
+index sealed TypeError TypeError TypeError 2|1,w1 1
+one site index sealed TypeError TypeError TypeError 2|1,v1 1
+index closed TypeError TypeError TypeError 2|1,w1 1
+one site index closed TypeError TypeError TypeError 2|1,v1 1
+index fixed length TypeError TypeError TypeError 2|1,w1 1
+one site index fixed length TypeError TypeError TypeError 2|1,v1 1
+index named undefined undefined undefined 4|1,w1,w2,w3 1
+one site index named undefined undefined undefined 4|1,v1,v2,v3 1
+index own push undefined undefined undefined 4|1,w1,w2,w3 1
+one site index own push undefined undefined undefined 4|1,v1,v2,v3 1
+index own pop undefined undefined undefined 4|1,w1,w2,w3 1
+one site index own pop undefined undefined undefined 4|1,v1,v2,v3 1
+index own both later undefined undefined undefined 4|1,w1,w2,w3 1
+one site index own both later undefined undefined undefined 4|1,v1,v2,v3 1
+index no prototype methods undefined undefined undefined 4|1,w1,w2,w3 1
+one site index no prototype methods undefined undefined undefined 4|1,v1,v2,v3 1
+index other prototype undefined undefined undefined 4|1,w1,w2,w3 1
+one site index other prototype undefined undefined undefined 4|1,v1,v2,v3 1
+index long undefined undefined undefined 70|1,w1,w2,w3,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,, 1
+one site index long undefined undefined undefined 70|1,v1,v2,v3,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,, 1
+index args undefined undefined undefined 2|1,w1 1
+one site index args undefined undefined undefined 2|1,v1 1
+index like undefined undefined undefined 2|1,w1 1
+one site index like undefined undefined undefined 2|1,v1 1
+index proxy undefined undefined undefined 4|1,w1,w2,w3 1
+one site index proxy undefined undefined undefined 4|1,v1,v2,v3 1
+index mine undefined undefined undefined 0| 1
+one site index mine undefined undefined undefined 0| 1
+subclass by index 9Plain0,1,2,3,4,5,6,7,8 1
+setter under an index [5,3,"g3",5] 1
+no setter again [0,1,2,3,4] 1
+kept by index 20000 true true 160000
+built in 3,3,3,4,2 1
+push replaced P3,3,P3,4,2 1
+push back 3,3,3,4,2 1
+pop replaced 3,Q3,3,Q4,2 1
+pop back 3,3,3,4,2 1
+setter on the prototype [3,3,3,"g","g"] 1
+mid loop 0,1,2,3,4,5,6,7,8 2
+pop deleted TypeError 1
+pop defined 2 1

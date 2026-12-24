@@ -2151,18 +2151,23 @@ fn is_pure_licm_op(op: &Op, loop_stores_slot: bool) -> bool {
     }
 }
 
-/// The element stores of a loop or function that move nothing.
+/// The element stores of a loop or function that move nothing, and the
+/// pushes to Arrays and pops (`Op::ArrPush`, `Op::ArrPop`, `Op::ArrPut`).
 #[derive(Clone, Copy, Default)]
 struct ElemStores {
     /// To plain Arrays.
     arrays: bool,
     /// To buffers, through typed arrays and DataViews.
     buffers: bool,
+    /// At the ends of Arrays, whose lengths change, and whose elements may
+    /// move.
+    appends: bool,
 }
 
 impl ElemStores {
     fn note(&mut self, op: &Op) {
-        self.arrays |= matches!(op, Op::ArrSet { .. });
+        self.arrays |= matches!(op, Op::ArrSet { .. } | Op::ArrPut { .. });
+        self.appends |= matches!(op, Op::ArrPush { .. } | Op::ArrPop(_) | Op::ArrPut { .. });
         self.buffers |= matches!(op, Op::TaSet { .. } | Op::DvSet { .. });
     }
 }
@@ -2234,7 +2239,7 @@ fn is_guard_licm_op(
     loop_stores_elem: ElemStores,
 ) -> bool {
     match op {
-        Op::ArrGet { .. } => !loop_reshapes && !loop_stores_elem.arrays,
+        Op::ArrGet { .. } => !loop_reshapes && !loop_stores_elem.arrays && !loop_stores_elem.appends,
         Op::TaGet { .. } => !loop_reshapes && !loop_stores_elem.buffers,
         Op::LoadGlobal(_) | Op::LoadGlobalOrUndef(_) | Op::RouteGuard => !loop_stores_global,
         Op::GuardConstObj { .. }
@@ -2243,25 +2248,157 @@ fn is_guard_licm_op(
         | Op::ShapeVals { .. }
         | Op::ShapeValsAny { .. }
         | Op::ClassConst { .. }
-        | Op::PrivOnce { .. }
-        | Op::Length { pure_deopt: true, .. } => !loop_reshapes,
+        | Op::PrivOnce { .. } => !loop_reshapes,
         Op::GuardCharCodeStr(_)
         | Op::GuardSuper { .. }
         | Op::GuardNew { .. }
         | Op::GuardArrIter
+        | Op::GuardArrayFn(_)
         | Op::DvIntrinsic { .. } => {
             !loop_reshapes && !loop_stores_slot
         }
-        Op::DvBase(_) | Op::DvLen { .. } | Op::TaBase { .. } | Op::TaLen { .. } | Op::ArrBase(_) | Op::ArrLen { .. }
-        | Op::GuardArrProto(_) => {
-            !loop_reshapes
+        Op::DvBase(_) | Op::DvLen { .. } | Op::TaBase { .. } | Op::TaLen { .. } | Op::GuardArrProto(_)
+        | Op::GuardArr(_) => !loop_reshapes,
+        Op::ArrBase(_) | Op::ArrLen { .. } | Op::Length { pure_deopt: true, .. } => {
+            !loop_reshapes && !loop_stores_elem.appends
         }
+        Op::GuardNotSame(..) => true,
         Op::MathGuard { .. } => !loop_reshapes && !loop_stores_global,
         Op::GuardFid { .. }
         | Op::TaggedToF64(_)
         | Op::TaggedToI32(_)
         | Op::TaggedToI32Exact(_) => true,
         _ => false,
+    }
+}
+
+/// The value whose length or elements `op` answers by.
+fn sized_by(op: &Op) -> Option<V> {
+    match *op {
+        Op::ArrBase(o) | Op::ArrLen { obj: o, .. } | Op::ArrGet { obj: o, .. } | Op::Length { obj: o, .. } => Some(o),
+        _ => None,
+    }
+}
+
+/// Whether `a` and `b` are never one Array: one of them is made in this body,
+/// after the other was known.
+fn never_one_array(f: &Func, idom: &[usize], a: V, b: V) -> bool {
+    let made = |v: V| matches!(f.insts[v as usize].op, Op::NewArrayLit { .. } | Op::IterToArray { .. });
+    let before = |x: V, y: V| {
+        let (bx, by) = (f.insts[x as usize].block as usize, f.insts[y as usize].block as usize);
+        if bx != by {
+            // (Not of a preheader made since `idom` was.)
+            return bx.max(by) < idom.len() && dominates(bx, by, idom);
+        }
+        f.blocks[bx].insts.iter().find(|&&v| v == x || v == y) == Some(&x)
+    };
+    a != b && ((made(a) && made(b)) || (made(a) && before(b, a)) || (made(b) && before(a, b)))
+}
+
+/// `obj.push(...)` and `obj.pop()` at the `array_fn_sites` as `Op::ArrPush`
+/// and `Op::ArrPop`, so that nothing
+/// known of objects, globals and other Arrays is forgotten at it. `early`:
+/// leave the stacks of literals, which `scalarize_stack_lits` looks for later,
+/// as they are.
+pub(crate) fn lower_array_fns(f: &mut Func, early: bool) {
+    use super::build::{ArrayFn, MethodIntr};
+    if f.array_fn_sites.is_empty() {
+        return;
+    }
+    let popped: FxHashSet<V> = f
+        .insts
+        .iter()
+        .filter_map(|i| match i.op {
+            Op::CallOut { lane: CallLane::Method { obj_v, intr: Some(MethodIntr::Pop), .. }, .. } if early => Some(obj_v),
+            _ => None,
+        })
+        .collect();
+    let bits = f.heap.map_or(0, |h| h.push_intrinsic_bits);
+    for b in 0..f.blocks.len() {
+        let mut idx = 0;
+        while idx < f.blocks[b].insts.len() {
+            let v = f.blocks[b].insts[idx];
+            idx += 1;
+            let Op::CallOut { ip, argc, ref lane, .. } = f.insts[v as usize].op else { continue };
+            let (obj, args, read) = match *lane {
+                CallLane::Method { obj_v, args_v, .. } => (obj_v, args_v, None),
+                CallLane::Plain { callee_v, this_v: Some(this), args_v, .. } => match f.insts[callee_v as usize].op {
+                    Op::CallOut { ip: at, lane: CallLane::Prop { obj_v, .. }, .. }
+                        if obj_v == this && f.array_fn_sites.contains(&at) =>
+                    {
+                        (this, [args_v[0], args_v[1], args_v[2], None], Some(callee_v))
+                    }
+                    Op::ConstTagged(c) if c == bits => (this, [args_v[0], args_v[1], args_v[2], None], None),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let vals: Vec<V> = args[..args.len().min(argc as usize)].iter().copied().flatten().collect();
+            let (Some(fs), true) = (f.insts[v as usize].fs, f.array_fn_sites.contains(&ip)) else { continue };
+            if vals.len() != argc as usize
+                || f.insts[obj as usize].rep != Rep::Tagged
+                || (popped.contains(&obj) && matches!(f.insts[obj as usize].op, Op::NewArrayLit { .. }))
+            {
+                continue;
+            }
+            // (Neither is taken with any other number of arguments.)
+            let kind = if argc == 0 { ArrayFn::Pop } else { ArrayFn::Push };
+            let guard = |f: &mut Func, op: Op, rep: Rep, fs: u32, block: B| {
+                f.insts.push(Inst { op, rep, fs: Some(fs), block });
+                f.insts.len() as V - 1
+            };
+            if let Some(read) = read {
+                // The split form: `push` is read, the arguments are worked
+                // out, and what was read is called.
+                let (Some(rs), rb) = (f.insts[read as usize].fs, f.insts[read as usize].block) else { continue };
+                let guards = [
+                    guard(f, Op::GuardArr(obj), Rep::Void, rs, rb),
+                    guard(f, Op::GuardArrProto(obj), Rep::Void, rs, rb),
+                    guard(f, Op::GuardArrayFn(kind), Rep::Void, rs, rb),
+                ];
+                let at = f.blocks[rb as usize].insts.iter().position(|&u| u == read).expect("the read is in its block");
+                f.blocks[rb as usize].insts.splice(at..at, guards);
+                f.insts[read as usize].op = Op::ConstTagged(bits);
+                f.insts[read as usize].fs = None;
+                if rb as usize == b {
+                    idx += guards.len();
+                }
+            } else if matches!(f.insts[v as usize].op, Op::CallOut { lane: CallLane::Method { .. }, .. }) {
+                let g = guard(f, Op::GuardArrayFn(kind), Rep::Void, fs, b as B);
+                f.blocks[b].insts.insert(idx - 1, g);
+                idx += 1;
+            }
+            f.insts[v as usize].op = match kind {
+                ArrayFn::Push => Op::ArrPush { obj, vals },
+                ArrayFn::Pop => Op::ArrPop(obj),
+            };
+        }
+    }
+    if early {
+        return;
+    }
+    // Few programs read the length it answers.
+    let mut read = vec![false; f.insts.len()];
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            match &f.insts[v as usize].op {
+                Op::Phi(ins) => ins.iter().for_each(|&u| read[u as usize] = true),
+                op => op.for_each_operand(|u| read[u as usize] = true),
+            }
+        }
+        match blk.term {
+            Term::Branch { cond: u, .. } | Term::Switch { val: u, .. } | Term::Return(u) => read[u as usize] = true,
+            Term::Jump(_) | Term::Exit => {}
+        }
+        for &(_, u) in blk.entry_state.iter().flat_map(|(_, regs)| regs) {
+            read[u as usize] = true;
+        }
+    }
+    for state in &f.states {
+        state.for_each_val(|u| read[u as usize] = true);
+    }
+    for (i, _) in f.insts.iter_mut().zip(read).filter(|(i, read)| !read && matches!(i.op, Op::ArrPush { .. })) {
+        i.rep = Rep::Void;
     }
 }
 
@@ -2345,6 +2482,8 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
         let mut loop_stores_slot = false;
         let mut loop_stores_elem = ElemStores::default();
         let mut reads: Vec<(usize, V)> = Vec::new();
+        // The Arrays appended to, each with a state of its append.
+        let mut appended: Vec<(V, u32)> = Vec::new();
         for b in 0..f.blocks.len() {
             if !loops[li].body[b] {
                 continue;
@@ -2352,6 +2491,13 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
             for &v in &f.blocks[b].insts {
                 let op = &f.insts[v as usize].op;
                 loop_stores_elem.note(op);
+                if let (&(Op::ArrPush { obj, .. } | Op::ArrPop(obj) | Op::ArrPut { obj, .. }), Some(s)) =
+                    (op, f.insts[v as usize].fs)
+                {
+                    if appended.iter().all(|a| a.0 != obj) {
+                        appended.push((obj, s));
+                    }
+                }
                 if op.may_reshape() {
                     if guard_loop_reads_enabled() && guardable_read(f, v, generic) {
                         reads.push((b, v));
@@ -2395,7 +2541,13 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
                     let inst = &f.insts[v as usize];
                     let mut fixed = matches!(inst.op, Op::GetPropShape { .. })
                         || (inst.fs.is_some()
-                            && !is_guard_licm_op(&inst.op, true, true, true, ElemStores { arrays: true, buffers: true })
+                            && !is_guard_licm_op(
+                                &inst.op,
+                                true,
+                                true,
+                                true,
+                                ElemStores { arrays: true, buffers: true, appends: true },
+                            )
                             && is_guard_licm_op(
                                 &inst.op,
                                 false,
@@ -2419,6 +2571,8 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
         // Fixpoint selection of invariant instructions from always-executed blocks.
         let mut hoisted: Vec<(usize, V)> = Vec::new();
         let mut hoisted_set: FxHashSet<V> = FxHashSet::default();
+        // What must not be one of the Arrays appended to for that.
+        let mut apart: Vec<(V, V, u32)> = Vec::new();
         let mut changed = true;
         while changed {
             changed = false;
@@ -2454,14 +2608,36 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
                     } else if inst.fs.is_none() {
                         is_pure_licm_op(&inst.op, loop_stores_slot)
                     } else {
-                        entry_ok
+                        // An append to one Array leaves the others as they are.
+                        let others = sized_by(&inst.op).filter(|&o| {
+                            entry_ok
+                                && !appended.is_empty()
+                                && !loop_reshapes
+                                && appended.iter().all(|&(a, _)| {
+                                    let fixed = |u: V| {
+                                        !loops[li].body[f.insts[u as usize].block as usize] || hoisted_set.contains(&u)
+                                    };
+                                    a != o && (never_one_array(f, &idom, a, o) || (fixed(a) && fixed(o)))
+                                })
+                        });
+                        let mut stores = loop_stores_elem;
+                        stores.appends &= others.is_none();
+                        let ok = entry_ok
                             && is_guard_licm_op(
                                 &inst.op,
                                 loop_reshapes,
                                 loop_stores_global,
                                 loop_stores_slot,
-                                loop_stores_elem,
-                            )
+                                stores,
+                            );
+                        if let (Some(o), true) = (others, ok) {
+                            for &(a, s) in &appended {
+                                if !never_one_array(f, &idom, a, o) && apart.iter().all(|p| (p.0, p.1) != (o, a)) {
+                                    apart.push((o, a, s));
+                                }
+                            }
+                        }
+                        ok
                     };
                     if !eligible {
                         continue;
@@ -2690,6 +2866,29 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
             f.insts[v as usize].block = pre as B;
             f.blocks[pre].insts.push(v);
         }
+        for (o, a, s) in apart {
+            // (Some may be of what was not hoisted after all.)
+            let outside = |u: V| f.insts[u as usize].block as usize == pre || !loops[li].body[f.insts[u as usize].block as usize];
+            if !outside(o) || !outside(a) {
+                continue;
+            }
+            let why = f.states[s as usize].why;
+            let new_s = *fs_by_why.entry(why).or_insert_with(|| {
+                let (ip, ref regs, ref vcells, ref vclos) = pre_entry.as_ref().expect("guard hoist requires entry_state");
+                f.states.push(FrameState {
+                    ip: *ip,
+                    why,
+                    regs: regs.clone(),
+                    virt_cells: vcells.clone(),
+                    virt_closures: vclos.clone(),
+                    virt_objs: Vec::new(),
+                });
+                f.states.len() as u32 - 1
+            });
+            let g = f.insts.len() as V;
+            f.insts.push(Inst { op: Op::GuardNotSame(o, a), rep: Rep::Void, fs: Some(new_s), block: pre as B });
+            f.blocks[pre].insts.push(g);
+        }
         for (g, why) in hoist_all_paths_lg {
             let new_s = *fs_by_why.entry(why).or_insert_with(|| {
                 let (ip, ref regs, ref vcells, ref vclos) =
@@ -2775,6 +2974,10 @@ struct GvnEnv {
     /// `GuardArrIter` holds, and the Arrays `GuardArrProto` was asked of.
     arr_iter: bool,
     arr_protos: Vec<V>,
+    /// As much of `GuardArr`.
+    arrs: Vec<V>,
+    /// What `GuardArrayFn` holds for.
+    array_fns: Vec<super::build::ArrayFn>,
     lengths: FxHashMap<V, V>,
     // Global-sensitive expressions.
     globals: FxHashMap<u32, V>,
@@ -2815,7 +3018,8 @@ impl GvnEnv {
                     && !is_guard_licm_op(op, false, false, false, ElemStores::default())
                     && !matches!(op, Op::CharCodeAt { .. } | Op::AddIK(..) | Op::AddI(..) | Op::SubI(..) | Op::ModI(..)
                         | Op::DvGet { .. } | Op::DvSet { .. } | Op::TaGet { .. } | Op::TaSet { .. }
-                        | Op::ArrGet { .. } | Op::ArrSet { .. })
+                        | Op::ArrGet { .. } | Op::ArrSet { .. } | Op::ArrPush { .. } | Op::ArrPop(_)
+                        | Op::ArrPut { .. })
                 {
                     self.captures = [None; 2];
                 }
@@ -2829,6 +3033,15 @@ impl GvnEnv {
         }
         self.captures = [Some((key, v)), self.captures[0]];
         None
+    }
+
+    /// Forgets what an append to one of `grown` changes.
+    fn clear_grown(&mut self, f: &Func, idom: &[usize], grown: &[V]) {
+        self.elems.clear();
+        let same = |o: V| grown.iter().any(|&a| !never_one_array(f, idom, a, o));
+        self.lengths.retain(|&o, _| !same(o));
+        self.arr_bases.retain(|&o, _| !same(o));
+        self.arr_lens.retain(|&o, _| !same(o));
     }
 
     fn clear_reshape(&mut self) {
@@ -2847,6 +3060,8 @@ impl GvnEnv {
         self.news.clear();
         self.arr_iter = false;
         self.arr_protos.clear();
+        self.arrs.clear();
+        self.array_fns.clear();
         self.lengths.clear();
         self.globals.clear();
         self.globals_undef.clear();
@@ -2875,6 +3090,7 @@ impl GvnEnv {
         self.supers.clear();
         self.news.clear();
         self.arr_iter = false;
+        self.array_fns.clear();
         self.char_code_strs.clear();
         self.guard_char_code_strs.clear();
         self.dv_slots.clear();
@@ -3152,6 +3368,15 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
         }
         s.arrays || s.buffers
     };
+    let grown: Vec<V> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|&v| match f.insts[v as usize].op {
+            Op::ArrPush { obj, .. } | Op::ArrPop(obj) | Op::ArrPut { obj, .. } => Some(obj),
+            _ => None,
+        })
+        .collect();
     for b in 0..nb {
         for &v in &f.blocks[b].insts {
             let op = &f.insts[v as usize].op;
@@ -3379,12 +3604,25 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                     }
                 }
                 Op::GuardArrIter => std::mem::replace(&mut env.arr_iter, true).then_some(None),
-                Op::GuardArrProto(obj) => {
+                Op::GuardArrayFn(k) => {
+                    let seen = env.array_fns.contains(&k);
+                    if !seen {
+                        env.array_fns.push(k);
+                    }
+                    seen.then_some(None)
+                }
+                Op::ArrPush { obj, .. } | Op::ArrPop(obj) | Op::ArrPut { obj, .. } => {
                     let obj = resolve(&subst, obj);
-                    if env.arr_protos.contains(&obj) {
+                    env.clear_grown(f, &idom, &[obj]);
+                    None
+                }
+                Op::GuardArrProto(obj) | Op::GuardArr(obj) => {
+                    let obj = resolve(&subst, obj);
+                    let seen = if matches!(op, Op::GuardArr(_)) { &mut env.arrs } else { &mut env.arr_protos };
+                    if seen.contains(&obj) {
                         Some(None)
                     } else {
-                        env.arr_protos.push(obj);
+                        seen.push(obj);
                         None
                     }
                 }
@@ -3854,6 +4092,9 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
             );
             if elem_stores {
                 child_env.elems.clear();
+            }
+            if !grown.is_empty() && f.blocks[c].preds.as_slice() != [b as B] {
+                child_env.clear_grown(f, &idom, &grown);
             }
             if r {
                 child_env.clear_reshape();
@@ -8226,6 +8467,12 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::ArrBase(_)
             | Op::GuardArrIter
             | Op::GuardArrProto(_)
+            | Op::GuardArr(_)
+            | Op::GuardArrayFn(_)
+            | Op::GuardNotSame(..)
+            | Op::ArrPush { .. }
+            | Op::ArrPop(_)
+            | Op::ArrPut { .. }
             | Op::ArrLen { .. }
             | Op::ArrGet { .. }
             | Op::ArrSet { .. }
@@ -9415,7 +9662,7 @@ fn object_use(f: &Func, op: &Op, make: &[Option<VirtMake>], raw_of: &[V]) -> Opt
         }
         Op::ShapeValsAny { obj, ref set } => about(obj, &|m| set.contains(&m.shape()).then_some(ObjUse::None)),
         Op::HotVals(obj) => about(obj, &|m| (!array(m)).then_some(ObjUse::None)),
-        Op::ArrBase(obj) | Op::GuardArrProto(obj) => about(obj, &|m| array(m).then_some(ObjUse::None)),
+        Op::ArrBase(obj) | Op::GuardArrProto(obj) | Op::GuardArr(obj) => about(obj, &|m| array(m).then_some(ObjUse::None)),
         Op::ArrLen { obj, base } => through(base, obj, ObjUse::None),
         Op::ArrGet { obj, base, len, key } => about(obj, &|m| {
             at(key, m).filter(|_| raw_of[base as usize] == obj && raw_of[len as usize] == obj).map(ObjUse::Load)

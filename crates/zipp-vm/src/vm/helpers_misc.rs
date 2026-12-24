@@ -7145,107 +7145,11 @@ pub(crate) extern "efiapi" fn jit_array_push(
     val_bits: u64,
 ) -> u64 {
     let arr = Value::from_bits(arr_bits);
-    if !arr.is_heap() {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
     // SAFETY: exclusive view; pins only the register file, not the array's Vec.
     let vm = unsafe { &mut *(vm as *mut Vm) };
-    // A SPARSE array's length is NOT items.len() — the virtual-length side table
-    // governs (push must place the element AT that length and may throw): deopt
-    // so the interpreter's length-aware push runs.
-    // B191: `push` must still be the boot intrinsic — checked per call (the
-    // hoisted eligibility gate below cannot see a mid-region shadow).
-    if !vm.array_push_is_intrinsic() {
+    let Some(side_table) = array_push_admits(vm, arr) else {
         return crate::codegen::SELF_CALL_DEOPT;
-    }
-    if vm.array_js_len.contains_key(&arr.heap_index()) {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
-    // An OWN `push` (`arr.push = fn; arr.push(x)`) is what a real Get finds
-    // before the prototype's intrinsic, so `fn` must run: the interpreter's
-    // lane (`interp_array_push_fast`, B289) declines it, and this one
-    // appended instead. It lives in the side table as a named key, which
-    // `array_elements_overlaid` below does not see.
-    // (Any side table at all leaves the mirror entry unsettled below.)
-    let (side_table, own_push) = match (!vm.arr_props.is_empty())
-        .then(|| vm.arr_props.get(&arr.heap_index()))
-        .flatten()
-    {
-        Some(m) => (true, m.pos("push").is_some()),
-        None => (false, false),
     };
-    if own_push {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
-    // `push` is `Set(O, len, v, true)` then `Set(O, "length", …, true)`, and BOTH
-    // can fail. This arm was an unconditional `Vec::push`, so on a frozen, sealed
-    // or non-extensible array — or one whose `length` was made non-writable —
-    // a hot `a.push(x)` silently succeeded and grew the array where the
-    // interpreter and node both throw TypeError. `array_ops.rs` gates the
-    // interpreter's push on exactly these; this is the missing sibling.
-    //
-    // Also: a NEW index resolves through OrdinarySet, so an index property on
-    // the prototype chain can supply a setter that must run. `array_proto_has_index`
-    // is the existing protector for that, and a custom receiver prototype needs
-    // the general path too.
-    if vm.array_elements_overlaid(arr.heap_index())
-        || vm.array_length_nonwritable.contains(&arr.heap_index())
-        || vm.array_proto_has_index
-    {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
-    if let Some(&first_proto) = vm.proto_of.get(&arr.heap_index()) {
-        // Allow simple Array subclasses (e.g. DOM `NodeList extends Array`)
-        // whose prototype chain reaches `vm.arr_proto` through plain objects
-        // with no `"push"` override and no array-index properties.
-        if !first_proto.is_heap() {
-            return crate::codegen::SELF_CALL_DEOPT;
-        }
-        let fp_idx = first_proto.heap_index();
-        let fp_ver = vm.heap.version_of(fp_idx);
-        let ce = vm.heap.chain_epoch;
-        if !(vm.arr_push_sub_cache.0 == fp_idx
-            && vm.arr_push_sub_cache.1 == fp_ver
-            && vm.arr_push_sub_cache.2 == ce)
-        {
-            let mut cur = fp_idx;
-            let mut reached = false;
-            let mut hops = 0u32;
-            for _ in 0..8 {
-                if cur == vm.arr_proto {
-                    reached = true;
-                    break;
-                }
-                let HeapObj::Object(map) = vm.heap.get(cur) else {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                };
-                if map.slot_len() > 16 || map.pos("push").is_some() {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                }
-                for s in 0..map.slot_len() {
-                    let k = map.key_at(s);
-                    if k.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-                        return crate::codegen::SELF_CALL_DEOPT;
-                    }
-                }
-                let Some(&next) = vm.proto_of.get(&cur) else {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                };
-                if !next.is_heap() {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                }
-                cur = next.heap_index();
-                hops += 1;
-            }
-            if !reached {
-                return crate::codegen::SELF_CALL_DEOPT;
-            }
-            if hops == 1 {
-                vm.arr_push_sub_cache = (fp_idx, fp_ver, ce);
-                vm.try_cache_arr_sub_proto(first_proto);
-            }
-        }
-    }
     // Nursery barrier: `arr.push(youngObj)` on a retained array is B119's
     // dominant old→young idiom — the dedicated push lane must barrier like
     // the `jit_set_index` lane does.
@@ -7268,6 +7172,145 @@ pub(crate) extern "efiapi" fn jit_array_push(
         vm.heap.repair_arr_mirror(arr.heap_index());
     }
     len
+}
+
+/// Room for `n` more elements in the Array `arr_bits`, for `Op::ArrPush` to
+/// append them itself: 1, or 0 where it could not all the same.
+///
+/// # Safety
+/// `vm` is a valid `*mut Vm`.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_array_push_room(vm: *mut core::ffi::c_void, arr_bits: u64, n: u64) -> u64 {
+    let arr = Value::from_bits(arr_bits);
+    // SAFETY: exclusive view; pins only the register file, not the array's Vec.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if array_push_admits(vm, arr) != Some(false) {
+        return 0;
+    }
+    let idx = arr.heap_index();
+    // What the emitted code asks of a prototype of its own.
+    if let Some(&proto) = vm.proto_of.get(&idx) {
+        if !vm.try_cache_arr_sub_proto(proto) {
+            return 0;
+        }
+    }
+    if !matches!(vm.heap.get(idx), HeapObj::Array(items) if items.len() + (n as usize) < i32::MAX as usize) {
+        return 0;
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    vm.heap.array_reserve(idx, n as usize);
+    #[cfg(feature = "safe-sandbox")]
+    if let HeapObj::Array(items) = vm.heap.get_mut(idx) {
+        items.reserve(n as usize);
+    }
+    vm.heap.repair_arr_mirror(idx);
+    1
+}
+
+/// Whether `arr.push(...)` appends to the elements of `arr` and does nothing
+/// else, and if so whether `arr` has a side table.
+#[cfg(jit_native)]
+fn array_push_admits(vm: &mut Vm, arr: Value) -> Option<bool> {
+    if !arr.is_heap() {
+        return None;
+    }
+    // A SPARSE array's length is NOT items.len() — the virtual-length side table
+    // governs (push must place the element AT that length and may throw): deopt
+    // so the interpreter's length-aware push runs.
+    // B191: `push` must still be the boot intrinsic — checked per call (the
+    // hoisted eligibility gate below cannot see a mid-region shadow).
+    if !vm.array_push_is_intrinsic() {
+        return None;
+    }
+    if vm.array_js_len.contains_key(&arr.heap_index()) {
+        return None;
+    }
+    // An OWN `push` (`arr.push = fn; arr.push(x)`) is what a real Get finds
+    // before the prototype's intrinsic, so `fn` must run: the interpreter's
+    // lane (`interp_array_push_fast`, B289) declines it, and this one
+    // appended instead. It lives in the side table as a named key, which
+    // `array_elements_overlaid` below does not see.
+    // (Any side table at all leaves the mirror entry unsettled below.)
+    let (side_table, own_push) = match (!vm.arr_props.is_empty())
+        .then(|| vm.arr_props.get(&arr.heap_index()))
+        .flatten()
+    {
+        Some(m) => (true, m.pos("push").is_some()),
+        None => (false, false),
+    };
+    if own_push {
+        return None;
+    }
+    // `push` is `Set(O, len, v, true)` then `Set(O, "length", …, true)`, and BOTH
+    // can fail. This arm was an unconditional `Vec::push`, so on a frozen, sealed
+    // or non-extensible array — or one whose `length` was made non-writable —
+    // a hot `a.push(x)` silently succeeded and grew the array where the
+    // interpreter and node both throw TypeError. `array_ops.rs` gates the
+    // interpreter's push on exactly these; this is the missing sibling.
+    //
+    // Also: a NEW index resolves through OrdinarySet, so an index property on
+    // the prototype chain can supply a setter that must run. `array_proto_has_index`
+    // is the existing protector for that, and a custom receiver prototype needs
+    // the general path too.
+    if vm.array_elements_overlaid(arr.heap_index())
+        || vm.array_length_nonwritable.contains(&arr.heap_index())
+        || vm.array_proto_has_index
+    {
+        return None;
+    }
+    if let Some(&first_proto) = vm.proto_of.get(&arr.heap_index()) {
+        // Allow simple Array subclasses (e.g. DOM `NodeList extends Array`)
+        // whose prototype chain reaches `vm.arr_proto` through plain objects
+        // with no `"push"` override and no array-index properties.
+        if !first_proto.is_heap() {
+            return None;
+        }
+        let fp_idx = first_proto.heap_index();
+        let fp_ver = vm.heap.version_of(fp_idx);
+        let ce = vm.heap.chain_epoch;
+        if !(vm.arr_push_sub_cache.0 == fp_idx
+            && vm.arr_push_sub_cache.1 == fp_ver
+            && vm.arr_push_sub_cache.2 == ce)
+        {
+            let mut cur = fp_idx;
+            let mut reached = false;
+            let mut hops = 0u32;
+            for _ in 0..8 {
+                if cur == vm.arr_proto {
+                    reached = true;
+                    break;
+                }
+                let HeapObj::Object(map) = vm.heap.get(cur) else {
+                    return None;
+                };
+                if map.slot_len() > 16 || map.pos("push").is_some() {
+                    return None;
+                }
+                for s in 0..map.slot_len() {
+                    let k = map.key_at(s);
+                    if k.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                        return None;
+                    }
+                }
+                let Some(&next) = vm.proto_of.get(&cur) else {
+                    return None;
+                };
+                if !next.is_heap() {
+                    return None;
+                }
+                cur = next.heap_index();
+                hops += 1;
+            }
+            if !reached {
+                return None;
+            }
+            if hops == 1 {
+                vm.arr_push_sub_cache = (fp_idx, fp_ver, ce);
+                vm.try_cache_arr_sub_proto(first_proto);
+            }
+        }
+    }
+    Some(side_table)
 }
 
 /// Win64 helper for a JIT'd `arr.pop()` in a region: removes and returns the

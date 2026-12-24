@@ -33,7 +33,7 @@ pub(crate) mod worker;
 
 use rustc_hash::FxHashMap;
 
-pub(crate) use build::{numeric_operands, plain_loop_op, result_reg, site_ip, OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
+pub(crate) use build::{array_fns_ready, numeric_operands, plain_loop_op, result_reg, site_ip, OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
 pub(super) use osr::OsrLoop;
 pub(crate) use osr::{opt_osr_enabled, OsrState};
 
@@ -132,6 +132,9 @@ pub(crate) struct OptCallee<'a> {
     pub(crate) statics: FxHashMap<usize, super::StaticSite>,
     /// The constructions inside this callee that may be built in line.
     pub(crate) news: FxHashMap<usize, NewSite>,
+    /// Whether its calls of `push` and `pop` may be taken for the Arrays'
+    /// (`build::ArrayFn`).
+    pub(crate) array_fns: bool,
     /// `OptCallees::new_empty_colls` of the callee.
     pub(crate) new_empty_colls: FxHashMap<usize, (u64, bool)>,
     /// Whether every class it names has the one value (`Inputs::class_values`).
@@ -1215,6 +1218,12 @@ env_off_switch! {
     fn opt_iter_array_enabled() = "ZIPP_NO_OPT_ITER_ARRAY"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_OPT_ARRAY_FNS=1`: Tier O pushes to an Array and pops from
+    /// one through the shared stubs, as calls that may do anything.
+    fn opt_array_fns_enabled() = "ZIPP_NO_OPT_ARRAY_FNS"
+}
+
 #[inline]
 pub(crate) fn opt_iter_generic_enabled() -> bool {
     opt_iter_generic_on()
@@ -1692,6 +1701,7 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         func.heap = Some(env.heap);
         let pure_factory_ips = &callees.pure_factory_ips;
         hoist::optimize_regexp_exec(&mut func, proto, generic);
+        hoist::lower_array_fns(&mut func, true);
         let show_ir = ir_wanted(func_id);
         if show_ir {
             print_ir(&func, "built");
@@ -1752,6 +1762,7 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         if opt_stack_lit_sroa_enabled() {
             hoist::scalarize_stack_lits(&mut func);
         }
+        hoist::lower_array_fns(&mut func, false);
         #[cfg(not(feature = "safe-sandbox"))]
         if crate::vm::opt_pure_factory_memo_enabled() && !pure_factory_ips.is_empty() {
             hoist::rewrite_pure_factory_calls(&mut func, pure_factory_ips);
@@ -2401,6 +2412,10 @@ impl super::Jit {
                 if !self.compiled.contains_key(&func_id) {
                     self.opt_blacklist.insert(func_id);
                     self.replan_at_entry(func_id);
+                } else if self.has_reg_region(func_id) {
+                    // Its loops' own code comes first again (`regions_first`).
+                    self.opt_blacklist.insert(func_id);
+                    self.replace_body(func_id);
                 }
             }
             if let Some(c) = self.opt_counters.get_mut(&func_id) {

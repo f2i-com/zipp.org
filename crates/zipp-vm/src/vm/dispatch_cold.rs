@@ -6165,6 +6165,7 @@ impl<'p> Vm<'p> {
     ) -> crate::codegen::OptCallees<'p> {
         use crate::vm::ic::ClassMember;
         let mut opt_callees = crate::codegen::OptCallees::default();
+        let array_fns = self.jit_heap_helper_addrs().array_fns_ready();
         if self.jit.opt_compiles_now(func_id) {
             const POLY_HARVEST_BUDGET: u32 = 256;
             const MAX_POLY_REPLANS: u8 = 1;
@@ -6789,6 +6790,7 @@ impl<'p> Vm<'p> {
                             sites: c_sites,
                             statics: c_statics,
                             news: c_news,
+                            array_fns,
                             new_empty_colls: c_colls,
                             classes_known,
                             ta_kinds: self.jit.ta_site_kinds(fid, &callee.code),

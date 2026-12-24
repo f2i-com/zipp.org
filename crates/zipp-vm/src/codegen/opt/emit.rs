@@ -635,6 +635,41 @@ enum ColdTask {
     },
     /// The element at `rb + rax * 8`, whose tag less an int's is in ecx, as a
     /// double in `d`; `stub` unless it is an int.
+    /// An `Op::ArrPush` whose Array has no room for `vals`, or no mirror
+    /// entry; back to `done` with the answer boxed in rax, or with more than
+    /// one to `retry` once there is room. (None: room for an `Op::ArrPut`.)
+    ArrPushSlow {
+        lbl: DynamicLabel,
+        retry: DynamicLabel,
+        done: DynamicLabel,
+        obj: V,
+        vals: Vec<V>,
+        stub: DynamicLabel,
+    },
+    /// An `Op::ArrPut` of an element that is there, or a hole, at
+    /// `r10 + rax * 8`; `bits` is the register that holds the value.
+    ArrPutWithin {
+        lbl: DynamicLabel,
+        stored: DynamicLabel,
+        bits: u8,
+    },
+    /// An `Op::ArrPop` of what no mirror entry describes, or of a hole; back
+    /// to `done` with the answer in rax, and at `empty` with `undefined`.
+    ArrPopSlow {
+        lbl: DynamicLabel,
+        empty: DynamicLabel,
+        done: DynamicLabel,
+        obj: V,
+        stub: DynamicLabel,
+    },
+    /// The Array at index rcx, its mirror entry in r11, where some Array has a
+    /// prototype of its own: `ok` for none, or for the subclass's that adds
+    /// neither `push` nor `pop`.
+    ArrFnProto {
+        lbl: DynamicLabel,
+        ok: DynamicLabel,
+        slow: DynamicLabel,
+    },
     ArrIntElement {
         lbl: DynamicLabel,
         done: DynamicLabel,
@@ -1624,6 +1659,10 @@ impl Em<'_> {
     // Shared assembly stubs that leave xmm4/xmm5 intact only need
     // the volatile GPRs. Most frames put both slots within disp8 reach.
     fn save_vol_gprs(&mut self) {
+        if self.vol_save < 0 {
+            debug_assert!(false, "a call from a body `d3_op_makes_call` left without a frame");
+            self.vol_save = CALLED_WITHOUT_FRAME;
+        }
         if self.uses_r8 {
             frame_mov!(self.ops, rsp, self.vol_save, 8, store);
         }
@@ -3074,6 +3113,226 @@ impl Em<'_> {
             ; => have
         );
         self.deferred_cold.push(ColdTask::ArrEntry { lbl, have, obj, stub });
+    }
+
+    /// rcx = the index of the Array `obj`, r11 = its mirror entry and r10 =
+    /// its elements, where its own `push` and `pop` are the built-in ones and
+    /// no prototype has an index; `slow` where the mirror does not say, and
+    /// `stub` for what is no object. Clobbers rax.
+    fn arr_fn_entry(&mut self, obj: V, stub: DynamicLabel, slow: DynamicLabel) {
+        use crate::vm::host_api::{
+            JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET, JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_ARRAY_REPROTO_OFFSET,
+            JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET,
+        };
+        let ro = self.gpr(obj, RAX);
+        let fresh = self.is_plain_new_array(obj);
+        if !fresh {
+            dynasm!(self.ops
+                ; mov r10, Rq(ro)
+                ; shr r10, 48
+                ; cmp r10d, 0x7FFD
+                ; jne => stub
+            );
+        }
+        dynasm!(self.ops
+            ; mov ecx, Rd(ro)
+            ; cmp BYTE [rdi + JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
+            ; jne => slow
+            ; cmp ecx, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
+            ; jae => slow
+            ; mov r11, rcx
+            ; shl r11, 4
+            ; add r11, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+            ; mov r10, [r11]
+            ; test r10, r10
+            ; jz => slow
+        );
+        if fresh {
+            dynasm!(self.ops ; cmp BYTE [rdi + JIT_ARRAY_REPROTO_OFFSET as i32], 0 ; jne => slow);
+        } else {
+            let (lbl, ok) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+            dynasm!(self.ops ; cmp BYTE [rdi + JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET as i32], 0 ; jne => lbl ; => ok);
+            self.deferred_cold.push(ColdTask::ArrFnProto { lbl, ok, slow });
+        }
+    }
+
+    /// `Op::ArrPop`: `<stub:arr_pop>` in line.
+    fn arr_pop(&mut self, v: V, obj: V, fs: Option<u32>) {
+        use crate::vm::host_api::{JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET, JIT_OBJS_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET};
+        let al = crate::heap::array_layout().expect("the pass that made it had one");
+        let stub = self.use_stub(fs);
+        let [slow, empty, done] = std::array::from_fn(|_| self.ops.new_dynamic_label());
+        self.arr_fn_entry(obj, stub, slow);
+        dynasm!(self.ops
+            ; mov rdx, [r11 + 8]
+            ; test rdx, rdx
+            ; jz => empty
+            ; dec rdx
+            ; mov rax, [r10 + rdx * 8]
+            ; mov r10, QWORD crate::codegen::ARR_HOLE_BITS as i64
+            ; cmp rax, r10
+            ; je => slow
+            ; mov [r11 + 8], rdx
+            // What was found out of its elements is out of date.
+            ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            ; inc DWORD [r10 + rcx * 4]
+            ; shl rcx, 6
+            ; add rcx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+            ; mov [rcx + al.len_off], rdx
+            ; inc QWORD [rdi + JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET as i32]
+            ; => done
+        );
+        self.deferred_cold.push(ColdTask::ArrPopSlow { lbl: slow, empty, done, obj, stub });
+        let (d, st) = self.dst_gpr(v);
+        dynasm!(self.ops ; mov Rq(d), rax);
+        self.done_gpr(d, st);
+    }
+
+    /// The register that holds the bits of `u`, for an Array's element: its
+    /// own, or rdx. Clobbers rax and rcx.
+    fn elem_bits(&mut self, u: V) -> u8 {
+        match self.rep(u) {
+            Rep::Tagged => return self.gpr(u, RDX),
+            Rep::F64 => {
+                let xu = self.xmm(u, X1);
+                self.box_f64_hot(xu, RDX);
+            }
+            _ => self.emit_d3_load_arg_non_f64(Some(u), RDX),
+        }
+        RDX
+    }
+
+    /// The nursery's barrier after `u` was stored in the Array `obj`.
+    fn elem_barrier(&mut self, obj: V, u: V) {
+        if self.is_known_non_heap(u) {
+            return;
+        }
+        let (barrier, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        let ru = self.gpr(u, RAX);
+        dynasm!(self.ops
+            ; mov rax, Rq(ru)
+            ; mov rcx, rax
+            ; shr rcx, 48
+            ; cmp ecx, 0x7FFD
+            ; je => barrier
+            ; => done
+        );
+        self.deferred_cold.push(ColdTask::StoreBarrierNoVol { lbl: barrier, done, obj: Some(obj) });
+    }
+
+    /// `Op::ArrPut`. The append is laid out first: the sites that never do
+    /// have `Op::ArrSet`.
+    fn arr_put(&mut self, obj: V, key: V, val: V, fs: Option<u32>) {
+        use crate::vm::host_api::{
+            JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_OBJS_RAW_OFFSET,
+        };
+        let al = crate::heap::array_layout().expect("the pass that made it had one");
+        let stub = self.use_stub(fs);
+        let [slow, retry, within, stored] = std::array::from_fn(|_| self.ops.new_dynamic_label());
+        dynasm!(self.ops ; => retry);
+        let bits = self.elem_bits(val);
+        self.arr_fn_entry(obj, stub, slow);
+        self.index_to_rax(key, stub);
+        // (What a double's conversion or a spilled key overwrote.)
+        if self.rep(key) == Rep::F64 || !matches!(self.a.loc[key as usize], Loc::Gpr(_)) {
+            let ro = self.gpr(obj, 1);
+            dynasm!(self.ops
+                ; mov ecx, Rd(ro)
+                ; mov r11, rcx
+                ; shl r11, 4
+                ; add r11, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+            );
+        }
+        dynasm!(self.ops
+            ; cmp rax, [r11 + 8]
+            ; jb => within
+            ; ja => stub
+            ; shl rcx, 6
+            ; add rcx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+            ; inc rax
+            ; cmp rax, [rcx + al.cap_off]
+            ; ja => slow
+            ; cmp rax, i32::MAX
+            ; ja => slow
+            ; mov [r10 + rax * 8 - 8], Rq(bits)
+            ; mov [rcx + al.len_off], rax
+            ; mov [r11 + 8], rax
+            ; inc QWORD [rdi + JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET as i32]
+            ; => stored
+        );
+        self.deferred_cold.push(ColdTask::ArrPutWithin { lbl: within, stored, bits });
+        self.deferred_cold.push(ColdTask::ArrPushSlow { lbl: slow, retry, done: stored, obj, vals: Vec::new(), stub });
+        self.elem_barrier(obj, val);
+    }
+
+    /// `Op::ArrPush`: `<stub:arr_push>` in line, with the nursery's barrier
+    /// after the store.
+    fn arr_push(&mut self, v: V, obj: V, vals: &[V], fs: Option<u32>) {
+        use crate::vm::host_api::{
+            JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_OBJS_RAW_OFFSET,
+        };
+        let al = crate::heap::array_layout().expect("the pass that made it had one");
+        let stub = self.use_stub(fs);
+        let [slow, retry, done] = std::array::from_fn(|_| self.ops.new_dynamic_label());
+        let n = vals.len() as i32;
+        dynasm!(self.ops ; => retry);
+        let first = self.elem_bits(vals[0]);
+        self.arr_fn_entry(obj, stub, slow);
+        // Room for them all, and a length that is an int with them.
+        dynasm!(self.ops
+            ; shl rcx, 6
+            ; add rcx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+            ; mov rax, [r11 + 8]
+            ; add rax, n
+            ; cmp rax, [rcx + al.cap_off]
+            ; ja => slow
+            ; cmp rax, i32::MAX
+            ; ja => slow
+            ; mov [r10 + rax * 8 - 8 * n], Rq(first)
+        );
+        for (k, &u) in vals.iter().enumerate().skip(1) {
+            let r = self.elem_bits(u);
+            dynasm!(self.ops
+                ; mov rax, [r11 + 8]
+                ; mov [r10 + rax * 8 + 8 * k as i32], Rq(r)
+            );
+        }
+        if n > 1 {
+            let ro = self.gpr(obj, 1);
+            dynasm!(self.ops
+                ; mov ecx, Rd(ro)
+                ; shl rcx, 6
+                ; add rcx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+                ; add rax, n
+            );
+        }
+        dynasm!(self.ops
+            ; mov [rcx + al.len_off], rax
+            ; mov [r11 + 8], rax
+            ; inc QWORD [rdi + JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET as i32]
+        );
+        for &u in vals {
+            self.elem_barrier(obj, u);
+        }
+        let answered = self.f.insts[v as usize].rep != Rep::Void;
+        if answered {
+            let ro = self.gpr(obj, 1);
+            dynasm!(self.ops
+                ; mov ecx, Rd(ro)
+                ; shl rcx, 4
+                ; add rcx, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+                ; mov rcx, [rcx + 8]
+                ; mov rax, QWORD TAG_INT as i64
+                ; or rax, rcx
+            );
+        }
+        dynasm!(self.ops ; => done);
+        self.deferred_cold.push(ColdTask::ArrPushSlow { lbl: slow, retry, done, obj, vals: vals.to_vec(), stub });
+        if answered {
+            let (d, st) = self.dst_gpr(v);
+            dynasm!(self.ops ; mov Rq(d), rax);
+            self.done_gpr(d, st);
+        }
     }
 
     /// r10 = the `Vm::ta_read_cache` slot that describes the typed array in
@@ -7713,6 +7972,39 @@ impl Em<'_> {
                     ; => own
                 );
             }
+            Op::GuardArr(obj) => {
+                let ro = self.gpr(obj, RDX);
+                self.arr_entry(ro, obj, fs);
+            }
+            Op::GuardNotSame(a, b) => {
+                let stub = self.use_stub(fs);
+                let ra = self.gpr(a, RAX);
+                let rb = self.gpr(b, RDX);
+                dynasm!(self.ops ; cmp Rq(ra), Rq(rb) ; je => stub);
+            }
+            Op::GuardArrayFn(kind) => {
+                use crate::vm::host_api::{
+                    JIT_ARR_PROTO_IDX_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+                };
+                let stub = self.use_stub(fs);
+                let heap = f.heap.expect("the pass that made it had them");
+                let (bits, slot) = kind.facts(&heap);
+                dynasm!(self.ops
+                    ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+                    ; jne => stub
+                    ; mov eax, DWORD [rdi + JIT_ARR_PROTO_IDX_OFFSET as i32]
+                    ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                    ; cmp DWORD [r10 + rax * 4], heap.arr_proto_ver as i32
+                    ; jne => stub
+                    ; mov r10, QWORD slot as i64
+                    ; mov r11, QWORD bits as i64
+                    ; cmp [r10], r11
+                    ; jne => stub
+                );
+            }
+            Op::ArrPush { obj, ref vals } => self.arr_push(v, obj, vals, fs),
+            Op::ArrPop(obj) => self.arr_pop(v, obj, fs),
+            Op::ArrPut { obj, key, val } => self.arr_put(obj, key, val, fs),
             Op::GuardArrIter => {
                 use crate::vm::host_api::{
                     JIT_ARRAY_REPROTO_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_VERSIONS_RAW_OFFSET,
@@ -15647,6 +15939,90 @@ impl Em<'_> {
                     ; test rax, rax
                     ; jnz => have
                     ; jmp => stub
+                );
+            }
+            ColdTask::ArrPushSlow { lbl, retry, done, obj, vals, stub } => {
+                dynasm!(self.ops ; => lbl);
+                self.save_vol();
+                self.emit_d3_load_arg_non_f64(Some(obj), RDX);
+                if let [val] = vals[..] {
+                    if self.rep(val) == Rep::F64 {
+                        dynasm!(self.ops ; mov [rsp], rdx);
+                        let xv = self.xmm(val, X1);
+                        self.box_f64(xv, 8);
+                        dynasm!(self.ops ; mov rdx, [rsp]);
+                    } else {
+                        self.emit_d3_load_arg_non_f64(Some(val), 8);
+                    }
+                    dynasm!(self.ops
+                        ; mov rcx, rdi
+                        ; mov rax, QWORD crate::vm::jit_array_push as *const () as i64
+                        ; call rax
+                    );
+                    self.restore_vol();
+                    dynasm!(self.ops ; .bytes crate::codegen::CMP_DEOPT ; je => stub ; jmp => done);
+                } else {
+                    dynasm!(self.ops
+                        ; mov rcx, rdi
+                        ; mov r8d, vals.len().max(1) as i32
+                        ; mov rax, QWORD crate::vm::jit_array_push_room as *const () as i64
+                        ; call rax
+                    );
+                    self.restore_vol();
+                    dynasm!(self.ops ; test eax, eax ; jz => stub ; jmp => retry);
+                }
+            }
+            ColdTask::ArrPutWithin { lbl, stored, bits } => {
+                dynasm!(self.ops
+                    ; => lbl
+                    ; mov [r10 + rax * 8], Rq(bits)
+                    ; jmp => stored
+                );
+            }
+            ColdTask::ArrPopSlow { lbl, empty, done, obj, stub } => {
+                dynasm!(self.ops ; => lbl);
+                self.save_vol();
+                self.emit_d3_load_arg_non_f64(Some(obj), RDX);
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD crate::vm::jit_array_pop as *const () as i64
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops
+                    ; .bytes crate::codegen::CMP_DEOPT
+                    ; je => stub
+                    ; jmp => done
+                    ; => empty
+                    ; mov rax, QWORD Value::UNDEFINED.bits() as i64
+                    ; jmp => done
+                );
+            }
+            ColdTask::ArrFnProto { lbl, ok, slow } => {
+                use crate::vm::host_api::{
+                    JIT_ARR_SUB_PROTO_BITS_OFFSET, JIT_ARR_SUB_PROTO_EPOCH_OFFSET, JIT_ARR_SUB_PROTO_VER_OFFSET,
+                    JIT_CHAIN_EPOCH_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+                };
+                dynasm!(self.ops
+                    ; => lbl
+                    ; cmp rcx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+                    ; jae => ok
+                    ; mov rax, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+                    ; mov rax, [rax + rcx * 8]
+                    ; test rax, rax
+                    ; jz => ok
+                    ; cmp rax, [rdi + JIT_ARR_SUB_PROTO_BITS_OFFSET as i32]
+                    ; jne => slow
+                    ; mov r10d, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
+                    ; cmp r10d, DWORD [rdi + JIT_ARR_SUB_PROTO_EPOCH_OFFSET as i32]
+                    ; jne => slow
+                    ; mov eax, eax
+                    ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                    ; mov r10d, DWORD [r10 + rax * 4]
+                    ; cmp r10d, DWORD [rdi + JIT_ARR_SUB_PROTO_VER_OFFSET as i32]
+                    ; jne => slow
+                    ; mov r10, [r11]
+                    ; jmp => ok
                 );
             }
             ColdTask::ArrIntElement { lbl, done, rb, d, stub } => {
@@ -23725,7 +24101,13 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         } => d3_literal_ok(*plan_ptr, *shape, *count),
         Op::NewArrayLit { vals, .. } => d3_new_array_lit_ok(vals.len()),
         Op::NewObject { hint, .. } => d3_new_object_ok(*hint),
-        Op::GuardNew { .. } | Op::GuardArrIter | Op::GuardArrProto(_) | Op::InitInst { .. } => true,
+        Op::GuardNew { .. }
+        | Op::GuardArrIter
+        | Op::GuardArrProto(_)
+        | Op::GuardArr(_)
+        | Op::GuardArrayFn(_)
+        | Op::GuardNotSame(..)
+        | Op::InitInst { .. } => true,
         Op::NewInst { vals, .. } => d3_new_object_ok(vals.len() as u16),
         Op::AddStrPure(..) => true,
         Op::AddT(a, b) => d3_add_t_ok(f, *a, *b),
@@ -24206,6 +24588,9 @@ fn d3_is_mut_op(f: &Func, op: &Op) -> bool {
             | Op::SetPropPoly { .. }
             | Op::StoreSlotOrSlow { .. }
             | Op::SetIndex { .. }
+            | Op::ArrPush { .. }
+            | Op::ArrPop(_)
+            | Op::ArrPut { .. }
     ) || (!f.upval_vals && matches!(op, Op::UpvalSet(..)))
         || (super::opt_d3_push_pop_enabled()
             && matches!(
@@ -24941,6 +25326,10 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::ArrBase(_)
             | Op::ArrLen { .. }
             | Op::ArrGet { .. }
+            | Op::ArrPush { .. }
+            | Op::ArrPop(_)
+            | Op::ArrPut { .. }
+            | Op::GuardArr(_)
             | Op::GetIndex { .. }
             | Op::HasProp { .. }
         | Op::TryArrSearch { .. }
@@ -25107,6 +25496,9 @@ fn compute_ta_hoist_plan(
                     | Op::ArrBase(_)
                     | Op::GuardArrIter
                     | Op::GuardArrProto(_)
+                    | Op::GuardArr(_)
+                    | Op::GuardArrayFn(_)
+                    | Op::GuardNotSame(..)
                     | Op::ArrLen { .. }
                     | Op::ArrGet { .. }
                     | Op::ArrSet { .. }
@@ -25217,6 +25609,11 @@ fn d3_makes_any_call(f: &Func, can_ret: &[bool]) -> bool {
         .filter(|&(bi, _)| can_ret[bi])
         .any(|(_, b)| b.insts.iter().any(|&v| d3_op_makes_call(f, &f.insts[v as usize].op)))
 }
+
+/// `Em::vol_save` of a direct entry with no frame to call from, and of one
+/// that called all the same: such a body is not used.
+const NO_FRAME: i32 = -1;
+const CALLED_WITHOUT_FRAME: i32 = -2;
 
 /// Allocate `bytes` on `rsp` in a Tier O prologue, probing each 4 KiB page
 /// downward when `bytes >= 4096` so Windows' lazy-commit stack guard page
@@ -26433,7 +26830,7 @@ pub(crate) fn emit(
             pending_jtabs: Vec::new(),
             deferred_cold: Vec::new(),
             window_known: Vec::new(),
-            vol_save: d3_vol_save,
+            vol_save: if d3_any_call { d3_vol_save } else { NO_FRAME },
             uses_r8: d3_uses_r8,
             uses_r9: d3_uses_r9,
             uses_x4: d3_uses_x4,
@@ -26856,6 +27253,9 @@ pub(crate) fn emit(
         }
         let d3_switch_tail = d3_has_switch && d3_mut_tail_jmp && d3_em.d3_tail_used;
         ops = d3_em.ops;
+        if d3_em.vol_save == CALLED_WITHOUT_FRAME {
+            return None;
+        }
         (stub_calls, deopt) = (d3_em.stub_calls, d3_em.deopt);
         Some((d3_off, d3_arg_mask_local, d3_switch_tail))
     } else {

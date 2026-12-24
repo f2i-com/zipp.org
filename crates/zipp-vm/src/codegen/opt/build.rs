@@ -22,12 +22,12 @@
 //! callee's arguments, the collector's roots, and where the interpreter
 //! goes on if the call throws or declines.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bytecode::{BitwiseOp, FuncProto, Instr, MathFn};
 use crate::value::Value;
 
-use super::super::{ClassStamp, SuperKind, BIG_LIT_BIT, ELEM_ARRAY, ELEM_INTS, ELEM_NUMS};
+use super::super::{ClassStamp, SuperKind, BIG_LIT_BIT, ELEM_ARRAY, ELEM_INTS, ELEM_NUMS, ELEM_PUT};
 use super::{MathIntrinsicGuard, PropShapePlan};
 
 /// An SSA value: an index into `Func::insts`.
@@ -674,6 +674,14 @@ pub(crate) enum Op {
     GuardArrIter,
     /// The Array has the prototype it was made with.
     GuardArrProto(V),
+    /// An Array that has nothing of its own but elements (`Op::ArrBase`'s
+    /// question, whose answer no append changes).
+    GuardArr(V),
+    /// The function is the built-in one, for an Array with nothing of its own
+    /// by that name.
+    GuardArrayFn(ArrayFn),
+    /// The two are not one object.
+    GuardNotSame(V, V),
     /// `StoreGlobal` of the slot may be made as it is: it is routed where it
     /// was and out of its TDZ. The store itself follows with no frame state
     /// (`Virt::stores`).
@@ -754,6 +762,15 @@ pub(crate) enum Op {
     /// Overwrites an element, which moves nothing; deopts for a hole or past
     /// the end.
     ArrSet { obj: V, base: V, len: V, key: V, val: V },
+    /// `obj.push(...vals)` where `GuardArrayFn` holds, and its answer; a deopt,
+    /// nothing done, for what is no Array an entry can answer for. No program
+    /// code runs and nothing is collected, whether the elements fit or move.
+    ArrPush { obj: V, vals: Vec<V> },
+    /// `obj.pop()`, as `ArrPush`.
+    ArrPop(V),
+    /// `obj[key] = val` for an element of an Array or the one after its last;
+    /// a deopt, with nothing done, for anything else.
+    ArrPut { obj: V, key: V, val: V },
     /// Register-based flat-ASCII `str.charCodeAt(idx)` using pre-validated `ptr`
     /// from `Op::CharCodeStr(obj)`: inline zero-FFI byte load via `this_mirror`
     /// + `[ptr + idx]`, cold pure helper `jit_char_code_at`, deopt on decline.
@@ -1714,7 +1731,7 @@ impl Op {
             | Op::RouteGuard
             | Op::PrivOnce { .. }
             | Op::MathGuard { recv: None, .. } => {}
-            Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardArrIter | Op::GuardNew { callee: None, .. } => {}
+            Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardArrIter | Op::GuardArrayFn(_) | Op::GuardNew { callee: None, .. } => {}
             Op::GuardNew { callee: Some(a), .. } => f(a),
             Op::InitInst { obj, ref vals } => {
                 f(obj);
@@ -1875,6 +1892,8 @@ impl Op {
             | Op::TaBase { obj: a, .. }
             | Op::ArrBase(a)
             | Op::GuardArrProto(a)
+            | Op::GuardArr(a)
+            | Op::ArrPop(a)
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -1981,9 +2000,23 @@ impl Op {
                     f(u);
                 }
             }
-            Op::DvLen { obj: a, base: b } | Op::TaLen { obj: a, base: b, .. } | Op::ArrLen { obj: a, base: b } => {
+            Op::DvLen { obj: a, base: b }
+            | Op::TaLen { obj: a, base: b, .. }
+            | Op::ArrLen { obj: a, base: b }
+            | Op::GuardNotSame(a, b) => {
                 f(a);
                 f(b);
+            }
+            Op::ArrPut { obj, key, val } => {
+                f(obj);
+                f(key);
+                f(val);
+            }
+            Op::ArrPush { obj, ref vals } => {
+                f(obj);
+                for &u in vals {
+                    f(u);
+                }
             }
             Op::DvGet { obj: a, base: b, len: c, pos: d, le: e, .. } => {
                 for u in [a, b, c, d, e] {
@@ -2051,7 +2084,7 @@ impl Op {
             | Op::RouteGuard
             | Op::PrivOnce { .. }
             | Op::MathGuard { recv: None, .. } => {}
-            Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardArrIter | Op::GuardNew { callee: None, .. } => {}
+            Op::Unmade | Op::GuardGlobalSet(_) | Op::GuardArrIter | Op::GuardArrayFn(_) | Op::GuardNew { callee: None, .. } => {}
             Op::GuardNew { callee: Some(a), .. } => *a = f(*a),
             Op::InitInst { obj, vals } => {
                 *obj = f(*obj);
@@ -2219,6 +2252,8 @@ impl Op {
             | Op::TaBase { obj: a, .. }
             | Op::ArrBase(a)
             | Op::GuardArrProto(a)
+            | Op::GuardArr(a)
+            | Op::ArrPop(a)
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -2327,9 +2362,23 @@ impl Op {
                     *u = f(*u);
                 }
             }
-            Op::DvLen { obj: a, base: b } | Op::TaLen { obj: a, base: b, .. } | Op::ArrLen { obj: a, base: b } => {
+            Op::DvLen { obj: a, base: b }
+            | Op::TaLen { obj: a, base: b, .. }
+            | Op::ArrLen { obj: a, base: b }
+            | Op::GuardNotSame(a, b) => {
                 *a = f(*a);
                 *b = f(*b);
+            }
+            Op::ArrPut { obj, key, val } => {
+                *obj = f(*obj);
+                *key = f(*key);
+                *val = f(*val);
+            }
+            Op::ArrPush { obj, vals } => {
+                *obj = f(*obj);
+                for u in vals {
+                    *u = f(*u);
+                }
             }
             Op::DvGet { obj: a, base: b, len: c, pos: d, le: e, .. } => {
                 for u in [a, b, c, d, e] {
@@ -2748,6 +2797,10 @@ pub(crate) struct Func {
     /// through `vm.exec_spans` (`hoist::optimize_regexp_exec`), with the
     /// `req_masks` their step (`jit_matchall_step_spans`) takes.
     pub(crate) iter_spans: FxHashMap<V, u64>,
+    /// The `obj.push(...)` and `obj.pop()` calls, and the reads of `push`
+    /// before one, that `hoist::lower_array_fns` may take for an Array's
+    /// (`array_fn_sites`).
+    pub(crate) array_fn_sites: FxHashSet<u32>,
     /// The `WindowLoad`s of such a step's value register: `true` there is the
     /// match in `vm.exec_spans`, and a frame state naming one writes the
     /// Array it stands for (`store_state_reg`).
@@ -2802,7 +2855,7 @@ impl Func {
 /// (`Op::TaGet`, `Op::TaSet`; `Op::ArrGet` and `Op::ArrSet` for
 /// `ELEM_INTS..=ELEM_ARRAY`), if it is; `kinds` as `Jit::ta_site_kinds`.
 fn ta_kind_at(kinds: &[u8], generic: Option<&rustc_hash::FxHashSet<u32>>, ip: usize) -> Option<u8> {
-    let k = kinds.get(ip)?.checked_sub(1)?;
+    let k = kinds.get(ip)?.checked_sub(1).filter(|&k| k != ELEM_PUT)?;
     let widened = |bit: u32| generic.is_some_and(|g| g.contains(&(ip as u32 | bit)));
     if widened(ELEM_KIND_BIT) || generic.is_some_and(|g| g.contains(&ALL_ELEM_KINDS)) {
         return None;
@@ -2810,6 +2863,19 @@ fn ta_kind_at(kinds: &[u8], generic: Option<&rustc_hash::FxHashSet<u32>>, ip: us
     let k = if k == ELEM_INTS && widened(SPEC_I32_BIT) { ELEM_NUMS } else { k };
     let k = if k == ELEM_NUMS && widened(SPEC_ANY_BIT) { ELEM_ARRAY } else { k };
     (!is_generic(generic, ip as u32)).then_some(k)
+}
+
+/// Whether the store at `ip` may be one that adds an element to an Array
+/// (`Op::ArrPut`): it was seen to be, or a body made for elements that are
+/// there gave up at it.
+fn appends_at(kinds: &[u8], generic: Option<&rustc_hash::FxHashSet<u32>>, ip: usize) -> bool {
+    let gave_up = || generic.is_some_and(|g| g.contains(&(ip as u32 | ELEM_KIND_BIT)));
+    kinds
+        .get(ip)
+        .is_some_and(|&k| k == ELEM_PUT + 1 || (ELEM_INTS + 1..=ELEM_ARRAY + 1).contains(&k) && gave_up())
+        && !is_generic(generic, ip as u32)
+        && super::opt_array_fns_enabled()
+        && crate::heap::array_layout().is_some()
 }
 
 /// The `for...of` steps to compile as reads of an Array by index: by
@@ -2962,6 +3028,8 @@ struct Admit<'a> {
     priv_lanes: Option<&'a FxHashMap<usize, super::super::PrivLane>>,
     /// Whether an inlined callee may make object and array literals.
     lits: bool,
+    /// `OptCallee::array_fns`, where it may push and pop.
+    array_fns: bool,
 }
 
 fn collect_cell_regs(p: &FuncProto) -> Vec<u16> {
@@ -3518,6 +3586,7 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
                 && p.string_constants
                     .get(name as usize)
                     .is_some_and(|k| k == "toLowerCase" || k == "toUpperCase"))
+            || (a.array_fns && p.string_constants.get(name as usize).is_some_and(|k| ArrayFn::by_name(k, argc).is_some()))
             || a.callee_sites
                 .is_some_and(|s| matches!(s.get(&ip), Some(Site::Method { .. } | Site::ClassMethod { .. }))) =>
         {
@@ -3817,6 +3886,7 @@ fn inlinable_ops(
     let admit = Admit {
         lits: true,
         p: c,
+        array_fns: callee.array_fns,
         plan: &callee.prop_shape,
         top: None,
         strs: &callee.const_strs,
@@ -3878,7 +3948,8 @@ fn inlinable_ops(
             ok = false;
             break;
         };
-        if matches!(*i, Instr::UpvalSet { .. } | Instr::SetProp { .. }) {
+        let array_fn = ArrayFn::in_callee(callee, ip, i).is_some();
+        if array_fn || matches!(*i, Instr::UpvalSet { .. } | Instr::SetProp { .. }) {
             // Commit-tail soundness: only directly-inlined (`depth == 0`)
             // callees with at most one write whose post-write suffix is
             // strictly pure and non-deopting (so a later guard can never roll
@@ -3938,6 +4009,7 @@ fn inlinable_ops(
                     .is_some_and(|k| k == "toLowerCase" || k == "toUpperCase")
         );
         if !is_inline_str_case
+            && !array_fn
             && matches!(*i, Instr::Call { .. } | Instr::CallWithThis { .. } | Instr::CallMethod { .. })
         {
             let nested_ops = callee
@@ -4135,6 +4207,7 @@ fn ctor_body_ops(
     let admit = Admit {
         lits: false,
         p: c,
+        array_fns: false,
         plan: &callee.prop_shape,
         top: None,
         strs: &callee.const_strs,
@@ -4347,6 +4420,7 @@ fn setter_ops(
     let admit = Admit {
         lits: false,
         p: c,
+        array_fns: false,
         plan: &callee.prop_shape,
         top: None,
         strs: &callee.const_strs,
@@ -4773,6 +4847,7 @@ fn counter_path(
     let admit = Admit {
         lits: false,
         p: c,
+        array_fns: false,
         plan: &callee.prop_shape,
         top: Some(&callee.sites),
         strs: &callee.const_strs,
@@ -4962,6 +5037,7 @@ fn partial_inline_cold(
     let admit = Admit {
         lits: false,
         p: c,
+        array_fns: false,
         plan: &callee.prop_shape,
         top: None,
         strs: &callee.const_strs,
@@ -5248,6 +5324,7 @@ fn callee_reads_this(callee: &super::OptCallee, math: Option<&MathIntrinsicGuard
     let admit = Admit {
         lits: false,
         p: c,
+        array_fns: callee.array_fns,
         plan: &callee.prop_shape,
         top: None,
         strs: &callee.const_strs,
@@ -5875,6 +5952,11 @@ struct Fn<'a> {
     class_read: Option<&'a super::ClassReadPlan>,
     /// `dv_sites` of the top-level function (none in a callee).
     dv_sites: Option<&'a FxHashMap<usize, u8>>,
+    /// `array_fn_sites` of the top-level function (none in a callee).
+    array_fn_sites: Option<&'a FxHashSet<u32>>,
+    /// The callee that is built, whose own `push` and `pop` sites count
+    /// (`ArrayFn::in_callee`).
+    array_fn_callee: Option<&'a super::OptCallee<'a>>,
     opt_non_d3: Option<&'a rustc_hash::FxHashSet<u32>>,
     /// Immutable evaluated ES module `const` global values (`gidx -> Value bits`).
     const_globals: &'a FxHashMap<u32, u64>,
@@ -6009,6 +6091,93 @@ fn dv_sites(p: &FuncProto, inputs: &Inputs, inlined: &FxHashMap<usize, InlinePla
     m
 }
 
+/// A function of `Array.prototype` that Tier O does in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArrayFn {
+    /// With one to three arguments (`Op::ArrPush`).
+    Push,
+    /// `Op::ArrPop`.
+    Pop,
+}
+
+impl ArrayFn {
+    /// The one that `name`, called with `argc` arguments, is taken for.
+    fn by_name(name: &str, argc: u16) -> Option<Self> {
+        match (name, argc) {
+            ("push", 1..=3) => Some(ArrayFn::Push),
+            ("pop", 0) => Some(ArrayFn::Pop),
+            _ => None,
+        }
+    }
+
+    /// Its bits, and the address of the property that holds them.
+    pub(crate) fn facts(self, heap: &super::super::HeapHelpers) -> (u64, u64) {
+        let (name, bits) = match self {
+            ArrayFn::Push => ("push", heap.push_intrinsic_bits),
+            ArrayFn::Pop => ("pop", heap.pop_intrinsic_bits),
+        };
+        let slot = super::super::emit_misc::arr_proto_fast_index(name).map_or(0, |k| heap.arr_proto_slot_ptrs[k]);
+        (bits, slot)
+    }
+
+    /// Whether `Op::GuardArrayFn` and its op can be emitted for it.
+    fn ready(self, heap: &super::super::HeapHelpers) -> bool {
+        let (bits, slot) = self.facts(heap);
+        super::opt_array_fns_enabled()
+            && bits != 0
+            && slot != 0
+            && heap.arr_proto_ver != u32::MAX
+            && crate::heap::array_layout().is_some()
+    }
+
+    /// The one the call `i` of a callee to be inlined is taken for, where
+    /// nothing else is known of it.
+    fn in_callee(callee: &super::OptCallee, ip: usize, i: &Instr) -> Option<Self> {
+        let Instr::CallMethod { name, argc, .. } = *i else { return None };
+        if !callee.array_fns || callee.sites.contains_key(&ip) {
+            return None;
+        }
+        Self::by_name(callee.proto.string_constants.get(name as usize)?, argc)
+    }
+}
+
+/// The sites of `p` at which `push` or `pop` is taken for the Arrays', by the
+/// name alone, as `dv_sites` does: a call, or the read and the call of the
+/// split form.
+fn array_fn_sites(p: &FuncProto, inputs: &Inputs, inlined: &FxHashMap<usize, InlinePlan>) -> FxHashSet<u32> {
+    let mut m = FxHashSet::default();
+    for (ip, ins) in p.code.iter().enumerate() {
+        let (name, argc) = match *ins {
+            Instr::GetProp { name, .. } => (name, 1),
+            Instr::CallMethod { name, argc, .. } | Instr::CallWithThis { name, argc, .. } => (name, argc),
+            _ => continue,
+        };
+        if p.string_constants
+            .get(name as usize)
+            .and_then(|k| ArrayFn::by_name(k, argc))
+            .is_some_and(|k| k.ready(inputs.heap))
+            && !is_generic(inputs.generic, ip as u32)
+            && !inlined.contains_key(&ip)
+            && !inputs.class_read.contains_key(&ip)
+            && !inputs.poly_methods.contains_key(&ip)
+            && !inputs.poly.contains_key(&ip)
+            && !inputs.prop_shape.contains_key(&ip)
+            && !inputs.const_props.contains_key(&ip)
+            && inputs.cross_plan.get(&ip).is_none_or(|site| {
+                site.cross3.is_empty() && site.cross3m.is_none() && !site.class_method && site.proto_read.is_none()
+            })
+        {
+            m.insert(ip as u32);
+        }
+    }
+    m
+}
+
+/// Whether every `ArrayFn` may be done in place.
+pub(crate) fn array_fns_ready(heap: &super::super::HeapHelpers) -> bool {
+    ArrayFn::Push.ready(heap) && ArrayFn::Pop.ready(heap)
+}
+
 /// Whether Tier O builds a body of `p`'s kind and size at all.
 fn body_ok(p: &FuncProto) -> bool {
     let (n, nregs) = (p.code.len(), p.reg_count as usize);
@@ -6062,6 +6231,7 @@ pub(crate) fn admits(p: &FuncProto, const_strs: &FxHashMap<u32, u64>, math: Opti
     let admit = Admit {
         lits: false,
         p,
+        array_fns: false,
         plan: &plan,
         top: Some(&sites),
         strs: const_strs,
@@ -6184,6 +6354,7 @@ fn build_with(
     let admit = Admit {
         lits: false,
         p,
+        array_fns: false,
         plan: inputs.prop_shape,
         top: Some(inputs.sites),
         strs: inputs.const_strs,
@@ -7239,6 +7410,7 @@ fn build_with(
     // ── representations ── each live register's at each block entry. An
     // inlined call's is its callee's result's, given its arguments'.
     let dv_sites = dv_sites(p, inputs, &inline_at);
+    let array_fn_sites = array_fn_sites(p, inputs, &inline_at);
     let call_rep = |ip: usize, reps: &[Rep]| -> Rep {
         let Some(InlinePlan::Single(callee, site)) = inline_at.get(&ip) else {
             return Rep::Tagged;
@@ -7720,6 +7892,8 @@ fn build_with(
         cross_plan: Some(inputs.cross_plan),
         class_read: Some(inputs.class_read),
         dv_sites: Some(&dv_sites),
+        array_fn_sites: Some(&array_fn_sites),
+        array_fn_callee: None,
         opt_non_d3: Some(inputs.opt_non_d3),
         const_globals: inputs.const_globals,
         const_global_fids: inputs.const_global_fids,
@@ -8128,6 +8302,7 @@ fn build_with(
         const_global_fids: inputs.const_global_fids.clone(),
         const_identity_bits: inputs.const_identity_bits.clone(),
         iter_spans: FxHashMap::default(),
+        array_fn_sites,
         span_vals: rustc_hash::FxHashSet::default(),
         has_prop_plans: b.has_prop_plans,
         proto_poly_plans: b.proto_poly_plans,
@@ -9445,6 +9620,13 @@ fn translate(
                 Some(s),
             );
         }
+        Instr::SetIndex { obj, key, val } if f.is_top && appends_at(f.ta_kinds, f.generic, ip) => {
+            let o = b.tagged(defs[obj as usize]);
+            let key = b.index_key(defs[key as usize]);
+            let val = defs[val as usize];
+            let s = fs.id(b, defs);
+            b.push_out(Op::ArrPut { obj: o, key, val }, Rep::Void, Some(s));
+        }
         Instr::SetIndex { obj, key, val } => {
             let o = b.tagged(defs[obj as usize]);
             let k = b.index_key(defs[key as usize]);
@@ -10056,6 +10238,14 @@ fn translate(
                     Rep::Tagged,
                     Some(s),
                 )
+            } else if f.array_fn_sites.is_some_and(|m| m.contains(&(ip as u32))) && !b.stack_of_literals(f.p, defs[obj as usize]) {
+                // The split form of `list.push(x)`, as that of a DataView
+                // accessor below.
+                let o = b.tagged(defs[obj as usize]);
+                b.push_out(Op::GuardArr(o), Rep::Void, Some(s));
+                b.push_out(Op::GuardArrProto(o), Rep::Void, Some(s));
+                b.push_out(Op::GuardArrayFn(ArrayFn::Push), Rep::Void, Some(s));
+                b.konst(Op::ConstTagged(f.heap.push_intrinsic_bits), Rep::Tagged)
             } else if let Some(lane) = f.proto_data.and_then(|m| m.get(&ip)).filter(|_| f.is_top && !f.generic(ip)) {
                 let o = b.tagged(defs[obj as usize]);
                 let fb = make_top_prop_slow(false);
@@ -10314,7 +10504,16 @@ fn translate(
                 }
                 _ => nested_method,
             };
-            defs[dst as usize] = if let Some(InlinePlan::ClassArms { arms, is_getter: false }) = inline {
+            let array_fn = f.array_fn_callee.and_then(|c| ArrayFn::in_callee(c, ip, ins));
+            defs[dst as usize] = if let Some(kind) = array_fn {
+                let obj = b.tagged(defs[obj as usize]);
+                b.push_out(Op::GuardArrayFn(kind), Rep::Void, Some(s));
+                let op = match kind {
+                    ArrayFn::Push => Op::ArrPush { obj, vals: (0..argc).map(|k| defs[(arg_base + k) as usize]).collect() },
+                    ArrayFn::Pop => Op::ArrPop(obj),
+                };
+                b.push_out(op, Rep::Tagged, Some(s))
+            } else if let Some(InlinePlan::ClassArms { arms, is_getter: false }) = inline {
                 let o = b.tagged(defs[obj as usize]);
                 let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
                 let fb = make_top_method_slow();
@@ -13647,6 +13846,8 @@ impl Builder<'_> {
             cross_plan: None,
             class_read: None,
             dv_sites: None,
+            array_fn_sites: None,
+            array_fn_callee: Some(callee_info),
             opt_non_d3: None,
             const_globals,
             const_global_fids,
@@ -13832,6 +14033,8 @@ impl Builder<'_> {
             cross_plan: None,
             class_read: None,
             dv_sites: None,
+            array_fn_sites: None,
+            array_fn_callee: Some(callee_info),
             opt_non_d3: None,
             const_globals,
             const_global_fids,
@@ -14312,6 +14515,12 @@ impl Builder<'_> {
             }
             _ => false,
         }
+    }
+
+    /// Whether `v` may be a stack that `hoist::scalarize_stack_lits` keeps
+    /// flat, by the calls it knows one by.
+    fn stack_of_literals(&self, p: &FuncProto, v: V) -> bool {
+        matches!(self.insts[v as usize].op, Op::NewArrayLit { .. }) && p.string_constants.iter().any(|k| k == "pop")
     }
 
     /// `v`, an Array that iterates as built in: `GetIterator` answers it, and

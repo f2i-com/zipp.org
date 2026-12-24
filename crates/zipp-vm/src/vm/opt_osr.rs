@@ -309,7 +309,7 @@ impl Vm<'_> {
     /// the running loop `bounds`, or with none, at its entry, those of a
     /// parameter it never writes. A loop's array is one it does not write,
     /// or writes last before the access, or reads from a global. A plain
-    /// Array counts in a loop, unless the write is one that appends to it.
+    /// Array counts in a loop.
     pub(crate) fn note_ta_kinds(&mut self, func_id: u32, base: usize, bounds: Option<(usize, usize)>) {
         if !crate::codegen::opt_ta_lane_enabled() {
             return;
@@ -341,14 +341,14 @@ impl Vm<'_> {
                         seen.push((ip, *kind));
                     }
                     HeapObj::Array(items) if bounds.is_some() => {
-                        let appends = match *ins {
-                            Instr::SetIndex { key, .. } => self
-                                .loop_value(code, (head, end), base, ip, key, 0)
-                                // Past its end, or a hole of `new Array(n)`.
-                                .is_some_and(|k| !k.is_int() || items.get(k.as_int() as usize).is_none_or(|v| v.is_hole())),
-                            _ => false,
+                        let key = match *ins {
+                            Instr::SetIndex { key, .. } => self.loop_value(code, (head, end), base, ip, key, 0),
+                            _ => None,
                         };
-                        if !appends {
+                        let at = key.map(|k| if k.is_int() { k.as_int() as usize } else { usize::MAX });
+                        if at.is_some_and(|at| at == items.len() || items.get(at).is_some_and(|v| v.is_hole())) {
+                            seen.push((ip, crate::codegen::ELEM_PUT));
+                        } else if at.is_none_or(|at| at < items.len()) {
                             // A few elements, from its start to its end.
                             let kind = |v: &Value| match v {
                                 v if v.is_int() => crate::codegen::ELEM_INTS,

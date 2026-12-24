@@ -1867,6 +1867,18 @@ const ARR_POOL_CLASSES: usize = 6;
 #[cfg(not(feature = "safe-sandbox"))]
 const ARR_POOL_CAPS: [usize; ARR_POOL_CLASSES] = [4, 8, 16, 32, 64, 128];
 
+/// The room an Array's full buffer of `cap` elements makes way for, within
+/// the pools': the first one (`READY_ARRAY_CAP`) for one that holds a short
+/// list at once, which 8 would only copy on the way there.
+#[cfg(not(feature = "safe-sandbox"))]
+fn grown_cap(cap: usize) -> usize {
+    match cap {
+        0 => ARR_POOL_CAPS[0],
+        1..=7 => ARR_POOL_CAPS[2],
+        _ => (cap * 2).min(ARR_POOL_MAX_CAP),
+    }
+}
+
 #[cfg(not(feature = "safe-sandbox"))]
 #[inline(always)]
 fn arr_pool_take_class(cap: usize) -> usize {
@@ -17265,39 +17277,37 @@ impl Heap {
         v
     }
 
-    /// Push a single element onto dense array `idx`, taking a recycled buffer
-    /// from `arr_pool` when `items` needs to grow within `ARR_POOL_MAX_CAP`
-    /// and returning the old buffer to its bucket, avoiding `mi_theap_realloc`.
+    /// Room for `more` elements at the end of dense array `idx`: a small one
+    /// moves to a buffer from `arr_pool`, and its old one goes to its bucket,
+    /// avoiding `mi_theap_realloc`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub(crate) fn array_reserve(&mut self, idx: u32, more: usize) {
+        let HeapObj::Array(items) = &self.objs[idx as usize] else { return };
+        let (cap, need) = (items.capacity(), items.len().saturating_add(more));
+        if need <= cap {
+            return;
+        }
+        if need > ARR_POOL_MAX_CAP {
+            if let HeapObj::Array(items) = self.get_mut(idx) {
+                items.reserve(more);
+            }
+            return;
+        }
+        let mut fresh = self.take_arr_buf(need.max(grown_cap(cap)));
+        let HeapObj::Array(items) = self.get_mut(idx) else { return };
+        fresh.extend_from_slice(items);
+        let old = std::mem::replace(items, fresh);
+        if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&old.capacity()) && obj_pool_enabled() {
+            self.arr_pool[arr_pool_push_class(old.capacity())].push(old);
+        }
+    }
+
+    /// Push a single element onto dense array `idx` (`array_reserve`).
     #[inline]
     pub(crate) fn array_push_val(&mut self, idx: u32, v: Value) -> Option<usize> {
         #[cfg(not(feature = "safe-sandbox"))]
-        if let HeapObj::Array(items) = &self.objs[idx as usize] {
-            let len = items.len();
-            let cap = items.capacity();
-            if len == cap && cap < ARR_POOL_MAX_CAP {
-                let want = if cap == 0 {
-                    ARR_POOL_CAPS[0]
-                } else {
-                    (cap * 2).min(ARR_POOL_MAX_CAP)
-                };
-                let mut fresh = self.take_arr_buf(want);
-                if let HeapObj::Array(items) = self.get_mut(idx) {
-                    if !items.is_empty() {
-                        fresh.extend_from_slice(items);
-                    }
-                    fresh.push(v);
-                    let new_len = fresh.len();
-                    let old = std::mem::replace(items, fresh);
-                    let old_cap = old.capacity();
-                    if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&old_cap)
-                        && obj_pool_enabled()
-                    {
-                        self.arr_pool[arr_pool_push_class(old_cap)].push(old);
-                    }
-                    return Some(new_len);
-                }
-            }
-        }
+        self.array_reserve(idx, 1);
         #[cfg(feature = "safe-sandbox")]
         if matches!(&self.objs[idx as usize], HeapObj::Array(items) if items.capacity() == 0) {
             let mut fresh = self.take_arr_buf(4);
@@ -17461,41 +17471,11 @@ impl Heap {
         }
     }
 
-    /// Push a slice of elements onto dense array `idx`, recycling from `arr_pool`
-    /// when growth stays within `ARR_POOL_MAX_CAP`.
+    /// Push a slice of elements onto dense array `idx` (`array_reserve`).
     #[inline]
     pub(crate) fn array_push_slice(&mut self, idx: u32, vals: &[Value]) -> Option<usize> {
         #[cfg(not(feature = "safe-sandbox"))]
-        if !vals.is_empty() {
-            if let HeapObj::Array(items) = &self.objs[idx as usize] {
-                let len = items.len();
-                let cap = items.capacity();
-                let need = len.saturating_add(vals.len());
-                if need > cap && need <= ARR_POOL_MAX_CAP {
-                    let want = if cap == 0 {
-                        need.max(ARR_POOL_CAPS[0])
-                    } else {
-                        need.max((cap * 2).min(ARR_POOL_MAX_CAP))
-                    };
-                    let mut fresh = self.take_arr_buf(want);
-                    if let HeapObj::Array(items) = self.get_mut(idx) {
-                        if !items.is_empty() {
-                            fresh.extend_from_slice(items);
-                        }
-                        fresh.extend_from_slice(vals);
-                        let n = fresh.len();
-                        let old = std::mem::replace(items, fresh);
-                        let old_cap = old.capacity();
-                        if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&old_cap)
-                            && obj_pool_enabled()
-                        {
-                            self.arr_pool[arr_pool_push_class(old_cap)].push(old);
-                        }
-                        return Some(n);
-                    }
-                }
-            }
-        }
+        self.array_reserve(idx, vals.len());
         match self.get_mut(idx) {
             HeapObj::Array(items) => {
                 items.extend_from_slice(vals);
@@ -17537,12 +17517,7 @@ impl Heap {
         };
         #[cfg(not(feature = "safe-sandbox"))]
         if need > old_cap && need <= ARR_POOL_MAX_CAP {
-            let want = if old_cap == 0 {
-                need.max(ARR_POOL_CAPS[0])
-            } else {
-                need.max((old_cap * 2).min(ARR_POOL_MAX_CAP))
-            };
-            let mut fresh = self.take_arr_buf(want);
+            let mut fresh = self.take_arr_buf(need.max(grown_cap(old_cap)));
             if let (HeapObj::Array(d), HeapObj::Array(s)) = (&self.objs[di], &self.objs[si]) {
                 if !d.is_empty() {
                     fresh.extend_from_slice(d);
@@ -17628,12 +17603,7 @@ impl Heap {
         let need = d_len.saturating_add(s_len);
         #[cfg(not(feature = "safe-sandbox"))]
         if need > old_cap && need <= ARR_POOL_MAX_CAP {
-            let want = if old_cap == 0 {
-                need.max(ARR_POOL_CAPS[0])
-            } else {
-                need.max((old_cap * 2).min(ARR_POOL_MAX_CAP))
-            };
-            let mut fresh = self.take_arr_buf(want);
+            let mut fresh = self.take_arr_buf(need.max(grown_cap(old_cap)));
             if let (HeapObj::Array(d), HeapObj::Set(s)) = (&self.objs[di], &self.objs[si]) {
                 if !d.is_empty() {
                     fresh.extend_from_slice(d);

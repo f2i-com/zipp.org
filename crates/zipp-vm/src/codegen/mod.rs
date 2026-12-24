@@ -614,6 +614,8 @@ pub(crate) const TA_FB_MIXED: u8 = 0xFF;
 pub(crate) const ELEM_INTS: u8 = 0x1D;
 pub(crate) const ELEM_NUMS: u8 = 0x1E;
 pub(crate) const ELEM_ARRAY: u8 = 0x1F;
+/// At a store: one past the end of an Array, or in a hole of it.
+pub(crate) const ELEM_PUT: u8 = 0x20;
 
 /// At a loop's `IterPrime`: it went over something that is not an Array.
 pub(crate) const ELEM_ITER_OTHER: u8 = 0x1C;
@@ -2946,6 +2948,11 @@ pub struct DvFacts {
 }
 
 impl HeapHelperAddrs {
+    /// Whether Tier O pushes to Arrays and pops in place (`OptCallee::array_fns`).
+    pub(crate) fn array_fns_ready(&self) -> bool {
+        opt::array_fns_ready(&self.to_heap_helpers(0, 0))
+    }
+
     /// Bundle these helper addresses with the COMPILING function's id and the
     /// reserved inline-cache base into the codegen-internal `HeapHelpers`. Used
     /// by both the OSR region path and Tier C (whole-function mem path).
@@ -7206,7 +7213,7 @@ impl Jit {
     pub(crate) fn note_ta_kind(&mut self, func_id: u32, ip: usize, code_len: usize, kind: u8) {
         if self.arith_table(func_id, code_len) != 0 {
             if let Some(b) = self.arith_fb[func_id as usize].as_mut().and_then(|t| t.get_mut(code_len + ip)) {
-                let arrays = ELEM_INTS + 1..=ELEM_ARRAY + 1;
+                let arrays = ELEM_INTS + 1..=ELEM_PUT + 1;
                 if *b == 0 || (arrays.contains(b) && arrays.contains(&(kind + 1))) {
                     *b = (*b).max(kind + 1);
                 } else if *b != kind + 1 {
@@ -7229,7 +7236,7 @@ impl Jit {
             return Vec::new();
         }
         // Not an Array's: a write there may be one that appends.
-        let shared = |k: u8| k != 0 && !(ELEM_INTS + 1..=ELEM_ARRAY + 1).contains(&k);
+        let shared = |k: u8| k != 0 && !(ELEM_INTS + 1..=ELEM_PUT + 1).contains(&k);
         let mut regs: Vec<(u16, u8)> = Vec::new();
         let sites = || code.iter().enumerate().filter_map(|(ip, i)| match *i {
             Instr::GetIndex { obj, .. } | Instr::SetIndex { obj, .. } => Some((ip, obj)),
@@ -7415,12 +7422,9 @@ impl Jit {
         self.opt_gen.remove(&func_id);
         self.opt_inlined_callees.remove(&func_id);
         // A function takes Tier O once its Tier C body has run long enough
-        // to fill the caches and callee entries it plans from. Respect live
-        // register-homed INT/DOUBLE OSR loop regions (e.g. pinned TypedArray
-        // dot-product loops) until Tier O hoists TypedArray loops itself,
-        // while admitting `pins=0` MEM regions (`yield_heads` non-empty) directly.
-        let has_reg_region = self.has_dominant_reg_region(func_id, proto);
-        let opt_now = !has_reg_region && self.opt_compiles_now(func_id);
+        // to fill the caches and callee entries it plans from. (A stream
+        // reducer keeps its loop.)
+        let opt_now = !self.has_stream_region(func_id) && self.opt_compiles_now(func_id);
         if opt_now {
             let body_gen = self.opt_next_gen();
             // Inline cache sites for the slow property reads' probe, numbered
@@ -7530,6 +7534,20 @@ impl Jit {
         };
         #[cfg(jit_native)]
         if fnjit_mem_enabled() && mem_can_compile(proto, const_strs) {
+            // A function Tier O may take later counts its entries down.
+            let math = heap_helpers.math_imul_guard.as_ref();
+            let to_tier_o = !opt_now
+                && self.opt_may_compile(func_id)
+                && opt::tier_up_enabled()
+                && !self.opt_ready.contains(&func_id)
+                && opt::admits(proto, const_strs, math);
+            if !to_tier_o && self.opt_may_compile(func_id) && self.has_reg_region(func_id) {
+                // It stays with this body, planned as if it did not, at its
+                // next entry: with its loops left to their own code.
+                self.opt_blacklist.insert(func_id);
+                self.compile_defer(func_id);
+                return;
+            }
             // One inline-cache site per GetProp/SetProp in the whole function
             // (0 for the call/arith-only functions of v1). reserve_ic_sites never
             // grows the table after, so the pinned r14 stays valid for a run.
@@ -7541,14 +7559,7 @@ impl Jit {
             let ic_base_idx = self.reserve_ic_sites(n_sites);
             let acc_emit = self.register_ic_sites(ic_base_idx, func_id, u32::MAX, &proto.code, 0);
             let mut helpers = heap_helpers.to_heap_helpers(func_id, ic_base_idx);
-            // A function Tier O may take later counts its entries down.
-            if !opt_now
-                && !has_reg_region
-                && self.opt_may_compile(func_id)
-                && opt::tier_up_enabled()
-                && !self.opt_ready.contains(&func_id)
-                && opt::admits(proto, const_strs, heap_helpers.math_imul_guard.as_ref())
-            {
+            if to_tier_o {
                 let candidates = self.opt_counters.len();
                 let c = self.opt_counters.entry(func_id).or_insert_with(|| {
                     Box::new(
@@ -8061,28 +8072,12 @@ impl Jit {
             .any(|(&(f, _), r)| f == func_id && r.has_stream)
     }
 
-    /// `true` iff `func_id` owns a dominant register-homed OSR region (or stream
-    /// reducer) that Tier O should yield to, rather than a tiny ancillary loop
-    /// (<20% of a >=120-op orchestrator like `scoreBlocksNeural`).
+    /// Whether the register-homed loops of `func_id` are worth more than a
+    /// Tier C body that runs them its own way: not where Tier C is on the way
+    /// to Tier O, whose loops are as good, and which only a body reaches.
     #[inline]
-    pub fn has_dominant_reg_region(&self, func_id: u32, proto: &FuncProto) -> bool {
-        if self.has_stream_region(func_id) {
-            return true;
-        }
-        if !self.has_reg_region(func_id) {
-            return false;
-        }
-        let code_len = proto.code.len();
-        if code_len < 120 {
-            return true;
-        }
-        let reg_ops: usize = self
-            .regions
-            .iter()
-            .filter(|(&(f, _), r)| f == func_id && !r.is_mem)
-            .map(|(_, r)| (r.end.saturating_sub(r.start) as usize) + 1)
-            .sum();
-        reg_ops * 5 >= code_len
+    fn regions_first(&self, func_id: u32) -> bool {
+        tierc_yield_enabled() && !self.opt_may_compile(func_id)
     }
 
     /// W9: should the whole-function offer for `func_id` be declined because a
@@ -8150,7 +8145,7 @@ impl Jit {
     }
 
     pub fn should_yield_to_region(&mut self, func_id: u32) -> bool {
-        let y = tierc_yield_enabled() && self.has_reg_region(func_id);
+        let y = self.has_reg_region(func_id) && self.regions_first(func_id);
         if y && crate::jitlog_enabled() && self.yield_logged.insert(func_id) {
             eprintln!("[jit] Tier C fn{func_id} DECLINED (yield: live reg-homed region)");
         }
@@ -8227,7 +8222,7 @@ impl Jit {
     /// region compile is only reachable from the interpreter's back-edge), so
     /// at worst a stale outer native activation finishes on parked code once.
     fn yield_tier_c_to_region(&mut self, func_id: u32) {
-        if !tierc_yield_enabled() {
+        if !self.regions_first(func_id) {
             return;
         }
         let is_tier_c = self
