@@ -1209,18 +1209,42 @@ fn scale_pow10(m: u64, e: i32, k: i32) -> Option<(u128, bool)> {
     }
 }
 
+/// `scale_pow10` for operands of any size: by 10^k to 128 bits, None where
+/// what those leave out could matter.
+fn scale_pow10_wide(m: u64, e: i32, k: i32) -> Option<(u128, bool)> {
+    let power = zipp_numparse::power_of_five(k)?;
+    let up = m.leading_zeros();
+    let m = m << up;
+    // The product is a × 10^k × 2^t: 192 bits, the last word of them `last`.
+    let low = u128::from(m) * u128::from(power as u64);
+    let high = u128::from(m) * (power >> 64) + (low >> 64);
+    let last = low as u64;
+    let t = 127 - ((k * 217_706) >> 16) - e + up as i32;
+    if !(66..=191).contains(&t) {
+        return None;
+    }
+    // The power is within one of the true one, so the product within `m`.
+    let least = high - u128::from(last < m);
+    let most = high + u128::from(last.checked_add(m).is_none());
+    let halves = least >> (t - 65);
+    (halves == most >> (t - 65)).then_some((halves >> 1, halves & 1 != 0))
+}
+
 /// A positive finite `a` rounded to `sig` (1..=101) significant digits,
 /// halves away from zero as toExponential and toPrecision round: the digits
 /// and the decimal exponent of the first. Exact integer arithmetic answers
 /// whenever it fits; otherwise Rust's precision formatting, which is exact
 /// too but settles a tie to even, so a possible tie takes the guard-digit
 /// rounding instead.
-pub(crate) fn sig_digits_half_up(a: f64, sig: usize) -> (String, i32) {
+pub(crate) fn sig_digits_half_up(a: f64, sig: usize) -> (NumText, i32) {
     let (m, e) = odd_binary(a);
+    let mut out = NumText::new();
     if sig <= 38 {
-        let mut x = a.log10().floor() as i32;
+        // The exponent by the power of two below `a`: right, or one less.
+        let mut x = ((e + 63 - m.leading_zeros() as i32) * 315_653) >> 20;
         for _ in 0..3 {
-            let Some((floor, up)) = scale_pow10(m, e, sig as i32 - 1 - x) else {
+            let k = sig as i32 - 1 - x;
+            let Some((floor, up)) = scale_pow10(m, e, k).or_else(|| scale_pow10_wide(m, e, k)) else {
                 break;
             };
             // The estimate of the exponent can be one off either way.
@@ -1237,9 +1261,13 @@ pub(crate) fn sig_digits_half_up(a: f64, sig: usize) -> (String, i32) {
                 n = POW10_U128[sig - 1];
                 x += 1;
             }
-            return (n.to_string(), x);
+            out.push_uint(n, 0);
+            return (out, x);
         }
     }
+    let digits_of = |out: &mut NumText, mantissa: &str| {
+        mantissa.bytes().filter(|&c| c != b'.').for_each(|c| out.push(c));
+    };
     let text = format!("{:.*e}", sig - 1, a);
     let epos = text.find('e').unwrap();
     let x: i32 = text[epos + 1..].parse().unwrap_or(0);
@@ -1248,9 +1276,11 @@ pub(crate) fn sig_digits_half_up(a: f64, sig: usize) -> (String, i32) {
     // rounding: Rust's, or one less if the rounding carried.
     if e == x - sig as i32 || e == x - 1 - sig as i32 {
         let (mant, x) = round_exp_half_away(a, sig - 1);
-        return (mant.replace('.', ""), x);
+        digits_of(&mut out, &mant);
+        return (out, x);
     }
-    (text[..epos].replace('.', ""), x)
+    digits_of(&mut out, &text[..epos]);
+    (out, x)
 }
 
 /// Round a POSITIVE finite `a` to `d` fractional mantissa digits in exponential
@@ -1314,26 +1344,20 @@ pub(crate) fn round_exp_half_away(a: f64, d: usize) -> (String, i32) {
 /// in integer arithmetic when it fits, else with Rust's formatter when no tie
 /// is possible, else from guard digits. Huge magnitudes (≥1e21) defer to the
 /// default rendering (JS switches to exponential there too).
-pub(crate) fn to_fixed(n: f64, f: usize) -> String {
+pub(crate) fn to_fixed(n: f64, f: usize) -> NumText {
+    let mut out = NumText::new();
     if n.is_finite() && n.abs() < 1e21 && n != 0.0 {
         let neg = n < 0.0;
         let a = n.abs();
         let (m, e) = odd_binary(a);
-        let mut out = String::with_capacity(f + 24);
         if neg {
-            out.push('-');
+            out.push(b'-');
         }
-        if let Some((floor, up)) = scale_pow10(m, e, f as i32) {
-            let mut digits = (floor + up as u128).to_string();
+        if let Some((floor, up)) = scale_pow10(m, e, f as i32).or_else(|| scale_pow10_wide(m, e, f as i32)) {
             // At least one digit before the point.
-            if digits.len() <= f {
-                digits.insert_str(0, &"0".repeat(f + 1 - digits.len()));
-            }
-            let (int_part, frac) = digits.split_at(digits.len() - f);
-            out.push_str(int_part);
+            out.push_uint(floor + up as u128, f + 1);
             if f > 0 {
-                out.push('.');
-                out.push_str(frac);
+                out.point(out.len() - f);
             }
             return out;
         }
@@ -1343,8 +1367,10 @@ pub(crate) fn to_fixed(n: f64, f: usize) -> String {
             let _ = write!(out, "{a:.f$}");
             return out;
         }
+        out = NumText::new();
     }
-    to_fixed_guarded(n, f)
+    out.push_str(&to_fixed_guarded(n, f));
+    out
 }
 
 /// `to_fixed` from guard digits: exact for every value it is given.
@@ -1679,6 +1705,107 @@ pub(crate) fn shortest_digits(abs: f64) -> (Digits, i32) {
     match shortest_tie_neighbour(abs, &digits, e) {
         Some(even) => (even, e),
         None => (digits, e),
+    }
+}
+
+/// The longest text a method of Number makes, on the stack: a sign, the
+/// twenty-one digits before the point and the hundred after it. Only ASCII is
+/// written. A write past the end is dropped, never a panic; no caller comes
+/// near it.
+pub(crate) struct NumText {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl NumText {
+    pub(crate) fn new() -> NumText {
+        NumText { buf: [0; 128], len: 0 }
+    }
+
+    pub(crate) fn push(&mut self, c: u8) {
+        if self.len < self.buf.len() && c.is_ascii() {
+            self.buf[self.len] = c;
+            self.len += 1;
+        }
+    }
+
+    pub(crate) fn push_str(&mut self, s: &str) {
+        if let Some(to) = self.buf.get_mut(self.len..self.len + s.len()) {
+            if s.is_ascii() {
+                to.copy_from_slice(s.as_bytes());
+                self.len += s.len();
+            }
+        }
+    }
+
+    pub(crate) fn zeros(&mut self, n: usize) {
+        if let Some(to) = self.buf.get_mut(self.len..self.len + n) {
+            to.fill(b'0');
+            self.len += n;
+        }
+    }
+
+    /// `v` in decimal, with zeros before it up to `width` digits.
+    fn push_uint(&mut self, v: u128, width: usize) {
+        const CHUNK: u128 = 10_000_000_000_000_000_000;
+        let mut digits = [b'0'; 40];
+        let (mut at, mut rest) = (digits.len(), v);
+        while rest != 0 {
+            let (above, mut part) = if rest < CHUNK { (0, rest as u64) } else { (rest / CHUNK, (rest % CHUNK) as u64) };
+            let end = at;
+            while part >= 100 {
+                at -= 2;
+                let two = (part % 100) as u8;
+                part /= 100;
+                digits[at] += two / 10;
+                digits[at + 1] += two % 10;
+            }
+            while part != 0 {
+                at -= 1;
+                digits[at] += (part % 10) as u8;
+                part /= 10;
+            }
+            rest = above;
+            if rest != 0 {
+                at = end - 19;
+            }
+        }
+        let n = digits.len() - at;
+        self.zeros(width.saturating_sub(n));
+        if let Some(to) = self.buf.get_mut(self.len..self.len + n) {
+            to.copy_from_slice(&digits[at..]);
+            self.len += n;
+        }
+    }
+
+    /// Puts a point before the byte at `at`.
+    pub(crate) fn point(&mut self, at: usize) {
+        if at <= self.len && self.len < self.buf.len() {
+            self.buf.copy_within(at..self.len, at + 1);
+            self.buf[at] = b'.';
+            self.len += 1;
+        }
+    }
+
+    /// The exponent, as JavaScript writes one.
+    pub(crate) fn exponent(&mut self, e: i32) {
+        self.push(b'e');
+        self.push(if e < 0 { b'-' } else { b'+' });
+        self.push_uint(u128::from(e.unsigned_abs()), 1);
+    }
+}
+
+impl std::fmt::Write for NumText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for NumText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        ascii_text(&self.buf[..self.len])
     }
 }
 
@@ -2412,6 +2539,7 @@ mod exact_rounding_tests {
         v.extend([
             1.005, 1.45, 0.5, 1.5, 2.5, 9.5, 0.125, 0.375, 1.25, 8.345, 1.255, 123.456, 0.000001, 0.1, 0.3,
             9.995, 99.5, 999.5, 5e-324, 2.2250738585072014e-308, f64::MAX, 1e21 - 65536.0, 999999999999999900000.0,
+            1e300, 1e-300, 3e-310, 1.7e-150, 2.5e22, 4.5e30, 5e40, 1.5e25, 6.02214076e23, 1.6e-35,
             1e20, 4.35, 1e-7, 2f64.powi(-60), 2f64.powi(70), 2f64.powi(100) * 5f64.powi(22), 1e23, 9007199254740993.0,
         ]);
         let mut ten = 1e-30;
@@ -2429,12 +2557,13 @@ mod exact_rounding_tests {
         for a in values() {
             for sig in 1..=101 {
                 let (mant, x) = round_exp_half_away(a, sig - 1);
-                assert_eq!(sig_digits_half_up(a, sig), (mant.replace('.', ""), x), "{a:e} to {sig} digits");
+                let (digits, exp) = sig_digits_half_up(a, sig);
+                assert_eq!((&*digits, exp), (&*mant.replace('.', ""), x), "{a:e} to {sig} digits");
             }
             if a < 1e21 {
                 for f in 0..=100 {
-                    assert_eq!(to_fixed(a, f), to_fixed_guarded(a, f), "{a:e} fixed {f}");
-                    assert_eq!(to_fixed(-a, f), to_fixed_guarded(-a, f), "-{a:e} fixed {f}");
+                    assert_eq!(&*to_fixed(a, f), to_fixed_guarded(a, f), "{a:e} fixed {f}");
+                    assert_eq!(&*to_fixed(-a, f), to_fixed_guarded(-a, f), "-{a:e} fixed {f}");
                 }
             }
         }

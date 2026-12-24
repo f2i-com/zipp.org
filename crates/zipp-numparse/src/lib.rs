@@ -346,6 +346,13 @@ fn product_approx(q: i64, w: u64) -> (u64, u64) {
     (first_lo, first_hi)
 }
 
+/// 5^q by its first 128 bits (`5^q / 2^(floor(log2(5^q)) - 127)`), less than
+/// one off either way; None past what a double needs.
+pub fn power_of_five(q: i32) -> Option<u128> {
+    let (high, low) = *powers_of_five().get(usize::try_from(i64::from(q) - MIN_Q).ok()?)?;
+    Some(u128::from(high) << 64 | u128::from(low))
+}
+
 /// Core's `POWER_OF_FIVE_128`: for each `q` in `[-342, 308]`, a 128-bit
 /// approximation of `5^q` with its top bit set, as `(high, low)` words.
 fn powers_of_five() -> &'static [(u64, u64); TABLE_LEN] {

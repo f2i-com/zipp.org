@@ -74,3 +74,12 @@ fn number_formatting_matches_node_at_every_digit_count() {
     let lines: Vec<String> = out.output.join("\n").lines().map(str::to_owned).collect();
     assert_eq!(lines, node_output(SOURCE));
 }
+
+/// Known answers, the widths against exact integer arithmetic, and the
+/// digit counts that are refused.
+#[test]
+fn number_formatting_gives_the_known_answers() {
+    let out = zipp_vm::run(include_str!("number_format.js")).expect("source compiles");
+    assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
+    assert_eq!(out.output.join("\n"), "ok");
+}

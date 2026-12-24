@@ -203,7 +203,7 @@ impl<'p> Vm<'p> {
                         "RangeError: toFixed() digits argument must be between 0 and 100",
                     ));
                 }
-                Ok(Some(self.alloc_str(to_fixed(n, d as usize))))
+                Ok(Some(self.alloc_num_text(&to_fixed(n, d as usize))))
             }
             "toString" => {
                 // An absent/undefined radix defaults to 10; otherwise it is
@@ -251,7 +251,7 @@ impl<'p> Vm<'p> {
                                                // A NaN/Infinity receiver returns "NaN"/"Infinity" BEFORE the
                                                // RangeError on the digits argument (spec steps 4 & 7).
                     if !n.is_finite() {
-                        return Ok(Some(self.alloc_str(fmt_exponential(n, None))));
+                        return Ok(Some(self.alloc_num_text(&fmt_exponential(n, None))));
                     }
                     if d < 0.0 || d > 100.0 {
                         return Err(Thrown::from_static(
@@ -260,7 +260,7 @@ impl<'p> Vm<'p> {
                     }
                     Some(d as usize)
                 };
-                Ok(Some(self.alloc_str(fmt_exponential(n, digits))))
+                Ok(Some(self.alloc_num_text(&fmt_exponential(n, digits))))
             }
             "toPrecision" => {
                 let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
@@ -278,10 +278,14 @@ impl<'p> Vm<'p> {
                         "RangeError: toPrecision() argument must be between 1 and 100",
                     ));
                 }
-                Ok(Some(self.alloc_str(fmt_precision(n, p as usize))))
+                Ok(Some(self.alloc_num_text(&fmt_precision(n, p as usize))))
             }
             _ => Ok(None),
         }
+    }
+
+    fn alloc_num_text(&mut self, text: &NumText) -> Value {
+        Value::heap(self.heap.alloc_str_copy(text))
     }
 
     /// `Boolean.prototype.toString`/`valueOf` on a boolean value.
@@ -1055,69 +1059,66 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
 /// differs from Rust's `format!("{:.e}")` in two ways: the sign is "" whenever
 /// x = 0 (so -0 has no '-'), and the mantissa rounds half-AWAY-from-zero (Rust
 /// uses banker's round-half-to-even).
-fn fmt_exponential(n: f64, digits: Option<usize>) -> String {
-    if n.is_nan() {
-        return "NaN".to_string();
-    }
-    if n.is_infinite() {
-        return if n < 0.0 { "-Infinity" } else { "Infinity" }.to_string();
+fn fmt_exponential(n: f64, digits: Option<usize>) -> NumText {
+    let mut out = NumText::new();
+    if !n.is_finite() {
+        out.push_str(if n.is_nan() { "NaN" } else if n < 0.0 { "-Infinity" } else { "Infinity" });
+        return out;
     }
     // x = 0 (incl. -0): no sign.
     if n == 0.0 {
-        return match digits {
-            Some(d) if d > 0 => format!("0.{}e+0", "0".repeat(d)),
-            _ => "0e+0".to_string(),
-        };
+        out.zeros(1 + digits.unwrap_or(0));
+        if digits.is_some_and(|d| d > 0) {
+            out.point(1);
+        }
+        out.exponent(0);
+        return out;
     }
-    let sign = if n < 0.0 { "-" } else { "" };
+    if n < 0.0 {
+        out.push(b'-');
+    }
+    let first = out.len();
     let a = n.abs();
-    let (mant, exp) = match digits {
+    let exp = match digits {
         // Minimal mantissa: the shortest round-trip digits, an exact tie
         // settled to the even candidate as in Number::toString.
         None => {
             let (digits, exp) = crate::vm::helpers_num2::shortest_digits(a);
-            let mant = if digits.len() > 1 {
-                format!("{}.{}", &digits[..1], &digits[1..])
-            } else {
-                digits.to_string()
-            };
-            (mant, exp)
+            out.push_str(&digits);
+            exp
         }
         Some(d) => {
             let (digits, exp) = crate::vm::helpers_num2::sig_digits_half_up(a, d + 1);
-            let mant = if d > 0 {
-                format!("{}.{}", &digits[..1], &digits[1..])
-            } else {
-                digits
-            };
-            (mant, exp)
+            out.push_str(&digits);
+            exp
         }
     };
-    format!(
-        "{sign}{mant}e{}{}",
-        if exp >= 0 { "+" } else { "-" },
-        exp.abs()
-    )
+    if out.len() > first + 1 {
+        out.point(first + 1);
+    }
+    out.exponent(exp);
+    out
 }
 
 /// `Number.prototype.toPrecision` formatting (significant digits → fixed or
 /// exponential depending on the magnitude).
-fn fmt_precision(n: f64, p: usize) -> String {
-    if n.is_nan() {
-        return "NaN".to_string();
-    }
-    if n.is_infinite() {
-        return if n < 0.0 { "-Infinity" } else { "Infinity" }.to_string();
+fn fmt_precision(n: f64, p: usize) -> NumText {
+    let mut out = NumText::new();
+    if !n.is_finite() {
+        out.push_str(if n.is_nan() { "NaN" } else if n < 0.0 { "-Infinity" } else { "Infinity" });
+        return out;
     }
     if n == 0.0 {
-        return if p == 1 {
-            "0".to_string()
-        } else {
-            format!("0.{}", "0".repeat(p - 1))
-        };
+        out.zeros(p);
+        if p > 1 {
+            out.point(1);
+        }
+        return out;
     }
-    let neg = n < 0.0;
-    let a = n.abs();
+    if n < 0.0 {
+        out.push(b'-');
+    }
+    let first = out.len();
     // Round to p significant figures ONCE, then lay the same digits out in
     // either form. Step 10 picks the LARGER candidate on an exact tie
     // ((2.5).toPrecision(1) is "3", (1.25).toPrecision(2) is "1.3"); Rust's
@@ -1125,25 +1126,22 @@ fn fmt_precision(n: f64, p: usize) -> String {
     // come from `sig_digits_half_up` (which also carries 9.99 → 1.00e+1).
     // Reparsing the digits into an f64 and reformatting would re-introduce a
     // rounding error (1.2345e27 → 1.2344999…e27).
-    let (digits, exp) = crate::vm::helpers_num2::sig_digits_half_up(a, p);
-    let body = if exp < -6 || exp >= p as i32 {
-        let sign = if exp < 0 { "-" } else { "+" };
+    let (digits, exp) = crate::vm::helpers_num2::sig_digits_half_up(n.abs(), p);
+    if exp < -6 || exp >= p as i32 {
+        out.push_str(&digits);
         if p > 1 {
-            format!("{}.{}e{sign}{}", &digits[..1], &digits[1..], exp.abs())
-        } else {
-            format!("{digits}e{sign}{}", exp.abs())
+            out.point(first + 1);
         }
+        out.exponent(exp);
     } else if exp < 0 {
-        format!("0.{}{digits}", "0".repeat((-exp - 1) as usize))
-    } else if exp as usize + 1 == p {
-        digits
+        out.push_str("0.");
+        out.zeros((-exp - 1) as usize);
+        out.push_str(&digits);
     } else {
-        let int_len = exp as usize + 1;
-        format!("{}.{}", &digits[..int_len], &digits[int_len..])
-    };
-    if neg {
-        format!("-{body}")
-    } else {
-        body
+        out.push_str(&digits);
+        if exp as usize + 1 != p {
+            out.point(first + exp as usize + 1);
+        }
     }
+    out
 }
