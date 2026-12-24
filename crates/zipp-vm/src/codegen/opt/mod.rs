@@ -33,7 +33,7 @@ pub(crate) mod worker;
 
 use rustc_hash::FxHashMap;
 
-pub(crate) use build::{numeric_operands, plain_loop_op, OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
+pub(crate) use build::{numeric_operands, plain_loop_op, site_ip, OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
 pub(super) use osr::OsrLoop;
 pub(crate) use osr::{opt_osr_enabled, OsrState};
 
@@ -1416,11 +1416,18 @@ pub(crate) struct OptFeedback {
     pub(crate) generic: rustc_hash::FxHashSet<u32>,
     /// Bodies evicted so far.
     rounds: u32,
+    /// Those of them that only met other kinds of arrays, which `rounds`
+    /// leaves out.
+    kind_rounds: u32,
 }
 
 /// Bodies a function may have evicted (each recompiled with what the last
 /// one learned) before it takes Tier C for good.
 const MAX_ROUNDS: u32 = 4;
+
+/// Bodies a function, or a loop, may have evicted for the arrays they met
+/// before its element accesses take every kind.
+const MAX_KIND_ROUNDS: u32 = 3;
 
 /// Slow property reads at one site before its function asks for a replan
 /// (`Jit::opt_slow_read_due`), and the replans a function may have.
@@ -1920,8 +1927,16 @@ impl super::Jit {
         let deopt_count = fb.deopts;
         fb.deopts = 0;
         let sites = std::mem::take(&mut fb.sites);
-        // A guess at the parameters, made once: not a body that learned.
-        fb.rounds += u32::from(!sites.iter().all(|&s| s == build::ENTRY_INT_SITE));
+        // A guess at the parameters, made once: not a body that learned. Nor
+        // is one whose arrays changed, which most of its ops do not notice.
+        if sites.iter().all(|&s| build::elem_kind_site(s)) {
+            fb.kind_rounds += 1;
+            if fb.kind_rounds >= MAX_KIND_ROUNDS {
+                fb.generic.insert(build::ALL_ELEM_KINDS);
+            }
+        } else {
+            fb.rounds += u32::from(!sites.iter().all(|&s| s == build::ENTRY_INT_SITE));
+        }
         fb.generic.extend(sites.iter().copied());
         // A second body that deopted as often learned too slowly site by
         // site (a comparator's every compare met strings): every site.

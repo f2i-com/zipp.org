@@ -2117,11 +2117,7 @@ pub(crate) unsafe extern "efiapi" fn jit_opt_deopt(
     }
     if crate::jitlog_enabled() && vm.jit.opt_first_deopt(func_id, ip) {
         let code = &vm.func(func_id as usize).code;
-        let raw_ip = if ip == u32::MAX {
-            ip
-        } else {
-            ip & !((1u32 << 30) | (1u32 << 29) | (1u32 << 28))
-        };
+        let raw_ip = crate::codegen::site_ip(ip);
         let tag = if ip != u32::MAX && (ip & (1u32 << 30)) != 0 {
             " (GuardFid)"
         } else if ip != u32::MAX && (ip & (1u32 << 29)) != 0 {

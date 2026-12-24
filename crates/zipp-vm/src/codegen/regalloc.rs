@@ -522,6 +522,50 @@ env_off_switch! {
     fn tree_kernel_4x_enabled() = "ZIPP_NO_TREE_KERNEL_4X"
 }
 
+/// Whether the code `head..=end` has a loop of a shape one of the vector
+/// prefixes below serves (`emit_ta_mac_loop_prefix`, `emit_ta_saxpy_loop_prefix`,
+/// `emit_ta_gemv_loop_prefix`, whose inner loop is the first's, and
+/// `emit_gbdt_tree_loop_prefix`), over the arrays each access met (`kinds`,
+/// `Jit::ta_site_kinds`): a region runs it many elements at a time. Their
+/// matchers, which want the region's plan, have the last word.
+pub(crate) fn vector_loop_shape(code: &[Instr], head: usize, end: usize, kinds: &[u8]) -> bool {
+    let end = end.min(code.len().saturating_sub(1));
+    let float = |ip: usize| matches!(kinds.get(ip), Some(8 | 9));
+    let sums = |ip: usize| {
+        let Instr::JumpIfNotLt { a: n, target, .. } = code[ip] else {
+            return false;
+        };
+        let Some(last) = (target as usize).checked_sub(1).filter(|&l| l > ip + 5 && l <= end.min(ip + 12)) else {
+            return false;
+        };
+        let steps = matches!(code[last - 1], Instr::AddInt { dst, a, imm: 1, .. } if dst == n && a == n);
+        if !steps || !matches!(code[last], Instr::Jump { target } if target as usize == ip) {
+            return false;
+        }
+        let (mut reads, mut writes, mut products) = (0, 0, 0);
+        for at in ip + 1..last - 1 {
+            match code[at] {
+                Instr::GetIndex { .. } if float(at) => reads += 1,
+                Instr::SetIndex { .. } if float(at) => writes += 1,
+                Instr::Mul { .. } => products += 1,
+                Instr::Add { .. } | Instr::ToPropKey { .. } | Instr::GetProp { .. } => {}
+                _ => return false,
+            }
+        }
+        reads == 2 && products == 1 && writes <= 1
+    };
+    let trees = |ip: usize| {
+        ip + 29 <= end
+            && matches!(code[ip], Instr::JumpIfNotLt { target, .. } if target as usize == ip + 30)
+            && matches!(code[ip + 1], Instr::Mul { .. })
+            && matches!(code[ip + 3], Instr::JumpIfNotLt { target, .. } if target as usize == ip + 23)
+            && [5, 10, 12].iter().all(|&k| matches!(code[ip + k], Instr::GetIndex { .. }))
+            && matches!(code[ip + 22], Instr::Jump { target } if target as usize == ip + 3)
+            && matches!(code[ip + 29], Instr::Jump { target } if target as usize == ip)
+    };
+    ta_mac_loop_enabled() && (head..=end).any(|ip| sums(ip) || trees(ip))
+}
+
 struct TaMacLoop {
     col: u16,
     cols: u16,

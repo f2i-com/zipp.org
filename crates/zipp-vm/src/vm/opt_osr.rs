@@ -126,6 +126,10 @@ impl Vm<'_> {
                     if (head as usize..=end).any(|ip| element(&p.code[ip]) && kinds.get(ip).is_none_or(|&k| k == 0)) {
                         return None;
                     }
+                    // A region has these loops in vectors.
+                    if crate::codegen::vector_loop_shape(&p.code, head as usize, end, &kinds) {
+                        return None;
+                    }
                     // A property of an Array's elements: a region finds their
                     // shapes first.
                     let any = crate::codegen::ELEM_ARRAY + 1;

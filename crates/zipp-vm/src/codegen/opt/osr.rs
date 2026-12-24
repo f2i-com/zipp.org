@@ -11,7 +11,7 @@
 //! inner one when it runs long without the outer coming round.
 
 use super::super::JitFn;
-use super::{build, emit, worker, Env, Job, Made, MAX_ROUNDS};
+use super::{build, emit, worker, Env, Job, Made, MAX_KIND_ROUNDS, MAX_ROUNDS};
 use rustc_hash::FxHashSet;
 
 env_off_switch! {
@@ -64,6 +64,7 @@ pub(crate) struct OsrLoop {
     sites: FxHashSet<u32>,
     generic: FxHashSet<u32>,
     rounds: u32,
+    kind_rounds: u32,
     short_runs: u32,
     /// The runs of its body, and the cycles they took.
     runs: u32,
@@ -318,8 +319,15 @@ impl super::super::Jit {
         if l.deopts < limit {
             return;
         }
-        l.rounds += 1;
         let sites = std::mem::take(&mut l.sites);
+        if sites.iter().all(|&s| build::elem_kind_site(s)) {
+            l.kind_rounds += 1;
+            if l.kind_rounds >= MAX_KIND_ROUNDS {
+                l.generic.insert(build::ALL_ELEM_KINDS);
+            }
+        } else {
+            l.rounds += 1;
+        }
         if crate::jitlog_enabled() {
             let mut s: Vec<u32> = sites.iter().copied().collect();
             s.sort_unstable();

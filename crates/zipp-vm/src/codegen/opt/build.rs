@@ -2513,10 +2513,29 @@ pub(crate) const SPEC_I32_BIT: u32 = 1 << 29;
 /// has `SPEC_I32_BIT`), an object of the one shape (`hoist::guard_loop_reads`).
 /// A deopt takes that back, and leaves the site the rest it knows.
 pub(crate) const SPEC_ANY_BIT: u32 = 1 << 28;
+/// Bit set in `FrameState::why` on an element access compiled for the one kind
+/// of array it had met (`ta_kind_at`): the next body reads any kind there.
+pub(crate) const ELEM_KIND_BIT: u32 = 1 << 27;
+/// In `Inputs::generic`: no element access is compiled for one kind.
+pub(crate) const ALL_ELEM_KINDS: u32 = u32::MAX - 3;
+
+/// The op the site `why` is of, whatever its bits say of the guard; one that
+/// stands for no op is itself.
+pub(crate) fn site_ip(why: u32) -> u32 {
+    if why >> 31 != 0 {
+        return why;
+    }
+    why & !(GUARD_FID_BIT | SPEC_I32_BIT | SPEC_ANY_BIT | ELEM_KIND_BIT)
+}
 
 /// Whether the site `why` only has one of those to give up.
 pub(crate) fn widens(why: u32) -> bool {
-    why == ENTRY_INT_SITE || why < GUARD_FID_BIT && why & (SPEC_I32_BIT | SPEC_ANY_BIT) != 0
+    why == ENTRY_INT_SITE || why < GUARD_FID_BIT && why & (SPEC_I32_BIT | SPEC_ANY_BIT | ELEM_KIND_BIT) != 0
+}
+
+/// Whether it is only an element access that met another kind of array.
+pub(crate) fn elem_kind_site(why: u32) -> bool {
+    why < GUARD_FID_BIT && why & ELEM_KIND_BIT != 0
 }
 
 /// Whether `generic` (`Inputs::generic`) makes the site `ip` generic.
@@ -2677,6 +2696,9 @@ impl Func {
 fn ta_kind_at(kinds: &[u8], generic: Option<&rustc_hash::FxHashSet<u32>>, ip: usize) -> Option<u8> {
     let k = kinds.get(ip)?.checked_sub(1)?;
     let widened = |bit: u32| generic.is_some_and(|g| g.contains(&(ip as u32 | bit)));
+    if widened(ELEM_KIND_BIT) || generic.is_some_and(|g| g.contains(&ALL_ELEM_KINDS)) {
+        return None;
+    }
     let k = if k == ELEM_INTS && widened(SPEC_I32_BIT) { ELEM_NUMS } else { k };
     let k = if k == ELEM_NUMS && widened(SPEC_ANY_BIT) { ELEM_ARRAY } else { k };
     (!is_generic(generic, ip as u32)).then_some(k)
@@ -8833,11 +8855,13 @@ fn translate(
             let kind = ta_kind_at(f.ta_kinds, f.generic, ip)?;
             let o = b.tagged(defs[obj as usize]);
             let key = b.index_key(defs[key as usize]);
-            let s = fs.id(b, defs);
+            let s = fs.id_elem_kind(b, defs, f.is_top);
             if (ELEM_INTS..=ELEM_ARRAY).contains(&kind) {
                 let base = b.push_out(Op::ArrBase(o), Rep::Raw, Some(s));
                 let len = b.push_out(Op::ArrLen { obj: o, base }, Rep::Raw, Some(s));
                 let s = match kind {
+                    // A callee's op is not known apart: its call is blamed.
+                    _ if !f.is_top => s,
                     ELEM_INTS => fs.id_why(b, defs, ip as u32 | SPEC_I32_BIT),
                     ELEM_NUMS => fs.id_why(b, defs, ip as u32 | SPEC_ANY_BIT),
                     _ => s,
@@ -8863,7 +8887,7 @@ fn translate(
             let val = defs[val as usize];
             if (ELEM_INTS..=ELEM_ARRAY).contains(&kind) {
                 let val = if b.rep(val) == Rep::F64 { val } else { b.tagged(val) };
-                let s = fs.id(b, defs);
+                let s = fs.id_elem_kind(b, defs, f.is_top);
                 let base = b.push_out(Op::ArrBase(o), Rep::Raw, Some(s));
                 let len = b.push_out(Op::ArrLen { obj: o, base }, Rep::Raw, Some(s));
                 b.push_out(Op::ArrSet { obj: o, base, len, key, val }, Rep::Void, Some(s));
@@ -8874,7 +8898,7 @@ fn translate(
                 0..=6 => b.i32(val, fs, defs),
                 _ => b.f64(val, fs, defs),
             };
-            let s = fs.id(b, defs);
+            let s = fs.id_elem_kind(b, defs, f.is_top);
             let base = b.push_out(Op::TaBase { obj: o, kind }, Rep::Raw, Some(s));
             let len = b.push_out(Op::TaLen { obj: o, base, kind }, Rep::Raw, Some(s));
             b.push_out(Op::TaSet { obj: o, base, len, key, val, kind }, Rep::Void, Some(s));
@@ -11500,6 +11524,12 @@ impl FsCtx<'_> {
         });
         self.id = Some(id);
         id
+    }
+
+    /// The state of an element access compiled for one kind of array: at the
+    /// top level it has only that to give up.
+    fn id_elem_kind(&mut self, b: &mut Builder, defs: &[V], is_top: bool) -> u32 {
+        if is_top { self.id_why(b, defs, self.ip | ELEM_KIND_BIT) } else { self.id(b, defs) }
     }
 
     fn id_why(&mut self, b: &mut Builder, defs: &[V], why: u32) -> u32 {

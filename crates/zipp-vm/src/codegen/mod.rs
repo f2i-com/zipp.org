@@ -7042,14 +7042,16 @@ impl Jit {
         }
     }
 
-    /// The element access at `(func_id, ip)` was of a typed array of `kind`,
-    /// unless its site has noted one already.
+    /// The element access at `(func_id, ip)` was of a typed array, or an
+    /// Array's elements, of `kind`.
     pub(crate) fn note_ta_kind(&mut self, func_id: u32, ip: usize, code_len: usize, kind: u8) {
         if self.arith_table(func_id, code_len) != 0 {
             if let Some(b) = self.arith_fb[func_id as usize].as_mut().and_then(|t| t.get_mut(code_len + ip)) {
                 let arrays = ELEM_INTS + 1..=ELEM_ARRAY + 1;
                 if *b == 0 || (arrays.contains(b) && arrays.contains(&(kind + 1))) {
                     *b = (*b).max(kind + 1);
+                } else if *b != kind + 1 {
+                    *b = TA_FB_MIXED;
                 }
             }
         }
@@ -8043,8 +8045,8 @@ impl Jit {
             && !self.has_reg_region(func_id)
             && self.compiled.contains_key(&func_id)
             && !self.opt_bodies.contains(&func_id)
-            && !self.opt_counters.contains_key(&func_id)
-            && !self.opt_ready.contains(&func_id)
+            // One that had come as far as Tier O is Tier O's again.
+            && (self.opt_ready.contains(&func_id) || !self.opt_counters.contains_key(&func_id))
             && self.opt_may_compile(func_id)
             && opt::tier_up_enabled()
         {
@@ -9618,7 +9620,7 @@ mod kernels;
 pub(crate) mod meter;
 mod opt;
 pub(crate) use opt::worker::{Guard as OptWorkerGuard, Worker as OptWorker};
-pub(crate) use opt::{opt_ta_lane_enabled, plain_loop_op};
+pub(crate) use opt::{opt_ta_lane_enabled, plain_loop_op, site_ip};
 pub(crate) use opt::{
     admits as opt_admits, numeric_operands, opt_bigint_enabled, opt_builtin_const_prop_enabled, opt_call_computed_stub_enabled,
     opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,
