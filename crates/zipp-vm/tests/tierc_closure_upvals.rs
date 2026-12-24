@@ -588,6 +588,7 @@ fn tierc_closure_rotating_mechanism_engages() {
         // there at its threshold, not when a helper thread has made it.
         .env("ZIPP_NO_OPT_THREAD", "1")
         .env("ZIPP_NO_MEM_THREAD", "1")
+        .env("ZIPP_NO_OPT", "1")
         .env_remove("ZIPP_NOJIT")
         .env_remove("ZIPP_NO_CROSSCALL")
         .env_remove("ZIPP_NO_SAME_PROTO_CROSS2")
