@@ -847,6 +847,8 @@ impl Vm<'_> {
                 rm.idx($i as usize)
             };
         }
+        root_val!(self.iter_raw_step.0);
+        root_val!(self.iter_raw_step.1);
         for &bits in &self.kept_alive {
             root_val!(Value::from_bits(bits));
         }

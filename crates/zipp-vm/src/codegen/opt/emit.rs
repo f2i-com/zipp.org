@@ -2762,6 +2762,100 @@ impl Em<'_> {
     /// After a helper of the call protocol (the frame state already in the
     /// window): a declined op or a throw leaves the body at `ip` via a shared
     /// out-of-line raw bail stub.
+    /// The step of an iterator whose `next` has an entry that makes no result
+    /// object (`Jit::iter_table`), called from here, then on to `done`. Falls
+    /// through, with nothing done, for any other or when that entry declines.
+    fn emit_iter_direct_step(&mut self, s: u32, packed: u64, ip: u32, done: DynamicLabel) {
+        use crate::vm::host_api::{
+            JIT_D3_TAINTED_ANY_OFFSET, JIT_D3_TAINTED_OFFSET, JIT_HOT_MIRROR_RAW_OFFSET, JIT_ITER_DONE_OFFSET,
+            JIT_ITER_RAW_BITS_OFFSET, JIT_ITER_TABLE_LEN_OFFSET, JIT_ITER_TABLE_RAW_OFFSET, JIT_SLOW_FLAGS_OFFSET,
+        };
+        let reg = |shift: u32| ((packed >> shift) & 0xFFFF) as u16;
+        let (iter, next, value_dst, done_dst) = (reg(48), reg(32), reg(16), reg(0));
+        if next == u16::MAX || self.d3_deopt.is_some() || !crate::vm::opt_iter_direct_enabled() {
+            return;
+        }
+        let slow = self.ops.new_dynamic_label();
+        let raw = self.ops.new_dynamic_label();
+        let end = self.ops.new_dynamic_label();
+        // `iter` is in the window (`Op::IterStep`); `next` may not be.
+        match self.f.states[s as usize].regs.iter().find(|&&(r, _)| r == next) {
+            Some(&(_, v)) if self.rep(v) == Rep::Tagged => {
+                let r = self.gpr(v, RAX);
+                if r != RAX {
+                    dynasm!(self.ops ; mov rax, Rq(r));
+                }
+            }
+            Some(_) => return,
+            None => dynasm!(self.ops ; mov rax, [rbx + 8 * i32::from(next)]),
+        }
+        dynasm!(self.ops
+            ; mov r10, rax
+            ; shr r10, 48
+            ; cmp r10d, 0x7FFD
+            ; jne => slow
+            ; mov ecx, eax
+            ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; lea r11, [r11 + rcx * 8]
+            ; mov r10d, DWORD [BYTE r11 + rcx * 8 + HOT_FID_DISP]
+            ; cmp r10d, DWORD [rdi + JIT_ITER_TABLE_LEN_OFFSET as i32]
+            ; jae => slow
+            ; mov r11, [rdi + JIT_ITER_TABLE_RAW_OFFSET as i32]
+            ; mov r11, [r11 + r10 * 8]
+            ; cmp r11, crate::codegen::ITER_NOTED as i32
+            ; jbe => slow
+            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CALL_MASK as i8
+            ; jnz => slow
+            ; cmp BYTE [rdi + JIT_D3_TAINTED_ANY_OFFSET as i32], 0
+            ; je BYTE > untainted
+            ; mov eax, ecx
+            ; and eax, 255
+            ; cmp DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], ecx
+            ; je => slow
+            ; untainted:
+            ; mov rdx, [rbx + 8 * i32::from(iter)]
+            ; mov r8, QWORD Value::UNDEFINED.bits() as i64
+            ; mov r9, r8
+            ; mov r10, r8
+        );
+        self.d3_budget_enter();
+        dynasm!(self.ops ; call r11);
+        self.d3_budget_leave();
+        dynasm!(self.ops
+            ; .bytes crate::codegen::CMP_DEOPT
+            ; je => slow
+            ; movzx ecx, BYTE [rdi + JIT_ITER_DONE_OFFSET as i32]
+            ; cmp ecx, i32::from(crate::codegen::ITER_END)
+            ; je => end
+            ; ja => raw
+            ; mov [rbx + 8 * i32::from(value_dst)], rax
+            ; mov rax, QWORD Value::FALSE.bits() as i64
+            ; mov [rbx + 8 * i32::from(done_dst)], rax
+            ; jmp => done
+            ; => end
+            ; mov rax, QWORD Value::UNDEFINED.bits() as i64
+            ; mov [rbx + 8 * i32::from(value_dst)], rax
+            ; mov rax, QWORD Value::TRUE.bits() as i64
+            ; mov [rbx + 8 * i32::from(done_dst)], rax
+            ; jmp => done
+            ; => raw
+            ; mov [rdi + JIT_ITER_RAW_BITS_OFFSET as i32], rax
+        );
+        self.write_state_full(s);
+        dynasm!(self.ops
+            ; mov rcx, rdi
+            ; mov rdx, rbx
+            ; mov r8, QWORD packed as i64
+            ; mov rax, QWORD crate::vm::jit_iter_step_raw as *const () as i64
+            ; call rax
+        );
+        self.leave_on_sentinel(ip);
+        dynasm!(self.ops
+            ; jmp => done
+            ; => slow
+        );
+    }
+
     fn leave_on_sentinel(&mut self, ip: u32) {
         let exit = self.add_raw_bail(ip);
         crate::codegen::emit_call_exits(&mut self.ops, exit, exit);
@@ -8570,13 +8664,9 @@ impl Em<'_> {
                 );
                 if let Some(uk) = self.d3_undo_slot(v) {
                     let uoff = self.d3_undo_base + 16 * uk as i32;
-                    let undo_deopt = self.d3_deopt_transient.expect("D3 undo requires transient deopt");
                     self.emit_load_slot_disp(RAX, R10, 8 * slot as i32);
                     dynasm!(self.ops
                         ; mov [rsp + uoff + 8], rax
-                        ; shr rax, 48
-                        ; cmp eax, 0x7FFD
-                        ; je => undo_deopt
                         ; mov DWORD [rsp + uoff], ecx
                     );
                 }
@@ -9449,14 +9539,8 @@ impl Em<'_> {
                     let ro = self.gpr(obj, R10);
                     let uoff = self.d3_undo_base + 16 * uk as i32;
                     if self.d3_undo_stores[uk].counter_load.is_none() {
-                        let undo_deopt = self.d3_deopt_transient.expect("D3 undo requires transient deopt");
                         self.emit_load_slot_disp(RAX, rv, 8 * slot as i32);
-                        dynasm!(self.ops
-                            ; mov [rsp + uoff + 8], rax
-                            ; shr rax, 48
-                            ; cmp eax, 0x7FFD
-                            ; je => undo_deopt
-                        );
+                        dynasm!(self.ops ; mov [rsp + uoff + 8], rax);
                     }
                     dynasm!(self.ops ; mov DWORD [rsp + uoff], Rd(ro));
                 }
@@ -9512,13 +9596,9 @@ impl Em<'_> {
                 if let Some(uk) = self.d3_undo_slot(v) {
                     let ro = self.gpr(obj, R10);
                     let uoff = self.d3_undo_base + 16 * uk as i32;
-                    let undo_deopt = self.d3_deopt_transient.expect("D3 undo requires transient deopt");
                     self.emit_load_slot_disp(RAX, rvals, (slot as i32) * 8);
                     dynasm!(self.ops
                         ; mov [rsp + uoff + 8], rax
-                        ; shr rax, 48
-                        ; cmp eax, 0x7FFD
-                        ; je => undo_deopt
                         ; mov DWORD [rsp + uoff], Rd(ro)
                     );
                 }
@@ -10976,6 +11056,17 @@ impl Em<'_> {
                     }
                 }
             }
+            Op::IterDone(x) => {
+                let off = crate::vm::host_api::JIT_ITER_DONE_OFFSET as i32;
+                match f.insts[x as usize].op {
+                    Op::ConstBool(b) => dynasm!(self.ops ; mov BYTE [rdi + off], b as i8),
+                    Op::ConstI32(k) => dynasm!(self.ops ; mov BYTE [rdi + off], k as i8),
+                    _ => {
+                        let rx = self.gpr(x, RAX);
+                        dynasm!(self.ops ; mov BYTE [rdi + off], Rb(rx));
+                    }
+                }
+            }
             Op::UpvalSet(idx, x) => {
                 let rx = self.gpr(x, R11);
                 let mirror = crate::vm::host_api::JIT_CELL_MIRROR_RAW_OFFSET as i32;
@@ -10985,8 +11076,9 @@ impl Em<'_> {
                     // D3 `CommitTailMut` mode: `rbx` holds the callee's encoded
                     // `upvals_mirror` word. All guards (and `stress_check`, run
                     // before `match i.op`) exit cleanly to `deopt` BEFORE the
-                    // single primitive cell write so a failed guard has zero
-                    // side effects.
+                    // cell write so a failed guard has zero side effects.
+                    let undo = self.d3_undo_slot(v).map(|k| self.d3_undo_base + 16 * k as i32);
+                    let may_be_heap = !d3_val_is_non_heap(f, x);
                     super::super::emit_misc::emit_load_upval_cell(
                         &mut self.ops,
                         3,
@@ -11000,16 +11092,34 @@ impl Em<'_> {
                         ; cmp BYTE [rdi + fn_name_ne], 0
                         ; jne => deopt
                         ; mov rax, Rq(rx)
-                        ; mov rdx, rax
-                        ; shr rdx, 48
-                        ; cmp edx, 0x7FFD
-                        ; je => deopt
+                    );
+                    dynasm!(self.ops
                         ; mov r10, [rdi + mirror]
                         ; mov rdx, QWORD Value::UNINITIALIZED.bits() as i64
                         ; cmp [r10 + rcx * 8], rdx
                         ; je => deopt
-                        ; mov [r10 + rcx * 8], rax
                     );
+                    if let Some(off) = undo {
+                        dynasm!(self.ops
+                            ; mov rdx, [r10 + rcx * 8]
+                            ; mov [rsp + off + 8], rdx
+                            ; mov DWORD [rsp + off], ecx
+                        );
+                    }
+                    dynasm!(self.ops ; mov [r10 + rcx * 8], rax);
+                    if may_be_heap {
+                        let barrier = self.ops.new_dynamic_label();
+                        let done = self.ops.new_dynamic_label();
+                        dynasm!(self.ops
+                            ; mov r11, rax
+                            ; shr r11, 48
+                            ; mov edx, ecx
+                            ; cmp r11d, 0x7FFD
+                            ; je => barrier
+                            ; => done
+                        );
+                        self.deferred_cold.push(ColdTask::StoreBarrierNoVol { lbl: barrier, done, obj: None });
+                    }
                 } else {
                     let s = i.fs.expect("a captured write has a frame state");
                     // A virtual split may still be live before the write.
@@ -17825,6 +17935,7 @@ impl Em<'_> {
             } => {
                 let heap = f.heap.expect("Tier O bodies have their helpers");
                 dynasm!(self.ops ; => lbl);
+                self.emit_iter_direct_step(s, packed, ip, done);
                 self.write_state_full(s);
                 dynasm!(self.ops
                     ; mov rcx, rdi
@@ -23155,6 +23266,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::ImulI(..)
         | Op::ModF(..)
         | Op::MathGuard { .. }
+        | Op::IterDone(_)
         | Op::RouteGuard
         | Op::GuardCallee { .. }
         | Op::GuardBits { .. }
@@ -23581,6 +23693,7 @@ fn d3_op_never_deopts(op: &Op) -> bool {
             | Op::Param(_)
             | Op::Phi(_)
             | Op::I32ToF64(_)
+            | Op::IterDone(_)
             | Op::Box(_)
             | Op::F64Truthy(_)
             | Op::I32Truthy(_)
@@ -23936,17 +24049,21 @@ fn d3_val_is_non_heap(f: &Func, v: V) -> bool {
     false
 }
 
-fn d3_is_undoable_non_heap_store(f: &Func, op: &Op) -> Option<u32> {
+/// The slot of a store that a later deopt can take back. No collection runs
+/// in a direct entry, and the barrier for the value stored has run: with the
+/// old value back, an object too, the heap is as it was.
+fn d3_is_undoable_store(f: &Func, op: &Op) -> Option<u32> {
     match *op {
         // (The undo finds the values by the object's mirror; a class has none.)
         Op::StoreSlot { vals, .. } if matches!(f.insts[vals as usize].op, Op::StaticVals { .. }) => None,
         Op::StoreSlot { val, slot, .. }
         | Op::SetPropShape { val, slot, .. }
         | Op::StoreSlotOrSlow { val, slot, .. }
-            if d3_val_is_non_heap(f, val) =>
+            if super::opt_d3_undo_heap_enabled() || d3_val_is_non_heap(f, val) =>
         {
             Some(slot)
         }
+        Op::UpvalSet(idx, _) if !f.upval_vals => Some(u32::from(idx)),
         _ => None,
     }
 }
@@ -23985,6 +24102,8 @@ fn d3_is_non_d3_callout(op: &Op) -> bool {
 struct D3UndoStore {
     store: V,
     slot: u32,
+    /// A captured variable, its cell noted in place of an object.
+    cell: bool,
     counter_load: Option<V>,
 }
 
@@ -24006,7 +24125,7 @@ fn d3_counter_load(f: &Func, before: &[V], store: &Op) -> Option<V> {
     .then_some(load)
 }
 
-/// Collect pre-deopt non-heap property stores that can be
+/// Collect pre-deopt property stores and captured writes that can be
 /// rolled back in reverse topological order on any D3 deopt. Returns
 /// `Some(Vec::new())` when no rollback is needed (`d3_commit_tail_ops_ok`),
 /// `Some(undo)` when `1..=4` undoable stores cover every pre-deopt mutation on
@@ -24071,13 +24190,14 @@ fn d3_collect_undo_stores(
             if !d3_is_mut_op(f, op) || !deopt_after {
                 continue;
             }
-            let slot = d3_is_undoable_non_heap_store(f, op)?;
+            let slot = d3_is_undoable_store(f, op)?;
             if undo.len() >= 4 {
                 return None;
             }
             undo.push(D3UndoStore {
                 store: v,
                 slot,
+                cell: matches!(op, Op::UpvalSet(..)),
                 counter_load: d3_counter_load(f, &b.insts[..pos], op),
             });
         }
@@ -24202,7 +24322,7 @@ fn d3_partial_commit_tail_blocks(
                     return false;
                 }
                 if d3_is_mut_op(f, op) {
-                    if !(undo_ok && d3_is_undoable_non_heap_store(f, op).is_some()) {
+                    if !(undo_ok && d3_is_undoable_store(f, op).is_some()) {
                         saw_mut = true;
                     }
                 } else if !d3_op_ok(f, op) {
@@ -24312,7 +24432,7 @@ fn d3_partial_commit_tail_blocks(
             let has_blocking_mut = f.blocks[bi].insts.iter().any(|&v| {
                 let op = &f.insts[v as usize].op;
                 d3_is_mut_op(f, op)
-                    && !(undo_ok && d3_is_undoable_non_heap_store(f, op).is_some())
+                    && !(undo_ok && d3_is_undoable_store(f, op).is_some())
             });
             if has_blocking_mut {
                 keep[bi] = false;
@@ -24382,6 +24502,19 @@ fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>, bool, Vec<D3UndoStore>) {
                 }
             }
             return (D3Kind::CommitTailMut, can_ret, false, Vec::new());
+        }
+    }
+    // The step of an iterator is what its body is for, not its end, which may
+    // well be the only path that stores nothing.
+    if f.iter_result && super::opt_d3_undo_store_enabled() {
+        if !has_unsupported && has_store_slot {
+            let can_deopt = d3_compute_can_deopt(f, &can_ret);
+            if let Some(undo) = d3_collect_undo_stores(f, &can_ret, &can_deopt, true) {
+                return (D3Kind::CommitTailMut, can_ret, false, undo);
+            }
+        }
+        if let Some((fast, undo)) = d3_partial_commit_tail_blocks(f, true) {
+            return (D3Kind::CommitTailMut, fast, true, undo);
         }
     }
     if let Some(fast) = d3_partial_pure_blocks(f, false) {
@@ -24533,6 +24666,7 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::BigLow64(_)
     ) || matches!(op, Op::AddT(_, b) if !is_tagged_int(f, *b))
       || matches!(op, Op::AddStrPure(..))
+      || matches!(op, Op::UpvalSet(_, x) if !d3_val_is_non_heap(f, *x))
 }
 
 /// Step 51A: detect single-preheader natural loops (`preheader < header`,
@@ -25299,7 +25433,9 @@ pub(crate) fn emit(
             dynasm!(ops ; nop);
         }
         let d3_off = ops.offset();
-        let d3_self_entry_lbl = (d3_kind != D3Kind::CommitTailMut).then(|| {
+        // An `iter_result` body returns no result object: a call it makes to
+        // its own function is to the ordinary body.
+        let d3_self_entry_lbl = (d3_kind != D3Kind::CommitTailMut && !f.iter_result).then(|| {
             let l = ops.new_dynamic_label();
             dynasm!(ops ; => l);
             l
@@ -25315,7 +25451,7 @@ pub(crate) fn emit(
             && crate::vm::opt_d3_mut_tail_jmp_enabled();
         let d3_tail_epilogue =
             (d3_kind == D3Kind::Pure || d3_mut_tail_jmp).then(|| ops.new_dynamic_label());
-        let d3_self_tail_loop = (d3_kind == D3Kind::Pure && super::opt_d3_self_tail_enabled())
+        let d3_self_tail_loop = (d3_kind == D3Kind::Pure && !f.iter_result && super::opt_d3_self_tail_enabled())
             .then(|| ops.new_dynamic_label());
         let d3_self_param_entry = ops.new_dynamic_label();
         let d3_partial_disarm = d3_is_partial
@@ -26122,7 +26258,11 @@ pub(crate) fn emit(
         if let (Some(pdeopt), Some(slot)) = (d3_partial_deopt, d3_partial_slot) {
             let streak_off =
                 crate::vm::host_api::JIT_D3_PARTIAL_STREAK_OFFSET as i32 + slot as i32;
-            let tbl_raw_off = crate::vm::host_api::JIT_D3_TABLE_RAW_OFFSET as i32;
+            let tbl_raw_off = if f.iter_result {
+                crate::vm::host_api::JIT_ITER_TABLE_RAW_OFFSET as i32
+            } else {
+                crate::vm::host_api::JIT_D3_TABLE_RAW_OFFSET as i32
+            };
             let entry_off = (f.func_id as i32) * 8;
             let store_streak = d3_em.ops.new_dynamic_label();
             let disarm_streak: i32 = if d3_is_mut && super::opt_d3_mut_tail_enabled() {
@@ -26138,7 +26278,7 @@ pub(crate) fn emit(
                 ; jb => store_streak
                 ; xor eax, eax
                 ; mov r10, [rdi + tbl_raw_off]
-                ; mov QWORD [r10 + entry_off], 0
+                ; mov QWORD [r10 + entry_off], if f.iter_result { crate::codegen::ITER_NOTED as i32 } else { 0 }
                 ; inc DWORD [rdi + crate::vm::host_api::JIT_D3_EVICT_GEN_OFFSET as i32]
                 ; => store_streak
                 ; mov BYTE [rdi + streak_off], al
@@ -26216,13 +26356,22 @@ pub(crate) fn emit(
                     ; mov ecx, DWORD [rsp + uoff]
                     ; cmp ecx, -1
                     ; je => skip
-                    ; mov r10, [rdi + hot_off]
-                    ; lea r10, [r10 + rcx * 8]
-                    ; mov r10, [BYTE r10 + rcx * 8 + HOT_VALS_DISP]
                     ; mov rax, [rsp + uoff + 8]
-                    ; mov [r10 + (slot as i32) * 8], rax
-                    ; => skip
                 );
+                if store.cell {
+                    dynasm!(d3_em.ops
+                        ; mov r10, [rdi + crate::vm::host_api::JIT_CELL_MIRROR_RAW_OFFSET as i32]
+                        ; mov [r10 + rcx * 8], rax
+                    );
+                } else {
+                    dynasm!(d3_em.ops
+                        ; mov r10, [rdi + hot_off]
+                        ; lea r10, [r10 + rcx * 8]
+                        ; mov r10, [BYTE r10 + rcx * 8 + HOT_VALS_DISP]
+                        ; mov [r10 + (slot as i32) * 8], rax
+                    );
+                }
+                dynasm!(d3_em.ops ; => skip);
             }
         }
         if stress {

@@ -11419,6 +11419,103 @@ fn norm_i32_bound(f: &Func, v: V) -> Option<(V, bool, i32)> {
     None
 }
 
+/// Make `f`, the body of a function that iterations call as an iterator's
+/// `next`, give them each step without its result object: where it returns
+/// the literal `{value, done}` it returns the value, and `Op::IterDone` tells
+/// the caller of `done`. Nothing else can see such a literal, and no code runs
+/// when its two own data properties are read. Another result is returned as
+/// it is (`ITER_RAW`). Whether `f` returns such a literal at all.
+pub(super) fn iter_results(f: &mut Func) -> bool {
+    use crate::codegen::ITER_RAW;
+    // A block that only returns the phi of its predecessors' results
+    // (`return c ? {...} : {...}`): each returns its own.
+    let mut b = 0;
+    while b < f.blocks.len() {
+        let inputs = match (&f.blocks[b].term, f.blocks[b].insts.as_slice()) {
+            (&Term::Return(v), &[only]) if v == only && !f.blocks[b].preds.is_empty() => match &f.insts[v as usize].op {
+                Op::Phi(inputs) if inputs.len() == f.blocks[b].preds.len() => inputs.clone(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let jump_here = |p: &B| matches!(f.blocks[*p as usize].term, Term::Jump(t) if t as usize == b);
+        if inputs.is_empty() || !f.blocks[b].preds.iter().all(jump_here) {
+            b += 1;
+            continue;
+        }
+        let preds = std::mem::take(&mut f.blocks[b].preds);
+        for (p, v) in preds.into_iter().zip(inputs) {
+            f.blocks[p as usize].term = Term::Return(v);
+        }
+        f.blocks[b].insts.clear();
+        f.blocks[b].term = Term::Exit;
+        // An earlier block may return only a phi now.
+        b = 0;
+    }
+    let uses = count_ssa_and_fs_uses(f);
+    let mut any = false;
+    for b in 0..f.blocks.len() {
+        let Term::Return(result) = f.blocks[b].term else { continue };
+        let add = |f: &mut Func, op: Op, rep: Rep| -> V {
+            let v = f.insts.len() as V;
+            f.insts.push(Inst { op, rep, fs: None, block: b as B });
+            f.blocks[b].insts.push(v);
+            v
+        };
+        let step = (uses[result as usize] == 1).then(|| iter_literal(f, b, result)).flatten();
+        let Some((value, done)) = step else {
+            let raw = add(f, Op::ConstI32(i32::from(ITER_RAW)), Rep::I32);
+            add(f, Op::IterDone(raw), Rep::Void);
+            continue;
+        };
+        any = true;
+        f.blocks[b].insts.retain(|&v| v != result);
+        let done = match done {
+            Ok(v) => v,
+            Err(k) => add(f, Op::ConstBool(k), Rep::Bool),
+        };
+        let value = match value {
+            Some(v) if f.insts[v as usize].rep == Rep::Tagged => v,
+            Some(v) => add(f, Op::Box(v), Rep::Tagged),
+            None => add(f, Op::ConstTagged(Value::UNDEFINED.bits()), Rep::Tagged),
+        };
+        add(f, Op::IterDone(done), Rep::Void);
+        f.blocks[b].term = Term::Return(value);
+    }
+    f.iter_result = any;
+    any
+}
+
+/// The value and the `done` (a Bool, or known) of `v`, if it is a literal
+/// `{value, done}` that block `b` makes. One without a `value` is read only
+/// when `done` is false.
+fn iter_literal(f: &Func, b: usize, v: V) -> Option<(Option<V>, Result<V, bool>)> {
+    let Op::Literal { plan_ptr, vals, .. } = &f.insts[v as usize].op else { return None };
+    if !f.blocks[b].insts.contains(&v) {
+        return None;
+    }
+    // SAFETY: a literal's plan belongs to the bytecode, which outlives its bodies.
+    let plan = unsafe { &*(*plan_ptr as *const crate::bytecode::StaticKeyPlan) };
+    let (mut value, mut done) = (None, None);
+    for (key, &v) in plan.keys().iter().zip(vals) {
+        match key.as_str() {
+            "value" => value = Some(v),
+            "done" => done = Some(v),
+            _ => return None,
+        }
+    }
+    let done = done?;
+    let done = match f.insts[done as usize].op {
+        Op::ConstBool(k) => Err(k),
+        Op::ConstTagged(bits) if bits == Value::TRUE.bits() => Err(true),
+        Op::ConstTagged(bits) if bits == Value::FALSE.bits() => Err(false),
+        Op::Box(c) if f.insts[c as usize].rep == Rep::Bool => Ok(c),
+        _ if f.insts[done as usize].rep == Rep::Bool => Ok(done),
+        _ => return None,
+    };
+    (value.is_some() || done == Err(true)).then_some((value, done))
+}
+
 fn count_ssa_and_fs_uses(f: &Func) -> Vec<u32> {
     let mut uses = vec![0u32; f.insts.len()];
     for b in &f.blocks {

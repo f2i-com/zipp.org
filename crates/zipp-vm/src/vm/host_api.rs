@@ -639,6 +639,20 @@ pub(crate) const JIT_D3_TABLE_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'stat
 pub(crate) const JIT_D3_TABLE_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, d3_table_len);
+/// `Jit::iter_table`'s base, and where an entry of it leaves the step's `done`.
+#[cfg(jit_native)]
+pub(crate) const JIT_ITER_TABLE_RAW_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, jit) + core::mem::offset_of!(crate::codegen::Jit, iter_table_raw);
+#[cfg(jit_native)]
+pub(crate) const JIT_ITER_TABLE_LEN_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, jit) + core::mem::offset_of!(crate::codegen::Jit, iter_table_len);
+#[cfg(jit_native)]
+pub(crate) const JIT_ITER_RAW_BITS_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, jit) + core::mem::offset_of!(crate::codegen::Jit, iter_raw_bits);
+#[cfg(jit_native)]
+pub(crate) const JIT_ITER_DONE_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, iter_done);
 /// Monotonic generation bumped on any `d3_table` eviction, overwrite, or disarm.
 #[cfg(jit_native)]
 pub(crate) const JIT_D3_EVICT_GEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)

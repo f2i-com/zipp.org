@@ -2168,9 +2168,22 @@ impl<'p> Vm<'p> {
         let is_gen = matches!(self.heap.get(iter.heap_index()), HeapObj::Generator(_))
             && self.gen_method_pristine(iter.heap_index(), "next");
         let out = self.held_list(Vec::new());
+        // GetIterator reads `next` once, before any step.
+        let next = if is_gen { Value::UNDEFINED } else { self.get_prop(iter, "next")? };
+        self.host_root_slot(next);
         let mut n = 0usize;
         let mut iter_done = false;
         while n < lim {
+            if let Some(step) = self.iter_value_step(iter, next)? {
+                let Some(value) = step else {
+                    iter_done = true;
+                    break;
+                };
+                self.held_push(out, value);
+                n += 1;
+                self.instrument_drain_heap_check(n)?;
+                continue;
+            }
             let res = if is_gen {
                 // The step as a value, without the result object (see
                 // `drain_iterator_steps`).
@@ -2189,10 +2202,8 @@ impl<'p> Vm<'p> {
                     None => Value::UNDEFINED,
                 }
             } else {
-                let next = self.get_prop(iter, "next")?;
                 if !self.is_callable(next) {
-                    iter_done = true;
-                    break;
+                    return Err(Thrown::from_static("TypeError: iterator.next is not a function"));
                 }
                 self.call_value(next, iter, &[])?
             };
@@ -2816,6 +2827,25 @@ impl<'p> Vm<'p> {
             // The accumulator is about to double.
             if n >= 8192 && n.is_power_of_two() {
                 self.admit_bulk(n * 2, std::mem::size_of::<Value>())?;
+            }
+            let made = match next {
+                Some(f) => self.iter_value_step(iter, f)?,
+                None => None,
+            };
+            if let Some(step) = made {
+                let Some(value) = step else { return Ok(()) };
+                if let HeapObj::Array(items) = self.heap.get_mut(acc) {
+                    items.push(value);
+                }
+                self.heap.write_barrier_val(acc, value);
+                n += 1;
+                if n > crate::vm::MAX_MATERIALIZED_ARRAY_LEN {
+                    return Err(Thrown::from_static(
+                        "RangeError: iterator produced more values than the engine's limit",
+                    ));
+                }
+                self.instrument_drain_heap_check(n)?;
+                continue;
             }
             let res = match next {
                 Some(f) => {
@@ -3537,6 +3567,14 @@ impl<'p> Vm<'p> {
                             Err(e) => break Err(e),
                         }
                     }
+                }
+            } else if let Some(step) = match self.iter_value_step(iter, next_fn) {
+                Ok(step) => step,
+                Err(e) => break Err(e),
+            } {
+                match step {
+                    Some(v) => v,
+                    None => break Ok(k),
                 }
             } else {
                 let result = match self.call_value(next_fn, iter, &[]) {

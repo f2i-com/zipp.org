@@ -86,6 +86,17 @@ impl NativeCbCacheEntry {
     };
 }
 
+/// A step of an iterator, made without its result object
+/// (`Vm::iter_direct_step`).
+#[cfg(jit_native)]
+#[derive(Clone, Copy)]
+pub(crate) enum IterStep {
+    Value(Value),
+    End,
+    /// The method returned this instead, for the caller to read.
+    Raw(Value),
+}
+
 impl<'p> Vm<'p> {
     /// Whether `idx`'s prototype chain reaches one of the error prototypes — i.e.
     /// it's a real error instance (created via `new TypeError` or an internal
@@ -852,6 +863,62 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         usize,
         u32,
     )> {
+        self.reg_call_target(cb, |jit, fid| jit.d3_table.get(fid as usize).copied().unwrap_or(0))
+    }
+
+    /// The next step of `it`, whose `next` method is `next`, run in the entry
+    /// such a method has for it (`Jit::iter_table`), which makes no result
+    /// object. `None`, with nothing done, when it has none or left it.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn iter_direct_step(&mut self, it: Value, next: Value) -> Option<IterStep> {
+        if !next.is_heap() || self.native_callee_realm.is_some() {
+            return None;
+        }
+        let (bridge, entry, idx) = self.reg_call_target(next, |jit, fid| jit.iter_entry(fid))?;
+        let undef = Value::UNDEFINED.bits();
+        let vm = self as *mut Vm as *mut core::ffi::c_void;
+        let bits = bridge(entry, vm, it.bits(), idx, undef, undef, undef);
+        if bits == crate::codegen::SELF_CALL_DEOPT {
+            return None;
+        }
+        Some(match self.jit.hot.iter_done {
+            crate::codegen::ITER_VALUE => IterStep::Value(Value::from_bits(bits)),
+            crate::codegen::ITER_END => IterStep::End,
+            _ => IterStep::Raw(Value::from_bits(bits)),
+        })
+    }
+
+    /// `next` is about to be called as an iterator's: it gets an entry for
+    /// that when it is compiled.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn note_iter_next(&mut self, next: Value) {
+        if let Some((fid, _)) = self.ic_plain_fn(next) {
+            self.jit.note_iter_next(fid);
+        }
+    }
+
+    /// As [`Self::d3_cb_target`], the entry from `entry_of`.
+    #[cfg(jit_native)]
+    #[inline(always)]
+    fn reg_call_target(
+        &self,
+        cb: Value,
+        entry_of: impl Fn(&crate::codegen::Jit, u32) -> u64,
+    ) -> Option<(
+        extern "efiapi" fn(
+            usize,
+            *mut core::ffi::c_void,
+            u64,
+            u32,
+            u64,
+            u64,
+            u64,
+        ) -> u64,
+        usize,
+        u32,
+    )> {
         if !cb.is_heap()
             || !self.jit_fused_ok()
             || self.jit_recurse_depth != 0
@@ -869,7 +936,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         }
         let cb_idx = cb.heap_index();
         let fid = self.heap.hot_mirror_of(cb_idx).fid;
-        let d3_raw = *self.jit.d3_table.get(fid as usize)?;
+        let d3_raw = entry_of(&self.jit, fid);
         if d3_raw == 0
             || (self.jit.hot.d3_tainted_any != 0
                 && self.jit.d3_tainted.0[(cb_idx & 255) as usize] == cb_idx)

@@ -1242,6 +1242,7 @@ impl<'p> Vm<'p> {
             jit_tierc_activation_stack: ActivationRootStack::EMPTY,
             #[cfg(jit_native)]
             osr_deopt_exempt: false,
+            iter_raw_step: (Value::UNDEFINED, Value::UNDEFINED),
             #[cfg(jit_native)]
             jit_const_strings: Vec::new(),
             #[cfg(jit_native)]

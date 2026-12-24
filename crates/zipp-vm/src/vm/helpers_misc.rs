@@ -21277,6 +21277,55 @@ fn jit_iter_next_generator(vm: &mut Vm, regs: *mut u64, packed: u64, idx: u32) -
     }
 }
 
+/// The rest of a step whose `next` ran in its own entry (`Jit::iter_table`)
+/// and gave a result object: `jit_iter_next`'s outcomes and registers.
+///
+/// # Safety
+/// `vm` is a valid `*mut Vm`, `regs` the window of the running activation, its
+/// state written.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_iter_step_raw(vm: *mut core::ffi::c_void, regs: *mut u64, packed: u64) -> u64 {
+    // SAFETY: the caller's contract.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let res = Value::from_bits(vm.jit.iter_raw_bits);
+    jit_iter_step_raw_inner(vm, regs, packed, res)
+}
+
+/// A plain `{value, done}` is read where it lies. Another may run code, which
+/// needs this activation's frame: without one the interpreter goes on from
+/// `res` (`Vm::iter_raw_step`).
+#[cfg(jit_native)]
+fn jit_iter_step_raw_inner(vm: &mut Vm, regs: *mut u64, packed: u64, res: Value) -> u64 {
+    let reg = |shift: u32| ((packed >> shift) & 0xFFFF) as usize;
+    let (value_dst, done_dst) = (reg(16), reg(0));
+    if let Some((val, done)) = vm.iter_result_unwrap(res) {
+        let val = if vm.truthy(done) { Value::UNDEFINED } else { val };
+        // SAFETY: registers of this activation.
+        unsafe {
+            *regs.add(value_dst) = val.bits();
+            *regs.add(done_dst) = done.bits();
+        }
+        iterstats::native_step();
+        return 0;
+    }
+    // SAFETY: `regs` is this activation's window, inside `vm.regs`' buffer.
+    let base = unsafe { (regs as *const u64).offset_from(vm.regs.as_ptr() as *const u64) } as usize;
+    if vm.jit_complete_declines() || vm.at_call_cap() || vm.frames.last().is_none_or(|f| f.base != base) {
+        // SAFETY: as above.
+        vm.iter_raw_step = (Value::from_bits(unsafe { *regs.add(reg(48)) }), res);
+        vm.osr_deopt_exempt = true;
+        iterstats::deopt();
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    catch_effectful_jit_u64(|| match vm.iter_step_result(base, res, value_dst as u16, done_dst as u16) {
+        Ok(()) => {
+            iterstats::native_step();
+            0
+        }
+        Err(t) => vm.jit_thrown_to_sentinel(t),
+    })
+}
+
 /// [`jit_iter_next`] of every other iterator.
 #[cfg(jit_native)]
 #[inline(never)]
@@ -21306,6 +21355,29 @@ fn jit_iter_next_builtin(vm: &mut Vm, regs: *mut u64, packed: u64, idx_reg: u32)
         return crate::codegen::SELF_CALL_DEOPT;
     }
     let it_heap_idx = it.heap_index();
+    // A user iterator whose `next` (cached by IterPrime) has an entry that
+    // makes the step without its result object.
+    let next = Value::from_bits(unsafe { *regs.add(next_reg) });
+    if next.is_heap() && matches!(vm.heap.get(it_heap_idx), HeapObj::Object(_)) {
+        let (value, done) = match vm.iter_direct_step(it, next) {
+            Some(IterStep::Value(v)) => (v, Value::FALSE),
+            Some(IterStep::End) => (Value::UNDEFINED, Value::TRUE),
+            Some(IterStep::Raw(res)) => return jit_iter_step_raw_inner(vm, regs, packed, res),
+            None => {
+                vm.note_iter_next(next);
+                (Value::UNDEFINED, Value::UNDEFINED)
+            }
+        };
+        if !done.is_undefined() {
+            // SAFETY: registers of this activation.
+            unsafe {
+                *regs.add(value_dst) = value.bits();
+                *regs.add(done_dst) = done.bits();
+            }
+            iterstats::native_step();
+            return 0;
+        }
+    }
     // ── plain dense Array positional walk ── the interpreter arm's FIRST fast
     // path, mirrored check-for-check (virtual length via `array_js_len`,
     // element overlays, a HOLE → the generic path, i.e. deopt here). On a hit

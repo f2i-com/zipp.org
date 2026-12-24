@@ -184,6 +184,26 @@ impl<'p> Vm<'p> {
         Ok(())
     }
 
+    /// As `iter_step_result`, for a step made without its result object.
+    #[cfg(jit_native)]
+    #[inline]
+    pub(crate) fn iter_step_store(
+        &mut self,
+        base: usize,
+        step: IterStep,
+        value_dst: u16,
+        done_dst: u16,
+    ) -> Result<(), Thrown> {
+        let (value, done) = match step {
+            IterStep::Value(v) => (v, Value::FALSE),
+            IterStep::End => (Value::UNDEFINED, Value::TRUE),
+            IterStep::Raw(res) => return self.iter_step_result(base, res, value_dst, done_dst),
+        };
+        self.set(base, value_dst, value);
+        self.set(base, done_dst, done);
+        Ok(())
+    }
+
     /// One `IterNext` past the dense Array read, for the interpreter and for
     /// compiled code (`jit_iter_next`) alike: a generator or a user iterator
     /// driven by `.next()`, an intrinsic one stepped without its result
@@ -247,6 +267,10 @@ impl<'p> Vm<'p> {
                 | HeapObj::Intl { .. }
                 | HeapObj::Generator(_)
         ) {
+            let raw = std::mem::replace(&mut self.iter_raw_step, (Value::UNDEFINED, Value::UNDEFINED));
+            if raw.0.bits() == it.bits() {
+                return self.iter_step_result(base, raw.1, value_dst, done_dst);
+            }
             let next = if next != u16::MAX {
                 self.get(base, next)
             } else {
@@ -295,6 +319,13 @@ impl<'p> Vm<'p> {
                         self.set(base, done_dst, Value::bool(done));
                         return Ok(());
                     }
+                }
+                #[cfg(jit_native)]
+                if matches!(self.heap.get(it.heap_index()), HeapObj::Object(_)) {
+                    if let Some(step) = self.iter_direct_step(it, next) {
+                        return self.iter_step_store(base, step, value_dst, done_dst);
+                    }
+                    self.note_iter_next(next);
                 }
                 let res = self.call_value(next, it, &[])?;
                 return self.iter_step_result(base, res, value_dst, done_dst);

@@ -670,8 +670,14 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_D3_UNDO_HEAP=1`: such a rollback takes no property store of
+    /// a value that may be an object (same-binary A/B).
+    fn opt_d3_undo_heap_enabled() = "ZIPP_NO_OPT_D3_UNDO_HEAP"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_D3_UNDO_STORE=1`: disable D3 reverse-order rollback of up to
-    /// 4 non-heap `StoreSlot`/`SetPropShape` pre-deopt writes (same-binary A/B).
+    /// 4 `StoreSlot`/`SetPropShape` pre-deopt writes (same-binary A/B).
     fn opt_d3_undo_store_enabled() = "ZIPP_NO_OPT_D3_UNDO_STORE"
 }
 
@@ -1478,6 +1484,9 @@ pub(crate) struct Env {
     pub(crate) route_epoch: u32,
     /// Functions already compiled to Tier O and proven non-D3 (`d3_entry == 0`).
     pub(crate) opt_non_d3: rustc_hash::FxHashSet<u32>,
+    /// Iterations call the function as an iterator's `next`
+    /// (`Jit::note_iter_next`).
+    pub(crate) iter_next: bool,
 }
 
 /// A compile for the helper thread.
@@ -1528,6 +1537,11 @@ pub(crate) struct Made {
     pub(crate) has_globals: bool,
     /// `Func::osr_handlers`.
     pub(crate) osr_handlers: Vec<(u64, bool)>,
+    /// For a function iterations call as `next`: the code whose direct entry
+    /// serves them (`hoist::iter_results`).
+    pub(crate) iter_code: Option<emit::Assembled>,
+    /// `Env::iter_next`.
+    pub(crate) iter_next: bool,
 }
 
 /// Tier O's code for `env.proto`, or `None` when the tier does not admit it.
@@ -1640,133 +1654,140 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         keyed_lits: &callees.keyed_lits,
         const_syms: &callees.const_syms,
     };
-    let mut func = build::build(proto, func_id, &inputs)?;
-    func.class_read = class_read.iter().map(|(&ip, &l)| (ip as u32, l)).collect();
-    if opt_local_class_version_enabled() {
-        func.local_class_versions.clone_from(&callees.local_class_versions);
-    }
-    func.heap = Some(env.heap);
-    let pure_factory_ips = &callees.pure_factory_ips;
-    hoist::optimize_regexp_exec(&mut func, proto, generic);
-    let show_ir = ir_wanted(func_id);
-    if show_ir {
-        print_ir(&func, "built");
-    }
-    hoist::optimize(&mut func, generic);
-    if crate::vm::opt_range_fold_enabled() {
-        hoist::fold_int_ranges(&mut func);
-    }
-    if crate::vm::opt_bitmask_fold_enabled() {
-        hoist::fold_int_bitmasks(&mut func);
-    }
-    // Folding turns chains of equality tests into the short diamond
-    // that the guarded load scheduler can prove safe to cross.
-    hoist::schedule_join_loads(&mut func);
-    #[cfg(not(feature = "safe-sandbox"))]
-    if opt_match_count_fuse_enabled() {
-        hoist::fuse_match_count(&mut func, generic);
-    }
-    #[cfg(not(feature = "safe-sandbox"))]
-    if crate::vm::opt_split_direct_enabled() {
-        for (ip, ins) in proto.code.iter().enumerate() {
-            let is_split = match *ins {
-                crate::bytecode::Instr::CallWithThis {
-                    callee, argc, name, ..
-                } if argc == 1 || argc == 2 => {
-                    let resolved = if name != crate::bytecode::NO_NAME {
-                        Some(name)
-                    } else {
-                        proto.code[..ip].iter().rev().find_map(|prev| match *prev {
-                            crate::bytecode::Instr::GetProp { dst, name, .. } if dst == callee => {
-                                Some(name)
-                            }
-                            _ => None,
-                        })
-                    };
-                    resolved
-                        .and_then(|n| proto.string_constants.get(n as usize))
-                        .is_some_and(|k| k == "split")
+    let compile = |iter_result: bool| -> Option<(build::Func, alloc::Alloc, emit::Assembled)> {
+        let mut func = build::build(proto, func_id, &inputs)?;
+        if iter_result && !hoist::iter_results(&mut func) {
+            return None;
+        }
+        func.class_read = class_read.iter().map(|(&ip, &l)| (ip as u32, l)).collect();
+        if opt_local_class_version_enabled() {
+            func.local_class_versions.clone_from(&callees.local_class_versions);
+        }
+        func.heap = Some(env.heap);
+        let pure_factory_ips = &callees.pure_factory_ips;
+        hoist::optimize_regexp_exec(&mut func, proto, generic);
+        let show_ir = ir_wanted(func_id);
+        if show_ir {
+            print_ir(&func, "built");
+        }
+        hoist::optimize(&mut func, generic);
+        if crate::vm::opt_range_fold_enabled() {
+            hoist::fold_int_ranges(&mut func);
+        }
+        if crate::vm::opt_bitmask_fold_enabled() {
+            hoist::fold_int_bitmasks(&mut func);
+        }
+        // Folding turns chains of equality tests into the short diamond
+        // that the guarded load scheduler can prove safe to cross.
+        hoist::schedule_join_loads(&mut func);
+        #[cfg(not(feature = "safe-sandbox"))]
+        if opt_match_count_fuse_enabled() {
+            hoist::fuse_match_count(&mut func, generic);
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if crate::vm::opt_split_direct_enabled() {
+            for (ip, ins) in proto.code.iter().enumerate() {
+                let is_split = match *ins {
+                    crate::bytecode::Instr::CallWithThis {
+                        callee, argc, name, ..
+                    } if argc == 1 || argc == 2 => {
+                        let resolved = if name != crate::bytecode::NO_NAME {
+                            Some(name)
+                        } else {
+                            proto.code[..ip].iter().rev().find_map(|prev| match *prev {
+                                crate::bytecode::Instr::GetProp { dst, name, .. } if dst == callee => {
+                                    Some(name)
+                                }
+                                _ => None,
+                            })
+                        };
+                        resolved
+                            .and_then(|n| proto.string_constants.get(n as usize))
+                            .is_some_and(|k| k == "split")
+                    }
+                    crate::bytecode::Instr::CallMethod { name, argc, .. } if argc == 1 || argc == 2 => {
+                        proto
+                            .string_constants
+                            .get(name as usize)
+                            .is_some_and(|k| k == "split")
+                    }
+                    _ => false,
+                };
+                if is_split {
+                    func.split_sites.insert(ip as u32);
                 }
-                crate::bytecode::Instr::CallMethod { name, argc, .. } if argc == 1 || argc == 2 => {
-                    proto
-                        .string_constants
-                        .get(name as usize)
-                        .is_some_and(|k| k == "split")
-                }
-                _ => false,
-            };
-            if is_split {
-                func.split_sites.insert(ip as u32);
             }
         }
-    }
-    #[cfg(not(feature = "safe-sandbox"))]
-    if crate::vm::opt_rx_lit_elide_enabled() {
-        hoist::elide_regexp_literals(&mut func, proto, generic);
-    }
-    #[cfg(not(feature = "safe-sandbox"))]
-    if opt_stack_lit_sroa_enabled() {
-        hoist::scalarize_stack_lits(&mut func);
-    }
-    #[cfg(not(feature = "safe-sandbox"))]
-    if crate::vm::opt_pure_factory_memo_enabled() && !pure_factory_ips.is_empty() {
-        hoist::rewrite_pure_factory_calls(&mut func, pure_factory_ips);
-    }
-    if show_ir {
-        print_ir(&func, "optimised");
-    }
-    func.gen_lane = env.gen_lane;
-    func.body_gen = env.body_gen;
-    func.route_epoch = env.route_epoch;
-    func.d3_mut_callees = callees.mut_callees.clone();
-    func.d3_void_callees = callees.void_callees.clone();
-    func.tail_calls = callees.tail_calls.clone();
-    func.cross = cross_plan
-        .iter()
-        .filter(|(_, s)| !s.cross3.is_empty() || s.cross3m.is_some() || s.proto_read.is_some() || s.class_method)
-        .map(|(&ip, &s)| (ip as u32, s))
-        .collect();
-    func.captured = proto
-        .code
-        .iter()
-        .enumerate()
-        .filter_map(|(ip, i)| match *i {
-            crate::bytecode::Instr::CallWithThis { callee, argc, .. } => {
-                super::inline::captured_builtin_lane(proto, ip, callee, argc, &env.heap).map(|l| (ip as u32, l))
-            }
-            _ => None,
-        })
-        .collect();
-    func.captured_callbacks = proto
-        .code
-        .iter()
-        .enumerate()
-        .filter_map(|(ip, i)| match *i {
-            crate::bytecode::Instr::CallWithThis { argc, name, .. } if name != crate::bytecode::NO_NAME => {
-                let memo = crate::vm::arr_callback_captured_memo(proto.string_constants.get(name as usize)?, argc)?;
-                let bits = *env.heap.arr_callback_bits.get(usize::from(memo).checked_sub(8)?)?;
-                (bits != 0).then_some((ip as u32, (memo, bits)))
-            }
-            _ => None,
-        })
-        .collect();
-    if let Some(base) = env.ic_base {
-        let mut k = base;
-        let direct_on = super::direct_ic_miss_enabled();
-        for (ip, i) in proto.code.iter().enumerate() {
-            match i {
-                crate::bytecode::Instr::GetProp { .. }
-                | crate::bytecode::Instr::SetProp { .. } => {
-                    let direct = direct_on && !ic_identity_keyed(&proto.code, ip);
-                    func.ic_sites.insert(ip as u32, (k, direct));
-                    k += 1;
+        #[cfg(not(feature = "safe-sandbox"))]
+        if crate::vm::opt_rx_lit_elide_enabled() {
+            hoist::elide_regexp_literals(&mut func, proto, generic);
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if opt_stack_lit_sroa_enabled() {
+            hoist::scalarize_stack_lits(&mut func);
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if crate::vm::opt_pure_factory_memo_enabled() && !pure_factory_ips.is_empty() {
+            hoist::rewrite_pure_factory_calls(&mut func, pure_factory_ips);
+        }
+        if show_ir {
+            print_ir(&func, "optimised");
+        }
+        func.gen_lane = env.gen_lane;
+        func.body_gen = env.body_gen;
+        func.route_epoch = env.route_epoch;
+        func.d3_mut_callees = callees.mut_callees.clone();
+        func.d3_void_callees = callees.void_callees.clone();
+        func.tail_calls = callees.tail_calls.clone();
+        func.cross = cross_plan
+            .iter()
+            .filter(|(_, s)| !s.cross3.is_empty() || s.cross3m.is_some() || s.proto_read.is_some() || s.class_method)
+            .map(|(&ip, &s)| (ip as u32, s))
+            .collect();
+        func.captured = proto
+            .code
+            .iter()
+            .enumerate()
+            .filter_map(|(ip, i)| match *i {
+                crate::bytecode::Instr::CallWithThis { callee, argc, .. } => {
+                    super::inline::captured_builtin_lane(proto, ip, callee, argc, &env.heap).map(|l| (ip as u32, l))
                 }
-                _ => {}
+                _ => None,
+            })
+            .collect();
+        func.captured_callbacks = proto
+            .code
+            .iter()
+            .enumerate()
+            .filter_map(|(ip, i)| match *i {
+                crate::bytecode::Instr::CallWithThis { argc, name, .. } if name != crate::bytecode::NO_NAME => {
+                    let memo = crate::vm::arr_callback_captured_memo(proto.string_constants.get(name as usize)?, argc)?;
+                    let bits = *env.heap.arr_callback_bits.get(usize::from(memo).checked_sub(8)?)?;
+                    (bits != 0).then_some((ip as u32, (memo, bits)))
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(base) = env.ic_base {
+            let mut k = base;
+            let direct_on = super::direct_ic_miss_enabled();
+            for (ip, i) in proto.code.iter().enumerate() {
+                match i {
+                    crate::bytecode::Instr::GetProp { .. }
+                    | crate::bytecode::Instr::SetProp { .. } => {
+                        let direct = direct_on && !ic_identity_keyed(&proto.code, ip);
+                        func.ic_sites.insert(ip as u32, (k, direct));
+                        k += 1;
+                    }
+                    _ => {}
+                }
             }
         }
-    }
-    let alloc = alloc::allocate(&func, None);
-    let code = emit::emit(&func, &alloc, &plans.prop_key_ids, &env.shared_stubs)?;
+        let alloc = alloc::allocate(&func, None);
+        let code = emit::emit(&func, &alloc, &plans.prop_key_ids, &env.shared_stubs)?;
+        Some((func, alloc, code))
+    };
+    let (func, alloc, code) = compile(false)?;
     // The reads built knowing nothing of their receivers: the ones a replan
     // may build better (`Jit::opt_slow_read_due`).
     let opt_slow_helper = crate::vm::jit_opt_get_prop_slow as *const () as u64;
@@ -1800,6 +1821,17 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
             func.inlined,
         );
     }
+    let iter_code = env
+        .iter_next
+        .then(|| compile(true))
+        .flatten()
+        .map(|(f, _, code)| {
+            if crate::jitlog_enabled() && code.d3_commits().is_none() {
+                eprintln!("[jit] Tier O fn{func_id} makes result objects ({})", emit::d3_reject_reason(&f));
+            }
+            code
+        })
+        .filter(|code| code.d3_commits().is_some());
     let has_globals = super::proto_has_direct_globals(&proto.code)
         || func
             .inlined_callees
@@ -1811,6 +1843,8 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         inlined_callees: func.inlined_callees,
         has_globals,
         osr_handlers: func.osr_handlers,
+        iter_code,
+        iter_next: env.iter_next,
     })
 }
 
@@ -1850,6 +1884,7 @@ struct ParkedOpt {
     body_gen: u32,
     inlined_callees: Option<Vec<u32>>,
     d3_entry: u64,
+    iter_entry: u64,
     #[cfg(not(feature = "safe-sandbox"))]
     d3_arg_mask: u8,
     non_d3: bool,
@@ -2143,6 +2178,7 @@ impl super::Jit {
             body_gen,
             inlined_callees: self.opt_inlined_callees.remove(&func_id),
             d3_entry: self.d3_table.get(i).copied().unwrap_or(0),
+            iter_entry: self.iter_entry(func_id),
             #[cfg(not(feature = "safe-sandbox"))]
             d3_arg_mask: self.d3_arg_mask.get(i).copied().unwrap_or(0b111),
             non_d3: self.opt_non_d3.contains(&func_id),
@@ -2215,6 +2251,7 @@ impl super::Jit {
                 #[cfg(not(feature = "safe-sandbox"))]
                 self.set_d3_arg_mask(func_id, o.d3_arg_mask);
             }
+            self.set_iter_entry(func_id, o.iter_entry);
         }
         self.cross_code_epoch = self.cross_code_epoch.wrapping_add(1);
         self.cross_parked.remove(&func_id);
@@ -2429,7 +2466,7 @@ impl super::Jit {
         install: OptInstall,
         made: Made,
     ) -> Result<(), OptInstall> {
-        let Made { code, plain, inlined_callees, has_globals, .. } = made;
+        let Made { code, plain, inlined_callees, has_globals, iter_code, iter_next, .. } = made;
         let Some((f, d3_entry, d3_arg_mask, d3_switch_tail)) = emit::publish(code) else {
             return Err(install);
         };
@@ -2551,6 +2588,22 @@ impl super::Jit {
             self.opt_non_d3.remove(&func_id);
         } else {
             self.opt_non_d3.insert(func_id);
+        }
+        if !iter_next && self.is_iter_next(func_id) {
+            // Noted while this one was made.
+            self.replace_opt(func_id);
+        } else if let Some(code) = iter_code.filter(|_| {
+            !needs_frame
+                && self
+                    .cross_table
+                    .get(func_id as usize)
+                    .is_some_and(|r| (r.dyn_flags & super::CROSS_DYN_OK) != 0)
+        }) {
+            if let Some((f, entry, ..)) = emit::publish(code) {
+                let (a, n) = f.code_span();
+                crate::vm::prof::pc::register(a, n, || Self::perf_map_label_at(func_id, proto, "tier-o-next"));
+                self.set_iter_fn(func_id, f, entry & !1);
+            }
         }
         Ok(())
     }

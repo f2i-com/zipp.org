@@ -630,6 +630,11 @@ pub(crate) enum Op {
         slot: u32,
         slow: PropSlow,
     },
+    /// The `done` (a Bool) of the step this body returns the value of, or
+    /// `ITER_RAW` (an I32) when it returns a result object
+    /// (`hoist::iter_results`). Written where the caller reads it
+    /// (`JitHotTables::iter_done`).
+    IterDone(V),
     /// An object literal of a known plan and shape (Tier C's baked form):
     /// a ready object filled directly from SSA `vals` (deferring window flush
     /// to cold `jit_finalize_object_thin` on ready-pool miss).
@@ -1817,6 +1822,7 @@ impl Op {
             | Op::LenOf { obj: a }
             | Op::ForInKeys { obj: a, .. }
             | Op::UpvalSet(_, a)
+            | Op::IterDone(a)
             | Op::I32ToF64(a)
             | Op::TaggedToF64(a)
             | Op::F64ToI32(a)
@@ -2156,6 +2162,7 @@ impl Op {
             | Op::LenOf { obj: a }
             | Op::ForInKeys { obj: a, .. }
             | Op::UpvalSet(_, a)
+            | Op::IterDone(a)
             | Op::I32ToF64(a)
             | Op::TaggedToF64(a)
             | Op::F64ToI32(a)
@@ -2620,6 +2627,9 @@ pub(crate) struct Func {
     pub(crate) upval_vals: bool,
     pub(crate) is_strict: bool,
     pub(crate) lexical_this: bool,
+    /// Made by `hoist::iter_results`: only its direct entry is used, through
+    /// `Jit::iter_table`.
+    pub(crate) iter_result: bool,
     pub(crate) d3_proto_ok: bool,
     pub(crate) d3_mut_callees: rustc_hash::FxHashSet<u32>,
     /// Class-method callee `fid`s proven to return `undefined` on all paths
@@ -7681,6 +7691,7 @@ fn build_with(
         upval_vals: p.upvalues_are_vals(),
         is_strict: p.is_strict,
         lexical_this: p.lexical_this,
+        iter_result: false,
         d3_proto_ok,
         d3_mut_callees: rustc_hash::FxHashSet::default(),
         d3_void_callees: rustc_hash::FxHashSet::default(),

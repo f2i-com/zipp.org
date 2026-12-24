@@ -1,0 +1,48 @@
+getters 44850 2 d150,v150,d150,v150
+truthy 1234undefined678910111213141516171819202122232425262728293031323334353637383940
+novalue 360
+odd results 1275
+bad 1 TypeError 31
+bad null TypeError 31
+bad undefined TypeError 31
+bad x TypeError 31
+bad true TypeError 31
+bad Symbol(Symbol.iterator) TypeError 31
+throws r310
+return calls 3
+cached next 780
+one get 34 5
+notfn undefined TypeError
+ret
+notfn undefined empty
+notfn undefined TypeError
+notfn undefined TypeError
+notfn undefined TypeError
+notfn number TypeError
+ret
+notfn number empty
+notfn number TypeError
+notfn number TypeError
+notfn number TypeError
+notfn object TypeError
+ret
+notfn object empty
+notfn object TypeError
+notfn object TypeError
+notfn object TypeError
+types s22s2
+list 19900:200,19900:200,TypeError47false-8119,19900:200,19900:200,19900:200,19900:200,19900:200,19900:200,TypeError47false-8119
+queue true  
+chain 319600
+tree 125250
+map 10000 0,1,4,9,16 0,2,4,6 3 4 6 1
+recursive 254
+self call 867
+frozen 210:20 0:61
+arguments 31
+patterns 1275
+box 58:59:60,58:59:60,58:59:60,58:59:60,58:59:61
+cell 59:1770/58,59:1770/58,59:1770/58,59:1485s56575859/58
+swap 15990004 3998 3999 64
+await 36
+yield* 1:,2:1,3:2,4:3,5:4,6:5,7:6,8:7,9:8 end

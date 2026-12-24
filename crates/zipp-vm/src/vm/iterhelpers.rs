@@ -119,6 +119,12 @@ impl<'p> Vm<'p> {
         iter: Value,
         next: Value,
     ) -> Result<Option<Value>, Thrown> {
+        if let Some(step) = self.iter_value_step(iter, next)? {
+            if step.is_some() {
+                self.note_iterator_drain_step()?;
+            }
+            return Ok(step);
+        }
         self.with_host_roots(&[iter, next], |vm| {
             let res = vm.call_value(next, iter, &[])?;
             if !vm.is_object_value(res) {
@@ -132,6 +138,27 @@ impl<'p> Vm<'p> {
             }
             Ok(val)
         })
+    }
+
+    /// A step of `iter` in the entry its `next` has for iterations
+    /// (`iter_direct_step`): the value, or `None` at the end. `None`, with
+    /// nothing done, when it has none: the caller calls it. The caller roots
+    /// both.
+    pub(crate) fn iter_value_step(&mut self, iter: Value, next: Value) -> Result<Option<Option<Value>>, Thrown> {
+        #[cfg(jit_native)]
+        match self.iter_direct_step(iter, next) {
+            Some(IterStep::Value(v)) => return Ok(Some(Some(v))),
+            Some(IterStep::End) => return Ok(Some(None)),
+            Some(IterStep::Raw(res)) => {
+                if !self.is_object_value(res) {
+                    return Err(Thrown::from_static("TypeError: iterator result is not an object"));
+                }
+                return self.with_host_roots(&[res], |vm| vm.iter_step_value(res)).map(Some);
+            }
+            None => self.note_iter_next(next),
+        }
+        let _ = (iter, next);
+        Ok(None)
     }
 
     /// `v[key]` for an object the caller reads again and nothing else may

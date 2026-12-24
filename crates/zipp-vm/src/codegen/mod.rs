@@ -5239,7 +5239,10 @@ pub(crate) struct JitHotTables {
     /// Hot cache-line copy of `Vm::jit_route_dirty`: `1` when a global slot's
     /// route changed under running native code (`LoadGlobal` / `StoreGlobal`).
     pub(crate) route_dirty: u8,
-    pub(crate) _pad_globals: u8,
+    /// What the last body entered through `Jit::iter_table` returned: a
+    /// step's value (`ITER_VALUE`), the end (`ITER_END`) or a result object
+    /// (`ITER_RAW`).
+    pub(crate) iter_done: u8,
     /// Hot cache-line copy of `Vm::globals.as_mut_ptr()` (pre-allocated once
     /// at boot, never reallocates), colocated with `route_dirty` so every
     /// `LoadGlobal` / `StoreGlobal` hits L1D CL0.
@@ -5247,6 +5250,14 @@ pub(crate) struct JitHotTables {
 }
 
 const _: () = assert!(core::mem::size_of::<JitHotTables>() == 64);
+
+/// `Jit::iter_table`: a function called as an iterator's `next` that has no
+/// entry for it.
+pub(crate) const ITER_NOTED: u64 = 1;
+/// `JitHotTables::iter_done`.
+pub(crate) const ITER_VALUE: u8 = 0;
+pub(crate) const ITER_END: u8 = 1;
+pub(crate) const ITER_RAW: u8 = 2;
 
 /// Per-function JIT state: call counts, compiled code, and a blacklist of
 /// functions that aren't eligible (so we don't re-attempt them every tick).
@@ -5323,6 +5334,18 @@ pub struct Jit {
     /// Direct Tier-O-to-Tier-O register-call entry pointers, indexed by `func_id`
     /// (`0` = no D3 entry). Cleared on every eviction or non-Tier-O recompile.
     pub(crate) d3_table: Vec<u64>,
+    /// As `d3_table`, for functions an iteration calls as an iterator's
+    /// `next` (`note_iter_next`): the entry returns the step's value itself
+    /// and leaves its `done` in `hot.iter_done`, in place of a result object
+    /// (`opt::hoist::iter_results`). `ITER_NOTED` where there is none yet.
+    pub(crate) iter_table: Vec<u64>,
+    pub(crate) iter_table_raw: u64,
+    pub(crate) iter_table_len: u32,
+    /// A result object a compiled step was given, on its way to
+    /// `jit_iter_step_raw`.
+    pub(crate) iter_raw_bits: u64,
+    /// The code of `iter_table`'s entries.
+    iter_fns: FxHashMap<u32, JitFn>,
     /// Bitmask of positional JS arguments read by `func_id`'s D3 body
     /// (`bit 0` = arg 0 / `Param(1)`, `bit 1` = arg 1 / `Param(2)`, `bit 2` = arg 2 / `Param(3)`).
     #[cfg(not(feature = "safe-sandbox"))]
@@ -6084,6 +6107,9 @@ impl Jit {
         for e in self.d3_table.iter_mut() {
             *e = 0;
         }
+        for e in self.iter_table.iter_mut() {
+            *e = (*e).min(ITER_NOTED);
+        }
         self.hot.d3_evict_gen = self.hot.d3_evict_gen.wrapping_add(1);
         self.d3_tainted.0.fill(0);
         self.hot.d3_tainted_any = 0;
@@ -6803,6 +6829,7 @@ impl Jit {
             shared_stubs,
             route_epoch,
             opt_non_d3: self.opt_non_d3.clone(),
+            iter_next: false,
         };
         self.osr_compile(func_id, head, env, plans);
     }
@@ -6912,8 +6939,60 @@ impl Jit {
         }
     }
 
+    /// `func_id` is called as an iterator's `next` by an iteration: its Tier O
+    /// body gets an entry for that.
+    #[inline]
+    pub(crate) fn note_iter_next(&mut self, func_id: u32) {
+        if self.iter_table.get(func_id as usize).is_none_or(|&e| e == 0) {
+            self.note_iter_next_new(func_id);
+        }
+    }
+
+    #[cold]
+    fn note_iter_next_new(&mut self, func_id: u32) {
+        if !crate::vm::opt_iter_direct_enabled() {
+            return;
+        }
+        let i = func_id as usize;
+        if self.iter_table.len() <= i {
+            self.iter_table.resize(i + 1, 0);
+            self.iter_table_raw = self.iter_table.as_ptr() as u64;
+            self.iter_table_len = self.iter_table.len() as u32;
+        }
+        self.iter_table[i] = ITER_NOTED;
+        self.replace_opt(func_id);
+    }
+
+    pub(crate) fn is_iter_next(&self, func_id: u32) -> bool {
+        self.iter_table.get(func_id as usize).is_some_and(|&e| e != 0)
+    }
+
+    /// The entry in `iter_table`, or 0.
+    #[inline]
+    pub(crate) fn iter_entry(&self, func_id: u32) -> u64 {
+        self.iter_table.get(func_id as usize).copied().filter(|&e| e > ITER_NOTED).unwrap_or(0)
+    }
+
+    /// `code`, whose direct entry is `entry`, serves `func_id`'s steps for as
+    /// long as its present body does.
+    pub(crate) fn set_iter_fn(&mut self, func_id: u32, code: JitFn, entry: u64) {
+        self.set_iter_entry(func_id, entry);
+        if let Some(old) = self.iter_fns.insert(func_id, code) {
+            self.retired_fns.push(old);
+        }
+    }
+
+    pub(crate) fn set_iter_entry(&mut self, func_id: u32, entry: u64) {
+        if let Some(e) = self.iter_table.get_mut(func_id as usize) {
+            if *e != 0 {
+                *e = entry.max(ITER_NOTED);
+            }
+        }
+    }
+
     pub(crate) fn set_d3_entry(&mut self, func_id: u32, entry: u64) {
         let i = func_id as usize;
+        self.set_iter_entry(func_id, 0);
         if entry == 0 {
             if let Some(slot) = self.d3_table.get_mut(i) {
                 if *slot != 0 {
@@ -7306,6 +7385,7 @@ impl Jit {
                     shared_stubs,
                     route_epoch,
                     opt_non_d3: self.opt_non_d3.clone(),
+                    iter_next: self.is_iter_next(func_id),
                 };
                 let install = opt::OptInstall {
                     proto,

@@ -469,6 +469,13 @@ env_off_switch! {
     fn define_fn_name_fast_enabled() = "ZIPP_NO_DEFINE_FN_NAME_FAST"
 }
 
+#[cfg(jit_native)]
+env_off_switch! {
+    /// `ZIPP_NO_OPT_ITER_DIRECT=1`: an iterator's `next` gets no entry that
+    /// makes no result object (`Jit::iter_table`).
+    fn opt_iter_direct_enabled() = "ZIPP_NO_OPT_ITER_DIRECT"
+}
+
 #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
 env_off_switch! {
     /// `ZIPP_NO_OPT_RX_LIT_ELIDE=1`: disable Tier O single-use inline regex
@@ -6249,6 +6256,10 @@ pub struct Vm<'p> {
     /// for that exit, so legal recursion / caught throws don't evict hot regions.
     #[cfg(jit_native)]
     osr_deopt_exempt: bool,
+    /// An iterator and the result object its step gave compiled code that
+    /// could not read it (`jit_iter_step_raw`): the interpreter, which resumes
+    /// at that step, takes it from here.
+    pub(crate) iter_raw_step: (Value, Value),
     /// Heap strings interned AT REGION-COMPILE TIME for the region's multi-char
     /// string `LoadConst`s (their bits are embedded in the native code as
     /// immediates). A GC ROOT: compiled code is not traced, so without this the
@@ -6832,6 +6843,8 @@ mod iter_jit;
 mod iterhelpers;
 mod locale_tag;
 mod misc_methods;
+#[cfg(jit_native)]
+pub(crate) use misc_methods::IterStep;
 pub(crate) mod native;
 #[cfg(jit_native)]
 mod object_literal_jit;
