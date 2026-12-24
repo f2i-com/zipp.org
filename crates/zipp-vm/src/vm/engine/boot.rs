@@ -1193,6 +1193,7 @@ impl<'p> Vm<'p> {
             default_ta_iter: Value::UNDEFINED,
             iter_proto_memo: Default::default(),
             gen_next_memo: Default::default(),
+            gen_return_memo: Default::default(),
             #[cfg(jit_native)]
             gen_iter_memo: Default::default(),
             #[cfg(jit_native)]

@@ -746,6 +746,23 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// IteratorClose of a sync generator whose `return` is the intrinsic:
+    /// `generator_method(idx, "return", [])`, whose result object nobody sees.
+    pub(crate) fn generator_close(&mut self, idx: u32) -> Result<(), Thrown> {
+        let (state, fid, closure) = match self.heap.get(idx) {
+            HeapObj::Generator(g) => (g.state, g.func, g.closure),
+            _ => return Ok(()),
+        };
+        match state {
+            GenState::Completed => Ok(()),
+            GenState::Running => Err(Thrown::from_static("TypeError: generator is already running")),
+            GenState::Suspended(ip) => {
+                let input = GenResumeMode::Return(Value::UNDEFINED);
+                self.gen_resume_step(idx, fid, closure, ip, input).map(|_| ())
+            }
+        }
+    }
+
     /// `generator_method(idx, "next", [undefined])` as a [`GenStep`], without
     /// the iterator-result object (`None`: `idx` is not a sync generator).
     pub(crate) fn generator_next_step(&mut self, idx: u32) -> Result<Option<GenStep>, Thrown> {
@@ -842,6 +859,18 @@ impl<'p> Vm<'p> {
         if let GenResumeMode::Next(v) = input {
             if let Some(step) = self.gen_native_step_done(idx, v) {
                 return step.map(Some);
+            }
+        }
+        // A `return` with no `try` open where the body stopped, nor a `yield*`
+        // there to forward it to, runs none of the body: the generator is
+        // complete, without its window going back onto the register file.
+        if let GenResumeMode::Return(v) = input {
+            if matches!(self.heap.get(idx), HeapObj::Generator(g) if g.handlers.is_empty())
+                && !matches!(self.func(fid as usize).code.get(resume_ip), Some(Instr::YieldDelegate { .. }))
+                && (self.gen_args_obj.is_empty() || !self.gen_args_obj.contains_key(&idx))
+            {
+                self.gen_complete(idx);
+                return Ok(Some(GenStep::Done(v)));
             }
         }
         let (saved, saved_handlers, gen_callee) = match self.heap.get_mut(idx) {

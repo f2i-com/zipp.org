@@ -6179,6 +6179,8 @@ pub struct Vm<'p> {
     /// rechecked on every use. A pipeline of generators steps several
     /// generator functions in turn, and one proof was the other's each time.
     gen_next_memo: [std::cell::Cell<construct::GenNextProof>; 16],
+    /// The same of a generator's `return`.
+    gen_return_memo: [std::cell::Cell<construct::GenNextProof>; 4],
     /// The same of a generator's `@@iterator` (`Vm::gen_iterator_pristine`).
     #[cfg(jit_native)]
     gen_iter_memo: [std::cell::Cell<construct::GenIterProof>; 16],

@@ -1,0 +1,9 @@
+[89,0,0,5,{"value":5,"done":true},{"done":true},{"value":6,"done":true},{"value":7,"done":true},{"done":true},{"done":true},{"value":"cleanup","done":false},{"value":8,"done":true},{"done":true},{"value":"other","done":true},{"value":10,"done":true},{"done":true},"from finally",{"done":true},{"value":"late","done":true},{"value":3,"done":true},[0,7,3],{"value":"sent","done":false},{"value":"bye","done":true},{"done":true},["in","out","mine","mine","from finally","in","out","sent"]]
+[89,7,14,5,{"value":5,"done":true},{"done":true},{"value":6,"done":true},{"value":7,"done":true},{"done":true},{"done":true},{"value":"cleanup","done":false},{"value":8,"done":true},{"done":true},{"value":"other","done":true},{"value":10,"done":true},{"done":true},"from finally",{"done":true},{"value":"late","done":true},{"value":3,"done":true},[3,7,3],{"value":"sent","done":false},{"value":"bye","done":true},{"done":true},["in","out","mine","mine","from finally","in","out","sent"]]
+closed 8000
+["TypeError",1,"TypeError"]
+35 ["own",true,"proto","proto"] ["proto","TypeError",1] 0
+50 50 50 50 51 152 0 0 1
+[{"done":true},{"done":true},{"done":true},{"done":true},{"done":true},{"done":true}] [{"value":1,"done":true},{"value":1,"done":true},{"value":1,"done":true},{"value":1,"done":true},{"value":1,"done":true},{"value":1,"done":true}]
+9000 600
+[4,4,4,4,6,6,4] 800

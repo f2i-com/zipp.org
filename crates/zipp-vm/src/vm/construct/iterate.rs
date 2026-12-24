@@ -1344,9 +1344,13 @@ impl<'p> Vm<'p> {
         } else {
             3
         };
-        let memo_cell = &self.gen_next_memo[first as usize & memo_mask];
+        // `return`, which every loop left early asks, has a memo of its own.
+        let (memo_cell, memoized) = match id {
+            GEN_RETURN => (&self.gen_return_memo[first as usize & 3], true),
+            _ => (&self.gen_next_memo[first as usize & memo_mask], id == GEN_NEXT),
+        };
         let memo = memo_cell.get();
-        if id == GEN_NEXT
+        if memoized
             && memo.first_ver != 0
             && memo.first == first
             && self.heap.version_of(first).wrapping_add(1) == memo.first_ver
@@ -1373,7 +1377,7 @@ impl<'p> Vm<'p> {
                     && v.is_heap()
                     && matches!(self.heap.get(v.heap_index()), HeapObj::Native(n) if *n == id);
                 // A proof made within two levels names everything it read.
-                if ok && id == GEN_NEXT && depth < 2 {
+                if ok && memoized && depth < 2 {
                     memo_cell.set(GenNextProof {
                         first,
                         first_ver: self.heap.version_of(first).wrapping_add(1),
@@ -1391,6 +1395,13 @@ impl<'p> Vm<'p> {
             };
         }
         false
+    }
+
+    /// [`Self::gen_method_pristine`] of `@@iterator`, which every loop over a
+    /// generator asks as it starts, with a memo of its last proof.
+    #[cfg(not(jit_native))]
+    pub(crate) fn gen_iterator_pristine(&self, idx: u32) -> bool {
+        self.gen_method_pristine(idx, "@@iterator")
     }
 
     /// [`Self::gen_method_pristine`] of `@@iterator`, which every loop over a
@@ -1813,7 +1824,7 @@ impl<'p> Vm<'p> {
     pub(crate) fn get_iterator_direct(&mut self, v: Value) -> Result<Value, Thrown> {
         if v.is_heap()
             && matches!(self.heap.get(v.heap_index()), HeapObj::Generator(_))
-            && self.gen_method_pristine(v.heap_index(), "@@iterator")
+            && self.gen_iterator_pristine(v.heap_index())
         {
             return Ok(v);
         }
@@ -1895,7 +1906,7 @@ impl<'p> Vm<'p> {
                 // Iterator objects the engine drives directly; a generator
                 // only while its `@@iterator` is the intrinsic (a patched
                 // one is called, below).
-                HeapObj::Generator(_) if self.gen_method_pristine(idx, "@@iterator") => return Ok(v),
+                HeapObj::Generator(_) if self.gen_iterator_pristine(idx) => return Ok(v),
                 HeapObj::AsyncGenerator(_) | HeapObj::Iterator { .. } | HeapObj::IterHelper(_) => {
                     return Ok(v)
                 }
@@ -2023,7 +2034,7 @@ impl<'p> Vm<'p> {
         }
         let drain = match self.heap.get(v.heap_index()) {
             // A generator with a patched `@@iterator` calls it (below).
-            HeapObj::Generator(_) if self.gen_method_pristine(v.heap_index(), "@@iterator") => {
+            HeapObj::Generator(_) if self.gen_iterator_pristine(v.heap_index()) => {
                 DestructureIter::Existing
             }
             // An ITERATOR OBJECT is iterable through the protocol and nothing
@@ -2174,7 +2185,9 @@ impl<'p> Vm<'p> {
         let mut n = 0usize;
         let mut iter_done = false;
         while n < lim {
-            if let Some(step) = self.iter_value_step(iter, next)? {
+            if is_gen {
+                // Stepped below, as a value.
+            } else if let Some(step) = self.iter_value_step(iter, next)? {
                 let Some(value) = step else {
                     iter_done = true;
                     break;
@@ -2631,8 +2644,7 @@ impl<'p> Vm<'p> {
         // GetMethod below's, as for any iterator.
         match self.heap.get(iter.heap_index()) {
             HeapObj::Generator(_) if self.gen_method_pristine(iter.heap_index(), "return") => {
-                self.generator_method(iter.heap_index(), "return", &[])?;
-                return Ok(());
+                return self.generator_close(iter.heap_index());
             }
             // A built-in iterable GetIterator left as itself is walked
             // positionally only after `builtin_iter_pristine` proved no
