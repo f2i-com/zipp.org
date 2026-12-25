@@ -2747,13 +2747,13 @@ pub struct HeapHelperAddrs {
     pub char_code_at_intrinsic_bits: u64,
     /// The boot DataView accessors, for `Op::DvIntrinsic` and its kin.
     pub dv: DvFacts,
-    pub str_to_lower_intrinsic_bits: u64,
-    pub str_to_upper_intrinsic_bits: u64,
     /// Compile-time `%String.prototype%` version + live data-slot pointers
     /// (`*const Value as u64`) for `STR_PROTO_FAST_NAMES` (`0` = absent or accessor).
     pub str_proto_ver: u32,
     pub str_proto_setup_clean: bool,
     pub str_proto_slot_ptrs: [u64; STR_PROTO_FAST_COUNT],
+    /// The boot methods of `STR_PROTO_FAST_NAMES`, 0 for one that is not there.
+    pub str_proto_fast_bits: [u64; STR_PROTO_FAST_COUNT],
     /// The same for `%Array.prototype%` and `ARR_PROTO_FAST_NAMES`.
     pub arr_proto_ver: u32,
     pub arr_proto_slot_ptrs: [u64; ARR_PROTO_FAST_COUNT],
@@ -3010,11 +3010,10 @@ impl HeapHelperAddrs {
             arr_species: self.arr_species,
             char_code_at_intrinsic_bits: self.char_code_at_intrinsic_bits,
             dv: self.dv,
-            str_to_lower_intrinsic_bits: self.str_to_lower_intrinsic_bits,
-            str_to_upper_intrinsic_bits: self.str_to_upper_intrinsic_bits,
             str_proto_ver: self.str_proto_ver,
             str_proto_setup_clean: self.str_proto_setup_clean,
             str_proto_slot_ptrs: self.str_proto_slot_ptrs,
+            str_proto_fast_bits: self.str_proto_fast_bits,
             arr_proto_ver: self.arr_proto_ver,
             arr_proto_slot_ptrs: self.arr_proto_slot_ptrs,
             kind_proto_vers: self.kind_proto_vers,

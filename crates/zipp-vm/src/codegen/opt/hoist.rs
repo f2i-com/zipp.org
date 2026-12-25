@@ -2250,6 +2250,7 @@ fn is_guard_licm_op(
         | Op::ClassConst { .. }
         | Op::PrivOnce { .. } => !loop_reshapes,
         Op::GuardCharCodeStr(_)
+        | Op::GuardStrFn(..)
         | Op::GuardSuper { .. }
         | Op::GuardNew { .. }
         | Op::GuardArrIter
@@ -2998,6 +2999,7 @@ struct GvnEnv {
     slots: FxHashMap<(V, u32), V>,
     char_code_strs: FxHashMap<V, V>,
     guard_char_code_strs: FxHashMap<V, V>,
+    guard_str_fns: FxHashMap<(V, super::build::StrFn), V>,
     /// `DvIntrinsic` accessors proved, `DvBase` and `DvLen` by their view.
     dv_slots: Vec<u8>,
     dv_bases: FxHashMap<V, V>,
@@ -3025,6 +3027,7 @@ fn keeps_captures(op: &Op) -> bool {
         || matches!(
             op,
             Op::CharCodeAt { .. }
+                | Op::StrHas { .. }
                 | Op::AddIK(..)
                 | Op::AddI(..)
                 | Op::SubI(..)
@@ -3129,6 +3132,7 @@ impl GvnEnv {
         self.slots.clear();
         self.char_code_strs.clear();
         self.guard_char_code_strs.clear();
+        self.guard_str_fns.clear();
         self.dv_slots.clear();
         self.dv_bases.clear();
         self.dv_lens.clear();
@@ -3154,6 +3158,7 @@ impl GvnEnv {
         self.array_fns.clear();
         self.char_code_strs.clear();
         self.guard_char_code_strs.clear();
+        self.guard_str_fns.clear();
         self.dv_slots.clear();
     }
 
@@ -4020,6 +4025,15 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                         None
                     }
                 }
+                Op::GuardStrFn(obj, which) => {
+                    let key = (resolve(&subst, obj), which);
+                    if let Some(&prev) = env.guard_str_fns.get(&key) {
+                        Some(Some(prev))
+                    } else {
+                        env.guard_str_fns.insert(key, v);
+                        None
+                    }
+                }
                 Op::GuardCharCodeStr(obj) => {
                     let obj = resolve(&subst, obj);
                     if let Some(&prev) = env.guard_char_code_strs.get(&obj) {
@@ -4877,6 +4891,7 @@ fn is_fusible_branch_op(op: &Op, has_prop_fuse: bool) -> bool {
             | Op::StrictEqAtom { .. }
             | Op::IsNullish { .. }
             | Op::TypeOfIs { .. }
+            | Op::StrHas { .. }
             | Op::IsFid { .. }
             | Op::IsClassPoly { .. }
             | Op::IsProtoPoly { .. }
@@ -8528,6 +8543,8 @@ fn op_allows_virt_fs(op: &Op) -> bool {
         Op::Length { pure_deopt: true, .. }
             | Op::CharCodeStr(_)
             | Op::GuardCharCodeStr(_)
+            | Op::GuardStrFn(..)
+            | Op::StrHas { .. }
             | Op::CharCodeAt { .. }
             | Op::DvIntrinsic { .. }
             | Op::DvBase(_)

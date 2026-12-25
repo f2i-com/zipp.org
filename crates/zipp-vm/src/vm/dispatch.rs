@@ -4807,19 +4807,11 @@ impl<'p> Vm<'p> {
                 .get("charCodeAt")
                 .copied()
                 .unwrap_or(0),
-            str_to_lower_intrinsic_bits: self
-                .str_proto_baseline
-                .get("toLowerCase")
-                .copied()
-                .unwrap_or(0),
-            str_to_upper_intrinsic_bits: self
-                .str_proto_baseline
-                .get("toUpperCase")
-                .copied()
-                .unwrap_or(0),
             str_proto_ver,
             str_proto_setup_clean: self.heap.hot.str_proto_flags & crate::heap::STR_PROTO_SETUP_CLEAN != 0,
             str_proto_slot_ptrs,
+            str_proto_fast_bits: crate::codegen::STR_PROTO_FAST_NAMES
+                .map(|name| self.str_proto_baseline.get(name).copied().unwrap_or(0)),
             arr_proto_ver,
             arr_proto_slot_ptrs,
             kind_proto_vers,

@@ -404,7 +404,7 @@ impl SlotCarry {
             Op::LoadSlotOrSlow { .. } | Op::GetPropShape { .. }
             | Op::AddStrPure(_, _, super::build::StrAddMode::Inline)
             | Op::Param(_) | Op::Phi(_) | Op::Box(_) | Op::AddIK(..)
-            | Op::CharCodeAt { .. } | Op::CmpI(..) | Op::GuardCharCodeStr(_)
+            | Op::CharCodeAt { .. } | Op::CmpI(..) | Op::GuardCharCodeStr(_) | Op::GuardStrFn(..) | Op::StrHas { .. }
             | Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::StaticVals { .. } | Op::GuardFid { .. }
             | Op::HotVals(_) | Op::InBitmaskI(..) | Op::InRangeI(..)
             | Op::IsClassPoly { .. } | Op::IsProtoPoly { .. } | Op::LoadProtoSlot { .. }
@@ -752,11 +752,31 @@ enum ColdTask {
         unchanged: DynamicLabel,
         ch_lo: i32,
     },
+    /// `Op::GuardStrFn` of a string that has no mirror word yet, or of what
+    /// is no string.
+    StrFnPin { lbl: DynamicLabel, done: DynamicLabel, obj: V, d: u8, fail: DynamicLabel },
+    /// `Op::StrHas` of a String whose bytes are not in memory: packed in its
+    /// mirror word (`packed`, the offset in rax), or for the helper (`slow`).
+    StrHasSlow {
+        packed: DynamicLabel,
+        slow: DynamicLabel,
+        ptr: V,
+        obj: V,
+        at: Option<V>,
+        lit: super::build::StrLit,
+        bits: u64,
+        end: bool,
+        yes: DynamicLabel,
+        no: DynamicLabel,
+        stub: DynamicLabel,
+    },
+    /// `trim()` of an ASCII text in memory, at r11, of the string in slot rcx.
+    StrTrimHeap { lbl: DynamicLabel, slow: DynamicLabel, unchanged: DynamicLabel },
     StrCaseSlow {
         lbl: DynamicLabel,
         done: DynamicLabel,
         obj: V,
-        upper: bool,
+        fold: super::build::StrFold,
         d: u8,
         s: u32,
         ip: u32,
@@ -1966,6 +1986,93 @@ impl Em<'_> {
         check(&self.f.insts, v, 8, &mut seen, &mut seen_len)
     }
 
+    /// `Op::StrHas`: equal flags for yes, or on to `no`. The first bytes of
+    /// the string at `ptr`, the ones from `at`, or its last (`end`).
+    #[allow(clippy::too_many_arguments)]
+    fn str_has(
+        &mut self,
+        ptr: V,
+        obj: V,
+        at: Option<V>,
+        lit: super::build::StrLit,
+        bits: u64,
+        end: bool,
+        yes: DynamicLabel,
+        no: DynamicLabel,
+        stub: DynamicLabel,
+    ) {
+        let (packed, slow) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        let text = lit.bytes();
+        let n = text.len() as i32;
+        // rax: where in the string the text must be.
+        if let Some(at) = at {
+            self.index_to_rax(at, slow);
+            dynasm!(self.ops ; test eax, eax ; js => slow);
+        }
+        let ro = self.gpr(obj, RDX);
+        dynasm!(self.ops
+            ; mov ecx, Rd(ro)
+            ; mov r10, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
+        );
+        // A mirror word past 1 says that the length beside it is there too.
+        let rp = self.gpr(ptr, R11);
+        dynasm!(self.ops
+            ; cmp Rq(rp), 1
+            ; jle => packed
+        );
+        self.str_has_room(at.is_some(), n, end, no);
+        let part = |i: i32, w: i32| -> i64 {
+            (0..w).fold(0, |x, k| x | (text[(i + k) as usize] as i64) << (8 * k))
+        };
+        // The text in pieces of a register's size, the last of which may
+        // take in bytes of the one before.
+        let w = [8, 4, 2, 1].into_iter().find(|&w| w <= n).expect("the text is not empty");
+        let mut i = 0;
+        loop {
+            match (at.is_some() || end, w) {
+                (true, 8) => dynasm!(self.ops ; mov r10, QWORD part(i, 8) ; cmp [Rq(rp) + rax + i], r10),
+                (false, 8) => dynasm!(self.ops ; mov r10, QWORD part(i, 8) ; cmp [Rq(rp) + i], r10),
+                (true, 4) => dynasm!(self.ops ; cmp DWORD [Rq(rp) + rax + i], part(i, 4) as i32),
+                (false, 4) => dynasm!(self.ops ; cmp DWORD [Rq(rp) + i], part(i, 4) as i32),
+                (true, 2) => dynasm!(self.ops ; movzx ecx, WORD [Rq(rp) + rax + i] ; cmp ecx, part(i, 2) as i32),
+                (false, 2) => dynasm!(self.ops ; movzx ecx, WORD [Rq(rp) + i] ; cmp ecx, part(i, 2) as i32),
+                (true, _) => dynasm!(self.ops ; movzx ecx, BYTE [Rq(rp) + rax + i] ; cmp ecx, part(i, 1) as i32),
+                (false, _) => dynasm!(self.ops ; movzx ecx, BYTE [Rq(rp) + i] ; cmp ecx, part(i, 1) as i32),
+            }
+            if i + w == n {
+                break;
+            }
+            dynasm!(self.ops ; jne => no);
+            i = (i + w).min(n - w);
+        }
+        self.deferred_cold.push(ColdTask::StrHasSlow { packed, slow, ptr, obj, at, lit, bits, end, yes, no, stub });
+    }
+
+    /// The string in slot rcx (its lengths at r10) has `n` bytes from rax on,
+    /// or from its start; for `end`, rax becomes where its last `n` begin.
+    fn str_has_room(&mut self, at: bool, n: i32, end: bool, no: DynamicLabel) {
+        if end {
+            dynasm!(self.ops
+                ; mov rax, [r10 + rcx * 8]
+                ; sub rax, n
+                ; jb => no
+            );
+        } else if at {
+            dynasm!(self.ops
+                ; mov rcx, [r10 + rcx * 8]
+                ; sub rcx, n
+                ; jb => no
+                ; cmp rax, rcx
+                ; ja => no
+            );
+        } else {
+            dynasm!(self.ops
+                ; cmp QWORD [r10 + rcx * 8], n
+                ; jb => no
+            );
+        }
+    }
+
     /// Branch-ordering hint for `Op::Length`: true when `obj` (or another load
     /// from the exact same `(vals, slot)` / `(base, shape, slot)`) is used by a
     /// string op (`CharCodeStr`, `GuardCharCodeStr`, `CharCodeAt`, `StrCase`, or
@@ -1976,6 +2083,7 @@ impl Em<'_> {
             self.f.insts.iter().any(|inst| match &inst.op {
                 Op::CharCodeStr(x)
                 | Op::GuardCharCodeStr(x)
+                | Op::GuardStrFn(x, _)
                 | Op::CharCodeAt { obj: x, .. }
                 | Op::StrCase { obj: x, .. } => *x == target,
                 Op::CallOut {
@@ -7366,27 +7474,30 @@ impl Em<'_> {
                                     };
                                     // Direct method lookup only. Captured callees may
                                     // deliberately borrow the Array intrinsic on a string.
-                                    if is_inc {
-                                        if let Some(c) = self
-                                            .imm_boxed_bits(arg0_v)
-                                            .map(Value::from_bits)
-                                            .filter(|v| v.is_heap() && v.heap_index() < crate::heap::INTERN_EMPTY)
-                                        {
-                                            // ASCII singletons are pinned at their byte index.
-                                            self.save_vol();
-                                            self.emit_d3_load_arg_non_f64(Some(recv_v), RDX);
-                                            dynasm!(self.ops
-                                                ; mov rcx, rdi
-                                                ; mov r8d, c.heap_index() as i32
-                                                ; mov rax, QWORD crate::vm::jit_str_includes_byte as *const () as i64
-                                                ; call rax
-                                            );
-                                            self.restore_vol();
-                                            dynasm!(self.ops
-                                                ; .bytes crate::codegen::CMP_DEOPT
-                                                ; jne => hit
-                                            );
-                                        }
+                                    if let Some(c) = self
+                                        .imm_boxed_bits(arg0_v)
+                                        .map(Value::from_bits)
+                                        .filter(|v| v.is_heap() && v.heap_index() < crate::heap::INTERN_EMPTY)
+                                    {
+                                        // ASCII singletons are pinned at their byte index.
+                                        let find = if is_inc {
+                                            crate::vm::jit_str_includes_byte as *const ()
+                                        } else {
+                                            crate::vm::jit_str_index_of_byte as *const ()
+                                        };
+                                        self.save_vol();
+                                        self.emit_d3_load_arg_non_f64(Some(recv_v), RDX);
+                                        dynasm!(self.ops
+                                            ; mov rcx, rdi
+                                            ; mov r8d, c.heap_index() as i32
+                                            ; mov rax, QWORD find as i64
+                                            ; call rax
+                                        );
+                                        self.restore_vol();
+                                        dynasm!(self.ops
+                                            ; .bytes crate::codegen::CMP_DEOPT
+                                            ; jne => hit
+                                        );
                                     }
                                     dynasm!(self.ops
                                         ; mov eax, DWORD [rdi + JIT_ARR_PROTO_IDX_OFFSET as i32]
@@ -11017,6 +11128,82 @@ impl Em<'_> {
                 });
                 self.done_gpr(d, st);
             }
+            Op::GuardStrFn(obj, which) => {
+                use crate::vm::host_api::{
+                    JIT_HOT_MIRROR_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_STR_PROTO_FLAGS_OFFSET,
+                    JIT_STR_PROTO_IDX_OFFSET, JIT_UPVALS_MIRROR_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+                };
+                let fail = self.use_stub(fs);
+                let heap = f.heap.expect("Tier O bodies have their helpers");
+                let (bits, slot) = which.facts(&heap);
+                let ro = self.gpr(obj, RDX);
+                let (d, st) = self.dst_gpr(v);
+                debug_assert_ne!(ro, d, "the pin helper needs the original receiver");
+                if bits == 0 || slot == 0 || heap.str_proto_ver == u32::MAX {
+                    dynasm!(self.ops ; jmp => fail);
+                } else {
+                    let (pin, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                    dynasm!(self.ops
+                        ; mov rax, Rq(ro)
+                        ; shr rax, 48
+                        ; cmp eax, 0x7FFD
+                        ; jne => fail
+                    );
+                    if heap.str_proto_setup_clean {
+                        dynasm!(self.ops
+                            ; test BYTE [rdi + JIT_STR_PROTO_FLAGS_OFFSET as i32], crate::heap::STR_PROTO_SETUP_CLEAN as i8
+                            ; jz => fail
+                        );
+                    } else {
+                        dynasm!(self.ops
+                            ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+                            ; jne => fail
+                            ; mov eax, DWORD [rdi + JIT_STR_PROTO_IDX_OFFSET as i32]
+                            ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                            ; cmp DWORD [r10 + rax * 4], heap.str_proto_ver as i32
+                            ; jne => fail
+                        );
+                    }
+                    dynasm!(self.ops
+                        ; mov r10, QWORD slot as i64
+                        ; mov rax, QWORD bits as i64
+                        ; cmp [r10], rax
+                        ; jne => fail
+                        ; mov ecx, Rd(ro)
+                        ; add rcx, rcx
+                        ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                        ; cmp DWORD [BYTE r10 + rcx * 8 + HOT_FID_DISP], crate::heap::FID_MIRROR_STR as i32
+                        ; jne => pin
+                        ; mov r10, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                        ; mov Rq(d), [r10 + rcx * 4]
+                        ; test Rq(d), Rq(d)
+                        ; jz => pin
+                        ; => done
+                    );
+                    self.deferred_cold.push(ColdTask::StrFnPin { lbl: pin, done, obj, d, fail });
+                }
+                self.done_gpr(d, st);
+            }
+            Op::StrHas { ptr, obj, at, lit, bits, end } => {
+                let stub = self.use_stub(fs);
+                let (yes, no, done) =
+                    (self.ops.new_dynamic_label(), self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                self.str_has(ptr, obj, at, lit, bits, end, yes, no, stub);
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops
+                    ; sete al
+                    ; movzx eax, al
+                    ; mov Rd(d), eax
+                    ; jmp => done
+                    ; => yes
+                    ; mov Rd(d), 1
+                    ; jmp => done
+                    ; => no
+                    ; xor Rd(d), Rd(d)
+                    ; => done
+                );
+                self.done_gpr(d, st);
+            }
             Op::CharCodeAt { ptr, obj, idx } => {
                 use crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET;
                 let stub = self.use_stub(fs);
@@ -11085,7 +11272,7 @@ impl Em<'_> {
             }
             Op::StrCase {
                 obj,
-                upper,
+                fold,
                 ip,
                 packed,
                 inlined,
@@ -11101,15 +11288,10 @@ impl Em<'_> {
                 let slow = self.d3_deopt.unwrap_or_else(|| self.ops.new_dynamic_label());
                 let done = self.ops.new_dynamic_label();
                 let heap = f.heap.expect("Tier O bodies have their helpers");
-                let method_name = if upper { "toUpperCase" } else { "toLowerCase" };
-                let fn_bits = if upper {
-                    heap.str_to_upper_intrinsic_bits
-                } else {
-                    heap.str_to_lower_intrinsic_bits
-                };
-                let slot_ptr = super::super::emit_misc::str_proto_fast_index(method_name)
-                    .map(|k| heap.str_proto_slot_ptrs[k])
-                    .unwrap_or(0);
+                let trim = fold == super::build::StrFold::Trim;
+                let upper = fold == super::build::StrFold::Upper;
+                let (fn_bits, slot_ptr) = super::super::emit_misc::str_proto_fast_index(fold.name())
+                    .map_or((0, 0), |k| (heap.str_proto_fast_bits[k], heap.str_proto_slot_ptrs[k]));
                 if heap.str_proto_ver != u32::MAX && fn_bits != 0 && slot_ptr != 0 {
                     let chk_heap = self.ops.new_dynamic_label();
                     let unchanged = self.ops.new_dynamic_label();
@@ -11155,97 +11337,124 @@ impl Em<'_> {
                         ; mov r11, [r11 + rcx * 8]
                         ; test r11, r11
                         ; jns => chk_heap
-                        // Each ASCII byte plus either bias fits in one byte.
-                        // The sums differ in bit 7 exactly inside the letter range.
-                        // The packed marker in bit 63 toggles both signs, so it
-                        // cancels in the XOR and stays intact in r11.
-                        ; mov rax, QWORD swar_lo as i64
-                        ; add rax, r11
-                        ; mov r10, QWORD swar_hi as i64
-                        ; add r10, r11
-                        ; xor rax, r10
-                        ; mov r10, QWORD 0x8080_8080_8080_8080u64 as i64
-                        ; and rax, r10
-                        ; jz => unchanged
-                        // A letter to convert. The 128 one-character ASCII
-                        // strings are the heap's first 128 slots, each at
-                        // its own code, so the other case of one of them is
-                        // the slot 0x20 away: no call for `c.toUpperCase()`
-                        // on the character a scan or a replace handed over.
-                        ; cmp ecx, 128
                     );
-                    #[cfg(not(feature = "safe-sandbox"))]
-                    if crate::vm::opt_strcase_packed_swar_enabled() {
-                        let one_char = self.ops.new_dynamic_label();
+                    if trim {
+                        // The first and the last of the packed bytes, whose
+                        // top bit may be the mark. All white space in ASCII is
+                        // at or below a space; the helper knows the rest.
                         dynasm!(self.ops
-                            ; jb => one_char
-                            // 2..=8B flat ASCII SWAR case flip + `packed_ascii_slots` lookup (38C).
-                            ; shr rax, 2
-                            ; xor r11, rax
+                            ; mov r10, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                            ; mov ecx, DWORD [r10 + rcx * 8]
+                            ; lea ecx, [rcx * 8 - 8]
+                            ; mov eax, r11d
+                            ; shr r11, cl
+                            ; and eax, 0x7F
+                            ; cmp eax, 0x20
+                            ; jbe => slow
+                            ; and r11d, 0x7F
+                            ; cmp r11d, 0x20
+                            ; jbe => slow
                         );
-                        if super::opt_strict_eq_fid_first_enabled() {
+                    } else {
+                        dynasm!(self.ops
+                            // Each ASCII byte plus either bias fits in one byte.
+                            // The sums differ in bit 7 exactly inside the letter range.
+                            // The packed marker in bit 63 toggles both signs, so it
+                            // cancels in the XOR and stays intact in r11.
+                            ; mov rax, QWORD swar_lo as i64
+                            ; add rax, r11
+                            ; mov r10, QWORD swar_hi as i64
+                            ; add r10, r11
+                            ; xor rax, r10
+                            ; mov r10, QWORD 0x8080_8080_8080_8080u64 as i64
+                            ; and rax, r10
+                            ; jz => unchanged
+                            // A letter to convert. The 128 one-character ASCII
+                            // strings are the heap's first 128 slots, each at
+                            // its own code, so the other case of one of them is
+                            // the slot 0x20 away: no call for `c.toUpperCase()`
+                            // on the character a scan or a replace handed over.
+                            ; cmp ecx, 128
+                        );
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        if crate::vm::opt_strcase_packed_swar_enabled() {
+                            let one_char = self.ops.new_dynamic_label();
                             dynasm!(self.ops
-                                ; mov rdx, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
-                                ; mov r10, [rdx + rcx * 8]
-                                ; mov rax, QWORD 0x9e37_79b9_7f4a_7c15u64 as i64
-                                ; imul rax, r11
-                                ; shr rax, crate::heap::PACKED_ASCII_SLOTS_SHIFT as i8
-                                ; mov rcx, [rdi + crate::vm::host_api::JIT_PACKED_ASCII_SLOTS_RAW_OFFSET as i32]
-                                ; mov ecx, DWORD [rcx + rax * 4]
-                                ; cmp [rdx + rcx * 8], r10
+                                ; jb => one_char
+                                // 2..=8B flat ASCII SWAR case flip + `packed_ascii_slots` lookup (38C).
+                                ; shr rax, 2
+                                ; xor r11, rax
+                            );
+                            if super::opt_strict_eq_fid_first_enabled() {
+                                dynasm!(self.ops
+                                    ; mov rdx, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                                    ; mov r10, [rdx + rcx * 8]
+                                    ; mov rax, QWORD 0x9e37_79b9_7f4a_7c15u64 as i64
+                                    ; imul rax, r11
+                                    ; shr rax, crate::heap::PACKED_ASCII_SLOTS_SHIFT as i8
+                                    ; mov rcx, [rdi + crate::vm::host_api::JIT_PACKED_ASCII_SLOTS_RAW_OFFSET as i32]
+                                    ; mov ecx, DWORD [rcx + rax * 4]
+                                    ; cmp [rdx + rcx * 8], r10
+                                    ; jne => slow
+                                    ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                                    ; cmp [rax + rcx * 8], r11
+                                    ; jne => slow
+                                );
+                            } else {
+                                dynasm!(self.ops
+                                    ; mov r10, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                                    ; mov r10, [r10 + rcx * 8]
+                                    ; mov rax, QWORD 0x9e37_79b9_7f4a_7c15u64 as i64
+                                    ; imul rax, r11
+                                    ; shr rax, crate::heap::PACKED_ASCII_SLOTS_SHIFT as i8
+                                    ; mov rdx, [rdi + crate::vm::host_api::JIT_PACKED_ASCII_SLOTS_RAW_OFFSET as i32]
+                                    ; mov ecx, DWORD [rdx + rax * 4]
+                                    ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                                    ; cmp [rax + rcx * 8], r11
+                                    ; jne => slow
+                                    ; mov rax, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                                    ; cmp [rax + rcx * 8], r10
+                                    ; jne => slow
+                                );
+                            }
+                            dynasm!(self.ops
+                                ; mov rax, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                                ; lea rax, [rax + rcx * 8]
+                                ; cmp DWORD [BYTE rax + rcx * 8 + HOT_FID_DISP], crate::heap::FID_MIRROR_STR as i32
                                 ; jne => slow
-                                ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-                                ; cmp [rax + rcx * 8], r11
-                                ; jne => slow
+                                ; mov rax, QWORD (0x7FFDu64 << 48) as i64
+                                ; or rax, rcx
+                                ; mov Rq(d), rax
+                                ; jmp => done
+                                ; => one_char
                             );
                         } else {
-                            dynasm!(self.ops
-                                ; mov r10, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
-                                ; mov r10, [r10 + rcx * 8]
-                                ; mov rax, QWORD 0x9e37_79b9_7f4a_7c15u64 as i64
-                                ; imul rax, r11
-                                ; shr rax, crate::heap::PACKED_ASCII_SLOTS_SHIFT as i8
-                                ; mov rdx, [rdi + crate::vm::host_api::JIT_PACKED_ASCII_SLOTS_RAW_OFFSET as i32]
-                                ; mov ecx, DWORD [rdx + rax * 4]
-                                ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-                                ; cmp [rax + rcx * 8], r11
-                                ; jne => slow
-                                ; mov rax, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
-                                ; cmp [rax + rcx * 8], r10
-                                ; jne => slow
-                            );
+                            dynasm!(self.ops ; jae => slow);
                         }
+                        #[cfg(feature = "safe-sandbox")]
+                        dynasm!(self.ops ; jae => slow);
                         dynasm!(self.ops
-                            ; mov rax, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-                            ; lea rax, [rax + rcx * 8]
-                            ; cmp DWORD [BYTE rax + rcx * 8 + HOT_FID_DISP], crate::heap::FID_MIRROR_STR as i32
-                            ; jne => slow
+                            ; xor ecx, 0x20
                             ; mov rax, QWORD (0x7FFDu64 << 48) as i64
                             ; or rax, rcx
                             ; mov Rq(d), rax
                             ; jmp => done
-                            ; => one_char
                         );
-                    } else {
-                        dynasm!(self.ops ; jae => slow);
                     }
-                    #[cfg(feature = "safe-sandbox")]
-                    dynasm!(self.ops ; jae => slow);
                     dynasm!(self.ops
-                        ; xor ecx, 0x20
-                        ; mov rax, QWORD (0x7FFDu64 << 48) as i64
-                        ; or rax, rcx
-                        ; mov Rq(d), rax
-                        ; jmp => done
                         ; => unchanged
                         ; mov Rq(d), Rq(ro)
                         ; => done
                     );
-                    self.deferred_cold.push(ColdTask::StrCaseHeapScan {
-                        lbl: chk_heap,
-                        slow,
-                        unchanged,
-                        ch_lo,
+                    self.deferred_cold.push(if trim {
+                        ColdTask::StrTrimHeap { lbl: chk_heap, slow, unchanged }
+                    } else {
+                        ColdTask::StrCaseHeapScan {
+                            lbl: chk_heap,
+                            slow,
+                            unchanged,
+                            ch_lo,
+                        }
                     });
                 } else {
                     dynasm!(self.ops ; jmp => slow ; => done);
@@ -11255,7 +11464,7 @@ impl Em<'_> {
                         lbl: slow,
                         done,
                         obj,
-                        upper,
+                        fold,
                         d,
                         s,
                         ip,
@@ -16635,17 +16844,117 @@ impl Em<'_> {
                     ; jmp => unchanged
                 );
             }
+            ColdTask::StrTrimHeap { lbl, slow, unchanged } => {
+                dynasm!(self.ops
+                    ; => lbl
+                    ; cmp r11, 1
+                    ; jbe => slow
+                    ; mov r10, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                    ; mov rcx, [r10 + rcx * 8]
+                    ; cmp BYTE [r11], 0x20
+                    ; jbe => slow
+                    ; cmp BYTE [r11 + rcx - 1], 0x20
+                    ; ja => unchanged
+                    ; jmp => slow
+                );
+            }
+            ColdTask::StrFnPin { lbl, done, obj, d, fail } => {
+                dynasm!(self.ops ; => lbl);
+                self.save_vol();
+                let ro = self.gpr(obj, RDX);
+                dynasm!(self.ops
+                    ; mov rdx, Rq(ro)
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD crate::vm::jit_pin_str as *const () as i64
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops
+                    ; .bytes crate::codegen::CMP_DEOPT
+                    ; je => fail
+                    ; mov Rq(d), rax
+                    ; jmp => done
+                );
+            }
+            ColdTask::StrHasSlow { packed, slow, ptr, obj, at, lit, bits, end, yes, no, stub } => {
+                let text = lit.bytes();
+                let n = text.len();
+                dynasm!(self.ops ; => packed);
+                let rp = self.gpr(ptr, R11);
+                dynasm!(self.ops
+                    ; mov r11, Rq(rp)
+                    ; test r11, r11
+                    ; jns => slow
+                );
+                if n > 8 {
+                    dynasm!(self.ops ; jmp => no);
+                } else {
+                    self.str_has_room(at.is_some(), n as i32, end, no);
+                    if at.is_some() || end {
+                        dynasm!(self.ops
+                            ; lea ecx, [rax * 8]
+                            ; shr r11, cl
+                        );
+                    }
+                    // Bit 63 is the word's mark; the text has 7 bits a byte.
+                    let want = text.iter().rev().fold(0u64, |x, &b| x << 8 | u64::from(b));
+                    let mask = 0x7F7F_7F7F_7F7F_7F7Fu64 >> (64 - 8 * n);
+                    if n <= 4 {
+                        dynasm!(self.ops
+                            ; and r11d, mask as i32
+                            ; cmp r11d, want as i32
+                        );
+                    } else {
+                        dynasm!(self.ops
+                            ; mov r10, QWORD mask as i64
+                            ; and r11, r10
+                            ; mov r10, QWORD want as i64
+                            ; cmp r11, r10
+                        );
+                    }
+                    dynasm!(self.ops ; je => yes ; jmp => no);
+                }
+                dynasm!(self.ops ; => slow);
+                self.save_vol();
+                let ro = self.gpr(obj, RDX);
+                dynasm!(self.ops ; mov rdx, Rq(ro));
+                match at {
+                    Some(at) => self.key_to_r8(at),
+                    None => dynasm!(self.ops ; mov r8, QWORD Value::UNDEFINED.bits() as i64),
+                }
+                let helper = if end { crate::vm::jit_str_ends as *const () } else { crate::vm::jit_str_starts as *const () };
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; mov r9, QWORD bits as i64
+                    ; mov rax, QWORD helper as i64
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops
+                    ; .bytes crate::codegen::CMP_DEOPT
+                    ; je => stub
+                    ; test eax, eax
+                    ; jnz => yes
+                    ; jmp => no
+                );
+            }
             ColdTask::StrCaseSlow {
                 lbl,
                 done,
                 obj,
-                upper,
+                fold,
                 d,
                 s,
                 ip,
                 packed,
                 inlined,
             } => {
+                use super::build::StrFold;
+                let (pin, memo) = match fold {
+                    StrFold::Lower => (crate::vm::jit_str_case_pure_pin as *const (), 20),
+                    StrFold::Upper => (crate::vm::jit_str_case_pure_pin as *const (), 19),
+                    StrFold::Trim => (crate::vm::jit_str_trim_pure as *const (), 6),
+                };
                 let got_restore = self.ops.new_dynamic_label();
                 dynasm!(self.ops ; => lbl);
                 self.save_vol();
@@ -16653,8 +16962,8 @@ impl Em<'_> {
                 dynasm!(self.ops
                     ; mov rdx, Rq(ro)
                     ; mov rcx, rdi
-                    ; mov r8d, i32::from(upper)
-                    ; mov rax, QWORD crate::vm::jit_str_case_pure_pin as *const () as i64
+                    ; mov r8d, i32::from(fold == StrFold::Upper)
+                    ; mov rax, QWORD pin as i64
                     ; call rax
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; jne => got_restore
@@ -16667,7 +16976,7 @@ impl Em<'_> {
                     self.write_state_full(s);
                     let call_ic = self.ops.new_dynamic_label();
                     let ro2 = self.gpr(obj, RDX);
-                    let packed_lane: i32 = if upper { 19 } else { 20 } | (0xff << 16);
+                    let packed_lane: i32 = memo | (0xff << 16);
                     dynasm!(self.ops
                         ; mov rdx, Rq(ro2)
                         ; mov rcx, rdi
@@ -21996,6 +22305,7 @@ impl Em<'_> {
             if prev as usize >= from || !arm.insts.iter().all(|&v| matches!(f.insts[v as usize].op,
                 Op::HotVals(_) | Op::LoadSlot { .. } | Op::StoreSlot { .. }
                 | Op::GuardClass { .. } | Op::GuardConstObj { .. } | Op::PrivOnce { .. } | Op::GuardCharCodeStr(_)
+                | Op::GuardStrFn(..) | Op::StrHas { .. }
                 | Op::TaggedToI32Exact(_) | Op::AddIK(..) | Op::Box(_) | Op::TaggedTruthy(_)
                 | Op::CmpI(..) | Op::InRangeI(..) | Op::StrictEqBits(..)
                 | Op::Length { pure_deopt: true, .. } | Op::CharCodeAt { .. }
@@ -22222,6 +22532,7 @@ impl Em<'_> {
                         | Op::StrictEqAtom { .. }
                         | Op::IsNullish { .. }
                         | Op::TypeOfIs { .. }
+                        | Op::StrHas { .. }
                         | Op::IsFid { .. }
                         | Op::TruthyShape { .. }
                         | Op::TruthyVals { .. }
@@ -23270,6 +23581,16 @@ impl Em<'_> {
                         self.emit_typeof_is(a, code, neg, None, Some((lt, lf)));
                         explicit_both = true;
                     }
+                    &Op::StrHas { ptr, obj, at, lit, bits, end } => {
+                        let stub = self.use_stub(f.insts[c as usize].fs);
+                        self.str_has(ptr, obj, at, lit, bits, end, lt, lf, stub);
+                        if invert_fallthrough {
+                            dynasm!(self.ops ; je => lt);
+                            inverted_emitted = true;
+                        } else {
+                            dynasm!(self.ops ; jne => lf);
+                        }
+                    }
                     &Op::IsFid { v: x, fid } => {
                         self.cmp_fid(x, fid, lf);
                         if invert_fallthrough {
@@ -24226,6 +24547,8 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::Length { .. }
         | Op::CharCodeStr(_)
         | Op::GuardCharCodeStr(_)
+        | Op::GuardStrFn(..)
+        | Op::StrHas { .. }
         | Op::CharCodeAt { .. }
         | Op::DvIntrinsic { .. }
         | Op::DvBase(_)
@@ -25585,6 +25908,8 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::Length { .. }
             | Op::CharCodeStr(_)
             | Op::GuardCharCodeStr(_)
+            | Op::GuardStrFn(..)
+            | Op::StrHas { .. }
             | Op::CharCodeAt { .. }
             | Op::DvBase(_)
             | Op::DvLen { .. }
@@ -25751,6 +26076,8 @@ fn compute_ta_hoist_plan(
                     | Op::IsNullish { .. }
                     | Op::TypeOfIs { .. }
                     | Op::GuardCharCodeStr(_)
+                    | Op::GuardStrFn(..)
+                    | Op::StrHas { .. }
                     | Op::CharCodeAt { .. }
                     | Op::DvIntrinsic { .. }
                     | Op::DvBase(_)

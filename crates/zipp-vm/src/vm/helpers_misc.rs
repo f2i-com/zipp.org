@@ -8031,6 +8031,93 @@ pub(crate) extern "efiapi" fn jit_pin_charcode_str(
     vm.heap.pin_charcode_str_mirror(v.heap_index())
 }
 
+/// `obj.trim()` for `Op::StrCase`: the String itself, or a part of it where
+/// none need be collected first. `SELF_CALL_DEOPT` for what is no ASCII
+/// String, and where `trim` is not the boot method.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_trim_pure(vm: *mut core::ffi::c_void, obj_bits: u64) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    let obj = Value::from_bits(obj_bits);
+    // SAFETY: exclusive view; no program code runs and nothing is collected.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if !obj.is_heap()
+        || !vm.realm_global_objs.is_empty()
+        || !vm.string_case_method_is_intrinsic("trim")
+        || !vm.heap.flat_string(obj.heap_index())
+    {
+        return SELF_CALL_DEOPT;
+    }
+    let idx = obj.heap_index();
+    let HeapObj::Str(s) = vm.heap.get(idx) else { return SELF_CALL_DEOPT };
+    if !s.is_ascii() {
+        return SELF_CALL_DEOPT;
+    }
+    let text = s.as_bytes();
+    let kept = |c: &u8| !matches!(c, b' ' | 9..=13);
+    let Some(from) = text.iter().position(kept) else {
+        return Value::heap(crate::heap::INTERN_EMPTY).bits();
+    };
+    let to = text.iter().rposition(kept).map_or(from, |k| k + 1);
+    if (from, to) == (0, text.len()) {
+        vm.heap.pin_ascii_str_mirror(idx, false);
+        return obj_bits;
+    }
+    if to - from > 1 && (vm.heap.gc_requested() || vm.gc_stress) {
+        return SELF_CALL_DEOPT;
+    }
+    str_slice_result(vm, idx, (from as i64, to as i64), true, false)
+}
+
+/// The mirror word of the String `obj_bits` for `Op::GuardStrFn`: its bytes'
+/// address, the bytes themselves, or 0 or 1 for a text that only the helpers
+/// read. `SELF_CALL_DEOPT` for what is no String.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_pin_str(vm: *mut core::ffi::c_void, obj_bits: u64) -> u64 {
+    let v = Value::from_bits(obj_bits);
+    // SAFETY: exclusive view; no program code runs and no object is made.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if !v.is_heap() {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    vm.heap.pin_str_mirror(v.heap_index()).unwrap_or(crate::codegen::SELF_CALL_DEOPT)
+}
+
+/// `obj.startsWith(needle, at)` for a String `obj` (`Op::StrHas`): 0 or 1, or
+/// `SELF_CALL_DEOPT` for an `at` that is neither a number nor undefined.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_starts(vm: *mut core::ffi::c_void, obj_bits: u64, at_bits: u64, needle_bits: u64) -> u64 {
+    str_has(vm, crate::vm::string_ops::Search::StartsWith, obj_bits, at_bits, needle_bits)
+}
+
+/// `jit_str_starts` for `obj.endsWith(needle)`.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_ends(vm: *mut core::ffi::c_void, obj_bits: u64, at_bits: u64, needle_bits: u64) -> u64 {
+    str_has(vm, crate::vm::string_ops::Search::EndsWith, obj_bits, at_bits, needle_bits)
+}
+
+#[cfg(jit_native)]
+#[inline(always)]
+fn str_has(
+    vm: *mut core::ffi::c_void,
+    search: crate::vm::string_ops::Search,
+    obj_bits: u64,
+    at_bits: u64,
+    needle_bits: u64,
+) -> u64 {
+    let (obj, at, needle) = (Value::from_bits(obj_bits), Value::from_bits(at_bits), Value::from_bits(needle_bits));
+    // SAFETY: exclusive view; no program code runs and no object is made.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if !obj.is_heap() || !needle.is_heap() || !(at.is_number() || at.is_undefined()) || !vm.heap.flat_string(obj.heap_index()) {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    // NaN and what is before the start are the start.
+    let at = at.is_number().then(|| at.as_f64().trunc().max(0.0) as usize);
+    match vm.search_flat_strings(search, obj.heap_index(), needle.heap_index(), at) {
+        Some(found) => u64::from(found == Value::TRUE),
+        None => crate::codegen::SELF_CALL_DEOPT,
+    }
+}
+
 /// Win64 helpers for a JIT'd `str.at(i)` / `str.charAt(i)`, the dedicated
 /// one-argument shape of [`jit_char_code_at`]: the one-unit string at an
 /// Int index of a flat string, when that unit is ASCII (an interned slot, so
@@ -8458,6 +8545,33 @@ pub(crate) extern "efiapi" fn jit_str_includes_byte(
     {
         if let HeapObj::Str(s) = vm.heap.get(recv.heap_index()) {
             return Value::bool(s.as_bytes().contains(&(byte as u8))).bits();
+        }
+    }
+    crate::codegen::SELF_CALL_DEOPT
+}
+
+/// [`jit_str_includes_byte`] for `indexOf`: where, in a text of ASCII, whose
+/// bytes are its units.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_str_index_of_byte(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    byte: u32,
+) -> u64 {
+    let recv = Value::from_bits(recv_bits);
+    // SAFETY: as for jit_str_includes_byte.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if recv.is_heap() && vm.realm_global_objs.is_empty() && vm.index_of_is_intrinsic() {
+        if let HeapObj::Str(s) = vm.heap.get(recv.heap_index()) {
+            if s.is_ascii() {
+                let (text, byte) = (s.as_bytes(), byte as u8);
+                let at = if text.len() <= 16 {
+                    text.iter().position(|&b| b == byte)
+                } else {
+                    memchr::memchr(byte, text)
+                };
+                return Value::int(at.map_or(-1, |k| k as i32)).bits();
+            }
         }
     }
     crate::codegen::SELF_CALL_DEOPT

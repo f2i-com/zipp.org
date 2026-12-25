@@ -20646,6 +20646,27 @@ impl Heap {
         }
     }
 
+    /// Whether the value at `idx` is a String, which is flat from here on.
+    #[cfg(jit_native)]
+    pub(crate) fn flat_string(&mut self, idx: u32) -> bool {
+        if (idx as usize) >= self.objs.len() {
+            return false;
+        }
+        self.flatten(idx);
+        matches!(self.objs[idx as usize], HeapObj::Str(_))
+    }
+
+    /// The mirror word of the String at `idx` (`None` for anything else). A
+    /// short one keeps its bytes in the object, and its word is 1.
+    #[cfg(jit_native)]
+    pub(crate) fn pin_str_mirror(&mut self, idx: u32) -> Option<u64> {
+        if !self.flat_string(idx) {
+            return None;
+        }
+        self.pin_ascii_str_mirror(idx, false);
+        Some(self.upvals_mirror[idx as usize])
+    }
+
     /// The bytes of the flat ASCII string at `idx`, for compiled code to read
     /// through a raw pointer: its address and its length, which for ASCII is
     /// its length in units too. `None` for anything else there.

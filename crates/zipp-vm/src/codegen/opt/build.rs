@@ -721,6 +721,12 @@ pub(crate) enum Op {
     /// `Rep::Raw` mirror word as `CharCodeStr` (which GVN reuses at the
     /// matching `CallWithThis`) and deopting on non-strings / patched proto.
     GuardCharCodeStr(V),
+    /// The same for the boot method `StrFn`: `obj` is a String, and its mirror
+    /// word is the answer (0 or 1 for text only the helper reads).
+    GuardStrFn(V, StrFn),
+    /// `obj.startsWith(lit, at)`, or `obj.endsWith(lit)` for `end`, where
+    /// `GuardStrFn` holds and `ptr` is its answer. `bits` is the String `lit`.
+    StrHas { ptr: V, obj: V, at: Option<V>, lit: StrLit, bits: u64, end: bool },
     /// Deopts unless `%DataView.prototype%`'s accessor `slot`
     /// (`native::DV_PROTO_METHODS`) is the boot one (`DvFacts`).
     DvIntrinsic { slot: u8 },
@@ -785,13 +791,13 @@ pub(crate) enum Op {
     /// from `Op::CharCodeStr(obj)`: inline zero-FFI byte load via `this_mirror`
     /// + `[ptr + idx]`, cold pure helper `jit_char_code_at`, deopt on decline.
     CharCodeAt { ptr: V, obj: V, idx: V },
-    /// Register-based `str.toLowerCase()` / `str.toUpperCase()`: inline SWAR
-    /// (packed 1..=8B ASCII) + flat-ASCII identity check returning `obj`
-    /// unchanged with zero FFI/allocation, cold pure pin helper, then top-level
+    /// Register-based `str.toLowerCase()` / `str.toUpperCase()` / `str.trim()`:
+    /// inline SWAR (packed 1..=8B ASCII) + flat-ASCII identity check returning
+    /// `obj` unchanged with zero FFI/allocation, cold pure pin helper, then top-level
     /// `jit_str_method` / `jit_call_method_ic` fallback (or deopt when inlined).
     StrCase {
         obj: V,
-        upper: bool,
+        fold: StrFold,
         ip: u32,
         packed: u64,
         inlined: bool,
@@ -1909,6 +1915,7 @@ impl Op {
             | Op::StrCase { obj: a, .. }
             | Op::CharCodeStr(a)
             | Op::GuardCharCodeStr(a)
+            | Op::GuardStrFn(a, _)
             | Op::DvBase(a)
             | Op::TaBase { obj: a, .. }
             | Op::ArrBase(a)
@@ -2010,6 +2017,13 @@ impl Op {
                 f(a);
                 f(b);
                 f(c);
+            }
+            Op::StrHas { ptr, obj, at, .. } => {
+                f(ptr);
+                f(obj);
+                if let Some(at) = at {
+                    f(at);
+                }
             }
             Op::TaGet { obj: a, base: b, len: c, key: d, .. } | Op::ArrGet { obj: a, base: b, len: c, key: d, .. } => {
                 for u in [a, b, c, d] {
@@ -2274,6 +2288,7 @@ impl Op {
             | Op::StrCase { obj: a, .. }
             | Op::CharCodeStr(a)
             | Op::GuardCharCodeStr(a)
+            | Op::GuardStrFn(a, _)
             | Op::DvBase(a)
             | Op::TaBase { obj: a, .. }
             | Op::ArrBase(a)
@@ -2377,6 +2392,13 @@ impl Op {
                 *a = f(*a);
                 *b = f(*b);
                 *c = f(*c);
+            }
+            Op::StrHas { ptr, obj, at, .. } => {
+                *ptr = f(*ptr);
+                *obj = f(*obj);
+                if let Some(at) = at {
+                    *at = f(*at);
+                }
             }
             Op::TaGet { obj: a, base: b, len: c, key: d, .. } | Op::ArrGet { obj: a, base: b, len: c, key: d, .. } => {
                 for u in [a, b, c, d] {
@@ -3614,7 +3636,8 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             || (argc == 0
                 && p.string_constants
                     .get(name as usize)
-                    .is_some_and(|k| k == "toLowerCase" || k == "toUpperCase"))
+                    .is_some_and(|k| StrFold::by_name(k).is_some()))
+            || str_lit_call(p, ip).is_some()
             || (a.array_fns && p.string_constants.get(name as usize).is_some_and(|k| ArrayFn::by_name(k, argc).is_some()))
             || a.callee_sites
                 .is_some_and(|s| matches!(s.get(&ip), Some(Site::Method { .. } | Site::ClassMethod { .. }))) =>
@@ -4030,13 +4053,13 @@ fn inlinable_ops(
         }
         // A resolved JS method wins over the string intrinsic in translate.
         // Even a method called toLowerCase can have observable writes.
-        let is_inline_str_case = !callee.sites.contains_key(&ip) && matches!(
+        let is_inline_str_case = !callee.sites.contains_key(&ip) && (matches!(
             *i,
             Instr::CallMethod { name, argc: 0, .. }
                 if c.string_constants
                     .get(name as usize)
-                    .is_some_and(|k| k == "toLowerCase" || k == "toUpperCase")
-        );
+                    .is_some_and(|k| StrFold::by_name(k).is_some())
+        ) || (matches!(*i, Instr::CallMethod { .. }) && str_lit_call(c, ip).is_some()));
         if !is_inline_str_case
             && !array_fn
             && matches!(*i, Instr::Call { .. } | Instr::CallWithThis { .. } | Instr::CallMethod { .. })
@@ -5174,13 +5197,13 @@ fn partial_inline_cold(
                 cold[b] = true;
                 break;
             }
-            let is_inline_str_case = !callee.sites.contains_key(&ip) && matches!(
+            let is_inline_str_case = !callee.sites.contains_key(&ip) && (matches!(
                 *i,
                 Instr::CallMethod { name, argc: 0, .. }
                     if c.string_constants
                         .get(name as usize)
-                        .is_some_and(|k| k == "toLowerCase" || k == "toUpperCase")
-            );
+                        .is_some_and(|k| StrFold::by_name(k).is_some())
+            ) || (matches!(*i, Instr::CallMethod { .. }) && str_lit_call(c, ip).is_some()));
             if !is_inline_str_case
                 && matches!(*i, Instr::Call { .. } | Instr::CallWithThis { .. } | Instr::CallMethod { .. })
             {
@@ -6009,6 +6032,40 @@ impl Fn<'_> {
         is_generic(self.generic, ip as u32)
     }
 
+    /// The call at `ip` as an `Op::StrHas`: the method, its literal and the
+    /// String that is one.
+    fn str_has_at(&self, b: &Builder, ip: usize, defs: &[V]) -> Option<(StrFn, StrLit, u64)> {
+        if self.is_top && self.generic(ip) {
+            return None;
+        }
+        let (which, lit) = str_lit_call(self.p, ip)?;
+        let (Instr::CallMethod { arg_base, .. } | Instr::CallWithThis { arg_base, .. }) = self.p.code[ip] else {
+            return None;
+        };
+        let Op::ConstTagged(bits) = b.insts[defs[arg_base as usize] as usize].op else { return None };
+        (!self.is_top || which.ready(&self.heap)).then_some((which, lit, bits))
+    }
+
+    /// The method that the top level's `GetProp` at `ip` into `dst` reads for
+    /// a call that is an `Op::StrHas`.
+    fn str_fn_read(&self, ip: usize, dst: u16, name: impl Into<u32>) -> Option<StrFn> {
+        if !self.is_top || self.generic(ip) || self.class_read.is_some_and(|m| m.contains_key(&ip)) {
+            return None;
+        }
+        let text = self.p.string_constants.get(name.into() as usize)?;
+        StrFn::by_name(text, 1)?;
+        let call = (ip + 1..self.p.code.len().min(ip + 13))
+            .find(|&k| {
+                matches!(self.p.code[k], Instr::CallWithThis { callee, .. } if callee == dst)
+                    || dst_of(&self.p.code[k]).is_none_or(|d| d == dst)
+            })?;
+        let Instr::CallWithThis { callee, name: called, .. } = self.p.code[call] else { return None };
+        if callee != dst || self.p.string_constants.get(called as usize) != Some(text) || self.generic(call) {
+            return None;
+        }
+        str_lit_call(self.p, call).map(|(which, _)| which).filter(|w| w.ready(&self.heap))
+    }
+
     /// The private-name site at `ip`, where its receivers hold the field in
     /// their own maps. A guard of it that failed added a layout to it
     /// (`PRIV_LAYOUT_BIT`).
@@ -6120,6 +6177,123 @@ fn dv_sites(p: &FuncProto, inputs: &Inputs, inlined: &FxHashMap<usize, InlinePla
     m
 }
 
+/// What `Op::StrCase` makes of a String: often the String itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StrFold {
+    Lower,
+    Upper,
+    Trim,
+}
+
+impl StrFold {
+    fn by_name(name: &str) -> Option<Self> {
+        match name {
+            "toLowerCase" => Some(StrFold::Lower),
+            "toUpperCase" => Some(StrFold::Upper),
+            "trim" if super::opt_str_has_enabled() => Some(StrFold::Trim),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            StrFold::Lower => "toLowerCase",
+            StrFold::Upper => "toUpperCase",
+            StrFold::Trim => "trim",
+        }
+    }
+}
+
+/// A function of `String.prototype` that Tier O does in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum StrFn {
+    StartsWith,
+    EndsWith,
+}
+
+impl StrFn {
+    /// The one that `name`, called with `argc` arguments, is taken for.
+    fn by_name(name: &str, argc: u16) -> Option<Self> {
+        match (name, argc) {
+            ("startsWith", 1 | 2) => Some(StrFn::StartsWith),
+            ("endsWith", 1) => Some(StrFn::EndsWith),
+            _ => None,
+        }
+    }
+
+    /// Its bits, and the address of the property that holds them.
+    pub(crate) fn facts(self, heap: &super::super::HeapHelpers) -> (u64, u64) {
+        let name = match self {
+            StrFn::StartsWith => "startsWith",
+            StrFn::EndsWith => "endsWith",
+        };
+        super::super::emit_misc::str_proto_fast_index(name)
+            .map_or((0, 0), |k| (heap.str_proto_fast_bits[k], heap.str_proto_slot_ptrs[k]))
+    }
+
+    /// Whether `Op::GuardStrFn` can be emitted for it.
+    fn ready(self, heap: &super::super::HeapHelpers) -> bool {
+        let (bits, slot) = self.facts(heap);
+        heap.str_proto_ver != u32::MAX && bits != 0 && slot != 0
+    }
+}
+
+/// A short ASCII text that compiled code compares with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StrLit {
+    bytes: [u8; StrLit::MOST],
+    len: u8,
+}
+
+impl StrLit {
+    const MOST: usize = 16;
+
+    fn new(text: &str) -> Option<Self> {
+        let n = text.len();
+        if !text.is_ascii() || n == 0 || n > Self::MOST {
+            return None;
+        }
+        let mut bytes = [0; Self::MOST];
+        bytes[..n].copy_from_slice(text.as_bytes());
+        Some(Self { bytes, len: n as u8 })
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
+
+/// The text of constant `idx` of `p`, where it is a string `StrLit` can hold.
+fn const_lit(p: &FuncProto, idx: usize) -> Option<StrLit> {
+    let c = p.constants.get(idx).filter(|c| c.is_heap())?.heap_index();
+    let k = c.checked_sub(crate::vm::STRING_CONST_BIT)?;
+    StrLit::new(p.string_constants.get(k as usize)?)
+}
+
+/// The call at `ip` of a method Tier O does in place on a String (`StrFn`)
+/// with a short literal: which method, and the literal. The literal is loaded
+/// in the call's own block, so its register holds a constant there.
+fn str_lit_call(p: &FuncProto, ip: usize) -> Option<(StrFn, StrLit)> {
+    if !super::opt_str_has_enabled() {
+        return None;
+    }
+    let (name, arg_base, argc) = match *p.code.get(ip)? {
+        Instr::CallMethod { name, arg_base, argc, .. } => (name as u32, arg_base, argc),
+        Instr::CallWithThis { name, arg_base, argc, .. } => (name as u32, arg_base, argc),
+        _ => return None,
+    };
+    let which = StrFn::by_name(p.string_constants.get(name as usize)?, argc)?;
+    // Back over what the other arguments load, to the literal's own load.
+    let at = (ip.saturating_sub(12)..ip)
+        .rev()
+        .map_while(|k| dst_of(&p.code[k]).map(|dst| (k, dst)))
+        .find(|&(_, dst)| dst == arg_base)?
+        .0;
+    let Instr::LoadConst { idx, .. } = p.code[at] else { return None };
+    let lit = const_lit(p, idx as usize)?;
+    let enters = |(k, i): (usize, &Instr)| flow(i, k).1.is_some_and(|t| t > at && t <= ip);
+    (!p.code.iter().enumerate().any(enters)).then_some((which, lit))
+}
 /// A function of `Array.prototype` that Tier O does in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArrayFn {
@@ -7795,6 +7969,12 @@ fn build_with(
                     )
                 {
                     Some(Rep::Bool)
+                } else if !generic(ip)
+                    && !inline_at.contains_key(&ip)
+                    && matches!(code[ip], Instr::CallMethod { .. })
+                    && str_lit_call(p, ip).is_some_and(|(which, _)| which.ready(&inputs.heap))
+                {
+                    Some(Rep::Bool)
                 } else {
                     None
                 };
@@ -7950,6 +8130,15 @@ fn build_with(
                         && p.string_constants.get(name as usize).is_some_and(|k| k == "charCodeAt") =>
                 {
                     // Pure `Op::CharCodeStr` + `Op::CharCodeAt` never reshapes.
+                    cca_regs.retain(|&r| r != dst);
+                }
+                // Pure `Op::GuardStrFn` + `Op::StrHas`.
+                Instr::CallMethod { dst, .. }
+                    if !is_generic(inputs.generic, ip as u32)
+                        && !inputs.class_read.contains_key(&ip)
+                        && !inputs.poly_methods.contains_key(&ip)
+                        && str_lit_call(p, ip).is_some_and(|(which, _)| which.ready(&inputs.heap)) =>
+                {
                     cca_regs.retain(|&r| r != dst);
                 }
                 // `Op::DvGet` and `Op::DvSet`: no property is touched.
@@ -10457,6 +10646,11 @@ fn translate(
                     Op::ConstTagged(f.heap.char_code_at_intrinsic_bits),
                     Rep::Tagged,
                 )
+            } else if let Some(which) = f.str_fn_read(ip, dst, name) {
+                // The split form of `s.startsWith("lit", at)`, as below.
+                let o = b.tagged(defs[obj as usize]);
+                b.push_out(Op::GuardStrFn(o, which), Rep::Raw, Some(s));
+                b.konst(Op::ConstTagged(which.facts(&f.heap).0), Rep::Tagged)
             } else if let Some(&slot) = f.dv_sites.and_then(|m| m.get(&ip)) {
                 // The split form of `view.getUint8(pos)`: the read answers the
                 // boot accessor, and the call below knows it by its bits.
@@ -10837,19 +11031,25 @@ fn translate(
                     let rep = if f.is_top && f.generic(ip) { Rep::Tagged } else { Rep::I32 };
                     b.push_out(Op::CharCodeAt { ptr, obj: o, idx: k }, rep, Some(s))
                 }
+                _ if f.str_has_at(b, ip, defs).is_some() => {
+                    let (which, lit, bits) = f.str_has_at(b, ip, defs).expect("checked");
+                    let o = b.tagged(defs[obj as usize]);
+                    let at = (argc == 2).then(|| defs[(arg_base + 1) as usize]);
+                    b.str_has(which, o, lit, bits, at, s)
+                }
                 _ if (!f.is_top || !f.generic(ip))
                     && argc == 0
                     && f.p
                         .string_constants
                         .get(name as usize)
-                        .is_some_and(|k| k == "toLowerCase" || k == "toUpperCase") =>
+                        .is_some_and(|k| StrFold::by_name(k).is_some()) =>
                 {
-                    let upper = f.p.string_constants[name as usize] == "toUpperCase";
+                    let fold = StrFold::by_name(&f.p.string_constants[name as usize]).expect("checked");
                     let o = b.tagged(defs[obj as usize]);
                     b.push_out(
                         Op::StrCase {
                             obj: o,
-                            upper,
+                            fold,
                             ip: if f.is_top { ip as u32 } else { 0 },
                             packed: if f.is_top {
                                 ((name as u64) << 32) | ((obj as u64) << 16) | arg_base as u64
@@ -10991,6 +11191,16 @@ fn translate(
                     let ptr = b.emit(Op::CharCodeStr(o), Rep::Raw);
                     let rep = if f.is_top && f.generic(ip) { Rep::Tagged } else { Rep::I32 };
                     b.push_out(Op::CharCodeAt { ptr, obj: o, idx: k }, rep, Some(s))
+                }
+                _ if f.str_has_at(b, ip, defs).is_some_and(|(which, ..)| {
+                    matches!(b.insts[defs[callee as usize] as usize].op,
+                        Op::ConstTagged(bits) if bits == which.facts(&f.heap).0)
+                }) =>
+                {
+                    let (which, lit, bits) = f.str_has_at(b, ip, defs).expect("checked");
+                    let o = b.tagged(defs[this_v as usize]);
+                    let at = (argc == 2).then(|| defs[(arg_base + 1) as usize]);
+                    b.str_has(which, o, lit, bits, at, s)
                 }
                 _ => {
                     if !f.is_top {
@@ -15008,6 +15218,14 @@ impl Builder<'_> {
 
     /// `v` as an element key: a Number as it is (an i32 or a double), any
     /// other value boxed.
+    fn str_has(&mut self, which: StrFn, obj: V, lit: StrLit, bits: u64, at: Option<V>, s: u32) -> V {
+        let ptr = self.push_out(Op::GuardStrFn(obj, which), Rep::Raw, Some(s));
+        let at = at.filter(|&v| !matches!(self.insts[v as usize].op, Op::ConstI32(0)));
+        let at = at.map(|v| self.index_key(v));
+        let end = which == StrFn::EndsWith;
+        self.push_out(Op::StrHas { ptr, obj, at, lit, bits, end }, Rep::Bool, Some(s))
+    }
+
     fn index_key(&mut self, v: V) -> V {
         match self.rep(v) {
             Rep::I32 | Rep::F64 => v,

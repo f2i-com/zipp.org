@@ -90,6 +90,7 @@ const STR_MEMO_CHAR_AT: usize = 1;
 const STR_MEMO_INDEX_OF: usize = 2;
 pub(super) const STR_MEMO_SLICE: usize = 3;
 const STR_MEMO_SUBSTRING: usize = 4;
+const STR_MEMO_TRIM: usize = 6;
 pub(super) const STR_MEMO_INCLUDES: usize = 8;
 const STR_MEMO_AT: usize = 18;
 pub(super) const STR_MEMO_TO_UPPER: usize = 19;
@@ -104,7 +105,7 @@ pub(crate) fn str_memo_id(name: &str) -> Option<usize> {
         "slice" => STR_MEMO_SLICE,
         "substring" => STR_MEMO_SUBSTRING,
         "split" => 5,
-        "trim" => 6,
+        "trim" => STR_MEMO_TRIM,
         "replace" => 7,
         "includes" => STR_MEMO_INCLUDES,
         "startsWith" => 9,
@@ -2996,6 +2997,7 @@ impl<'p> Vm<'p> {
         let memo_id = match name {
             "toUpperCase" => STR_MEMO_TO_UPPER,
             "toLowerCase" => STR_MEMO_TO_LOWER,
+            "trim" => STR_MEMO_TRIM,
             _ => return false,
         };
         if self.str_proto == 0 {

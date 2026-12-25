@@ -1230,6 +1230,12 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_STR_HAS=1`: Tier O calls `startsWith` and `endsWith` also
+    /// for a short literal, and `trim` also where there is nothing to trim.
+    fn opt_str_has_enabled() = "ZIPP_NO_OPT_STR_HAS"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_ARRAY_FNS=1`: Tier O pushes to an Array and pops from
     /// one through the shared stubs, as calls that may do anything.
     fn opt_array_fns_enabled() = "ZIPP_NO_OPT_ARRAY_FNS"
