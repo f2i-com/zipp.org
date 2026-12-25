@@ -257,6 +257,35 @@ fn global_mixed_field_stream_accepts_data_accessors_and_aliases() {
     assert_eq!(run_ok(MIXED_MATRIX), ["329982:20003:1:3:32:true"]);
 }
 
+/// The stream may take the loop over at any point of its value cycle, and the
+/// loop may end at any: the sum up to a point has no part of a cycle left over
+/// at a multiple of it. Where the region is made on a helper thread, that point
+/// differs from run to run.
+#[test]
+fn global_mixed_field_stream_starts_and_ends_anywhere_in_a_cycle() {
+    for start in 0..33i64 {
+        let limit = 5000 + start * 7 % 33;
+        let out = run_ok(&format!(
+            r#"
+            "use strict";
+            var LIMIT = {limit}, sum = 0, i = {start};
+            var a = [{{ val: 0 }}, {{ val: 0 }}, {{ val: 0 }}, {{ val: 0 }}];
+            for (; i < LIMIT; i++) {{
+              var o = a[i & 3];
+              o.val = (i & 31) + 1;
+              sum = (sum + o.val) | 0;
+            }}
+            console.log(sum + ":" + i + ":" + a.map(o => o.val).sort((x, y) => x - y));
+            "#
+        ));
+        let sum: i64 = (start..limit).map(|i| (i & 31) + 1).sum();
+        let mut last: Vec<i64> = (limit - 4..limit).map(|i| (i & 31) + 1).collect();
+        last.sort_unstable();
+        let last: Vec<String> = last.iter().map(i64::to_string).collect();
+        assert_eq!(out, [format!("{sum}:{limit}:{}", last.join(","))], "from {start} to {limit}");
+    }
+}
+
 #[test]
 fn global_mixed_field_stream_rejects_observable_accessors() {
     let out = run_ok(

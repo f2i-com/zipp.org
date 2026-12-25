@@ -1297,7 +1297,7 @@ impl<'p> Vm<'p> {
         let prefix = |count: u64| {
             let cycles = count / period;
             let tail = count % period;
-            cycles * (period * (period - 1) / 2) + tail * (tail - 1) / 2
+            cycles * (period * (period - 1) / 2) + tail * tail.saturating_sub(1) / 2
         };
         let masked_sum = prefix(limit as u64) - prefix(i as u64);
         let delta = (masked_sum as u32).wrapping_add((p.add as u32).wrapping_mul(remaining));
