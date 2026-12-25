@@ -58,12 +58,14 @@ const STABLE: &str = r#"
 /// plus spilled stores (`o.extra = i` moves a slab store to a `Vec`, and the
 /// shell still pools) and dictionary-mode maps (`delete o.a`, never pooled).
 /// Every field of every object is read back, so a wrong cell is a wrong sum.
-/// Enough rounds for several minors of their own: at 24000 the run crossed
-/// its first collection only through a cell each `for (const k in o)` made.
+/// Enough rounds for a dozen minors of their own: `for (const k in o)` makes
+/// nothing for a layout listed before. One class's phase is as long as the
+/// time between two minors, so that the next class finds shells of the one
+/// before it in the pool; shorter phases leave some of every class there.
 const MIXED: &str = r#"
   "use strict";
   (function () {
-    const rounds = 96000;
+    const rounds = 384000;
     let checksum = 0;
     const keep = [];
 
@@ -84,7 +86,7 @@ const MIXED: &str = r#"
       // Rotate across size classes in phase bursts so per-class pool buckets
       // both hit in-place during a burst and steal across classes (mismatch
       // strip) when the active class switches.
-      switch ((i >> 12) % 5) {
+      switch ((i >> 15) % 5) {
         case 0: o = two(i); break;
         case 1: o = three(i); break;
         case 2: o = five(i); break;

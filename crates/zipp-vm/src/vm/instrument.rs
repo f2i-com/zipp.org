@@ -3327,9 +3327,26 @@ mod tests {
         vm
     }
 
-    /// A private field's entry is counted when it is added, to the byte, and
-    /// asks for no walk of the heap: what the adds reported is what the
-    /// private-field table and its lists grew by, as the audit counts them.
+    /// 300 instances of a class with three private fields, half of them of a
+    /// subclass that has a fourth. `twice` evaluates the classes a second
+    /// time first, and uses those.
+    fn private_field_program(twice: bool, hash: &str) -> String {
+        format!(
+            "function make() {{\n\
+               class P {{ {hash}a = 1; {hash}b = 2; {hash}c = 3; }}\n\
+               class Q extends P {{ {hash}d = 4; }}\n\
+               return [P, Q];\n\
+             }}\n\
+             {} var [P, Q] = make(), keep = [];\n\
+             for (var i = 0; i < 300; i++) keep.push(i & 1 ? new P() : new Q());",
+            if twice { "make();" } else { "" }
+        )
+    }
+
+    /// A class evaluated again keeps its private fields beside its objects
+    /// (`Vm::private_fields`). An entry is counted when it is added, to the
+    /// byte, and asks for no walk of the heap: what the adds reported is what
+    /// the table and its lists grew by, as the audit counts them.
     #[test]
     fn private_field_adds_are_admitted_exactly_and_ask_for_no_walk() {
         fn reserved(vm: &crate::vm::Vm<'_>) -> usize {
@@ -3337,12 +3354,7 @@ mod tests {
             vm.private_fields.flat_reserved_bytes()
                 + vm.private_fields.values().map(|m| m.capacity() * entry).sum::<usize>()
         }
-        let mut vm = instrumented_vm(
-            "class P { #a = 1; #b = 2; #c = 3; }\n\
-             class Q extends P { #d = 4; static has(o) { return #d in o; } }\n\
-             var keep = [];\n\
-             for (var i = 0; i < 300; i++) keep.push(i & 1 ? new P() : new Q());",
-        );
+        let mut vm = instrumented_vm(&private_field_program(true, "#"));
         let before = reserved(&vm);
         vm.run().expect("the program runs");
         let grew = reserved(&vm) - before;
@@ -3354,6 +3366,53 @@ mod tests {
             "each add reports what it reserved"
         );
         assert!(!rec.external_heap_dirty, "a private-field add asks for no heap walk");
+    }
+
+    /// The private fields of a class evaluated once live in the object's own
+    /// map (`brand_in_map`): the walk and the estimate between walks count
+    /// them as they count ordinary fields, with nothing beside the heap.
+    #[test]
+    fn private_fields_in_the_object_are_counted_as_its_other_fields_are() {
+        let counted = |hash: &str| {
+            let mut vm = instrumented_vm(&private_field_program(false, hash));
+            vm.audit_heap_bytes();
+            let before = vm.instrument_heap_estimate_with_admitted();
+            vm.run().expect("the program runs");
+            let estimate = vm.instrument_heap_estimate_with_admitted() - before;
+            let rec = vm.instr_rec.as_ref().expect("recorder installed");
+            assert!(!rec.external_heap_dirty, "a private-field add asks for no heap walk");
+            assert_eq!(rec.external_bytes_admitted[0].get() + rec.external_bytes_admitted[1].get(), 0);
+            assert_eq!(vm.private_fields.values().count(), 0, "nothing is kept beside the objects");
+            (estimate, vm.audit_heap_bytes())
+        };
+        let (private, public) = (counted("#"), counted(""));
+        assert!(public.0 >= 300 * 3 * 8, "300 instances keep their fields: {}", public.0);
+        for (name, private, public) in [("estimate", private.0, public.0), ("walk", private.1, public.1)] {
+            let apart = private.abs_diff(public);
+            assert!(apart < 2048, "{name}: {private} bytes private, {public} public");
+        }
+    }
+
+    /// A program that keeps making objects with private fields meets its heap
+    /// ceiling where one with ordinary fields does, wherever the private ones
+    /// are kept.
+    #[test]
+    fn a_heap_ceiling_stops_a_hoard_of_private_fields() {
+        let hoarded = |twice: bool, hash: &str| {
+            let src = private_field_program(twice, hash).replace("i < 300", "i < 1e9");
+            let mut vm = instrumented_vm(&src);
+            let limit = vm.audit_heap_bytes() + (16 << 20);
+            let rec = vm.instr_rec.as_mut().expect("recorder installed");
+            rec.remaining = 200_000_000;
+            rec.heap_limit = limit;
+            let error = vm.run().expect_err("the hoard is stopped");
+            assert!(format!("{error:?}").contains("memory budget"), "{hash} twice={twice}: {error:?}");
+            vm.audit_heap_bytes()
+        };
+        for twice in [false, true] {
+            let (private, public) = (hoarded(twice, "#"), hoarded(twice, ""));
+            assert!(private < public / 4 * 5, "twice={twice}: {private} bytes private, {public} public");
+        }
     }
 
     #[test]

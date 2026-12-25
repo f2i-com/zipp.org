@@ -1573,6 +1573,7 @@ impl<'p> Vm<'p> {
             .saturating_add(self.method_brand.resident_bytes())
             .saturating_add(self.ctor_owner.resident_bytes())
             .saturating_add(Self::hash_map_resident_bytes(&self.brand_private_names))
+            .saturating_add(Self::hash_map_resident_bytes(&self.priv_keys))
             .saturating_add(Self::hash_map_resident_bytes(&self.brand_owner));
 
         for fields in self.private_fields.values() {
@@ -1586,6 +1587,11 @@ impl<'p> Vm<'p> {
             .private_name_ids
             .keys()
             .fold(n, |n, name| n.saturating_add(name.len()));
+        // An `Rc<str>` holds its two counts beside the text.
+        n = self
+            .priv_keys
+            .values()
+            .fold(n, |n, key| n.saturating_add(key.len()).saturating_add(2 * std::mem::size_of::<usize>()));
         for brands in self.method_brand.values() {
             n = n.saturating_add(brands.capacity().saturating_mul(std::mem::size_of::<u64>()));
         }
