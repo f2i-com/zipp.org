@@ -257,3 +257,65 @@ for (let round = 0; round < 3; round++) {
 }
 console.log(out.join("\n"));
 "####;
+
+/// The outer loop makes a call, so no region serves it. The loops inside have
+/// their own code, with the numbers in registers. The function runs once.
+const NUMBERS: &str = r#"
+function grid(width, make) {
+  let total = 0, last = null;
+  for (let y = 0; y < width; y++) {
+    const cy = y * 2.0 / width - 1.0;
+    if (y % 40 === 0) last = make(y);
+    for (let x = 0; x < width; x++) {
+      const cx = x * 3.0 / width - 2.0;
+      let re = 0.0, im = 0.0, steps = 0;
+      while (re * re + im * im <= 4.0 && steps < 48) {
+        const next = re * re - im * im + cx;
+        im = 2.0 * re * im + cy; re = next; steps += 1;
+      }
+      total += steps;
+    }
+  }
+  return total + last.n;
+}
+console.log(grid(480, y => ({ n: y })));
+"#;
+
+#[test]
+fn number_loop_child() {
+    if std::env::var_os("ZIPP_TIERC_OSR_CHILD").is_none() {
+        return;
+    }
+    let out = zipp_vm::run(NUMBERS).expect("compiles");
+    assert_eq!(out.error, None, "{:?}", out.errput);
+    assert_eq!(out.output, ["3866498"]);
+}
+
+/// A body made for a loop that runs already leaves the loops inside to their
+/// own code: Tier O, which would make them as fast, comes by calls, and there
+/// may be none. 0.0.55 ran them out of memory, three times slower.
+#[test]
+fn a_body_made_for_a_running_loop_leaves_the_loops_inside_to_their_own_code() {
+    if std::env::var_os("ZIPP_TIERC_OSR_CHILD").is_some() || !cfg!(target_arch = "x86_64") {
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["--exact", "number_loop_child", "--nocapture"])
+        .env("ZIPP_TIERC_OSR_CHILD", "1")
+        .env("ZIPP_JITLOG", "1")
+        .env_remove("ZIPP_NOJIT")
+        .env_remove("ZIPP_JIT_THRESHOLD")
+        .env_remove("ZIPP_GC_STRESS")
+        .output()
+        .expect("child runs");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    let id = log
+        .lines()
+        .find_map(|l| l.strip_prefix("[jit] DOUBLE region fn")?.split(' ').next())
+        .unwrap_or_else(|| panic!("no number loop has its own code: {log}"));
+    let at = |what: &str| log.find(&format!("[jit] Tier C fn{id} {what}"));
+    let (yields, compiled) = (at("DECLINED (yield"), at("compiled"));
+    assert!(compiled.is_some(), "no body was made for the outer loop: {log}");
+    assert!(yields.is_some() && yields < compiled, "the body runs the loops inside itself: {log}");
+}

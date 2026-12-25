@@ -5645,6 +5645,9 @@ pub struct Jit {
     osr_planning: Option<u32>,
     /// The function being planned and its `opt::Env::param_ints`.
     pub(crate) param_ints: (u32, u64),
+    /// The body being planned is for a loop that runs already
+    /// (`Vm::try_run_tierc_osr`), see `regions_first`.
+    pub(crate) body_for_loop: bool,
     /// Tier C bodies out of use until their function's next entry, the
     /// functions whose Tier O body the helper thread is making, and that
     /// thread (`Jit::opt_hand_over`).
@@ -7576,8 +7579,10 @@ impl Jit {
                 // It stays with this body, planned as if it did not, at its
                 // next entry: with its loops left to their own code.
                 self.opt_blacklist.insert(func_id);
-                self.compile_defer(func_id);
-                return;
+                if yield_heads.is_empty() {
+                    self.compile_defer(func_id);
+                    return;
+                }
             }
             // One inline-cache site per GetProp/SetProp in the whole function
             // (0 for the call/arith-only functions of v1). reserve_ic_sites never
@@ -8106,9 +8111,12 @@ impl Jit {
     /// Whether the register-homed loops of `func_id` are worth more than a
     /// Tier C body that runs them its own way: not where Tier C is on the way
     /// to Tier O, whose loops are as good, and which only a body reaches.
+    /// Tier O comes by calls, so a body made for a loop that runs already
+    /// (`body_for_loop`) leaves the loops in it to their own code: the
+    /// function may never be called again.
     #[inline]
     fn regions_first(&self, func_id: u32) -> bool {
-        tierc_yield_enabled() && !self.opt_may_compile(func_id)
+        tierc_yield_enabled() && (self.body_for_loop || !self.opt_may_compile(func_id))
     }
 
     /// W9: should the whole-function offer for `func_id` be declined because a

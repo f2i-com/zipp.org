@@ -5110,7 +5110,9 @@ impl<'p> Vm<'p> {
                     let was_waiting = self.jit.get(func_id).is_none()
                         && self.jit.runtime_fn_wait_pending(func_id);
                     if self.jit.get(func_id).is_none() {
+                        self.jit.body_for_loop = true;
                         self.jit_compile_on_entry(func_id, base);
+                        self.jit.body_for_loop = false;
                     }
                     if self.jit.body_coming(func_id) {
                         self.jit.tierc_osr_reset_count(func_id);
