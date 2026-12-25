@@ -6268,6 +6268,10 @@ pub(crate) fn optimize_regexp_exec(
         let mut groups_uses: Vec<(V, V)> = Vec::new();
         let mut iter_uses: Vec<V> = Vec::new();
         let mut cap_uses: Vec<(V, V, u8)> = Vec::new();
+        // The checks that `const [a, b] = m` may read the elements where they
+        // are (`Builder::built_in_array`): a match result passes both. The one
+        // of how an Array iterates stays.
+        let mut arr_checks: Vec<V> = Vec::new();
         let mut ok = true;
 
         let mut scan_uses = |src_v: V, iters: Option<&mut Vec<V>>| -> bool {
@@ -6278,6 +6282,10 @@ pub(crate) fn optimize_regexp_exec(
                     continue;
                 }
                 match *op {
+                    Op::ArrBase(arr) if arr == src_v && inst_uses[u as usize].is_empty() && !in_phi[u as usize] => {
+                        arr_checks.push(u);
+                    }
+                    Op::GuardArrProto(arr) if arr == src_v => arr_checks.push(u),
                     Op::IterToArray { src, ip: it_ip, .. }
                         if iters.is_some() && src == src_v && !is_generic(it_ip) =>
                     {
@@ -6556,6 +6564,8 @@ pub(crate) fn optimize_regexp_exec(
         if !ok {
             continue;
         }
+
+        deleted.extend(arr_checks);
 
         // Non-interference check via backward CFG walk from every observation point of
         // `ev`, any `it`, and any `g_v` back to `ev`'s definition.

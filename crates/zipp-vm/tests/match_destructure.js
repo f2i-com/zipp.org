@@ -1,0 +1,61 @@
+'use strict';
+// `const [a, b] = text.match(re)` and its kin: what is read of a match result
+// that is only taken apart, and what may tell it from one that was made.
+const out = [];
+const text = x => x === undefined ? 'undefined' : typeof x === 'string' ? JSON.stringify(x) : Array.isArray(x) ? '[' + Array.from(x, text).join() + ']' : String(x);
+const T = {};
+T.first = s => { const m = s.match(/[a-z]+/); if (!m) return 'none'; const [a] = m; return a; };
+T.sliced = (s, n) => { const m = s.slice(n % 3).match(/[a-z]+/); if (!m) return 'none'; const [a] = m; return a.length + a; };
+T.groups = s => { const m = /([a-z]+)(\d+)?(!)?/.exec(s); if (!m) return 'none'; const [all, w, d, e] = m; return all + '|' + w + '|' + d + '|' + e; };
+T.past = s => { const m = s.match(/(\d)/); if (!m) return 'none'; const [, a, b, c] = m; return a + '|' + b + '|' + c; };
+T.dflt = s => { const m = s.match(/([a-z])(\d)?/); if (!m) return 'none'; const [, a = 'A', b = 'B', c = 'C'] = m; return a + b + c; };
+T.rest = s => { const m = s.match(/([a-z])(\d)?/); if (!m) return 'none'; const [a, ...r] = m; return a + r.length + text(r); };
+T.index = s => { const m = s.match(/\d+/); if (!m) return 'none'; const [d] = m; return d + '@' + m.index + '/' + m.length; };
+T.input = s => { const m = s.match(/\d+/); if (!m) return 'none'; const [d] = m; return d + m.input; };
+T.kept = s => { const m = s.match(/[a-z]+/); if (!m) return 'none'; const [a] = m; T.last = m; return a + text(T.last); };
+T.nullish = s => { try { const [a] = s.match(/z+/); return a; } catch (e) { return e.name; } };
+T.or = s => { const [a, b] = s.match(/(\d+)/) || ['none', 'nothing']; return a + b; };
+T.coalesce = s => { const [a, b] = s.match(/(\d+)/) ?? []; return a + '' + b; };
+T.global = s => { const m = s.match(/[a-z]/g); if (!m) return 'none'; const [a, b] = m; return a + b + m.length; };
+const either = [/([a-z])/, /([a-z])/g, /([a-z])/y];
+T.which = (s, n) => { const m = s.match(either[n % 3]); if (!m) return 'none'; const [a, b] = m; return a + '|' + b; };
+T.object = s => { const m = s.match(/(\w)(\w)/); if (!m) return 'none'; const { 0: a, 1: b, index, length } = m; return a + b + index + length; };
+T.twice = s => { const m = s.match(/([a-z])(\d*)/); if (!m) return 'none'; const [a] = m; const [, , c] = m; return a + c; };
+T.number = s => { const m = /(\d+)-(\d+)/.exec(s); if (!m) return 'none'; const [, a, b] = m; return +a + +b; };
+T.other = s => { const m = s.match(/([a-z]+)/); if (!m) return 'none'; const n = /(\d)/.exec(s); const [a] = m; return a + (n && n[1]); };
+T.called = s => { const m = s.match(/([a-z]+)/); if (!m) return 'none'; const u = T.first(s); const [a] = m; return a + u; };
+T.all = s => { let r = ''; for (const [a, b] of s.matchAll(/([a-z])(\d)?/g)) r += a + b + ','; return r; };
+T.loop = s => { const re = /([a-z])(\d)?/g; let m, r = ''; while ((m = re.exec(s))) { const [a, b] = m; r += a + b + re.lastIndex + ','; } return r; };
+T.pairs = s => { const o = {}; for (const part of s.split(';')) { const m = part.match(/^(\w+)=(.*)$/); if (m) { const [, k, v] = m; o[k] = v; } } return JSON.stringify(o); };
+T.closure = (() => { let at = 0; return s => { at = 0; const name = off => { const m = s.slice(at + off).match(/^[a-z]+/); if (!m) return 'none'; const [n] = m; at += off + n.length; return n; }; return name(0) + name(1) + at; }; })();
+T.nested = s => { const m = s.match(/([a-z])([a-z])/); if (!m) return 'none'; const [, [a], b] = m; return a + b; };
+
+const inputs = ['abc12!', '7x', '', 'a1b2c3', '12-34', 'k=v;long=1 2;bad', 'éa9', 'zz top', 'ab', '\u{1F600}q5'];
+const names = Object.keys(T);
+const round = () => { for (const n of names) { let line = n; inputs.forEach((s, i) => { let r; try { r = T[n](s, i); } catch (e) { r = e.name; } line += ' ' + text(r); }); out.push(line); } };
+round();
+for (let i = 0; i < 4000; i++) for (const n of names) T[n](inputs[i % 10], i);
+round();
+
+// How an Array iterates, and what is on the prototypes, are asked each time.
+const proto = Array.prototype, iter = proto[Symbol.iterator];
+proto[3] = 'P3'; proto[4] = 'P4';
+round();
+delete proto[3]; delete proto[4];
+proto[Symbol.iterator] = function* () { yield 'own'; yield* iter.call(this); };
+const own = ['first', 'groups', 'past', 'dflt', 'or', 'which', 'twice'].map(n => T[n]('abc12!', 0));
+proto[Symbol.iterator] = iter;
+out.push('own ' + text(own));
+const step = Object.getPrototypeOf([][Symbol.iterator]()), next = step.next;
+step.next = function () { const r = next.call(this); if (!r.done) r.value = '<' + r.value + '>'; return r; };
+const stepped = ['first', 'groups', 'past', 'or', 'loop'].map(n => T[n]('abc12!', 0));
+step.next = next;
+out.push('next ' + text(stepped));
+round();
+const exec = RegExp.prototype.exec;
+RegExp.prototype.exec = function (s) { const m = exec.call(this, s); if (m) m[0] = 'E' + m[0]; return m; };
+const execd = ['first', 'sliced', 'past', 'index'].map(n => T[n]('abc12!', 0));
+RegExp.prototype.exec = exec;
+out.push('exec ' + text(execd));
+round();
+console.log(out.join('\n'));
