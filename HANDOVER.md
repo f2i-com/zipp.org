@@ -8,6 +8,12 @@ Round 92 (25 December 2026) followed v0.0.54: speed work on classes, `async` cod
 iterators and arrays, and wrong results that v0.0.54 also gave. The Round 88
 measurements and experiments are in [the archive](docs/archive/HANDOFF-round88.md).
 
+v0.0.56 followed on the same day. v0.0.55 ran the inner loops of a function that
+runs once out of memory, up to three times slower, wherever the optimizing tier
+might have taken the function later (`Jit::regions_first`). Neither `bench/apps` nor
+the small programs hold such a loop, `bench/rust/mandelbrot.rs` does: run
+`bench/rust/bench.py` against the last release before every release.
+
 ## Where things stand
 
 Windows x86-64, lower quartile in milliseconds over 64 (LinkeDOM) or 32 processes
