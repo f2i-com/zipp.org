@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-bytecode"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "num-bigint",
  "rustc-hash 2.1.5",
@@ -2462,7 +2462,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-cli"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "libmimalloc-sys",
  "mimalloc",
@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-gpu"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "pollster",
  "serde_json",
@@ -2483,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-lang-lua"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "zipp-plugin-api",
  "zipp-vm",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-lang-php"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "zipp-bytecode",
  "zipp-phpparse",
@@ -2501,7 +2501,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-lang-python"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "num-bigint",
  "zipp-bytecode",
@@ -2512,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-lang-rust"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "zipp-bytecode",
  "zipp-plugin-api",
@@ -2522,7 +2522,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-lang-ts"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "memchr",
  "rustc-hash 2.1.5",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-numparse"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -2541,21 +2541,21 @@ dependencies = [
 
 [[package]]
 name = "zipp-phpparse"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "zipp-numparse",
 ]
 
 [[package]]
 name = "zipp-plugin-api"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "zipp-plugin-gpu"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "zipp-gpu",
  "zipp-plugin-api",
@@ -2564,14 +2564,14 @@ dependencies = [
 
 [[package]]
 name = "zipp-plugin-node"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "zipp-plugin-api",
 ]
 
 [[package]]
 name = "zipp-pyparse"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "bumpalo",
  "rustc-hash 2.1.5",
@@ -2593,14 +2593,14 @@ dependencies = [
 
 [[package]]
 name = "zipp-rsparse"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "zipp-numparse",
 ]
 
 [[package]]
 name = "zipp-vm"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "argon2",
  "dynasm",

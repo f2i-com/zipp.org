@@ -4,39 +4,80 @@ The goal is to beat Node.js on the unmodified [application suite](bench/apps/REA
 (LinkeDOM, Defuddle, WebforAI): first call, warm calls and whole process. Check
 Python, PHP, Rust and Lua when you change shared VM code.
 
-Round 91 (24 December 2026) followed v0.0.53: speed work in Tier O, and `serde`
-code that Rust programs write themselves. The Round 88 measurements and
-experiments are in [the archive](docs/archive/HANDOFF-round88.md).
+Round 92 (25 December 2026) followed v0.0.54: speed work on classes, `async` code,
+iterators and arrays, and wrong results that v0.0.54 also gave. The Round 88
+measurements and experiments are in [the archive](docs/archive/HANDOFF-round88.md).
 
 ## Where things stand
 
 Windows x86-64, lower quartile in milliseconds over 64 (LinkeDOM) or 32 processes
-per engine, release build of `90daf5a9` against v0.0.53:
+per engine, release build of `9517b275` against v0.0.54:
 
-| App | Warm v0.0.53 / now / Node | First v0.0.53 / now / Node |
+| App | Warm v0.0.54 / now / Node | First v0.0.54 / now / Node |
 | --- | --- | --- |
-| LinkeDOM | 0.97 / 0.97 / 1.37 | 9.1 / 9.3 / 7.3 |
-| Defuddle | 22.4 / 23.0 / 22.6 | 76.4 / 78.7 / 86.2 |
-| WebforAI | 18.0 / 17.9 / 23.3 | 72.3 / 73.1 / 85.0 |
+| LinkeDOM | 0.88 / 0.84 / 0.91 | 8.4 / 8.1 / 5.8 |
+| Defuddle | 29.5 / 27.7 / 27.7 | 85.1 / 86.1 / 90.5 |
+| WebforAI | 21.7 / 22.1 / 28.0 | 78.2 / 80.0 / 87.0 |
 
-The Round 91 work does not show in the applications. Over 106 smaller programs it
-takes 2% less time than v0.0.53: `dataview-binary` 45% less, `recursion-shapes` 22%,
-`numbers-format-parse` 15%, `old-to-young` 12%. `generators-iterators` takes 8%
-longer. The 30 small Python programs take 4% longer; nobody has looked at why.
-Other work on the computer moved single comparisons by up to 30%: repeat a
-difference before you trust it.
+Over 100 calls Defuddle takes 1.05 times Node's time. 113 smaller programs take 4%
+less time than v0.0.54: `push` 54% less, `class-features` 43%,
+`destructuring-spread` 27%, `await-sustained` 16%, `numbers-format-parse` 15%.
+`long/object` takes 7% longer, in the profile-guided build only. The 36 small Python
+programs are back at the speed of v0.0.53. Other work on the computer moved single
+comparisons by up to 30%: repeat a difference before you trust it.
 
-Linux ARM64, GitHub runner, built as released, `90daf5a9` against v0.0.53, median
+Linux ARM64, GitHub runner, built as released, `9517b275` against v0.0.54, median
 in milliseconds:
 
-| App | Warm v0.0.53 / now / Node | First v0.0.53 / now / Node |
+| App | Warm v0.0.54 / now / Node | First v0.0.54 / now / Node |
 | --- | --- | --- |
-| LinkeDOM | 2.4 / 2.2 / 2.2 | 18.7 / 18.8 / 10.6 |
-| Defuddle | 59.8 / 58.6 / 45.1 | 166.9 / 169.4 / 144.7 |
-| WebforAI | 57.2 / 56.4 / 48.5 | 167.3 / 166.1 / 137.8 |
+| LinkeDOM | 1.35 / 1.24 / 1.37 | 10.5 / 10.4 / 6.4 |
+| Defuddle | 33.1 / 32.3 / 28.2 | 89.0 / 89.4 / 84.7 |
+| WebforAI | 37.2 / 37.3 / 32.7 | 100.1 / 101.6 / 85.4 |
 
 Runners differ by half between runs, so compare only within one:
 `gh workflow run arm64-native.yml --ref dev -f compare=<full commit id>`.
+
+## What Round 92 changed
+
+- **Leaving loops with a label.** `break` and `continue` out of nested `for...of`
+  loops go through a block behind the loop, so the body's `finally` runs first and
+  an error from `return()` is not caught by the loop's own body (v0.0.54 could loop
+  for ever there). `tests/labelled_exits.js` and `tests/for_await_exits.js`.
+- **Private names** are spelled `@@#x` inside the engine, apart from the property
+  `"#x"`. Members of a class's first evaluation live in the object's own map and are
+  read by slot; a class evaluated again keeps them aside.
+- **Class stamps.** Compiled code checks a stamp of the one class it uses
+  (`Vm::class_epochs`), not a counter that every new class moves.
+- **Objects that never leave a function** are kept in registers
+  (`ZIPP_NO_OPT_LOCAL_OBJECTS=1`). They are made when compiled code gives up.
+- **Async.** `start_async` runs the body at once and makes the activation at the first
+  real `await`. A `for await` step runs its jobs in place when none is waiting
+  (`async_iter_op`).
+- **Arrays in Tier O.** Loops over arrays, `push`, `pop`, appends and callbacks that
+  change nothing are written into the function (`ZIPP_NO_OPT_ARRAY_FNS=1`,
+  `ZIPP_NO_OPT_CALLBACK_INLINE=1`). A loop with a hand-written vector form still
+  belongs to its region (`Jit::has_kernel_region`).
+- **Remembered built-ins.** A method call site remembers the built-in it found
+  (`vm/engine/native_site.rs`), and `hasOwnProperty`, `toString.call` and the number
+  tests answer without writing the frame (`vm/engine/native_ask.rs`).
+- **Constructors that forward** `super(...args)` are built as one straight body with
+  their parents (`vm/engine/ctor_flat.rs`, `ZIPP_NO_FLAT_REST=1`).
+
+Rules that came out of its bugs:
+
+- An operation of Tier O that writes its frame state after a call must be listed in
+  `Op::state_after_call`, and one whose slow path calls out in `d3_op_makes_call`.
+- What a value was converted to for one operator is no fact about the value: only an
+  operator that converts the same way may use it.
+- A plain store to an existing data property does not move the object's version. A
+  remembered lookup has to read the slot again.
+- `ZIPP_OPT_DEOPT_EVERY=17 ZIPP_JIT_THRESHOLD=2` finds what the test suite does not.
+- A test that counts how often a mechanism ran depends on the garbage its program
+  makes. `shell_cell` needed new phases when `for...in` stopped making lists.
+- On ARM64 a region is made on a helper thread, so where it takes a loop over differs
+  from run to run. A test that fails there once in twenty runs is still a fault:
+  repeat it with core dumps on before you call it flaky.
 
 ## What Round 91 changed
 
@@ -124,23 +165,25 @@ Runners differ by half between runs, so compare only within one:
 
 ## Next, in order
 
-1. **Defuddle.** Look at its short-lived objects
-   and closures, mainly css-what's `parseSelector`, and `toMarkdown` (Domino and
-   Turndown).
+1. **Defuddle.** It throws away about 156,000 objects per call, mostly arrays,
+   closures and cells of the selector compiler (css-what's `parseSelector`,
+   css-select's `compileToken`); the collector takes 2.3 ms of 24. The generic
+   property and call stubs cost as much. A property set on a new function takes
+   55 ns, and Defuddle does that 4,000 times per call.
 2. **First calls.** LinkeDOM's first call is behind Node.
-3. **ARM64.** Warm calls take 1.0 to 1.3 times Node's time and first calls 1.2 to
-   1.8 times. Most of the translation runs on the helper threads now
+3. **ARM64.** Warm calls take 0.9 to 1.15 times Node's time and first calls 1.05 to
+   1.6 times. Most of the translation runs on the helper threads now
    (`ZIPP_A64_STATS=1`). Regular expressions
    and Python have no native code there. On Windows ARM64 the JIT is off by
    default until the whole suite has run with it.
 4. **Languages.** PHP `BigInt` paths in the JIT, PHP start-up, inline leaf calls
    in Python, and `bench/rust` before and after the Rust changes.
 5. **Wasm.** Superinstructions in the metered interpreter.
-6. **Benchmarks behind Node.** Of 106 programs these take more than 1.15 times
-   Node's time, whole process: `class-features` 1.9, `old-to-young` 1.7,
-   `generators-iterators` 1.6, `numbers-format-parse` 1.3, `await-sustained`,
-   `large-heap-churn`, `recursion-shapes`, `destructuring-spread` and
-   `regex-unicode-sticky` 1.2.
+6. **Benchmarks behind Node.** Of 108 programs these take more than 1.1 times
+   Node's time, whole process: `old-to-young` 1.7, `generators-iterators` 1.5,
+   `regex-unicode-sticky` and `large-heap-churn` 1.2, `recursion-shapes`,
+   `class-features` and `numbers-format-parse` 1.15. Wrappers such as
+   `(...args) => f(...args)` take 8 times Node's time.
 
 ## Do not repeat
 
