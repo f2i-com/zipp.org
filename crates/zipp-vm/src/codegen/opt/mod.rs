@@ -33,7 +33,7 @@ pub(crate) mod worker;
 
 use rustc_hash::FxHashMap;
 
-pub(crate) use build::{array_fns_ready, numeric_operands, plain_loop_op, result_reg, site_ip, OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
+pub(crate) use build::{array_fns_ready, callback_at, numeric_operands, plain_loop_op, result_reg, site_ip, OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
 pub(super) use osr::OsrLoop;
 pub(crate) use osr::{opt_osr_enabled, OsrState};
 
@@ -443,6 +443,17 @@ pub(crate) fn plan_callee_ids(
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+env_off_switch! {
+    /// Call every callback of an array method, as before `inline_callback`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn opt_callback_inline_enabled() = "ZIPP_NO_OPT_CALLBACK_INLINE"
+}
+
+#[cfg(feature = "safe-sandbox")]
+pub(crate) fn opt_callback_inline_enabled() -> bool {
+    false
 }
 
 env_off_switch! {

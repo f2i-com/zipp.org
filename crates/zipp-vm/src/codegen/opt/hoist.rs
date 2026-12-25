@@ -3925,7 +3925,10 @@ fn dom_gvn(f: &mut Func, use_class_edges: bool) -> bool {
                 }
                 Op::ArrGet { base, key, .. } | Op::TaGet { base, key, .. } => {
                     let key = (resolve(&subst, base), resolve(&subst, key), f.insts[v as usize].rep);
-                    if let Some(&prev) = env.elems.get(&key) {
+                    // One that fails for no element answers for one that does
+                    // not, but not the other way.
+                    let full = |v: V| matches!(f.insts[v as usize].op, Op::ArrGet { full: true, .. });
+                    if let Some(&prev) = env.elems.get(&key).filter(|&&prev| full(prev) || !full(v)) {
                         Some(Some(prev))
                     } else {
                         env.elems.insert(key, v);
@@ -8534,6 +8537,10 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::HasProp { inlined: true, .. }
             | Op::StrCase { inlined: true, .. }
             | Op::StringFromChar { inlined: true, .. }
+            | Op::Literal { inlined: true, .. }
+            | Op::NewArrayLit { inlined: true, .. }
+            | Op::NewObject { inlined: true, .. }
+            | Op::TaggedTruthy(_)
     )
 }
 
@@ -9674,7 +9681,7 @@ fn object_use(f: &Func, op: &Op, make: &[Option<VirtMake>], raw_of: &[V]) -> Opt
         Op::HotVals(obj) => about(obj, &|m| (!array(m)).then_some(ObjUse::None)),
         Op::ArrBase(obj) | Op::GuardArrProto(obj) | Op::GuardArr(obj) => about(obj, &|m| array(m).then_some(ObjUse::None)),
         Op::ArrLen { obj, base } => through(base, obj, ObjUse::None),
-        Op::ArrGet { obj, base, len, key } => about(obj, &|m| {
+        Op::ArrGet { obj, base, len, key, .. } => about(obj, &|m| {
             at(key, m).filter(|_| raw_of[base as usize] == obj && raw_of[len as usize] == obj).map(ObjUse::Load)
         }),
         Op::ArrSet { obj, base, len, key, val } => about(obj, &|m| {

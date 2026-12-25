@@ -653,6 +653,9 @@ pub(crate) const JIT_ITER_RAW_BITS_OFFSET: usize =
 pub(crate) const JIT_ITER_DONE_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, hot)
     + core::mem::offset_of!(crate::codegen::JitHotTables, iter_done);
+/// The results of an array callback that runs in line (`Vm::cb_buf`).
+#[cfg(jit_native)]
+pub(crate) const JIT_CB_BUF_OFFSET: usize = core::mem::offset_of!(Vm<'static>, cb_buf);
 /// Monotonic generation bumped on any `d3_table` eviction, overwrite, or disarm.
 #[cfg(jit_native)]
 pub(crate) const JIT_D3_EVICT_GEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)

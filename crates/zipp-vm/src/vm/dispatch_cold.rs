@@ -6549,6 +6549,10 @@ impl<'p> Vm<'p> {
             .map(|fid| (fid, 0u8))
             .collect();
             queue.extend(opt_callees.news.values().flat_map(|n| n.fids()).map(|fid| (fid, 0u8)));
+            if crate::codegen::opt_callback_inline_enabled() {
+                let p = self.func(func_id as usize);
+                queue.extend((0..p.code.len()).filter_map(|ip| crate::codegen::opt_callback_at(p, ip)).map(|(_, fid)| (fid, 0u8)));
+            }
             for bits in proto_root_bits {
                 if self.const_props_rooted_fns.insert(bits) {
                     self.jit_const_strings.push(Value::from_bits(bits));

@@ -2527,6 +2527,25 @@ let kernel: extern "efiapi" fn(
         self.array_species_proto_is_default()
     }
 
+    /// [`Self::array_species_proto_is_default`]'s proof, for compiled code.
+    #[cfg(all(jit_native, not(feature = "safe-sandbox")))]
+    pub(crate) fn array_species_snap(&self) -> Option<crate::codegen::ArraySpeciesSnap> {
+        if !self.array_species_proto_is_default() {
+            return None;
+        }
+        let w = self.species_witness.get();
+        let holds = w.ctor_slot_ptr != 0
+            && w.ap_ver == self.heap.version_of(self.arr_proto)
+            && w.ctor_ver == self.heap.version_of(self.array_ctor);
+        holds.then_some(crate::codegen::ArraySpeciesSnap {
+            ctor: self.array_ctor,
+            ctor_ver: w.ctor_ver,
+            ctor_slot: w.ctor_slot_ptr as u64,
+            species_slot: w.species_slot_ptr as u64,
+            species_bits: w.species_bits,
+        })
+    }
+
     /// Prototype/constructor half of [`Self::array_species_is_default`] when the
     /// caller already proved the receiver is a plain `HeapObj::Array` with no own
     /// `arr_props` and `[[Prototype]] === %Array.prototype%`.

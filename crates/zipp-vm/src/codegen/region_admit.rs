@@ -1942,6 +1942,7 @@ pub(crate) struct HeapHelpers {
     pub(crate) arr_includes_intrinsic_bits: u64,
     pub(crate) arr_index_of_intrinsic_bits: u64,
     pub(crate) arr_iter_witness: Option<super::ArrayIterWitnessSnap>,
+    pub(crate) arr_species: Option<super::ArraySpeciesSnap>,
     pub(crate) char_code_at_intrinsic_bits: u64,
     pub(crate) dv: super::DvFacts,
     pub(crate) str_to_lower_intrinsic_bits: u64,

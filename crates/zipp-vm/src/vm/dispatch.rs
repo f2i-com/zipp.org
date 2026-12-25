@@ -4774,6 +4774,16 @@ impl<'p> Vm<'p> {
             }),
             arr_includes_intrinsic_bits: self.arr_proto_baseline.get("includes").copied().unwrap_or(0),
             arr_index_of_intrinsic_bits: self.arr_proto_baseline.get("indexOf").copied().unwrap_or(0),
+            arr_species: {
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                    self.array_species_snap()
+                }
+                #[cfg(feature = "safe-sandbox")]
+                {
+                    None
+                }
+            },
             arr_iter_witness: {
                 #[cfg(not(feature = "safe-sandbox"))]
                 {

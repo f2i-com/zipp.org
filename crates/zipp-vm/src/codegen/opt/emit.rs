@@ -1100,6 +1100,19 @@ enum ColdTask {
     },
     /// The ready objects ran out (`crate::vm::jit_ready_more`): `retry` with
     /// more, or `miss` when a collection is due or there are none.
+    /// `Op::CbTake` of more elements than a ready Array has room for.
+    CbTake {
+        lbl: DynamicLabel,
+        done: DynamicLabel,
+        n: V,
+    },
+    /// `Op::CbStart` for anything but a plain Array it has room for.
+    CbStart {
+        lbl: DynamicLabel,
+        done: DynamicLabel,
+        arr: V,
+        kind: u32,
+    },
     ReadyMore {
         lbl: DynamicLabel,
         retry: DynamicLabel,
@@ -3182,6 +3195,124 @@ impl Em<'_> {
         let (lbl, ok) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
         dynasm!(self.ops ; cmp BYTE [rdi + some_has as i32], 0 ; jne => lbl ; => ok);
         self.deferred_cold.push(ColdTask::ArrFnProto { lbl, ok, slow });
+    }
+
+    /// eax = `Op::CbStart`'s answer: `vm::inline_callback::jit_cb_start` in
+    /// line for a plain Array, but that the holes are left to the loop.
+    fn cb_start(&mut self, arr: V, kind: u32) {
+        use crate::vm::host_api::{JIT_ARR_MIRROR_RAW_OFFSET, JIT_SLOW_FLAGS_OFFSET, JIT_VERSIONS_RAW_OFFSET};
+        use crate::vm::inline_callback::{makes_array, most_elements, CB_NO_SEED};
+        let heap = self.f.heap.expect("Tier O bodies have their helpers");
+        let memo = kind as u8;
+        let slot = crate::vm::arr_callback_name(memo)
+            .and_then(super::super::emit_misc::arr_proto_fast_index)
+            .map_or(0, |k| heap.arr_proto_slot_ptrs[k]);
+        let method = heap.arr_callback_bits[usize::from(memo - 8)];
+        let (lbl, hit, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        self.deferred_cold.push(ColdTask::CbStart { lbl, done, arr, kind });
+        let species = heap.arr_species.filter(|_| makes_array(memo));
+        if slot == 0 || method == 0 || species.is_none() == makes_array(memo) {
+            dynasm!(self.ops ; jmp => lbl ; => done);
+            return;
+        }
+        let fresh = self.is_plain_new_array(arr);
+        let ra = self.gpr(arr, RDX);
+        dynasm!(self.ops
+            ; mov rdx, Rq(ra)
+            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32],
+                (crate::heap::JIT_SLOW_GC_REQUESTED
+                    | crate::heap::JIT_SLOW_GC_STRESS
+                    | crate::heap::JIT_SLOW_REALM_GLOBALS) as i8
+            ; jnz => lbl
+        );
+        super::super::emit_misc::emit_arr_proto_read(&mut self.ops, heap.arr_proto_ver, slot, None, fresh, hit);
+        dynasm!(self.ops
+            ; jmp => lbl
+            ; => hit
+            ; mov r10, QWORD method as i64
+            ; cmp rax, r10
+            ; jne => lbl
+        );
+        if let Some(sp) = species {
+            dynasm!(self.ops
+                ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                ; cmp DWORD [r10 + 4 * sp.ctor as i32], sp.ctor_ver as i32
+                ; jne => lbl
+            );
+            for (slot, bits) in [(sp.ctor_slot, Value::heap(sp.ctor).bits()), (sp.species_slot, sp.species_bits)] {
+                dynasm!(self.ops
+                    ; mov r10, QWORD slot as i64
+                    ; mov r11, QWORD bits as i64
+                    ; cmp [r10], r11
+                    ; jne => lbl
+                );
+            }
+        }
+        dynasm!(self.ops
+            ; mov ecx, edx
+            ; shl rcx, 4
+            ; add rcx, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+            ; mov rax, [rcx + 8]
+            ; cmp rax, most_elements(memo) as i32
+            ; ja => lbl
+        );
+        if kind & CB_NO_SEED != 0 {
+            dynasm!(self.ops ; test eax, eax ; jz => lbl);
+        }
+        dynasm!(self.ops ; => done);
+    }
+
+    /// rax = `Op::CbTake`'s Array: a ready one in line, for as few elements as
+    /// one has room for.
+    fn cb_take(&mut self, n: V) {
+        use crate::heap::READY_ARRAY_CAP;
+        use crate::vm::host_api::{
+            JIT_ARR_MIRROR_RAW_OFFSET, JIT_CB_BUF_OFFSET, JIT_OBJS_RAW_OFFSET, JIT_READY_ARRAYS_OFFSET,
+            JIT_SLOW_FLAGS_OFFSET,
+        };
+        let (lbl, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        self.deferred_cold.push(ColdTask::CbTake { lbl, done, n });
+        let layout = crate::heap::array_layout().filter(|_| crate::heap::ready_objects_enabled());
+        let Some(al) = layout else {
+            dynasm!(self.ops ; jmp => lbl ; => done);
+            return;
+        };
+        let rn = self.gpr(n, RDX);
+        let ready_mask = (crate::heap::JIT_SLOW_GC_STRESS | crate::heap::JIT_SLOW_OBJ_REALM) as i8;
+        dynasm!(self.ops
+            ; mov edx, Rd(rn)
+            ; cmp edx, READY_ARRAY_CAP as i32
+            ; ja => lbl
+            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], ready_mask
+            ; jnz => lbl
+            ; mov rax, [rdi + JIT_READY_ARRAYS_OFFSET as i32]
+            ; cmp rax, [rdi + JIT_READY_ARRAYS_OFFSET as i32 + 8]
+            ; je => lbl
+            ; lea rcx, [rax + 4]
+            ; mov [rdi + JIT_READY_ARRAYS_OFFSET as i32], rcx
+            ; mov ecx, DWORD [rax]
+            ; mov r11, rcx
+            ; shl r11, 4
+            ; add r11, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+            ; mov r10, [r11]
+            ; mov [r11 + 8], rdx
+        );
+        // All there is room for: what is past `n` is past the Array's end.
+        for at in (0..READY_ARRAY_CAP as i32).map(|k| k * 8) {
+            dynasm!(self.ops
+                ; mov rax, [rdi + JIT_CB_BUF_OFFSET as i32 + at]
+                ; mov [r10 + at], rax
+            );
+        }
+        dynasm!(self.ops
+            ; mov r11, rcx
+            ; shl r11, 6
+            ; add r11, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+            ; mov [r11 + al.len_off], rdx
+            ; mov rax, QWORD Value::heap(0).bits() as i64
+            ; or rax, rcx
+            ; => done
+        );
     }
 
     /// `Op::ArrPop`: `<stub:arr_pop>` in line.
@@ -10648,13 +10779,14 @@ impl Em<'_> {
                 dynasm!(self.ops ; mov Rq(d), [r10 + 8]);
                 self.done_gpr(d, st);
             }
-            Op::ArrGet { obj, base, len, key } => {
+            Op::ArrGet { obj, base, len, key, full } => {
                 let stub = self.use_stub(fs);
                 let (lbl, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
                 self.index_to_rax(key, stub);
                 let rl = self.gpr(len, R11);
                 let boxed = self.rep(v) == Rep::Tagged;
-                dynasm!(self.ops ; cmp rax, Rq(rl) ; jae => if boxed { lbl } else { stub });
+                let none = if boxed && !full { lbl } else { stub };
+                dynasm!(self.ops ; cmp rax, Rq(rl) ; jae => none);
                 let rb = self.gpr(base, R10);
                 match self.rep(v) {
                     Rep::I32 => {
@@ -10691,11 +10823,13 @@ impl Em<'_> {
                     ; mov r11, QWORD crate::codegen::ARR_HOLE_BITS as i64
                     ; mov rcx, [Rq(rb) + rax * 8]
                     ; cmp rcx, r11
-                    ; je => lbl
+                    ; je => none
                     ; mov Rq(d), rcx
                 );
-                dynasm!(self.ops ; => done);
-                self.deferred_cold.push(ColdTask::ArrNoElement { lbl, done, obj, d, stub });
+                if !full {
+                    dynasm!(self.ops ; => done);
+                    self.deferred_cold.push(ColdTask::ArrNoElement { lbl, done, obj, d, stub });
+                }
                 self.done_gpr(d, st);
             }
             Op::ArrSet { obj, base, len, key, val } => {
@@ -14440,6 +14574,24 @@ impl Em<'_> {
                     }
                 }
             }
+            Op::CbStart { arr, kind } => {
+                self.cb_start(arr, kind);
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rd(d), eax);
+                self.done_gpr(d, st);
+            }
+            Op::CbPut { at, val } => {
+                let ra = self.gpr(at, RAX);
+                dynasm!(self.ops ; mov eax, Rd(ra));
+                let rv = self.gpr(val, R10);
+                dynasm!(self.ops ; mov [rdi + rax * 8 + crate::vm::host_api::JIT_CB_BUF_OFFSET as i32], Rq(rv));
+            }
+            Op::CbTake { n } => {
+                self.cb_take(n);
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rax);
+                self.done_gpr(d, st);
+            }
             Op::LenOf { obj } => {
                 let heap = f.heap.expect("Tier O bodies have their helpers");
                 let ro = self.gpr(obj, RDX);
@@ -16024,6 +16176,33 @@ impl Em<'_> {
                     ; jnz => have
                     ; jmp => stub
                 );
+            }
+            ColdTask::CbStart { lbl, done, arr, kind } => {
+                dynasm!(self.ops ; => lbl);
+                self.save_vol();
+                let ra = self.gpr(arr, RDX);
+                dynasm!(self.ops
+                    ; mov rdx, Rq(ra)
+                    ; mov rcx, rdi
+                    ; mov r8d, kind as i32
+                    ; mov rax, QWORD crate::vm::inline_callback::jit_cb_start as *const () as i64
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops ; jmp => done);
+            }
+            ColdTask::CbTake { lbl, done, n } => {
+                dynasm!(self.ops ; => lbl);
+                self.save_vol();
+                let rn = self.gpr(n, RDX);
+                dynasm!(self.ops
+                    ; mov edx, Rd(rn)
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD crate::vm::inline_callback::jit_cb_take as *const () as i64
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops ; jmp => done);
             }
             ColdTask::ArrPushSlow { lbl, retry, done, obj, vals, stub } => {
                 dynasm!(self.ops ; => lbl);

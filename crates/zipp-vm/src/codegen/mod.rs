@@ -2632,6 +2632,18 @@ pub(crate) struct EnumSwitchPlan {
     pub(crate) targets: Vec<Option<u32>>,
 }
 
+/// What `Vm::array_species_proto_is_default` found: the constructor, its
+/// version, and where `Array.prototype.constructor` and `Array[@@species]` are,
+/// with the latter's getter.
+#[derive(Clone, Copy)]
+pub struct ArraySpeciesSnap {
+    pub ctor: u32,
+    pub ctor_ver: u32,
+    pub ctor_slot: u64,
+    pub species_slot: u64,
+    pub species_bits: u64,
+}
+
 /// Compile-time snapshot of `Vm::array_iter_witness` for zero-FFI inline
 /// `GetIterator` on plain dense Arrays in Tier O.
 #[derive(Clone, Copy)]
@@ -2731,6 +2743,7 @@ pub struct HeapHelperAddrs {
     pub arr_includes_intrinsic_bits: u64,
     pub arr_index_of_intrinsic_bits: u64,
     pub arr_iter_witness: Option<ArrayIterWitnessSnap>,
+    pub arr_species: Option<ArraySpeciesSnap>,
     pub char_code_at_intrinsic_bits: u64,
     /// The boot DataView accessors, for `Op::DvIntrinsic` and its kin.
     pub dv: DvFacts,
@@ -2994,6 +3007,7 @@ impl HeapHelperAddrs {
             arr_includes_intrinsic_bits: self.arr_includes_intrinsic_bits,
             arr_index_of_intrinsic_bits: self.arr_index_of_intrinsic_bits,
             arr_iter_witness: self.arr_iter_witness,
+            arr_species: self.arr_species,
             char_code_at_intrinsic_bits: self.char_code_at_intrinsic_bits,
             dv: self.dv,
             str_to_lower_intrinsic_bits: self.str_to_lower_intrinsic_bits,
@@ -9847,7 +9861,7 @@ mod opt;
 pub(crate) use opt::worker::{Guard as OptWorkerGuard, Worker as OptWorker};
 pub(crate) use opt::{opt_ta_lane_enabled, plain_loop_op, result_reg, site_ip};
 pub(crate) use opt::{
-    admits as opt_admits, numeric_operands, opt_bigint_enabled, opt_builtin_const_prop_enabled,
+    admits as opt_admits, callback_at as opt_callback_at, numeric_operands, opt_callback_inline_enabled, opt_bigint_enabled, opt_builtin_const_prop_enabled,
     opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,
     has_partial_tail as opt_has_partial_tail, opt_counter_candidate, opt_dispatch_site, opt_keyed_harvest_enabled,
     opt_str_from_char_enabled, plan_callee_ids as opt_plan_callee_ids,

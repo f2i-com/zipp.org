@@ -5200,6 +5200,11 @@ pub struct Vm<'p> {
     map_ctor: u32,
     set_ctor: u32,
     date_ctor: u32,
+    /// The results of an array callback that runs in line, until their Array
+    /// is made (`inline_callback.rs`). No collection runs meanwhile, and what
+    /// is left here afterwards is nobody's.
+    #[cfg(jit_native)]
+    cb_buf: [Value; inline_callback::CB_BUF],
     /// B183: memo for `collection_method_is_intrinsic`'s prototype half —
     /// per (kind: 0=Set,1=Map) × (method-name id) the proven
     /// `(proto_version, slot, method fn bits)`. A hit re-checks the LIVE
@@ -6961,6 +6966,8 @@ pub(crate) mod helpers_num2;
 pub(crate) mod js_pow;
 pub(crate) mod helpers_numeric;
 mod index_walk;
+#[cfg(jit_native)]
+pub(crate) mod inline_callback;
 mod collate;
 mod intl;
 #[cfg(jit_native)]

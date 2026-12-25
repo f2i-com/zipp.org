@@ -758,10 +758,20 @@ pub(crate) enum Op {
     /// An element. Boxed, `undefined` for a hole or past the end, a deopt when
     /// a prototype might answer; as an I32 or F64, a deopt for any element
     /// that is none. `obj` as in `DvGet`.
-    ArrGet { obj: V, base: V, len: V, key: V },
+    /// `full`: where there is no element it fails.
+    ArrGet { obj: V, base: V, len: V, key: V, full: bool },
     /// Overwrites an element, which moves nothing; deopts for a hole or past
     /// the end.
     ArrSet { obj: V, base: V, len: V, key: V, val: V },
+    /// How many elements a callback of the array method `kind` that runs in
+    /// line goes over, an i32, or -1 where the call must be made
+    /// (`vm::inline_callback`). It never fails, and runs no program code. The
+    /// Array may have holes: a read of one is to fail (`ArrGet`'s `full`).
+    CbStart { arr: V, kind: u32 },
+    /// Keep `val`, boxed, at place `at` of the results (`Vm::cb_buf`).
+    CbPut { at: V, val: V },
+    /// The Array of the first `n` results.
+    CbTake { n: V },
     /// `obj.push(...vals)` where `GuardArrayFn` holds, and its answer; a deopt,
     /// nothing done, for what is no Array an entry can answer for. No program
     /// code runs and nothing is collected, whether the elements fit or move.
@@ -1863,6 +1873,8 @@ impl Op {
             | Op::ToConcatKey { src: a, .. }
             | Op::CellGet { cell: a, .. }
             | Op::LenOf { obj: a }
+            | Op::CbStart { arr: a, .. }
+            | Op::CbTake { n: a }
             | Op::ArgsList { f: a, .. }
             | Op::GuardArgsKey(a)
             | Op::ForInKeys { obj: a, .. }
@@ -1999,7 +2011,7 @@ impl Op {
                 f(b);
                 f(c);
             }
-            Op::TaGet { obj: a, base: b, len: c, key: d, .. } | Op::ArrGet { obj: a, base: b, len: c, key: d } => {
+            Op::TaGet { obj: a, base: b, len: c, key: d, .. } | Op::ArrGet { obj: a, base: b, len: c, key: d, .. } => {
                 for u in [a, b, c, d] {
                     f(u);
                 }
@@ -2012,6 +2024,7 @@ impl Op {
             Op::DvLen { obj: a, base: b }
             | Op::TaLen { obj: a, base: b, .. }
             | Op::ArrLen { obj: a, base: b }
+            | Op::CbPut { at: a, val: b }
             | Op::GuardNotSame(a, b) => {
                 f(a);
                 f(b);
@@ -2225,6 +2238,8 @@ impl Op {
             | Op::ToConcatKey { src: a, .. }
             | Op::CellGet { cell: a, .. }
             | Op::LenOf { obj: a }
+            | Op::CbStart { arr: a, .. }
+            | Op::CbTake { n: a }
             | Op::ArgsList { f: a, .. }
             | Op::GuardArgsKey(a)
             | Op::ForInKeys { obj: a, .. }
@@ -2363,7 +2378,7 @@ impl Op {
                 *b = f(*b);
                 *c = f(*c);
             }
-            Op::TaGet { obj: a, base: b, len: c, key: d, .. } | Op::ArrGet { obj: a, base: b, len: c, key: d } => {
+            Op::TaGet { obj: a, base: b, len: c, key: d, .. } | Op::ArrGet { obj: a, base: b, len: c, key: d, .. } => {
                 for u in [a, b, c, d] {
                     *u = f(*u);
                 }
@@ -2376,6 +2391,7 @@ impl Op {
             Op::DvLen { obj: a, base: b }
             | Op::TaLen { obj: a, base: b, .. }
             | Op::ArrLen { obj: a, base: b }
+            | Op::CbPut { at: a, val: b }
             | Op::GuardNotSame(a, b) => {
                 *a = f(*a);
                 *b = f(*b);
@@ -6186,6 +6202,153 @@ fn array_fn_sites(p: &FuncProto, inputs: &Inputs, inlined: &FxHashMap<usize, Inl
     m
 }
 
+/// The array method (`arr_memo_id`) that the call at `ip` of `p` names, and
+/// the function it is given for a callback, made for that call: the closure's
+/// own instruction is among the last few before it.
+pub(crate) fn callback_at(p: &FuncProto, ip: usize) -> Option<(u8, u32)> {
+    const FOR_EACH: u8 = 9;
+    const BACK: usize = 6;
+    let Instr::CallMethod { name, arg_base, argc, .. } = *p.code.get(ip)? else { return None };
+    let memo = crate::vm::arr_callback_memo(p.string_constants.get(name as usize)?, argc)?;
+    // A `forEach` that changes nothing is for nothing; any other second
+    // argument but `reduce`'s seed is the callback's `this`.
+    if memo == FOR_EACH || (argc != 1 && memo != ArrayLoop::REDUCE) {
+        return None;
+    }
+    let made = (ip.saturating_sub(BACK)..ip).rev().find(|&k| {
+        matches!(p.code[k], Instr::MakeFunc { dst, .. } | Instr::MakeClosure { dst, .. } | Instr::MakeArrow { dst, .. } if dst == arg_base)
+    })?;
+    Some((memo, made_at(&p.code, made)?))
+}
+
+/// The function that the instruction at `ip` makes a closure of.
+fn made_at(code: &[Instr], ip: usize) -> Option<u32> {
+    match *code.get(ip)? {
+        Instr::MakeFunc { func_id, .. } | Instr::MakeClosure { func_id, .. } | Instr::MakeArrow { func_id, .. } => Some(func_id),
+        _ => None,
+    }
+}
+
+/// Whether `i` only puts a value in a register.
+fn loads_only(i: &Instr) -> bool {
+    matches!(
+        i,
+        Instr::LoadInt { .. }
+            | Instr::LoadConst { .. }
+            | Instr::LoadBool { .. }
+            | Instr::LoadNull { .. }
+            | Instr::LoadUndefined { .. }
+            | Instr::Move { .. }
+    )
+}
+
+/// Whether `callee` computes with its parameter `r` as with an int32, and
+/// has not been seen to join it to a string.
+fn int_param(callee: &super::OptCallee, r: u16) -> bool {
+    #[cfg(not(feature = "safe-sandbox"))]
+    let joined = |ip: usize| callee.addt.contains(&ip);
+    #[cfg(feature = "safe-sandbox")]
+    let joined = |_: usize| false;
+    let mut int = false;
+    for (ip, i) in callee.proto.code.iter().enumerate() {
+        let (a, b) = match *i {
+            Instr::Add { a, b, .. }
+            | Instr::Sub { a, b, .. }
+            | Instr::Mod { a, b, .. }
+            | Instr::Lt { a, b, .. }
+            | Instr::Le { a, b, .. }
+            | Instr::Gt { a, b, .. }
+            | Instr::Ge { a, b, .. }
+            | Instr::Bitwise { a, b, .. }
+            | Instr::JumpIfNotLt { a, b, .. }
+            | Instr::JumpIfNotLe { a, b, .. } => (a, b),
+            Instr::AddInt { a, .. } => (a, a),
+            _ => continue,
+        };
+        if a == r || b == r {
+            if joined(ip) {
+                return false;
+            }
+            int = true;
+        }
+    }
+    int
+}
+
+/// What an inlined `callee` given `args` returns.
+fn callback_rep(
+    callee: &super::OptCallee,
+    args: &[Rep],
+    callees: &FxHashMap<u32, super::OptCallee>,
+    const_globals: &FxHashMap<u32, u64>,
+) -> Rep {
+    let c = callee.proto;
+    let mut reps = vec![Rep::Tagged; c.reg_count as usize];
+    for (k, &rep) in args.iter().take(c.param_count as usize).enumerate() {
+        reps[1 + k] = rep;
+    }
+    inline_sim(callee, reps.clone(), args.len(), const_globals)
+        .map(|(rep, _)| rep)
+        .or_else(|| inline_cfg_ret_rep(callee, reps, callees, const_globals, 0))
+        .unwrap_or(Rep::Tagged)
+}
+
+/// A call of an array method whose callback runs in line.
+struct CallbackSite<'a> {
+    callee: &'a super::OptCallee<'a>,
+    fid: u32,
+    memo: u8,
+    /// The calling function's code, and where in it the call is.
+    code: &'a [Instr],
+    ip: usize,
+    const_globals: &'a FxHashMap<u32, u64>,
+}
+
+/// What a loop with the callback in it does with each result.
+#[derive(Clone, Copy, PartialEq)]
+enum ArrayLoop {
+    Map,
+    Filter,
+    Reduce,
+    /// Ends at the first element the callback answers `stop` for.
+    Until { stop: bool, answer: ArrayAnswer },
+}
+
+/// What a search answers with, at the element it ends at and past the last.
+#[derive(Clone, Copy, PartialEq)]
+enum ArrayAnswer {
+    True,
+    False,
+    Element,
+    Index,
+}
+
+impl ArrayLoop {
+    const REDUCE: u8 = 11;
+
+    fn of(memo: u8) -> Option<Self> {
+        use ArrayAnswer as A;
+        Some(match memo {
+            8 => ArrayLoop::Map,
+            10 => ArrayLoop::Filter,
+            Self::REDUCE => ArrayLoop::Reduce,
+            12 => ArrayLoop::Until { stop: true, answer: A::True },
+            13 => ArrayLoop::Until { stop: false, answer: A::False },
+            14 => ArrayLoop::Until { stop: true, answer: A::Element },
+            15 => ArrayLoop::Until { stop: true, answer: A::Index },
+            _ => return None,
+        })
+    }
+}
+
+/// Whether `callee`, which can be inlined (`inlinable_ops`), writes nothing
+/// that outlives it: that lets one write through, as the last thing done.
+fn changes_nothing(callee: &super::OptCallee) -> bool {
+    callee.proto.code.iter().enumerate().all(|(ip, i)| {
+        !matches!(i, Instr::UpvalSet { .. } | Instr::SetProp { .. }) && ArrayFn::in_callee(callee, ip, i).is_none()
+    })
+}
+
 /// Whether every `ArrayFn` may be done in place.
 pub(crate) fn array_fns_ready(heap: &super::super::HeapHelpers) -> bool {
     ArrayFn::Push.ready(heap) && ArrayFn::Pop.ready(heap)
@@ -6492,6 +6655,21 @@ fn build_with(
             if let Some(cost) = cost.filter(|c| inline_budget + c <= MAX_INLINE_BUDGET) {
                 inline_budget += cost;
                 new_at.insert(ip);
+            }
+        }
+    }
+    if super::opt_callback_inline_enabled() && !all_generic {
+        for ip in span.clone() {
+            let Some((memo, fid)) = callback_at(p, ip).filter(|_| !is_generic(inputs.generic, ip as u32)) else {
+                continue;
+            };
+            let Some(callee) = inputs.callees.get(&fid).filter(|c| changes_nothing(c)) else {
+                continue;
+            };
+            let cost = inlinable_ops(callee, fid, false, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack);
+            if let Some(cost) = cost.filter(|c| inline_budget + c <= MAX_INLINE_BUDGET) {
+                inline_budget += cost;
+                inline_at.insert(ip, InlinePlan::Callback { callee, fid, memo });
             }
         }
     }
@@ -8358,6 +8536,8 @@ enum InlinePlan<'a> {
         lane: super::super::ProtoPolyLane,
         is_getter: bool,
     },
+    /// The callback of the array method `memo` (`callback_at`).
+    Callback { callee: &'a super::OptCallee<'a>, fid: u32, memo: u8 },
 }
 
 /// Whether `v` is a constant that is already a property key: a primitive
@@ -9565,7 +9745,7 @@ fn translate(
                     ELEM_NUMS => fs.id_why(b, defs, ip as u32 | SPEC_ANY_BIT),
                     _ => s,
                 };
-                defs[dst as usize] = b.push_out(Op::ArrGet { obj: o, base, len, key }, ta_rep(kind), Some(s));
+                defs[dst as usize] = b.push_out(Op::ArrGet { obj: o, base, len, key, full: false }, ta_rep(kind), Some(s));
                 return Some(Flow::Next);
             }
             let base = b.push_out(Op::TaBase { obj: o, kind }, Rep::Raw, Some(s));
@@ -10418,7 +10598,7 @@ fn translate(
             } else {
                 None
             };
-            let make_top_method_slow = || -> Op {
+            let make_top_method_slow = |defs: &[V]| -> Op {
                 let mut intr = f
                     .p
                     .string_constants
@@ -10529,12 +10709,12 @@ fn translate(
             } else if let Some(InlinePlan::ClassArms { arms, is_getter: false }) = inline {
                 let o = b.tagged(defs[obj as usize]);
                 let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                let fb = make_top_method_slow();
+                let fb = make_top_method_slow(defs);
                 b.inline_class_arms(arms, o, &args, s, f.i32_spec_for_inline(ip), fb, false, f.callees)?
             } else if let Some((callee_info, fid, value, epoch, ways)) = class_poly_method {
                 let o = b.tagged(defs[obj as usize]);
                 let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                let fb = make_top_method_slow();
+                let fb = make_top_method_slow(defs);
                 if f.is_top {
                     b.partial_cold = b.partial_at.get(&ip).cloned();
                 }
@@ -10542,11 +10722,20 @@ fn translate(
             } else if let Some((callee_info, lane)) = proto_poly_method {
                 let o = b.tagged(defs[obj as usize]);
                 let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                let fb = make_top_method_slow();
+                let fb = make_top_method_slow(defs);
                 if f.is_top {
                     b.partial_cold = b.partial_at.get(&ip).cloned();
                 }
                 b.inline_proto_poly(callee_info, lane, o, &args, s, f.i32_spec_for_inline(ip), fb, f.callees, f.inline_depth + 1)?
+            } else if let Some(&InlinePlan::Callback { callee, fid, memo }) = inline {
+                let o = b.tagged(defs[obj as usize]);
+                let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                let site = CallbackSite { callee, fid, memo, code: &f.p.code, ip, const_globals: f.const_globals };
+                b.inline_callback(&site, o, &args, s, f.i32_spec_for_inline(ip), f.callees, |b, cb, s| {
+                    let mut defs = defs.to_vec();
+                    defs[arg_base as usize] = cb;
+                    b.push_out(make_top_method_slow(&defs), Rep::Tagged, Some(s))
+                })?
             } else {
             match method_target {
                 Some((callee_info, Site::Method { shape, slot, fid })) => {
@@ -10569,7 +10758,7 @@ fn translate(
                         if !f.is_top {
                             return None;
                         }
-                        b.push_out(make_top_method_slow(), Rep::Tagged, Some(s))
+                        b.push_out(make_top_method_slow(defs), Rep::Tagged, Some(s))
                     } else {
                         let m = b.push_out(
                             Op::GetPropShape {
@@ -10677,7 +10866,7 @@ fn translate(
                     if !f.is_top {
                         return None;
                     }
-                    let fb = make_top_method_slow();
+                    let fb = make_top_method_slow(defs);
                     b.push_out(fb, Rep::Tagged, Some(s))
                 }
             }
@@ -13402,6 +13591,249 @@ impl Builder<'_> {
         Some(if setter { vals[0] } else { self.push_out(Op::Phi(vals), Rep::Tagged, None) })
     }
 
+    /// The call at state `s` of the array method `memo` of `arr`, its callback
+    /// `callee` run in line for each element:
+    ///
+    /// ```text
+    ///   start:  n = CbStart(arr)      n < 0 -> call
+    ///   enter:  the elements' address
+    ///   head:   i, and what there is so far; i < n -> body, done
+    ///   body:   the callback's code   -> head, or found
+    ///   done:   the answer            -> next
+    ///   call:   the call as it was    -> next
+    /// ```
+    ///
+    /// The callback changes nothing, so a guard of it that fails makes the
+    /// whole call again.
+    #[allow(clippy::too_many_arguments)]
+    fn inline_callback(
+        &mut self,
+        site: &CallbackSite,
+        arr: V,
+        args: &[V],
+        s: u32,
+        i32_spec_blame: Option<u32>,
+        callees: &FxHashMap<u32, super::OptCallee>,
+        call_out: impl FnOnce(&mut Self, V, u32) -> V,
+    ) -> Option<V> {
+        let &CallbackSite { callee, fid, memo, code, ip, const_globals } = site;
+        let what = ArrayLoop::of(memo)?;
+        let none = BlockMemos::default();
+        let tag = |b: &mut Self, v: Value| b.konst(Op::ConstTagged(v.bits()), Rep::Tagged);
+        let undef = tag(self, Value::UNDEFINED);
+        let zero = self.konst(Op::ConstI32(0), Rep::I32);
+        let cb = self.tagged(args[0]);
+        let seed = args.get(1).copied();
+        let no_seed = what == ArrayLoop::Reduce && seed.is_none();
+
+        // Whose function it is is known where this body has just made it.
+        let made = match self.insts[cb as usize].op {
+            Op::MakeClosure { ip, inlined_plan: None, .. } | Op::MakeFunc { ip } => Some(ip as usize),
+            _ => None,
+        };
+        let made = made.filter(|&at| made_at(code, at) == Some(fid));
+        // The first failure in the loop is the guess's that Numbers are
+        // int32s, if it makes any: the call is then built without it.
+        let call_state = s;
+        let s = match i32_spec_blame {
+            Some(why) => {
+                let st = FrameState { why, ..self.states[s as usize].clone() };
+                self.states.push(st);
+                self.states.len() as u32 - 1
+            }
+            None => s,
+        };
+        let mut misses = Vec::new();
+        if made.is_none() {
+            let same = self.emit(Op::IsFid { v: cb, fid }, Rep::Bool);
+            let from = self.cur_block;
+            self.end_block(Term::Branch { cond: same, t: from + 1, f: COLD_EXIT });
+            misses.push(from);
+            self.begin_block(from + 1, vec![from], &none);
+        }
+        let kind = u32::from(memo) | if no_seed { crate::vm::inline_callback::CB_NO_SEED } else { 0 };
+        let n = self.emit(Op::CbStart { arr, kind }, Rep::I32);
+        let ok = self.emit(Op::CmpI(Cmp::Ge, n, zero), Rep::Bool);
+        let start = self.cur_block;
+        self.end_block(Term::Branch { cond: ok, t: start + 1, f: COLD_EXIT });
+        misses.push(start);
+
+        let enter = start + 1;
+        self.begin_block(enter, vec![start], &none);
+        let base = self.push_out(Op::ArrBase(arr), Rep::Raw, Some(s));
+        let len = self.push_out(Op::ArrLen { obj: arr, base }, Rep::Raw, Some(s));
+        let elem_reg = if what == ArrayLoop::Reduce { 2 } else { 1 };
+        let elem = if i32_spec_blame.is_some() && int_param(callee, elem_reg) { Rep::I32 } else { Rep::Tagged };
+        let (first, so_far) = match what {
+            ArrayLoop::Reduce => {
+                let (at, v) = match seed {
+                    Some(v) => (zero, v),
+                    None => {
+                        let v = self.push_out(Op::ArrGet { obj: arr, base, len, key: zero, full: true }, elem, Some(s));
+                        (self.konst(Op::ConstI32(1), Rep::I32), v)
+                    }
+                };
+                // What it is all the way round: what the callback makes of it.
+                let mut rep = self.rep(v);
+                for _ in 0..2 {
+                    rep = Rep::join(rep, callback_rep(callee, &[rep, elem, Rep::I32, Rep::Tagged], callees, const_globals));
+                }
+                (at, Some(self.widen(v, rep, s)))
+            }
+            ArrayLoop::Filter => (zero, Some(zero)),
+            _ => (zero, None),
+        };
+        let head = enter + 1;
+        self.end_block(Term::Jump(head));
+
+        self.begin_block(head, vec![enter], &none);
+        // What does not change from one element to the next is checked
+        // before the first: a failure there makes the call too.
+        let st = &self.states[s as usize];
+        let entry_state = Some((st.ip, st.regs.clone()));
+        let i = self.push_out(Op::Phi(vec![first]), Rep::I32, None);
+        let acc = so_far.map(|v| {
+            let rep = self.rep(v);
+            self.push_out(Op::Phi(vec![v]), rep, None)
+        });
+        let more = self.emit(Op::CmpI(Cmp::Lt, i, n), Rep::Bool);
+        self.end_block(Term::Branch { cond: more, t: head + 1, f: COLD_EXIT });
+        self.blocks[head as usize].entry_state = entry_state;
+
+        self.begin_block(head + 1, vec![head], &none);
+        let v = self.push_out(Op::ArrGet { obj: arr, base, len, key: i, full: true }, elem, Some(s));
+        let given = match (what, acc) {
+            (ArrayLoop::Reduce, Some(acc)) => vec![acc, v, i, arr],
+            _ => vec![v, i, arr],
+        };
+        let r = self.inline_call(callee, fid, Some(cb), undef, &given, s, i32_spec_blame, callees, 1, None)?;
+        // The answers there are, by the blocks they come from.
+        let mut answers: Vec<(B, V)> = Vec::new();
+        let acc_next = match what {
+            ArrayLoop::Map => {
+                let r = self.tagged(r);
+                self.push_out(Op::CbPut { at: i, val: r }, Rep::Void, None);
+                None
+            }
+            ArrayLoop::Reduce => {
+                let rep = self.rep(acc?);
+                Some(self.widen(r, rep, s))
+            }
+            ArrayLoop::Filter => {
+                let at = acc?;
+                let keep = self.truthy_at(r, s);
+                let from = self.cur_block;
+                self.end_block(Term::Branch { cond: keep, t: from + 1, f: from + 2 });
+                self.begin_block(from + 1, vec![from], &none);
+                let val = self.tagged(v);
+                self.push_out(Op::CbPut { at, val }, Rep::Void, None);
+                let one_more = self.emit(Op::AddIK(at, 1, true), Rep::I32);
+                self.end_block(Term::Jump(from + 2));
+                self.begin_block(from + 2, vec![from, from + 1], &none);
+                Some(self.push_out(Op::Phi(vec![at, one_more]), Rep::I32, None))
+            }
+            ArrayLoop::Until { stop, answer } => {
+                let hit = self.truthy_at(r, s);
+                let from = self.cur_block;
+                let (on, off) = (from + 1, from + 2);
+                let (t, f) = if stop { (on, off) } else { (off, on) };
+                self.end_block(Term::Branch { cond: hit, t, f });
+                self.begin_block(on, vec![from], &none);
+                let found = match answer {
+                    ArrayAnswer::True => tag(self, Value::TRUE),
+                    ArrayAnswer::False => tag(self, Value::FALSE),
+                    ArrayAnswer::Element => v,
+                    ArrayAnswer::Index => self.tagged(i),
+                };
+                answers.push((on, found));
+                self.end_block(Term::Exit);
+                self.begin_block(off, vec![from], &none);
+                None
+            }
+        };
+        let next = self.emit(Op::AddIK(i, 1, true), Rep::I32);
+        let latch = self.cur_block;
+        self.end_block(Term::Jump(head));
+        for (phi, v) in [(Some(i), Some(next)), (acc, acc_next)] {
+            if let (Some(phi), Some(v)) = (phi, v) {
+                let Op::Phi(from) = &mut self.insts[phi as usize].op else { unreachable!("the head's own") };
+                from.push(v);
+            }
+        }
+        self.blocks[head as usize].preds.push(latch);
+
+        let done = latch + 1;
+        self.patch_cold_exits(&[head], done);
+        self.begin_block(done, vec![head], &none);
+        let answer = match what {
+            ArrayLoop::Map => self.emit(Op::CbTake { n }, Rep::Tagged),
+            ArrayLoop::Filter => self.emit(Op::CbTake { n: acc? }, Rep::Tagged),
+            ArrayLoop::Reduce => acc?,
+            ArrayLoop::Until { answer: ArrayAnswer::True, .. } => tag(self, Value::FALSE),
+            ArrayLoop::Until { answer: ArrayAnswer::False, .. } => tag(self, Value::TRUE),
+            ArrayLoop::Until { answer: ArrayAnswer::Element, .. } => undef,
+            ArrayLoop::Until { answer: ArrayAnswer::Index, .. } => tag(self, Value::int(-1)),
+        };
+        answers.push((done, answer));
+        self.end_block(Term::Exit);
+
+        let call = done + 1;
+        self.patch_cold_exits(&misses, call);
+        self.begin_block(call, misses, &none);
+        // Only this call needs the function itself. Made for it here, it is
+        // not made at all on the other way (`scalarize_local_closures`).
+        let plain = made.filter(|&at| code[at + 1..ip].iter().all(loads_only));
+        let called = if plain.is_some() {
+            let Inst { op, fs, .. } = &self.insts[cb as usize];
+            let (op, fs) = (op.clone(), *fs);
+            let cb2 = self.push_out(op, Rep::Tagged, fs);
+            let mut st = self.states[call_state as usize].clone();
+            st.for_each_val_mut(|u| {
+                if *u == cb {
+                    *u = cb2;
+                }
+            });
+            self.states.push(st);
+            let s = self.states.len() as u32 - 1;
+            call_out(self, cb2, s)
+        } else {
+            call_out(self, cb, call_state)
+        };
+        answers.push((call, called));
+        self.end_block(Term::Exit);
+
+        let cont = call + 1;
+        for &(from, _) in &answers {
+            self.blocks[from as usize].term = Term::Jump(cont);
+        }
+        self.begin_block(cont, answers.iter().map(|a| a.0).collect(), &none);
+        Some(self.join(&answers))
+    }
+
+    /// `v` as a `rep`; a value that is not one fails at state `s`.
+    fn widen(&mut self, v: V, rep: Rep, s: u32) -> V {
+        match (self.rep(v), rep) {
+            (have, want) if have == want => v,
+            (Rep::I32, Rep::F64) => self.emit(Op::I32ToF64(v), Rep::F64),
+            (_, Rep::Tagged) => self.tagged(v),
+            (_, want) => {
+                let v = self.tagged(v);
+                let op = if want == Rep::I32 { Op::TaggedToI32Exact(v) } else { Op::TaggedToF64(v) };
+                self.push_out(op, want, Some(s))
+            }
+        }
+    }
+
+    /// Whether `v` is truthy; a failure resumes at state `s`.
+    fn truthy_at(&mut self, v: V, s: u32) -> V {
+        match self.rep(v) {
+            Rep::Bool => v,
+            Rep::I32 => self.emit(Op::I32Truthy(v), Rep::Bool),
+            Rep::F64 => self.emit(Op::F64Truthy(v), Rep::Bool),
+            _ => self.push_out(Op::TaggedTruthy(v), Rep::Bool, Some(s)),
+        }
+    }
+
     /// `super.name` is still the function `known` found, a constant then.
     fn guard_super(&mut self, known: &super::super::SuperLane, fs: u32) -> Option<V> {
         let lane = u16::try_from(self.super_lanes.len()).ok()?;
@@ -14566,7 +14998,7 @@ impl Builder<'_> {
     /// The start of a `for...of` body: the step's element, and its other two
     /// registers as it leaves them.
     fn iter_element(&mut self, e: &IterElem, defs: &mut [V]) {
-        let get = Op::ArrGet { obj: e.arr, base: e.base, len: e.len, key: e.key };
+        let get = Op::ArrGet { obj: e.arr, base: e.base, len: e.len, key: e.key, full: false };
         let [value_dst, done_dst, idx] = e.regs;
         defs[value_dst as usize] = self.push_out(get, ta_rep(e.kind), Some(e.state));
         defs[done_dst as usize] = self.konst(Op::ConstTagged(Value::FALSE.bits()), Rep::Tagged);

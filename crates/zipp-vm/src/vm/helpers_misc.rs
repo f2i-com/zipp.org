@@ -6375,7 +6375,7 @@ pub(crate) extern "efiapi" fn jit_set_index(
 /// filled by index) sent every store through this helper and its barrier.
 #[cfg(jit_native)]
 #[inline(always)]
-fn settle_arr_mirror_after_store(vm: &mut Vm<'_>, aidx: u32) {
+pub(super) fn settle_arr_mirror_after_store(vm: &mut Vm<'_>, aidx: u32) {
     if (vm.arguments_objs.is_empty() || !vm.arguments_objs.contains_key(&aidx))
         && (vm.array_js_len.is_empty() || !vm.array_js_len.contains_key(&aidx))
         && (vm.array_length_nonwritable.is_empty()
@@ -7509,7 +7509,7 @@ pub(crate) fn arr_callback_memo(key: &str, argc: u16) -> Option<u8> {
 /// [`arr_callback_name`]'s driver, without going by the name.
 #[cfg(jit_native)]
 #[inline(always)]
-fn arr_callback_lane(memo: u8) -> Option<super::array_ops::CbLane> {
+pub(super) fn arr_callback_lane(memo: u8) -> Option<super::array_ops::CbLane> {
     use super::array_ops::{CbLane, ScanKind};
     Some(match memo {
         8 => CbLane::Each(EachMode::Map),

@@ -917,6 +917,8 @@ impl<'p> Vm<'p> {
             map_ctor: 0,
             set_ctor: 0,
             date_ctor: 0,
+            #[cfg(jit_native)]
+            cb_buf: [Value::UNDEFINED; crate::vm::inline_callback::CB_BUF],
             coll_intrinsic_memo: [[None; crate::vm::COLL_MEMO_NAMES]; 2],
             weakmap_intrinsic_memo: [None; 5],
             #[cfg(jit_native)]
