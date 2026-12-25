@@ -652,7 +652,7 @@ function App() {
             ))}
           </svg>
           <div className="hero-copy">
-            <a className="version-link" href="/releases/"><span>v{EMBED_RELEASE}</span> Rust serde code and faster classes <ArrowIcon /></a>
+            <a className="version-link" href="/releases/"><span>v{EMBED_RELEASE}</span> Loop and class fixes, faster async code <ArrowIcon /></a>
             <h1>Six languages.<br /><em>One runtime.</em></h1>
             <p className="hero-intro">
               Run JavaScript, TypeScript, Python, PHP, Rust and Lua on a single virtual machine.

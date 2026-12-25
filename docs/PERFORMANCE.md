@@ -1,11 +1,22 @@
 # Performance
 
+## ZIPP v0.0.55 · 25 December 2026
+
+The [Windows comparison](../bench/comparison/0.0.55.md) measures the published
+v0.0.55 and v0.0.54 downloads alongside Node.js, Bun, Deno, Bellard QuickJS,
+PHP, CPython and native Rust. The [charts](https://www.zipp.org/#benchmarks)
+let you switch between releases and download the raw observations.
+
+The [release measurements](releases/0.0.55.md#performance) use a different
+sampling method. There, warm calls took 5% and 6% less time than in
+v0.0.54 for LinkeDOM and Defuddle on Windows, and 8% and 3% less on Linux ARM64.
+WebforAI took about the same time.
+
 ## ZIPP v0.0.54 · 24 December 2026
 
 The [Windows comparison](../bench/comparison/0.0.54.md) measures the published
 v0.0.54 and v0.0.53 downloads alongside Node.js, Bun, Deno, Bellard QuickJS,
-PHP, CPython and native Rust. The [charts](https://www.zipp.org/#benchmarks)
-let you switch between releases and download the raw observations.
+PHP, CPython and native Rust.
 
 The [release measurements](releases/0.0.54.md#performance) use a different
 sampling method. There, three web apps ran within 3% of v0.0.53 on Windows,
