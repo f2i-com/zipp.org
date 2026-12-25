@@ -1419,10 +1419,12 @@ pub(crate) enum Op {
     /// The same for a read at the key: a non-negative int, with nothing at an
     /// index of the prototypes. Anything else fails.
     GuardArgsKey(V),
-    /// `ForInKeys` via `heap.forin_keys` (allocates; frame state written first).
+    /// `ForInKeys`: `jit_forin_list`'s answer, else via `heap.forin_keys`
+    /// (allocates; frame state written first).
     ForInKeys { obj: V, ip: u32 },
-    /// `ForInLive` via `heap.forin_live` (may run Proxy trap; frame state written first).
-    ForInLive { obj: V, key: V },
+    /// `ForInLive` for the list `obj` of `recv`: in place for the list of its
+    /// layout, else via `heap.forin_live`, which runs no code of the program.
+    ForInLive { obj: V, key: V, recv: V },
     /// `RegExpLitProbe` via `jit_regexp_lit_probe`; plain bail on decline.
     RegExpLitProbe { pattern: u32, flags: u32, ip: u32 },
     /// `RegExpMethod`: direct helper lane then `jit_call_with_this_ic`.
@@ -1593,7 +1595,6 @@ impl Op {
                 | Op::LenOf { .. }
                 | Op::ArgsList { .. }
                 | Op::ForInKeys { .. }
-                | Op::ForInLive { .. }
                 | Op::RegExpLitProbe { .. }
                 | Op::RegExpMethod { .. }
                 | Op::ToNum { .. }
@@ -2017,7 +2018,6 @@ impl Op {
             | Op::ToPropKey { obj: a, src: b, .. }
             | Op::HasProp { key: a, obj: b, .. }
             | Op::TryArrSearch { arr: a, needle: b, .. }
-            | Op::ForInLive { obj: a, key: b }
             | Op::GetIndex { obj: a, key: b, .. }
             | Op::ArrayAppend { arr: a, val: b, .. }
             | Op::SetPriv { obj: a, val: b, .. }
@@ -2048,6 +2048,7 @@ impl Op {
             | Op::StoreSlotOrSlow { vals: a, obj: b, val: c, .. }
             | Op::InitDataPropDyn { obj: a, key: b, val: c, .. }
             | Op::SetIndex { obj: a, key: b, val: c, .. }
+            | Op::ForInLive { obj: a, key: b, recv: c }
             | Op::StrictEqId { a, b, b_id: c, .. }
             | Op::CharCodeAt { ptr: a, obj: b, idx: c } => {
                 f(a);
@@ -2393,7 +2394,6 @@ impl Op {
             | Op::ToPropKey { obj: a, src: b, .. }
             | Op::HasProp { key: a, obj: b, .. }
             | Op::TryArrSearch { arr: a, needle: b, .. }
-            | Op::ForInLive { obj: a, key: b }
             | Op::GetIndex { obj: a, key: b, .. }
             | Op::ArrayAppend { arr: a, val: b, .. }
             | Op::SetPriv { obj: a, val: b, .. }
@@ -2424,6 +2424,7 @@ impl Op {
             | Op::StoreSlotOrSlow { vals: a, obj: b, val: c, .. }
             | Op::InitDataPropDyn { obj: a, key: b, val: c, .. }
             | Op::SetIndex { obj: a, key: b, val: c, .. }
+            | Op::ForInLive { obj: a, key: b, recv: c }
             | Op::StrictEqId { a, b, b_id: c, .. }
             | Op::CharCodeAt { ptr: a, obj: b, idx: c } => {
                 *a = f(*a);
@@ -3464,7 +3465,7 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
         // The list stays what it is, or the interpreter goes on.
         Instr::ArgsObject { args, f, .. } if top => (vec![args, f], None),
         Instr::ForInKeys { dst, obj } if top => (vec![obj], Some(dst)),
-        Instr::ForInLive { dst, obj, key } if top => (vec![obj, key], Some(dst)),
+        Instr::ForInLive { dst, obj, key, recv } if top => (vec![obj, key, recv], Some(dst)),
         Instr::SuperGet { dst, .. } if top || a.supers.is_some_and(|m| m.get(&ip).is_some_and(|l| l.kind == SuperKind::Method)) => {
             (vec![0], Some(dst))
         }
@@ -3845,7 +3846,6 @@ fn result_rep(i: &Instr, reps: &[Rep], p: &FuncProto, call: Rep, over: Option<Re
         | Instr::HasProp { brand: true, .. }
         | Instr::LenOf { .. }
         | Instr::ForInKeys { .. }
-        | Instr::ForInLive { .. }
         | Instr::SuperGet { .. }
         | Instr::ThisCheck { .. }
         | Instr::SuperCtorFetch { .. }
@@ -3901,6 +3901,7 @@ fn result_rep(i: &Instr, reps: &[Rep], p: &FuncProto, call: Rep, over: Option<Re
         | Instr::TypeOfIs { .. }
         | Instr::TypeOfSame { .. }
         | Instr::HasProp { brand: false, .. }
+        | Instr::ForInLive { .. }
         | Instr::Not { .. } => Rep::Bool,
         Instr::LoadNull { .. }
         | Instr::LoadUndefined { .. }
@@ -12423,11 +12424,11 @@ fn translate(
             let s = fs.id(b, defs);
             defs[dst as usize] = b.push_out(Op::ForInKeys { obj: o, ip: ip as u32 }, Rep::Tagged, Some(s));
         }
-        Instr::ForInLive { dst, obj, key } => {
+        Instr::ForInLive { dst, obj, key, recv } => {
             let o = b.tagged(defs[obj as usize]);
             let k = b.tagged(defs[key as usize]);
-            let s = fs.id(b, defs);
-            defs[dst as usize] = b.push_out(Op::ForInLive { obj: o, key: k }, Rep::Tagged, Some(s));
+            let r = b.tagged(defs[recv as usize]);
+            defs[dst as usize] = b.emit(Op::ForInLive { obj: o, key: k, recv: r }, Rep::Bool);
         }
         Instr::SuperGet {
             dst,

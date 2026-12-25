@@ -4049,6 +4049,24 @@ pub struct Vm<'p> {
     /// away, and the modules do not carry a hash table instantiated for this
     /// one map (1.5 KB of each).
     pub(crate) enum_key_cache: Vec<Option<Box<[Value]>>>,
+    /// The for-in list of a layout, by its shape id, once the layout has been
+    /// listed twice (0 for none): what `ForInKeys` answers for every object
+    /// of the layout whose prototypes yield no key. Its first element is the
+    /// shape id where a list of one object has that object, and nothing ever
+    /// writes to it.
+    pub(crate) forin_lists: Vec<u32>,
+    /// The lists of `forin_lists`, which keep them, and how many a collection
+    /// has seen.
+    forin_list_roots: Vec<Value>,
+    forin_list_roots_old: usize,
+    /// `Object.prototype`'s version when a for-in last found that it yields
+    /// no key (`for_in_barren`).
+    for_in_top_ver: u32,
+    /// Classes whose instances find `Object.prototype` right behind them, as
+    /// no prototype object of the class or its parents exists, with the
+    /// class's version and `class_proto_epoch` at the time: making such an
+    /// object moves both.
+    for_in_classes: [(u32, u32, u32); 8],
     /// Latched at VM construction so `ZIPP_NO_CONST_STRING_CACHE=1` is a
     /// same-binary ablation with no environment lookup in the dispatch loop.
     const_string_cache_enabled: bool,

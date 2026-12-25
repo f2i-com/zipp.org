@@ -757,6 +757,10 @@ enum ColdTask {
     /// `Op::GuardStrFn` of a string that has no mirror word yet, or of what
     /// is no string.
     StrFnPin { lbl: DynamicLabel, done: DynamicLabel, obj: V, d: u8, fail: DynamicLabel },
+    /// `Op::ForInKeys` of what `jit_forin_list` does not list.
+    ForInKeysSlow { lbl: DynamicLabel, done: DynamicLabel, obj: V, s: u32, ip: u32 },
+    /// `Op::ForInLive` where the list is one object's, or the layout changed.
+    ForInLiveSlow { lbl: DynamicLabel, done: DynamicLabel, obj: V, key: V, recv: V, d: u8 },
     /// `Op::StrHas` of a String whose bytes are not in memory: packed in its
     /// mirror word (`packed`, the offset in rax), or for the helper (`slow`).
     StrHasSlow {
@@ -14921,37 +14925,63 @@ impl Em<'_> {
             }
             Op::ForInKeys { obj, ip } => {
                 let s = i.fs.expect("ForInKeys has a frame state");
-                let heap = f.heap.expect("Tier O bodies have their helpers");
-                self.write_state(s);
+                let (slow, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                self.save_vol();
                 let ro = self.gpr(obj, RDX);
                 dynasm!(self.ops
                     ; mov rdx, Rq(ro)
                     ; mov rcx, rdi
-                    ; mov rax, QWORD heap.forin_keys as i64
+                    ; mov rax, QWORD crate::vm::jit_forin_list as *const () as i64
                     ; call rax
+                    ; test rax, rax
+                    ; jz => slow
+                    ; => done
                 );
-                self.leave_on_sentinel(ip);
+                self.deferred_cold.push(ColdTask::ForInKeysSlow { lbl: slow, done, obj, s, ip });
+                self.invalidate_window_state(s);
                 let (d, st) = self.dst_gpr(v);
                 dynasm!(self.ops ; mov Rq(d), rax);
                 self.done_gpr(d, st);
             }
-            Op::ForInLive { obj, key } => {
-                let s = i.fs.expect("ForInLive has a frame state");
-                let heap = f.heap.expect("Tier O bodies have their helpers");
-                self.write_state(s);
+            Op::ForInLive { obj, key, recv } => {
+                use crate::vm::host_api::{
+                    JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_HOT_MIRROR_RAW_OFFSET,
+                };
+                let (slow, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+                // The list's first element: its layout's shape id, boxed.
                 let ro = self.gpr(obj, RDX);
-                dynasm!(self.ops ; mov rax, Rq(ro));
-                let rk = self.gpr(key, R11);
                 dynasm!(self.ops
-                    ; mov r11, Rq(rk)
-                    ; mov rcx, rdi
-                    ; mov rdx, rax
-                    ; mov r8, r11
-                    ; mov rax, QWORD heap.forin_live as i64
-                    ; call rax
+                    ; mov ecx, Rd(ro)
+                    ; cmp ecx, [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
+                    ; jae => slow
+                    ; shl rcx, 4
+                    ; add rcx, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+                    ; mov r11, [rcx]
+                    ; test r11, r11
+                    ; jz => slow
+                    ; mov r11, [r11]
+                );
+                let rr = self.gpr(recv, RDX);
+                dynasm!(self.ops
+                    ; mov rax, Rq(rr)
+                    ; shr rax, 48
+                    ; cmp eax, 0x7FFD
+                    ; jne => slow
+                    ; mov ecx, Rd(rr)
+                    ; add rcx, rcx
+                    ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                    ; mov ecx, [r10 + rcx * 8]
+                    ; mov rax, QWORD TAG_INT as i64
+                    ; or rax, rcx
+                    ; cmp rax, r11
+                    ; jne => slow
                 );
                 let (d, st) = self.dst_gpr(v);
-                dynasm!(self.ops ; mov Rq(d), rax);
+                dynasm!(self.ops
+                    ; mov Rd(d), 1
+                    ; => done
+                );
+                self.deferred_cold.push(ColdTask::ForInLiveSlow { lbl: slow, done, obj, key, recv, d });
                 self.done_gpr(d, st);
             }
             Op::RegExpLitProbe { pattern, flags, ip } => {
@@ -16961,6 +16991,44 @@ impl Em<'_> {
                     ; cmp BYTE [r11 + rcx - 1], 0x20
                     ; ja => unchanged
                     ; jmp => slow
+                );
+            }
+            ColdTask::ForInKeysSlow { lbl, done, obj, s, ip } => {
+                let heap = f.heap.expect("Tier O bodies have their helpers");
+                dynasm!(self.ops ; => lbl);
+                self.restore_vol();
+                self.write_state_full(s);
+                let ro = self.gpr(obj, RDX);
+                dynasm!(self.ops
+                    ; mov rdx, Rq(ro)
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD heap.forin_keys as i64
+                    ; call rax
+                );
+                self.leave_on_sentinel(ip);
+                dynasm!(self.ops ; jmp => done);
+            }
+            ColdTask::ForInLiveSlow { lbl, done, obj, key, recv, d } => {
+                let heap = f.heap.expect("Tier O bodies have their helpers");
+                dynasm!(self.ops ; => lbl);
+                self.save_vol();
+                let ro = self.gpr(obj, RDX);
+                dynasm!(self.ops ; mov rdx, Rq(ro));
+                let rk = self.gpr(key, R10);
+                dynasm!(self.ops ; mov r10, Rq(rk));
+                let rr = self.gpr(recv, R11);
+                dynasm!(self.ops
+                    ; mov r9, Rq(rr)
+                    ; mov r8, r10
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD heap.forin_live as i64
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops
+                    ; and eax, 1
+                    ; mov Rd(d), eax
+                    ; jmp => done
                 );
             }
             ColdTask::StrFnPin { lbl, done, obj, d, fail } => {
@@ -26113,7 +26181,9 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::GuardArr(_)
             | Op::GetIndex { .. }
             | Op::HasProp { .. }
-        | Op::TryArrSearch { .. }
+            | Op::TryArrSearch { .. }
+            | Op::ForInKeys { .. }
+            | Op::ForInLive { .. }
             | Op::LenOf { .. }
             | Op::ArgsList { .. }
             | Op::TypeOfIs { .. }

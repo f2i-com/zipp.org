@@ -941,6 +941,14 @@ impl Vm<'_> {
             }
         }
         self.key_str_fresh.clear();
+        // The for-in lists of layouts: only added to, as above.
+        {
+            let start = if minor { self.forin_list_roots_old.min(self.forin_list_roots.len()) } else { 0 };
+            for &v in &self.forin_list_roots[start..] {
+                root_val!(v);
+            }
+            self.forin_list_roots_old = self.forin_list_roots.len();
+        }
         // Strings interned at region-compile time whose bits are embedded in
         // native code (LoadConst immediates) — see `jit_const_strings`.
         // Append-only, so a minor roots only the newly appended suffix.

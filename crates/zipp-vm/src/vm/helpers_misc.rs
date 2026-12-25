@@ -21210,7 +21210,7 @@ pub(crate) extern "efiapi" fn jit_leaf_same_func_proto(
 }
 
 /// Win64 helper: the per-iteration for-in liveness re-check (`ForInLive`). `obj`
-/// is the receiver, `key` the snapshotted key — returns the BOOL Value bits (so
+/// is the snapshot, `key` the snapshotted key, `recv` the receiver — returns the BOOL Value bits (so
 /// the region stores it straight into dst, matching `Value::bool(live)`).
 /// Delegates to the SHARED `Vm::forin_live`, so it is byte-identical to the
 /// interpreter arm. NON-observable: no getter / Proxy trap fires, and the
@@ -21230,10 +21230,11 @@ pub(crate) extern "efiapi" fn jit_forin_live(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
     key_bits: u64,
+    recv_bits: u64,
 ) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let _guard = vm.gc_lock_guard();
-    let live = vm.forin_live(Value::from_bits(obj_bits), Value::from_bits(key_bits));
+    let live = vm.forin_live(Value::from_bits(obj_bits), Value::from_bits(key_bits), Value::from_bits(recv_bits));
     Value::bool(live).bits()
 }
 
@@ -22895,6 +22896,20 @@ pub(crate) extern "efiapi" fn jit_forin_keys(vm: *mut core::ffi::c_void, obj_bit
         Ok(v) => v.bits(),
         Err(t) => vm.jit_thrown_to_sentinel(t),
     }
+}
+
+/// The for-in list of a plain object that has one without running code of
+/// the program (`Vm::plain_for_in_snapshot`: mostly its layout's own), or 0
+/// with nothing done. Nothing is collected.
+#[cfg(jit_native)]
+pub(crate) extern "efiapi" fn jit_forin_list(vm: *mut core::ffi::c_void, obj_bits: u64) -> u64 {
+    // SAFETY: a compiled body passes its own VM.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let o = Value::from_bits(obj_bits);
+    if !o.is_heap() {
+        return 0;
+    }
+    vm.plain_for_in_snapshot(o).map_or(0, |list| list.bits())
 }
 
 /// Win64 helper: the `in` operator (`HasProp`, brand=false) in a region. `key`/

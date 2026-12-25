@@ -5116,13 +5116,13 @@ heavy!(
 );
 
 heavy!(
-    /// `ForInLive`: `c = forin_live(a, b)`.
+    /// `ForInLive`: `c = forin_live(a, b, d)`.
     h_for_in_live,
     b_for_in_live,
     |cx, go, out| {
         let vm = cx.vm();
         let (o, k) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
-        let live = vm.forin_live(o, k);
+        let live = vm.forin_live(o, k, Value::from_bits(cx.get(cx.d())));
         cx.put(cx.c(), Value::bool(live).bits());
         go(cx, cx.after(1))
     }
@@ -5856,7 +5856,7 @@ fn decode(
         Instr::TailCall { callee, arg_base, argc } => op(h_tail_call, callee, arg_base, 0, func_id, argc as u64),
         Instr::Pad2Concat { dst, src, zero } => op(h_pad2_concat, src, 0, dst, 0, zero as u64),
         Instr::Pad2Conditional { dst, src } => op(h_pad2_cond, src, 0, dst, 0, 0),
-        Instr::ForInLive { dst, obj, key } => op(h_for_in_live, obj, key, dst, 0, 0),
+        Instr::ForInLive { dst, obj, key, recv } => op(h_for_in_live, obj, key, dst, recv as u32, 0),
         Instr::LenOf { dst, obj } => op(h_len_of, obj, 0, dst, 0, 0),
         Instr::ArgsObject { args, kind, f } => op(h_args_object, args, f, 0, 0, kind as u64),
         Instr::MakeFunc { dst, func_id: fid } => op(h_make_func, 0, 0, dst, fid, 0),

@@ -1,0 +1,60 @@
+same: a=399;b=400;c=401;
+nested: aaabacbabbbccacbcc
+self nested: aaabacbabbbccacbcc
+delete ahead: a|ca|c
+delete behind: a|b|cb|c
+delete and add back: a|b|ca|c|b
+delete all: a/
+delete each: a|b|c/
+add: a|b|c/a|b|c|na|nb|nc
+other object changes: a|b|c/
+variable replaced: a|b|c/z
+hidden: a|b|c/b|c
+to a dictionary: a|c/a|c
+moved to a prototype: a|b|c/a|c|b
+break: abbc
+return: b
+throw: ab!babc
+generator: actrue
+two generators: aabbtruec
+closures: a,b,c
+getter: g=5;s=1;
+symbol: q=399;
+indices: 1|2|b|a|01|-1
+partly hidden: p|q
+frozen: a=399;b=400;c=401;
+empty: .
+layouts: a,b,a|b,b|a,,a,
+long: 4950
+others: ,,,0|1,0|2,,,0|1,0|1,
+arguments: 0|1
+proxy: b|a
+over a proxy: a,up
+inherited: a|z|up
+literal proto: y|up|a
+no proto: a=399;b=1;
+constructor: f
+constructor with a key: f|shown
+class: a,a=1;b=2;
+class deletes: a
+class gets a prototype: a|btrue
+class with a key: a|late,a|b|late
+method shown: a|late,a|b|n|late
+key gone: a,a|b|n
+class moved: a,a|b|n|other
+class of null: .
+fresh class: x,x
+one moved: x|own,x
+before: x
+after: x|first
+array class: 0|1|x
+class of a function: f|shown
+top key: a|b|c|everywhere,x|first|everywhere,everywhere
+top hidden: a|b|c,.
+top gone: a|b|c,.
+top inside: a|b|c|/|a|b|c|inside|/|a|b|c
+shadowed by the top: toString/toString
+kept: ax,ba|b|c
+copy: {"a":399,"b":400,"c":401}
+garbage: 468000
+globals: xyy

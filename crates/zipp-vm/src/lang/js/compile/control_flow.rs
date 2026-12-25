@@ -1950,6 +1950,7 @@ impl<'a> FnCompiler<'a> {
             dst: live,
             obj: keys_reg,
             key: key_dst,
+            recv: obj_reg,
         });
         let live_jf = self.here();
         self.emit(Instr::JumpIfFalse {

@@ -392,7 +392,7 @@ pub(crate) fn accum_may_read(i: &Instr, r: Reg) -> bool {
             ..
         } => a == r || callee == r || this_v == r,
         Instr::ForInKeys { obj, .. } | Instr::LenOf { obj, .. } => obj == r,
-        Instr::ForInLive { obj, key, .. } => obj == r || key == r,
+        Instr::ForInLive { obj, key, recv, .. } => obj == r || key == r || recv == r,
         _ => true, // unrecognised op → assume it reads `r`
     }
 }

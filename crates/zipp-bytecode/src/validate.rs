@@ -883,11 +883,6 @@ fn validate_func_code(
                 flags: b,
                 is_construct: _,
             }
-            | Instr::ForInLive {
-                dst,
-                obj: a,
-                key: b,
-            }
             | Instr::GetIndex {
                 dst,
                 obj: a,
@@ -956,6 +951,12 @@ fn validate_func_code(
                 a,
                 callee: b,
                 this_v: c,
+            }
+            | Instr::ForInLive {
+                dst,
+                obj: a,
+                key: b,
+                recv: c,
             }
             | Instr::JsonParse {
                 dst,

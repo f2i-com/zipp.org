@@ -232,7 +232,7 @@ fn recognize_forin_count(proto: &crate::bytecode::FuncProto, ip: usize) -> Optio
         _ => return None,
     };
     let live = match c[start + 9] {
-        Instr::ForInLive { dst, obj, key: k } if obj == snapshot && k == key => dst,
+        Instr::ForInLive { dst, obj, key: k, recv } if obj == snapshot && k == key && recv == source => dst,
         _ => return None,
     };
     if !matches!(c[start + 10], Instr::JumpIfFalse { cond, target }
@@ -334,7 +334,7 @@ fn recognize_sparse_forin_fold(
         _ => return None,
     };
     let live = match *c.get(ip + 5)? {
-        Instr::ForInLive { dst, obj, key: k } if obj == snapshot && k == key => dst,
+        Instr::ForInLive { dst, obj, key: k, recv } if obj == snapshot && k == key && recv == source => dst,
         _ => return None,
     };
     if !matches!(*c.get(ip + 6)?, Instr::JumpIfFalse { cond, target }
@@ -915,7 +915,7 @@ fn recognize_forin_sum(proto: &crate::bytecode::FuncProto, ip: usize) -> Option<
         _ => return None,
     };
     let live = match c[start + 9] {
-        Instr::ForInLive { dst, obj, key: k } if obj == snapshot && k == key => dst,
+        Instr::ForInLive { dst, obj, key: k, recv } if obj == snapshot && k == key && recv == source => dst,
         _ => return None,
     };
     if !matches!(c[start + 10], Instr::JumpIfFalse { cond, target }

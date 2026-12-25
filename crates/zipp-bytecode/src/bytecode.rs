@@ -1572,7 +1572,9 @@ pub enum Instr {
     },
     /// `dst = <is the snapshotted for-in key still present?>` — `obj` is the
     /// engine-private `ForInKeys` Array whose prefix carries the receiver and
-    /// optional version guard. A key deleted (or otherwise removed) after the
+    /// optional version guard, or says that the list is the one of a layout,
+    /// shared by its objects: the receiver is then what `recv` holds, the
+    /// register `ForInKeys` read. A key deleted (or otherwise removed) after the
     /// snapshot but before its visit is skipped. Uses the NON-observable
     /// own+prototype presence check; a Proxy receiver stays snapshot-only (its
     /// `has` trap must NOT fire — the spec'd protocol is ownKeys + per-key gopd,
@@ -1581,6 +1583,7 @@ pub enum Instr {
         dst: Reg,
         obj: Reg,
         key: Reg,
+        recv: Reg,
     },
     /// `dst = Object.values(obj)` — array of the object's own values (or array
     /// elements).

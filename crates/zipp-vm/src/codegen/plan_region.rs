@@ -5664,7 +5664,7 @@ pub(crate) fn instr_uses_into(i: &Instr, out: &mut Vec<u16>) {
         Instr::InitDataPropDyn { obj, key, val } => out.extend_from_slice(&[obj, key, val]),
         Instr::DeleteIndex { obj, key, .. } => out.extend_from_slice(&[obj, key]),
         Instr::DeleteIndexConcat { obj, key, .. } => out.extend_from_slice(&[obj, key]),
-        Instr::ForInLive { obj, key, .. } => out.extend_from_slice(&[obj, key]),
+        Instr::ForInLive { obj, key, recv, .. } => out.extend_from_slice(&[obj, key, recv]),
         Instr::HasProp { obj, key, .. } => out.extend_from_slice(&[obj, key]),
         Instr::DefineAccessor { obj, key, func, .. } => out.extend_from_slice(&[obj, key, func]),
         Instr::SetFnNameFromKey { func, key, .. } => out.extend_from_slice(&[func, key]),

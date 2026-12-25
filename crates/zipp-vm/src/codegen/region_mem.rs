@@ -1727,7 +1727,7 @@ pub(crate) fn compile_region_mem(
                 }
                 emit_region_bail(&mut ops, ip, bail, epilogue);
             }
-            Instr::ForInLive { dst, obj, key } => {
+            Instr::ForInLive { dst, obj, key, recv } => {
                 // Default-chain Array snapshots carry three (heap index,
                 // expected version) pairs in their private prefix. GetIndex has
                 // already pinned this immutable snapshot's Vec for the region,
@@ -1743,6 +1743,7 @@ pub(crate) fn compile_region_mem(
                 };
                 let slow = ops.new_dynamic_label();
                 let done = ops.new_dynamic_label();
+                let (own, yes) = (ops.new_dynamic_label(), ops.new_dynamic_label());
                 if let Some(slot) = inline_pin {
                     let off = ta_slot_off(slot);
                     dynasm!(ops
@@ -1752,6 +1753,10 @@ pub(crate) fn compile_region_mem(
                         ; mov r9, [rsp + off + 8]         // snapshot items base
                         ; test r9, r9                     // declined pin
                         ; jz => slow
+                    );
+                    emit_forin_shared_live(&mut ops, recv, own, yes, slow);
+                    dynasm!(ops
+                        ; => own
                         ; mov r10, [r9 + 8]               // receiver expected-version Value
                         ; mov r11, QWORD 0x7FFC_0000_0000_0000u64 as i64
                         ; cmp r10, r11                    // Undefined = ineligible
@@ -1768,6 +1773,7 @@ pub(crate) fn compile_region_mem(
                         ; mov edx, [r13 + rcx * 4]
                         ; cmp edx, [r9 + 40]
                         ; jne => slow
+                        ; => yes
                         ; mov r10, QWORD BOOL_TRUE_BITS as i64
                         ; mov [rbx + dreg(dst)], r10
                         ; jmp => done
@@ -1781,6 +1787,7 @@ pub(crate) fn compile_region_mem(
                     ; mov rcx, rdi                       // vm
                     ; mov rdx, [rbx + dreg(obj)]         // snapshot bits
                     ; mov r8, [rbx + dreg(key)]          // key bits
+                    ; mov r9, [rbx + dreg(recv)]         // receiver bits
                     ; mov rax, QWORD heap.forin_live as i64
                     ; call rax
                     ; mov [rbx + dreg(dst)], rax         // Bool Value bits
@@ -7591,4 +7598,35 @@ fn emit_cross3_invoke(
         );
     }
     dynasm!(ops ; => fb);
+}
+
+/// The liveness of a for-in key where the elements at r9 are those of a
+/// layout's shared list: `yes` when the object in the window's `recv` still
+/// has the layout, whose shape id is the list's first element, else `slow`;
+/// `own` for the list of one object. Clobbers rax, rcx, r10 and r11.
+pub(super) fn emit_forin_shared_live(
+    ops: &mut X64Asm,
+    recv: u16,
+    own: dynasmrt::DynamicLabel,
+    yes: dynasmrt::DynamicLabel,
+    slow: dynasmrt::DynamicLabel,
+) {
+    dynasm!(ops
+        ; mov r10, [r9]
+        ; mov r11, r10
+        ; shr r11, 48
+        ; cmp r11d, 0x7FF9
+        ; jne => own
+        ; mov rax, [rbx + dreg(recv)]
+        ; mov rcx, rax
+        ; shr rcx, 48
+        ; cmp ecx, 0x7FFD
+        ; jne => slow
+        ; mov ecx, eax
+        ; add rcx, rcx
+        ; mov r11, [rdi + crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; cmp r10d, [r11 + rcx * 8]
+        ; je => yes
+        ; jmp => slow
+    );
 }

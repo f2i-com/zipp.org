@@ -3958,7 +3958,8 @@ fn json_walk_plan(proto: &FuncProto, const_strs: &FxHashMap<u32, u64>) -> Option
         Instr::ForInLive {
             dst: 38,
             obj: 35,
-            key: 4
+            key: 4,
+            recv: 34
         }
     );
     op!(

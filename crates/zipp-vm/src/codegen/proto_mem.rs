@@ -2107,7 +2107,7 @@ fn cross_ud(i: &Instr) -> Option<(smallvec::Uses, Option<u16>)> {
             Instr::LenOf { dst, obj } | Instr::ForInKeys { dst, obj } => (u1(obj), Some(dst)),
             // Compiled code only asks (`emit_args_list_check`).
             Instr::ArgsObject { args, f, .. } => (u2(args, f), None),
-            Instr::ForInLive { dst, obj, key } => (u2(obj, key), Some(dst)),
+            Instr::ForInLive { dst, obj, key, recv } => (u3(obj, key, recv), Some(dst)),
             Instr::GetIndex { dst, obj, key } => (u2(obj, key), Some(dst)),
             Instr::GetProp { dst, obj, .. } => (u1(obj), Some(dst)),
             Instr::SetProp { obj, val, .. } => (u2(obj, val), None),
@@ -8418,14 +8418,33 @@ pub(crate) fn compile_proto_mem(
                 }
                 emit_region_bail(&mut ops, ip, bail, epilogue);
             }
-            Instr::ForInLive { dst, obj, key } => {
+            Instr::ForInLive { dst, obj, key, recv } => {
                 // Per-op for-in liveness (jit_forin_live → Vm::forin_live). Never
                 // deopts. Can run a Proxy `has` trap (user code) ⇒ refetch r13/r14
                 // after the store when has_prop. (Copied from the region arm.)
+                // The list of the receiver's layout is answered in place.
+                let (slow, yes, done) = (ops.new_dynamic_label(), ops.new_dynamic_label(), ops.new_dynamic_label());
                 dynasm!(ops
+                    ; mov ecx, [rbx + dreg(obj)]
+                    ; cmp ecx, [rdi + crate::vm::host_api::JIT_ARR_MIRROR_LEN_OFFSET as i32]
+                    ; jae => slow
+                    ; shl rcx, 4
+                    ; add rcx, [rdi + crate::vm::host_api::JIT_ARR_MIRROR_RAW_OFFSET as i32]
+                    ; mov r9, [rcx]
+                    ; test r9, r9
+                    ; jz => slow
+                );
+                emit_forin_shared_live(&mut ops, recv, slow, yes, slow);
+                dynasm!(ops
+                    ; => yes
+                    ; mov rax, QWORD Value::TRUE.bits() as i64
+                    ; mov [rbx + dreg(dst)], rax
+                    ; jmp => done
+                    ; => slow
                     ; mov rcx, rdi                        // vm
                     ; mov rdx, [rbx + dreg(obj)]          // obj bits
                     ; mov r8, [rbx + dreg(key)]           // key bits
+                    ; mov r9, [rbx + dreg(recv)]          // receiver bits
                     ; mov rax, QWORD heap.forin_live as i64
                     ; call rax
                     ; mov [rbx + dreg(dst)], rax          // Bool Value bits
@@ -8433,6 +8452,7 @@ pub(crate) fn compile_proto_mem(
                 if let Some((vb, icb)) = refetch {
                     emit_refetch_pinned(&mut ops, vb, Some(icb));
                 }
+                dynasm!(ops ; => done);
             }
             Instr::GetProp { dst, obj, name } if !py && tierc_private_name(proto, name) => {
                 // `o.#x`: the field where it lies (`PrivLane`), else

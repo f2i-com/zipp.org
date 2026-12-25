@@ -12,6 +12,11 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_FORIN_LISTS=1`: every for-in makes a list of its own.
+    fn for_in_lists_enabled() = "ZIPP_NO_FORIN_LISTS"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_ENUM_HOIST=1` restores the per-dense-slot `array_index_override`
     /// probe that `object_enum_own` used to pay. See the comment at its call site
     /// for why hoisting it is sound; this exists purely so the change is A/B-able
@@ -1023,21 +1028,77 @@ impl<'p> Vm<'p> {
         barren
     }
 
+    /// Whether the class instance `idx` has only `Object.prototype` behind it:
+    /// no class of the chain has made its prototype object, so that none has a
+    /// key to show.
+    fn for_in_class_bare(&mut self, idx: u32, class: u32) -> bool {
+        let known = (class, self.heap.version_of(class), self.class_proto_epoch);
+        let at = class as usize % self.for_in_classes.len();
+        if self.for_in_classes[at] == known {
+            return true;
+        }
+        let bare = self.class_chain_ends(class)
+            && self.class_instance_live_proto(idx, class) == Value::heap(self.obj_proto);
+        if bare {
+            self.for_in_classes[at] = known;
+        }
+        bare
+    }
+
+    /// The list of the layout `shape`, made now, for one whose keys have been
+    /// listed before.
+    fn share_for_in_list(&mut self, shape: u32) -> Option<Value> {
+        /// Lists of longer layouts, and more of them, stay each object's own.
+        const MAX_KEYS: usize = 256;
+        const MAX_LISTS: usize = 4096;
+        if !for_in_lists_enabled() || self.forin_list_roots.len() >= MAX_LISTS {
+            return None;
+        }
+        let keys = Self::shape_enum_keys(&self.enum_key_cache, shape)?;
+        if keys.len() > MAX_KEYS {
+            return None;
+        }
+        let mut out = vec![Value::UNDEFINED; crate::bytecode::FORIN_SNAPSHOT_PREFIX];
+        out[0] = Value::int(shape as i32);
+        out.extend_from_slice(keys);
+        let list = self.heap.alloc(HeapObj::Array(out));
+        if self.forin_lists.len() <= shape as usize {
+            self.forin_lists.resize(shape as usize + 1, 0);
+        }
+        self.forin_lists[shape as usize] = list;
+        self.forin_list_roots.push(Value::heap(list));
+        Some(Value::heap(list))
+    }
+
     /// On the default chain a barren Object.prototype leaves only own keys.
     /// No getter, trap or other guest code can run while building this list.
-    fn plain_for_in_snapshot(&mut self, obj: Value) -> Option<Value> {
+    pub(crate) fn plain_for_in_snapshot(&mut self, obj: Value) -> Option<Value> {
         use crate::bytecode::FORIN_SNAPSHOT_PREFIX;
         let idx = obj.heap_index();
-        if self.obj_proto == 0 || idx == self.obj_proto || self.proto_of.contains_key(&idx) {
+        if self.obj_proto == 0 || idx == self.obj_proto || self.proto_of.has(idx) {
             return None;
         }
         let m = self.plain_enum_map(idx)?;
-        if m.class.is_some() {
+        let class = m.class;
+        let shape = m.shape_guardable().then(|| m.shape());
+        if class.is_some_and(|c| !self.for_in_class_bare(idx, c)) {
             return None;
         }
-        let shape = m.shape_guardable().then(|| m.shape());
-        if !self.for_in_level_barren(self.obj_proto) {
-            return None;
+        let top = self.heap.version_of(self.obj_proto);
+        if self.for_in_top_ver != top || top == 0 {
+            if !self.for_in_level_barren(self.obj_proto) {
+                return None;
+            }
+            self.for_in_top_ver = top;
+        }
+        // The layout's own list, or this object's listing makes it.
+        if let Some(shape) = shape {
+            if let Some(&list) = self.forin_lists.get(shape as usize).filter(|&&l| l != 0) {
+                return Some(Value::heap(list));
+            }
+            if let Some(list) = self.share_for_in_list(shape) {
+                return Some(list);
+            }
         }
         let mut prefix = [Value::UNDEFINED; FORIN_SNAPSHOT_PREFIX];
         prefix[0] = obj;
@@ -1069,7 +1130,7 @@ impl<'p> Vm<'p> {
     /// slot prediction. Verify the key against the current map on every trip.
     #[cfg(all(target_arch = "wasm32", feature = "safe-sandbox", feature = "meter-only", not(any(feature = "jit", test))))]
     pub(crate) fn for_in_data_read(&mut self, base: usize, code: &[Instr], index: usize) -> Option<()> {
-        let [Instr::ForInLive { dst: live, obj: snapshot, key },
+        let [Instr::ForInLive { dst: live, obj: snapshot, key, recv },
              Instr::JumpIfFalse { cond, .. },
              Instr::GetIndex { dst, obj, key: read }, ..] = code else { return None };
         if live != cond || read != key || live == obj || live == key {
@@ -1079,11 +1140,14 @@ impl<'p> Vm<'p> {
         let snapshot = self.get(base, *snapshot);
         let key = self.get(base, *key);
         let receiver = self.get(base, *obj);
+        let listed = self.get(base, *recv);
         if !snapshot.is_heap() || !key.is_heap() {
             return None;
         }
         let HeapObj::Array(keys) = self.heap.get(snapshot.heap_index()) else { return None };
-        if keys.first() != Some(&receiver) || keys.get(index) != Some(&key) {
+        // (A layout's list has its shape id there, and `recv` the object.)
+        let of = keys.first().map(|&first| if first.is_int() { listed } else { first });
+        if of != Some(receiver) || keys.get(index) != Some(&key) {
             return None;
         }
         let HeapObj::Str(text) = self.heap.get(key.heap_index()) else { return None };

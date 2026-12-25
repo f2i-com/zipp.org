@@ -216,7 +216,6 @@ pub(crate) fn remap_regs(i: &mut Instr, m: &dyn Fn(Reg) -> Reg) {
         | Instr::InstanceOfDyn { dst: r0, val: r1, ctor: r2, .. }
         | Instr::HasProp { dst: r0, key: r1, obj: r2, .. }
         | Instr::NewRegExp { dst: r0, pattern: r1, flags: r2, .. }
-        | Instr::ForInLive { dst: r0, obj: r1, key: r2, .. }
         | Instr::GetIndex { dst: r0, obj: r1, key: r2, .. }
         | Instr::SetIndex { obj: r0, key: r1, val: r2, .. }
         | Instr::GetIndexConcat { dst: r0, obj: r1, key: r2, .. }
@@ -240,6 +239,7 @@ pub(crate) fn remap_regs(i: &mut Instr, m: &dyn Fn(Reg) -> Reg) {
         #[cfg(all())]
         Instr::AddRightPair { dst: r0, a: r1, b: r2, c: r3, .. }
         | Instr::IsArray { dst: r0, a: r1, callee: r2, this_v: r3, .. }
+        | Instr::ForInLive { dst: r0, obj: r1, key: r2, recv: r3, .. }
         | Instr::JsonParse { dst: r0, a: r1, callee: r2, this_v: r3, .. }
         | Instr::SuperMethodComputed { dst: r0, base: r1, key: r2, arg_base: r3, .. }
         | Instr::CallWithThisSpread { dst: r0, callee: r1, this_v: r2, args: r3, .. }

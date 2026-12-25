@@ -1,0 +1,36 @@
+1 true[object Object]a,true[object Object]a|b
+1 own first[object Object]a|hasOwnProperty,first[object Object]a|b|hasOwnProperty
+2 true[object Object]a,true[object Object]a|b
+2 own true[object Object]a,first[object Object]a|b|hasOwnProperty
+3 true[object Object]a,true[object Object]a|b
+3 tag true[object first]a,true[object first]a|b
+4 true[object Object]a,true[object Object]a|b
+4 tag true[object Object]a,true[object first]a|b
+5 true[object Object]a,true[object Object]a|b
+5 key true[object Object]a|extra,true[object Object]a|b|extra
+5 key 2 true[object Object]a|extra|more,true[object Object]a|b|extra|more
+5 gone true[object Object]a|more,true[object Object]a|b|more
+6 true[object Object]a,true[object Object]a|b
+6 shown true[object Object]a|m,true[object Object]a|b|m
+7 true[object Object]a,true[object Object]a|b
+7 moved true[object Object]a,true[object Object]a|b|p
+8 true[object Object]a,true[object Object]a|b
+8 moved true[object Object]a|p,true[object Object]a|b|p
+9 true[object Object]a,true[object Object]a|b
+9 one true[object Object]a|p,true[object Object]a|b
+10 true[object Object]a,true[object Object]a|b
+10 P true[object Object]a|x,true[object Object]a|b|x
+10 Q true[object Object]a|x,true[object Object]a|b|x
+10 y true[object Object]a|x,true[object Object]a|b|y|x
+11 true[object Object]a,true[object Object]a|b
+11 mixin true[object Object]a,true[object Object]a|b|mix
+12 true[object Object]a,true[object Object]a|b
+12 top true[object Object]a|top,true[object Object]a|b|top
+12 back true[object Object]a,true[object Object]a|b
+13 false[object Function]s
+13 t false[object Function]s|t
+14 true[object Object]a|g
+14 h true[object Object]a|g|h
+14 new true[object Object]a|g|h,true[object Object]a
+15 true[object Object]a|up
+a

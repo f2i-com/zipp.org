@@ -2679,10 +2679,10 @@ impl<'p> Vm<'p> {
                         self.set(base, dst, v);
                         ip += 1;
                     }
-                    Instr::ForInLive { dst, obj, key } => {
+                    Instr::ForInLive { dst, obj, key, recv } => {
                         let o = self.get(base, obj);
                         let kv = self.get(base, key);
-                        let live = self.forin_live(o, kv);
+                        let live = self.forin_live(o, kv, self.get(base, recv));
                         self.set(base, dst, Value::bool(live));
                         ip += 1;
                     }
@@ -6703,12 +6703,15 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
     /// "live". No getter / Proxy trap fires and the call does not re-enter the
     /// dispatch loop, so it never runs a GC safe point (`key_of`'s transient
     /// `String` is a Rust alloc, not a VM-heap one).
-    pub(crate) fn forin_live(&mut self, snapshot: Value, kv: Value) -> bool {
+    ///
+    /// The list of a layout (`Vm::forin_lists`) names no receiver: that is
+    /// `recv`, which has every key of it for as long as it has the layout.
+    pub(crate) fn forin_live(&mut self, snapshot: Value, kv: Value, recv: Value) -> bool {
         // The ForInKeys Array is engine-private and cannot be replaced or
         // mutated by JavaScript. Copy the prefix values before any later heap
         // access so no borrow of its backing Vec crosses the ordinary path.
         let (
-            o,
+            mut o,
             receiver_version,
             array_proto,
             array_proto_version,
@@ -6724,6 +6727,16 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         } else {
             return true;
         };
+
+        if o.is_int() {
+            if recv.is_heap()
+                && matches!(self.heap.get(recv.heap_index()), HeapObj::Object(m)
+                    if m.shape_guardable() && Value::int(m.shape() as i32) == o)
+            {
+                return true;
+            }
+            o = recv;
+        }
 
         // A version hit proves that none of the three levels which supplied the
         // snapshot has lost a key or changed descriptors/prototype. The complete

@@ -531,6 +531,11 @@ impl<'p> Vm<'p> {
                 .map(|_| std::cell::Cell::new(crate::vm::props::TrapFront::EMPTY))
                 .collect(),
             enum_key_cache: Vec::new(),
+            forin_lists: Vec::new(),
+            forin_list_roots: Vec::new(),
+            forin_list_roots_old: 0,
+            for_in_top_ver: 0,
+            for_in_classes: [(0, 0, 0); 8],
             const_string_cache_enabled: crate::env_var_os("ZIPP_NO_CONST_STRING_CACHE").is_none(),
             #[cfg(not(target_arch = "wasm32"))]
             builtin_stats_enabled: crate::vm::builtins::builtin_stats_enabled_for_vm(),
