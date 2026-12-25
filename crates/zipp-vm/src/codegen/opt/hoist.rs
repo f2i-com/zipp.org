@@ -2568,6 +2568,16 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
             }
         }
 
+        let body_ops = || {
+            let in_loop = |&(b, _): &(usize, &Block)| loops[li].body[b];
+            f.blocks.iter().enumerate().filter(in_loop).flat_map(|(_, blk)| &blk.insts).map(|&v| &f.insts[v as usize].op)
+        };
+        let captures_fixed = entry_ok
+            && !loop_reshapes
+            && hoist_captures_enabled()
+            && body_ops().any(reads_capture)
+            && body_ops().all(loop_keeps_captures);
+
         // Fixpoint selection of invariant instructions from always-executed blocks.
         let mut hoisted: Vec<(usize, V)> = Vec::new();
         let mut hoisted_set: FxHashSet<V> = FxHashSet::default();
@@ -2605,6 +2615,8 @@ fn licm(f: &mut Func, entry_virts: &EntryVirts, generic: Option<&FxHashSet<u32>>
                             })
                     } else if matches!(inst.op, Op::TryShapeVals { .. }) {
                         !loop_reshapes
+                    } else if reads_capture(&inst.op) {
+                        captures_fixed
                     } else if inst.fs.is_none() {
                         is_pure_licm_op(&inst.op, loop_stores_slot)
                     } else {
@@ -3003,6 +3015,63 @@ struct GvnEnv {
     priv_fields: FxHashMap<(V, u64, u32), V>,
 }
 
+/// Whether captured variables hold what they did after `op`: it is a pure
+/// computation, a guard that leaves the compiled code, or a store of an
+/// element.
+fn keeps_captures(op: &Op) -> bool {
+    op.is_imm()
+        || is_pure_licm_op(op, false)
+        || is_guard_licm_op(op, false, false, false, ElemStores::default())
+        || matches!(
+            op,
+            Op::CharCodeAt { .. }
+                | Op::AddIK(..)
+                | Op::AddI(..)
+                | Op::SubI(..)
+                | Op::ModI(..)
+                | Op::DvGet { .. }
+                | Op::DvSet { .. }
+                | Op::TaGet { .. }
+                | Op::TaSet { .. }
+                | Op::ArrGet { .. }
+                | Op::ArrSet { .. }
+                | Op::ArrPush { .. }
+                | Op::ArrPop(_)
+                | Op::ArrPut { .. }
+        )
+}
+
+/// A read of a captured variable, or of a closure's `this`.
+fn reads_capture(op: &Op) -> bool {
+    matches!(op, Op::UpvalGet(_) | Op::CellGet { .. } | Op::CalleeUpvalGet { .. } | Op::CalleeThis { .. })
+}
+
+/// `keeps_captures` of an op that a loop with one in it may have besides.
+fn loop_keeps_captures(op: &Op) -> bool {
+    keeps_captures(op)
+        || reads_capture(op)
+        || matches!(
+            op,
+            Op::Phi(_)
+                | Op::StoreGlobal(..)
+                | Op::StoreSlot { .. }
+                | Op::CbPut { .. }
+                | Op::TaggedTruthy(_)
+                | Op::StrictEqT(..)
+                | Op::GetIndex { inlined: true, .. }
+                | Op::GetPropShape { slow: PropSlow::Deopt, .. }
+                | Op::GetPropPoly { slow: PropSlow::Deopt, .. }
+                | Op::Literal { inlined: true, .. }
+                | Op::NewArrayLit { inlined: true, .. }
+                | Op::NewObject { inlined: true, .. }
+        )
+}
+
+env_off_switch! {
+    /// Read a captured variable in every round of a loop, as before.
+    fn hoist_captures_enabled() = "ZIPP_NO_OPT_HOIST_CAPTURES"
+}
+
 impl GvnEnv {
     fn capture_read(&mut self, op: &Op, v: V) -> Option<V> {
         let key = match *op {
@@ -3012,15 +3081,7 @@ impl GvnEnv {
             // that leave optimized code on failure. In particular, a call
             // or any write (even to a different capture) may alias a cell.
             _ => {
-                if self.captures[0].is_some()
-                    && !op.is_imm()
-                    && !is_pure_licm_op(op, false)
-                    && !is_guard_licm_op(op, false, false, false, ElemStores::default())
-                    && !matches!(op, Op::CharCodeAt { .. } | Op::AddIK(..) | Op::AddI(..) | Op::SubI(..) | Op::ModI(..)
-                        | Op::DvGet { .. } | Op::DvSet { .. } | Op::TaGet { .. } | Op::TaSet { .. }
-                        | Op::ArrGet { .. } | Op::ArrSet { .. } | Op::ArrPush { .. } | Op::ArrPop(_)
-                        | Op::ArrPut { .. })
-                {
+                if self.captures[0].is_some() && !keeps_captures(op) {
                     self.captures = [None; 2];
                 }
                 return None;
