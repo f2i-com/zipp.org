@@ -1,8 +1,8 @@
 import data from './benchmark-data.json'
-import jsCapture from '../../bench/homepage/0.0.55-javascript.json?url&no-inline'
-import phpCapture from '../../bench/homepage/0.0.55-php.json?url&no-inline'
-import pyCapture from '../../bench/homepage/0.0.55-python.json?url&no-inline'
-import startupCapture from '../../bench/homepage/0.0.55-startup.json?url&no-inline'
+import jsCapture from '../../bench/homepage/0.0.56-javascript.json?url&no-inline'
+import phpCapture from '../../bench/homepage/0.0.56-php.json?url&no-inline'
+import pyCapture from '../../bench/homepage/0.0.56-python.json?url&no-inline'
+import startupCapture from '../../bench/homepage/0.0.56-startup.json?url&no-inline'
 
 const suites = data.latest.runtimes
 const downloads = { javascript: jsCapture, php: phpCapture, python: pyCapture }
@@ -127,7 +127,7 @@ export function RuntimeChart({ language, build, params, changeSetting }: ChartSe
       </p>
 
       {startup && <div className="startup-check">
-        <div><a href="/benchmarks/#startup-55">Startup check ↗</a><span>Print “ok” and exit · {startup.reps} launches per engine · separate from the suite</span></div>
+        <div><a href="/benchmarks/#startup-56">Startup check ↗</a><span>Print “ok” and exit · {startup.reps} launches per engine · separate from the suite</span></div>
         {[selected, other].map(index => <span key={index}>{label(index)} <b>{formatMs(index === 0 ? startup.zipp : startup.previous)} ms</b></span>)}
         <span>{reference} <b>{formatMs(startup.reference)} ms</b></span>
         <a href={startupCapture} download={`zipp-${data.latest.version}-startup.json`}>Startup data ↓</a>
@@ -151,7 +151,7 @@ export function RuntimeChart({ language, build, params, changeSetting }: ChartSe
       </details>
       <div className="runtime-source">
         <span>{dateLabel(suite.date)} · Windows 11 x64 · Ryzen 9 9950X3D · {suite.reps} runs per engine and script · Outputs matched</span>
-        <a href={`/benchmarks/#${language}-55`}>Method and results ↗</a>
+        <a href={`/benchmarks/#${language}-56`}>Method and results ↗</a>
         <a href={downloads[language]} download={`zipp-${data.latest.version}-${language}.json`}>Raw timings ↓</a>
       </div>
     </div>

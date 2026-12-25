@@ -8,7 +8,7 @@
 // The release named here is the one the embed section links to; package.json's
 // zippEngineRelease must match it (tests/embed.test.mjs).
 
-export const EMBED_RELEASE = '0.0.55'
+export const EMBED_RELEASE = '0.0.56'
 export const REPOSITORY_URL = 'https://github.com/f2i-com/zipp.org'
 export const RELEASE_TAG_URL = `${REPOSITORY_URL}/releases/tag/v${EMBED_RELEASE}`
 export const releaseAssetUrl = (name) => `${REPOSITORY_URL}/releases/download/v${EMBED_RELEASE}/${name}`
@@ -17,7 +17,7 @@ export const releaseAssetUrl = (name) => `${REPOSITORY_URL}/releases/download/v$
 export const KIT = {
   file: `zipp-${EMBED_RELEASE}-wasm-embed-kit.zip`,
   folder: `zipp-${EMBED_RELEASE}-wasm-embed-kit`,
-  bytes: 224_047,
+  bytes: 224_045,
   loader: 'zipp.mjs',
 }
 
@@ -27,15 +27,15 @@ export const STARTER = {
   path: `/embed/zipp-starter-${EMBED_RELEASE}.zip`,
 }
 
-// Release asset sizes in bytes, from the v0.0.55 release: each plain module and
+// Release asset sizes in bytes, from the v0.0.56 release: each plain module and
 // its Brotli-compressed `.wasm.br` copy.
 const asset = (variant, bytes, brBytes) => ({ file: `zipp-${EMBED_RELEASE}-${variant}.wasm`, bytes, brBytes })
 
-export const PYTHON_BASE = asset('javascript-python-base', 7_357_096, 1_917_857)
-export const TORCH_PACKAGE = asset('torch-package', 2_163_382, 403_376)
-export const TYPESCRIPT_ENGINE = asset('javascript-typescript', 4_765_560, 1_357_934)
-export const PHP_ENGINE = asset('javascript-php', 6_204_115, 1_667_384)
-export const RUST_ENGINE = asset('javascript-rust', 6_396_896, 1_755_495)
+export const PYTHON_BASE = asset('javascript-python-base', 7_357_104, 1_917_621)
+export const TORCH_PACKAGE = asset('torch-package', 2_163_382, 403_453)
+export const TYPESCRIPT_ENGINE = asset('javascript-typescript', 4_765_507, 1_357_432)
+export const PHP_ENGINE = asset('javascript-php', 6_204_146, 1_667_113)
+export const RUST_ENGINE = asset('javascript-rust', 6_396_870, 1_755_017)
 
 export const ENGINES = [
   {
@@ -43,21 +43,21 @@ export const ENGINES = [
     label: 'JavaScript',
     summary: 'The full JavaScript engine, with Intl and Temporal.',
     language: 'javascript',
-    ...asset('javascript', 4_433_569, 1_282_899),
+    ...asset('javascript', 4_433_572, 1_282_812),
   },
   {
     id: 'lite',
     label: 'JavaScript Lite',
     summary: 'JavaScript without Intl and Temporal, built for size.',
     language: 'javascript',
-    ...asset('javascript-lite', 2_815_255, 854_553),
+    ...asset('javascript-lite', 2_815_076, 854_837),
   },
   {
     id: 'javascript-python',
     label: 'JavaScript + Python',
     summary: 'Both languages, with torch built in.',
     language: 'python',
-    ...asset('javascript-python', 9_379_279, 2_293_157),
+    ...asset('javascript-python', 9_379_309, 2_292_777),
   },
 ]
 

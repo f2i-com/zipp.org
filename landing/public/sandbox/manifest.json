@@ -1,9 +1,9 @@
 {
-  "version": "0.0.55",
-  "file": "zipp-0.0.55-javascript.wasm",
-  "sha256": "af7f0cb02a794e167678eeb00eb943d05bb62f095268264afcc91538b2f9caff",
-  "bytes": 4433569,
-  "commit": "d8adfd01a8fb38012ccb0591fe4cdc74859e040d",
+  "version": "0.0.56",
+  "file": "zipp-0.0.56-javascript.wasm",
+  "sha256": "6f4d621ddd812141de810eea078498d60e0a2f2b9c845f5bee57815f38d0c6e7",
+  "bytes": 4433572,
+  "commit": "43e3d726409bc67192684871497cb52aa1cf6db6",
   "loader": {
     "file": "zipp.mjs",
     "sha256": "7e835defea077bb75d660df56de054b88aaa2b811850455819ae87652168be94",

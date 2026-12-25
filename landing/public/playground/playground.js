@@ -245,12 +245,12 @@ import re, textwrap
 
 HTML = """
 <article>
-  <h1>ZIPP v0.0.55 Release Notes</h1>
+  <h1>ZIPP v0.0.56 Release Notes</h1>
   <p>One <strong>Rust register VM</strong> running <em>JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust</em> and <em>Lua</em>.</p>
   <ul>
-    <li>A labelled break no longer hangs when closing an iterator fails</li>
-    <li>Classes, async functions and iterators run faster</li>
-    <li>Hot Python loops run faster</li>
+    <li>Loops over decimal numbers are fast again in the command line program</li>
+    <li>The fix changes only the speed of these loops, not their results</li>
+    <li>The WebAssembly engines only change their version number</li>
   </ul>
   <p>Read more at <a href="https://www.zipp.org/benchmarks/">zipp.org/benchmarks</a>.</p>
 </article>
@@ -666,7 +666,7 @@ fn main() {
         Task::new(1, "Compile Rust to ZIPP bytecode", "vm", true),
         Task::new(2, "Add PHP & Rust playground samples", "web", true),
         Task::new(3, "Embed FormLogic SoftN container", "web", true),
-        Task::new(4, "Ship v0.0.55 release binaries", "ci", true),
+        Task::new(4, "Ship v0.0.56 release binaries", "ci", true),
         Task::new(5, "Explore next JIT optimizations", "vm", false),
     ];
 
@@ -1307,7 +1307,7 @@ function startWorker() {
   if (worker.instance) worker.instance.terminate();
   for (const p of worker.pending.values()) { clearTimeout(p.timer); p.reject(new Error("engine restarted")); }
   worker.pending.clear();
-  worker.instance = new Worker(new URL("./engine.worker.js?v=7a8c75c8d696478a", import.meta.url), { type: "module" });
+  worker.instance = new Worker(new URL("./engine.worker.js?v=3d9e5cbcddea8666", import.meta.url), { type: "module" });
   worker.instance.onmessage = (event) => {
     const m = event.data;
     if (m.type === "event") { hostEvent(m); return; }
