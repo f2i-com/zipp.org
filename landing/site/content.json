@@ -5825,7 +5825,7 @@
                 "**Classes, `async` functions and iterators** run faster. On Windows x86-64, a test of class features takes 43% less time, one of `push` 54% less and one of `await` 16% less.",
                 "**Python.** Small programs take 5% to 6% less time than in v0.0.54, which had slowed them down.",
                 "**Linux ARM64.** Warm calls of LinkeDOM take 8% less time than in v0.0.54 and those of Defuddle 3% less. [See the timings](#application-timings).",
-                "**Slower cases.** A Rust program that computes the Mandelbrot set takes 2.5 to 3 times as long as in v0.0.54. The same loop in JavaScript and Python is not affected. A JavaScript loop that only makes objects takes about 7% longer. The [benchmarks](/benchmarks/) list each result. [Compare the JavaScript downloads](#javascript-downloads) or [review all changes](https://github.com/f2i-com/zipp.org/compare/v0.0.54...v0.0.55)."
+                "**Slower cases.** Loops that calculate with decimal numbers can take 2.5 to 3 times as long as in v0.0.54. This happens in a function that runs once, when the loop around them also does something else, such as calling a function. It affects JavaScript and Rust; the Mandelbrot program in the Rust benchmarks shows it. A JavaScript loop that only makes objects takes about 7% longer. The [benchmarks](/benchmarks/) list each result. [Compare the JavaScript downloads](#javascript-downloads) or [review all changes](https://github.com/f2i-com/zipp.org/compare/v0.0.54...v0.0.55)."
               ]
             },
             {
