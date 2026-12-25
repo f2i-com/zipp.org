@@ -4159,6 +4159,16 @@ pub struct Vm<'p> {
     /// empty until the first.
     #[cfg(jit_native)]
     native_sites: Vec<engine::native_site::NativeSite>,
+    /// The receivers whose `hasOwnProperty` compiled code proved
+    /// (`Vm::has_own_is_boot`): empty until the first.
+    #[cfg(jit_native)]
+    own_asks: Vec<engine::native_ask::OwnAsk>,
+    /// The receivers whose tag was found to be `[object Object]`
+    /// (`Vm::plain_tag`), and that text.
+    #[cfg(jit_native)]
+    tag_asks: Vec<engine::native_ask::OwnAsk>,
+    #[cfg(jit_native)]
+    plain_tag: Value,
     /// The day whose year, month and date `Vm::date_field` last found.
     #[cfg(jit_native)]
     date_day: (i64, [i32; 3]),
@@ -6133,6 +6143,8 @@ pub struct Vm<'p> {
     pub(crate) array_is_array_bits: u64,
     #[cfg(jit_native)]
     pub(crate) proto_has_own_bits: u64,
+    #[cfg(jit_native)]
+    pub(crate) proto_to_string_bits: u64,
     /// Snapshot of `heap.version_of(obj_proto)` at the end of `setup_globals`,
     /// guarding `SHAPE_PAIR_ABSENT_SLOT` inline shape-way hits in `emit_ic_probe`
     /// and the native `structuredClone` fast path.
@@ -6856,6 +6868,8 @@ mod dispatch_cold;
 mod engine;
 #[cfg(not(feature = "wasm-no-fs-loader"))]
 pub(crate) use engine::{file_url, strip_verbatim, ModuleText};
+#[cfg(jit_native)]
+pub(crate) use engine::native_ask::{jit_ask_has_own, jit_ask_has_own_call, jit_ask_has_own_read, jit_ask_tag};
 #[cfg(not(feature = "wasm-no-fs-loader"))]
 pub(crate) use base64::decode_base64;
 pub(crate) use engine::large_programs_run_jit;

@@ -475,6 +475,8 @@ struct Em<'a> {
     pending_jtabs: Vec<(DynamicLabel, Vec<DynamicLabel>)>,
     /// Out-of-line cold paths emitted after all hot basic blocks.
     deferred_cold: Vec<ColdTask>,
+    /// Where the current call goes with an answer of `Em::ask` in rax.
+    asked: Option<DynamicLabel>,
     /// Per-block cache of `(bytecode_reg, ssa_value)` already boxed into
     /// `[rbx + 8*r]` by an earlier unconditional `write_state` in this block.
     window_known: Vec<(u16, V)>,
@@ -4379,6 +4381,18 @@ impl Em<'_> {
         self.uses_x4 &= used.2;
         self.uses_x5 &= used.3;
         self.inst(v, guarded_obj);
+        if let Some(asked) = self.asked.take() {
+            let end = self.ops.new_dynamic_label();
+            if self.f.insts[v as usize].rep == Rep::Void {
+                dynasm!(self.ops ; => asked);
+            } else {
+                dynasm!(self.ops ; jmp => end ; => asked);
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rax);
+                self.done_gpr(d, st);
+                dynasm!(self.ops ; => end);
+            }
+        }
         // Deferred cold tasks still use the full frame's save set.
         (self.uses_r8, self.uses_r9, self.uses_x4, self.uses_x5) = saved;
     }
@@ -5490,6 +5504,10 @@ impl Em<'_> {
                 lane,
             } => {
                 if let Some(d3_deopt) = self.d3_deopt {
+                    let asked = self.ops.new_dynamic_label();
+                    if self.ask(ip, &lane, asked) {
+                        self.asked = Some(asked);
+                    }
                     match lane {
                         CallLane::Prop {
                             obj_v,
@@ -6923,6 +6941,16 @@ impl Em<'_> {
                     && f.cross.get(&ip).is_some_and(|site| site.cross3.len() == 1)
                     && super::opt_cold_cross_enabled();
                 if !cold_cross && super::opt_d3_enabled() && argc <= 3 {
+                    // These leave before the lanes below.
+                    let leaves = match lane {
+                        CallLane::Plain { d3_probe: true, .. } => !self.f.captured.contains_key(&ip),
+                        CallLane::Method { intr: None, d3_probe: true, .. } => true,
+                        _ => false,
+                    };
+                    let asked = self.ops.new_dynamic_label();
+                    if leaves && self.ask(ip, &lane, asked) {
+                        self.asked = Some(asked);
+                    }
                     match lane {
                         CallLane::Plain {
                             callee_v,
@@ -7877,6 +7905,12 @@ impl Em<'_> {
                                 arr_search_hit = Some(hit);
                             }
                         }
+                    }
+                }
+                if arr_search_hit.is_none() {
+                    let hit = self.ops.new_dynamic_label();
+                    if self.ask(ip, &lane, hit) {
+                        arr_search_hit = Some(hit);
                     }
                 }
                 let pure_method = matches!(
@@ -9947,6 +9981,77 @@ impl Em<'_> {
                     dynasm!(self.ops ; cmovg eax, Rd(rb));
                 }
                 dynasm!(self.ops ; mov Rd(d), eax);
+                self.done_gpr(d, st);
+            }
+            Op::NumIs(a, test) => {
+                use super::build::NumTest;
+                let done = self.ops.new_dynamic_label();
+                // The doubled bits of a double leave its sign out: infinity's
+                // are the largest that are a number's.
+                const INFINITY: i64 = (f64::INFINITY.to_bits() << 1) as i64;
+                const MOST: i64 = (9_007_199_254_740_991f64.to_bits() << 1) as i64;
+                let xa = if self.rep(a) == Rep::F64 {
+                    self.xmm(a, X1)
+                } else {
+                    let ra = self.gpr(a, RDX);
+                    let double = self.ops.new_dynamic_label();
+                    dynasm!(self.ops
+                        ; mov rax, Rq(ra)
+                        ; mov rcx, rax
+                        ; shr rcx, 48
+                        ; sub ecx, 0x7FF9
+                        ; cmp ecx, 4
+                        ; ja => double
+                    );
+                    // An integer, or one of the four tags that are no number.
+                    if test == NumTest::NaN {
+                        dynasm!(self.ops ; xor eax, eax);
+                    } else {
+                        dynasm!(self.ops ; xor eax, eax ; test ecx, ecx ; sete al);
+                    }
+                    dynasm!(self.ops ; jmp => done ; => double ; movq xmm1, rax);
+                    X1
+                };
+                match test {
+                    NumTest::NaN | NumTest::Finite => {
+                        dynasm!(self.ops
+                            ; movq rcx, Rx(xa)
+                            ; add rcx, rcx
+                            ; mov r10, QWORD INFINITY
+                            ; xor eax, eax
+                            ; cmp rcx, r10
+                        );
+                        if test == NumTest::NaN {
+                            dynasm!(self.ops ; seta al);
+                        } else {
+                            dynasm!(self.ops ; setb al);
+                        }
+                    }
+                    NumTest::Integer | NumTest::Safe => {
+                        // Infinity less itself is no number, which is not 0.
+                        dynasm!(self.ops
+                            ; movapd xmm0, Rx(xa)
+                            ; roundsd xmm0, xmm0, 11
+                            ; subsd xmm0, Rx(xa)
+                            ; movq rcx, xmm0
+                            ; xor eax, eax
+                            ; add rcx, rcx
+                            ; sete al
+                        );
+                        if test == NumTest::Safe {
+                            dynasm!(self.ops
+                                ; movq rcx, Rx(xa)
+                                ; add rcx, rcx
+                                ; mov r10, QWORD MOST
+                                ; cmp rcx, r10
+                                ; jbe => done
+                                ; xor eax, eax
+                            );
+                        }
+                    }
+                }
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; => done ; mov Rd(d), eax);
                 self.done_gpr(d, st);
             }
             Op::Clz32(a) => {
@@ -17587,6 +17692,17 @@ impl Em<'_> {
                 use super::super::PROP_VIA_IC;
                 let slow_written = self.ops.new_dynamic_label();
                 dynasm!(self.ops ; => lbl);
+                if f.asks.get(&ip) == Some(&super::build::Ask::HasOwnRead) {
+                    dynasm!(self.ops
+                        ; mov rcx, rdi
+                        ; mov rdx, [rbx + 8 * obj as i32]
+                        ; mov rax, QWORD crate::vm::jit_ask_has_own_read as *const () as i64
+                        ; call rax
+                        ; .bytes crate::codegen::CMP_DEOPT
+                        ; jne => join
+                        ; mov rax, [rbx + 8 * obj as i32]
+                    );
+                }
                 if let Some((site, direct)) = ic_miss {
                     let heap = f.heap.expect("ic_miss requires heap helpers");
                     let key_id = self.prop_key_id(name);
@@ -20299,6 +20415,77 @@ impl Em<'_> {
 
     /// Load a non-`Rep::F64` SSA argument (or `undefined` when `None`) boxed into `dst`.
     /// Clobbers ONLY `rax` and `dst` (preserves `rcx`, `rdx`, `r8`, `r9`, `r10`, `r11`).
+    /// A call that `vm/engine/native_ask.rs` may answer: the answer in rax at
+    /// `hit`, and any other call goes on here with nothing done. False, with
+    /// nothing emitted, for a call that is none of those.
+    fn ask(&mut self, ip: u32, lane: &CallLane, hit: DynamicLabel) -> bool {
+        use super::build::Ask;
+        use crate::vm::host_api::{
+            JIT_FN_CALL_NATIVE_BITS_OFFSET, JIT_PROTO_HAS_OWN_BITS_OFFSET, JIT_PROTO_TO_STRING_BITS_OFFSET,
+        };
+        use crate::vm::{jit_ask_has_own, jit_ask_has_own_call, jit_ask_tag};
+        let Some(&ask) = self.f.asks.get(&ip) else {
+            return false;
+        };
+        // A site that has called functions of the program.
+        if self.f.cross.get(&ip).is_some_and(|site| !site.cross3.is_empty()) {
+            return false;
+        }
+        // What was read as the callee, the receiver and the arguments.
+        let (callee, recv, args) = match *lane {
+            CallLane::Plain { callee_v, this_v: Some(recv), args_v, .. } => (Some(callee_v), recv, [args_v[0], args_v[1]]),
+            CallLane::Method { obj_v, args_v, .. } => (None, obj_v, [args_v[0], args_v[1]]),
+            _ => return false,
+        };
+        let boot = match ask {
+            Ask::HasOwn => JIT_PROTO_HAS_OWN_BITS_OFFSET,
+            _ => JIT_FN_CALL_NATIVE_BITS_OFFSET,
+        } as i32;
+        let (this, key, f, helper) = match (ask, callee) {
+            (Ask::HasOwn, None) => (Some(recv), args[0], None, jit_ask_has_own as *const ()),
+            (Ask::HasOwn, Some(_)) => (Some(recv), args[0], None, jit_ask_has_own_call::<false> as *const ()),
+            (Ask::HasOwnCall, c) => {
+                let helper = if c.is_some() { jit_ask_has_own_call::<false> as *const () } else { jit_ask_has_own_call::<true> as *const () };
+                (args[0], args[1], Some(JIT_PROTO_HAS_OWN_BITS_OFFSET as i32), helper)
+            }
+            (Ask::HasOwnRead, _) => return false,
+            (Ask::TagCall, c) => {
+                let helper = if c.is_some() { jit_ask_tag::<false> as *const () } else { jit_ask_tag::<true> as *const () };
+                (args[0], None, Some(JIT_PROTO_TO_STRING_BITS_OFFSET as i32), helper)
+            }
+        };
+        let Some(this) = this else {
+            return false;
+        };
+        let boxed = |v: V| matches!(self.rep(v), Rep::Tagged | Rep::I32 | Rep::Bool);
+        if self.rep(recv) != Rep::Tagged
+            || !boxed(this)
+            || key.is_some_and(|k| !boxed(k))
+            || key.is_none() && ask != Ask::TagCall
+            || callee.is_some_and(|c| self.rep(c) != Rep::Tagged)
+        {
+            return false;
+        }
+        let miss = self.ops.new_dynamic_label();
+        if let Some(c) = callee {
+            let rc = self.gpr(c, RAX);
+            dynasm!(self.ops ; cmp Rq(rc), [rdi + boot] ; jne => miss);
+        }
+        if let Some(f) = f {
+            let rf = self.gpr(recv, RAX);
+            dynasm!(self.ops ; cmp Rq(rf), [rdi + f] ; jne => miss);
+        }
+        self.save_vol();
+        self.emit_d3_load_arg_non_f64(Some(this), RDX);
+        if key.is_some() {
+            self.emit_d3_load_arg_non_f64(key, 8);
+        }
+        dynasm!(self.ops ; mov rcx, rdi ; mov rax, QWORD helper as i64 ; call rax);
+        self.restore_vol();
+        dynasm!(self.ops ; .bytes crate::codegen::CMP_DEOPT ; jne => hit ; => miss);
+        true
+    }
+
     fn emit_d3_load_arg_non_f64(&mut self, opt: Option<V>, dst: u8) {
         let Some(u) = opt else {
             dynasm!(self.ops ; mov Rq(dst), QWORD Value::UNDEFINED.bits() as i64);
@@ -24528,6 +24715,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::Random
         | Op::MathF1(..)
         | Op::Clz32(_)
+        | Op::NumIs(..)
         | Op::MinMaxF(..)
         | Op::MinMaxI(..)
         | Op::MathCall1(..)
@@ -24990,6 +25178,7 @@ fn d3_op_never_deopts(op: &Op) -> bool {
             | Op::ModF(..)
             | Op::MathF1(..)
             | Op::Clz32(_)
+            | Op::NumIs(..)
             | Op::MinMaxF(..)
             | Op::MinMaxI(..)
             | Op::MathCall1(..)
@@ -26105,6 +26294,7 @@ fn compute_ta_hoist_plan(
                     | Op::GuardCallee { .. }
                     | Op::MathF1(..)
                     | Op::Clz32(_)
+                    | Op::NumIs(..)
                     | Op::MinMaxF(..)
                     | Op::MinMaxI(..)
                     | Op::MathCall1(..)
@@ -26521,6 +26711,7 @@ pub(crate) fn emit(
         raw_bails: Vec::new(),
         pending_jtabs: Vec::new(),
         deferred_cold: Vec::new(),
+        asked: None,
         window_known: Vec::new(),
         vol_save,
         uses_r8,
@@ -27424,6 +27615,7 @@ pub(crate) fn emit(
             raw_bails: Vec::new(),
             pending_jtabs: Vec::new(),
             deferred_cold: Vec::new(),
+        asked: None,
             window_known: Vec::new(),
             vol_save: if d3_any_call { d3_vol_save } else { NO_FRAME },
             uses_r8: d3_uses_r8,

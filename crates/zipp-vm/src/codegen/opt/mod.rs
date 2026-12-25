@@ -1230,6 +1230,18 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_NUM_TESTS=1`: Tier O calls `Number.isInteger(x)`,
+    /// `isNaN(x)` and their kin.
+    fn opt_num_tests_enabled() = "ZIPP_NO_OPT_NUM_TESTS"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_NATIVE_ASK=1`: Tier O makes a whole call of
+    /// `o.hasOwnProperty(k)`, `hasOwn.call(o, k)` and `toString.call(x)`.
+    fn opt_native_ask_enabled() = "ZIPP_NO_OPT_NATIVE_ASK"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_STR_HAS=1`: Tier O calls `startsWith` and `endsWith` also
     /// for a short literal, and `trim` also where there is nothing to trim.
     fn opt_str_has_enabled() = "ZIPP_NO_OPT_STR_HAS"
@@ -1809,6 +1821,14 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
                 _ => None,
             })
             .collect();
+        if opt_native_ask_enabled() {
+            func.asks = proto
+                .code
+                .iter()
+                .enumerate()
+                .filter_map(|(ip, i)| Some((ip as u32, build::Ask::of(proto, i)?)))
+                .collect();
+        }
         func.captured_callbacks = proto
             .code
             .iter()

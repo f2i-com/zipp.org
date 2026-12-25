@@ -566,6 +566,12 @@ impl<'p> Vm<'p> {
             #[cfg(jit_native)]
             native_sites: Vec::new(),
             #[cfg(jit_native)]
+            own_asks: Vec::new(),
+            #[cfg(jit_native)]
+            tag_asks: Vec::new(),
+            #[cfg(jit_native)]
+            plain_tag: Value::UNDEFINED,
+            #[cfg(jit_native)]
             date_day: (0, [1970, 0, 1]),
             pending_eval_frame: false,
             pending_fn_ctor_eval: false,
@@ -1154,6 +1160,8 @@ impl<'p> Vm<'p> {
             array_is_array_bits: 0,
             #[cfg(jit_native)]
             proto_has_own_bits: 0,
+            #[cfg(jit_native)]
+            proto_to_string_bits: 0,
             #[cfg(any(feature = "node", jit_native))]
             obj_proto_setup_ver: u32::MAX,
             #[cfg(jit_native)]

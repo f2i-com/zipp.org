@@ -5808,22 +5808,8 @@ impl<'p> Vm<'p> {
         hops: &mut [(u32, u32)],
         read: bool,
     ) -> Option<usize> {
-        if self.proto_of.has(idx) || (read && key == "constructor") {
+        if self.proto_of.has(idx) || (read && key == "constructor") || !self.class_chain_ends(class) {
             return None;
-        }
-        let mut cur = class;
-        loop {
-            let HeapObj::Class(c) = self.heap.get(cur) else {
-                return None;
-            };
-            if c.extends_null || (cur == class && c.reproto_instances) {
-                return None;
-            }
-            match c.parent {
-                None => break,
-                Some(p) if matches!(self.heap.get(p), HeapObj::Class(_)) => cur = p,
-                Some(_) => return None,
-            }
         }
         let mut next = match self.class_member_lookup(idx, class, key) {
             ClassLookup::Miss => self.class_instance_live_proto(idx, class),
@@ -5859,6 +5845,25 @@ impl<'p> Vm<'p> {
             };
         }
         Some(n)
+    }
+
+    /// Whether `class` and its parents are classes down to a base class, and
+    /// none gives its instances another [[Prototype]] or `extends null`.
+    pub(crate) fn class_chain_ends(&self, class: u32) -> bool {
+        let mut cur = class;
+        loop {
+            let HeapObj::Class(c) = self.heap.get(cur) else {
+                return false;
+            };
+            if c.extends_null || (cur == class && c.reproto_instances) {
+                return false;
+            }
+            match c.parent {
+                None => return true,
+                Some(p) if matches!(self.heap.get(p), HeapObj::Class(_)) => cur = p,
+                Some(_) => return false,
+            }
+        }
     }
 
     /// A `ClassMiss` entry's guards past the receiver's shape (or its own

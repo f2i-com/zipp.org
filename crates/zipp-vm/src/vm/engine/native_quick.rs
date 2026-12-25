@@ -214,7 +214,8 @@ impl<'p> Vm<'p> {
     pub(crate) fn native_direct(&mut self, id: u16, this: Value, a0: Value, a1: Value, n: u16) -> Option<Value> {
         match id {
             native::PROTO_TO_STRING => {
-                let text = self.object_tag_text(this)?;
+                let mut own = [0u8; 48];
+                let text = self.object_tag_text(this, &mut own)?;
                 Some(match self.cached_key_str_front(text) {
                     Some(v) => v,
                     None => self.alloc_key_str(text.to_string()),
@@ -266,10 +267,11 @@ impl<'p> Vm<'p> {
     }
 
     /// `Object.prototype.toString.call(x)`, for an `x` whose
-    /// `Symbol.toStringTag` nothing can answer: a primitive other than a
-    /// Symbol or a BigInt, and an ordinary array, function or object with no
-    /// such property on it or on its prototypes.
-    fn object_tag_text(&self, x: Value) -> Option<&'static str> {
+    /// `Symbol.toStringTag` nothing answers or a short string on a prototype
+    /// does: a primitive other than a Symbol or a BigInt, and an ordinary
+    /// array, function, collection or object with no such property of its own.
+    /// A text that is no constant is written to `own`.
+    fn object_tag_text<'t>(&self, x: Value, own: &'t mut [u8; 48]) -> Option<&'t str> {
         use crate::vm::props::ChainHit;
         if x.is_undefined() || x.is_null() {
             return Some(if x.is_null() { "[object Null]" } else { "[object Undefined]" });
@@ -284,6 +286,13 @@ impl<'p> Vm<'p> {
                 HeapObj::Str(_) | HeapObj::Cons { .. } => ("[object String]", self.str_proto),
                 HeapObj::Array(_) if !self.arguments_objs.contains_key(&idx) => ("[object Array]", self.arr_proto),
                 HeapObj::Date(_) => ("[object Date]", self.date_proto),
+                HeapObj::Map { .. } => ("[object Object]", self.map_proto),
+                HeapObj::Set(_) => ("[object Object]", self.set_proto),
+                HeapObj::Promise { .. } => ("[object Object]", self.promise_proto),
+                HeapObj::TypedArray { kind, .. } => {
+                    let name = self.ta_tag(idx, *kind)?;
+                    return Self::tag_text(name, own);
+                }
                 HeapObj::RegExp(_) => ("[object RegExp]", self.regexp_proto),
                 HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. } => {
                     let f = self.func(*fid as usize);
@@ -302,12 +311,15 @@ impl<'p> Vm<'p> {
                         || idx == self.str_proto
                         || idx == self.bool_proto
                         || idx == self.arr_proto
-                        || self.error_stacks.contains_key(&idx)
                         || crate::vm::ic::own_pos_in(&self.own_slot_cache, m, "@@toStringTag").is_some()
                     {
                         return None;
                     }
+                    let error = self.error_stacks.contains_key(&idx);
                     if let Some(class) = m.class {
+                        if error {
+                            return None;
+                        }
                         // An instance: no class of its chain and no object
                         // past them has the property either.
                         let mut hops = [(0, 0); 8];
@@ -315,7 +327,7 @@ impl<'p> Vm<'p> {
                             .class_chain_proof(idx, class, "@@toStringTag", &mut hops, true)
                             .map(|_| "[object Object]");
                     }
-                    ("[object Object]", self.obj_proto)
+                    (if error { "[object Error]" } else { "[object Object]" }, self.obj_proto)
                 }
                 _ => return None,
             };
@@ -326,12 +338,51 @@ impl<'p> Vm<'p> {
             match self.proto_of.get_copied(idx) {
                 None => (text, usual),
                 Some(p) if p.is_heap() => (text, p.heap_index()),
-                Some(_) => return None,
+                Some(_) => return Some(text),
             }
         } else {
             return None;
         };
-        matches!(self.chain_cached(proto, "@@toStringTag")?, ChainHit::Absent).then_some(text)
+        let tag = match self.chain_cached(proto, "@@toStringTag")? {
+            ChainHit::Absent => return Some(text),
+            ChainHit::Data(tag) if tag.is_heap() => tag,
+            _ => return None,
+        };
+        let HeapObj::Str(tag) = self.heap.get(tag.heap_index()) else {
+            return None;
+        };
+        if !tag.is_ascii() {
+            return None;
+        }
+        Self::tag_text(std::str::from_utf8(tag.as_bytes()).ok()?, own)
+    }
+
+    /// The name that the typed array `idx` answers `Symbol.toStringTag` with,
+    /// when that finds the getter it was made with.
+    fn ta_tag(&self, idx: u32, kind: u8) -> Option<&'static str> {
+        use crate::vm::props::ChainHit;
+        if !self.arr_props.is_empty() && self.arr_props.contains_key(&idx) {
+            return None;
+        }
+        let proto = match self.proto_of.get_copied(idx) {
+            Some(p) => p.is_heap().then(|| p.heap_index())?,
+            None => *self.ta_protos.get(kind as usize)?,
+        };
+        match self.chain_cached(proto, "@@toStringTag")? {
+            ChainHit::Getter(g) if self.native_id(g) == Some(native::TA_GET_TOSTRINGTAG) => {
+                Some(native::TA_KINDS[kind as usize].0)
+            }
+            _ => None,
+        }
+    }
+
+    fn tag_text<'t>(tag: &str, own: &'t mut [u8; 48]) -> Option<&'t str> {
+        let mut n = 0;
+        for part in ["[object ", tag, "]"] {
+            own.get_mut(n..n + part.len())?.copy_from_slice(part.as_bytes());
+            n += part.len();
+        }
+        std::str::from_utf8(&own[..n]).ok()
     }
 
     /// Builtin `id` for `this` and `args`, where it is one of a few whose

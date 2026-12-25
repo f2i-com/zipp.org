@@ -1831,6 +1831,7 @@ fn dce_pure(f: &mut Func) {
                         | Op::TypeOfIs { .. }
                         | Op::MathF1(..)
                         | Op::Clz32(_)
+                        | Op::NumIs(..)
                         | Op::MinMaxF(..)
                         | Op::MinMaxI(..)
                         | Op::LoadSlot { .. }
@@ -2143,6 +2144,7 @@ fn is_pure_licm_op(op: &Op, loop_stores_slot: bool) -> bool {
         | Op::I32Truthy(_)
         | Op::TypeOfIs { .. }
         | Op::Clz32(_)
+        | Op::NumIs(..)
         | Op::MinMaxF(..)
         | Op::MinMaxI(..)
         | Op::MathF1(..) => true,

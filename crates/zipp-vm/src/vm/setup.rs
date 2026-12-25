@@ -2098,6 +2098,9 @@ impl<'p> Vm<'p> {
                     if let Some(v) = m.get("hasOwnProperty") {
                         self.proto_has_own_bits = v.bits();
                     }
+                    if let Some(v) = m.get("toString") {
+                        self.proto_to_string_bits = v.bits();
+                    }
                 }
             }
             if self.symbol_ctor != 0 {

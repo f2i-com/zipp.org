@@ -1,0 +1,20 @@
+1 431830204
+2 1210351648
+4 1392032092
+5 1331443608
+11 -118647998
+true,false,true,"own a","got",true,false,true
+true,false,true,"own a","got",true,false,true
+false,false,false,"TypeError","TypeError",false,false,false,false,true,"Btrue",true,false,"TypeError",true,false,false,true,false,false,false,false,false
+false,false,false,"TypeError","TypeError",false,false,false,false,true,"Btrue",true,false,"TypeError",true,false,false,true,false,false,false,false,false
+false,true,false,false
+true,false,true,false,true,false
+[object Object][object Object],[object Object][object Object],77
+before true,false,true false
+patched "Pa","Pa","Pa" "Pa"
+hot "Pa","Pa","Pa" "Pa"
+back true,false,true false
+own "mine",false,true "mine"
+gone true,false,true false
+proto true,"near",true false
+null true,"near","TypeError" false

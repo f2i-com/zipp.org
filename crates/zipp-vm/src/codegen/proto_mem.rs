@@ -14733,8 +14733,8 @@ pub(crate) fn emit_fn_get_call_stub(
         JIT_FN_PROPS_HAS_APPLY_OFFSET, JIT_FN_PROPS_HAS_CALL_OFFSET,
         JIT_FN_PROTO_APPLY_SLOT_OFFSET, JIT_FN_PROTO_CALL_SLOT_OFFSET, JIT_FN_PROTO_IDX_OFFSET,
         JIT_FN_PROTO_SHAPE_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF,
-        JIT_OBJ_REALM_NONEMPTY_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
-        JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
+        JIT_PROTO_HAS_OWN_BITS_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
+        JIT_PROTO_TO_STRING_BITS_OFFSET,
     };
     let (has_off, slot_off, bits_off) = if is_apply {
         (
@@ -14751,6 +14751,7 @@ pub(crate) fn emit_fn_get_call_stub(
     };
     let proto_ok = ops.new_dynamic_label();
     let decline = ops.new_dynamic_label();
+    let func = ops.new_dynamic_label();
     dynasm!(ops
         ; => stub
         ; cmp BYTE [rdi + has_off as i32], 0
@@ -14765,7 +14766,13 @@ pub(crate) fn emit_fn_get_call_stub(
         ; mov r9, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; lea r11, [r9 + r10 * 8]
         ; cmp DWORD [r11 + r10 * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_FUNC_MAX as i32
-        ; jae => decline
+        ; jb => func
+        // No fid says a builtin: the two that `call` is mostly read of.
+        ; cmp rax, [rdi + JIT_PROTO_HAS_OWN_BITS_OFFSET as i32]
+        ; je => func
+        ; cmp rax, [rdi + JIT_PROTO_TO_STRING_BITS_OFFSET as i32]
+        ; jne => decline
+        ; => func
         ; cmp r10, [rdi + JIT_PROTO_LEN_OFFSET as i32]
         ; jae => proto_ok
         ; mov r11, [rdi + JIT_PROTO_RAW_OFFSET as i32]

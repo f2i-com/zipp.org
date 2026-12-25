@@ -4821,6 +4821,7 @@ impl<'p> Vm<'p> {
                 0 => 0,
                 idx => Value::heap(idx).bits(),
             },
+            num_test_bits: self.num_test_bits(),
             number_fn_bits: match self.global_fn_intrinsics[crate::bytecode::GlobalFn::Number.index()] {
                 0 => 0,
                 idx => Value::heap(idx).bits(),

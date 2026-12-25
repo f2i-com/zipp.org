@@ -11,7 +11,10 @@ use crate::vm::native;
 
 const SITES: usize = 512;
 const LEVELS: usize = 3;
+const LAYOUTS: usize = 4;
 const MS_PER_DAY: i64 = 86_400_000;
+/// No object's.
+const NO_LAYOUT: u32 = u32::MAX;
 
 /// The steps answered where the call is made: none runs code of the program,
 /// makes an object or throws.
@@ -72,8 +75,10 @@ pub(crate) struct NativeSite {
     slot: u32,
     bits: u64,
     callee_ver: u32,
-    /// The layout of an ordinary object with no such property of its own.
-    shape: u32,
+    /// The layouts of ordinary objects with no such property of their own,
+    /// and where the next goes.
+    shapes: [u32; LAYOUTS],
+    next: u8,
 }
 
 impl NativeSite {
@@ -88,7 +93,8 @@ impl NativeSite {
         slot: 0,
         bits: 0,
         callee_ver: 0,
-        shape: 0,
+        shapes: [NO_LAYOUT; LAYOUTS],
+        next: 0,
     };
 
     #[inline]
@@ -112,11 +118,17 @@ impl<'p> Vm<'p> {
         arg_base: u16,
         argc: u16,
     ) -> Option<u64> {
-        let site = self.native_sites.get(NativeSite::index(fip))?;
-        if site.fip != fip || site.name != name || !self.native_site_holds(site, recv) {
+        let at = NativeSite::index(fip);
+        let site = self.native_sites.get(at)?;
+        if site.fip != fip || site.name != name {
             return None;
         }
         let (id, quick) = (site.id, site.quick);
+        if let Some(shape) = self.native_site_holds(site, recv)? {
+            let site = &mut self.native_sites[at];
+            site.shapes[site.next as usize % LAYOUTS] = shape;
+            site.next = site.next.wrapping_add(1);
+        }
         let answer = match quick {
             Quick::No => None,
             Quick::Random => Some(self.math_random()),
@@ -155,30 +167,45 @@ impl<'p> Vm<'p> {
         Some(self.jit_call_held_native(id, recv, base, arg_base, argc))
     }
 
-    /// Whether `recv` still finds the builtin that `site` holds.
+    /// Whether `recv` still finds the builtin that `site` holds (`Some`), and
+    /// a layout to remember of it: one not met here, of an object that has no
+    /// such property of its own.
     #[inline]
-    fn native_site_holds(&self, site: &NativeSite, recv: Value) -> bool {
-        let levels = &site.levels[..site.n as usize];
+    fn native_site_holds(&self, site: &NativeSite, recv: Value) -> Option<Option<u32>> {
+        let mut unmet = None;
         let first = if site.own {
-            if !recv.is_heap() {
-                return false;
-            }
-            recv.heap_index()
+            recv.is_heap().then(|| recv.heap_index())?
         } else {
-            match self.native_site_proto(recv) {
-                Some((first, shape)) if shape == site.shape => first,
-                _ => return false,
+            let (first, shape) = self.native_site_proto(recv)?;
+            if !site.shapes.contains(&shape) {
+                let recv = recv.is_heap().then(|| recv.heap_index())?;
+                let HeapObj::Object(m) = self.heap.get(recv) else {
+                    return None;
+                };
+                if self.native_name_own(site, m) {
+                    return None;
+                }
+                unmet = Some(shape);
             }
+            first
         };
-        let (Some(top), Some(holder)) = (levels.first(), levels.last()) else {
-            return false;
-        };
-        top.0 == first
+        let levels = &site.levels[..site.n as usize];
+        let (top, holder) = (levels.first()?, levels.last()?);
+        (top.0 == first
             && levels.iter().all(|&(at, ver)| self.heap.version_of(at) == ver)
             && matches!(self.heap.get(holder.0), HeapObj::Object(m)
                 if m.val_get(site.slot as usize).is_some_and(|v| v.bits() == site.bits))
             && self.heap.version_of(Value::from_bits(site.bits).heap_index()) == site.callee_ver
-            && self.native_quick_ok()
+            && self.native_quick_ok())
+        .then_some(unmet)
+    }
+
+    /// Whether `m` has the property that `site` names.
+    #[inline(never)]
+    fn native_name_own(&self, site: &NativeSite, m: &crate::heap::ObjMap) -> bool {
+        let f = self.func((site.fip >> 32) as usize);
+        let key = f.string_constants.get(site.name as usize);
+        key.is_none_or(|key| crate::vm::ic::own_pos_in(&self.own_slot_cache, m, key).is_some())
     }
 
     /// The [[Prototype]] of a receiver that has nothing of its own but what
@@ -234,7 +261,8 @@ impl<'p> Vm<'p> {
                 None => return false,
             }
         };
-        let mut site = NativeSite { fip, name, own, shape, ..NativeSite::EMPTY };
+        let mut site = NativeSite { fip, name, own, next: 1, ..NativeSite::EMPTY };
+        site.shapes[0] = shape;
         loop {
             let HeapObj::Object(m) = self.heap.get(at) else {
                 return false;

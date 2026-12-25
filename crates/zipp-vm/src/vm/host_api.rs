@@ -734,6 +734,9 @@ pub(crate) const JIT_ARRAY_CTOR_BITS_OFFSET: usize =
 pub(crate) const JIT_PROTO_HAS_OWN_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, proto_has_own_bits);
 #[cfg(jit_native)]
+pub(crate) const JIT_PROTO_TO_STRING_BITS_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, proto_to_string_bits);
+#[cfg(jit_native)]
 pub(crate) const JIT_ARRAY_IS_ARRAY_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, array_is_array_bits);
 #[cfg(jit_native)]

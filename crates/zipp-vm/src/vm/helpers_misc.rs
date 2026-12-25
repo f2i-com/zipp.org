@@ -22634,6 +22634,35 @@ impl<'p> Vm<'p> {
     /// restored or returned by a getter is safe: the getter has already run, and
     /// the exact native behavior with the exact intrinsic receiver is what the
     /// specialised arm implements.
+    /// What `HeapHelperAddrs::num_test_bits` says.
+    #[cfg(jit_native)]
+    pub(crate) fn num_test_bits(&self) -> [u64; crate::codegen::NUM_TESTS] {
+        use crate::bytecode::GlobalFn as G;
+        const NONE: [u64; crate::codegen::NUM_TESTS] = [0; crate::codegen::NUM_TESTS];
+        let ctor = self.global_fn_intrinsics[G::Number.index()];
+        let HeapObj::Object(number) = self.heap.get(ctor) else { return NONE };
+        let mut bits = NONE;
+        let own = [native::NUM_IS_NAN, native::NUM_IS_FINITE, native::NUM_IS_INTEGER, native::NUM_IS_SAFE_INTEGER];
+        for ((to, id), name) in bits.iter_mut().zip(own).zip(["isNaN", "isFinite", "isInteger", "isSafeInteger"]) {
+            let Some(at) = number.pos(name).filter(|&at| !number.is_accessor_at(at)) else { return NONE };
+            let f = number.val_at(at);
+            if !f.is_heap()
+                || f.heap_index() >= self.gc_floor
+                || !matches!(self.heap.get(f.heap_index()), HeapObj::Native(n) if *n == id)
+            {
+                return NONE;
+            }
+            *to = f.bits();
+        }
+        for (to, op) in bits[own.len()..].iter_mut().zip([G::IsNaN, G::IsFinite]) {
+            match self.global_fn_intrinsics[op.index()] {
+                0 => return NONE,
+                idx => *to = Value::heap(idx).bits(),
+            }
+        }
+        bits
+    }
+
     pub(crate) fn static_fn_is_intrinsic(
         &self,
         op: crate::bytecode::StaticFn,

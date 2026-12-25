@@ -1957,6 +1957,7 @@ pub(crate) struct HeapHelpers {
     pub(crate) coll_size: [(u64, u64); 2],
     /// See `HeapHelperAddrs::boolean_fn_bits`.
     pub(crate) boolean_fn_bits: u64,
+    pub(crate) num_test_bits: [u64; super::NUM_TESTS],
     /// See `HeapHelperAddrs::number_fn_bits`.
     pub(crate) number_fn_bits: u64,
     pub(crate) bigint_fn_bits: u64,

@@ -94,6 +94,8 @@ mod jit_plans;
 mod lazy_install;
 mod method_inline;
 #[cfg(jit_native)]
+pub(crate) mod native_ask;
+#[cfg(jit_native)]
 mod native_quick;
 #[cfg(jit_native)]
 pub(crate) mod native_site;

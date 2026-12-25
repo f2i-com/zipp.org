@@ -311,6 +311,39 @@ pub(crate) struct Inputs<'a> {
     pub(crate) const_syms: &'a rustc_hash::FxHashSet<u64>,
 }
 
+/// A question of `vm/engine/native_ask.rs`, by the name that is called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ask {
+    /// `o.hasOwnProperty(k)`.
+    HasOwn,
+    /// `f.call(o, k)`, where `f` may be `hasOwnProperty`.
+    HasOwnCall,
+    /// `f.call(x)`, where `f` may be `Object.prototype.toString`.
+    TagCall,
+    /// The read of `o.hasOwnProperty`, apart from its call.
+    HasOwnRead,
+}
+
+impl Ask {
+    pub(crate) fn of(p: &FuncProto, i: &Instr) -> Option<Self> {
+        let (name, argc) = match *i {
+            Instr::CallMethod { name, argc, .. } => (name as u32, argc),
+            Instr::CallWithThis { name, argc, .. } if name != crate::bytecode::NO_NAME => (name, argc),
+            Instr::GetProp { name, .. } => {
+                let read = p.string_constants.get(name as usize)? == "hasOwnProperty";
+                return read.then_some(Ask::HasOwnRead);
+            }
+            _ => return None,
+        };
+        match (p.string_constants.get(name as usize)?.as_str(), argc) {
+            ("hasOwnProperty", 1) => Some(Ask::HasOwn),
+            ("call", 2) => Some(Ask::HasOwnCall),
+            ("call", 1) => Some(Ask::TagCall),
+            _ => None,
+        }
+    }
+}
+
 /// The registers of a call Tier C's emitted cross-call lanes make ahead of
 /// the call-out's helper (`Func::cross` holds their plans).
 #[derive(Clone, Copy, Debug)]
@@ -1241,6 +1274,8 @@ pub(crate) enum Op {
     TypeOf(V),
     /// Fused `typeof a === <code_str>` (`neg` flips result); pure.
     TypeOfIs { a: V, code: u8, neg: bool },
+    /// Whether `a`, a double or any value, is a Number of this kind; pure.
+    NumIs(V, NumTest),
     /// Fused `typeof a === typeof b` (`neg` flips result); pure.
     TypeOfSame { a: V, b: V, neg: bool },
     /// `LoadGlobalOrUndefined`: global slot, or `undefined` if UNINITIALIZED.
@@ -1870,6 +1905,7 @@ impl Op {
             | Op::GuardBits { v: a, .. }
             | Op::MathF1(_, a)
             | Op::Clz32(a)
+            | Op::NumIs(a, _)
             | Op::MathCall1(_, a)
             | Op::BitNotI(a)
             | Op::TypeOf(a)
@@ -2243,6 +2279,7 @@ impl Op {
             | Op::GuardBits { v: a, .. }
             | Op::MathF1(_, a)
             | Op::Clz32(a)
+            | Op::NumIs(a, _)
             | Op::MathCall1(_, a)
             | Op::BitNotI(a)
             | Op::TypeOf(a)
@@ -2795,6 +2832,8 @@ pub(crate) struct Func {
     /// calls directly (`captured_builtin_lane`): Map / Set lookups and
     /// writes, `push`, `charCodeAt` and the string methods.
     pub(crate) captured: FxHashMap<u32, super::super::inline::CapturedLane>,
+    /// The method calls that `vm/engine/native_ask.rs` may answer.
+    pub(crate) asks: FxHashMap<u32, Ask>,
     /// The other `CallWithThis` sites whose callee may be a callback method
     /// of `Array.prototype`: its `arr_callback_name` id and its intrinsic.
     pub(crate) captured_callbacks: FxHashMap<u32, (u8, u64)>,
@@ -3354,6 +3393,12 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
                 )) =>
         {
             (args(callee, arg_base, argc), None)
+        }
+        Instr::StaticFn { dst, .. } | Instr::GlobalFn { dst, .. }
+            if a.has_bool_fn && super::opt_num_tests_enabled() && num_test_call(i).is_some() =>
+        {
+            let c = num_test_call(i)?;
+            (vec![c.callee, c.arg], Some(dst))
         }
         Instr::StaticFn {
             dst,
@@ -5422,6 +5467,7 @@ fn inline_result_rep(
             Some(Rep::Tagged)
         }
         Instr::GlobalFn { op: crate::bytecode::GlobalFn::Boolean, argc, .. } if argc <= 1 => Some(Rep::Bool),
+        _ if super::opt_num_tests_enabled() && num_test_call(i).is_some() => Some(Rep::Bool),
         _ => None,
     };
     result_rep(i, reps, callee.proto, call, over)
@@ -6177,6 +6223,53 @@ fn dv_sites(p: &FuncProto, inputs: &Inputs, inlined: &FxHashMap<usize, InlinePla
     m
 }
 
+/// A question about a Number that `Op::NumIs` answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NumTest {
+    NaN,
+    Finite,
+    Integer,
+    Safe,
+}
+
+/// `Number.isNaN(x)` and its kin, and the global `isNaN(x)`, `isFinite(x)`.
+struct NumTestCall {
+    test: NumTest,
+    /// The place of the function in `HeapHelperAddrs::num_test_bits`.
+    at: usize,
+    /// Of what `x` converts to (the global two), not of `x` itself.
+    converts: bool,
+    callee: u16,
+    arg: u16,
+}
+
+fn num_test_call(i: &Instr) -> Option<NumTestCall> {
+    use crate::bytecode::{GlobalFn as G, StaticFn as S};
+    let (test, at, converts, callee, arg) = match *i {
+        Instr::StaticFn { op, callee, arg_base, argc: 1, .. } => {
+            let (test, at) = match op {
+                S::NumberIsNaN => (NumTest::NaN, 0),
+                S::NumberIsFinite => (NumTest::Finite, 1),
+                S::NumberIsInteger => (NumTest::Integer, 2),
+                S::NumberIsSafeInteger => (NumTest::Safe, 3),
+                _ => return None,
+            };
+            (test, at, false, callee, arg_base)
+        }
+        Instr::GlobalFn { op: G::IsNaN, callee, arg_base, argc: 1, .. } => (NumTest::NaN, 4, true, callee, arg_base),
+        Instr::GlobalFn { op: G::IsFinite, callee, arg_base, argc: 1, .. } => (NumTest::Finite, 5, true, callee, arg_base),
+        _ => return None,
+    };
+    Some(NumTestCall { test, at, converts, callee, arg })
+}
+
+/// Whether Tier O does `Boolean(x)` and the calls of [`num_test_call`]: the
+/// functions are as they were made.
+fn plain_tests_ready(heap: &super::super::HeapHelpers) -> bool {
+    heap.boolean_fn_bits != 0
+        && (heap.num_test_bits[0] != 0 && math_f1_inline(MathFn::Trunc) || !super::opt_num_tests_enabled())
+}
+
 /// What `Op::StrCase` makes of a String: often the String itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StrFold {
@@ -6697,7 +6790,7 @@ fn build_with(
     let math = inputs.math.as_ref();
     let top_reads = math_reads_known(code, math);
     let cell_regs = collect_cell_regs(p);
-    let has_bool_fn = inputs.heap.boolean_fn_bits != 0;
+    let has_bool_fn = plain_tests_ready(&inputs.heap);
     let has_str_from_char = super::opt_str_from_char_enabled()
         && inputs.heap.str_from_code_point_bits != 0
         && inputs.heap.str_from_char_code_bits != 0;
@@ -7959,14 +8052,14 @@ fn build_with(
                 {
                     Some(Rep::I32)
                 } else if has_bool_fn
-                    && matches!(
+                    && (matches!(
                         code[ip],
                         Instr::GlobalFn {
                             op: crate::bytecode::GlobalFn::Boolean,
                             argc,
                             ..
                         } if argc <= 1
-                    )
+                    ) || super::opt_num_tests_enabled() && num_test_call(&code[ip]).is_some())
                 {
                     Some(Rep::Bool)
                 } else if !generic(ip)
@@ -8657,6 +8750,7 @@ fn build_with(
         heap: None,
         reg_count: p.reg_count.max(1),
         captured: FxHashMap::default(),
+        asks: FxHashMap::default(),
         captured_callbacks: FxHashMap::default(),
         ic_sites: FxHashMap::default(),
         class_read: FxHashMap::default(),
@@ -11992,6 +12086,34 @@ fn translate(
                 }
             };
         }
+        Instr::StaticFn { dst, .. } | Instr::GlobalFn { dst, .. }
+            if super::opt_num_tests_enabled() && plain_tests_ready(&f.heap) && num_test_call(&f.p.code[ip]).is_some() =>
+        {
+            let c = num_test_call(&f.p.code[ip])?;
+            let s = fs.id(b, defs);
+            let v = b.tagged(defs[c.callee as usize]);
+            let bits = f.heap.num_test_bits[c.at];
+            b.push_out(Op::GuardBits { v, bits, ip: ip as u32, inlined: !f.is_top }, Rep::Void, Some(s));
+            let x = defs[c.arg as usize];
+            defs[dst as usize] = match b.rep(x) {
+                Rep::I32 => b.konst(Op::ConstBool(c.test != NumTest::NaN), Rep::Bool),
+                Rep::F64 => b.emit(Op::NumIs(x, c.test), Rep::Bool),
+                _ if !c.converts => {
+                    let x = b.tagged(x);
+                    b.emit(Op::NumIs(x, c.test), Rep::Bool)
+                }
+                // A callee in line runs no code of the program.
+                _ if !f.is_top => {
+                    let x = b.f64(x, fs, defs);
+                    b.emit(Op::NumIs(x, c.test), Rep::Bool)
+                }
+                _ => {
+                    let src = b.tagged(x);
+                    let x = b.push_out(Op::ToNum { src, ip: ip as u32, number: false }, Rep::Tagged, Some(s));
+                    b.emit(Op::NumIs(x, c.test), Rep::Bool)
+                }
+            };
+        }
         Instr::StaticFn {
             dst,
             op: op @ (crate::bytecode::StaticFn::StringFromCodePoint
@@ -12042,7 +12164,7 @@ fn translate(
             callee,
             arg_base,
             argc,
-        } if argc <= 1 && f.heap.boolean_fn_bits != 0 => {
+        } if argc <= 1 && plain_tests_ready(&f.heap) => {
             let s = fs.id(b, defs);
             let cv = b.tagged(defs[callee as usize]);
             b.push_out(

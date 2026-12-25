@@ -4583,6 +4583,13 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                             return self.jit_frame_call(fid, closure, recv, base, arg_base, argc, ip, callee);
                         }
                     }
+                    if argc == 1 && array_direct && key == "hasOwnProperty" {
+                        let arg = self.get(base, arg_base);
+                        let answer = self.ask_has_own(recv, arg);
+                        if answer != SELF_CALL_DEOPT {
+                            return answer;
+                        }
+                    }
                     if array_direct
                         && recv.is_heap()
                         && matches!(self.heap.get(recv.heap_index()), HeapObj::Object(m) if m.class.is_none())

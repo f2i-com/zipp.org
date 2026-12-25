@@ -1173,6 +1173,10 @@ const TAG_HI: u32 = 0x7FFD;
 const TAG_HEAP_HI: u32 = 0x7FFD;
 /// Full Heap Value tag, for direct construction of immutable prefix strings.
 const HEAP_TAG: u64 = 0x7FFD_0000_0000_0000;
+/// `Number.isNaN`, `isFinite`, `isInteger`, `isSafeInteger`, then the global
+/// `isNaN` and `isFinite`: `HeapHelperAddrs::num_test_bits` in this order.
+pub const NUM_TESTS: usize = 6;
+
 /// Low 48 bits of a Value = a heap index (when the tag is Heap).
 const PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// First non-interned heap index: the prefix holds single-ASCII chars, empty,
@@ -2767,6 +2771,9 @@ pub struct HeapHelperAddrs {
     /// `Boolean(x)` whose captured callee is still that one is ToBoolean of
     /// `x`, which the emitted code does itself (`GlobalFn::Boolean`).
     pub boolean_fn_bits: u64,
+    /// The boot functions of `NUM_TESTS`, all 0 unless every one is as it was
+    /// made.
+    pub num_test_bits: [u64; NUM_TESTS],
     /// Value bits of the boot `Number` global function (0 = unavailable).
     pub number_fn_bits: u64,
     /// The boot `BigInt`.
@@ -3020,6 +3027,7 @@ impl HeapHelperAddrs {
             kind_proto_slot_ptrs: self.kind_proto_slot_ptrs,
             coll_size: self.coll_size,
             boolean_fn_bits: self.boolean_fn_bits,
+            num_test_bits: self.num_test_bits,
             number_fn_bits: self.number_fn_bits,
             bigint_fn_bits: self.bigint_fn_bits,
             str_from_code_point_bits: self.str_from_code_point_bits,
