@@ -3682,6 +3682,7 @@ pub(crate) extern "efiapi" fn jit_regexp_lit_test_ic(
 pub(crate) extern "efiapi" fn jit_iter_to_array_plain(
     vm: *mut core::ffi::c_void,
     src_bits: u64,
+    count: u32,
 ) -> u64 {
     let src = Value::from_bits(src_bits);
     if !src.is_heap() {
@@ -3695,6 +3696,7 @@ pub(crate) extern "efiapi" fn jit_iter_to_array_plain(
     if matches!(vm.heap.get(idx), HeapObj::Array(_))
         && (vm.arguments_objs.is_empty() || !vm.arguments_objs.contains_key(&idx))
         && vm.builtin_iter_fast(src, true)
+        && !vm.pattern_reads_prototype(idx, count)
     {
         return src_bits;
     }
@@ -3724,7 +3726,7 @@ pub(crate) extern "efiapi" fn jit_spread_list_plain(vm: *mut core::ffi::c_void, 
 }
 
 /// The address of the plain-Array helper an `IterToArray` of `count` tries
-/// before `jit_iter_to_array_ic`.
+/// before `jit_iter_to_array_ic`, `count` its third argument.
 #[cfg(jit_native)]
 pub(crate) fn iter_to_array_plain_helper(count: u32) -> i64 {
     if count == crate::bytecode::ITER_LIST {
@@ -9515,7 +9517,7 @@ fn exec_spans_core(
     let req_str_mask = ((req_masks >> 32) & 0xFFFF) as u16;
     let allow_named = ((req_masks >> 48) & 1) != 0;
     let require_arr_iter = ((req_masks >> 49) & 1) != 0;
-    if require_arr_iter && !vm.builtin_array_iter_pristine() {
+    if require_arr_iter && (vm.array_proto_has_index || !vm.builtin_array_iter_pristine()) {
         return SELF_CALL_DEOPT;
     }
     let (fbits, li_v, ngroups, has_named) = match vm.heap.get(re_idx) {
@@ -10020,7 +10022,7 @@ fn str_slice_match_ascii_impl(
     let req_str_mask = ((req_masks >> 32) & 0xFFFF) as u16;
     let allow_named = ((req_masks >> 48) & 1) != 0;
     let require_arr_iter = ((req_masks >> 49) & 1) != 0;
-    if populate_spans && require_arr_iter && !vm.builtin_array_iter_pristine() {
+    if populate_spans && require_arr_iter && (vm.array_proto_has_index || !vm.builtin_array_iter_pristine()) {
         return SELF_CALL_DEOPT;
     }
     let (fbits, li_v, ngroups, has_named) = match vm.heap.get(re_idx) {

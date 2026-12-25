@@ -1701,7 +1701,7 @@ impl<'a> FnCompiler<'a> {
                     // Pull only as many as the fixed elements need (unbounded with
                     // a `...rest`), so destructuring an infinite iterator is fine.
                     let count = if rest.is_some() {
-                        u32::MAX
+                        u32::MAX - fixed.len() as u32
                     } else {
                         fixed.len() as u32
                     };

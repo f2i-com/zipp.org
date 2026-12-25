@@ -10234,6 +10234,7 @@ pub(crate) fn compile_proto_mem(
                 dynasm!(ops
                     ; mov rcx, rdi
                     ; mov rdx, [rbx + dreg(src)]
+                    ; mov r8d, count as i32
                     ; mov rax, QWORD plain
                     ; call rax
                     ; .bytes crate::codegen::CMP_DEOPT

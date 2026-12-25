@@ -2204,8 +2204,8 @@ pub enum Instr {
         src: Reg,
     },
     /// Normalize `src` for array destructuring (`let [a,b] = src`): a generator or
-    /// custom iterable is drained (LAZILY, ≤ `count` elements — `u32::MAX` when the
-    /// pattern has a `...rest`) into a fresh array; arrays/strings/Map/Set (and
+    /// custom iterable is drained (LAZILY, ≤ `count` elements — `u32::MAX - n` when
+    /// `n` elements and a `...rest` make up the pattern) into a fresh array; arrays/strings/Map/Set (and
     /// anything else) pass through, since positional `GetIndex` already handles
     /// them. Bounding keeps `let [a,b] = infiniteIterator` from looping forever.
     /// A `count` with [`ITER_PROBE`] set asks a question instead, and

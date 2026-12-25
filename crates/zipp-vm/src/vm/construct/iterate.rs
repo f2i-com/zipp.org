@@ -93,6 +93,17 @@ enum PairSrc {
     No,
 }
 
+/// How many elements a pattern of `count` (`Instr::IterToArray`) reads one by
+/// one: all of them, or those ahead of a `...rest`.
+fn pattern_elements(count: u32) -> usize {
+    if has_rest(count) { (u32::MAX - count) as usize } else { count as usize }
+}
+
+/// Whether a pattern of `count` ends in a `...rest`.
+fn has_rest(count: u32) -> bool {
+    count > i32::MAX as u32
+}
+
 impl<'p> Vm<'p> {
     /// `Object.assign(target, ...sources)`: copy each source's own enumerable
     /// keys (object keys, or an array's index strings) onto `target`; returns
@@ -2058,6 +2069,38 @@ impl<'p> Vm<'p> {
     /// unobservable passes through unchanged. A value with no callable
     /// `@@iterator` is a TypeError.
     pub(crate) fn iter_to_array(&mut self, v: Value, max: u32) -> Result<Value, Thrown> {
+        let from = self.iter_to_array_as_is(v, max)?;
+        if !from.is_heap() || !self.pattern_reads_prototype(from.heap_index(), max) {
+            return Ok(from);
+        }
+        // A hole's value is a prototype's, read once. Past the end there is
+        // none: the iterator is done, and what the pattern takes is `undefined`.
+        let (idx, takes) = (from.heap_index(), pattern_elements(max));
+        let most = if has_rest(max) { usize::MAX } else { takes };
+        let len = self.js_array_len(idx).min(most);
+        self.preflight_materialized_array(len)?;
+        let mut elems = self.array_elements_by_get(idx, len, |vm, i| i < most && i < vm.js_array_len(idx))?;
+        elems.resize(elems.len().max(takes), Value::UNDEFINED);
+        Ok(self.alloc_array_current_realm(elems))
+    }
+
+    /// Whether a pattern of `count` (`Instr::IterToArray`) reads elements that
+    /// the Array `idx` has not got, and a prototype may have.
+    pub(crate) fn pattern_reads_prototype(&self, idx: u32, count: u32) -> bool {
+        use crate::bytecode::{ITER_LIST, ITER_PROBE};
+        (self.array_proto_has_index || self.proto_of.has(idx))
+            && !(ITER_LIST..=ITER_PROBE | 0x7FFF).contains(&count)
+            && match self.heap.get(idx) {
+                HeapObj::Array(items) => {
+                    let takes = pattern_elements(count);
+                    let read = if has_rest(count) { items.len() } else { takes.min(items.len()) };
+                    items.len() < takes || self.js_array_len(idx) != items.len() || Value::any_hole(&items[..read])
+                }
+                _ => false,
+            }
+    }
+
+    fn iter_to_array_as_is(&mut self, v: Value, max: u32) -> Result<Value, Thrown> {
         if (crate::bytecode::ITER_PROBE..=crate::bytecode::ITER_PROBE | 0x7FFF).contains(&max) {
             return Ok(Value::bool(self.array_iter_pristine()));
         }

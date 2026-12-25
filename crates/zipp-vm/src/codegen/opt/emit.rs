@@ -8035,12 +8035,15 @@ impl Em<'_> {
             Op::ArrPut { obj, key, val } => self.arr_put(obj, key, val, fs),
             Op::GuardArrIter => {
                 use crate::vm::host_api::{
-                    JIT_ARRAY_REPROTO_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+                    JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_ARRAY_REPROTO_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
+                    JIT_VERSIONS_RAW_OFFSET,
                 };
                 let stub = self.use_stub(fs);
                 let w = f.heap.and_then(|h| h.arr_iter_witness).expect("the pass that made it had one");
                 dynasm!(self.ops
                     ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+                    ; jne => stub
+                    ; cmp BYTE [rdi + JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
                     ; jne => stub
                     ; cmp BYTE [rdi + JIT_ARRAY_REPROTO_OFFSET as i32], 0
                     ; jne => stub
@@ -15389,8 +15392,8 @@ impl Em<'_> {
                 let witness = self.f.heap.and_then(|h| h.arr_iter_witness);
                 if let Some(w) = witness.filter(|_| count != crate::bytecode::ITER_LIST) {
                     use crate::vm::host_api::{
-                        JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET, JIT_ARRAY_REPROTO_OFFSET,
-                        JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET,
+                        JIT_ANY_ARRAY_CUSTOM_PROTO_OFFSET, JIT_ARRAY_PROTO_HAS_INDEX_OFFSET,
+                        JIT_ARRAY_REPROTO_OFFSET, JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET,
                         JIT_PROTO_BLOOM_RAW_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
                         JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_VERSIONS_RAW_OFFSET,
                     };
@@ -15399,6 +15402,8 @@ impl Em<'_> {
                     dynasm!(self.ops
                         ; mov rdx, Rq(rsrc)
                         ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+                        ; jne => slow
+                        ; cmp BYTE [rdi + JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
                         ; jne => slow
                     );
                     if plain_new_arr {
@@ -15484,6 +15489,7 @@ impl Em<'_> {
                     dynasm!(self.ops
                         ; mov rdx, Rq(rsrc)
                         ; mov rcx, rdi
+                        ; mov r8d, count as i32
                         ; mov rax, QWORD crate::vm::iter_to_array_plain_helper(count)
                         ; call rax
                         ; .bytes crate::codegen::CMP_DEOPT
@@ -18900,6 +18906,7 @@ impl Em<'_> {
                     let full_slow = self.ops.new_dynamic_label();
                     dynasm!(self.ops
                         ; mov rcx, rdi
+                        ; mov r8d, (packed >> 16) as i32
                         ; mov rax, QWORD crate::vm::jit_iter_to_array_plain as *const () as i64
                         ; call rax
                         ; .bytes crate::codegen::CMP_DEOPT
