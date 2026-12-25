@@ -1814,14 +1814,8 @@ impl<'p> Vm<'p> {
             }
             let ok = match e.kind {
                 0 => true,
-                1 => {
-                    let params_ok = {
-                        let p = self.func(ctor_fid as usize);
-                        p.rest_reg.is_none() && p.arguments_reg.is_none()
-                    };
-                    params_ok && self.ctor_body_framefree(ctor_fid)
-                }
-                2 => self.ctor_derived_ff(ctor_fid) == 1,
+                1 => self.ctor_params_native(ctor_fid) && self.ctor_body_framefree(ctor_fid),
+                2 => self.ctor_params_native(ctor_fid) && self.ctor_derived_ff(ctor_fid) == 1,
                 _ => false,
             };
             if ok {
@@ -1846,8 +1840,7 @@ impl<'p> Vm<'p> {
             if !crate::vm::new_plain_stub_enabled() || !proto.is_heap() || self.heap.version_of(ci) != ver {
                 return;
             }
-            let p = self.func(fid as usize);
-            if p.rest_reg.is_some() || p.arguments_reg.is_some() {
+            if !self.ctor_params_native(fid) {
                 return;
             }
             let hint = self.ctor_field_hint.get(fid as usize).copied().unwrap_or(0) as usize;
@@ -1875,13 +1868,40 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Whether the constructor stubs can set up the parameters of `fid`: they
+    /// make the Array of a rest parameter where it follows the named ones
+    /// (`CROSS_DYN_REST_ARRAY`), and nothing for `arguments`.
+    #[cfg(jit_native)]
+    pub(crate) fn ctor_params_native(&self, fid: u32) -> bool {
+        let p = self.func(fid as usize);
+        p.arguments_reg.is_none()
+            && p.rest_reg.is_none_or(|r| {
+                r == p.param_count.saturating_add(1) && crate::codegen::rest_array_entry_enabled()
+            })
+    }
+
+    /// The register and the first argument of `fid`'s rest parameter.
+    #[cfg(jit_native)]
+    #[inline]
+    fn rest_param(&self, fid: u32) -> Option<(usize, usize)> {
+        let p = self.func(fid as usize);
+        p.rest_reg.map(|r| (r as usize, p.rest_from()))
+    }
+
+    /// The Array of a rest parameter, of the arguments in the registers
+    /// `at..at + argc` past the first `from`.
+    #[cfg(jit_native)]
+    fn rest_array_at(&mut self, at: usize, argc: usize, from: usize) -> Value {
+        rest_array(&mut self.heap, self.obj_realm.is_empty(), &self.regs[at + from.min(argc)..at + argc])
+    }
+
     /// Classify a derived constructor body for frame-free execution:
     /// - `1`: eligible AND `this_tdz` can be skipped (no `ThisCheck` at/before
     ///   the first `SuperCtor`, and no control-flow edge in `0..super_ip` can
     ///   jump past `super_ip`).
     /// - `2`: eligible with `this_tdz` tracked.
     /// - `3`: must run frame-backed (handlers, arrows, eval, `new.target`,
-    ///   rest/arguments, legacy fn props, generator/async).
+    ///   `arguments`, legacy fn props, generator/async).
     #[cfg(jit_native)]
     pub(crate) fn ctor_derived_ff(&mut self, fid: u32) -> u8 {
         let f = fid as usize;
@@ -1894,7 +1914,7 @@ impl<'p> Vm<'p> {
             let proto = self.func(f);
             if proto.is_generator
                 || proto.is_async
-                || proto.rest_reg.is_some()
+                || (proto.rest_reg.is_some() && !crate::codegen::rest_array_entry_enabled())
                 || proto.arguments_reg.is_some()
                 || (crate::codegen::proto_has_handler_ops(proto)
                     && !crate::codegen::lazy_frame_free_opt(proto))
@@ -2041,6 +2061,9 @@ impl<'p> Vm<'p> {
         self.regs
             .open_window(callee_regs, this, at, (argc as usize).min(params));
         self.bump_regs_hw(win + callee_regs);
+        if let Some((r, from)) = self.rest_param(fid) {
+            self.regs[win + r] = self.rest_array_at(at, argc as usize, from);
+        }
         let this_tdz_skipped = mode == 1;
         let prev_tdz = if !this_tdz_skipped && this.is_heap() {
             let hi = this.heap_index();
@@ -2519,7 +2542,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
             }
             {
                 let proto = self.func(fid as usize);
-                if proto.rest_reg.is_some() || proto.arguments_reg.is_some() {
+                if proto.arguments_reg.is_some() {
                     let cached = &mut self.derived_ctor_chain_cache[chain_slot];
                     if cached.start_ci == entry_info.start_ci {
                         cached.derived_ff_mode = 3;
@@ -2573,6 +2596,9 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         self.regs
             .open_window(callee_regs, this, at, (argc as usize).min(params));
         self.bump_regs_hw(win + callee_regs);
+        if let Some((r, from)) = self.rest_param(fid) {
+            self.regs[win + r] = self.rest_array_at(at, argc as usize, from);
+        }
         if self.heap.gc_requested() {
             self.maybe_gc();
         }
@@ -2650,8 +2676,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
     /// cross-call runs it (`jit_cross_call_impl`), with `this` already bound
     /// by the caller. `None`, with nothing done, unless every condition of
     /// that call holds here: a body with a frame-free entry (Tier C with no
-    /// handler ops, or the int tier's), no `arguments` object or rest array
-    /// to build, not a
+    /// handler ops, or the int tier's), no `arguments` object to build, not a
     /// construction or an eval frame, no direct-eval scope and no second
     /// realm alive, its direct global routes intact. A bail past the entry
     /// finishes the activation on the interpreter over the same window.
@@ -2797,7 +2822,7 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
         };
         let (callee_regs, params) = {
             let proto = self.func(fid as usize);
-            if proto.rest_reg.is_some() || proto.arguments_reg.is_some() {
+            if proto.arguments_reg.is_some() || (proto.rest_reg.is_some() && !activate) {
                 return NOT_RUN;
             }
             ((proto.reg_count as usize).max(1), proto.param_count as usize)
@@ -2851,11 +2876,18 @@ let f: extern "efiapi" fn(*mut u64, *mut u32, *mut core::ffi::c_void) -> u64 =
                 for (i, &arg) in args[..n].iter().enumerate() {
                     self.regs[win + 1 + i] = arg;
                 }
+                if let Some((r, from)) = self.rest_param(fid) {
+                    let list = args.get(from..).unwrap_or(&[]);
+                    self.regs[win + r] = rest_array(&mut self.heap, self.obj_realm.is_empty(), list);
+                }
             }
             // The caller's window is below `win`, in the same pinned file.
             WinArgs::Regs { at, argc } => {
                 for i in 0..(argc as usize).min(params) {
                     self.regs[win + 1 + i] = self.regs[at + i];
+                }
+                if let Some((r, from)) = self.rest_param(fid) {
+                    self.regs[win + r] = self.rest_array_at(at, argc as usize, from);
                 }
             }
         }

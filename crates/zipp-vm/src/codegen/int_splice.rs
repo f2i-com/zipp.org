@@ -353,6 +353,10 @@ pub(crate) fn plan_int_splice(
         if matches!(proto.code[c], Instr::New { .. }) != lp.new_lane.is_some() {
             decline!("@{c} a `new` without its lane");
         }
+        // (The region's entry does not ask what iterating an Array gives.)
+        if lp.new_lane.is_some_and(|l| l.iter.is_some()) {
+            decline!("@{c} a `new` that spreads an argument list");
+        }
         // An allocating leaf (`Vm::plan_alloc_leaf`) makes heap objects, which
         // have no integer home; only the boxed leaf emitter serves it.
         if !lp.inner_new.is_empty() || !lp.class_values.is_empty() {

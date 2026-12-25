@@ -14921,6 +14921,16 @@ pub(crate) fn emit_spread_dyn_stub(
     emit_fn_apply_arr_stub(ops, stub, dyn_target, preserve_hi_ecx);
 }
 
+/// `super(...list)`: `<stub:super_ctor>` (`target`) with the elements of the
+/// list in `r8`, that of a short dense Array, for the arguments.
+fn emit_super_spread_stub(
+    ops: &mut crate::codegen::X64Asm,
+    stub: dynasmrt::DynamicLabel,
+    target: dynasmrt::DynamicLabel,
+) {
+    emit_fn_apply_arr_stub(ops, stub, target, true);
+}
+
 /// A spread call's way through `stub` ([`emit_spread_dyn_stub`]) in a body
 /// with its registers in the window: the result goes to `dst` and `hit`'s
 /// code runs, then to the returned label, which the caller binds after its
@@ -15117,11 +15127,13 @@ fn emit_cross_dyn_args(
 /// Out-of-line undefined fills for cross3_dyn, super_ctor and new_class.
 /// Preserves the window (r9) and CrossEntryRec (r11). On entry ecx holds
 /// the number of arguments copied, at most param_count and at most 62.
+/// `rest` is where the rest parameter of a callee with one is set up, and
+/// whether bit 0 of rax says that the window is fresh.
 fn emit_cross_dyn_fill(
     ops: &mut crate::codegen::X64Asm,
     fill: CrossDynFill,
     fast: bool,
-    rest_apply: Option<dynasmrt::DynamicLabel>,
+    rest: Option<(dynasmrt::DynamicLabel, bool)>,
 ) {
     use crate::codegen::{CROSS_DYN_REST_APPLY, CROSS_DYN_REST_ARRAY, CROSS_DYN_WIDE_ZERO};
     let CrossDynFill { slow, missing, done } = fill;
@@ -15143,9 +15155,9 @@ fn emit_cross_dyn_fill(
     }
     let wide_zero = ops.new_dynamic_label();
     let zero_loop = ops.new_dynamic_label();
-    // Only cross3_dyn supports rest and can grow a fresh, already initialized
-    // window. A fresh window skips undefined fills but still needs its rest.
-    let zero_done = if let Some(rest) = rest_apply {
+    // Only cross3_dyn can grow a fresh, already initialized window. A fresh
+    // window skips undefined fills but still needs its rest.
+    let zero_done = if let Some((rest, fresh)) = rest {
         let finish = ops.new_dynamic_label();
         dynasm!(ops
             ; => finish
@@ -15153,9 +15165,13 @@ fn emit_cross_dyn_fill(
             ; jnz => rest
             ; jmp => done
             ; => slow
-            ; test al, 1
-            ; jnz BYTE => finish
         );
+        if fresh {
+            dynasm!(ops
+                ; test al, 1
+                ; jnz BYTE => finish
+            );
+        }
         finish
     } else {
         dynasm!(ops ; => slow);
@@ -15286,6 +15302,106 @@ fn emit_cross_dyn_fill(
         ; mov [r10], r8
         ; jmp => zero_done
     );
+}
+
+/// The rest Array of a callee entered by one of the call stubs: at `lbl`, the
+/// `eax` arguments from `r8` on go into an Array in the callee's register
+/// `param_count + 1`, then on to `done`. `r9` is the callee's window, which
+/// the stub's frame keeps at `win_off` (its low bits may be flags), and `r11`
+/// the callee's record. A short one is a ready Array filled here; else the
+/// runtime makes it. Clobbers rax, rcx, rdx, r8, r10.
+fn emit_rest_array(
+    ops: &mut crate::codegen::X64Asm,
+    lbl: dynasmrt::DynamicLabel,
+    win_off: i32,
+    done: dynasmrt::DynamicLabel,
+) {
+    dynasm!(ops ; => lbl);
+    #[cfg(not(feature = "safe-sandbox"))]
+    if let Some(al) = crate::heap::array_layout().filter(|_| crate::heap::ready_objects_enabled()) {
+        use crate::vm::host_api::{
+            JIT_ARR_MIRROR_RAW_OFFSET, JIT_OBJS_RAW_OFFSET, JIT_READY_ARRAYS_OFFSET,
+            JIT_SLOW_FLAGS_OFFSET,
+        };
+        dynasm!(ops
+            ; cmp eax, crate::heap::READY_ARRAY_CAP as i32
+            ; ja >made
+            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], (crate::heap::JIT_SLOW_GC_STRESS | crate::heap::JIT_SLOW_OBJ_REALM) as i8
+            ; jnz >made
+            ; mov rcx, [rdi + JIT_READY_ARRAYS_OFFSET as i32]
+            ; cmp rcx, [rdi + JIT_READY_ARRAYS_OFFSET as i32 + 8]
+            ; je >made
+            ; mov r10d, DWORD [rcx]
+            ; add rcx, 4
+            ; mov [rdi + JIT_READY_ARRAYS_OFFSET as i32], rcx
+            ; mov rcx, r10
+            ; shl rcx, 6
+            ; mov rdx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+            ; mov [rdx + rcx + al.len_off], rax
+            ; shr rcx, 2
+            ; mov rdx, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+            ; mov [rdx + rcx + 8], rax
+            ; mov rdx, [rdx + rcx]
+            ; test eax, eax
+            ; jz >filled
+            ; copy:
+            ; mov rcx, [r8 + rax * 8 - 8]
+            ; mov [rdx + rax * 8 - 8], rcx
+            ; dec eax
+            ; jnz <copy
+            ; filled:
+            ; mov rax, QWORD Value::heap(0).bits() as i64
+            ; or rax, r10
+            ; movzx ecx, WORD [r11 + 26]
+            ; mov [r9 + rcx * 8 + 8], rax
+            ; jmp => done
+            ; made:
+        );
+    }
+    dynasm!(ops
+        ; mov rcx, rdi
+        ; mov rdx, r8
+        ; mov r8d, eax
+        // The entry record is kept across the call below the stub's own
+        // slots, over a shadow space of its own.
+        ; sub rsp, 16
+        ; mov [rsp + 32], r11
+        ; mov rax, QWORD crate::vm::jit_alloc_rest_from_ptr as *const () as i64
+        ; call rax
+        ; mov r11, [rsp + 32]
+        ; add rsp, 16
+        ; mov r9, [rsp + win_off]
+        ; and r9, -8
+        ; movzx ecx, WORD [r11 + 26]
+        ; mov [r9 + rcx * 8 + 8], rax
+        ; jmp => done
+    );
+}
+
+/// [`emit_rest_array`] for a constructor stub, with the number of arguments
+/// in the byte at `argc_off` of its frame and their address at `args_off`.
+fn emit_ctor_rest_array(
+    ops: &mut crate::codegen::X64Asm,
+    lbl: dynasmrt::DynamicLabel,
+    argc_off: i32,
+    args_off: i32,
+    win_off: i32,
+    done: dynasmrt::DynamicLabel,
+) {
+    let make = ops.new_dynamic_label();
+    dynasm!(ops
+        ; => lbl
+        ; movzx eax, BYTE [rsp + argc_off]
+        ; mov r8, [rsp + args_off]
+        ; test DWORD [BYTE r11 + 12], crate::codegen::CROSS_DYN_REST_ALL as i32
+        ; jnz => make
+        ; movzx ecx, WORD [r11 + 26]
+        ; lea r8, [r8 + rcx * 8]
+        ; sub eax, ecx
+        ; jae => make
+        ; xor eax, eax
+    );
+    emit_rest_array(ops, make, win_off, done);
 }
 
 env_off_switch! {
@@ -16054,9 +16170,9 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; => check_builtin_plain
         );
     }
-    // Keep the entry pointer only across the two cold helper calls.
-    // Both take at most four arguments. Temporarily extending the frame
-    // by 16 bytes leaves their full shadow space below the saved pointer.
+    // Keep the entry pointer only across the cold helper call, which takes
+    // four arguments. Temporarily extending the frame by 16 bytes leaves its
+    // full shadow space below the saved pointer.
     let call_preserve_entry = |ops: &mut crate::codegen::X64Asm, target: i64| {
         dynasm!(ops
             ; sub rsp, 16
@@ -16147,18 +16263,9 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; jmp => rest_done
         ; empty_array:
         ; xor eax, eax
-        ; => rest_alloc
-        ; mov rcx, rdi
-        ; mov rdx, r8
-        ; mov r8d, eax
-        ;; call_preserve_entry(ops, crate::vm::jit_alloc_rest_from_ptr as *const () as i64)
-        ; mov r9, [rsp + 64]
-        ; and r9, -8
-        ; movzx ecx, WORD [r11 + 26]
-        ; mov [r9 + rcx * 8 + 8], rax
-        ; jmp => rest_done
     );
-    emit_cross_dyn_fill(ops, fill, fast_fill && caller_regs == 0, Some(rest_apply_cold));
+    emit_rest_array(ops, rest_alloc, 64, rest_done);
+    emit_cross_dyn_fill(ops, fill, fast_fill && caller_regs == 0, Some((rest_apply_cold, true)));
 }
 
 /// Flush one deferred `GetProp` / `SetProp` cold miss + slow + accessor + refetch
@@ -16520,6 +16627,7 @@ pub(crate) struct SharedStubAddrs {
     pub(crate) fn_apply_arr: usize,
     pub(crate) spread_dyn: usize,
     pub(crate) super_ctor: usize,
+    pub(crate) super_spread: usize,
     pub(crate) new_class: usize,
     pub(crate) d3_call_bridge: usize,
     pub(crate) arr_search: usize,
@@ -16590,6 +16698,7 @@ impl SharedStubs {
         let l_fn_apply_arr = ops.new_dynamic_label();
         let l_spread_dyn = ops.new_dynamic_label();
         let l_super_ctor = ops.new_dynamic_label();
+        let l_super_spread = ops.new_dynamic_label();
         let l_new_class = ops.new_dynamic_label();
         let l_mega_prop_probe = ops.new_dynamic_label();
         let l_d3_call_bridge = ops.new_dynamic_label();
@@ -16665,6 +16774,8 @@ impl SharedStubs {
         }
         let o_super_ctor = ops.offset();
         emit_super_ctor_stub(&mut ops, l_super_ctor);
+        let o_super_spread = ops.offset();
+        emit_super_spread_stub(&mut ops, l_super_spread, l_super_ctor);
         let o_new_class = ops.offset();
         emit_new_class_stub(&mut ops, l_new_class);
         let o_d3_call_bridge = ops.offset();
@@ -16733,6 +16844,7 @@ impl SharedStubs {
             ("<stub:cross3_dyn>", o_cross3_dyn.0),
             ("<stub:cross3_pinned>", o_cross3_pinned.0),
             ("<stub:super_ctor>", o_super_ctor.0),
+            ("<stub:super_spread>", o_super_spread.0),
             ("<stub:new_class>", o_new_class.0),
             ("<stub:d3_call_bridge>", o_d3_call_bridge.0),
             ("<stub:arr_search>", o_arr_search.0),
@@ -16784,6 +16896,7 @@ impl SharedStubs {
             fn_apply_arr: buf.ptr(o_fn_apply_arr) as usize,
             spread_dyn: buf.ptr(o_spread_dyn) as usize,
             super_ctor: buf.ptr(o_super_ctor) as usize,
+            super_spread: buf.ptr(o_super_spread) as usize,
             new_class: buf.ptr(o_new_class) as usize,
             d3_call_bridge: buf.ptr(o_d3_call_bridge) as usize,
             arr_search: buf.ptr(o_arr_search) as usize,
@@ -17940,7 +18053,7 @@ pub(crate) fn emit_arr_at_stub(
 /// - otherwise the completed `this` Value bits (`[rbx]` updated if overridden, `top.super_done = 1`).
 fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::DynamicLabel) {
     use crate::codegen::{
-        CROSS_DYN_EPOCH_OK, CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_ROUTE_SHIFT,
+        CROSS_DYN_EPOCH_OK, CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_REST_ARRAY, CROSS_DYN_ROUTE_SHIFT,
     };
     use crate::vm::host_api::{
         JIT_ACTIVATION_OFFSET, JIT_CALL_DEPTH_OFFSET, JIT_CHAIN_EPOCH_OFFSET,
@@ -18031,7 +18144,7 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; shl r9, 5
         ; add r11, r9
         ; mov r9d, DWORD [r11 + 12]
-        ; test r9b, CROSS_DYN_OK as i8
+        ; test r9d, (CROSS_DYN_OK | CROSS_DYN_REST_ARRAY) as i32
         ; jz => fast_decline
         ; test r9b, CROSS_DYN_NO_GLOBALS as i8
         ; jnz BYTE => route_ok
@@ -18242,7 +18355,9 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; mov rax, QWORD SELF_CALL_DEOPT as i64
         ; ret
     );
-    emit_cross_dyn_fill(ops, fill, fast_fill, None);
+    let rest = ops.new_dynamic_label();
+    emit_ctor_rest_array(ops, rest, 110, 80, 64, fill.done);
+    emit_cross_dyn_fill(ops, fill, fast_fill, Some((rest, false)));
 }
 
 /// Shared zero-FFI `new Class(...)` stub (`<stub:new_class>`) for Tier O
@@ -18278,7 +18393,7 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
     #[cfg(not(feature = "safe-sandbox"))]
     {
         use crate::codegen::{
-            CROSS_DYN_EPOCH_OK, CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_ROUTE_SHIFT,
+            CROSS_DYN_EPOCH_OK, CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_REST_ARRAY, CROSS_DYN_ROUTE_SHIFT,
         };
         use crate::heap::{ReadyClass, ReadyObj, FID_MIRROR_CLASS};
         use crate::vm::{CTOR_CHAIN_NEW_CLASS_OK, CTOR_CHAIN_PLAIN};
@@ -18392,7 +18507,7 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; shl r11, 5
             ; add r11, [rdi + JIT_CROSS_TABLE_RAW_OFFSET as i32]
             ; mov r9d, DWORD [r11 + 12]
-            ; test r9b, CROSS_DYN_OK as i8
+            ; test r9d, (CROSS_DYN_OK | CROSS_DYN_REST_ARRAY) as i32
             ; jz => fast_decline
             ; test r9b, CROSS_DYN_NO_GLOBALS as i8
             ; jnz BYTE => route_ok
@@ -18682,7 +18797,9 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; mov rax, QWORD SELF_CALL_DEOPT as i64
             ; ret
         );
-        emit_cross_dyn_fill(ops, fill, fast_fill, None);
+        let rest = ops.new_dynamic_label();
+        emit_ctor_rest_array(ops, rest, 110, 120, 72, fill.done);
+        emit_cross_dyn_fill(ops, fill, fast_fill, Some((rest, false)));
     }
 }
 

@@ -6423,6 +6423,9 @@ impl<'p> Vm<'p> {
                     } if argc <= 255 => {
                         super_ctor_sites.push((ip, home_class_id));
                     }
+                    Instr::SuperCtorSpread { home_class_id, .. } => {
+                        super_ctor_sites.push((ip, home_class_id));
+                    }
                     Instr::New {
                         callee, argc: 0, ..
                     } if ip > 0 => {
@@ -6490,10 +6493,7 @@ impl<'p> Vm<'p> {
                         continue;
                     }
                     let parent_fid = entry.ctor_fid;
-                    let parent_ok = {
-                        let p = self.func(parent_fid as usize);
-                        p.rest_reg.is_none() && p.arguments_reg.is_none()
-                    };
+                    let parent_ok = self.ctor_params_native(parent_fid);
                     if !parent_ok {
                         continue;
                     }

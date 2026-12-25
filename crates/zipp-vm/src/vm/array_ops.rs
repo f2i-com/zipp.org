@@ -843,6 +843,12 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
             return None;
         }
         let idx = recv.heap_index();
+        #[cfg(jit_native)]
+        if name == "slice" {
+            if let Some(v) = super::helpers_misc::arr_slice_of(self, idx, args) {
+                return Some(v);
+            }
+        }
         if !matches!(self.heap.get(idx), HeapObj::Array(_))
             || self.array_proto_has_index
             || self.proto_of.contains_key(&idx)
@@ -1404,6 +1410,16 @@ let kernel: extern "efiapi" fn(*mut u64, *const u64, usize, *mut u64) -> usize =
         // (A refusal is terminal: the caller's own path reports it.)
         if self.admit_bulk(slice_len, std::mem::size_of::<Value>()).is_err() {
             return None;
+        }
+        if slice_len <= super::helpers_misc::SHORT_LIST && self.native_callee_realm.is_none() && self.obj_realm.is_empty() {
+            let HeapObj::Array(items) = self.heap.get(idx) else { return None };
+            let mut few = [Value::UNDEFINED; super::helpers_misc::SHORT_LIST];
+            let few = &mut few[..slice_len];
+            few.copy_from_slice(&items[start..start + slice_len]);
+            if Value::any_hole(few) {
+                return None;
+            }
+            return Some(super::helpers_misc::rest_array(&mut self.heap, true, few));
         }
         // Full slices can clone directly into a recycled array. A foreign
         // callee still needs alloc_array_current_realm to install its prototype.

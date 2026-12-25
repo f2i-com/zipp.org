@@ -2961,6 +2961,28 @@ impl Em<'_> {
         self.leave_on_sentinel(ip);
     }
 
+    /// The `New` at `ip` as a call, its operands in the window: a constructor
+    /// native code can enter by `<stub:new_class>`, any other by the helper.
+    /// The instance is in rax at `join`.
+    fn call_new_written(&mut self, ip: u32, packed: u64, argc: u16, join: DynamicLabel) {
+        if argc <= 255 {
+            let (callee, arg_base) = ((packed >> 16) as u16, packed as u16);
+            let (miss, bail) = (self.ops.new_dynamic_label(), self.add_raw_bail(ip));
+            let (stub, reg_hi) = (self.shared.new_class as i64, self.reg_hi());
+            dynasm!(self.ops
+                ; mov rax, [rbx + 8 * callee as i32]
+                ; lea r8, [rbx + 8 * arg_base as i32]
+                ; mov ecx, (reg_hi | argc as i32)
+                ;; self.stub_calls.call(&mut self.ops, stub, R10)
+                ;; crate::codegen::emit_call_exits(&mut self.ops, miss, bail)
+                ; jmp => join
+                ; => miss
+            );
+        }
+        self.call_written(crate::vm::jit_new_ic as *const () as u64, ip, packed, argc);
+        dynasm!(self.ops ; jmp => join);
+    }
+
     /// The step over a Map, a Set or a built-in iterator by `<stub:iter_live>`,
     /// then on to `done`; falls through, with nothing done, for any other.
     /// `iter` and `idx` are in the window (`Op::IterStep`).
@@ -8314,41 +8336,16 @@ impl Em<'_> {
             Op::ArrPop(obj) => self.arr_pop(v, obj, fs),
             Op::ArrPut { obj, key, val } => self.arr_put(obj, key, val, fs),
             Op::GuardArrIter => {
-                use crate::vm::host_api::{
-                    JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_ARRAY_REPROTO_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
-                    JIT_VERSIONS_RAW_OFFSET,
-                };
+                use crate::vm::host_api::{JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_ARRAY_REPROTO_OFFSET};
                 let stub = self.use_stub(fs);
                 let w = f.heap.and_then(|h| h.arr_iter_witness).expect("the pass that made it had one");
                 dynasm!(self.ops
-                    ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
-                    ; jne => stub
                     ; cmp BYTE [rdi + JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
                     ; jne => stub
                     ; cmp BYTE [rdi + JIT_ARRAY_REPROTO_OFFSET as i32], 0
                     ; jne => stub
-                    ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-                    ; cmp DWORD [r10 + 4 * w.arr_proto as i32], w.holder_ver as i32
-                    ; jne => stub
-                    ; cmp DWORD [r10 + 4 * w.array_iter_proto as i32], w.proto_ver as i32
-                    ; jne => stub
                 );
-                for &(ci, cver) in &w.chain[..w.chain_len as usize] {
-                    dynasm!(self.ops
-                        ; cmp DWORD [r10 + 4 * ci as i32], cver as i32
-                        ; jne => stub
-                    );
-                }
-                dynasm!(self.ops
-                    ; mov r10, QWORD w.iter_slot as i64
-                    ; mov r11, QWORD w.iter_bits as i64
-                    ; cmp [r10], r11
-                    ; jne => stub
-                    ; mov r10, QWORD w.next_slot as i64
-                    ; mov r11, QWORD w.next_bits as i64
-                    ; cmp [r10], r11
-                    ; jne => stub
-                );
+                super::super::emit_misc::emit_array_iter_guard(&mut self.ops, &w, stub);
             }
             Op::InitInst { obj, vals } => {
                 // An object no collection and no program code has met since it
@@ -14380,6 +14377,7 @@ impl Em<'_> {
                 ctor,
                 arg_base,
                 argc,
+                spread,
                 ip,
                 packed,
             } => {
@@ -14388,14 +14386,29 @@ impl Em<'_> {
                 let miss = self.ops.new_dynamic_label();
                 let join = self.ops.new_dynamic_label();
                 let bail = self.add_raw_bail(ip);
-                let stub = self.shared.super_ctor as i64;
+                let (stub, helper) = if spread.is_some() {
+                    (self.shared.super_spread, crate::vm::jit_cold_op_ic as *const () as u64)
+                } else {
+                    (self.shared.super_ctor, crate::vm::jit_super_ctor_ic as *const () as u64)
+                };
                 let reg_hi = self.reg_hi();
                 dynasm!(self.ops
                     ; mov rax, [rbx + 8 * ctor as i32]
                     ; mov rdx, QWORD (plan as *const crate::codegen::SuperCtorPlan as usize) as i64
-                    ; lea r8, [rbx + 8 * arg_base as i32]
-                    ; mov ecx, (reg_hi | argc as i32)
-                    ;; self.stub_calls.call(&mut self.ops, stub, R10)
+                );
+                match spread {
+                    // The stub reads the count off the list.
+                    Some(list) => dynasm!(self.ops
+                        ; mov r8, [rbx + 8 * list as i32]
+                        ; mov ecx, reg_hi
+                    ),
+                    None => dynasm!(self.ops
+                        ; lea r8, [rbx + 8 * arg_base as i32]
+                        ; mov ecx, (reg_hi | argc as i32)
+                    ),
+                }
+                dynasm!(self.ops
+                    ;; self.stub_calls.call(&mut self.ops, stub as i64, R10)
                     ;; crate::codegen::emit_call_exits(&mut self.ops, miss, bail)
                     ; => join
                 );
@@ -14403,7 +14416,7 @@ impl Em<'_> {
                     lbl: miss,
                     join,
                     write_s: None,
-                    helper: crate::vm::jit_super_ctor_ic as *const () as u64,
+                    helper,
                     ip,
                     packed,
                     argc,
@@ -19333,8 +19346,7 @@ impl Em<'_> {
             ColdTask::NewInstSlow { lbl, join, s, ip, packed, argc } => {
                 dynasm!(self.ops ; => lbl);
                 self.write_state_full(s);
-                self.call_written(crate::vm::jit_new_ic as *const () as u64, ip, packed, argc);
-                dynasm!(self.ops ; jmp => join);
+                self.call_new_written(ip, packed, argc, join);
             }
             ColdTask::NewLaneSlow {
                 lbl,
@@ -19344,8 +19356,7 @@ impl Em<'_> {
                 argc,
             } => {
                 dynasm!(self.ops ; => lbl);
-                self.call_written(crate::vm::jit_new_ic as *const () as u64, ip, packed, argc);
-                dynasm!(self.ops ; jmp => join);
+                self.call_new_written(ip, packed, argc, join);
             }
             ColdTask::IterPureSlow { lbl, done, helper, stub } => {
                 dynasm!(self.ops ; => lbl);

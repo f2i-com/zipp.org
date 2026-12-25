@@ -763,6 +763,9 @@ pub(crate) fn emit_new_guards(
             ; jne =>miss
         );
     }
+    if let Some(w) = &lane.iter {
+        emit_array_iter_guard(ops, w, miss);
+    }
     // A prototype no collection has seen must be logged for the next one
     // (`ProtoTable::fresh`): the helper's store does that, once. When the
     // nursery is disabled (`gen_raw == 0`), there is no young/old split.
@@ -775,6 +778,39 @@ pub(crate) fn emit_new_guards(
             ; test BYTE [r8 + proto as i32], crate::heap::GEN_STATE as i8
             ; jz => miss
             ; => proto_ok
+        );
+    }
+}
+
+/// Iterating an Array with the built-in prototype still gives its elements,
+/// or a jump to `miss`. Clobbers r10 and r11.
+pub(crate) fn emit_array_iter_guard(
+    ops: &mut crate::codegen::X64Asm,
+    w: &crate::codegen::ArrayIterWitnessSnap,
+    miss: dynasmrt::DynamicLabel,
+) {
+    use crate::vm::host_api::{JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_VERSIONS_RAW_OFFSET};
+    dynasm!(ops
+        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+        ; jne => miss
+        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+        ; cmp DWORD [r10 + 4 * w.arr_proto as i32], w.holder_ver as i32
+        ; jne => miss
+        ; cmp DWORD [r10 + 4 * w.array_iter_proto as i32], w.proto_ver as i32
+        ; jne => miss
+    );
+    for &(ci, cver) in &w.chain[..w.chain_len as usize] {
+        dynasm!(ops
+            ; cmp DWORD [r10 + 4 * ci as i32], cver as i32
+            ; jne => miss
+        );
+    }
+    for (slot, bits) in [(w.iter_slot, w.iter_bits), (w.next_slot, w.next_bits)] {
+        dynasm!(ops
+            ; mov r10, QWORD slot as i64
+            ; mov r11, QWORD bits as i64
+            ; cmp [r10], r11
+            ; jne => miss
         );
     }
 }

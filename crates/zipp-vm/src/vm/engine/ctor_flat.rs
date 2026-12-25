@@ -11,6 +11,11 @@
 //! scans of `ctor_store` to read like a base class's: they then make the
 //! finished instance with no call at all.
 //!
+//! Arguments a constructor only passes on, `constructor(...args) {
+//! super(...args); }`, are followed by where they are ([`List`]): no Array is
+//! made. What iterating one gives must then be its elements
+//! ([`FlatConstruction::iterates`]).
+//!
 //! The body is for reading only: it has no function of its own, and an op
 //! that names anything of the function it came from (a cell, a global, a
 //! call) is refused.
@@ -32,6 +37,38 @@ pub(crate) enum NotFlat {
 pub(crate) struct FlatConstruction {
     pub(crate) body: FuncProto,
     pub(crate) hops: Vec<(u32, u32)>,
+    /// It spreads an argument list, so it is that construction only while
+    /// Array iteration is the built-in one (`Vm::builtin_array_iter_pristine`).
+    pub(crate) iterates: bool,
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_FLAT_REST=1`: a constructor with a rest parameter has no flat
+    /// body, for an A/B on one binary.
+    fn flat_rest_enabled() = "ZIPP_NO_FLAT_REST"
+}
+
+/// Arguments in a row: registers of the flat body, then, with a `tail`, the
+/// call's own from that one on, however many there are.
+#[derive(Clone, Default)]
+struct List {
+    head: Vec<u16>,
+    tail: Option<u16>,
+}
+
+impl List {
+    /// All of the call's.
+    fn call() -> List {
+        List { head: Vec::new(), tail: Some(0) }
+    }
+
+    /// Those from the `n`th on.
+    fn from(&self, n: u16) -> List {
+        match self.head.get(n as usize..) {
+            Some(head) => List { head: head.to_vec(), tail: self.tail },
+            None => List { head: Vec::new(), tail: self.tail.map(|t| t + n - self.head.len() as u16) },
+        }
+    }
 }
 
 /// What a register of the flat body holds when that is known here. Only the
@@ -47,6 +84,8 @@ enum Known {
     Bool(bool),
     /// A constant string.
     Str(u64),
+    /// An argument list: its place in `Flat::lists`.
+    List(usize),
 }
 
 /// Classes on one chain, and registers of one flat body, at most.
@@ -56,6 +95,10 @@ const REGS_MAX: usize = 160;
 /// The register of `undefined`, what a brand's mark holds, until the count of
 /// the others is known.
 const UNDEF: u16 = REGS_MAX as u16;
+
+/// From here on, the call's arguments past those the first constructor names,
+/// until there are registers for them behind its own (`Flat::past`).
+const PAST: u16 = UNDEF + 1;
 
 struct Flat {
     /// The class being constructed: `new.target`.
@@ -67,19 +110,14 @@ struct Flat {
     /// The parameters of the first constructor with any, whose registers are
     /// the call's arguments.
     params: Option<u16>,
+    /// How many of the call's arguments are read past those.
+    past: u16,
+    lists: Vec<List>,
+    iterates: bool,
     /// The private fields stored so far, by their keys' places in `names`.
     fields: Vec<u32>,
     known: rustc_hash::FxHashMap<u16, Known>,
     hops: Vec<(u32, u32)>,
-}
-
-/// The arguments one level is constructed with.
-#[derive(Clone, Copy)]
-enum FlatArgs<'a> {
-    /// All of the call's, passed on by constructors that were not written.
-    Call,
-    /// These registers of the flat body.
-    Regs(&'a [u16]),
 }
 
 impl Flat {
@@ -110,6 +148,51 @@ impl Flat {
         }
         self.read(r)
     }
+
+    fn list(&mut self, list: List) -> Known {
+        self.lists.push(list);
+        Known::List(self.lists.len() - 1)
+    }
+
+    /// The register of argument `i` of `list`, none past its end.
+    fn arg(&mut self, list: &List, i: u16) -> Result<Option<u16>, NotFlat> {
+        if let Some(&r) = list.head.get(i as usize) {
+            return Ok(Some(r));
+        }
+        let Some(tail) = list.tail else {
+            return Ok(None);
+        };
+        // The registers of the named ones are the first constructor's to write.
+        let (at, params) = (tail + i - list.head.len() as u16, self.params.unwrap_or(0));
+        if at < params || at as usize >= REGS_MAX {
+            return Err(NotFlat::Never);
+        }
+        self.past = self.past.max(at + 1 - params);
+        Ok(Some(PAST + at))
+    }
+
+    /// `n` registers of its own for a list's elements.
+    fn fresh(&mut self, n: u16) -> Result<u16, NotFlat> {
+        let at = self.regs;
+        if at as usize + n as usize > REGS_MAX {
+            return Err(NotFlat::Never);
+        }
+        self.regs += n;
+        Ok(at)
+    }
+
+    /// `dst` gets what `src` holds.
+    fn copy(&mut self, dst: u16, src: u16) -> Result<(), NotFlat> {
+        match self.known.get(&src).copied() {
+            Some(Known::This) => return Err(NotFlat::Never),
+            Some(k) => {
+                self.known.insert(dst, k);
+            }
+            None if src == 0 => return Err(NotFlat::Never),
+            None => self.code.push(Instr::Move { dst, src }),
+        }
+        Ok(())
+    }
 }
 
 impl<'p> Vm<'p> {
@@ -124,11 +207,14 @@ impl<'p> Vm<'p> {
             consts: Vec::new(),
             regs: 1,
             params: None,
+            past: 0,
+            lists: Vec::new(),
+            iterates: false,
             fields: Vec::new(),
             known: rustc_hash::FxHashMap::default(),
             hops: Vec::new(),
         };
-        self.flat_level(&mut flat, class, FlatArgs::Call)?;
+        self.flat_level(&mut flat, class, &List::call())?;
         flat.code.push(Instr::ReturnUndefined);
         let mut marked = false;
         for ins in &mut flat.code {
@@ -143,6 +229,20 @@ impl<'p> Vm<'p> {
             flat.code.insert(0, Instr::LoadUndefined { dst: flat.regs });
             flat.regs += 1;
         }
+        // The call's arguments are the first registers, those no constructor
+        // names behind those the first one does.
+        let params = flat.params.unwrap_or(0);
+        if flat.past > 0 {
+            let rg = |r: u16| match r {
+                r if r <= params || r == crate::bytecode::NO_REG => r,
+                r if r >= PAST => r - PAST + 1,
+                r => r + flat.past,
+            };
+            for ins in &mut flat.code {
+                crate::compile::remap::remap_regs(ins, &rg);
+            }
+            flat.regs += flat.past;
+        }
         let ctor = match self.heap.get(class) {
             HeapObj::Class(c) => c.ctor,
             _ => None,
@@ -151,7 +251,9 @@ impl<'p> Vm<'p> {
         let mut body = FuncProto::clone(self.func(ctor.unwrap_or(0) as usize));
         body.code = flat.code;
         body.reg_count = flat.regs;
-        body.param_count = flat.params.unwrap_or(0);
+        body.param_count = params + flat.past;
+        body.rest_reg = None;
+        body.rest_all = false;
         body.simple_params = true;
         body.constants = flat.consts;
         body.string_constants = flat.names;
@@ -162,11 +264,11 @@ impl<'p> Vm<'p> {
         body.wtf8_consts = Default::default();
         body.fused = Default::default();
         body.call_sites = Default::default();
-        Ok(FlatConstruction { body, hops: flat.hops })
+        Ok(FlatConstruction { body, hops: flat.hops, iterates: flat.iterates })
     }
 
     /// The construction of level `cur` of the chain, with `args`.
-    fn flat_level(&mut self, flat: &mut Flat, cur: u32, args: FlatArgs) -> Result<(), NotFlat> {
+    fn flat_level(&mut self, flat: &mut Flat, cur: u32, args: &List) -> Result<(), NotFlat> {
         let HeapObj::Class(c) = self.heap.get(cur) else {
             return Err(NotFlat::Never);
         };
@@ -208,7 +310,7 @@ impl<'p> Vm<'p> {
                 self.flat_level(flat, p, args)?;
                 self.flat_mark(flat, cur);
                 match ctor {
-                    Some(fid) => self.flat_body(flat, cur, fid, FlatArgs::Regs(&[]), None),
+                    Some(fid) => self.flat_body(flat, cur, fid, &List::default(), None),
                     None => Ok(()),
                 }
             }
@@ -232,7 +334,7 @@ impl<'p> Vm<'p> {
         flat: &mut Flat,
         cur: u32,
         fid: u32,
-        args: FlatArgs,
+        args: &List,
         derived: Option<(u32, Option<u32>)>,
     ) -> Result<(), NotFlat> {
         let p = self.func(fid as usize);
@@ -242,16 +344,17 @@ impl<'p> Vm<'p> {
         if p.is_generator
             || p.is_async
             || p.lexical_this
-            || p.rest_reg.is_some()
+            || (p.rest_reg.is_some() && !flat_rest_enabled())
             || p.arguments_reg.is_some()
             || p.args_count_only
         {
             return Err(NotFlat::Never);
         }
         let (code, reg_count, params) = (p.code.clone(), p.reg_count.max(1), p.param_count);
+        let rest = p.rest_reg.map(|r| (r, if p.rest_all { 0 } else { params }));
         // Register `r` of the body is `at + r` of the flat one, register 0
         // the instance in both.
-        let own_args = matches!(args, FlatArgs::Call) && flat.params.is_none();
+        let own_args = args.head.is_empty() && args.tail == Some(0) && flat.params.is_none();
         if own_args && flat.regs != 1 {
             return Err(NotFlat::Never);
         }
@@ -261,26 +364,20 @@ impl<'p> Vm<'p> {
         }
         flat.regs = at + reg_count;
         let rg = |r: u16| if r == 0 || r == crate::bytecode::NO_REG { r } else { at + r };
-        match args {
-            FlatArgs::Call if own_args => flat.params = Some(params),
-            // A second reader of the call's arguments does not happen: only
-            // the first constructor written is passed them.
-            FlatArgs::Call => return Err(NotFlat::Never),
-            FlatArgs::Regs(from) => {
-                for i in 0..params {
-                    let dst = at + 1 + i;
-                    match from.get(i as usize) {
-                        Some(src) => match flat.known.get(src).copied() {
-                            Some(Known::This) => return Err(NotFlat::Never),
-                            Some(k) => {
-                                flat.known.insert(dst, k);
-                            }
-                            None => flat.code.push(Instr::Move { dst, src: *src }),
-                        },
-                        None => flat.code.push(Instr::LoadUndefined { dst }),
-                    }
+        if own_args {
+            flat.params = Some(params);
+        } else {
+            for i in 0..params {
+                let dst = at + 1 + i;
+                match flat.arg(args, i)? {
+                    Some(src) => flat.copy(dst, src)?,
+                    None => flat.code.push(Instr::LoadUndefined { dst }),
                 }
             }
+        }
+        if let Some((r, from)) = rest {
+            let list = flat.list(args.from(from));
+            flat.known.insert(rg(r), list);
         }
         let mut made = derived.is_none();
         let mut pc = 0usize;
@@ -306,20 +403,74 @@ impl<'p> Vm<'p> {
                     };
                     flat.known.insert(rg(dst), Known::Parent(parent));
                 }
-                Instr::SuperCtor { ctor, arg_base, argc, .. } => {
+                Instr::SuperCtor { ctor, .. } | Instr::SuperCtorSpread { ctor, .. } => {
                     let (Some((parent, thunk)), false) = (derived, made) else {
                         return Err(NotFlat::Never);
                     };
                     if flat.known.get(&rg(ctor)) != Some(&Known::Parent(parent)) {
                         return Err(NotFlat::Never);
                     }
-                    let regs: Vec<u16> = (0..argc).map(|i| rg(arg_base + i)).collect();
-                    self.flat_level(flat, parent, FlatArgs::Regs(&regs))?;
+                    let args = match *ins {
+                        Instr::SuperCtor { arg_base, argc, .. } => {
+                            List { head: (0..argc).map(|i| rg(arg_base + i)).collect(), tail: None }
+                        }
+                        Instr::SuperCtorSpread { args, .. } => match flat.known.get(&rg(args)) {
+                            Some(&Known::List(l)) => flat.lists[l].clone(),
+                            _ => return Err(NotFlat::Never),
+                        },
+                        _ => unreachable!("one of the two"),
+                    };
+                    self.flat_level(flat, parent, &args)?;
                     self.flat_mark(flat, cur);
                     if let Some(thunk) = thunk {
-                        self.flat_body(flat, cur, thunk, FlatArgs::Regs(&[]), None)?;
+                        self.flat_body(flat, cur, thunk, &List::default(), None)?;
                     }
                     made = true;
+                }
+                // The argument lists of a spread `super(...)`. A list is made
+                // once, in registers nothing else writes, and only passed on.
+                Instr::ArgsObject { args, kind: crate::bytecode::ARGS_ITER, .. }
+                    if matches!(flat.known.get(&rg(args)), Some(Known::List(_))) =>
+                {
+                    flat.iterates = true;
+                }
+                Instr::IterToArray { dst, src, count: crate::bytecode::ITER_LIST } => {
+                    let Some(k @ Known::List(_)) = flat.known.get(&rg(src)).copied() else {
+                        return Err(NotFlat::Never);
+                    };
+                    flat.known.insert(rg(dst), k);
+                    flat.iterates = true;
+                }
+                Instr::NewArray { dst, arg_base, argc } if !made => {
+                    let to = flat.fresh(argc)?;
+                    for i in 0..argc {
+                        flat.copy(to + i, rg(arg_base + i))?;
+                    }
+                    let list = flat.list(List { head: (to..to + argc).collect(), tail: None });
+                    flat.known.insert(rg(dst), list);
+                }
+                Instr::ArrayAppend { arr, val, spread } => {
+                    let Some(&Known::List(a)) = flat.known.get(&rg(arr)) else {
+                        return Err(NotFlat::Never);
+                    };
+                    let mut list = flat.lists[a].clone();
+                    if list.tail.is_some() {
+                        return Err(NotFlat::Never);
+                    }
+                    if spread {
+                        let Some(&Known::List(v)) = flat.known.get(&rg(val)) else {
+                            return Err(NotFlat::Never);
+                        };
+                        list.head.extend_from_slice(&flat.lists[v].head);
+                        list.tail = flat.lists[v].tail;
+                        flat.iterates = true;
+                    } else {
+                        let to = flat.fresh(1)?;
+                        flat.copy(to, rg(val))?;
+                        list.head.push(to);
+                    }
+                    let list = flat.list(list);
+                    flat.known.insert(rg(arr), list);
                 }
                 Instr::ThisCheck { src: 0 } if made => {}
                 Instr::LoadNewTarget { dst } => {

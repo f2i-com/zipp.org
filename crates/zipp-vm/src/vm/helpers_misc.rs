@@ -711,7 +711,17 @@ pub(crate) extern "efiapi" fn jit_str_substring(
     if !vm.str_slice_is_intrinsic(mode & 1 != 0) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
-    str_substring_proven(vm, recv_bits, packed_args, mode)
+    str_substring_proven(vm, recv_bits, packed_args, mode, SliceOf::Named)
+}
+
+/// What a `slice` that finds its receiver to be no String may do.
+#[cfg(jit_native)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliceOf {
+    /// The callee is String's method, whatever the receiver is.
+    Str,
+    /// The method was looked for by its name, so an Array's is Array's.
+    Named,
 }
 
 /// [`jit_str_substring`] for a call whose callee is already known to be the
@@ -733,13 +743,13 @@ pub(crate) extern "efiapi" fn jit_str_substring_direct(
 ) -> u64 {
     // SAFETY: generated code passes its exclusive live VM pointer.
     let vm = unsafe { &mut *(vm as *mut Vm) };
-    str_substring_proven(vm, recv_bits, packed_args, mode)
+    str_substring_proven(vm, recv_bits, packed_args, mode, SliceOf::Str)
 }
 
 /// The body of [`jit_str_substring`] past its proof.
 #[cfg(jit_native)]
 #[inline(always)]
-fn str_substring_proven(vm: &mut Vm, recv_bits: u64, packed_args: u64, mode: u64) -> u64 {
+fn str_substring_proven(vm: &mut Vm, recv_bits: u64, packed_args: u64, mode: u64, of: SliceOf) -> u64 {
     let r = Value::from_bits(recv_bits);
     if !r.is_heap() {
         return crate::codegen::SELF_CALL_DEOPT;
@@ -761,7 +771,7 @@ fn str_substring_proven(vm: &mut Vm, recv_bits: u64, packed_args: u64, mode: u64
     // afterwards for the result's allocation; a collection moves nothing
     // else they hold.
     vm.maybe_gc();
-    str_slice_result(vm, r.heap_index(), bounds, mode & 1 != 0, true)
+    str_slice_result(vm, r.heap_index(), bounds, mode & 1 != 0, true, of)
 }
 
 /// Accept exact integral doubles as well as tagged integers. A multiplication
@@ -797,6 +807,7 @@ fn str_slice_result(
     (mut x, mut y): (i64, i64),
     is_slice: bool,
     flatten: bool,
+    of: SliceOf,
 ) -> u64 {
     use crate::codegen::SELF_CALL_DEOPT;
     // A direct whole-string request needs only a brand check. The mirror
@@ -807,6 +818,8 @@ fn str_slice_result(
     let (len, ascii) = match vm.heap.get(idx) {
         HeapObj::Str(s) => (s.units() as i64, s.is_ascii()),
         HeapObj::Cons { len, .. } => (*len as i64, false),
+        #[cfg(not(feature = "meter-only"))]
+        HeapObj::Array(_) if is_slice && of == SliceOf::Named => return arr_slice_asked(vm, idx, x, y),
         _ => return SELF_CALL_DEOPT,
     };
     if is_slice {
@@ -835,6 +848,54 @@ fn str_slice_result(
         }
     }
     str_slice_made(vm, idx, range, flatten)
+}
+
+/// `slice(x, y)` of the Array `idx`, `y` past every length for none: what
+/// `Vm::array_read_fast` asks of the Array and of the method, asked once, then
+/// a copy, in a ready Array where one has room for it.
+#[cfg(all(jit_native, not(feature = "meter-only")))]
+#[inline(never)]
+fn arr_slice_asked(vm: &mut Vm, idx: u32, x: i64, y: i64) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    let recv = Value::heap(idx);
+    if !arr_method_lane_enabled()
+        || vm.jit.metered()
+        || !vm.realm_global_objs.is_empty()
+        || !vm.obj_realm.is_empty()
+        || vm.native_callee_realm.is_some()
+        || vm.array_proto_has_index
+        || vm.arguments_objs.contains_key(&idx)
+        || vm.array_is_virtual(idx)
+        || !vm.array_species_is_default(recv)
+        || !vm.array_memo_is_intrinsic(5, "slice")
+    {
+        return SELF_CALL_DEOPT;
+    }
+    let HeapObj::Array(items) = vm.heap.get(idx) else { return SELF_CALL_DEOPT };
+    let len = items.len() as i64;
+    let at = |p: i64| if p < 0 { (p + len).max(0) } else { p.min(len) } as usize;
+    let (from, to) = (at(x), at(y));
+    let list = &items[from..to.max(from)];
+    if list.len() > SHORT_LIST {
+        let end = if y == i64::MAX { Value::UNDEFINED } else { Value::num(y as f64) };
+        return vm.array_slice_dense(idx, &[Value::num(x as f64), end]).map_or(SELF_CALL_DEOPT, |v| v.bits());
+    }
+    // Through the prototype a hole reads as `undefined`, and stays one here.
+    if Value::any_hole(list) {
+        return SELF_CALL_DEOPT;
+    }
+    let (n, mut few) = (list.len(), [Value::UNDEFINED; SHORT_LIST]);
+    few[..n].copy_from_slice(list);
+    rest_array(&mut vm.heap, true, &few[..n]).bits()
+}
+
+/// [`arr_slice_asked`] for `slice(...args)` of `idx`, whatever it is.
+#[cfg(all(jit_native, not(feature = "meter-only")))]
+pub(crate) fn arr_slice_of(vm: &mut Vm, idx: u32, args: &[Value]) -> Option<Value> {
+    let arg = |k: usize| args.get(k).copied().unwrap_or(Value::UNDEFINED);
+    let (x, y) = str_slice_indices(arg(0), arg(1))?;
+    let r = arr_slice_asked(vm, idx, x, y);
+    (r != crate::codegen::SELF_CALL_DEOPT).then(|| Value::from_bits(r))
 }
 
 /// The part `range` of the string in `idx`, in units, neither empty nor the
@@ -880,7 +941,7 @@ fn d3_str_sub_impl(
     let Some(bounds) = str_slice_indices(Value::from_bits(arg0_bits), Value::from_bits(arg1_bits)) else {
         return crate::codegen::SELF_CALL_DEOPT;
     };
-    str_slice_result(vm, r.heap_index(), bounds, is_slice, false)
+    str_slice_result(vm, r.heap_index(), bounds, is_slice, false, SliceOf::Named)
 }
 
 /// D3 zero-GC Win64 helper for `str.slice(a[, b])` (`arg1_bits = UNDEFINED` for 1-arg).
@@ -8065,7 +8126,7 @@ pub(crate) extern "efiapi" fn jit_str_trim_pure(vm: *mut core::ffi::c_void, obj_
     if to - from > 1 && (vm.heap.gc_requested() || vm.gc_stress) {
         return SELF_CALL_DEOPT;
     }
-    str_slice_result(vm, idx, (from as i64, to as i64), true, false)
+    str_slice_result(vm, idx, (from as i64, to as i64), true, false, SliceOf::Str)
 }
 
 /// The mirror word of the String `obj_bits` for `Op::GuardStrFn`: its bytes'
@@ -11979,7 +12040,7 @@ fn d3_str_slice(
     let Some(bounds) = str_slice_indices(Value::from_bits(arg0_bits), Value::from_bits(arg1_bits)) else {
         return SELF_CALL_DEOPT;
     };
-    str_slice_result(vm, idx, bounds, mode & 1 != 0, true)
+    str_slice_result(vm, idx, bounds, mode & 1 != 0, true, SliceOf::Str)
 }
 
 /// [`jit_str_at`] for `charAt`.
@@ -20806,6 +20867,27 @@ pub(crate) extern "efiapi" fn jit_window_close(vm: *mut core::ffi::c_void, new_b
     vm.regs.truncate(nb);
 }
 
+/// As many elements as a ready Array has room for.
+#[allow(dead_code)] // The metered and sandboxed builds make no short lists.
+pub(crate) const SHORT_LIST: usize = 4;
+#[cfg(not(feature = "safe-sandbox"))]
+const _: () = assert!(SHORT_LIST == crate::heap::READY_ARRAY_CAP);
+
+/// The Array of a rest parameter, holding `list`. `ready` says that a ready
+/// one will do (no other realm has objects).
+#[allow(dead_code)] // As `SHORT_LIST`.
+pub(crate) fn rest_array(heap: &mut crate::heap::Heap, ready: bool, list: &[Value]) -> Value {
+    #[cfg(not(feature = "safe-sandbox"))]
+    if ready && list.len() <= crate::heap::READY_ARRAY_CAP {
+        if let Some(idx) = heap.alloc_array_ready(list) {
+            return Value::heap(idx);
+        }
+    }
+    let _ = ready;
+    let list = heap.take_arr_from_slice(list);
+    Value::heap(heap.alloc_array_settled(list))
+}
+
 /// Allocate a rest-parameter `Array` from a raw pointer slice (used by
 /// `cross3_dyn_stub` for a `CROSS_DYN_REST_ARRAY` callee, and when a
 /// `CROSS_DYN_REST_APPLY` callee's arguments arrived from outside `vm.regs`,
@@ -20820,18 +20902,15 @@ pub(crate) extern "efiapi" fn jit_alloc_rest_from_ptr(
     len: u32,
 ) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Vm) };
-    let n = len as usize;
-    let extra = if n == 0 {
-        Vec::new()
+    let list = if len == 0 {
+        &[][..]
     } else {
-        let mut v = vm.heap.take_arr_buf(n);
-        for i in 0..n {
-            // SAFETY: caller guarantees `ptr` points to `n` valid Value bits.
-            v.push(Value::from_bits(unsafe { *ptr.add(i) }));
-        }
-        v
+        // SAFETY: the caller guarantees `len` live Values at `ptr`, in the
+        // register file or an Array's elements, which making an Array
+        // touches neither of.
+        unsafe { std::slice::from_raw_parts(ptr as *const Value, len as usize) }
     };
-    Value::heap(vm.heap.alloc_array_settled(extra)).bits()
+    rest_array(&mut vm.heap, vm.obj_realm.is_empty(), list).bits()
 }
 
 /// Materialize a deferred `CROSS_DYN_REST_APPLY` token sitting in `rreg` into

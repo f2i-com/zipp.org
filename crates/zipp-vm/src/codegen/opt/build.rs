@@ -1379,6 +1379,9 @@ pub(crate) enum Op {
         ctor: u16,
         arg_base: u16,
         argc: u16,
+        /// `super(...list)`: the register of the list, the arguments its
+        /// elements.
+        spread: Option<u16>,
         ip: u32,
         packed: u64,
     },
@@ -12622,6 +12625,7 @@ fn translate(
                     ctor,
                     arg_base,
                     argc,
+                    spread: None,
                     ip: ip as u32,
                     packed,
                 },
@@ -12635,19 +12639,27 @@ fn translate(
             };
             defs[0] = b.push_out(op, Rep::Tagged, Some(s));
         }
-        Instr::SuperCtorSpread { .. } => {
+        Instr::SuperCtorSpread { ctor, args, .. } => {
             let s = fs.id(b, defs);
-            defs[0] = b.push_out(
-                Op::CallOut {
+            let op = match f.super_ctors.and_then(|m| m.get(&ip)).copied() {
+                Some(plan) => Op::SuperCtorDirect {
+                    plan,
+                    ctor,
+                    arg_base: 0,
+                    argc: 13,
+                    spread: Some(args),
+                    ip: ip as u32,
+                    packed: 0,
+                },
+                None => Op::CallOut {
                     helper: helper(crate::vm::jit_cold_op_ic as *const ()),
                     ip: ip as u32,
                     packed: 0,
                     argc: 13,
                     lane: CallLane::None,
                 },
-                Rep::Tagged,
-                Some(s),
-            );
+            };
+            defs[0] = b.push_out(op, Rep::Tagged, Some(s));
         }
         // An int is its own key, and the access throws for a base that is
         // nullish.

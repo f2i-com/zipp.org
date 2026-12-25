@@ -123,7 +123,7 @@ impl<'p> Vm<'p> {
         self.ctor_level_names(class, &levels, 0, &mut found)?;
         let stores: Vec<(String, StoreSrc)> = found.names.into_iter().map(|k| (k, StoreSrc::Arg(0))).collect();
         let lane = self
-            .new_lane_proved(bits, ver, class, proto, &stores, &chain, Vec::new())
+            .new_lane_proved(bits, ver, class, proto, &stores, &chain, false, Vec::new())
             .ok_or(NotFlat::Never)?;
         // The guards name their slots by a 32-bit offset.
         let far = |slot: u32| i32::try_from(u64::from(slot) * 8).is_err();

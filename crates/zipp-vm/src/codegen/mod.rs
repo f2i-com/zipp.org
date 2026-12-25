@@ -1636,6 +1636,9 @@ pub struct NewLanePlan {
     pub epoch: u32,
     /// Heap slots and versions the proof read.
     pub hops: Vec<(u32, u32)>,
+    /// The constructors spread an argument list, whose iteration must still
+    /// be the built-in one.
+    pub iter: Option<ArrayIterWitnessSnap>,
     /// The instance's class, or for a plain function's its [[Prototype]].
     pub class: Option<u32>,
     pub proto: Option<u32>,
@@ -1913,8 +1916,8 @@ pub(crate) const CROSS_DYN_D3_SWITCH: u32 = 1 << 9;
 /// number of arguments in the callee's register `Jit::cross_areg`.
 pub(crate) const CROSS_DYN_ARGC: u32 = 1 << 10;
 /// In place of `CROSS_DYN_OK`: as that, for a caller that also builds the
-/// callee's rest Array (`rest_reg == param_count + 1`). Only
-/// `<stub:cross3_dyn>` does; the constructor stubs test `CROSS_DYN_OK`.
+/// callee's rest Array (`rest_reg == param_count + 1`), as
+/// `<stub:cross3_dyn>` and the constructor stubs do.
 pub(crate) const CROSS_DYN_REST_ARRAY: u32 = 1 << 11;
 /// With `CROSS_DYN_REST_ARRAY` or `CROSS_DYN_REST_APPLY`: the rest list is of
 /// all the arguments (`FuncProto::rest_all`).
@@ -2650,7 +2653,7 @@ pub struct ArraySpeciesSnap {
 
 /// Compile-time snapshot of `Vm::array_iter_witness` for zero-FFI inline
 /// `GetIterator` on plain dense Arrays in Tier O.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArrayIterWitnessSnap {
     pub arr_proto: u32,
     pub array_iter_proto: u32,

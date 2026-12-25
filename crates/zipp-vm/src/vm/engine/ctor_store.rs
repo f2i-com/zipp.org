@@ -230,6 +230,9 @@ pub(crate) struct CtorStore {
     /// function's own body. For a class with a parent, the class alone when
     /// there was no such body.
     chain: Vec<(u32, u32)>,
+    /// The body holds only while Array iteration is the built-in one
+    /// (`FlatConstruction::iterates`).
+    iterates: bool,
     /// How many times a class with a parent was read again because one of
     /// `chain` had moved.
     reads: u8,
@@ -247,6 +250,7 @@ struct Stores {
     keys: Vec<(String, StoreSrc)>,
     body: Option<StoreBody>,
     chain: Vec<(u32, u32)>,
+    iterates: bool,
 }
 
 /// The add way's proof for every store of a body into a fresh instance of
@@ -261,6 +265,8 @@ pub(crate) struct StoreProof {
     proto: u32,
     class_ver: u32,
     epoch: u32,
+    /// `CtorStore::iterates`.
+    iterates: bool,
     hops: Vec<(u32, u32)>,
     /// The shape after the last store and its shared key list.
     shape: u32,
@@ -727,24 +733,25 @@ impl<'p> Vm<'p> {
     /// What `scan` finds in the construction `fid` names (a function's body,
     /// or a class with a parent, [`DERIVED`]) for an instance of `class`, and
     /// the classes it then rests on: the function's own body first, then the
-    /// class's flat one (`ctor_flat`). `Err`: a body has yet to be compiled.
+    /// class's flat one (`ctor_flat`), then whether it spreads an argument
+    /// list. `Err`: a body has yet to be compiled.
     fn scan_construction<R>(
         &mut self,
         fid: u32,
         class: u32,
         scan: impl Fn(&crate::bytecode::FuncProto, bool) -> Option<R>,
-    ) -> Result<Option<(R, Vec<(u32, u32)>)>, super::ctor_flat::NotFlat> {
+    ) -> Result<Option<(R, Vec<(u32, u32)>, bool)>, super::ctor_flat::NotFlat> {
         // (The marks of a class with private methods are in its flat body.)
         if fid & DERIVED == 0 && (class == u32::MAX || !self.class_brands_instances(class)) {
             if let Some(found) = scan(self.func(fid as usize), false) {
-                return Ok(Some((found, Vec::new())));
+                return Ok(Some((found, Vec::new(), false)));
             }
         }
         if class == u32::MAX || !flat_ctor_enabled() {
             return Ok(None);
         }
         let flat = self.flat_construction(class)?;
-        Ok(scan(&flat.body, true).map(|found| (found, flat.hops)))
+        Ok(scan(&flat.body, true).map(|found| (found, flat.hops, flat.iterates)))
     }
 
     /// The stores of the construction `fid` names, for [`Self::ctor_store_new`].
@@ -756,7 +763,7 @@ impl<'p> Vm<'p> {
             None => scan_eval_body(p, flat).map(|(body, keys)| (keys, Some(body))),
         });
         match found {
-            Ok(found) => Some(found.map(|((keys, body), chain)| Stores { keys, body, chain })),
+            Ok(found) => Some(found.map(|((keys, body), chain, iterates)| Stores { keys, body, chain, iterates })),
             Err(NotFlat::Never) => Some(None),
             Err(NotFlat::Later) => None,
         }
@@ -773,9 +780,18 @@ impl<'p> Vm<'p> {
         proto: Option<u32>,
         keys: &[(String, StoreSrc)],
         chain: &[(u32, u32)],
+        iterates: bool,
         vals: Vec<crate::codegen::NewLaneVal>,
     ) -> Option<crate::codegen::NewLanePlan> {
-        let proof = self.prove_stores(class, proto.unwrap_or(u32::MAX), keys, chain)?;
+        #[cfg(not(feature = "safe-sandbox"))]
+        let iter = if iterates { Some(self.array_iter_witness_snap()?) } else { None };
+        #[cfg(feature = "safe-sandbox")]
+        let iter = None;
+        #[cfg(feature = "safe-sandbox")]
+        if iterates {
+            return None;
+        }
+        let proof = self.prove_stores(class, proto.unwrap_or(u32::MAX), keys, chain, iterates)?;
         crate::heap::val_slab_class(keys.len())?;
         let mut hops = proof.hops.clone();
         if class != u32::MAX && !hops.contains(&(class, proof.class_ver)) {
@@ -786,6 +802,7 @@ impl<'p> Vm<'p> {
             callee_ver,
             epoch: proof.epoch,
             hops,
+            iter,
             class: (class != u32::MAX).then_some(class),
             proto,
             shape: proof.shape,
@@ -800,7 +817,7 @@ impl<'p> Vm<'p> {
     fn plan_new_lane(&mut self, bits: u64, callee_ver: u32, argc: u16) -> Option<crate::codegen::NewLanePlan> {
         use crate::codegen::NewLaneVal;
         let (fid, class, proto) = self.new_target(bits)?;
-        let (keys, chain) = self.scan_construction(fid, class, scan_store_body).ok()??;
+        let (keys, chain, iterates) = self.scan_construction(fid, class, scan_store_body).ok()??;
         let vals = keys
             .iter()
             .map(|(_, src)| match *src {
@@ -810,7 +827,7 @@ impl<'p> Vm<'p> {
                 StoreSrc::Reg(r) => NewLaneVal::Reg(r),
             })
             .collect();
-        self.new_lane_proved(bits, callee_ver, class, proto, &keys, &chain, vals)
+        self.new_lane_proved(bits, callee_ver, class, proto, &keys, &chain, iterates, vals)
     }
 
     /// [`Self::plan_new_lanes`] for a callee whose body computes what it
@@ -825,7 +842,7 @@ impl<'p> Vm<'p> {
         argc: u16,
     ) -> Option<crate::codegen::LeafInlinePlan> {
         let (fid, class, proto) = self.new_target(bits)?;
-        let ((mut spliced, code, keys, vals), chain) = self
+        let ((mut spliced, code, keys, vals), chain, iterates) = self
             .scan_construction(fid, class, |p, flat| {
                 scan_compute_body(p, flat).map(|(code, keys, vals)| (p.clone(), code, keys, vals))
             })
@@ -848,7 +865,7 @@ impl<'p> Vm<'p> {
             return None;
         }
         let stores: Vec<(String, StoreSrc)> = keys.into_iter().map(|k| (k, StoreSrc::Arg(0))).collect();
-        let lane = self.new_lane_proved(bits, callee_ver, class, proto, &stores, &chain, vals)?;
+        let lane = self.new_lane_proved(bits, callee_ver, class, proto, &stores, &chain, iterates, vals)?;
         let reg_window = self.func(func_id as usize).reg_count;
         let mut consts = rustc_hash::FxHashMap::default();
         for ins in &body {
@@ -1024,6 +1041,7 @@ impl<'p> Vm<'p> {
                     entry.keys = Some(std::rc::Rc::from(s.keys));
                     entry.body = s.body.map(std::rc::Rc::new);
                     entry.chain = s.chain;
+                    entry.iterates = s.iterates;
                 }
                 None if class != u32::MAX => entry.chain = vec![(class, self.heap.version_of(class))],
                 None => {}
@@ -1052,8 +1070,9 @@ impl<'p> Vm<'p> {
                 if self.ctor_stores.get(&fid).is_some_and(|e| e.declined == Some(kind)) {
                     return None;
                 }
-                let chain = self.ctor_stores.get(&fid).map_or(Vec::new(), |e| e.chain.clone());
-                let Some(p) = self.prove_stores(class, proto_idx, &keys, &chain) else {
+                let (chain, iterates) =
+                    self.ctor_stores.get(&fid).map_or((Vec::new(), false), |e| (e.chain.clone(), e.iterates));
+                let Some(p) = self.prove_stores(class, proto_idx, &keys, &chain, iterates) else {
                     if let Some(e) = self.ctor_stores.get_mut(&fid) {
                         e.declined = Some(kind);
                     }
@@ -1138,6 +1157,7 @@ impl<'p> Vm<'p> {
             return false;
         }
         p.hops.iter().all(|&(h, v)| self.heap.version_of(h) == v)
+            && (!p.iterates || self.builtin_array_iter_pristine())
     }
 
     /// The add way's proof, for each stored name in turn, for a fresh
@@ -1152,8 +1172,9 @@ impl<'p> Vm<'p> {
         proto_idx: u32,
         keys: &[(String, StoreSrc)],
         chain: &[(u32, u32)],
+        iterates: bool,
     ) -> Option<StoreProof> {
-        if !self.deferred_ns_state.is_empty() {
+        if !self.deferred_ns_state.is_empty() || (iterates && !self.builtin_array_iter_pristine()) {
             return None;
         }
         let mut hops: Vec<(u32, u32)> = chain.to_vec();
@@ -1229,6 +1250,7 @@ impl<'p> Vm<'p> {
             proto: proto_idx,
             class_ver: if class != u32::MAX { self.heap.version_of(class) } else { 0 },
             epoch: self.class_proto_epoch,
+            iterates,
             hops,
             shape,
             plan,
