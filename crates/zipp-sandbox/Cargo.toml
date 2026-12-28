@@ -30,7 +30,7 @@ path = "src/main.rs"
 [dependencies]
 # Secure mode protects allocator metadata and enables stronger randomization
 # and integrity checks in mimalloc.
-mimalloc = { version = "0.1.52", default-features = false, features = ["secure"] }
+mimalloc = { version = "3.7.3", default-features = false, features = ["secure"] }
 # Reports what mimalloc has outstanding to the engine's heap ceiling.
 zipp-sandbox-alloc = { path = "alloc" }
 # Do not permit Cargo's default `jit` feature into this artifact. safe-sandbox
