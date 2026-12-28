@@ -148,6 +148,14 @@ impl Worker {
         Guard(self.clone())
     }
 
+    /// Start no thread, so that each job is done as it is submitted: for a
+    /// test of what a compiled body does, which on a busy machine could end
+    /// before the thread had run.
+    #[cfg(all(test, jit_native))]
+    pub(crate) fn work_alone(&self) {
+        self.0.lock().alone = true;
+    }
+
     /// Queue `job`, which makes body `body_gen` of `func_id`; without a
     /// thread to take it, do it now. A function with no body yet comes
     /// before those that have one.

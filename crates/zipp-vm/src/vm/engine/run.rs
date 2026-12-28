@@ -268,6 +268,7 @@ console.log("module-rec:" + sum);
         let ast = crate::front::parse_script(source).expect("script parses");
         let program = crate::compile::compile_main_program(&ast, source).expect("script compiles");
         let mut vm = Vm::new(&program);
+        vm.jit.opt_worker.work_alone();
         vm.run().expect("script runs");
         assert_eq!(vm.output, ["649488 649488 2"]);
         assert_ne!(vm.global_route_epoch, 0, "defining a property over a global slot moves the epoch");
