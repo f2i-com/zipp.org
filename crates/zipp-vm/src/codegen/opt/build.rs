@@ -297,6 +297,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) opt_non_d3: &'a rustc_hash::FxHashSet<u32>,
     /// Immutable evaluated ES module `const` global values (`gidx -> Value bits`).
     pub(crate) const_globals: &'a FxHashMap<u32, u64>,
+    /// `OptCallees::callbacks`.
+    pub(crate) callbacks: &'a FxHashMap<usize, (u8, u32)>,
     /// `OptCallees::folded_globals`.
     pub(crate) folded_globals: &'a rustc_hash::FxHashSet<u32>,
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
@@ -6473,23 +6475,43 @@ fn array_fn_sites(p: &FuncProto, inputs: &Inputs, inlined: &FxHashMap<usize, Inl
     m
 }
 
+/// Where the callback given to an array method comes from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum CallbackFrom {
+    /// Made for the call, of this function.
+    Made(u32),
+    /// Read from this global, a function of the program's or not.
+    Global(u32),
+}
+
 /// The array method (`arr_memo_id`) that the call at `ip` of `p` names, and
-/// the function it is given for a callback, made for that call: the closure's
-/// own instruction is among the last few before it.
-pub(crate) fn callback_at(p: &FuncProto, ip: usize) -> Option<(u8, u32)> {
+/// where its callback comes from: the instruction that puts it in place is
+/// among the last few before the call. (Reading a global can fail, so
+/// `list.map(name)` reads `map` first and is a `CallWithThis`.)
+pub(crate) fn callback_at(p: &FuncProto, ip: usize) -> Option<(u8, CallbackFrom)> {
     const FOR_EACH: u8 = 9;
     const BACK: usize = 6;
-    let Instr::CallMethod { name, arg_base, argc, .. } = *p.code.get(ip)? else { return None };
+    let (name, arg_base, argc) = match *p.code.get(ip)? {
+        Instr::CallMethod { name, arg_base, argc, .. } => (name, arg_base, argc),
+        Instr::CallWithThis { name, arg_base, argc, .. } if name != crate::bytecode::NO_NAME && super::opt_named_callback_enabled() => {
+            (name, arg_base, argc)
+        }
+        _ => return None,
+    };
     let memo = crate::vm::arr_callback_memo(p.string_constants.get(name as usize)?, argc)?;
     // A `forEach` that changes nothing is for nothing; any other second
     // argument but `reduce`'s seed is the callback's `this`.
     if memo == FOR_EACH || (argc != 1 && memo != ArrayLoop::REDUCE) {
         return None;
     }
-    let made = (ip.saturating_sub(BACK)..ip).rev().find(|&k| {
-        matches!(p.code[k], Instr::MakeFunc { dst, .. } | Instr::MakeClosure { dst, .. } | Instr::MakeArrow { dst, .. } if dst == arg_base)
+    let from = (ip.saturating_sub(BACK)..ip).rev().find_map(|k| match p.code[k] {
+        Instr::MakeFunc { dst, .. } | Instr::MakeClosure { dst, .. } | Instr::MakeArrow { dst, .. } if dst == arg_base => {
+            made_at(&p.code, k).map(CallbackFrom::Made)
+        }
+        Instr::LoadGlobal { dst, idx } if dst == arg_base && super::opt_named_callback_enabled() => Some(CallbackFrom::Global(idx)),
+        _ => None,
     })?;
-    Some((memo, made_at(&p.code, made)?))
+    Some((memo, from))
 }
 
 /// The function that the instruction at `ip` makes a closure of.
@@ -6573,6 +6595,10 @@ struct CallbackSite<'a> {
     code: &'a [Instr],
     ip: usize,
     const_globals: &'a FxHashMap<u32, u64>,
+    /// What of the callback is left to the call.
+    cold: Option<&'a PartialPlan>,
+    /// The method, where it was read before the arguments.
+    method: Option<V>,
 }
 
 /// What a loop with the callback in it does with each result.
@@ -6614,6 +6640,9 @@ impl ArrayLoop {
 
 /// Whether `callee`, which can be inlined (`inlinable_ops`), writes nothing
 /// that outlives it: that lets one write through, as the last thing done.
+///
+/// What is left of one inlined in part (`partial_inline_cold`, with no write
+/// let through) needs no such question.
 fn changes_nothing(callee: &super::OptCallee) -> bool {
     callee.proto.code.iter().enumerate().all(|(ip, i)| {
         !matches!(i, Instr::UpvalSet { .. } | Instr::SetProp { .. }) && ArrayFn::in_callee(callee, ip, i).is_none()
@@ -6931,16 +6960,26 @@ fn build_with(
     }
     if super::opt_callback_inline_enabled() && !all_generic {
         for ip in span.clone() {
-            let Some((memo, fid)) = callback_at(p, ip).filter(|_| !is_generic(inputs.generic, ip as u32)) else {
+            let Some(&(memo, fid)) = inputs.callbacks.get(&ip).filter(|_| !is_generic(inputs.generic, ip as u32)) else {
                 continue;
             };
-            let Some(callee) = inputs.callees.get(&fid).filter(|c| changes_nothing(c)) else {
+            let Some(callee) = inputs.callees.get(&fid) else {
                 continue;
             };
-            let cost = inlinable_ops(callee, fid, false, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack);
-            if let Some(cost) = cost.filter(|c| inline_budget + c <= MAX_INLINE_BUDGET) {
+            let room = MAX_INLINE_BUDGET - inline_budget;
+            let whole = inlinable_ops(callee, fid, false, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack);
+            if let Some(cost) = whole.filter(|&c| c <= room && changes_nothing(callee)) {
                 inline_budget += cost;
                 inline_at.insert(ip, InlinePlan::Callback { callee, fid, memo });
+            } else if let (Some(used), true) = (partial, whole.is_none() && super::opt_named_callback_enabled()) {
+                // An element the rest of it is needed for makes the call.
+                let part = partial_inline_cold(callee, fid, false, false, false, math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack);
+                if let Some((cost, cold)) = part.filter(|&(c, _)| c <= room) {
+                    inline_budget += cost;
+                    inline_at.insert(ip, InlinePlan::Callback { callee, fid, memo });
+                    partial_at.insert(ip, cold);
+                    used.set(true);
+                }
             }
         }
     }
@@ -11022,7 +11061,8 @@ fn translate(
             } else if let Some(&InlinePlan::Callback { callee, fid, memo }) = inline {
                 let o = b.tagged(defs[obj as usize]);
                 let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                let site = CallbackSite { callee, fid, memo, code: &f.p.code, ip, const_globals: f.const_globals };
+                let cold = b.partial_at.get(&ip).filter(|_| f.is_top).cloned();
+                let site = CallbackSite { callee, fid, memo, code: &f.p.code, ip, const_globals: f.const_globals, cold: cold.as_ref(), method: None };
                 b.inline_callback(&site, o, &args, s, f.i32_spec_for_inline(ip), f.callees, |b, cb, s| {
                     let mut defs = defs.to_vec();
                     defs[arg_base as usize] = cb;
@@ -11203,7 +11243,7 @@ fn translate(
             } else {
                 crate::vm::jit_call_with_this_cross as *const ()
             };
-            let fallback_op = || Op::CallOut {
+            let call_with = |defs: &[V]| Op::CallOut {
                 helper: helper(call_helper),
                 ip: ip as u32,
                 packed: ((this_v as u64) << 32) | ((callee as u64) << 16) | arg_base as u64,
@@ -11229,7 +11269,29 @@ fn translate(
                     d3_cached: None,
                 },
             };
+            let fallback_op = || call_with(defs);
             defs[dst as usize] = match inline {
+                Some(&InlinePlan::Callback { callee: callee_info, fid, memo }) => {
+                    let o = b.tagged(defs[this_v as usize]);
+                    let method = b.tagged(defs[callee as usize]);
+                    let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                    let cold = b.partial_at.get(&ip).filter(|_| f.is_top).cloned();
+                    let site = CallbackSite {
+                        callee: callee_info,
+                        fid,
+                        memo,
+                        code: &f.p.code,
+                        ip,
+                        const_globals: f.const_globals,
+                        cold: cold.as_ref(),
+                        method: Some(method),
+                    };
+                    b.inline_callback(&site, o, &args, s, f.i32_spec_for_inline(ip), f.callees, |b, cb, s| {
+                        let mut defs = defs.to_vec();
+                        defs[arg_base as usize] = cb;
+                        b.push_out(call_with(&defs), Rep::Tagged, Some(s))
+                    })?
+                }
                 Some(&InlinePlan::Single(callee_info, Site::Call { fid })) => {
                     let cv = b.tagged(defs[callee as usize]);
                     let fid_proven = matches!(
@@ -13961,7 +14023,7 @@ impl Builder<'_> {
         callees: &FxHashMap<u32, super::OptCallee>,
         call_out: impl FnOnce(&mut Self, V, u32) -> V,
     ) -> Option<V> {
-        let &CallbackSite { callee, fid, memo, code, ip, const_globals } = site;
+        let &CallbackSite { callee, fid, memo, code, ip, const_globals, cold, method } = site;
         let what = ArrayLoop::of(memo)?;
         let none = BlockMemos::default();
         let tag = |b: &mut Self, v: Value| b.konst(Op::ConstTagged(v.bits()), Rep::Tagged);
@@ -13989,8 +14051,14 @@ impl Builder<'_> {
             None => s,
         };
         let mut misses = Vec::new();
-        if made.is_none() {
-            let same = self.emit(Op::IsFid { v: cb, fid }, Rep::Bool);
+        let intrinsic = match method {
+            // Its place in the table is what `cb_start` looks at too.
+            Some(m) => Some((m, *self.heap.arr_callback_bits.get(usize::from(memo).checked_sub(8)?).filter(|&&bits| bits != 0)?)),
+            None => None,
+        };
+        let same_method = intrinsic.map(|(m, bits)| self.emit(Op::StrictEqBits(true, m, bits), Rep::Bool));
+        let same_callback = made.is_none().then(|| self.emit(Op::IsFid { v: cb, fid }, Rep::Bool));
+        for same in [same_method, same_callback].into_iter().flatten() {
             let from = self.cur_block;
             self.end_block(Term::Branch { cond: same, t: from + 1, f: COLD_EXIT });
             misses.push(from);
@@ -14051,7 +14119,8 @@ impl Builder<'_> {
             (ArrayLoop::Reduce, Some(acc)) => vec![acc, v, i, arr],
             _ => vec![v, i, arr],
         };
-        let r = self.inline_call(callee, fid, Some(cb), undef, &given, s, i32_spec_blame, callees, 1, None)?;
+        let part = cold.map(|plan| (plan, &mut misses));
+        let r = self.inline_call(callee, fid, Some(cb), undef, &given, s, i32_spec_blame, callees, 1, part)?;
         // The answers there are, by the blocks they come from.
         let mut answers: Vec<(B, V)> = Vec::new();
         let acc_next = match what {

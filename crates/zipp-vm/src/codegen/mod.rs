@@ -9880,7 +9880,7 @@ mod opt;
 pub(crate) use opt::worker::{Guard as OptWorkerGuard, Worker as OptWorker};
 pub(crate) use opt::{opt_ta_lane_enabled, plain_loop_op, result_reg, site_ip};
 pub(crate) use opt::{
-    admits as opt_admits, callback_at as opt_callback_at, numeric_operands, opt_callback_inline_enabled, opt_bigint_enabled, opt_builtin_const_prop_enabled,
+    admits as opt_admits, callback_at as opt_callback_at, CallbackFrom, numeric_operands, opt_callback_inline_enabled, opt_bigint_enabled, opt_builtin_const_prop_enabled,
     opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,
     has_partial_tail as opt_has_partial_tail, opt_counter_candidate, opt_dispatch_site, opt_keyed_harvest_enabled,
     opt_str_from_char_enabled, plan_callee_ids as opt_plan_callee_ids,

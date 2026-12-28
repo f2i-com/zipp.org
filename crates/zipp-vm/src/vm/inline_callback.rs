@@ -68,6 +68,20 @@ pub(crate) extern "efiapi" fn jit_cb_take(vm: *mut core::ffi::c_void, n: u32) ->
 }
 
 impl Vm<'_> {
+    /// The function a callback from `from` is of. For a global, the one it
+    /// holds now: a guess, which the loop checks before it starts.
+    pub(crate) fn callback_fid(&self, from: crate::codegen::CallbackFrom) -> Option<u32> {
+        let slot = match from {
+            crate::codegen::CallbackFrom::Made(fid) => return Some(fid),
+            crate::codegen::CallbackFrom::Global(slot) => slot,
+        };
+        let held = self.globals.get(slot as usize).filter(|v| v.is_heap())?;
+        let (HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. }) = *self.heap.get(held.heap_index()) else {
+            return None;
+        };
+        (fid < crate::heap::FID_MIRROR_FUNC_MAX).then_some(fid)
+    }
+
     fn cb_start(&mut self, recv: Value, kind: u32) -> Option<usize> {
         let memo = kind as u8;
         let (name, lane) = (arr_callback_name(memo)?, arr_callback_lane(memo)?);

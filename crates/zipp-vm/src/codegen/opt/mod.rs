@@ -33,7 +33,7 @@ pub(crate) mod worker;
 
 use rustc_hash::FxHashMap;
 
-pub(crate) use build::{array_fns_ready, callback_at, numeric_operands, plain_loop_op, result_reg, site_ip, OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
+pub(crate) use build::{array_fns_ready, callback_at, CallbackFrom, numeric_operands, plain_loop_op, result_reg, site_ip, OsrEntry, OsrKind, MAX_POLY_INLINE_ARMS as MAX_CLASS_ARMS};
 pub(super) use osr::OsrLoop;
 pub(crate) use osr::{opt_osr_enabled, OsrState};
 
@@ -216,6 +216,9 @@ pub(crate) struct OptCallees<'a> {
     /// Permanently immutable, initialized ES module global slots
     /// (`global_idx -> Value bits`) folded to constants in Tier O.
     pub(crate) const_globals: FxHashMap<u32, u64>,
+    /// The calls of array methods, each with its method and the function its
+    /// callback is, or was when this was planned (`callback_at`).
+    pub(crate) callbacks: FxHashMap<usize, (u8, u32)>,
     /// Those of them something may still write (`Vm::foldable_fn_global`):
     /// each read has a guard (`Op::RouteGuard`), and the write that comes
     /// takes every body out of use.
@@ -454,6 +457,12 @@ env_off_switch! {
 #[cfg(feature = "safe-sandbox")]
 pub(crate) fn opt_callback_inline_enabled() -> bool {
     false
+}
+
+env_off_switch! {
+    /// Run in line only a callback made for the call, and only a whole one:
+    /// not `list.filter(isElement)`, nor the parts of one that change nothing.
+    fn opt_named_callback_enabled() = "ZIPP_NO_OPT_NAMED_CALLBACK"
 }
 
 env_off_switch! {
@@ -1710,6 +1719,7 @@ pub(crate) fn make(env: &Env, plans: &super::CompilePlans) -> Option<Made> {
         class_read,
         opt_non_d3: &env.opt_non_d3,
         const_globals: &callees.const_globals,
+        callbacks: &callees.callbacks,
         folded_globals: &callees.folded_globals,
         const_global_fids: &callees.const_global_fids,
         const_rooted_fns: &callees.const_rooted_fns,
