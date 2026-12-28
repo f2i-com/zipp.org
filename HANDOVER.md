@@ -14,6 +14,15 @@ might have taken the function later (`Jit::regions_first`). Neither `bench/apps`
 the small programs hold such a loop, `bench/rust/mandelbrot.rs` does: run
 `bench/rust/bench.py` against the last release before every release.
 
+v0.0.57 (29 December 2026, Round 93) made four things faster: functions assigned to
+a class's prototype (`Vm::class_live_method`), sloppy methods on objects without a
+shared layout (`heap::object_tags`), array callbacks given by name (`opt::callback_at`)
+and arrow callbacks that read a property, whose closure is not made any more
+(`op_allows_virt_fs`). Keeping ready-made objects over a minor collection was tried
+again, did not help the applications and was dropped. The measurements below are
+older. Time a build against a copy of itself first: on a busy computer two identical
+builds differed by up to 7%.
+
 ## Where things stand
 
 Windows x86-64, lower quartile in milliseconds over 64 (LinkeDOM) or 32 processes
