@@ -3409,16 +3409,7 @@ impl<'p> Vm<'p> {
                     if self.method_is_generic(recv, "toString", native::PROTO_TO_STRING)? {
                         // Honour a string `@@toStringTag` (`[object Cool]`), matching
                         // the Object.prototype.toString value form.
-                        let tag = self.object_to_string_tag(recv)?;
-                        let total = tag
-                            .len()
-                            .checked_add(9)
-                            .ok_or_else(|| Thrown::from_static("RangeError: Invalid string length"))?;
-                        let mut out = self.guest_string_with_capacity(total)?;
-                        out.push_str("[object ");
-                        out.push_str(&tag);
-                        out.push(']');
-                        return Ok(Some(self.alloc_str(out)));
+                        return self.object_to_string_text(recv).map(Some);
                     }
                 }
             }
@@ -3759,14 +3750,28 @@ impl<'p> Vm<'p> {
             && matches!(self.heap.get(m.heap_index()), HeapObj::Native(id) if *id == generic_id))
     }
 
-    /// `Object.prototype.toString`'s tag: the builtin tag (Array/Function/Error/…),
-    /// overridden by a string `@@toStringTag` if present. (`[object <tag>]`.)
-    pub(crate) fn object_to_string_tag(&mut self, this: Value) -> Result<String, Thrown> {
+    /// `Object.prototype.toString`: `[object <tag>]`.
+    pub(crate) fn object_to_string_text(&mut self, this: Value) -> Result<Value, Thrown> {
+        let tag = self.object_to_string_tag(this)?;
+        let total = tag
+            .len()
+            .checked_add(9)
+            .ok_or_else(|| Thrown::from_static("RangeError: Invalid string length"))?;
+        let mut out = self.guest_string_with_capacity(total)?.into_bytes();
+        out.extend_from_slice(b"[object ");
+        out.extend_from_slice(&tag);
+        out.push(b']');
+        Ok(self.alloc_wtf8_str(out))
+    }
+
+    /// The tag of `Object.prototype.toString`: the builtin tag (Array/Function/Error/…),
+    /// overridden by a string `@@toStringTag` if present, as WTF-8.
+    fn object_to_string_tag(&mut self, this: Value) -> Result<std::borrow::Cow<'static, [u8]>, Thrown> {
         if this.is_undefined() {
-            return Ok("Undefined".to_string());
+            return Ok(b"Undefined".into());
         }
         if this.is_null() {
-            return Ok("Null".to_string());
+            return Ok(b"Null".into());
         }
         // A callable object that isn't one of the explicit function heap variants —
         // notably a built-in constructor global (Array/Map/Temporal.PlainDate/…),
@@ -3860,10 +3865,10 @@ impl<'p> Vm<'p> {
         if let Some(src) = tag_src {
             let tag = self.get_prop(src, "@@toStringTag")?;
             if tag.is_heap() && self.heap.is_str_like(tag.heap_index()) {
-                return Ok(self.display(tag));
+                return Ok(self.to_wtf8_string(tag)?.into());
             }
         }
-        Ok(builtin.to_string())
+        Ok(builtin.as_bytes().into())
     }
 
     pub(crate) fn ta_len_kind(&self, idx: u32) -> (usize, u8) {

@@ -1886,16 +1886,18 @@ impl<'p> Vm<'p> {
                 // borrowed while quote expansion is streamed into the single
                 // admitted output buffer; `replace` + two `format!` temporaries
                 // could otherwise multiply a near-limit guest string.
+                // Both are WTF-8, so a lone surrogate stays what it is. (Every
+                // part ends in ASCII: no two halves meet.)
                 let aval = match attr {
-                    Some(_) => Some(self.to_js_string(arg0)?),
+                    Some(_) => Some(self.to_wtf8_string(arg0)?),
                     None => None,
                 };
+                let body = js_recv.as_bytes();
                 let mut total = checked_string_output_add(0, 1 + tag.len() + 1)?; // <tag>
                 if let (Some(aname), Some(aval)) = (attr, aval.as_deref()) {
                     total = checked_string_output_add(total, 1 + aname.len() + 2)?; // name="
                     total = checked_string_output_add(total, aval.len())?;
                     let quote_growth = aval
-                        .as_bytes()
                         .iter()
                         .filter(|&&b| b == b'"')
                         .count()
@@ -1904,31 +1906,31 @@ impl<'p> Vm<'p> {
                     total = checked_string_output_add(total, quote_growth)?;
                     total = checked_string_output_add(total, 1)?; // closing quote
                 }
-                total = checked_string_output_add(total, s.len())?;
+                total = checked_string_output_add(total, body.len())?;
                 total = checked_string_output_add(total, 2 + tag.len() + 1)?; // </tag>
 
-                let mut out = self.guest_string_with_capacity(total)?;
-                out.push('<');
-                out.push_str(tag);
+                let mut out = self.guest_string_with_capacity(total)?.into_bytes();
+                out.push(b'<');
+                out.extend_from_slice(tag.as_bytes());
                 if let (Some(aname), Some(aval)) = (attr, aval.as_deref()) {
-                    out.push(' ');
-                    out.push_str(aname);
-                    out.push_str("=\"");
-                    for (i, part) in aval.split('"').enumerate() {
+                    out.push(b' ');
+                    out.extend_from_slice(aname.as_bytes());
+                    out.extend_from_slice(b"=\"");
+                    for (i, part) in aval.split(|&b| b == b'"').enumerate() {
                         if i != 0 {
-                            out.push_str("&quot;");
+                            out.extend_from_slice(b"&quot;");
                         }
-                        out.push_str(part);
+                        out.extend_from_slice(part);
                     }
-                    out.push('"');
+                    out.push(b'"');
                 }
-                out.push('>');
-                out.push_str(s);
-                out.push_str("</");
-                out.push_str(tag);
-                out.push('>');
+                out.push(b'>');
+                out.extend_from_slice(body);
+                out.extend_from_slice(b"</");
+                out.extend_from_slice(tag.as_bytes());
+                out.push(b'>');
                 debug_assert_eq!(out.len(), total);
-                Ok(Some(self.alloc_str(out)))
+                Ok(Some(self.alloc_wtf8_str(out)))
             }
             _ => Ok(None),
         }

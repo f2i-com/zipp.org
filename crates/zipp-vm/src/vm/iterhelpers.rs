@@ -21,10 +21,10 @@ impl<'p> Vm<'p> {
         v: Value,
     ) -> Result<(), Thrown> {
         if !self.is_object_value(this) {
-            return Err(Thrown::join3("TypeError: setter for '", &*key, "' called on a non-object receiver"));
+            return Err(Thrown::join3("TypeError: setter for '", &*guest_key_message(key), "' called on a non-object receiver"));
         }
         if this.is_heap() && this.heap_index() == home {
-            return Err(Thrown::join3("TypeError: Cannot assign to read only property '", &*key, "'"));
+            return Err(Thrown::join3("TypeError: Cannot assign to read only property '", &*guest_key_message(key), "'"));
         }
         // [[GetOwnProperty]]: trap-aware for a Proxy receiver (the gOPD trap
         // is observable), else the ordinary descriptor lookup.

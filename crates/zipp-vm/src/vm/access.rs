@@ -882,7 +882,7 @@ impl<'p> Vm<'p> {
     /// strict-mode assignment throws a TypeError.
     pub(crate) fn reject_write(&self, key: &str, strict: bool) -> Result<bool, Thrown> {
         if strict {
-            return Err(Thrown::join3("TypeError: Cannot assign to read only property '", guest_key_text(key), "' of object"));
+            return Err(Thrown::join3("TypeError: Cannot assign to read only property '", &*guest_key_message(key), "' of object"));
         }
         Ok(false)
     }

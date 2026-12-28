@@ -236,6 +236,14 @@ pub(crate) fn guest_key_text(k: &str) -> &str {
     }
 }
 
+/// [`guest_key_text`] for an error message, each lone surrogate as U+FFFD.
+pub(crate) fn guest_key_message(k: &str) -> std::borrow::Cow<'_, str> {
+    match surrogate_key_text(k) {
+        Some(b) => crate::heap::wtf8_into_lossy_string(b).into(),
+        None => guest_key_text(k).into(),
+    }
+}
+
 pub(crate) fn len_value(n: usize) -> Value {
     if n <= i32::MAX as usize {
         Value::int(n as i32)

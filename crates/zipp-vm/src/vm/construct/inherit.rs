@@ -1138,7 +1138,7 @@ impl<'p> Vm<'p> {
         // silent no-op at a sloppy one (an object-literal method in sloppy code).
         let kv = self.key_to_value(key);
         if !self.ordinary_set_with_receiver(proto, kv, v, this)? && strict {
-            return Err(Thrown::join3("TypeError: Cannot assign to read only property '", &*key, "' of object"));
+            return Err(Thrown::join3("TypeError: Cannot assign to read only property '", &*guest_key_message(key), "' of object"));
         }
         Ok(())
     }

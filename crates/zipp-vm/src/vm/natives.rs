@@ -2186,16 +2186,7 @@ impl<'p> Vm<'p> {
                 self.to_object(this)?
             }
             PROTO_TO_STRING => {
-                let tag = self.object_to_string_tag(this)?;
-                let total = tag
-                    .len()
-                    .checked_add(9)
-                    .ok_or_else(|| Thrown::from_static("RangeError: Invalid string length"))?;
-                let mut out = self.guest_string_with_capacity(total)?;
-                out.push_str("[object ");
-                out.push_str(&tag);
-                out.push(']');
-                self.alloc_str(out)
+                self.object_to_string_text(this)?
             }
             ERROR_TO_STRING => {
                 // Step 2: a non-Object receiver is a TypeError (before any Get).
@@ -4448,7 +4439,7 @@ impl<'p> Vm<'p> {
                 self.alloc_str(out)
             }
             GLOBAL_UNESCAPE => {
-                let s = self.to_js_string(a0)?;
+                let s = self.to_wtf8_string(a0)?;
                 self.admit_native_work(s.len() as u64)?;
                 self.preflight_guest_string_size(s.len())?;
                 let r = unescape_str(&s)?;
@@ -6025,7 +6016,7 @@ impl<'p> Vm<'p> {
             None
         };
         let nv = match name_units {
-            Some(n) if n > 64 => {
+            Some(n) if n > 64 || !self.heap.str_wtf8_cow(name_get.heap_index()).is_some_and(|s| crate::heap::wtf8_is_wellformed(&s)) => {
                 let prefix = self.alloc_str("bound ".to_string());
                 self.add_values(prefix, name_get)?
             }
@@ -6881,16 +6872,7 @@ impl<'p> Vm<'p> {
             return Ok(if self.is_callable(f) {
                 self.call_value(f, recv, &[])?
             } else {
-                let tag = self.object_to_string_tag(recv)?;
-                let total = tag
-                    .len()
-                    .checked_add(9)
-                    .ok_or_else(invalid_native_string_length)?;
-                let mut out = self.guest_string_with_capacity(total)?;
-                out.push_str("[object ");
-                out.push_str(&tag);
-                out.push(']');
-                self.alloc_str(out)
+                self.object_to_string_text(recv)?
             });
         }
         if kind == 2 {
@@ -7210,8 +7192,9 @@ fn escape_str_into(s: &[u8], out: &mut String) {
 /// `%XX` (a unit < 256); any other character passes through unchanged. Building
 /// directly as WTF-8 avoids the former pair of input-sized `Vec<u16>`
 /// temporaries and preserves decoded lone surrogates instead of replacing them.
-fn unescape_str(s: &str) -> Result<crate::heap::JsStr, Thrown> {
-    let bytes = s.as_bytes();
+/// `bytes` is WTF-8: a lone surrogate stays one, and pairs with an escaped one
+/// beside it.
+fn unescape_str(bytes: &[u8]) -> Result<crate::heap::JsStr, Thrown> {
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(bytes.len())
         .map_err(|_| Thrown::from_static("RangeError: string allocation failed"))?;
@@ -7245,12 +7228,9 @@ fn unescape_str(s: &str) -> Result<crate::heap::JsStr, Thrown> {
                 }
             }
         }
-        let c = s[i..]
-            .chars()
-            .next()
-            .expect("byte index remains a char boundary");
-        crate::heap::wtf8_push_cp(&mut out, u32::from(c));
-        i += c.len_utf8();
+        let (cp, len) = crate::heap::wtf8_decode(bytes, i);
+        crate::heap::wtf8_push_cp(&mut out, cp);
+        i += len;
     }
     debug_assert!(out.len() <= bytes.len());
     Ok(crate::heap::JsStr::from_wtf8(out))
