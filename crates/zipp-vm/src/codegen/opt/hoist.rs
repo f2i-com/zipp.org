@@ -8589,11 +8589,11 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::ShapeValsAny { .. }
             | Op::LoadSlot { .. }
             | Op::GetPropShape {
-                slow: PropSlow::Deopt,
+                slow: PropSlow::Deopt | PropSlow::InlineMega { .. },
                 ..
             }
             | Op::GetPropPoly {
-                slow: PropSlow::Deopt,
+                slow: PropSlow::Deopt | PropSlow::InlineMega { .. },
                 ..
             }
             | Op::InlineMegaGetProp { .. }
