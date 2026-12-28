@@ -3290,6 +3290,60 @@ pub(crate) fn array_layout() -> Option<ArrayLayout> {
     })
 }
 
+/// The first byte of a `HeapObj` slot that holds an ordinary object, an
+/// Array, a typed array and a Date, for emitted code that has to tell an
+/// object from a string, a Symbol or a BigInt where the slot's mirror says
+/// nothing: an object in dictionary mode shares its cleared mirror with a
+/// rope. `None` (fail-closed) unless that byte is the variant's tag in this
+/// binary: the same for every payload tried, and no other variant's.
+#[cfg(jit_native)]
+pub(crate) fn object_tags() -> Option<[u8; 4]> {
+    static TAGS: std::sync::OnceLock<Option<[u8; 4]>> = std::sync::OnceLock::new();
+    *TAGS.get_or_init(|| {
+        if std::mem::size_of::<HeapObj>() != 64 {
+            return None;
+        }
+        // The common first byte of `objs`, all alive at once so that their
+        // boxes lie apart.
+        let tag = |objs: Vec<HeapObj>| -> Option<u8> {
+            let mut tags = objs.iter().map(|o| {
+                // SAFETY: a byte of a live value; volatile, since it may be
+                // one the variant leaves unwritten (which then differs or
+                // clashes below, and the probe fails).
+                unsafe { std::ptr::from_ref(std::hint::black_box(o)).cast::<u8>().read_volatile() }
+            });
+            let first = tags.next()?;
+            tags.all(|t| t == first).then_some(first)
+        };
+        let array = |n: usize| HeapObj::Array(vec![Value::int(7); n]);
+        let view = |n: usize| HeapObj::TypedArray {
+            buffer: n as u32,
+            kind: n as u8,
+            byte_offset: n * 8,
+            length: n * 3,
+        };
+        let object = tag((0..16).map(|_| HeapObj::Object(Box::new(ObjMap::new()))).collect())?;
+        let array = tag((0..16).map(array).collect())?;
+        let view = tag((0..16).map(view).collect())?;
+        let date = tag([0.0, -1.5, f64::NAN, 1.7e12].map(HeapObj::Date).into())?;
+        let others = [
+            tag(["", "a", "a longer text than fits in place, so that it is on the heap", "\u{e9}"]
+                .map(|s| HeapObj::Str(JsStr::new(s.to_string())))
+                .into())?,
+            tag([(0, 0, 0), (1, 2, 30), (u32::MAX, u32::MAX, usize::MAX)]
+                .map(|(left, right, len)| HeapObj::Cons { left, right, len })
+                .into())?,
+            tag([0, 1, -1, i128::MAX].map(HeapObj::BigInt).into())?,
+            tag([1u32, 90, 200].map(|bits| HeapObj::BigIntBig((num_bigint::BigInt::from(1) << bits).into())).into())?,
+            tag([0, 1, 0x00ff_ffff].map(HeapObj::Func).into())?,
+        ];
+        let tags = [object, array, view, date];
+        let all: Vec<u8> = tags.iter().chain(&others).copied().collect();
+        let apart = (1..all.len()).all(|i| !all[..i].contains(&all[i]));
+        apart.then_some(tags)
+    })
+}
+
 /// Probed byte offsets of `HeapObj::Closure`'s inline fields within a `HeapObj`
 /// slot, for inline `MakeClosure`/`MakeArrow` and `Upvals::Vals` reads.
 #[cfg(jit_native)]
@@ -28944,6 +28998,16 @@ mod tests {
         c.set("beta", Value::num(2.0));
         c.set("alpha", Value::num(1.0));
         assert_ne!(a.shape(), c.shape());
+    }
+
+    /// Emitted code falls back to declining where a probe fails, which only
+    /// costs time, so nothing else would tell.
+    #[cfg(jit_native)]
+    #[test]
+    fn layout_probes_hold_in_this_binary() {
+        assert!(object_tags().is_some());
+        assert!(array_layout().is_some());
+        assert!(closure_layout().is_some());
     }
 
     #[test]

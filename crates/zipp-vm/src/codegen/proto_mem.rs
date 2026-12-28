@@ -16015,12 +16015,34 @@ pub(crate) fn emit_cross3_dyn_stub(
         // What a sloppy function called on nothing passes on as its `this`.
         ; cmp rdx, [rdi + JIT_GLOBAL_THIS_BITS_OFFSET as i32]
         ; je => this_ready
-        ; cmp eax, DWORD [rdi + crate::vm::host_api::JIT_ARR_MIRROR_LEN_OFFSET as i32]
-        ; jae => decline_pop
-        ; mov r8, [rdi + crate::vm::host_api::JIT_ARR_MIRROR_RAW_OFFSET as i32]
-        ; shl rax, 4
-        ; cmp QWORD [r8 + rax], 0
-        ; jne => this_ready
+    );
+    // A cleared mirror: an object in dictionary mode (one with a deleted
+    // key, or a constant table whose methods compiled code reads as
+    // constants), an array, or a string, Symbol or BigInt. The slot's own
+    // tag tells them apart (`object_tags`: 64-byte slots).
+    if let Some(tags) = crate::heap::object_tags() {
+        dynasm!(ops
+            ; shl rax, 6
+            ; add rax, [rdi + crate::vm::host_api::JIT_OBJS_RAW_OFFSET as i32]
+            ; movzx eax, BYTE [rax]
+        );
+        for tag in tags {
+            dynasm!(ops
+                ; cmp eax, i32::from(tag)
+                ; je => this_ready
+            );
+        }
+    } else {
+        dynasm!(ops
+            ; cmp eax, DWORD [rdi + crate::vm::host_api::JIT_ARR_MIRROR_LEN_OFFSET as i32]
+            ; jae => decline_pop
+            ; mov r8, [rdi + crate::vm::host_api::JIT_ARR_MIRROR_RAW_OFFSET as i32]
+            ; shl rax, 4
+            ; cmp QWORD [r8 + rax], 0
+            ; jne => this_ready
+        );
+    }
+    dynasm!(ops
         ; jmp => decline_pop
 
         ; => not_direct_fn
