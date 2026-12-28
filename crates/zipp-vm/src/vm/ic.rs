@@ -1364,7 +1364,7 @@ impl<'p> Vm<'p> {
             }
             cur = c.parent;
         }
-        false
+        !is_getter && self.class_live_method(class, key).is_some_and(|v| v.bits() == want_bits)
     }
 
     /// The class-method read the `GetProp` or `CallMethod` at
@@ -2202,14 +2202,28 @@ impl<'p> Vm<'p> {
                     let mut hops = [(0u32, 0u32); 5];
                     match self.class_chain_proof(idx, class, key, &mut hops, true) {
                         Some(n) => Walked::ClassMiss { class, nhops: n as u8, hops },
-                        None => Walked::No,
+                        None => self.ic_walk_live_method(class, key),
                     }
                 }
-                _ => Walked::No, // live level, setter-only accessor → slow path
+                // A function assigned to a class's prototype object, or a
+                // level whose tables are retired (`C.prototype.m = f` over a
+                // declared `m`).
+                ClassLookup::Miss | ClassLookup::Live(_) => self.ic_walk_live_method(class, key),
+                _ => Walked::No, // setter-only accessor → slow path
             };
         }
         // Plain-object proto_of chain, recording (idx, version) per hop.
         self.ic_walk_chain(idx, key)
+    }
+
+    /// [`Self::ic_walk`] of an instance of `class` where no member table has
+    /// the answer: a function on a class's prototype object is a class
+    /// method to every cache.
+    fn ic_walk_live_method(&self, class: u32, key: &str) -> Walked {
+        match self.class_live_method(class, key) {
+            Some(callee) => Walked::ClassMethod { class, callee },
+            None => Walked::No,
+        }
     }
 }
 
@@ -5685,6 +5699,11 @@ impl<'p> Vm<'p> {
                         }
                     }
                     None => {
+                        // A function on a prototype object is a writable data
+                        // property, which the write shadows with an append.
+                        if let Some(p) = self.ic_add_class_fill(func_id, ip, recv, key) {
+                            return self.ic_apply_set(p, key, val);
+                        }
                         self.ic_note_miss(func_id, ip);
                         SetAct::None
                     }

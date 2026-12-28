@@ -164,6 +164,12 @@ pub(crate) enum ClassLookup {
     Miss,
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_LIVE_METHOD=1`: a function assigned to a class's prototype
+    /// object is looked up on every call.
+    fn live_method_enabled() = "ZIPP_NO_LIVE_METHOD"
+}
+
 /// Ways of [`Vm::chain_cached`]'s table.
 pub(crate) const CHAIN_CACHE_SLOTS: usize = 512;
 
@@ -1769,6 +1775,81 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// The plain function an instance of `class` inherits as `key` from the
+    /// prototype object of `class` or of a class it extends, where no member
+    /// table answers: `C.prototype.m = function () {}`, or a declared method
+    /// assigned anew. `None` for an accessor, for any other value, and for a
+    /// key found past the classes' own prototype objects.
+    ///
+    /// The caller may cache the answer for the class as it caches a declared
+    /// method: every prototype object the walk read remembers the key
+    /// (`LiveKeys`), so a change of it there moves the class's version and
+    /// `class_proto_epoch` (`note_class_proto_mutation`), and so does a
+    /// nearer level's prototype object when it is made.
+    ///
+    /// The caller has asked `class_member_lookup`, and knows that the
+    /// instance has no property `key` and no [[Prototype]] of its own.
+    pub(crate) fn class_live_method(&self, class: u32, key: &str) -> Option<Value> {
+        // A level without a prototype object still owns its `constructor`.
+        if !live_method_enabled() || key == "constructor" {
+            return None;
+        }
+        let mut level = class;
+        let start = loop {
+            if let Some(&p) = self.prototypes.get(&level) {
+                break p;
+            }
+            let HeapObj::Class(c) = self.heap.get(level) else {
+                return None;
+            };
+            if c.extends_null {
+                return None;
+            }
+            level = c.parent?;
+        };
+        let level_of = |obj: u32| -> Option<(&crate::heap::ClassData, &ObjMap)> {
+            let &owner = self.class_proto_owner.get(&obj)?;
+            if self.prototypes.get(&owner) != Some(&obj) {
+                return None;
+            }
+            match (self.heap.get(owner), self.heap.get(obj)) {
+                (HeapObj::Class(c), HeapObj::Object(m)) if m.class_proto => Some((c, m)),
+                _ => None,
+            }
+        };
+        let mut cur = start;
+        let (holder, found) = loop {
+            let (_, m) = level_of(cur)?;
+            if let Some(i) = m.pos(key) {
+                if m.is_accessor_at(i) {
+                    return None;
+                }
+                break (cur, m.val_at(i));
+            }
+            cur = self.proto_of.get_copied(cur).filter(|p| p.is_heap())?.heap_index();
+        };
+        // An arrow keeps the `this` it was made with, which a declared
+        // method's callers do not look for.
+        let func = match self.heap.get(found.is_heap().then(|| found.heap_index())?) {
+            HeapObj::Func(f) => *f,
+            HeapObj::Closure { func, .. } => *func,
+            _ => return None,
+        };
+        if self.func(func as usize).lexical_this {
+            return None;
+        }
+        let mut cur = start;
+        loop {
+            if !level_of(cur)?.0.live_keys.note_cached(key) {
+                return None;
+            }
+            if cur == holder {
+                return Some(found);
+            }
+            cur = self.proto_of.get_copied(cur)?.heap_index();
+        }
+    }
+
     /// Does `key` name a declared member (method, getter or setter) of `class`
     /// or of any class it extends? `constructor` is one of every class.
     pub(crate) fn class_chain_declares(&self, class: u32, key: &str) -> bool {
@@ -1831,6 +1912,11 @@ impl<'p> Vm<'p> {
             && !self.const_watched_objs.contains(&obj_idx)
         {
             self.heap.version_step(obj_idx);
+        }
+        // A key that caches answer from this object (`class_live_method`),
+        // whatever the tables say of it.
+        if matches!(self.heap.get(class), HeapObj::Class(c) if c.live_keys.note_change(key)) {
+            self.note_class_member_change(class);
         }
         if self.prototypes.get(&class) != Some(&obj_idx) {
             return;

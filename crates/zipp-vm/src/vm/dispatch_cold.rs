@@ -1217,6 +1217,7 @@ impl<'p> Vm<'p> {
                     no_has_instance_shape: std::cell::Cell::new(crate::shape::DICT),
                     private_slots: std::cell::Cell::new(0),
                     brands_instances,
+                    live_keys: Default::default(),
                 }))));
                 self.brand_owner.insert(private_brand, v.heap_index());
                 // Remember it so `super` in a derived class can reach it, and

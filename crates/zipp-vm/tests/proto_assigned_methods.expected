@@ -1,0 +1,51 @@
+assigned: 3001 true
+assigned anew: 20 5998 true
+deleted: TypeError undefined
+past the class: from Object.prototype from Object.prototype
+put back: 20 5998
+declared: declaredn
+patched: patchedn patchedn
+patched twice: patched twicen patched twicen
+deleted: TypeError
+from A: AA
+from B: BB BB
+from D: DB DB
+B deleted: DA DA
+D deleted: AA AA
+function: function function
+getter: getter getter function
+arrow: arrow object arrow object
+number: TypeError number number
+async: true true
+generator: 5 5
+class: TypeError
+native: -Infinity -Infinity
+two layouts: proto own
+shadowed: own now own now
+uncovered: proto proto
+appended: 2999 m
+writable: kept true
+frozen: kept false false kept
+still: kept
+linked: A
+relinked: other other
+an instance: own link own link other
+function parent: F
+its own: C C
+late: k
+null parent: N N
+arguments: 7 9 true true home super3
+constructor: true C
+often: 156000 8000 8000
+by itself: 2500 2500
+table: 3 1 2
+cut: 3 1 2
+list: 3 1 2
+date: 3 1 2
+bytes: 3 1 2
+primitive: objecttrue1 objecttrue2
+primitive: objecttrue1 objecttrue2
+primitive: objecttrue1 objecttrue2
+primitive: objecttrue1 objecttrue2
+primitive: objecttrue1 objecttrue2
+primitive: objecttrue1 objecttrue2

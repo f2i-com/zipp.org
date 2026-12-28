@@ -9267,6 +9267,65 @@ pub struct ClassData {
     /// Whether an instance is marked with the class's brand as it is made: the
     /// class declares a private method or accessor of its instances.
     pub brands_instances: bool,
+    /// The keys caches hold a function of this class's prototype object for,
+    /// or its absence there (`Vm::class_live_method`).
+    pub live_keys: LiveKeys,
+}
+
+/// A class's record of the keys that caches answer from its prototype object
+/// though no member table declares them: `C.prototype.m = function () {}`.
+///
+/// Such a function is cached as a declared method is, guarded by the class's
+/// version and `Vm::class_proto_epoch`, so a change of the key on this
+/// object has to move both ([`LiveKeys::note_change`]). A key nothing cached
+/// moves neither: a counter kept on a prototype would otherwise empty every
+/// class cache of the program on each store.
+#[derive(Clone, Debug, Default)]
+pub struct LiveKeys(std::cell::RefCell<Vec<LiveKey>>);
+
+#[derive(Clone, Debug)]
+struct LiveKey {
+    key: Box<str>,
+    /// A cache may hold an answer for the key.
+    cached: bool,
+    /// How often the key changed while cached.
+    changes: u8,
+}
+
+impl LiveKeys {
+    /// A key that changed this often under the caches is left to the
+    /// uncached lookup.
+    const MOST_CHANGES: u8 = 8;
+
+    /// A cache is about to hold an answer for `key`. `false`: it must not.
+    pub(crate) fn note_cached(&self, key: &str) -> bool {
+        let mut keys = self.0.borrow_mut();
+        if let Some(k) = keys.iter_mut().find(|k| &*k.key == key) {
+            k.cached = k.changes < Self::MOST_CHANGES;
+            return k.cached;
+        }
+        keys.push(LiveKey { key: key.into(), cached: true, changes: 0 });
+        true
+    }
+
+    /// `key` of the prototype object is about to change, or with `None` any
+    /// of them. Whether a cache may hold an answer that this ends.
+    pub(crate) fn note_change(&self, key: Option<&str>) -> bool {
+        let mut any = false;
+        for k in self.0.borrow_mut().iter_mut() {
+            if k.cached && key.is_none_or(|key| &*k.key == key) {
+                k.cached = false;
+                k.changes += 1;
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn payload_bytes(&self) -> usize {
+        let keys = self.0.borrow();
+        keys.iter().fold(vec_capacity_bytes(&*keys), |n, k| n.saturating_add(k.key.len()))
+    }
 }
 
 /// The per-EVALUATION decoration state of a decorated class: what the decorator
@@ -14698,7 +14757,8 @@ impl HeapObj {
                     .saturating_add(named_value_vec_payload(&class.static_setters))
                     .saturating_add(vec_capacity_bytes(&class.computed_field_keys))
                     .saturating_add(vec_capacity_bytes(&class.ctor_upvalues))
-                    .saturating_add(vec_capacity_bytes(&class.field_thunk_upvalues));
+                    .saturating_add(vec_capacity_bytes(&class.field_thunk_upvalues))
+                    .saturating_add(class.live_keys.payload_bytes());
                 if let Some(dec) = &class.dec {
                     n = n
                         .saturating_add(std::mem::size_of::<DecState>())
@@ -28884,6 +28944,23 @@ mod tests {
         c.set("beta", Value::num(2.0));
         c.set("alpha", Value::num(1.0));
         assert_ne!(a.shape(), c.shape());
+    }
+
+    #[test]
+    fn a_live_key_ends_its_caches_once_per_change() {
+        let keys = LiveKeys::default();
+        assert!(!keys.note_change(Some("m")), "nothing cached yet");
+        assert!(keys.note_cached("m") && keys.note_cached("n"));
+        assert!(!keys.note_change(Some("other")));
+        assert!(keys.note_change(Some("m")));
+        assert!(!keys.note_change(Some("m")), "not cached since");
+        assert!(keys.note_change(None), "n is still cached");
+        for _ in 1..LiveKeys::MOST_CHANGES {
+            assert!(keys.note_cached("m") && keys.note_change(Some("m")));
+        }
+        assert!(!keys.note_cached("m"), "it changes too often");
+        assert!(!keys.note_change(None));
+        assert!(keys.note_cached("n"));
     }
 
     #[test]
