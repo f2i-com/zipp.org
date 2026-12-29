@@ -161,6 +161,24 @@ async function matmulForms(runtime){
   return 0;
 }
 /** Explicit backend selection: unsupported is a skip; a numerical/shader failure is a failure. */
+/**
+ * The same bits every time. A kernel whose invocations race for workgroup
+ * memory passes every check above most of the time: it takes many workgroups,
+ * and the same work again, to see one. Returns 0 or throws.
+ */
+async function steady(runtime){
+  const same=async(name,times,run)=>{let first;for(let i=0;i<times;i++){const bits=new Uint32Array(Float32Array.from(await run()).buffer);first??=bits;
+    for(let j=0;j<bits.length;j++)if(bits[j]!==first[j])throw Error(`${name}: run ${i} differs from the first at ${j}`);}};
+  // 1,024 rows of attention, RMSNorm, cache writes and a quantized product.
+  const spec=decodeSession({tokens:128,context:256,heads:8,dim:64,layers:1}),feeds=spec.feeds(0),session=await runtime.prepare(spec.program);
+  try{await same('a prompt chunk',12,async()=>(await session.run(feeds,{readback:['logits']})).outputs.logits.data);}finally{session.dispose();}
+  const rnd=seeded(3),data=Float32Array.from({length:1024*300},()=>rnd(-4,4));
+  for(const op of ['softmax','log_softmax']){
+    const program={version:2,nodes:[{id:0,op:'input',shape:[1024,300],data},{id:1,op,a:0,axis:-1}],outputs:[{name:'r',id:1}]};
+    await same(op,12,async()=>(await runtime.execute(program,{typedOutputs:true})).outputs.r.data);
+  }
+  return 0;
+}
 export async function checkBackend(backend,options={}){
   let runtime,reference;
   try{runtime=await createRuntime({backend,...options});}
@@ -178,7 +196,9 @@ export async function checkBackend(backend,options={}){
       ['prepared embedding/slice step (version 4): fed index, exact lookups, trains like cpu-js',embeddingSession],
       ['prepared cached decode: caches written a step at a time, in chunks and fed again',decode],
       ['prepared prompt chunks and decode steps sharing weights and caches',sharedDecode],
-      ['matmuls agree in every bit whatever form their weight has',matmulForms]]){
+      ['matmuls agree in every bit whatever form their weight has',matmulForms],
+      // Only where invocations run side by side: a single thread has nothing to race.
+      ...(['webgpu','webgl2'].includes(backend)?[['a prompt chunk and long softmaxes give the same bits every time',steady]]:[])]){
       try{const maxAbsError=await run(runtime,reference);report.checks.push({name,status:'passed',maxAbsError});report.passed++;}
       catch(error){report.status='failed';report.checks.push({name,status:'failed',error:String(error.message)});}
     }

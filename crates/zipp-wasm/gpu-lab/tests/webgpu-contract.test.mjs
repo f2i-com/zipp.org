@@ -187,6 +187,8 @@ test('WebGPU language-model mock: norms, attention and long softmaxes each run a
     const own=used.filter(k=>k!=='fill4'),want=expected(name);
     if(want)assert.ok(own.length===1&&own[0].startsWith(want),`${name}: ${own}`);else assert.ok(own.length>1,`${name}: ${own}`);
   }
+  b.deep=false;used.length=0;for(const [,program] of llmCases())await rt.execute(program);
+  assert.ok(!used.some(k=>k.startsWith('attention'))&&used.includes('softmax_wide')&&used.includes('rms'),'no attention kernel where a large one compiles slowly');
   b.llm=false;used.length=0;for(const [,program] of llmCases())await rt.execute(program);
   assert.ok(!used.some(k=>/^(rms|attention|softmax_wide|row_)/.test(k)),'and none of them with `llm` off');
   rt.dispose();

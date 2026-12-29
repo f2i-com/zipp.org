@@ -1199,7 +1199,9 @@ export class WebGPUBackend {
       groups.splice(groups.indexOf(B), 1, {kind: 'adam2', id: B.id, parts: [A, B], refs: [...A.refs, ...B.refs], exposed: [...A.exposed, ...B.exposed]});
       elided.add(A.id);
     }
-    if (this.llm !== false) llmGroups(plan, {live, session, consumers, outputs, groups, elided}, this.device.limits?.maxComputeWorkgroupStorageSize ?? 16384);
+    // Without `deep` (a compiler that takes seconds over a large kernel) attention stays its own nodes.
+    if (this.llm !== false) llmGroups(plan, {live, session, consumers, outputs, groups, elided},
+      this.deep === false ? 0 : this.device.limits?.maxComputeWorkgroupStorageSize ?? 16384);
     const grouped = new Set(groups.map(g => g.id));
     const eligible = m => !elided.has(m.id) && !grouped.has(m.id) && m.op === 'matmul' && !m.bQuant && m.batch === 1 && nodes[m.a].shape.length === 2 && nodes[m.b].shape.length === 2;
     const isT = id => nodes[id].op === 'transpose';

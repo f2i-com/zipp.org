@@ -79,6 +79,42 @@ fn browser_protocol_cases_on_native_webgpu() {
     });
 }
 
+/// The Q4_K and Q6_K decoders on every graphics API this machine has, not only
+/// the one `auto` picks: each has its own shader compiler, and Direct3D's FXC
+/// has read one form of the Q4_K decoder wrongly where the others did not.
+#[test]
+fn block_decoders_agree_on_every_graphics_api() {
+    on_big_stack(|| {
+        if zipp_gpu::disabled_by_env() {
+            eprintln!("skipped: ZIPP_GPU disables the native GPU");
+            return;
+        }
+        for backend in ["vulkan", "dx12", "metal"] {
+            let options = GpuOptions {
+                with_cases: true,
+                backend: Some(backend.into()),
+                ..Default::default()
+            };
+            let mut host = match GpuHost::open(&options) {
+                Ok(Some(host)) => host,
+                Ok(None) => continue,
+                Err(error) => {
+                    eprintln!("{backend}: not available here ({error})");
+                    continue;
+                }
+            };
+            eprintln!("adapter: {}", host.adapter().describe());
+            let check = include_str!("block_decoders.js");
+            let json = run_json(&mut host, &format!("({check})()"));
+            assert_eq!(
+                json,
+                r#"[{"format":"q4_k","wrong":0,"columns":[]},{"format":"q6_k","wrong":0,"columns":[]}]"#,
+                "{backend}"
+            );
+        }
+    });
+}
+
 /// (name, status, maxAbsError) for every check in a `checkBackend` report.
 fn parse_checks(json: &str) -> Vec<(String, String, f64)> {
     let mut out = Vec::new();

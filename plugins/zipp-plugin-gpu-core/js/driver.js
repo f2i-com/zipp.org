@@ -41,7 +41,8 @@ function __zgpuInit(backend, policy, adapter, replay) {
       // dxcompiler.dll, 1.6 s), and the 128x128 one DXC ~28 s, FXC 15 minutes
       // (Vulkan: 0.06 s); the 16x16 kernel's 64-deep variant FXC 9 s (DXC
       // 1.4 s). The kernel changes no result bit, only speed, so D3D12 on FXC
-      // keeps the plain 16x16 kernel and on DXC the 64x64 tile.
+      // keeps the plain 16x16 kernel and on DXC the 64x64 tile. `deep` off
+      // also leaves out the attention kernel, which FXC takes 11-19 s over.
       if (/\(dx12\b.*\bfxc\)$/.test(__zgpuAdapter || '') && 'matmulTile' in runtime.impl) {
         runtime.impl.matmulTile = 1;
         runtime.impl.deep = false;

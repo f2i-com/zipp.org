@@ -53,17 +53,21 @@ const UNITS = {
   },
   q4_k: {
     type: 'u32',
-    // Sub-block j's scale and minimum, from the 12 bytes they are packed in.
+    // The scales and minimums of sub-blocks 2p and 2p + 1, from the 12 bytes
+    // they are packed in: (scale, scale, minimum, minimum). Their two bytes
+    // are found by one shift of 0 or 16 and split by constant ones: with a
+    // computed shift per sub-block, Direct3D's FXC misreads the fourth byte.
     fns: `const BYTES = vec4<u32>(0u, 8u, 16u, 24u);
-fn scale_min(j: u32, a: u32, b: u32, c: u32) -> vec2<f32> {
-  let s = (j & 3u) * 8u; let x = (a >> s) & 255u; let y = (b >> s) & 255u; let z = (c >> s) & 255u;
-  if (j < 4u) { return vec2<f32>(f32(x & 63u), f32(y & 63u)); }
-  return vec2<f32>(f32((z & 15u) | ((x >> 6u) << 4u)), f32((z >> 4u) | ((y >> 6u) << 4u)));
+fn scale_min(p: u32, a: u32, b: u32, c: u32) -> vec4<f32> {
+  let half = (p & 1u) * 16u; let bytes = vec2<u32>(0u, 8u);
+  let x = vec2<u32>(a >> half) >> bytes; let y = vec2<u32>(b >> half) >> bytes; let z = vec2<u32>(c >> half) >> bytes;
+  if (p < 2u) { return vec4<f32>(vec4<u32>(x, y) & vec4<u32>(63u)); }
+  return vec4<f32>((vec4<u32>(z, z >> vec2<u32>(4u)) & vec4<u32>(15u)) | ((vec4<u32>(x, y) >> vec4<u32>(2u)) & vec4<u32>(48u)));
 }`,
     head: `let base = (col * (K / 256u) + u / 4u) * 36u; let p = u % 4u;
       let d = unpack2x16float(B[base]); let a = B[base + 1u]; let b = B[base + 2u]; let c = B[base + 3u];
-      let m0 = scale_min(2u * p, a, b, c); let m1 = scale_min(2u * p + 1u, a, b, c);
-      let s0 = d.x * m0.x; let n0 = d.y * m0.y; let s1 = d.x * m1.x; let n1 = d.y * m1.y; let at = base + 4u + 8u * p;`,
+      let m = scale_min(p, a, b, c);
+      let s0 = d.x * m.x; let n0 = d.y * m.z; let s1 = d.x * m.y; let n1 = d.y * m.w; let at = base + 4u + 8u * p;`,
     word: i => `let w = B[at + ${i}];`,
     first: () => 's0 * vec4<f32>((vec4<u32>(w) >> BYTES) & vec4<u32>(15u)) - n0',
     second: () => 's1 * vec4<f32>((vec4<u32>(w >> 4u) >> BYTES) & vec4<u32>(15u)) - n1',
@@ -143,14 +147,20 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
 }`];
 }
 
-/** `v`, reduced over a workgroup's `size` invocations into `into` for all of them. */
+/**
+ * `v`, reduced over a workgroup's `size` invocations into `into` for all of them.
+ * The barrier after the last read is part of it: `array` is written again by
+ * the next `share`, and without one a quick invocation overwrites the result
+ * before a slow one has read it.
+ */
 const share = (array, size, value, combine, into) => `${array}[li] = ${value};
   workgroupBarrier();
   if (li < 16u) { var t = ${array}[li]; for (var j = li + 16u; j < ${size}u; j = j + 16u) { let y = ${array}[j]; t = ${combine('t', 'y')}; } ${array}[li] = t; }
   workgroupBarrier();
   if (li == 0u) { var t = ${array}[0]; for (var j = 1u; j < 16u; j = j + 1u) { let y = ${array}[j]; t = ${combine('t', 'y')}; } ${array}[0] = t; }
   workgroupBarrier();
-  let ${into} = ${array}[0];`;
+  let ${into} = ${array}[0];
+  workgroupBarrier();`;
 const add = (a, b) => `${a} + ${b}`;
 /** The larger, a NaN winning (as the softmax kernel's own maximum does). */
 const larger = (a, b) => `select(${a}, ${b}, ${b} > ${a} || is_nan(${b}))`;
