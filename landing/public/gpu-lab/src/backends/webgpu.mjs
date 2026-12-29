@@ -906,6 +906,9 @@ export class WebGPUBackend {
     // commands depended on such data (a session sets it), so that its next
     // step's may differ.
     this.known = new WeakMap(); this.readFed = false;
+    // Whether a fed input is looked at for zeros (`sparse`). A host that replays
+    // recorded steps turns it off: such a step is not the same commands every time.
+    this.sparseFeeds = true;
     // Idle bytes kept for reuse; a host with device memory to spare raises it.
     this.poolBytes = POOL_BYTES;
     // Idle buffers are free across executions; recycled ones were freed during the
@@ -1039,7 +1042,7 @@ export class WebGPUBackend {
       const row = this.rowsFor(n, !!n.transposed);
       return row ? [row.kernel] : this.tilesFor(n)?.kernels ?? [];
     }
-    if (n.op === 'input') return n.fed && !n.quant && n.size >= SPARSE_FROM ? [this.vectorize ? 'fill4' : 'fill', 'scatter'] : [];
+    if (n.op === 'input') return this.sparseFeeds && n.fed && !n.quant && n.size >= SPARSE_FROM ? [this.vectorize ? 'fill4' : 'fill', 'scatter'] : [];
     if (n.op === 'take_rows') return [n.aQuant ? `take_${n.aQuant.dtype}` : 'index_select'];
     if (Object.hasOwn(BINARY, n.op)) return [this.vectorize && n.mode !== 'general' ? 'binary4' : 'binary'];
     return kernelsOf(n.op, n);
@@ -1559,7 +1562,7 @@ export class WebGPUBackend {
     // so binding, pooling and accounting are unchanged, and nothing expands it.
     if (n.op === 'input') {
       if (n.quant) return this.alloc(words(n.data).length, words(n.data));
-      return (n.fed && n.size >= SPARSE_FROM ? await this.sparse(n.data) : null) ?? this.alloc(n.size, n.data);
+      return (this.sparseFeeds && n.fed && n.size >= SPARSE_FROM ? await this.sparse(n.data) : null) ?? this.alloc(n.size, n.data);
     }
     const out = this.alloc(n.size), [a] = refs;
     // Debug mode attributes validation errors to the node that caused them.

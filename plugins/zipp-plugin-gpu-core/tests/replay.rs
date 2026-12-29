@@ -227,10 +227,16 @@ fn replayed_steps_are_gpu_labs_steps_bit_for_bit() {
   const d = M.dropoutSessionProgram(), e = M.embeddingSessionProgram(), c = L.decodeSession();
   // Weights travel as numbers here, so the quantized one goes decoded.
   for (const n of c.program.nodes) if (n.dtype) { n.data = L.quantized(n.dtype, n.shape[0] * n.shape[1], 6).floats; delete n.dtype; }
+  // Rows with a single one in them, 76,800 values: a browser uploads such a feed by
+  // its nonzero values alone, which would not be the same commands every step.
+  const hot = Array.from({length: 12}, (_, b) => { const x = Array(256 * 300).fill(0); for (let i = 0; i < 256; i++) x[i * 300 + (i * 7 + b * 31) % 300] = 1; return {inputs: {0: x}}; });
+  const looked = {version: 2, nodes: [{id: 0, op: 'input', shape: [256, 300]}, {id: 1, op: 'input', shape: [300, 8], data: Array.from({length: 2400}, () => rnd(-1, 1))},
+    {id: 2, op: 'matmul', a: 0, b: 1}, {id: 3, op: 'relu', a: 2}, {id: 4, op: 'sum', a: 3}], outputs: [{name: 'rows', id: 2}, {name: 'total', id: 4}]};
   return JSON.stringify([
     {name: 'mlp', program: mlp.program, resident: mlp.resident, batches, readback: ['loss']},
     {name: 'dropout', program: d.program, resident: d.resident, batches: d.batches(12), readback: ['loss', 'noise']},
     {name: 'embedding', program: e.program, resident: e.resident, batches: e.batches(12), readback: ['loss', 'rows']},
+    {name: 'one-hot rows', program: looked, resident: ['rows'], batches: hot, readback: ['total']},
     // A language model's cached step: the rows it writes and the columns it
     // reads are in its uniforms, so a replay of one step is not the next.
     {name: 'decode', program: c.program, resident: c.caches, batches: Array.from({length: 12}, (_, i) => c.feeds(i)), readback: ['logits'], never: true},

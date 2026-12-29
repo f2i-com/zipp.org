@@ -174,7 +174,7 @@ async function sparseFeeds(runtime){
     const check=(outputs,x)=>{const y=outputs.result.data;for(let r=0;r<rows;r++)for(let c=0;c<cols;c++)if(!Object.is(y[c*rows+r],x[r*cols+c]))throw Error(`[${r}, ${c}]: ${y[c*rows+r]} versus ${x[r*cols+c]}`);};
     for(const x of feeds)check((await session.run({inputs:{0:x}})).outputs,x);
     (await session.run(feeds.map(x=>({inputs:{0:x}})))).steps.forEach((s,i)=>check(s.outputs,feeds[i]));
-    if(runtime.impl.sparse&&![...runtime.impl.pipelines.keys()].includes('scatter'))throw Error('no scatter kernel ran');
+    if(runtime.impl.sparseFeeds&&![...runtime.impl.pipelines.keys()].includes('scatter'))throw Error('no scatter kernel ran');
   }finally{session.dispose();}
   return 0;
 }

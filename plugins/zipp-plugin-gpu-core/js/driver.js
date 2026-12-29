@@ -49,6 +49,9 @@ function __zgpuInit(backend, policy, adapter, replay) {
       }
       if (/\(dx12\b/.test(__zgpuAdapter || '') && 'bigTiles' in runtime.impl) runtime.impl.bigTiles = false;
     }
+    // Uploads cost little in one process, and a step whose commands depend on
+    // its feeds could not be replayed.
+    if (runtime.impl && 'sparseFeeds' in runtime.impl) runtime.impl.sparseFeeds = false;
     __zgpuRuntime = runtime;
     __zgpuHandler = createZippGPUHandler(runtime, {allowExecute: true, maxSessions: 16});
   }, (error) => { __zgpuInitError = String(error && error.message ? error.message : error); });
