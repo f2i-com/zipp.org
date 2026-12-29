@@ -1,11 +1,20 @@
 import {safePath} from '../src/common.mjs';
 const $=id=>document.getElementById(id);
 let worker=null, deadline=null, generation=0;
+// The GGUF model a finished run left open in its Worker, and how long it may
+// hold the memory for the next one.
+let open=null, idle=null;
+const KEEP_MS=5*60*1000;
 function busy(value){$('run').disabled=value;$('cancel').disabled=!value;}
-function stop(message){generation++;clearTimeout(deadline);worker?.terminate();worker=null;busy(false);if(message)$('status').textContent=message;}
+function stop(message){generation++;clearTimeout(deadline);clearTimeout(idle);open=null;worker?.terminate();worker=null;busy(false);if(message)$('status').textContent=message;}
 // A main-thread deadline is essential: a Promise timeout inside a Worker cannot
-// interrupt a synchronous Python hook. A new worker is created for every run.
+// interrupt a synchronous Python hook. A new worker is created for every run,
+// but for one of the GGUF model that ran last: that one is open already.
 function arm(){clearTimeout(deadline);deadline=setTimeout(()=>stop('Stopped: no progress before the host deadline. The Worker was terminated.'),15000);}
+function rest(model,message){
+  clearTimeout(deadline);busy(false);$('status').textContent=message;
+  open=model;idle=setTimeout(()=>stop(),KEEP_MS);
+}
 function entries(input){
   const files=Array.from(input.files);if(!files.length)throw Error(`Select the ${input.id} folder first.`);
   const map=new Map();const root=files[0].webkitRelativePath?.split('/')[0];
@@ -63,6 +72,12 @@ $('run').addEventListener('click',()=>{
     if(selection==='local')payload.pluginEntries=entries($('plugin'));
     if(['local','catalogue-local','hf-checkpoint'].includes(selection))payload.modelEntries=entries($('model'));
     if(['catalogue-local','hf-checkpoint'].includes(selection))payload.cataloguePlugin=$('catalogue-plugin').value;
+    const model=selection==='gguf'?[payload.backend,payload.ggufFile.name,payload.ggufFile.size,payload.ggufFile.lastModified].join('/'):null;
+    if(worker&&open!==null&&open===model){
+      // Approved when it was opened; nothing is downloaded or read again.
+      clearTimeout(idle);open=null;busy(true);$('output').textContent='';$('details').textContent='';$('status').textContent='Running…';
+      arm();worker.postMessage(payload);return;
+    }
     const warning=selection==='gguf'?'Download the architecture support this checkpoint names from this website, then read your GGUF file as it is? Nothing is uploaded, and the file is read by range rather than loaded.':selection==='hf-checkpoint'?'Download the selected Python architecture support from this website, then read your checkpoint folder as it is? You will be shown the digest of every file before it runs. Nothing is uploaded.':selection==='catalogue-local'?'Download the selected Python architecture support from this website, then run your local model? Model weights will not be downloaded or uploaded.':selection==='local'?'Run Python from the selected plugin folder inside ZIPP? Only approve code whose origin you trust. No local file will be uploaded.':'Download the selected tiny example and Python plugin from this website, then run it locally inside ZIPP?';
     if(!window.confirm(warning))return;
     stop();const gen=++generation;busy(true);$('output').textContent='';$('details').textContent='';$('status').textContent='Starting isolated model Worker…';
@@ -73,7 +88,7 @@ $('run').addEventListener('click',()=>{
       if(data.type==='progress')$('status').textContent=data.message;
       if(data.type==='info'){$('details').textContent=JSON.stringify(data.info,null,2);$('status').textContent=`Running on ${data.info.backend}`;}
       if(data.type==='token'){$('output').textContent=data.text;$('status').textContent=`${data.count} tokens · ${data.backend}`;}
-      if(data.type==='done'){$('output').textContent=data.result.text;$('details').textContent+='\n\n'+JSON.stringify(data.result,null,2);stop(`Finished · ${data.result.finishReason} · ${data.result.backend}`);}
+      if(data.type==='done'){$('output').textContent=data.result.text;$('details').textContent+='\n\n'+JSON.stringify(data.result,null,2);const message=`Finished · ${data.result.finishReason} · ${data.result.backend}`;if(model)rest(model,message);else stop(message);}
       if(data.type==='approve'){
         // An unpinned checkpoint: the digests are only known once the Worker has
         // read the folder, so the decision belongs here, with them in hand.

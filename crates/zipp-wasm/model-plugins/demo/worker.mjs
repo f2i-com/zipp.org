@@ -53,7 +53,42 @@ const REPETITION_WINDOW=64;
 // time; elsewhere every step reads all of it.
 const GGUF_CONTEXT={webgpu:1024};
 
+/**
+ * The last GGUF model that ran, still open: the page keeps this Worker for it,
+ * and its next run needs nothing read, uploaded or compiled again. What its
+ * caches hold of the next prompt is not run again either.
+ */
+let kept=null;
+const isKept=(file,backend)=>kept&&kept.backend===backend&&kept.file.name===file.name&&kept.file.size===file.size&&kept.file.lastModified===file.lastModified;
+function closeGguf(model){
+  try{model.decoder?.dispose();}catch{}
+  try{model.runtime?.dispose();}catch{}
+  try{model.store?.dispose();}catch{}
+  try{model.engine?.dispose();}catch{}
+}
 async function runGguf(data){
+  if(!isKept(data.ggufFile,data.backend)){
+    if(kept){closeGguf(kept);kept=null;}
+    kept=await loadGguf(data);
+  }
+  self.postMessage({type:'info',info:kept.info});
+  // A run that failed leaves nothing worth keeping.
+  try{await generateGguf(kept,data);}catch(error){closeGguf(kept);kept=null;throw error;}
+}
+/** Opens the model a GGUF file describes: {decoder, tokenizer, …}, for as many runs as are asked for. */
+async function loadGguf(data){
+  const model={file:data.ggufFile,backend:data.backend};
+  // A GPU takes a while to answer, in which the file's header can be read.
+  const starting=createRuntime({backend:data.backend,
+    wasmUrl:new URL('../../gpu-lab/wasm/kernels.wasm',import.meta.url),limits:GGUF_COMPUTE});
+  starting.catch(()=>{});
+  try{return await readGguf(model,data,starting);}
+  catch(error){
+    model.runtime??=await starting.catch(()=>null);
+    closeGguf(model);throw error;
+  }
+}
+async function readGguf(model,data,starting){
   // The GGUF reader is a separate WebAssembly module and an optional one.
   const support=await ggufSupport();
   if(!support.available)throw Error(`GGUF support is not present (${support.reason}). ${support.remedy}`);
@@ -83,85 +118,75 @@ async function runGguf(data){
 
   progress('Starting the Python engine…');
   await init();
-  const engine=new Engine();
-  const store=new WeightStore([index],limits);
-  let runtime=null,decoder=null;
-  try{
-    engine.setSyncHostCapabilities([]);
-    engine.setInstructionBudget(limits.instructionBudget);
-    engine.initPythonProject({...plugin.files},plugin.entry,[]);
-    const call=(name,args)=>{engine.renewInstructionBudget();return JSON.parse(engine.pythonCall(name,args));};
+  const engine=model.engine=new Engine();
+  const store=model.store=new WeightStore([index],limits);
+  engine.setSyncHostCapabilities([]);
+  engine.setInstructionBudget(limits.instructionBudget);
+  engine.initPythonProject({...plugin.files},plugin.entry,[]);
+  const call=(name,args)=>{engine.renewInstructionBudget();return JSON.parse(engine.pythonCall(name,args));};
 
-    const tokenizer=index.tokenizer();
-    const config=call('zipp_model_config',[JSON.stringify(metadata),JSON.stringify(tokenizer.vocab_size)]);
-    const described=call('zipp_model_describe',[JSON.stringify(config)]);
-    runtime=await createRuntime({backend:data.backend,
-      wasmUrl:new URL('../../gpu-lab/wasm/kernels.wasm',import.meta.url),limits:GGUF_COMPUTE});
-    const context=Math.min(GGUF_CONTEXT[runtime.info().backend]??256,described.max_context);
+  const tokenizer=index.tokenizer();
+  const config=call('zipp_model_config',[JSON.stringify(metadata),JSON.stringify(tokenizer.vocab_size)]);
+  const described=call('zipp_model_describe',[JSON.stringify(config)]);
+  const runtime=model.runtime=await starting;
+  const context=Math.min(GGUF_CONTEXT[runtime.info().backend]??256,described.max_context);
 
-    progress('Binding weights — quantized ones stay in their block format…');
-    // Every layer of the model, over one position or a chunk of a prompt.
-    const graph=tokens=>call('zipp_model_decode_stage',[config,context,null,null,null,tokens].map(value=>JSON.stringify(value)));
-    decoder=await CachedDecoder.open({runtime,weights:store,limits,graph});
-    const plan=decoder.plan;
-    let blocks=0,floats=0;
-    for(const node of plan.program.nodes){
-      if(node.op!=='input'||!node.data)continue;
-      if(node.dtype)blocks+=node.data.length;else floats+=node.data.byteLength??node.data.length*4;
-    }
-    self.postMessage({type:'info',info:{
-      architecture,name:metadata['general.name']??architecture,
-      family:described.family,vocabSize:described.vocab_size,context,
-      residentMB:Number(((blocks+floats)/1048576).toFixed(0)),
-      quantizedMB:Number((blocks/1048576).toFixed(0)),
-      asFloat32MB:Number((plan.program.nodes.reduce((sum,n)=>
-        sum+(n.op==='input'&&n.data?(n.dtype?n.data.length/144*256:n.data.length):0),0)*4/1048576).toFixed(0)),
-      tokenizer:{pre:tokenizer.pre,vocab:tokenizer.vocab_size},
-      backend:runtime.info().backend,compute:runtime.info()}});
-
-    const timings=[];
-    const prompt=[...tokenizer.encode(data.prompt)];
-    if(!prompt.length)throw Error('The prompt is empty once tokenized.');
-    if(prompt.length>=context)throw Error(`The prompt is ${prompt.length} tokens and this cache holds ${context}.`);
-    const generated=[];
-    // Greedy decoding on a 0.6B model repeats a phrase forever; the tail cut
-    // off and a penalty on what has just been said is what stops that, and
-    // it is the model's quality being sampled rather than anything about the
-    // backend. The window is the last 64 tokens, as llama.cpp defaults to.
-    const run=decoder.generate(prompt,{maxNewTokens:data.maxNewTokens,stop:[tokenizer.eos],
-      temperature:data.temperature??0,topK:data.topK??0,topP:data.topP??1,
-      repetitionPenalty:data.repetitionPenalty??1,penaltyWindow:REPETITION_WINDOW,
-      // Between chunks the page hears from the run, or a long prompt on a CPU looks hung.
-      between:()=>{if(decoder.position<prompt.length)progress(`Reading the prompt: ${decoder.position} of ${prompt.length} tokens…`);}});
-    let began=performance.now(),promptMs=null,finishReason;
-    for(;;){
-      const {value,done}=await run.next();
-      if(done){finishReason=value;break;}
-      // A GPU gives several tokens at a time, each counted as its share.
-      const ms=performance.now()-began;
-      if(promptMs===null)promptMs=ms;else for(const _ of value.tokens)timings.push(ms/value.tokens.length);
-      generated.push(...value.tokens);
-      self.postMessage({type:'token',text:tokenizer.decode(Uint32Array.from(generated)),
-        count:generated.length,backend:runtime.info().backend});
-      began=performance.now();
-    }
-    promptMs??=performance.now()-began;
-    const text=tokenizer.decode(Uint32Array.from(generated));
-    decoder.dispose();runtime.dispose();runtime=null;
-    // The prompt is timed apart: it runs in chunks, and its first one waits
-    // for the shaders. The median of the generated tokens is the speed.
-    const warm=timings.sort((a,b)=>a-b);
-    const median=warm.length?warm[warm.length>>1]:promptMs;
-    self.postMessage({type:'done',result:{text,tokens:generated,
-      finishReason,promptTokens:prompt.length,promptMs:Number(promptMs.toFixed(1)),
-      msPerToken:Number(median.toFixed(1)),
-      tokensPerSecond:Number((1000/median).toFixed(1)),
-      backend:'prepared decode'}});
-  }finally{
-    try{decoder?.dispose();}catch{}
-    try{runtime?.dispose();}catch{}
-    store.dispose();engine.dispose();
+  progress('Binding weights — quantized ones stay in their block format…');
+  // Every layer of the model, over one position or a chunk of a prompt.
+  const graph=tokens=>call('zipp_model_decode_stage',[config,context,null,null,null,tokens].map(value=>JSON.stringify(value)));
+  const decoder=model.decoder=await CachedDecoder.open({runtime,weights:store,limits,graph});
+  const plan=decoder.plan;
+  let blocks=0,floats=0;
+  for(const node of plan.program.nodes){
+    if(node.op!=='input'||!node.data)continue;
+    if(node.dtype)blocks+=node.data.length;else floats+=node.data.byteLength??node.data.length*4;
   }
+  model.tokenizer=tokenizer;model.context=context;
+  model.info={
+    architecture,name:metadata['general.name']??architecture,
+    family:described.family,vocabSize:described.vocab_size,context,
+    residentMB:Number(((blocks+floats)/1048576).toFixed(0)),
+    quantizedMB:Number((blocks/1048576).toFixed(0)),
+    asFloat32MB:Number((plan.program.nodes.reduce((sum,n)=>
+      sum+(n.op==='input'&&n.data?(n.dtype?n.data.length/144*256:n.data.length):0),0)*4/1048576).toFixed(0)),
+    tokenizer:{pre:tokenizer.pre,vocab:tokenizer.vocab_size},
+    backend:runtime.info().backend,compute:runtime.info()};
+  return model;
+}
+async function generateGguf({decoder,runtime,tokenizer,context},data){
+  const prompt=[...tokenizer.encode(data.prompt)],held=decoder.tokens;
+  if(!prompt.length)throw Error('The prompt is empty once tokenized.');
+  if(prompt.length>=context)throw Error(`The prompt is ${prompt.length} tokens and this cache holds ${context}.`);
+  // How much of it the last run left in the caches.
+  let reused=0;while(reused<prompt.length-1&&held[reused]===prompt[reused])reused++;
+  const generated=[];
+  // Greedy decoding on a 0.6B model repeats a phrase forever; the tail cut
+  // off and a penalty on what has just been said is what stops that, and
+  // it is the model's quality being sampled rather than anything about the
+  // backend. The window is the last 64 tokens, as llama.cpp defaults to.
+  const run=decoder.generate(prompt,{maxNewTokens:data.maxNewTokens,stop:[tokenizer.eos],
+    temperature:data.temperature??0,topK:data.topK??0,topP:data.topP??1,
+    repetitionPenalty:data.repetitionPenalty??1,penaltyWindow:REPETITION_WINDOW,
+    // Between chunks the page hears from the run, or a long prompt on a CPU looks hung.
+    between:()=>{if(decoder.position<prompt.length)progress(`Reading the prompt: ${decoder.position} of ${prompt.length} tokens…`);}});
+  const began=performance.now();let first=null,last=began,finishReason;
+  for(;;){
+    const {value,done}=await run.next();
+    if(done){finishReason=value;break;}
+    last=performance.now();first??=last;
+    generated.push(...value.tokens);
+    self.postMessage({type:'token',text:tokenizer.decode(Uint32Array.from(generated)),
+      count:generated.length,backend:runtime.info().backend});
+  }
+  const promptMs=(first??performance.now())-began;
+  // The prompt is timed apart: it runs in chunks. A GPU gives several tokens
+  // at a time, so the speed is all those after the first over all their time.
+  const each=generated.length>1?(last-first)/(generated.length-1):promptMs;
+  self.postMessage({type:'done',result:{text:tokenizer.decode(Uint32Array.from(generated)),tokens:generated,
+    finishReason,promptTokens:prompt.length,...(reused?{promptReused:reused}:{}),promptMs:Number(promptMs.toFixed(1)),
+    msPerToken:Number(each.toFixed(1)),
+    tokensPerSecond:Number((1000/each).toFixed(1)),
+    backend:'prepared decode'}});
 }
 
 // An unpinned checkpoint's digests are only known here, after the folder has
