@@ -235,6 +235,14 @@ sessions that share its carried tensors unusable, and a tensor is freed when the
 last session holding it is disposed. `owned: true` hands the program's arrays
 over instead of having them copied; nothing may write to them afterwards.
 
+`session.submit(steps, options)` is `run` for a host that keeps the device busy: it
+resolves once the steps are submitted, to `{result}`, a promise of what `run`
+returns. The next run, of this session or another, may be submitted before that
+settles and starts from what this one leaves; the device then has no gap between
+them. Results settle in order. After one fails, every later one fails too, and the
+session is poisoned. Only WebGPU overlaps runs; elsewhere the steps have run when
+`submit` resolves.
+
 Two calls let a host use the time it would spend waiting. `session.run(steps,
 {meanwhile})` calls `meanwhile` once, when every step is submitted: the moment to
 put the next run's inputs together. `runtime.warm(program)` starts compiling the
@@ -274,6 +282,10 @@ share their reads of the keys and values. Attention of a few rows over more than
 open columns is split into pieces of 128 columns. A fed input of 65,536 values or
 more that is nearly all zeros (a rotation matrix a token) is uploaded as its other
 values.
+
+How many invocations share the sum of one output of a single row depends on the
+product's two dimensions, so that a large weight gives each of them more to do. On an
+RTX 5090 a Q4_K weight of 9728 by 2560 takes 12 µs, about 1,200 GB/s of it.
 
 The kernels' sums are taken in another order than
 the nodes they replace, so they agree with the other backends within this

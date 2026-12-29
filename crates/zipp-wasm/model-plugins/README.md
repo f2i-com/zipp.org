@@ -301,9 +301,15 @@ where the device cannot (WebGL2 and WASM, a `topK` of 0 or above 256, a vocabula
 no larger than `topK`), a token at a time as before. A stop token inside a run ends
 it there; what the device ran past it is dropped.
 
+The next submission is made before the values of this one are read
+(`session.submit`), so that the device goes from one to the other without waiting
+for the host. It goes on from the token chosen last. If the caller then asks for
+something else (another token, other options, a new prompt), it is not used: what it
+wrote to the caches is past the position and is written again. At most two
+submissions are under way, so a caller that stops waits for no more than those.
+
 A prompt's chunks run the same way there: as many in one submission as take about
-40 ms, up to eight, with the inputs of the next ones put together while the device
-works. `between` is called before each submission. Opening a decoder also starts
+40 ms, up to eight, with the next ones submitted while the device works on them. `between` is called before each submission. Opening a decoder also starts
 compiling the kernels a prompt and self-feeding steps need, while the weights are
 still being uploaded (`AHEAD` in `src/decoder.mjs`, `runtime.warm`).
 
@@ -334,19 +340,25 @@ finished runs of a backend gave the same text:
 
 | Backend | Per generated token | The prompt |
 |---|---|---|
-| WebGPU | 17.2 → about 2 ms (medians of 5 runs of 100 tokens: 1.7 one day, 2.0 another) | a token at a time → 92 ms (median of 5 runs) |
+| WebGPU | 17.2 → 1.9 ms on the first run, 1.5 ms after it | a token at a time → 70 ms on the first run |
 | WebGL2 | 25 → 25 ms (2 runs) | a token at a time → 750 ms |
 | WASM | about 0.45 s now | 12 s now; before, the page's 15 s watchdog stopped the run |
 
 The step from one token to the next on WebGPU: 5.2 ms with the host choosing each
 token, 2.9 ms with the device choosing them, 1.7 ms with a layer's 19 dispatches
-put together into 8 and their reads laid out side by side. It grows with the
-conversation, as attention reads every earlier token: after a prompt of 861 tokens
-it is 2.2 ms.
+put together into 8 and their reads laid out side by side, 1.5 ms with the next
+submission under way while the last is read. It grows with the conversation, as
+attention reads every earlier token.
 
-That prompt of 861 tokens is read in 188 ms on the page, where every run starts
-with a new worker. With a decoder that has run before, 200 tokens take about 45 ms
-and 1,800 about 270 ms. A smaller GPU will be slower than all of these figures.
+A prompt of 838 tokens is read in 160 ms on the page's first run. With a decoder
+that has run before, 200 tokens take about 40 ms and 900 about 120 ms. A smaller GPU
+will be slower than all of these figures.
+
+Opening the model takes the page about 1.3 s, of which 0.4 s is the browser
+compiling the Python engine and 0.7 s reading and uploading the weights. The page
+keeps the Worker of a GGUF model for five minutes after a run. The next run with the
+same file and backend starts at once, and keeps what the caches hold of its prompt:
+100 more tokens take 0.17 s in all, where opening the model again took 2.3 s.
 
 ## Two ways to define a model
 
