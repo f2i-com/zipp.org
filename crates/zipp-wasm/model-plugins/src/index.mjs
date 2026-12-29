@@ -6,4 +6,5 @@ export {openGGUF, RESIDENT} from './gguf.mjs';
 export {ggufSupport, loadGgufModule, requireGgufModule} from './gguf-module.mjs';
 export {bindGraph} from './bindings.mjs';
 export {prepareDecode, stepInputs, validateStageManifest, validateDecodeTemplate} from './decode.mjs';
+export {CachedDecoder, PROMPT_CHUNK} from './decoder.mjs';
 export {ModelError, DEFAULT_LIMITS, resolveLimits, sha256, formatId, ASSET_FORMS} from './common.mjs';

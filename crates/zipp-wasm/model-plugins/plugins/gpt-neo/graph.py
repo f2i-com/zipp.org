@@ -69,30 +69,40 @@ class Graph:
         data[position] = 1.0
         return self.op("input", shape=[1, length], data=data)
 
-    def step_rows(self, tensor, index, width):
-        """One gathered row the host supplies per token, by token id or position."""
-        node = self.op("input", shape=[1, width])
+    def step_rows(self, tensor, index, width, tokens=1):
+        """One gathered row the host supplies per token, by token id or position
+        -- or a row for each token of a chunk, [tokens, width]."""
+        node = self.op("input", shape=[tokens, width])
         self.bindings.append({"node": node, "kind": "step", "slot": "rows",
                               "tensor": tensor, "index": index})
         return node
 
-    def step_mask(self, context, window=None):
-        """The additive mask for the positions written so far."""
-        node = self.op("input", shape=[1, context])
+    def step_mask(self, context, window=None, tokens=1):
+        """The additive mask for the positions written so far. A chunk has a row
+        per token, [tokens, 1, context]: each sees only up to itself."""
+        node = self.op("input", shape=[1, context] if tokens == 1 else [tokens, 1, context])
         binding = {"node": node, "kind": "step", "slot": "mask"}
         if window is not None:
             binding["window"] = window
         self.bindings.append(binding)
         return node
 
-    def step_write(self, context):
+    def step_write(self, context, tokens=1):
         """A one-hot column marking where this token writes into the caches.
 
         The protocol has no scatter, so writing is arithmetic: the old cache
-        times (1 - write), plus write times the new row.
+        times (1 - write), plus write times the new row. A chunk has a column
+        per token, [context, tokens], and writes all of its rows at once.
         """
-        node = self.op("input", shape=[context, 1])
+        node = self.op("input", shape=[context, tokens])
         self.bindings.append({"node": node, "kind": "step", "slot": "write"})
+        return node
+
+    def step_select(self, tokens):
+        """A [1, tokens] one-hot picking the chunk's last real token, which only
+        the host knows: a short chunk is padded."""
+        node = self.op("input", shape=[1, tokens])
+        self.bindings.append({"node": node, "kind": "step", "slot": "select"})
         return node
 
     def cache(self, name, shape):

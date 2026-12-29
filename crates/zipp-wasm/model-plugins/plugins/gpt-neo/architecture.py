@@ -81,7 +81,8 @@ def describe(config):
             "tokenizer_formats": list(TOKENIZER_FORMATS),
             # This plugin also builds a cached decode graph, so a host that can
             # prepare one need not recompute the context for every token.
-            "decode": True,
+            # That graph also takes several positions at once, for a prompt.
+            "decode": True, "chunks": True,
             "vocab_size": config["vocab_size"], "max_context": config["context_length"]}
 
 
@@ -146,7 +147,7 @@ def native_manifest(native, assets, limits):
                      if usable < context else []}
 
 
-def build_decode_graph(config, context=None):
+def build_decode_graph(config, context=None, tokens=None):
     """The same model as one cached step: read one token, attend over the cache.
 
     `build_graph` recomputes the whole context for every token and is the
@@ -158,29 +159,40 @@ def build_decode_graph(config, context=None):
     The arithmetic is identical to `build_graph` at the last position. What
     differs is only where the keys and values come from: the cache, with this
     token's written into it first.
+
+    `tokens` above one is the same step over that many consecutive positions: a
+    chunk of a prompt. It reads every weight once for all of them and writes the
+    same caches, so a prompt can be run a chunk at a time and the one-token
+    graph carry on from it. A short chunk is padded; the last real row, which
+    the host selects, is the one projected onto the vocabulary.
     """
     description = describe(config)
     context = description["max_context"] if context is None else int(context)
     if not 1 <= context <= description["max_context"]:
         raise ValueError("Invalid decode context")
+    tokens = 1 if tokens is None else tokens
+    if isinstance(tokens, bool) or not isinstance(tokens, int) or not 1 <= tokens <= context:
+        raise ValueError("A chunk is between one token and the context")
     hidden, heads = config["hidden_size"], config["num_heads"]
     dim, intermediate = hidden // heads, config["intermediate_size"]
     epsilon = config["layer_norm_epsilon"]
     g = Graph()
-    x = g.op("add", a=g.step_rows("transformer.wte.weight", "token", hidden),
-             b=g.step_rows("transformer.wpe.weight", "position", hidden))
-    masks = {"global": g.step_mask(context)}
+    x = g.op("add", a=g.step_rows("transformer.wte.weight", "token", hidden, tokens),
+             b=g.step_rows("transformer.wpe.weight", "position", hidden, tokens))
+    masks = {"global": g.step_mask(context, tokens=tokens)}
     if "local" in config["attention_types"]:
-        masks["local"] = g.step_mask(context, config["window_size"])
-    write = g.step_write(context)
-    keep = g.op("sub", a=g.scalar(1.0), b=write)
+        masks["local"] = g.step_mask(context, config["window_size"], tokens)
+    write = g.step_write(context, tokens)
+    # A cache row is kept unless one of the write's columns marks it.
+    written = write if tokens == 1 else g.op("matmul", a=write, b=g.op("full", shape=[tokens, 1], value=1.0))
+    keep = g.op("sub", a=g.scalar(1.0), b=written)
     for layer in range(config["num_layers"]):
         block = "transformer.h." + str(layer)
         attn = block + ".attn.attention."
         n = g.layer_norm(x, block + ".ln_1.weight", block + ".ln_1.bias", hidden, epsilon)
 
         def head_view(projected):
-            return g.op("permute", a=g.op("reshape", a=projected, shape=[1, heads, dim]), dims=[1, 0, 2])
+            return g.op("permute", a=g.op("reshape", a=projected, shape=[tokens, heads, dim]), dims=[1, 0, 2])
 
         q = head_view(g.linear(n, attn + "q_proj.weight", hidden, hidden))
         k = head_view(g.linear(n, attn + "k_proj.weight", hidden, hidden))
@@ -191,9 +203,15 @@ def build_decode_graph(config, context=None):
                                keep, write, v)
         # No scaling, exactly as in the full-context path.
         scores = g.op("matmul", a=q, b=g.op("permute", a=keys, dims=[0, 2, 1]))
+        if tokens > 1:
+            # A mask row per token, broadcast across the heads: [tokens, 1, context].
+            scores = g.op("reshape", a=scores, shape=[heads, tokens, 1, context])
         scores = g.op("add", a=scores, b=masks[config["attention_types"][layer]])
-        context_vectors = g.op("matmul", a=g.op("softmax", a=scores, axis=-1), b=values)
-        merged = g.op("reshape", a=g.op("permute", a=context_vectors, dims=[1, 0, 2]), shape=[1, hidden])
+        weights = g.op("softmax", a=scores, axis=-1)
+        if tokens > 1:
+            weights = g.op("reshape", a=weights, shape=[heads, tokens, context])
+        context_vectors = g.op("matmul", a=weights, b=values)
+        merged = g.op("reshape", a=g.op("permute", a=context_vectors, dims=[1, 0, 2]), shape=[tokens, hidden])
         x = g.op("add", a=x, b=g.linear(merged, attn + "out_proj.weight", hidden, hidden,
                                         bias=attn + "out_proj.bias"))
         n = g.layer_norm(x, block + ".ln_2.weight", block + ".ln_2.bias", hidden, epsilon)
@@ -201,6 +219,8 @@ def build_decode_graph(config, context=None):
                                  bias=block + ".mlp.c_fc.bias"))
         x = g.op("add", a=x, b=g.linear(ff, block + ".mlp.c_proj.weight", intermediate, hidden,
                                         bias=block + ".mlp.c_proj.bias"))
+    if tokens > 1:
+        x = g.op("matmul", a=g.step_select(tokens), b=x)
     x = g.layer_norm(x, "transformer.ln_f.weight", "transformer.ln_f.bias", hidden, epsilon)
     logits = g.linear(x, "transformer.wte.weight", hidden, config["vocab_size"])
     return g.finish_decode(logits, context)

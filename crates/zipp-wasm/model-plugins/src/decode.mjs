@@ -98,8 +98,13 @@ export function validateDecodeTemplate(template, limits) {
  * `checkpoint_digest`. A host whose stages hand hidden states to one another
  * should pass it: the configuration digest a plugin can compute says which
  * architecture a stage runs, and only this says which model.
+ *
+ * `like` is a plan already prepared from the same weights -- a decode step's,
+ * when this one is a chunk of a prompt. Every weight both bind is that plan's
+ * own array: read once, and one tensor on the device for sessions prepared
+ * with gpu-lab's `share`.
  */
-export async function prepareDecode(template, weights, limits, {quantize = null, checkpoint} = {}) {
+export async function prepareDecode(template, weights, limits, {quantize = null, checkpoint, like} = {}) {
   const {graph, outputs} = validateDecodeTemplate(template, limits);
   if (checkpoint !== undefined) {
     check(typeof checkpoint === 'string' && /^[0-9a-f]{64}$/.test(checkpoint), 'FORMAT',
@@ -275,8 +280,17 @@ export async function prepareDecode(template, weights, limits, {quantize = null,
   // A tensor bound as `fixed` is quantized once and kept, so that naming it for
   // both its quants and its scales reads and quantizes it a single time.
   const quantized = new Map();
+  // What each weight binding resolved to, and for a tensor still in its blocks
+  // its bytes: `like` reads the first, a gathered row the second.
+  const bound = new Map(), blocks = new Map(), zeros = new Map();
   for (const [id, binding] of byNode) {
-    if (binding.kind === 'fixed' || binding.kind === 'fixed_scales') {
+    const key = binding.tensor === undefined || binding.kind === 'step' ? null
+      : `${binding.kind === 'blocks' ? 'matrix' : binding.kind} ${binding.transpose === true} ${binding.tensor}`;
+    const known = key === null ? undefined : bound.get(key) ?? like?.bound.get(key);
+    if (known !== undefined) {
+      if (known.dtype) nodes[id].dtype = known.dtype;
+      nodes[id].data = known.data;
+    } else if (binding.kind === 'fixed' || binding.kind === 'fixed_scales') {
       const [n, k] = weights.info(binding.tensor).shape;
       if (!quantized.has(binding.tensor)) {
         const resident = residentDtype(weights, binding.tensor);
@@ -306,7 +320,15 @@ export async function prepareDecode(template, weights, limits, {quantize = null,
         nodes[id].data = out;
       }
     } else if (binding.kind === 'zeros') {
-      nodes[id].data = new Float32Array(shapeSize(nodes[id].shape, limits));
+      // Every cache starts as the same zeros, which nothing writes to: one
+      // array for all of a size, where a model may have 56 of them.
+      const size = shapeSize(nodes[id].shape, limits);
+      if (!zeros.has(size)) zeros.set(size, new Float32Array(size));
+      nodes[id].data = zeros.get(size);
+    }
+    if (key !== null) {
+      bound.set(key, {data: nodes[id].data, dtype: nodes[id].dtype});
+      if (nodes[id].dtype && nodes[id].data instanceof Uint8Array && binding.kind !== 'fixed') blocks.set(binding.tensor, nodes[id].data);
     }
   }
   return {
@@ -315,6 +337,7 @@ export async function prepareDecode(template, weights, limits, {quantize = null,
     // One for a decode step; more for a chunk of a prompt (see chunkInputs).
     tokens,
     resident: [...carries.keys()],
+    bound, blocks,
     // Present when this graph is part of a model rather than all of it: which
     // layers it runs, and how wide the residual stream it passes on is. A host
     // holding several stages uses these to say what it has without
@@ -443,7 +466,7 @@ async function chunkInputs(plan, weights, {position, tokens, hidden, from, count
       } else indices = Array.from({length: count}, (_, t) => position + t);
       for (const index of indices) integer(index, 0, info.shape[0] - 1, step.index === 'token' ? 'Token id' : 'Position');
       const out = new Float32Array(size * width);
-      const gathered = typeof weights.rows === 'function' ? await weights.rows(step.tensor, indices) : null;
+      const gathered = typeof weights.rows === 'function' ? await weights.rows(step.tensor, indices, plan.blocks?.get(step.tensor)) : null;
       if (gathered) out.set(gathered.subarray(0, count * width));
       else {
         const data = await weights.tensor(step.tensor);
@@ -525,7 +548,7 @@ export async function stepInputs(plan, weights, {token, position, hidden, from, 
       // One row, read as one row. A quantized embedding table is 155 million
       // values and decoding all of it to reach one of them would cost more per
       // token than the rest of the model put together.
-      const gathered = typeof weights.rows === 'function' ? await weights.rows(step.tensor, [index]) : null;
+      const gathered = typeof weights.rows === 'function' ? await weights.rows(step.tensor, [index], plan.blocks?.get(step.tensor)) : null;
       if (gathered) inputs[step.node] = gathered;
       else {
         const data = await weights.tensor(step.tensor);

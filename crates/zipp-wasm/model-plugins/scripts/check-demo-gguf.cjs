@@ -1,7 +1,7 @@
 // Drive the model-plugin lab in a real browser against a real GGUF file.
 const {chromium} = require('playwright');
 
-const ORIGIN = 'http://127.0.0.1:8767';
+const ORIGIN = process.env.ORIGIN || 'http://127.0.0.1:8767';
 const PAGE = `${ORIGIN}/crates/zipp-wasm/model-plugins/demo/`;
 const MODEL = process.env.MODEL || 'E:/models/qwen3-0.6b-q4_k_m.gguf';
 
@@ -27,6 +27,8 @@ const MODEL = process.env.MODEL || 'E:/models/qwen3-0.6b-q4_k_m.gguf';
   await page.fill('#prompt', process.env.PROMPT || 'The capital of France is');
   await page.fill('#count', process.env.COUNT || '8');
   await page.selectOption('#backend', process.env.BACKEND || 'wasm');
+  // The page samples at random; 0 makes backends comparable.
+  if (process.env.TEMPERATURE) await page.fill('#temperature', process.env.TEMPERATURE);
   await page.click('#run');
 
   const started = Date.now();
@@ -43,6 +45,8 @@ const MODEL = process.env.MODEL || 'E:/models/qwen3-0.6b-q4_k_m.gguf';
   const speed = /"msPerToken":\s*([0-9.]+)/.exec(details);
   const rate = /"tokensPerSecond":\s*([0-9.]+)/.exec(details);
   if (speed) console.log(`  speed  : ${speed[1]} ms per token (${rate ? rate[1] : '?'} tokens a second)`);
+  const prompt = /"promptTokens":\s*([0-9]+),\s*"promptMs":\s*([0-9.]+)/.exec(details);
+  if (prompt) console.log(`  prompt : ${prompt[1]} tokens in ${prompt[2]} ms`);
   const info = details.split('\n\n')[0];
   try {
     const parsed = JSON.parse(info);

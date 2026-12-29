@@ -1,0 +1,211 @@
+// CachedDecoder: a prompt in chunks and generation after it, over one set of
+// weights and one set of caches -- against the same tokens one at a time.
+//
+//   ZIPP_QWEN3_MODEL=.../qwen3-0.6b-q4_k_m.gguf node --test tests/decoder.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile, open, stat, access} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+
+import {PluginRegistry, openGGUF, WeightStore, CachedDecoder, prepareDecode, stepInputs,
+        resolveLimits, sampleLogits, seededRandom} from '../src/index.mjs';
+import {sourceDirectory} from './helpers.mjs';
+
+const modelPath = process.env.ZIPP_QWEN3_MODEL
+  ?? fileURLToPath(new URL('fixtures/tiny-qwen3.gguf', import.meta.url));
+const runtimeURL = new URL('../../gpu-lab/src/runtime.mjs', import.meta.url);
+const engineURL = new URL('../../dist/all/zipp_wasm.js', import.meta.url);
+const wasmURL = new URL('../../dist/all/zipp_wasm_bg.wasm', import.meta.url);
+const kernelsURL = new URL('../../gpu-lab/wasm/kernels.wasm', import.meta.url);
+const exists = async url => { try { await access(url); return true; } catch { return false; } };
+const ready = await exists(modelPath) && await exists(runtimeURL) &&
+  await exists(engineURL) && await exists(wasmURL) && await exists(kernelsURL);
+const reason = 'Needs dist/all built, the gpu-lab sibling, and tests/fixtures/tiny-qwen3.gguf';
+
+const GB = 1024 * 1024 * 1024, CONTEXT = 32;
+const hostLimits = resolveLimits({
+  maxModelFileBytes: 8 * GB, maxModelBytes: 8 * GB, maxDecodedBytes: 4 * GB,
+  maxBoundInputBytes: 4 * GB, maxTensorElements: 2 ** 31, maxDimension: 1 << 21,
+  maxTensors: 4096, maxNodes: 8192, maxContext: 4096,
+});
+const computeLimits = {
+  maxNodes: 8192, maxElements: 4194304, maxOutputElements: 200000000,
+  maxLogicalBytes: 4 * GB, maxWork: 2 ** 46, maxDimension: 1 << 21, maxInputElements: 2 ** 31 - 1,
+};
+const argmax = a => { let best = 0; for (let i = 1; i < a.length; i++) if (a[i] > a[best]) best = i; return best; };
+
+test('a cached decoder runs a prompt in chunks and carries on from it', {skip: !ready && reason}, async t => {
+  const zipp = await import(engineURL);
+  await zipp.default({module_or_path: await readFile(wasmURL)});
+  const {createRuntime} = await import(runtimeURL);
+  const plugin = await new PluginRegistry().install(await sourceDirectory('../plugins/qwen3/'), {approve: () => true});
+  const handle = await open(modelPath), size = (await stat(modelPath)).size, reads = [];
+  const index = await openGGUF({
+    size: () => size,
+    async read(_name, offset, length) {
+      const out = new Uint8Array(length); reads.push(length);
+      assert.equal((await handle.read(out, 0, length, offset)).bytesRead, length, 'short read');
+      return out;
+    },
+  }, 'model.gguf', null, hostLimits);
+  const weights = new WeightStore([index], hostLimits);
+  const engine = new zipp.Engine();
+  const runtime = await createRuntime({backend: 'wasm', wasmBytes: await readFile(kernelsURL), limits: {...computeLimits, maxSessions: 8}});
+  t.after(async () => { runtime.dispose(); weights.dispose(); engine.dispose(); await handle.close(); });
+  engine.setSyncHostCapabilities([]);
+  engine.setInstructionBudget(hostLimits.instructionBudget);
+  engine.initPythonProject({...plugin.files}, plugin.entry, []);
+  const call = (name, args) => { engine.renewInstructionBudget(); return JSON.parse(engine.pythonCall(name, args.map(x => JSON.stringify(x)))); };
+  const config = call('zipp_model_config', [index.metadata(), index.strings('tokenizer.ggml.tokens').length]);
+  const graph = tokens => call('zipp_model_decode_stage', [config, CONTEXT, null, null, null, tokens]);
+  const words = [...index.tokenizer().encode('The capital of France is Paris, the capital of Italy is Rome, and the capital of Spain is')];
+
+  // One token at a time, by hand: what everything below must equal.
+  const plan = await prepareDecode(graph(1), weights, hostLimits);
+  const alone = await runtime.prepare(plan.program, {typedOutputs: true});
+  t.after(() => alone.dispose());
+  async function reference(tokens) {
+    let logits;
+    for (const [position, token] of tokens.entries()) {
+      logits = (await alone.run([await stepInputs(plan, weights, {position, token})], {readback: ['logits']})).outputs.logits.data;
+    }
+    return logits;
+  }
+  const open_ = options => CachedDecoder.open({runtime, weights, limits: hostLimits, graph, ...options});
+
+  await t.test('every split of a prompt gives the logits of one token at a time', async () => {
+    const decoder = await open_({chunk: 4, worth: 2});
+    // Whole chunks, a padded one, a single token left over, and none at all.
+    for (const length of [8, 11, 9, 5, 1]) {
+      // A first token of its own, so that nothing is kept from the last one.
+      const tokens = [words[length], ...words.slice(1, length)];
+      assert.deepEqual((await decoder.prompt(tokens)).logits, await reference(tokens), `a prompt of ${length}`);
+      assert.deepEqual(decoder.tokens, tokens);
+    }
+    assert.equal(decoder.chunkUnavailable, null);
+    decoder.dispose();
+  });
+
+  await t.test('generation carries on from a chunked prompt', async () => {
+    const decoder = await open_({chunk: 4, worth: 2}), tokens = words.slice(0, 10);
+    let out = await decoder.prompt(tokens);
+    for (let i = 0; i < 5; i++) {
+      tokens.push(argmax(out.logits));
+      out = await decoder.next(tokens.at(-1));
+      assert.deepEqual(out.logits, await reference(tokens));
+    }
+    decoder.dispose();
+  });
+
+  await t.test('a prompt that begins with what the caches hold is run from where it differs', async () => {
+    const decoder = await open_({chunk: 4, worth: 2}), run = [];
+    const first = words.slice(0, 9);
+    await decoder.prompt(first);
+    const count = async tokens => {
+      let pieces = 0;
+      const out = await decoder.prompt(tokens, {between: () => { pieces++; }});
+      run.push(pieces);
+      assert.deepEqual(out.logits, await reference(tokens));
+    };
+    await count([...first, ...words.slice(9, 11)]);          // two more: a chunk
+    await count([...first, ...words.slice(9, 11)]);          // the same again: its last token
+    await count([...first.slice(0, 4), words[12]]);          // another ending: one token
+    await count([words[3], ...words.slice(1, 8)]);           // nothing in common: two chunks
+    assert.deepEqual(run, [1, 1, 1, 2]);
+    decoder.dispose();
+  });
+
+  await t.test('a prompt stopped part-way leaves what it ran', async () => {
+    const decoder = await open_({chunk: 4, worth: 2}), tokens = words.slice(0, 11);
+    let pieces = 0;
+    await assert.rejects(decoder.prompt(tokens, {between: () => { if (pieces++ === 1) throw Error('stop here'); }}), /stop here/);
+    assert.deepEqual(decoder.tokens, tokens.slice(0, 4));
+    assert.deepEqual((await decoder.prompt(tokens)).logits, await reference(tokens));
+    decoder.dispose();
+  });
+
+  await t.test('weights are read and held once for both graphs', async () => {
+    reads.length = 0;
+    const decoder = await open_({chunk: 4, worth: 2});
+    const bytes = reads.reduce((a, b) => a + b, 0), held = runtime.info().residentBytes ?? null;
+    reads.length = 0;
+    await decoder.prompt(words.slice(0, 8));
+    // The prompt graph is prepared here, and a gathered row comes from the
+    // blocks the plan already has.
+    assert.ok(reads.reduce((a, b) => a + b, 0) < bytes / 10, `${reads.length} reads after opening`);
+    if (held !== null) assert.ok(runtime.info().residentBytes < held * 1.1);
+    decoder.dispose();
+  });
+
+  await t.test('what it refuses, and what it does without chunks', async () => {
+    const decoder = await open_({chunk: 4, worth: 2, graph: tokens => tokens === 1 ? graph(1) : null});
+    const tokens = words.slice(0, 9), out = decoder.prompt(tokens);
+    await assert.rejects(decoder.next(1), {code: 'BUSY'});
+    assert.deepEqual((await out).logits, await reference(tokens));
+    assert.match(decoder.chunkUnavailable, /builds no prompt chunks/);
+    await assert.rejects(decoder.prompt([]), {code: 'CONTEXT'});
+    await assert.rejects(decoder.prompt(Array.from({length: CONTEXT + 1}, () => 1)), {code: 'CONTEXT'});
+    await decoder.prompt(Array.from({length: CONTEXT}, (_, i) => words[i % words.length]));
+    assert.equal(decoder.position, CONTEXT);
+    await assert.rejects(decoder.next(1), {code: 'CONTEXT'});
+    decoder.dispose();
+    const failing = await open_({chunk: 4, worth: 2, graph: tokens => { if (tokens > 1) throw Error('no chunk today'); return graph(1); }});
+    assert.deepEqual((await failing.prompt(tokens)).logits, await reference(tokens));
+    assert.match(failing.chunkUnavailable, /no chunk today/);
+    failing.dispose();
+  });
+});
+
+// The sampler as it was: it sorted the vocabulary for either cut.
+function sorting(logits, {temperature, topK, topP, repetitionPenalty = 1, recent = [], random}) {
+  let scores = logits;
+  if (repetitionPenalty !== 1 && recent.length) {
+    scores = Float32Array.from(logits);
+    for (const id of new Set(recent)) scores[id] = scores[id] > 0 ? scores[id] / repetitionPenalty : scores[id] * repetitionPenalty;
+  }
+  let best = 0;
+  for (let i = 1; i < scores.length; i++) if (scores[i] > scores[best]) best = i;
+  if (temperature === 0) return best;
+  let indices = Array.from({length: scores.length}, (_, i) => i);
+  if (topK > 0 && topK < scores.length) indices = indices.sort((a, b) => scores[b] - scores[a] || a - b).slice(0, topK);
+  if (topP < 1) {
+    const plain = indices.map(i => Math.exp(scores[i] - scores[best]));
+    const order = indices.map((id, at) => at).sort((a, b) => plain[b] - plain[a] || indices[a] - indices[b]);
+    const total = plain.reduce((a, b) => a + b, 0), kept = [];
+    let cumulative = 0;
+    for (const at of order) { kept.push(indices[at]); cumulative += plain[at] / total; if (cumulative >= topP) break; }
+    indices = kept;
+  }
+  const probs = indices.map(i => Math.exp((scores[i] - scores[best]) / temperature));
+  const sum = probs.reduce((a, b) => a + b, 0);
+  let pick = random() * sum;
+  for (let i = 0; i < indices.length; i++) { pick -= probs[i]; if (pick < 0) return indices[i]; }
+  return indices[indices.length - 1];
+}
+
+test('sampling without sorting the vocabulary draws what sorting it did', () => {
+  const next = seededRandom(7), draws = seededRandom(11);
+  const shapes = [
+    n => Float32Array.from({length: n}, () => (next() - 0.5) * 30),
+    n => Float32Array.from({length: n}, () => Math.round(next() * 6)),      // ties everywhere
+    n => new Float32Array(n),                                               // nothing but ties
+    n => Float32Array.from({length: n}, () => (next() - 0.5) * 6e38),
+    n => Float32Array.from({length: n}, (_, i) => (i === n >> 1 ? 25 : next() * 4)),
+    n => Array.from({length: n}, () => next() * 1e-3),
+  ];
+  let drawn = 0;
+  for (const make of shapes) for (const n of [1, 2, 3, 17, 400, 3000]) for (const topK of [0, 1, 2, 16, 40, n - 1, n]) {
+    if (topK > n) continue;
+    const logits = make(n);
+    for (const topP of [1, 0.95, 0.5, 1e-6, 0.999999]) for (const temperature of [0, 0.01, 0.7, 1, 100]) {
+      const r = draws(), recent = [0, n - 1, n >> 1, 0], options = {temperature, topK, topP, random: () => r};
+      for (const repetitionPenalty of [1, 1.3]) {
+        assert.equal(sampleLogits(logits, {...options, recent, repetitionPenalty}), sorting(logits, {...options, recent, repetitionPenalty}),
+          JSON.stringify({n, topK, topP, temperature, repetitionPenalty, r}));
+        drawn++;
+      }
+    }
+  }
+  assert.ok(drawn > 9000);
+  assert.throws(() => sampleLogits([1, Infinity]), /Non-finite/);
+});

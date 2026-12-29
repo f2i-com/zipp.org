@@ -25,7 +25,7 @@
       "id": "org.zipp.gpt-neo",
       "version": "0.1.0",
       "manifest": "plugins/gpt-neo/plugin.json",
-      "sha256": "8b8b8e379dfce06cebc3a1fa189fa0c3b949d44d3b93cee6820e17bcd35679dc",
+      "sha256": "c051f298da1d925bd8b59710187c73503cbf6ec38b1c3273045b3726ded22797",
       "checkpoint_format": "hf.gpt-neo-v1",
       "tokenizer_formats": [
         "gpt2-byte-bpe-v1"

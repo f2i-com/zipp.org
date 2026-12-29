@@ -2,7 +2,7 @@
 import init,{Engine} from '../../dist/all/zipp_wasm.js';
 import {createRuntime} from '../../gpu-lab/src/runtime.mjs';
 import {PluginRegistry,ModelSession,FileMapSource,downloadPluginSource,fetchBytes,readJSON,
-        ggufSupport,openGGUF,WeightStore,prepareDecode,stepInputs,resolveLimits,
+        ggufSupport,openGGUF,WeightStore,CachedDecoder,resolveLimits,
         sampleLogits} from '../src/index.mjs';
 const root=new URL('../',import.meta.url);let running=false,pendingApproval=null;
 const progress=message=>self.postMessage({type:'progress',message});
@@ -36,7 +36,9 @@ const GGUF_LIMITS={maxModelFileBytes:32*GB,maxModelBytes:32*GB,maxDecodedBytes:4
 const GGUF_COMPUTE={maxNodes:8192,maxElements:4194304,maxInputElements:200_000_000,
   // Every carried cache counts as an output even though none is read back;
   // 28 layers of keys and values at this context is far past the default.
-  maxOutputElements:200_000_000,maxLogicalBytes:3*GB,maxWork:200_000_000_000,
+  // The logical bytes are every node's as if none were fused or freed, which
+  // for a chunk of a prompt is several times what the device ever holds.
+  maxOutputElements:200_000_000,maxLogicalBytes:8*GB,maxWork:200_000_000_000,
   maxDimension:1<<21,maxSessions:4,maxStepsPerRun:64,
   // WebGL2 holds every tensor in a texture, so the model's own size has to fit
   // this budget; the default is sized for a page-sized model.
@@ -47,6 +49,10 @@ const GGUF_PLUGINS={qwen3:{id:'org.zipp.qwen3',manifest:'plugins/qwen3/plugin.js
 // How far back a repetition penalty looks. llama.cpp's default, and long
 // enough to catch a repeating phrase without penalising ordinary grammar.
 const REPETITION_WINDOW=64;
+// Positions the caches hold. On WebGPU a step reads only those written so far,
+// so a longer cache costs memory (230 KB a position for Qwen3-0.6B) and no
+// time; elsewhere every step reads all of it.
+const GGUF_CONTEXT={webgpu:1024};
 
 async function runGguf(data){
   // The GGUF reader is a separate WebAssembly module and an optional one.
@@ -80,7 +86,7 @@ async function runGguf(data){
   await init();
   const engine=new Engine();
   const store=new WeightStore([index],limits);
-  let runtime=null,session=null;
+  let runtime=null,decoder=null;
   try{
     engine.setSyncHostCapabilities([]);
     engine.setInstructionBudget(limits.instructionBudget);
@@ -90,19 +96,20 @@ async function runGguf(data){
     const tokenizer=index.tokenizer();
     const config=call('zipp_model_config',[JSON.stringify(metadata),JSON.stringify(tokenizer.vocab_size)]);
     const described=call('zipp_model_describe',[JSON.stringify(config)]);
-    const context=Math.min(256,described.max_context);
+    runtime=await createRuntime({backend:data.backend,
+      wasmUrl:new URL('../../gpu-lab/wasm/kernels.wasm',import.meta.url),limits:GGUF_COMPUTE});
+    const context=Math.min(GGUF_CONTEXT[runtime.info().backend]??256,described.max_context);
 
     progress('Binding weights — quantized ones stay in their block format…');
-    const template=call('zipp_model_decode_graph',[JSON.stringify(config),JSON.stringify(context)]);
-    const plan=await prepareDecode(template,store,limits);
+    // Every layer of the model, over one position or a chunk of a prompt.
+    const graph=tokens=>call('zipp_model_decode_stage',[config,context,null,null,null,tokens].map(value=>JSON.stringify(value)));
+    decoder=await CachedDecoder.open({runtime,weights:store,limits,graph});
+    const plan=decoder.plan;
     let blocks=0,floats=0;
     for(const node of plan.program.nodes){
       if(node.op!=='input'||!node.data)continue;
       if(node.dtype)blocks+=node.data.length;else floats+=node.data.byteLength??node.data.length*4;
     }
-    runtime=await createRuntime({backend:data.backend,
-      wasmUrl:new URL('../../gpu-lab/wasm/kernels.wasm',import.meta.url),limits:GGUF_COMPUTE});
-    session=await runtime.prepare(plan.program,{resident:plan.resident,typedOutputs:true});
     self.postMessage({type:'info',info:{
       architecture,name:metadata['general.name']??architecture,
       family:described.family,vocabSize:described.vocab_size,context,
@@ -120,14 +127,9 @@ async function runGguf(data){
     const generated=[];
     // Until the model or the count says otherwise, it is the cache that ran out.
     let finishReason='context';
-    let token=prompt[0];
-    for(let position=0;position<context-1;position++){
-      const began=performance.now();
-      const step=await stepInputs(plan,store,{token,position});
-      const out=await session.run([step],{readback:['logits']});
-      timings.push(performance.now()-began);
-      const logits=out.outputs.logits.data;
-      if(position+1<prompt.length){token=prompt[position+1];continue;}
+    let began=performance.now(),{logits}=await decoder.prompt(prompt);
+    const promptMs=performance.now()-began;
+    for(;;){
       if(generated.length>=data.maxNewTokens){finishReason='length';break;}
       // Greedy decoding on a 0.6B model repeats a phrase forever; the tail cut
       // off and a penalty on what has just been said is what stops that, and
@@ -139,24 +141,27 @@ async function runGguf(data){
         recent:[...prompt,...generated].slice(-REPETITION_WINDOW)});
       if(next===tokenizer.eos){finishReason='stop';break;}
       generated.push(next);
-      token=next;
       self.postMessage({type:'token',text:tokenizer.decode(Uint32Array.from(generated)),
         count:generated.length,backend:runtime.info().backend});
       if(generated.length>=data.maxNewTokens){finishReason='length';break;}
+      if(decoder.position>=decoder.context)break;
+      began=performance.now();
+      ({logits}=await decoder.next(next));
+      timings.push(performance.now()-began);
     }
     const text=tokenizer.decode(Uint32Array.from(generated));
-    session.dispose();session=null;runtime.dispose();runtime=null;
-    // Prompt steps prime the cache and are not what a reader means by speed;
-    // the median of the generated ones is.
-    const warm=timings.slice(prompt.length).sort((a,b)=>a-b);
-    const median=warm.length?warm[warm.length>>1]:timings[timings.length-1];
+    decoder.dispose();runtime.dispose();runtime=null;
+    // The prompt is timed apart: it runs in chunks, and its first one waits
+    // for the shaders. The median of the generated tokens is the speed.
+    const warm=timings.sort((a,b)=>a-b);
+    const median=warm.length?warm[warm.length>>1]:promptMs;
     self.postMessage({type:'done',result:{text,tokens:generated,
-      finishReason,
+      finishReason,promptTokens:prompt.length,promptMs:Number(promptMs.toFixed(1)),
       msPerToken:Number(median.toFixed(1)),
       tokensPerSecond:Number((1000/median).toFixed(1)),
       backend:'prepared decode'}});
   }finally{
-    try{session?.dispose();}catch{}
+    try{decoder?.dispose();}catch{}
     try{runtime?.dispose();}catch{}
     store.dispose();engine.dispose();
   }
