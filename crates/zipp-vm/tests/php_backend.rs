@@ -362,6 +362,7 @@ echo json_encode([
 /// Runs `src` with a stand-in SQL plugin (`app.sql.*`): a statement naming
 /// `missing` or `again` fails as XDB does, one naming `trap` as a plugin that
 /// gave up does, a file `locked.db` does not open, and the rest succeed.
+/// `coded` and `busy` give SQLite's code beside the text, as SoftN's hosts do.
 fn php_with_sql(src: &str) -> Result<String, String> {
     let mut compiled = compile_php_program(
         src,
@@ -381,6 +382,11 @@ fn php_with_sql(src: &str) -> Result<String, String> {
         "app.sql.close" => Ok(r#"{"ok":true}"#.to_owned()),
         _ if args[1].contains("missing") => Ok(r#"{"error":"no such table: missing"}"#.to_owned()),
         _ if args[1].contains("again") => Ok(r#"{"error":"UNIQUE constraint failed: users.email"}"#.to_owned()),
+        _ if args[1].contains("coded") => {
+            Ok(r#"{"error":"UNIQUE constraint failed: users.email","code":2067,"unique":true}"#.to_owned())
+        }
+        _ if args[1].contains("busy") => Ok(r#"{"error":"database is locked","code":5}"#.to_owned()),
+        _ if args[1].contains("nothing") => Ok(r#"{"error":"NOT NULL constraint failed: users.email"}"#.to_owned()),
         _ if args[1].contains("trap") => Err("resource limit exceeded".to_owned()),
         "app.sql.query" => Ok(r#"{"columns":["id"],"rows":[[1]]}"#.to_owned()),
         _ => Ok(r#"{"rows_affected":1,"last_insert_rowid":1}"#.to_owned()),
@@ -506,4 +512,69 @@ echo $n > 20 ? 'all' : $n;
     )
     .unwrap();
     assert_eq!(out, "all");
+}
+
+/// `getCode()` and `errorInfo` as PHP 8.4 gives them for the same SQLite errors, and MySQL's numbers for
+/// an app that opened the database as MySQL.
+#[test]
+fn a_database_error_says_which_kind_it_is() {
+    let out = php_with_sql(
+        r#"<?php
+function told(string $name, callable $f): void {
+    try { $f(); echo "$name: no error\n"; } catch (Exception $e) {
+        echo $name, ': ', var_export($e->getCode(), true), ' ', json_encode($e->errorInfo ?? $e->getSqlState()), "\n";
+    }
+}
+$pdo = new PDO('sqlite:app.db');
+told('open', fn() => new PDO('sqlite:locked.db'));
+told('missing', fn() => $pdo->query('SELECT * FROM missing'));
+echo json_encode([$pdo->errorCode(), $pdo->errorInfo()]), "\n";
+$pdo->query('SELECT 1');
+echo json_encode([$pdo->errorCode(), $pdo->errorInfo()]), "\n";
+$st = $pdo->prepare('INSERT INTO again VALUES (?)');
+told('unique', fn() => $st->execute(['a']));
+echo json_encode([$st->errorCode(), $st->errorInfo(), $pdo->errorCode()]), "\n";
+told('unique, coded', fn() => $pdo->exec('INSERT INTO coded VALUES (1)'));
+told('not null', fn() => $pdo->exec('INSERT INTO nothing VALUES (NULL)'));
+told('busy', fn() => $pdo->exec('DELETE FROM busy'));
+$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
+var_dump($pdo->exec('INSERT INTO again VALUES (1)'), $pdo->errorInfo()[1]);
+$my = new PDO('mysql:host=localhost;dbname=app', 'user', 'pass');
+told('mysql unique', fn() => $my->exec('INSERT INTO again VALUES (1)'));
+told('mysql not null', fn() => $my->exec('INSERT INTO nothing VALUES (NULL)'));
+$db = new mysqli('localhost', 'user', 'pass', 'app');
+var_dump($db->query('INSERT INTO again VALUES (1)'), $db->errno, $db->error);
+mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+told('mysqli unique', fn() => $db->query('INSERT INTO again VALUES (1)'));
+told('mysqli prepared', fn() => $db->prepare('INSERT INTO coded VALUES (1)')->execute());
+told('mysqli open', fn() => new mysqli('localhost', 'user', 'pass', 'locked'));
+"#,
+    )
+    .unwrap();
+    let unique = r#"["23000",19,"UNIQUE constraint failed: users.email"]"#;
+    assert_eq!(
+        out,
+        format!(
+            r#"open: 14 ["HY000",14,"unable to open database file"]
+missing: 'HY000' ["HY000",1,"no such table: missing"]
+["HY000",["HY000",1,"no such table: missing"]]
+["00000",["00000",null,null]]
+unique: '23000' {unique}
+["23000",{unique},"23000"]
+unique, coded: '23000' {unique}
+not null: '23000' ["23000",19,"NOT NULL constraint failed: users.email"]
+busy: 'HY000' ["HY000",5,"database is locked"]
+bool(false)
+int(19)
+mysql unique: '23000' ["23000",1062,"UNIQUE constraint failed: users.email"]
+mysql not null: '23000' ["23000",1048,"NOT NULL constraint failed: users.email"]
+bool(false)
+int(1062)
+string(37) "UNIQUE constraint failed: users.email"
+mysqli unique: 1062 "23000"
+mysqli prepared: 1062 "23000"
+mysqli open: 2002 "HY000"
+"#
+        )
+    );
 }

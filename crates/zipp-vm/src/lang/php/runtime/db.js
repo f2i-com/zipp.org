@@ -263,13 +263,52 @@
     });
     R.defClass({
         name: "mysqli_sql_exception", kind: "class", extends: "RuntimeException",
-        methods: []
+        props: [{ name: "sqlstate", vis: 1, hasDefault: true, defaultVal: "00000" }],
+        methods: [{ name: "getSqlState", vis: 0, builtin: function () { return rt.deref(this.props["sqlstate"]); } }]
     });
 
-    function throwPdoError(msg, mode) {
-        if (mode === 2n) { // ERRMODE_EXCEPTION
-            rt.throwError("PDOException", String(msg));
+    // What a failed statement is called: its SQLSTATE, the driver's own number for it, and its text.
+    // A plugin may give SQLite's (extended) code beside the text; the text of a broken constraint is SQLite's.
+    // An app that opened the database as MySQL is given MySQL's numbers for those.
+    function sqlFault(res, mysql) {
+        const msg = String(res.error);
+        const broken = /\b(UNIQUE|PRIMARY KEY|NOT NULL|FOREIGN KEY|CHECK) constraint failed/i.exec(msg);
+        let code = Number.isInteger(res.code) && res.code > 0 ? res.code & 255 : 1;
+        if (broken !== null) code = 19;
+        const state = code === 19 ? "23000" : "HY000";
+        if (mysql && broken !== null) {
+            const what = broken[1].toUpperCase();
+            code = what === "NOT NULL" ? 1048 : what === "FOREIGN KEY" ? 1452 : what === "CHECK" ? 3819 : 1062;
         }
+        return { state: state, code: BigInt(code), msg: msg };
+    }
+    function faultInfo(fault) {
+        const a = rt.makeArr();
+        rt.arrPushInPlace(a, fault ? fault.state : "00000");
+        rt.arrPushInPlace(a, fault ? fault.code : null);
+        rt.arrPushInPlace(a, fault ? fault.msg : null);
+        return a;
+    }
+    function throwPdo(fault, code) {
+        const e = rt.newError("PDOException", fault.msg);
+        e.props["code"] = code;
+        e.props["errorInfo"] = faultInfo(fault);
+        throw e;
+    }
+    // A statement of `pdo` failed (run by `stmt`, if one was prepared): false, or thrown as the app asked.
+    function pdoFailed(res, pdo, stmt) {
+        const fault = sqlFault(res, pdo.__mysqlCompat);
+        pdo.__fault = fault;
+        if (stmt) stmt.__fault = fault;
+        if ((stmt || pdo).__errMode === 2n) throwPdo(fault, fault.state); // ERRMODE_EXCEPTION
+        return false;
+    }
+    function throwMysqli(msg, code, state) {
+        if ((mysqliReportMode & 2n) === 0n) return;
+        const e = rt.newError("mysqli_sql_exception", msg);
+        e.props["code"] = code;
+        e.props["sqlstate"] = state;
+        throw e;
     }
 
     function pdoStyleOf(mode) {
@@ -336,12 +375,8 @@
                         params = Object.assign({}, this.__params);
                     }
                     const res = runSql(this.__connId, this.__sql, params, !!this.__mysqlCompat);
-                    if (res.error) {
-                        this.__lastError = res.error;
-                        if (this.__pdo) this.__pdo.__lastError = res.error;
-                        throwPdoError(res.error, this.__errMode);
-                        return false;
-                    }
+                    if (res.error) return pdoFailed(res, this.__pdo, this);
+                    this.__fault = this.__pdo.__fault = null;
                     this.__columns = res.columns || [];
                     this.__rows = res.rows || [];
                     this.__cursor = 0;
@@ -406,17 +441,11 @@
             },
             {
                 name: "errorCode", vis: 0,
-                builtin: function () { return this.__lastError ? "HY000" : "00000"; }
+                builtin: function () { return this.__fault ? this.__fault.state : "00000"; }
             },
             {
                 name: "errorInfo", vis: 0,
-                builtin: function () {
-                    const a = rt.makeArr();
-                    rt.arrPushInPlace(a, this.__lastError ? "HY000" : "00000");
-                    rt.arrPushInPlace(a, this.__lastError ? 1n : null);
-                    rt.arrPushInPlace(a, this.__lastError || null);
-                    return a;
-                }
+                builtin: function () { return faultInfo(this.__fault); }
             },
         ]
     });
@@ -459,7 +488,9 @@
                     }
                     const opened = sqlCall("open", dbTarget, "1", "");
                     if (opened.error || !(opened.id >= 0)) {
-                        rt.throwError("PDOException", opened.error || "failed to open database");
+                        // SQLite's "unable to open", or MySQL's "can't connect", as an integer: no SQLSTATE here.
+                        const code = isMysql ? 2002n : BigInt(Number.isInteger(opened.code) && opened.code > 0 ? opened.code : 14);
+                        throwPdo({ state: "HY000", code: code, msg: String(opened.error || "failed to open database") }, code);
                     }
                     this.__connId = opened.id;
                     this.__mysqlCompat = isMysql;
@@ -468,7 +499,7 @@
                     this.__fetchMode = 4n;
                     this.__inTx = false;
                     this.__lastInsertId = 0;
-                    this.__lastError = null;
+                    this.__fault = null;
                 }
             },
             {
@@ -502,11 +533,8 @@
                         ? rt.toInt(fetchMode) : this.__fetchMode;
                     stmt.props["queryString"] = stmt.__sql;
                     const res = runSql(this.__connId, stmt.__sql, [], this.__mysqlCompat);
-                    if (res.error) {
-                        this.__lastError = res.error;
-                        throwPdoError(res.error, this.__errMode);
-                        return false;
-                    }
+                    if (res.error) return pdoFailed(res, this, null);
+                    this.__fault = null;
                     stmt.__columns = res.columns || [];
                     stmt.__rows = res.rows || [];
                     stmt.__cursor = 0;
@@ -521,11 +549,8 @@
                 name: "exec", vis: 0,
                 builtin: function (sql) {
                     const res = runSql(this.__connId, rt.toStr(sql), [], this.__mysqlCompat);
-                    if (res.error) {
-                        this.__lastError = res.error;
-                        throwPdoError(res.error, this.__errMode);
-                        return false;
-                    }
+                    if (res.error) return pdoFailed(res, this, null);
+                    this.__fault = null;
                     if (res.last_insert_rowid !== undefined && res.last_insert_rowid > 0) {
                         this.__lastInsertId = res.last_insert_rowid;
                     }
@@ -536,7 +561,7 @@
                 name: "beginTransaction", vis: 0,
                 builtin: function () {
                     const res = sqlCall("execute", String(this.__connId), "BEGIN TRANSACTION", "[]");
-                    if (res.error) { throwPdoError(res.error, this.__errMode); return false; }
+                    if (res.error) return pdoFailed(res, this, null);
                     this.__inTx = true;
                     return true;
                 }
@@ -546,7 +571,7 @@
                 builtin: function () {
                     const res = sqlCall("execute", String(this.__connId), "COMMIT", "[]");
                     this.__inTx = false;
-                    if (res.error) { throwPdoError(res.error, this.__errMode); return false; }
+                    if (res.error) return pdoFailed(res, this, null);
                     return true;
                 }
             },
@@ -555,7 +580,7 @@
                 builtin: function () {
                     const res = sqlCall("execute", String(this.__connId), "ROLLBACK", "[]");
                     this.__inTx = false;
-                    if (res.error) { throwPdoError(res.error, this.__errMode); return false; }
+                    if (res.error) return pdoFailed(res, this, null);
                     return true;
                 }
             },
@@ -584,16 +609,10 @@
                     return null;
                 }
             },
-            { name: "errorCode", vis: 0, builtin: function () { return this.__lastError ? "HY000" : "00000"; } },
+            { name: "errorCode", vis: 0, builtin: function () { return this.__fault ? this.__fault.state : "00000"; } },
             {
                 name: "errorInfo", vis: 0,
-                builtin: function () {
-                    const a = rt.makeArr();
-                    rt.arrPushInPlace(a, this.__lastError ? "HY000" : "00000");
-                    rt.arrPushInPlace(a, this.__lastError ? 1n : null);
-                    rt.arrPushInPlace(a, this.__lastError || null);
-                    return a;
-                }
+                builtin: function () { return faultInfo(this.__fault); }
             },
         ]
     });
@@ -876,10 +895,11 @@
                     }
                     const res = runSql(this.__connId, this.__sql, params, true);
                     if (res.error) {
-                        this.props["error"] = res.error;
-                        this.props["errno"] = 1n;
-                        if (this.__db) { this.__db.props["error"] = res.error; this.__db.props["errno"] = 1n; }
-                        if ((mysqliReportMode & 2n) !== 0n) rt.throwError("mysqli_sql_exception", res.error);
+                        const fault = sqlFault(res, true);
+                        this.props["error"] = fault.msg;
+                        this.props["errno"] = fault.code;
+                        if (this.__db) { this.__db.props["error"] = fault.msg; this.__db.props["errno"] = fault.code; }
+                        throwMysqli(fault.msg, fault.code, fault.state);
                         return false;
                     }
                     this.__columns = res.columns || [];
@@ -918,7 +938,7 @@
             self.__connId = -1;
             self.props["connect_error"] = lastMysqliConnectError;
             self.props["connect_errno"] = lastMysqliConnectErrno;
-            if ((mysqliReportMode & 2n) !== 0n) rt.throwError("mysqli_sql_exception", lastMysqliConnectError);
+            throwMysqli(lastMysqliConnectError, lastMysqliConnectErrno, "HY000");
             return false;
         }
         lastMysqliConnectError = "";
@@ -935,9 +955,10 @@
         const raw = rt.toStr(sql);
         const res = runSql(self.__connId, raw, [], true);
         if (res.error) {
-            self.props["error"] = res.error;
-            self.props["errno"] = 1n;
-            if ((mysqliReportMode & 2n) !== 0n) rt.throwError("mysqli_sql_exception", res.error);
+            const fault = sqlFault(res, true);
+            self.props["error"] = fault.msg;
+            self.props["errno"] = fault.code;
+            throwMysqli(fault.msg, fault.code, fault.state);
             return false;
         }
         self.props["error"] = "";
