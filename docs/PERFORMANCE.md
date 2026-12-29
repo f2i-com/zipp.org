@@ -1,11 +1,21 @@
 # Performance
 
+## ZIPP v0.0.57 · 29 December 2026
+
+The [Windows comparison](../bench/comparison/0.0.57.md) measures the published
+v0.0.57 and v0.0.56 downloads alongside Node.js, Bun, Deno, Bellard QuickJS,
+PHP, CPython and native Rust. The [charts](https://www.zipp.org/#benchmarks)
+let you switch between releases and download the raw observations.
+
+The [release notes](releases/0.0.57.md#faster-javascript) time the calls that this
+release makes faster: methods assigned to a class's prototype, array callbacks
+and tables of functions.
+
 ## ZIPP v0.0.56 · 25 December 2026
 
 The [Windows comparison](../bench/comparison/0.0.56.md) measures the published
 v0.0.56 and v0.0.55 downloads alongside Node.js, Bun, Deno, Bellard QuickJS,
-PHP, CPython and native Rust. The [charts](https://www.zipp.org/#benchmarks)
-let you switch between releases and download the raw observations.
+PHP, CPython and native Rust.
 
 v0.0.55 ran some loops over decimal numbers up to three times slower than
 v0.0.54. v0.0.56 runs them at the earlier speed. The
