@@ -1031,11 +1031,18 @@ export class WebGPUBackend {
    * than a whole prompt does, and are ready by its first step like this.
    */
   warm(items) {
-    for (const item of items) {
-      const node = item.kind === 'node' ? item.node : null, row = node?.op === 'matmul' ? this.rowsFor(node, !!node.transposed) : null;
-      const tiles = node?.op === 'matmul' && !row ? this.tilesFor(node) : null;
-      for (const name of item.kernel ? [item.kernel, ...(item.pieces ?? [])] : row ? [row.kernel] : tiles ? tiles.kernels : kernelsOf(node?.op ?? item.kind, item)) this.compile(name);
+    for (const item of items) for (const name of item.kernel ? [item.kernel, ...(item.pieces ?? [])] : item.kind === 'node' ? this.kernelsOfNode(item.node) : kernelsOf(item.kind, item)) this.compile(name);
+  }
+  /** The kernels an operation on its own will run on, where that is known before it runs (`warm`). */
+  kernelsOfNode(n) {
+    if (n.op === 'matmul') {
+      const row = this.rowsFor(n, !!n.transposed);
+      return row ? [row.kernel] : this.tilesFor(n)?.kernels ?? [];
     }
+    if (n.op === 'input') return n.fed && !n.quant && n.size >= SPARSE_FROM ? [this.vectorize ? 'fill4' : 'fill', 'scatter'] : [];
+    if (n.op === 'take_rows') return [n.aQuant ? `take_${n.aQuant.dtype}` : 'index_select'];
+    if (Object.hasOwn(BINARY, n.op)) return [this.vectorize && n.mode !== 'general' ? 'binary4' : 'binary'];
+    return kernelsOf(n.op, n);
   }
   async pipeline(name) { const entry = this.compile(name); await entry.ready; return entry; }
   /**

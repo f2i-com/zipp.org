@@ -145,6 +145,21 @@ export class ComputeRuntime {
     this.sessions.add(session);
     return session;
   }
+  /** Whether kernels are compiled here, so that `warm` has something to start. */
+  get compiles(){return typeof this.impl.warm==='function';}
+  /**
+   * Starts compiling the kernels a session of `program` will run, and returns
+   * without waiting for them; nothing is uploaded or run. For a program that is
+   * going to be prepared later, while there is something else to wait for. Its
+   * arrays are only looked at.
+   */
+  warm(program){
+    check(!this.disposed,'DISPOSED','Runtime has been disposed');
+    if(!this.compiles)return;
+    const plan=validateProgram(program,{...(this.impl.limitHints?.()??{}),...this.limits},{session:true,owned:true});
+    refuseUnsupported(plan,this.impl);
+    this.impl.warm(execution(plan,this.impl,{session:true}).items);
+  }
   dispose(){
     check(!this.busy,'BUSY','Await execution before disposing');
     if(this.disposed)return;

@@ -65,9 +65,13 @@ export function llmCases() {
     return wrap ? g.op('permute', out, undefined, {dims: [1, 0, 2]}) : out;
   };
   for (const [rows, heads, dim, columns, first, window] of [[1, 16, 128, 256, 7], [1, 4, 8, 300, 300], [5, 3, 16, 64, 20], [1, 1, 4, 1, 1], [8, 2, 64, 600, 550], [1, 6, 12, 90, 80, 16],
-    [2, 4, 32, 900, 899, 100], [1, 8, 20, 700, 513], [3, 2, 128, 385, 257], [20, 4, 32, 400, 300]])
+    [2, 4, 32, 900, 899, 100], [1, 8, 20, 700, 513], [3, 2, 128, 385, 257], [20, 4, 32, 400, 300],
+    // Rows of a head eight at a time: one piece and several, parts of 4, 2 and 1, a window.
+    [64, 4, 32, 300, 200], [16, 6, 64, 130, 100], [72, 1, 12, 40, 1], [24, 3, 128, 500, 470, 90], [32, 3, 8, 257, 226]])
     one(`attention: ${rows} rows of ${heads} heads x ${dim} over ${columns} columns${window ? `, the last ${window} of them open` : ''}`, g => ({
       result: attention(g, {rows, heads, dim, columns, scale: 1 / Math.sqrt(dim), mask: {shape: [rows, columns], data: causal(rows, columns, first, window)}})}));
+  one('attention of many rows without a mask', g => ({result: attention(g, {rows: 40, heads: 2, dim: 16, columns: 140, wrap: false})}));
+  one('attention whose mask closes every column of some of many rows', g => ({result: attention(g, {rows: 40, heads: 2, dim: 16, columns: 150, mask: {shape: [40, 150], data: Float32Array.from({length: 6000}, (_, i) => i < 1500 || i % 150 > 140 ? -1e9 : 0)}})}));
   one('attention without a mask, a scale or a permute after it', g => ({result: attention(g, {rows: 3, heads: 2, dim: 16, columns: 40, wrap: false})}));
   for (const columns of [32, 420]) one(`attention whose mask closes every one of ${columns} columns of one row`, g => ({
     result: attention(g, {rows: 2, heads: 2, dim: 8, columns, mask: {shape: [2, columns], data: causal(2, columns, 0)}})}));

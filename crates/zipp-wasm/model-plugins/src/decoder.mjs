@@ -22,6 +22,8 @@ export const PROMPT_CHUNK = Object.freeze({
  * a prompt goes a chunk at a time.
  */
 export const AHEAD = Object.freeze({webgpu: Object.freeze({steps: 32, chunks: 8, ms: 40, first: 4})});
+/** The tokens a graph that feeds itself remembers for the repetition penalty, unless more are asked for. */
+const RECENT = 64;
 /** The most top-k a device chooses among (gpu-lab's MOST_CANDIDATES). */
 const DEVICE_TOP_K = 256;
 /** A chunk graph is prepared for a prompt this many times what is worth a chunk. */
@@ -49,7 +51,7 @@ const PREPARE_FOR = 2;
  * the next turn of a conversation -- is only run from where it differs.
  */
 export class CachedDecoder {
-  #runtime; #weights; #limits; #graph; #chunk; #worth; #one; #many; #self; #ahead; #stepMs = 0; #chunkMs = 0; #tokens = []; #busy = false;
+  #runtime; #weights; #limits; #graph; #chunk; #worth; #one; #many; #self; #ahead; #stepMs = 0; #chunkMs = 0; #planned = {}; #tokens = []; #busy = false;
   constructor(token, fields) {
     check(token === OPEN, 'HOST', 'Use CachedDecoder.open()');
     ({runtime: this.#runtime, weights: this.#weights, limits: this.#limits, graph: this.#graph,
@@ -62,9 +64,11 @@ export class CachedDecoder {
     integer(chunk, 1, 4096, 'Prompt chunk'); integer(worth, 2, 4096, 'Tokens worth a chunk');
     const plan = await prepareDecode(await graph(1), weights, limits);
     check(plan.tokens === 1, 'SHAPE', 'A decode graph covers one token');
+    const decoder = new CachedDecoder(OPEN, {runtime, weights, limits, graph, chunk: Math.min(chunk, plan.context), worth, ahead, one: {plan, session: null}});
+    if (runtime.compiles) await decoder.#foresee();
     // The plan's arrays are its own or the weight store's, and neither is written to.
-    const session = await runtime.prepare(plan.program, {resident: plan.resident, typedOutputs: true, owned: true});
-    return new CachedDecoder(OPEN, {runtime, weights, limits, graph, chunk: Math.min(chunk, plan.context), worth, ahead, one: {plan, session}});
+    decoder.#one.session = await runtime.prepare(plan.program, {resident: plan.resident, typedOutputs: true, owned: true});
+    return decoder;
   }
   get context() { return this.#one.plan.context; }
   get plan() { return this.#one.plan; }
@@ -75,13 +79,34 @@ export class CachedDecoder {
   chunkUnavailable = null;
   /** Why every token is chosen by the host, if the device could have been asked to. */
   selfFeedingUnavailable = null;
+  /**
+   * Uploading the weights takes longer than compiling the kernels a prompt and
+   * a graph that feeds itself will want, so those are started before it. What
+   * goes wrong here goes wrong again where the graph is wanted, and is told there.
+   */
+  async #foresee() {
+    for (const plan of [() => this.#promptPlan(), () => this.#ahead ? this.#selfPlan(RECENT) : null])
+      try { const it = await plan(); if (it) this.#runtime.warm(it.program); } catch { /* see above */ }
+  }
+  /** The plan of a prompt's chunk, or null from a plugin that builds none. */
+  async #promptPlan() {
+    if (this.#planned.many) return this.#planned.many;
+    if (this.#chunk < this.#worth) return null;
+    const template = await this.#graph(this.#chunk);
+    return this.#planned.many = template ? await prepareDecode(template, this.#weights, this.#limits, {like: this.#one.plan}) : null;
+  }
+  /** The plan of a step that feeds itself and knows this many recent tokens. */
+  async #selfPlan(recent) {
+    if (!(this.#planned.self?.recent >= recent)) this.#planned.self = await prepareSelfFeeding(this.#one.plan, this.#weights, this.#limits, {recent});
+    return this.#planned.self;
+  }
   /** The graph that feeds itself, prepared when a token is first asked for, or null. */
   async #selfFeeding(window) {
     if (this.#self === undefined || (this.#self && this.#self.plan.recent < window)) {
       if (!this.#ahead) return this.#self = null;
       this.#self?.session.dispose(); this.#self = null;
       try {
-        const plan = await prepareSelfFeeding(this.#one.plan, this.#weights, this.#limits, {recent: Math.max(window, 64)});
+        const plan = await this.#selfPlan(Math.max(window, RECENT));
         const session = await this.#runtime.prepare(plan.program, {resident: plan.resident, typedOutputs: true, owned: true, share: this.#one.session});
         this.#self = {plan, session};
       } catch (error) { this.selfFeedingUnavailable = `${error.code ?? 'ERROR'}: ${error.message ?? error}`; }
@@ -93,9 +118,8 @@ export class CachedDecoder {
     if (this.#many !== undefined || count < this.#worth * PREPARE_FOR || this.#chunk < this.#worth) return this.#many ?? null;
     this.#many = null;
     try {
-      const template = await this.#graph(this.#chunk);
-      if (template) {
-        const plan = await prepareDecode(template, this.#weights, this.#limits, {like: this.#one.plan});
+      const plan = await this.#promptPlan();
+      if (plan) {
         check(plan.tokens === this.#chunk && plan.context === this.context, 'SHAPE', 'The prompt graph is not a chunk of the decode graph');
         const session = await this.#runtime.prepare(plan.program, {resident: plan.resident, typedOutputs: true, owned: true, share: this.#one.session});
         this.#many = {plan, session};

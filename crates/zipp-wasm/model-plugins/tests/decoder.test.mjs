@@ -143,6 +143,22 @@ test('a cached decoder runs a prompt in chunks and carries on from it', {skip: !
     decoder.dispose();
   });
 
+  await t.test('where kernels are compiled, those of a prompt and of steps ahead are started on opening', async () => {
+    const warmed = [], compiling = warm => Object.create(runtime, {compiles: {value: true}, warm: {value: warm}});
+    const ahead = {steps: 2, ms: 1e9, first: 1}, tokens = words.slice(0, 9);
+    const decoder = await open_({runtime: compiling(program => { warmed.push(program); }), chunk: 4, worth: 2, ahead});
+    assert.equal(warmed.length, 2);
+    assert.equal(warmed[1].version, 5, 'steps that choose their own token');
+    assert.ok(warmed[0].nodes.some(n => n.op === 'input' && n.shape[0] === 4), 'the prompt graph covers its four tokens');
+    assert.deepEqual((await decoder.prompt(tokens)).logits, await reference(tokens));
+    decoder.dispose();
+    // One that will not compile costs nothing until it is wanted.
+    const other = await open_({runtime: compiling(() => { throw Error('no'); }), chunk: 4, worth: 2, ahead});
+    assert.equal(other.chunkUnavailable, null);
+    assert.deepEqual((await other.prompt(tokens)).logits, await reference(tokens));
+    other.dispose();
+  });
+
   await t.test('weights are read and held once for both graphs', async () => {
     reads.length = 0;
     const decoder = await open_({chunk: 4, worth: 2});

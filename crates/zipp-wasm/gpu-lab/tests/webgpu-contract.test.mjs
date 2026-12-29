@@ -144,6 +144,18 @@ test('WebGPU session mock: an eight-step run is one submit, one map, carries as 
   assert.equal(d.submits,1);assert.equal(d.copies.length,8*12+8);
   rt.dispose();
 });
+test('WebGPU mock: warm starts every kernel a session of the program goes on to run, and touches nothing else',async()=>{
+  for(const options of [{},{tokens:64}]){
+    const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b,{maxNodes:2048}),used=kernels(b),spec=layerSession(options);
+    assert.equal(rt.compiles,true);rt.warm(spec.program);
+    const started=[...b.pipelines.keys()];
+    assert.ok(started.some(k=>k.startsWith(options.tokens?'tile_':'rows_')),`${started}`);
+    assert.equal(d.buffers.length+d.dispatches.length+d.submits+d.scopes,0);
+    const session=await rt.prepare(spec.program);await session.run(spec.feeds(0));
+    assert.deepEqual([...new Set(used)].filter(k=>!started.includes(k)),[],'compiled only when first run');
+    session.dispose();rt.dispose();assert.throws(()=>rt.warm(spec.program),e=>e.code==='DISPOSED');
+  }
+});
 test('WebGPU session mock: resident buffers never enter the idle pool and bind groups stop being created once warm',async()=>{
   const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b),spec=sessionProgram();
   const s=await rt.prepare(spec.program,{resident:['p0']});
@@ -188,6 +200,7 @@ test('WebGPU language-model mock: norms, attention and long softmaxes each run a
     // A few rows over more than 256 open columns: in pieces, and those joined.
     const many=/^(q\d_k) matmul of many rows/.exec(name);
     if(many){assert.deepEqual(own,[`tile_${many[1]}`,'tile_join'],`${name}: ${own}`);continue;}
+    if(/^attention: (64|16|72|24|32) rows|of (some of )?many rows/.test(name)){assert.deepEqual(own.map(k=>k.replace(/_\d+(_open)?$/,'')),['attention_band','attention_join'],`${name}: ${own}`);continue;}
     const long=/over (300|385|600|700|900) columns|of 420 columns/.test(name);
     if(long){assert.deepEqual(own.map(k=>k.replace(/_\d+$/,'')),['attention_piece','attention_join'],`${name}: ${own}`);continue;}
     if(want)assert.ok(own.length===1&&own[0].startsWith(want),`${name}: ${own}`);else assert.ok(own.length>1,`${name}: ${own}`);
@@ -195,7 +208,7 @@ test('WebGPU language-model mock: norms, attention and long softmaxes each run a
   b.deep=false;used.length=0;for(const [,program] of llmCases())await rt.execute(program);
   assert.ok(!used.some(k=>k.startsWith('attention'))&&used.includes('softmax_wide')&&used.includes('rms_64')&&used.includes('rms_256'),'no attention kernel where a large one compiles slowly');
   b.llm=false;used.length=0;for(const [,program] of llmCases())await rt.execute(program);
-  assert.ok(!used.some(k=>/^(rms|attention|softmax_wide|row_)/.test(k)),'and none of them with `llm` off');
+  assert.ok(!used.some(k=>/^(rms|attention|softmax_wide|row_|tile_)/.test(k)),'and none of them with `llm` off');
   rt.dispose();
 });
 test('WebGPU language-model mock: a cached step writes its caches in place, whatever the context',async()=>{
