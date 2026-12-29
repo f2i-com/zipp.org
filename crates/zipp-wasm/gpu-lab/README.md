@@ -135,7 +135,9 @@ where R32F is renderable and falls back to RGBA32F (16 bytes). The result report
 all driver VRAM, shader objects or CPU staging/readback memory.
 
 The GPU backends record each execution as one WebGPU command buffer (one submit,
-one readback map) or one run of WebGL draws, reuse buffers and textures across
+one readback map; a session step of more than 160 dispatches is submitted in
+parts, so that the device works while the rest is recorded) or one run of WebGL
+draws, reuse buffers and textures across
 executions, and key pipelines by kernel with shapes passed as uniforms. Driver
 errors are checked once per execution; `createRuntime({debug: true})` restores
 per-dispatch WebGL error/framebuffer checks and per-node WebGPU error scopes.
@@ -147,7 +149,7 @@ callback that resubmits cannot recurse), and rejects work after tenant invalidat
 ## Source map
 
 - `src/graph.mjs`: protocol, shapes and work/size validation.
-- `src/runtime.mjs`, `src/backends/`: scheduling, shaders, fallback kernels and cleanup.
+- `src/runtime.mjs`, `src/backends/`: scheduling, shaders, fallback kernels and cleanup; `webgpu-llm.mjs` has the language-model kernels.
 - `src/kernel-math.mjs`: the scalar definitions (erf-based GELU, sigmoid, NaN-keeping ReLU) every backend implements.
 - `src/zipp-python-adapter.mjs`: actual Python host bridge.
 - `src/zipp-adapter.mjs`, `src/zipp-guest.js`: opt-in JavaScript guest integration.
@@ -220,9 +222,32 @@ Rebuild the standalone kernel with `sh scripts/build_wasm.sh`: cargo with Rust
 WebAssembly SIMD fall back to JavaScript).
 The kernel module is separate from Zipp WASM; rebuilding it does not rebuild Python.
 
+## Sessions that share tensors
+
+`runtime.prepare(program, {share: session})` prepares a second graph over tensors
+a live session already holds: an input given the very array one of its inputs was
+given (a weight) is not uploaded again, and an input that carries an output of
+the same name and shape is the same tensor, so a run of either session advances
+it for both. That is how a graph over 64 tokens of a prompt and a graph over one
+token work on one language model and one set of caches. A failed run leaves the
+sessions that share its carried tensors unusable, and a tensor is freed when the
+last session holding it is disposed. `owned: true` hands the program's arrays
+over instead of having them copied; nothing may write to them afterwards.
+
+## A language model's step on WebGPU
+
+`src/backends/webgpu-llm.mjs` has kernels for what a cached decode step is made
+of, found in the graph by shape rather than by new operations, so the same graph
+runs everywhere: a product of one or two rows with a wide matrix (float32, Q4_K
+or Q6_K blocks), RMSNorm, attention over a carried cache (it reads only the
+columns the fed mask leaves open), a softmax of 128 columns or more, and the
+one-hot cache write, done in place. Their sums are taken in another order than
+the nodes they replace, so they agree with the other backends within this
+package's tolerance and not in bits; `runtime.impl.llm = false` turns them off.
+
 This remains an experimental graph engine: no general kernel fusion, persistent
-cross-request tensors, float16, convolutions or general shader compiler. WebGPU
-fuses only what keeps every element's arithmetic unchanged (`src/fusion.mjs`: elementwise chains, computed in the small matmul they read; transposes read by
+cross-request tensors, float16, convolutions or general shader compiler. Apart
+from those kernels WebGPU fuses only what keeps every element's arithmetic unchanged (`src/fusion.mjs`: elementwise chains, computed in the small matmul they read; transposes read by
 matmuls; one-dispatch sums and cross-entropy with its gradient; Adam's three updates, two
 parameters per dispatch). Matrix products are tiled only on WebGPU
 (16x16 workgroup tiles, and register-blocked 64x64 or 128x128 tiles for large
