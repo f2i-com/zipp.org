@@ -1,8 +1,9 @@
 //! Native replay of prepared steps (`src/replay.rs`) against gpu-lab's own
 //! path, through the bridge's request entry point (`GpuHost::request`): the
 //! same session programs (gpu-lab's MLP with Adam, its dropout MLP whose
-//! `uniform` masks depend on the step, and its embedding step whose feeds are
-//! checked indices), the same batches and the same run pattern -- single
+//! `uniform` masks depend on the step, its embedding step whose feeds are
+//! checked indices, and a language model's cached decode step, which must not
+//! be replayed at all), the same batches and the same run pattern -- single
 //! steps, eight-step and three-step runs, an explicit `step`, a refused
 //! feed, a different read-back list -- on a host that replays and on one
 //! that does not (`no_replay`). Every reply (each step's read-back bits, a
@@ -218,16 +219,21 @@ fn replayed_steps_are_gpu_labs_steps_bit_for_bit() {
         let cases = match fast
             .eval(
                 r#"(() => {
-  const M = __zgpuModules['tests/ml-cases.mjs'];
+  const M = __zgpuModules['tests/ml-cases.mjs'], L = __zgpuModules['tests/llm-cases.mjs'];
   const plain = (k, v) => (v instanceof Float32Array || v instanceof Uint8Array) ? Array.from(v) : v;
   const mlp = M.mlpSessionProgram({sizes: [784, 64, 10], batch: 32, lr: 0.002}), rnd = M.seeded(11);
   const batches = Array.from({length: 12}, () => ({inputs: {0: Array.from({length: 32 * 784}, () => rnd(0, 1)),
     1: Array.from({length: 32}, () => Math.floor(rnd(0, 10)))}}));
-  const d = M.dropoutSessionProgram(), e = M.embeddingSessionProgram();
+  const d = M.dropoutSessionProgram(), e = M.embeddingSessionProgram(), c = L.decodeSession();
+  // Weights travel as numbers here, so the quantized one goes decoded.
+  for (const n of c.program.nodes) if (n.dtype) { n.data = L.quantized(n.dtype, n.shape[0] * n.shape[1], 6).floats; delete n.dtype; }
   return JSON.stringify([
     {name: 'mlp', program: mlp.program, resident: mlp.resident, batches, readback: ['loss']},
     {name: 'dropout', program: d.program, resident: d.resident, batches: d.batches(12), readback: ['loss', 'noise']},
     {name: 'embedding', program: e.program, resident: e.resident, batches: e.batches(12), readback: ['loss', 'rows']},
+    // A language model's cached step: the rows it writes and the columns it
+    // reads are in its uniforms, so a replay of one step is not the next.
+    {name: 'decode', program: c.program, resident: c.caches, batches: Array.from({length: 12}, (_, i) => c.feeds(i)), readback: ['logits'], never: true},
   ], plain);
 })()"#,
             )
@@ -242,7 +248,11 @@ fn replayed_steps_are_gpu_labs_steps_bit_for_bit() {
             let (b, none) = drive(&mut slow, case);
             let name = case["name"].as_str().unwrap();
             assert_eq!(none, 0, "{name}: the host without replay replayed");
-            assert!(replayed >= 5, "{name}: only {replayed} runs were replayed");
+            if case["never"] == true {
+                assert_eq!(replayed, 0, "{name}: a step that depends on its feeds was replayed");
+            } else {
+                assert!(replayed >= 5, "{name}: only {replayed} runs were replayed");
+            }
             assert_eq!(a.len(), b.len());
             for (i, (x, y)) in a.iter().zip(&b).enumerate() {
                 assert_eq!(x, y, "{name}: request {i} differs");

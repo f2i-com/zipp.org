@@ -38,6 +38,8 @@ const residentDtype = (weights, name) =>
 const STEP_SLOTS = new Set(['rows', 'mask', 'write', 'rope', 'hidden', 'select']);
 const ROPE_PARTS = new Set(['cos', 'sin', 'matrix']);
 const INDEXES = new Set(['token', 'position']);
+/** Weights read together while a plan is prepared. */
+const READS_AT_ONCE = 4;
 /** Graph v2 wants finite float32; this is the mask sentinel, not -Infinity. */
 const MASKED = -1e9;
 
@@ -277,60 +279,71 @@ export async function prepareDecode(template, weights, limits, {quantize = null,
     check(inputBytes <= limits.maxBoundInputBytes, 'LIMIT', 'Bound graph inputs exceed budget');
   }
   // Weights and zeroed caches become the plan's static data, uploaded once.
-  // A tensor bound as `fixed` is quantized once and kept, so that naming it for
-  // both its quants and its scales reads and quantizes it a single time.
-  const quantized = new Map();
   // What each weight binding resolved to, and for a tensor still in its blocks
   // its bytes: `like` reads the first, a gathered row the second.
   const bound = new Map(), blocks = new Map(), zeros = new Map();
+  // A tensor bound as `fixed` is quantized once and kept, so that naming it for
+  // both its quants and its scales reads and quantizes it a single time.
+  const quantized = new Map();
+  const quantizedOf = async (name, [n, k]) => {
+    if (residentDtype(weights, name) === null) return quantize(await weights.tensor(name), n, k, 'f32');
+    const {dtype, bytes} = await weights.blocks(name);
+    return quantize(bytes, n, k, dtype);
+  };
+  /** A weight binding's array, and its block or integer format if it has one. */
+  const load = async ({kind, tensor, transpose}) => {
+    const shape = weights.info(tensor).shape;
+    if (kind === 'fixed' || kind === 'fixed_scales') {
+      if (!quantized.has(tensor)) quantized.set(tensor, quantizedOf(tensor, shape));
+      const {quants, scales} = await quantized.get(tensor);
+      return kind === 'fixed' ? {data: quants, dtype: 'i16'} : {data: scales};
+    }
+    if (kind !== 'tensor' && residentDtype(weights, tensor) !== null) {
+      const {dtype, bytes} = await weights.blocks(tensor);
+      blocks.set(tensor, bytes);
+      return {data: bytes, dtype};
+    }
+    const data = await weights.tensor(tensor);
+    if (!transpose) return {data};
+    const [rows, columns] = shape, out = new Float32Array(data.length);
+    for (let row = 0; row < rows; row++) {
+      for (let column = 0; column < columns; column++) out[column * rows + row] = data[row * columns + column];
+    }
+    return {data: out};
+  };
+  const loads = new Map(), keys = new Map();
   for (const [id, binding] of byNode) {
-    const key = binding.tensor === undefined || binding.kind === 'step' ? null
-      : `${binding.kind === 'blocks' ? 'matrix' : binding.kind} ${binding.transpose === true} ${binding.tensor}`;
-    const known = key === null ? undefined : bound.get(key) ?? like?.bound.get(key);
-    if (known !== undefined) {
-      if (known.dtype) nodes[id].dtype = known.dtype;
-      nodes[id].data = known.data;
-    } else if (binding.kind === 'fixed' || binding.kind === 'fixed_scales') {
-      const [n, k] = weights.info(binding.tensor).shape;
-      if (!quantized.has(binding.tensor)) {
-        const resident = residentDtype(weights, binding.tensor);
-        quantized.set(binding.tensor, resident
-          ? await weights.blocks(binding.tensor).then(({dtype, bytes}) => quantize(bytes, n, k, dtype))
-          : quantize(await weights.tensor(binding.tensor), n, k, 'f32'));
-      }
-      const {quants, scales} = quantized.get(binding.tensor);
-      if (binding.kind === 'fixed') { nodes[id].dtype = 'i16'; nodes[id].data = quants; }
-      else nodes[id].data = scales;
-    } else if (binding.kind === 'matrix' || binding.kind === 'blocks') {
-      if (residentDtype(weights, binding.tensor) !== null) {
-        const {dtype, bytes} = await weights.blocks(binding.tensor);
-        nodes[id].dtype = dtype;
-        nodes[id].data = bytes;
-      } else {
-        nodes[id].data = await weights.tensor(binding.tensor);
-      }
-    } else if (binding.kind === 'tensor') {
-      const data = await weights.tensor(binding.tensor);
-      if (!binding.transpose) nodes[id].data = data;
-      else {
-        const [rows, columns] = weights.info(binding.tensor).shape, out = new Float32Array(data.length);
-        for (let row = 0; row < rows; row++) {
-          for (let column = 0; column < columns; column++) out[column * rows + row] = data[row * columns + column];
-        }
-        nodes[id].data = out;
-      }
-    } else if (binding.kind === 'zeros') {
+    if (binding.kind === 'zeros') {
       // Every cache starts as the same zeros, which nothing writes to: one
       // array for all of a size, where a model may have 56 of them.
       const size = shapeSize(nodes[id].shape, limits);
       if (!zeros.has(size)) zeros.set(size, new Float32Array(size));
       nodes[id].data = zeros.get(size);
-    }
-    if (key !== null) {
-      bound.set(key, {data: nodes[id].data, dtype: nodes[id].dtype});
-      if (nodes[id].dtype && nodes[id].data instanceof Uint8Array && binding.kind !== 'fixed') blocks.set(binding.tensor, nodes[id].data);
+    } else if (binding.kind !== 'step') {
+      const key = `${binding.kind === 'blocks' ? 'matrix' : binding.kind} ${binding.transpose === true} ${binding.tensor}`;
+      if (like?.bound.has(key)) bound.set(key, like.bound.get(key));
+      else if (!loads.has(key)) loads.set(key, binding);
+      keys.set(id, key);
     }
   }
+  // A few at a time: a read is mostly waiting, and four together take half as
+  // long as one after another. The first to fail stops the rest, and nothing
+  // is still reading when it is reported.
+  const queue = loads.entries();
+  let failure = null;
+  await Promise.all(Array.from({length: READS_AT_ONCE}, async () => {
+    for (const [key, binding] of queue) {
+      if (failure) return;
+      try { bound.set(key, await load(binding)); } catch (error) { failure ??= {error}; }
+    }
+  }));
+  if (failure) throw failure.error;
+  for (const [id, key] of keys) {
+    const {data, dtype} = bound.get(key);
+    if (dtype) nodes[id].dtype = dtype;
+    nodes[id].data = data;
+  }
+  for (const [name, bytes] of like?.blocks ?? []) if (!blocks.has(name)) blocks.set(name, bytes);
   return {
     program: {version: 2, nodes, outputs: graph.outputs.map(o => ({...o}))},
     steps, context: template.context,

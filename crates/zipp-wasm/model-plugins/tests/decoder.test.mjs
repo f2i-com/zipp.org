@@ -137,6 +137,21 @@ test('a cached decoder runs a prompt in chunks and carries on from it', {skip: !
     decoder.dispose();
   });
 
+  await t.test('a failed read stops the others and is the one reported', async () => {
+    let live = 0, most = 0, started = 0;
+    const failing = Object.create(weights, {info: {value: name => weights.info(name)}, residentDtype: {value: name => weights.residentDtype(name)},
+      tensor: {value: name => weights.tensor(name)},
+      blocks: {value: async name => {
+        most = Math.max(most, ++live); const at = started++;
+        try { await new Promise(done => setTimeout(done, 1)); if (at === 5) throw Error(`cannot read number ${at}`); return await weights.blocks(name); } finally { live--; }
+      }}});
+    const template = graph(1), before = JSON.stringify(template);
+    await assert.rejects(prepareDecode(template, failing, hostLimits), /cannot read number 5/);
+    assert.equal(live, 0, 'nothing is still reading'); assert.equal(most, 4);
+    assert.ok(started < 12, `${started} reads were started`);
+    assert.equal(JSON.stringify(template), before, 'the template is the caller\'s');
+  });
+
   await t.test('what it refuses, and what it does without chunks', async () => {
     const decoder = await open_({chunk: 4, worth: 2, graph: tokens => tokens === 1 ? graph(1) : null});
     const tokens = words.slice(0, 9), out = decoder.prompt(tokens);

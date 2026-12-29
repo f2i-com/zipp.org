@@ -67,15 +67,33 @@ test('WebGPU contract mock: pairwise sum records guarded tails and returns scrat
   const d=fakeDevice(),b=new WebGPUBackend(d),nodes=plan(65,'sum');await b.begin();
   // Past 2048 values (or unfused), a pass per level; up to 2048, one workgroup does the same tree.
   b.fuse=false;
-  const a=await b.run(nodes[0],[]),o=await b.run(nodes[1],[a]);
+  const a=await b.run(nodes[0],[]),o=await b.run(nodes[1],[a]);await b.settle();
   assert.equal(d.dispatches.length,7);assert.ok(d.codes.some(code=>code.includes('if (j + 1u < P.len)')));
   assert.equal(b.recycled.length,6);b.free(a);b.free(o);await b.finish();assert.equal(b.recycled.length,0);
-  b.fuse=true;await b.begin();const a2=await b.run(nodes[0],[]),o2=await b.run(nodes[1],[a2]);
+  b.fuse=true;await b.begin();const a2=await b.run(nodes[0],[]),o2=await b.run(nodes[1],[a2]);await b.settle();
   assert.equal(d.dispatches.length,8,'one more dispatch');assert.equal(b.recycled.length,0);b.free(a2);b.free(o2);await b.finish();b.dispose();
 });
-test('WebGPU contract mock: rejected compilation releases the output allocation',async()=>{
-  const d=fakeDevice(),b=new WebGPUBackend(d),nodes=plan(3);await b.begin();const a=await b.run(nodes[0],[]);d.failCompile=true;
-  await assert.rejects(()=>b.run(nodes[1],[a]),/compile rejected/);assert.equal(b.recycled.length,1);b.free(a);await b.finish();b.dispose();
+test('WebGPU contract mock: rejected compilation fails the run, releases its allocations and is tried again',async()=>{
+  const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b);d.failCompile=true;
+  await assert.rejects(()=>rt.execute(graph(3)),/compile rejected/);assert.equal(d.submits,0);assert.equal(d.scopes,0);assert.equal(b.pipelines.size,0);
+  assert.ok(storage(d).every(x=>x.destroyed||[...b.idle.values()].flat().includes(x)),'every buffer is back in the pool');
+  d.failCompile=false;await rt.execute(graph(3));assert.equal(d.submits,1);
+  b.debug=true;d.failCompile=true;b.pipelines.clear();await b.begin();const nodes=plan(3),a=await b.run(nodes[0],[]);
+  await assert.rejects(()=>b.run(nodes[1],[a]),/compile rejected/);assert.equal(b.recycled.length,1);b.free(a);await b.finish();rt.dispose();
+});
+test('WebGPU contract mock: the kernels of a first step compile together, and its commands keep their order',async()=>{
+  const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b),log=[],open=[];let most=0;
+  d.createComputePipelineAsync=({label})=>new Promise(done=>{open.push(()=>done({label}));most=Math.max(most,open.length);setTimeout(()=>open.pop()?.(),1);});
+  const encoder=d.createCommandEncoder;d.createCommandEncoder=()=>{const e=encoder(),pass=e.beginComputePass,copy=e.copyBufferToBuffer;
+    e.beginComputePass=()=>{const p=pass();return {...p,setPipeline(x){assert.ok(x);log.push(x.label);}};};
+    e.copyBufferToBuffer=(...a)=>{log.push('copy');return copy(...a);};return e;};
+  const program={version:3,nodes:[{id:0,op:'input',shape:[8],data:Array(8).fill(1),carry:'next'},{id:1,op:'softmax',a:0,axis:-1},{id:2,op:'sum',a:1,axis:0,keepdim:true},
+    {id:3,op:'add',a:1,b:2},{id:4,op:'relu',a:3}],outputs:[{name:'next',id:4},{name:'sum',id:2}]};
+  b.fuse=false;const s=await rt.prepare(program,{resident:['next']});
+  await s.run([{}],{readback:['sum']});const first=log.splice(0);
+  await s.run([{}],{readback:['sum']});
+  assert.ok(most>2,`${most} at once`);assert.ok(first.length>4&&first.includes('copy'));assert.deepEqual(log,first);
+  rt.dispose();
 });
 test('WebGPU contract mock: mapping rejection destroys staging allocations',async()=>{
   const d=fakeDevice(),b=new WebGPUBackend(d),nodes=plan(3);await b.begin();const a=await b.run(nodes[0],[]);d.failMap=true;
@@ -88,10 +106,10 @@ test('WebGPU contract mock: limit rejection happens before buffer creation',()=>
 });
 test('WebGPU contract mock: large element counts dispatch in two dimensions',async()=>{
   const d=fakeDevice();d.limits.maxComputeWorkgroupsPerDimension=4;const b=new WebGPUBackend(d),nodes=plan(2000);await b.begin();
-  const a=await b.run(nodes[0],[]);await b.run(nodes[1],[a]);
+  const a=await b.run(nodes[0],[]);await b.run(nodes[1],[a]);await b.settle();
   // Vectorised: 2000 elements are 500 invocations, two workgroups.
   assert.deepEqual(d.dispatches[0],[2,1,1]);
-  b.vectorize=false;await b.run(nodes[1],[a]);assert.deepEqual(d.dispatches[1],[4,2,1]);b.dispose();
+  b.vectorize=false;await b.run(nodes[1],[a]);await b.settle();assert.deepEqual(d.dispatches[1],[4,2,1]);b.dispose();
 });
 test('WebGPU contract mock: lost device fails closed',async()=>{
   const d=fakeDevice(),b=new WebGPUBackend(d);b.lost='test loss';await assert.rejects(()=>b.begin(),e=>e.code==='DEVICE_LOST');b.dispose();
@@ -192,8 +210,11 @@ test('WebGPU contract mock: a long step is submitted in parts, each with its own
   const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b),written=[];
   const write=d.queue.writeBuffer;d.queue.writeBuffer=function(buffer,offset,data,from,size){if(buffer===b.uniformBuffer)written.push([offset/256,size/256]);return write.call(this,buffer,offset,data);};
   const nodes=[{id:0,op:'input',shape:[8],data:Array(8).fill(1)}];for(let id=1;id<=10;id++)nodes.push({id,op:'relu',a:id-1});
-  b.fuse=false;b.submitEvery=4;await rt.execute({version:2,nodes,outputs:[{name:'r',id:10}]});
-  assert.deepEqual(written,[[0,4],[4,4],[8,2]]);assert.equal(d.submits,3);assert.equal(d.scopes,0);assert.equal(d.copies.length,1);
+  const program={version:2,nodes,outputs:[{name:'r',id:10}]};
+  // Whole while its kernels are still compiling, in parts from then on.
+  b.fuse=false;b.submitEvery=4;await rt.execute(program);assert.deepEqual(written.splice(0),[[0,10]]);assert.equal(d.submits,1);
+  await rt.execute(program);
+  assert.deepEqual(written,[[0,4],[4,4],[8,2]]);assert.equal(d.submits,4);assert.equal(d.scopes,0);assert.equal(d.copies.length,2);
   rt.dispose();
 });
 test('WebGPU language-model helpers: open columns, written rows, and which products run by rows',()=>{

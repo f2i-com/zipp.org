@@ -239,7 +239,7 @@ export class Session {
       }
       submitted=clock();
       // One readback for the whole run (one GPU round trip), then release what it held.
-      const values=pending.length===0?(this.impl.flush?.(),[]):this.impl.complete?await this.impl.complete(pending.map(p=>p.h)):
+      const values=pending.length===0?(await this.impl.flush?.(),[]):this.impl.complete?await this.impl.complete(pending.map(p=>p.h)):
         this.impl.readAll?await this.impl.readAll(pending.map(p=>p.h)):await (async()=>{const all=[];for(const p of pending)all.push(await this.impl.read(p.h));return all;})();
       pending.forEach((p,i)=>{
         const v=values[i];

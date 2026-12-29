@@ -905,7 +905,7 @@ export class WebGPUBackend {
     this.uniformBuffer = null; this.uniformData = new ArrayBuffer(UNIFORM_SLOTS * SLOT); this.slot = this.sent = this.stepSlot = 0;
     this.uniformWords = new Uint32Array(this.uniformData);
     this.scratchU = new Uint32Array(24); this.scratchF = new Float32Array(this.scratchU.buffer);
-    this.staging = null; this.encoder = null; this.pass = null;
+    this.staging = null; this.encoder = null; this.pass = null; this.waiting = [];
     this.peakBufferBytes = 0; this.liveBufferBytes = 0;
     device.lost.then(reason => {this.lost = reason.message || reason.reason || 'Device lost';});
   }
@@ -956,7 +956,12 @@ export class WebGPUBackend {
     return {buffer, size, bytes, freed: false};
   }
   /** One pipeline per kernel with an explicit layout: a dynamic-offset uniform, read-only inputs, one output. */
-  async pipeline(name) {
+  /**
+   * A kernel's pipeline entry, compiling from here on if it is new. Its layout
+   * is there at once, so a dispatch can be bound; `pipeline` is null until the
+   * device has compiled it, and `ready` settles then.
+   */
+  compile(name) {
     let entry = this.pipelines.get(name);
     if (!entry) {
       const [inputs, body, outputs = ['O'], options = {}] = KERNELS[name] ??= llmKernel(name);
@@ -965,11 +970,37 @@ export class WebGPUBackend {
         ...inputs.map((_, i) => ({binding: i + 1, visibility: COMPUTE(), buffer: {type: 'read-only-storage'}})),
         ...outputs.map((_, i) => ({binding: inputs.length + 1 + i, visibility: COMPUTE(), buffer: {type: 'storage'}}))]});
       const module = this.device.createShaderModule({code: `${PRELUDE}\n${io(inputs, outputs, options.vec4)}\n${body}`});
-      const pipeline = await this.device.createComputePipelineAsync({label: name, layout: this.device.createPipelineLayout({bindGroupLayouts: [layout]}),
-        compute: {module, entryPoint: 'main'}});
-      entry = {pipeline, layout, vec4: !!options.vec4, threads: options.threads ?? 256}; this.pipelines.set(name, entry);
+      const made = entry = {pipeline: null, ready: null, layout, vec4: !!options.vec4, threads: options.threads ?? 256};
+      this.pipelines.set(name, entry);
+      entry.ready = this.device.createComputePipelineAsync({label: name, layout: this.device.createPipelineLayout({bindGroupLayouts: [layout]}),
+        compute: {module, entryPoint: 'main'}}).then(pipeline => { made.pipeline = pipeline; },
+        error => { if (this.pipelines.get(name) === made) this.pipelines.delete(name); throw error; });
+      entry.ready.catch(() => {}); // reported by whoever awaits it, `settle` at the latest
     }
     return entry;
+  }
+  async pipeline(name) { const entry = this.compile(name); await entry.ready; return entry; }
+  /**
+   * Commands held back behind a pipeline still compiling, recorded now. A first
+   * step meets a dozen new kernels; recording it goes on past them, so that
+   * they all compile at once rather than each when the one before is done.
+   */
+  async settle() {
+    if (this.waiting.length === 0) return;
+    await Promise.all(this.waiting.map(w => w.entry?.ready));
+    const waiting = this.waiting; this.waiting = [];
+    this.live();
+    for (const w of waiting) if (w.entry) this.recordDispatch(w); else this.recordCopy(w.src, w.dst, w.bytes);
+  }
+  recordDispatch({entry, group, offset, x, y, z}) {
+    if (!this.encoder) this.encoder = this.device.createCommandEncoder();
+    if (!this.pass) this.pass = this.encoder.beginComputePass();
+    this.pass.setPipeline(entry.pipeline); this.pass.setBindGroup(0, group, [offset]); this.pass.dispatchWorkgroups(x, y, z);
+  }
+  recordCopy(src, dst, bytes) {
+    if (this.pass) { this.pass.end(); this.pass = null; }
+    if (!this.encoder) this.encoder = this.device.createCommandEncoder();
+    this.encoder.copyBufferToBuffer(src, 0, dst, 0, bytes);
   }
   /** How many ways to slice a product's reduced axis, or null to leave it whole.
    *
@@ -1026,15 +1057,17 @@ export class WebGPUBackend {
   }
   async dispatch(kernel, fill, inputs, out, count, groups = null) {
     this.live();
-    const {pipeline, layout, vec4, threads} = this.pipelines.get(kernel) ?? await this.pipeline(kernel), limit = this.device.limits.maxComputeWorkgroupsPerDimension;
+    const entry = this.pipelines.get(kernel) ?? this.compile(kernel), {layout, vec4, threads} = entry, limit = this.device.limits.maxComputeWorkgroupsPerDimension;
     let [x, y, z] = groups ?? [Math.ceil((vec4 ? Math.ceil(count / 4) : count) / threads), 1, 1];
     if (!groups && x > limit) { y = Math.ceil(x / limit); x = limit; }
     check(x <= limit && y <= limit && z <= limit, 'LIMIT', 'Dispatch exceeds WebGPU workgroup limit');
     const offset = this.uniform(fill), group = this.bindGroup(kernel, layout, [...inputs, ...(Array.isArray(out) ? out : [out])], vec4);
-    if (!this.encoder) this.encoder = this.device.createCommandEncoder();
-    if (!this.pass) this.pass = this.encoder.beginComputePass();
-    this.pass.setPipeline(pipeline); this.pass.setBindGroup(0, group, [offset]); this.pass.dispatchWorkgroups(x, y, z);
-    if (this.slot - Math.max(this.sent, this.stepSlot) >= this.submitEvery) this.flush();
+    const command = {entry, group, offset, x, y, z};
+    // In debug mode an error is attributed to its node, so nothing is held back.
+    if (this.debug && !entry.pipeline) await entry.ready;
+    if (this.waiting.length || !entry.pipeline) { this.waiting.push(command); return; }
+    this.recordDispatch(command);
+    if (this.slot - Math.max(this.sent, this.stepSlot) >= this.submitEvery) this.submit();
   }
   /**
    * One parameter's Adam group (graph.mjs adamGroups) in one dispatch: new
@@ -1408,9 +1441,8 @@ export class WebGPUBackend {
   /** A session carry: the step's output is copied into the input's fixed buffer, in stream order. */
   carry(src, dst) {
     this.live();
-    if (this.pass) { this.pass.end(); this.pass = null; }
-    if (!this.encoder) this.encoder = this.device.createCommandEncoder();
-    this.encoder.copyBufferToBuffer(src.buffer, 0, dst.buffer, 0, src.size * 4);
+    if (this.waiting.length) this.waiting.push({entry: null, src: src.buffer, dst: dst.buffer, bytes: src.size * 4});
+    else this.recordCopy(src.buffer, dst.buffer, src.size * 4);
   }
   /** A copy of `h` as it stands here in the stream. */
   snapshot(h) { const copy = this.alloc(h.size); this.carry(h, copy); return copy; }
@@ -1533,8 +1565,10 @@ export class WebGPUBackend {
       this.free(out); throw error;
     }
   }
-  /** Uploads this execution's uniforms and submits its one command buffer. */
-  flush(extra = () => {}) {
+  /** Records what waited for a pipeline and submits, with `extra` at the end. */
+  async flush(extra) { await this.settle(); this.submit(extra); }
+  /** Uploads the uniforms not yet uploaded and submits what has been recorded. */
+  submit(extra = () => {}) {
     if (this.pass) {this.pass.end(); this.pass = null;}
     if (!this.encoder) this.encoder = this.device.createCommandEncoder();
     extra(this.encoder);
@@ -1560,7 +1594,7 @@ export class WebGPUBackend {
     const offsets = []; let total = 0;
     for (const h of handles) {offsets.push(total); total += h.size * 4;}
     const staging = total ? this.stagingFor(total) : null;
-    this.flush(encoder => handles.forEach((h, i) => encoder.copyBufferToBuffer(h.buffer, 0, staging, offsets[i], h.size * 4)));
+    await this.flush(encoder => handles.forEach((h, i) => encoder.copyBufferToBuffer(h.buffer, 0, staging, offsets[i], h.size * 4)));
     const pops = [this.device.popErrorScope(), this.device.popErrorScope()]; this.scopeOpen = false;
     try {
       const [validation, memory] = await Promise.all([...pops, staging ? staging.mapAsync(GPUMapMode.READ, 0, total) : null]);
@@ -1584,7 +1618,7 @@ export class WebGPUBackend {
     for (const h of handles) {offsets.push(total); total += h.size * 4;}
     const staging = this.device.createBuffer({size: total, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
     try {
-      this.flush(encoder => handles.forEach((h, i) => encoder.copyBufferToBuffer(h.buffer, 0, staging, offsets[i], h.size * 4)));
+      await this.flush(encoder => handles.forEach((h, i) => encoder.copyBufferToBuffer(h.buffer, 0, staging, offsets[i], h.size * 4)));
       await staging.mapAsync(GPUMapMode.READ);
       const all = new Float32Array(staging.getMappedRange());
       return handles.map((h, i) => all.slice(offsets[i] / 4, offsets[i] / 4 + h.size));
@@ -1609,6 +1643,7 @@ export class WebGPUBackend {
     if (!this.scopeOpen) { this.reclaim(); return; }
     this.scopeOpen = false;
     // Unsubmitted commands (a failed execution) are dropped with their encoder.
+    this.waiting = [];
     if (this.pass) {this.pass.end(); this.pass = null;}
     this.encoder = null;
     try {
