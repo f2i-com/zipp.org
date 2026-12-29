@@ -17,11 +17,13 @@ export const PROMPT_CHUNK = Object.freeze({
  * How far a device may run ahead of the host, by backend: `steps` in one
  * submission at most, and no more of them than take about `ms`, which is how
  * long a caller waits to see tokens or to stop; `chunks` is the same for the
- * chunks of a prompt. `first` steps, or one chunk, tell how long they take. On
- * a backend that is not here every token is chosen from logits read back, and
- * a prompt goes a chunk at a time.
+ * chunks of a prompt. `first` steps, or one chunk, tell how long they take.
+ * `overlap`: the next submission is made before this one's values are read, so
+ * that the device never waits for the host between them. On a backend that is
+ * not here every token is chosen from logits read back, and a prompt goes a
+ * chunk at a time.
  */
-export const AHEAD = Object.freeze({webgpu: Object.freeze({steps: 32, chunks: 8, ms: 40, first: 4})});
+export const AHEAD = Object.freeze({webgpu: Object.freeze({steps: 32, chunks: 8, ms: 40, first: 4, overlap: true})});
 /** The tokens a graph that feeds itself remembers for the repetition penalty, unless more are asked for. */
 const RECENT = 64;
 /** The most top-k a device chooses among (gpu-lab's MOST_CANDIDATES). */
@@ -51,7 +53,7 @@ const PREPARE_FOR = 2;
  * the next turn of a conversation -- is only run from where it differs.
  */
 export class CachedDecoder {
-  #runtime; #weights; #limits; #graph; #chunk; #worth; #one; #many; #self; #ahead; #stepMs = 0; #chunkMs = 0; #planned = {}; #tokens = []; #busy = false;
+  #runtime; #weights; #limits; #graph; #chunk; #worth; #one; #many; #self; #ahead; #step = new Pace(); #chunkOf = new Pace(); #landed = 0; #queued = null; #planned = {}; #tokens = []; #busy = false;
   constructor(token, fields) {
     check(token === OPEN, 'HOST', 'Use CachedDecoder.open()');
     ({runtime: this.#runtime, weights: this.#weights, limits: this.#limits, graph: this.#graph,
@@ -129,11 +131,13 @@ export class CachedDecoder {
   }
   /** Runs `tokens` from the current position; `{logits, stats, backend}` after the last. */
   async #run(tokens, between) {
+    // (What was submitted to follow the last token is not what follows now.)
+    this.#queued = null;
     const many = await this.#prompts(tokens.length), start = this.#tokens.length;
     /** What to run from token `at` on: chunks, as many as `ahead` has the device do at once, or a token. */
     const piece = async at => {
       const chunks = many && tokens.length - at >= this.#worth, {plan, session} = chunks ? many : this.#one, steps = [], first = at;
-      let most = chunks && this.#ahead?.chunks && this.#chunkMs ? Math.max(1, Math.min(this.#ahead.chunks, Math.round(this.#ahead.ms / this.#chunkMs))) : 1;
+      let most = chunks && this.#ahead?.chunks && this.#chunkOf.ms ? Math.max(1, Math.min(this.#ahead.chunks, Math.round(this.#ahead.ms / this.#chunkOf.ms))) : 1;
       do {
         const count = chunks ? Math.min(tokens.length - at, plan.tokens) : 1, position = start + at;
         steps.push(await stepInputs(plan, this.#weights, chunks ? {position, tokens: tokens.slice(at, at + count), count} : {position, token: tokens[at]}));
@@ -142,23 +146,46 @@ export class CachedDecoder {
       } while (steps.length < most && tokens.length - at >= this.#worth);
       return {session, steps, chunks, ids: tokens.slice(first, at), end: at};
     };
-    for (let at = 0, next = null;;) {
-      await between?.();
-      const {session, steps, chunks, ids, end} = await (next ?? piece(at)), last = end === tokens.length, began = now();
-      next = null;
-      // Only the last token's logits are read: they are a vocabulary wide. The
-      // next piece is put together while the device is at work on this one.
-      const result = await session.run(steps, {readback: last ? ['logits'] : [], owned: true,
-        ...(last ? {} : {meanwhile: () => { next = piece(end); next.catch(() => {}); }})});
-      // (The first run also compiles its kernels, which says nothing about the next.)
-      if (chunks) this.#chunkMs = this.#chunkMs === 0 ? (this.#ahead?.ms ?? 0) / 2 : (now() - began) / steps.length;
-      this.#tokens.push(...ids); at = end;
-      if (!last) continue;
-      const {logits} = (result.steps?.[steps.length - 1] ?? result).outputs;
-      check(logits?.data instanceof Float32Array && logits.shape.length === 2 && logits.shape[0] === 1, 'SHAPE',
-        'A decode graph must return logits shaped [1, vocab_size]');
-      return {logits: logits.data, stats: result.stats, backend: result.backend};
+    // Pieces with the device, oldest first: two at most, so that the next is
+    // there when one ends. Only the last token's logits are read: they are a
+    // vocabulary wide.
+    const flying = [], most = this.#ahead?.overlap ? 2 : 1;
+    const land = async () => {
+      const {sent, steps, chunks, ids, began} = flying.shift(), result = await sent.result;
+      const ms = this.#took(began);
+      if (chunks) this.#chunkOf.add(ms, steps.length, (this.#ahead?.ms ?? 0) / 2);
+      this.#tokens.push(...ids);
+      return result.steps ? {...result, ...result.steps[steps.length - 1]} : result;
+    };
+    try {
+      for (let at = 0, next = null; at < tokens.length;) {
+        while (flying.length >= most) await land();
+        await between?.();
+        const it = await (next ?? piece(at)), last = it.end === tokens.length, began = now();
+        next = null; at = it.end;
+        // The next piece is put together while the device is at work on this one.
+        const options = {readback: last ? ['logits'] : [], owned: true,
+          ...(last || most > 1 ? {} : {meanwhile: () => { next = piece(it.end); next.catch(() => {}); }})};
+        const sent = most > 1 ? await it.session.submit(it.steps, options) : {result: await it.session.run(it.steps, options)};
+        flying.push({...it, sent, began});
+      }
+    } catch (error) {
+      // What has been submitted is run, and stays usable if it ran well.
+      try { while (flying.length) await land(); } catch { /* the first error is the one to tell */ }
+      throw error;
     }
+    let out;
+    while (flying.length) out = await land();
+    const {logits} = out.outputs;
+    check(logits?.data instanceof Float32Array && logits.shape.length === 2 && logits.shape[0] === 1, 'SHAPE',
+      'A decode graph must return logits shaped [1, vocab_size]');
+    return {logits: logits.data, stats: out.stats, backend: out.backend};
+  }
+  /** How long the run that has just ended kept the device: from when the one before it ended, if that was later. */
+  #took(began) {
+    const end = now(), ms = end - Math.max(began, this.#landed);
+    this.#landed = end;
+    return ms;
   }
   async #alone(work) {
     check(!this.#busy, 'BUSY', 'Await the previous step');
@@ -185,6 +212,19 @@ export class CachedDecoder {
       return this.#run(tokens.slice(same), between);
     });
   }
+  /**
+   * Submits as many steps from `position` on as the device runs in about
+   * AHEAD.ms, of `count` at most, each fed the token the one before it chose;
+   * without `start`, the first too.
+   */
+  async #submit(device, {position, count, asked, start}) {
+    const {steps: most, ms, first, overlap} = this.#ahead, [temperature, topK, topP, repetitionPenalty, random, window] = asked, feeds = [];
+    const steps = Math.min(count, most, this.context - position, this.#step.ms ? Math.max(1, Math.round(ms / this.#step.ms)) : first);
+    for (let i = 0; i < steps; i++) feeds.push(await selfFeedingInputs(device.plan, this.#weights, {position: position + i,
+      settings: [temperature, topK, topP, repetitionPenalty, temperature === 0 ? 0 : draw(random)], window, start: i === 0 ? start : undefined}));
+    const began = now(), options = {readback: ['next_token'], owned: true};
+    return {device, position, steps, asked, began, sent: overlap ? await device.session.submit(feeds, options) : {result: await device.session.run(feeds, options)}};
+  }
   /** The logits after one more token. */
   next(token) {
     return this.#alone(() => { this.#fits(1); return this.#run([token]); });
@@ -209,13 +249,20 @@ export class CachedDecoder {
       const device = temperature === 0 || (topK >= 1 && topK <= DEVICE_TOP_K) ? await this.#selfFeeding(penaltyWindow) : null;
       // (Of a vocabulary no larger than top-k the host draws in the order of the ids.)
       if (device && (temperature === 0 || topK < device.plan.vocab)) {
-        const {steps: most, ms, first} = this.#ahead, position = this.#tokens.length;
-        const steps = Math.min(count, most, this.context - position, this.#stepMs ? Math.max(1, Math.round(ms / this.#stepMs)) : first), feeds = [];
-        for (let i = 0; i < steps; i++) feeds.push(await selfFeedingInputs(device.plan, this.#weights, {position: position + i,
-          settings: [temperature, topK, topP, repetitionPenalty, temperature === 0 ? 0 : draw(random)], window: penaltyWindow, start: i === 0 ? {token, recent: recent()} : undefined}));
-        const began = now(), result = await device.session.run(feeds, {readback: ['next_token'], owned: true});
-        // The first run also compiles its kernels, which says nothing about the next.
-        this.#stepMs = this.#stepMs === 0 ? ms / first : (now() - began) / steps;
+        const {ms, first, overlap} = this.#ahead, at = this.#tokens.length, asked = [temperature, topK, topP, repetitionPenalty, random, penaltyWindow];
+        // What was submitted last time to follow it, if this is what follows.
+        const was = this.#queued; this.#queued = null;
+        const same = was && was.token === token && was.position === at && was.device === device && was.steps <= count && was.asked.every((v, i) => v === asked[i]);
+        const these = same ? was : await this.#submit(device, {position: at, count, asked, start: {token, recent: recent()}});
+        // The next ones are with the device before these are read: they go on
+        // from the token it chooses last. If the caller then asks for something
+        // else, nothing has to be undone: what they wrote is past the position.
+        // (Twice as many at most: putting them together must not take longer
+        // than the device takes over these.)
+        if (overlap && count > these.steps && at + these.steps < this.context)
+          this.#queued = await this.#submit(device, {position: at + these.steps, count: Math.min(count - these.steps, 2 * these.steps), asked});
+        const result = await these.sent.result, took = this.#took(these.began);
+        this.#step.add(took, these.steps, ms / first);
         const tokens = [];
         for (const step of result.steps) {
           const id = step.outputs.next_token.data[0];
@@ -224,6 +271,7 @@ export class CachedDecoder {
           this.#tokens.push(tokens.length ? tokens[tokens.length - 1] : token); tokens.push(id);
           if (stop.includes(id)) break;
         }
+        if (this.#queued) this.#queued.token = tokens.length === these.steps ? tokens[tokens.length - 1] : undefined;
         if (tokens.length) return {tokens, backend: result.backend, stats: result.stats};
       }
       const penalised = recent(), out = await this.#run([token]);
@@ -258,6 +306,20 @@ export class CachedDecoder {
   dispose() { this.#self?.session.dispose(); this.#many?.session.dispose(); this.#one.session.dispose(); }
 }
 const OPEN = Symbol('open');
+/**
+ * How long one of a run's parts takes, over the last few runs: with the next
+ * run submitted already, one that is seen to end late makes the one after it
+ * look short, and only the two together say anything. The first run also
+ * compiles its kernels, so what it took is not used: `guess` is, until the next.
+ */
+class Pace {
+  #ms = 0; #parts = 0; ms = 0;
+  add(ms, parts, guess) {
+    if (this.ms === 0) { this.ms = guess; return; }
+    this.#ms = this.#ms / 2 + ms; this.#parts = this.#parts / 2 + parts;
+    this.ms = this.#ms / this.#parts;
+  }
+}
 /** How many steps fed as this one is a session takes in one run. */
 function stepsAllowed(session, {inputs}) {
   const {maxInputElements = Infinity, maxStepsPerRun = Infinity} = session.plan?.limits ?? {};

@@ -212,8 +212,8 @@ test('a cached decoder runs a prompt in chunks and carries on from it', {skip: !
     return {tokens, sizes, why: step.value};
   };
   const lively = {temperature: 1.5, topK: 50, topP: 0.98, repetitionPenalty: 1.3};
-  await t.test('several tokens a submission are the tokens the host would have chosen', async () => {
-    const ahead = await open_({chunk: 4, worth: 2, ahead: AHEAD}), host = await open_({chunk: 4, worth: 2, ahead: null}), said = new Set();
+  for (const overlap of [false, true]) await t.test(`several tokens a submission are the tokens the host would have chosen${overlap ? ', the next submission under way' : ''}`, async () => {
+    const ahead = await open_({chunk: 4, worth: 2, ahead: {...AHEAD, chunks: 2, overlap}}), host = await open_({chunk: 4, worth: 2, ahead: null}), said = new Set();
     for (const [i, options] of [{}, {repetitionPenalty: 1.4}, lively, {...lively, penaltyWindow: 3}, {temperature: 0.8, topK: 1}, {...lively, penaltyWindow: 100},
       {temperature: 1, topK: 0, topP: 0.9}].entries()) {
       const prompt = words.slice(i, i + 9), run = decoder => all(decoder, prompt, {maxNewTokens: 14, ...options, random: seededRandom(i + 3)});
@@ -229,8 +229,8 @@ test('a cached decoder runs a prompt in chunks and carries on from it', {skip: !
     assert.deepEqual((await ahead.next(5)).logits, await reference([...ahead.tokens]));
     ahead.dispose(); host.dispose();
   });
-  await t.test('a stop inside a run, and the end of the context', async () => {
-    const decoder = await open_({chunk: 4, worth: 2, ahead: AHEAD}), prompt = words.slice(0, 7), options = {...lively, maxNewTokens: 12};
+  for (const overlap of [false, true]) await t.test(`a stop inside a run, and the end of the context${overlap ? ', the next submission under way' : ''}`, async () => {
+    const decoder = await open_({chunk: 4, worth: 2, ahead: {...AHEAD, chunks: 2, overlap}}), prompt = words.slice(0, 7), options = {...lively, maxNewTokens: 12};
     const whole = (await all(decoder, prompt, {...options, random: seededRandom(4)})).tokens, at = whole.findIndex((id, i) => i > 4 && whole.indexOf(id) === i);
     const cut = await all(decoder, prompt, {...options, stop: [whole[at]], random: seededRandom(4)});
     assert.equal(cut.why, 'stop'); assert.deepEqual(cut.tokens, whole.slice(0, at)); assert.deepEqual(decoder.tokens, [...prompt, ...cut.tokens]);
@@ -246,32 +246,58 @@ test('a cached decoder runs a prompt in chunks and carries on from it', {skip: !
     decoder.dispose();
   });
   await t.test('a repetition window forgets the token that leaves it, in the middle of a run too', async () => {
-    const ahead = await open_({ahead: {steps: 16, ms: 1e9, first: 16}}), host = await open_({ahead: null});
+    const ahead = await open_({ahead: {steps: 16, ms: 1e9, first: 16, overlap: true}}), host = await open_({ahead: null});
     for (const penaltyWindow of [1, 2, 3, 5]) for (const seed of [1, 2, 3]) {
       const run = decoder => all(decoder, words.slice(0, 6), {maxNewTokens: 24, ...lively, repetitionPenalty: 4, penaltyWindow, random: seededRandom(seed)}), a = await run(ahead), h = await run(host);
       assert.deepEqual(a.tokens, h.tokens, `window ${penaltyWindow}, seed ${seed}`); assert.ok(Math.max(...a.sizes) >= 8, `${a.sizes}`);
     }
     ahead.dispose(); host.dispose();
   });
-  await t.test('a token the device cannot choose is the host\'s, and so is every one where it refuses the graph', async () => {
+  await t.test('what was submitted ahead is only used where it is what was asked for', async () => {
+    const ahead = await open_({chunk: 4, worth: 2, ahead: {steps: 4, chunks: 2, ms: 1e9, first: 4, overlap: true}}), host = await open_({chunk: 4, worth: 2, ahead: null});
+    const prompt = words.slice(0, 8), drawn = seed => { const random = seededRandom(seed); return () => random(); };
+    // Four at a time by the device, one at a time by the host, from the same draws.
+    const both = async (token, options, seed) => {
+      const a = await ahead.more(token, {...options, count: 20, random: drawn(seed)}), draws = drawn(seed), h = [];
+      for (let last = token; h.length < a.tokens.length;) h.push(last = (await host.more(last, {...options, count: 1, random: draws})).tokens[0]);
+      assert.deepEqual(a.tokens, h); assert.deepEqual(ahead.tokens, host.tokens);
+      return a.tokens;
+    };
+    for (const decoder of [ahead, host]) await decoder.prompt(prompt);
+    let got = await both(5, {}, 1);
+    got = await both(got.at(-1), {}, 1);                                     // what was submitted, or as good
+    got = await both(got.at(-1), lively, 2);                                 // other options
+    got = await both(got.at(-1), {...lively, penaltyWindow: 2}, 2);          // another window
+    got = await both((got.at(-1) + 1) % 7, {...lively, penaltyWindow: 2}, 3); // another token
+    // The same token at the same position, of another conversation.
+    const last = got.at(-1), other = ahead.tokens.map(id => (id + 1) % 7);
+    for (const decoder of [ahead, host]) await decoder.prompt(other);
+    await both(last, {...lively, penaltyWindow: 2}, 3);
+    ahead.dispose(); host.dispose();
+  });
+  for (const ahead of [AHEAD, {...AHEAD, overlap: true}]) await t.test(`a token the device cannot choose is the host's, and so is every one where it refuses the graph${ahead.overlap ? ', the next submission under way' : ''}`, async () => {
     // A runtime whose self-feeding sessions give `code` for their `nth` token, or refuse to be prepared.
     const spoilt = (nth, code) => new Proxy(runtime, {get(target, name) {
       if (name !== 'prepare') return typeof target[name] === 'function' ? target[name].bind(target) : target[name];
       return async (program, options) => {
         if (program.version === 5 && nth === null) throw Object.assign(Error('no such kernel'), {code: 'UNSUPPORTED'});
-        const session = await target.prepare(program, options), run = session.run.bind(session);
-        if (program.version === 5) session.run = async (steps, more) => { const out = await run(steps, more); if (nth-- === 0) out.steps[1].outputs.next_token.data[0] = code; return out; };
+        const session = await target.prepare(program, options), run = session.run.bind(session), submit = session.submit.bind(session);
+        const spoil = out => { if (nth-- === 0) out.steps[1].outputs.next_token.data[0] = code; return out; };
+        if (program.version === 5) {
+          session.run = async (steps, more) => spoil(await run(steps, more));
+          session.submit = async (steps, more) => ({result: (await submit(steps, more)).result.then(spoil)});
+        }
         return session;
       };
     }});
     const prompt = words.slice(0, 7), options = () => ({...lively, maxNewTokens: 12, random: () => 0.3}), host = await open_({ahead: null}), expected = await all(host, prompt, options());
     for (const nth of [0, 1, null]) {
-      const decoder = await open_({runtime: spoilt(nth, -2), ahead: AHEAD}), got = await all(decoder, prompt, options());
+      const decoder = await open_({runtime: spoilt(nth, -2), ahead}), got = await all(decoder, prompt, options());
       assert.deepEqual(got.tokens, expected.tokens, `${nth}`);
       if (nth === null) { assert.match(decoder.selfFeedingUnavailable, /UNSUPPORTED: no such kernel/); assert.ok(got.sizes.every(n => n === 1)); }
       decoder.dispose();
     }
-    const broken = await open_({runtime: spoilt(0, -1), ahead: AHEAD});
+    const broken = await open_({runtime: spoilt(0, -1), ahead});
     await assert.rejects(all(broken, prompt, options()), /Non-finite logits/);
     broken.dispose(); host.dispose();
   });
