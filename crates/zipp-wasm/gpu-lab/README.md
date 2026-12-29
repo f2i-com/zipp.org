@@ -276,9 +276,9 @@ and cache write. A layer of Qwen3 is 8 dispatches instead of 19;
 `runtime.impl.beside = false` gives each its own again (a product has the same bits
 either way). A session starts compiling its kernels before it uploads its weights.
 
-A prompt's chunk of 32 rows or more has kernels of its own. Its products over
-quantized weights go in tiles of 32 rows by 32 outputs, with K in parts of 128 that
-a second kernel adds up; its attention takes eight rows of a head at a time, which
+A prompt's chunk of 16 rows or more has kernels of its own. Its products over
+quantized weights go in tiles of 16 rows by 64 outputs, with K shared out among
+several of them where there are few, which a second kernel adds up; its attention takes eight rows of a head at a time, which
 share their reads of the keys and values. Attention of a few rows over more than 256
 open columns is split into pieces of 128 columns. A fed input of 65,536 values or
 more that is nearly all zeros (a rotation matrix a token) is uploaded as its other
@@ -288,10 +288,16 @@ How many invocations share the sum of one output of a single row depends on the
 product's two dimensions, so that a large weight gives each of them more to do. On an
 RTX 5090 a Q4_K weight of 9728 by 2560 takes 12 µs, about 1,200 GB/s of it.
 
+A small GPU has other limits: how many reads it can start, and what its caches hold.
+So blocks are read 16 bytes at a time and not decoded first: a scale is applied to
+the sum of 16 or 32 products. Tiles that need the same weights run one after another.
+Qwen3 0.6B on the Radeon built into a desktop Ryzen (two cores, shared memory) takes
+24 ms a token and 380 ms for a chunk of 64, and took 39 and 505 without this.
+
 The kernels' sums are taken in another order than
 the nodes they replace, so they agree with the other backends within this
 package's tolerance and not in bits. So do a quantized weight and its decoded values with one or two rows
-and from 32 on; between those the two have the same bits; `runtime.impl.llm = false` turns them off.
+and from 16 on; between those the two have the same bits; `runtime.impl.llm = false` turns them off.
 
 This remains an experimental graph engine: no general kernel fusion, persistent
 cross-request tensors, float16, convolutions or general shader compiler. Apart

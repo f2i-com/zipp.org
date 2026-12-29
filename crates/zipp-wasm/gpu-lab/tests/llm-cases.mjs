@@ -89,7 +89,7 @@ export function llmCases() {
   });
   // A prompt's chunk of rows times a weight in its blocks: tiles filled and
   // partly filled, K in few parts and in many.
-  for (const dtype of ['q4_k', 'q6_k']) for (const [m, k, n] of [[64, 256, 64], [33, 512, 37], [70, 1280, 129], [32, 3072, 5]])
+  for (const dtype of ['q4_k', 'q6_k']) for (const [m, k, n] of [[64, 256, 64], [33, 512, 37], [70, 1280, 129], [32, 3072, 5], [16, 1024, 130], [17, 2560, 67], [48, 512, 520]])
     cases.push([`${dtype} matmul of many rows ${m}x${k}x${n}`, {version: 2, outputs: [{name: 'result', id: 2}], nodes: [
       {id: 0, op: 'input', shape: [m, k], data: Float32Array.from({length: m * k}, () => rnd(-0.1, 0.1))},
       {id: 1, op: 'input', shape: [n, k], dtype, data: quantized(dtype, n * k, m + k + n).blocks},
@@ -169,7 +169,7 @@ export function exactMatmuls() {
       const turned = transposed(floats, n, k);
       const program = (...rest) => ({version: 2, nodes: [x, ...rest], outputs: [{name: 'result', id: rest.length}]});
       out.push([`${dtype} ${m}x${k}x${n}`, {
-        ...(m < 32 ? {blocks: program({id: 1, op: 'input', shape: [n, k], dtype, data: blocks}, {id: 2, op: 'matmul', a: 0, b: 1, transposed: true})} : {}),
+        ...(m < 16 ? {blocks: program({id: 1, op: 'input', shape: [n, k], dtype, data: blocks}, {id: 2, op: 'matmul', a: 0, b: 1, transposed: true})} : {}),
         decoded: program({id: 1, op: 'input', shape: [n, k], data: floats}, {id: 2, op: 'matmul', a: 0, b: 1, transposed: true}),
         plain: program({id: 1, op: 'input', shape: [k, n], data: turned}, {id: 2, op: 'matmul', a: 0, b: 1}),
         through: program({id: 1, op: 'input', shape: [n, k], data: floats}, {id: 2, op: 'transpose', a: 1}, {id: 3, op: 'matmul', a: 0, b: 2}),

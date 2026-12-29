@@ -32,7 +32,7 @@
  * results agree with the other backends within float32 tolerance rather than
  * bit for bit. So do a quantized weight and its decoded values, where these
  * kernels run: over blocks, one or two rows are summed before a scale is
- * applied (`SUMS`), and 32 or more run in `tile`s. Between the two, and with
+ * applied (`SUMS`), and 16 or more run in `tile`s. Between the two, and with
  * `llm = false`, both give the same bits.
  */
 
@@ -745,38 +745,90 @@ export function llmKernel(name) {
  */
 /**
  * [M, K] times a weight still in its blocks, for the many rows of a prompt's
- * chunk: 32 rows by 32 outputs a workgroup, two of each an invocation. Slabs of
- * 32 values of K are staged in workgroup memory, a vec4 of them at a time, so
- * a weight is decoded once for 32 rows and one read feeds eight products.
+ * chunk: 16 rows by 64 outputs a workgroup, four of each an invocation. A slab
+ * of 128 values of K of the rows is staged in workgroup memory with the sums
+ * the scales need (see `SUMS`), and a weight goes from its block to registers,
+ * where one decoding serves four rows and one read of a row four outputs.
  *
- * What limits this is waiting, not arithmetic: a workgroup goes through its
- * slabs one after the other, and a chunk of 64 rows has too few tiles to keep a
- * large device busy. So K is dealt out in parts of `PART` too, whatever its
- * length, and `tile_join` adds the parts up in order. The products of a chunk
- * of 64 tokens of Qwen3 0.6B on an RTX 5090: 11.0 ms on `deepMatmul`, 6.2 ms
- * on tiles alone, 4.0 ms like this.
+ * Workgroups that need the same weights follow one another (x counts rows),
+ * for a small device's caches hold little more than one of them reads. A
+ * large one mostly waits instead, for the slabs of a workgroup come one after
+ * the other: where a product has few tiles, K is dealt out to several (z), and
+ * `tile_join` adds their sums up in order. A chunk of 64 tokens of Qwen3 0.6B
+ * takes the Radeon built into a desktop Ryzen 380 ms, and took 505 with tiles
+ * of 32 by 32 that staged the decoded weights too; an RTX 5090 is as fast.
+ * (Its four steps written out take twice as long to compile, and are no faster.)
  */
-const TILE = 32, PART = 128;
-const tile = format => [['A:vec4<f32>', 'B:u32'], `${decodeFour(format)}
-var<workgroup> As: array<vec4<f32>, ${TILE * 8}>;
-var<workgroup> Bs: array<vec4<f32>, ${TILE * 8}>;
-@compute @workgroup_size(16, 16)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-  let M = P.g.x; let K = P.g.y; let N = P.g.z; let start = wg.z * ${PART}u;
-  let row = wg.y * ${TILE}u; let col = wg.x * ${TILE}u;
-  // This invocation's outputs, and the row, column and vec4 of a slab it stages.
-  let i = lid.y; let j = lid.x; let line = li / 8u; let k = li % 8u;
-  var s0_0 = 0.0; var s0_1 = 0.0; var s1_0 = 0.0; var s1_1 = 0.0;
-  for (var t = start; t < min(K, start + ${PART}u); t = t + 32u) {
-    var a = vec4<f32>(0.0); if (row + line < M) { a = A[((row + line) * K + t) / 4u + k]; }
-    var b = vec4<f32>(0.0); if (col + line < N) { b = four(col + line, K, t + k * 4u); }
-    As[k * ${TILE}u + line] = a; Bs[k * ${TILE}u + line] = b;
+const TILE = {rows: 16, cols: 64}, PART = 128, TEAMS_OF_ROWS = TILE.rows / 4, FOUR = range(4);
+/** Four values of each of four rows, `at` in the slab, times the quants `quant(c)` of the columns c, into `into<r>`. */
+const tileStep = (into, at, quant) => `{ let at = (${at}) * ${TILE.rows}u + team; let b = mat4x4<f32>(${FOUR.map(c => `bytes(${quant(c)})`).join(', ')});
+          ${FOUR.map(r => `${into}${r} = ${into}${r} + As[at + ${r * TEAMS_OF_ROWS}u] * b;`).join(' ')} }`;
+const tileSums = FOUR.map(r => `var f${r} = vec4<f32>(0.0); var g${r} = vec4<f32>(0.0);`).join(' ');
+const columns = value => `vec4<f32>(${FOUR.map(value).join(', ')})`;
+/** What an invocation does for its four columns, from `first` on, over the slab `part`: `t<r>` gets row r's sums. */
+const TILED = {
+  q4_k: `${FOUR.map(c => `let base${c} = ((first + ${c}u) * (K / 256u) + part / 2u) * 9u; let e${c} = B[base${c}]; let d${c} = unpack2x16float(e${c}.x);`).join('\n    ')}
+    for (var q = 0u; q < 2u; q = q + 1u) {
+      let quarter = (part % 2u) * 2u + q; ${tileSums}
+      for (var h = 0u; h < 2u; h = h + 1u) {
+        ${FOUR.map(c => `var w${c} = B[base${c} + 1u + 2u * quarter + h];`).join(' ')}
+        for (var n = 0u; n < 4u; n = n + 1u) {
+        ${tileStep('f', '16u * q + 4u * h + n', c => `w${c}.x & 0x0f0f0f0fu`)}
+        ${tileStep('g', '16u * q + 4u * h + n + 8u', c => `(w${c}.x >> 4u) & 0x0f0f0f0fu`)}
+        ${FOUR.map(c => `w${c} = w${c}.yzwx;`).join(' ')} }
+      }
+      ${FOUR.map(c => `let m${c} = scale_min(quarter, e${c}.y, e${c}.z, e${c}.w);`).join(' ')}
+      let s0 = ${columns(c => `d${c}.x * m${c}.x`)}; let n0 = ${columns(c => `d${c}.y * m${c}.z`)};
+      let s1 = ${columns(c => `d${c}.x * m${c}.y`)}; let n1 = ${columns(c => `d${c}.y * m${c}.w`)};
+      ${FOUR.map(r => `{ let at = 2u * q * ${TILE.rows}u + team + ${r * TEAMS_OF_ROWS}u; let x = Xs[at]; let y = Xs[at + ${TILE.rows}u];
+        t${r} = t${r} + ((s0 * f${r} - n0 * (x.x + x.y)) + (s1 * g${r} - n1 * (y.x + y.y))); }`).join('\n      ')}
+    }`,
+  q6_k: `let half = part % 2u;
+    ${FOUR.map(c => `let first${c} = ((first + ${c}u) * (K / 256u) + part / 2u) * 105u; let off${c} = first${c} & 7u; let base${c} = first${c} / 8u;
+    let e${c} = B[base${c} + 13u]; let sw${c} = slide(B[base${c} + 12u], e${c}, off${c}); let ends${c} = unpack2x16float(e${c}[off${c} / 2u]);
+    let d${c} = select(ends${c}.x, ends${c}.y, (off${c} & 1u) != 0u); var c${c} = B[base${c} + 8u + 2u * half];`).join('\n    ')}
+    for (var h = 0u; h < 2u; h = h + 1u) {
+      ${FOUR.map(c => `let n${c} = B[base${c} + 9u + 2u * half + h]; let h${c} = slide(c${c}, n${c}, off${c}); c${c} = n${c};`).join('\n      ')}
+      for (var q = 0u; q < 2u; q = q + 1u) {
+        ${FOUR.map(c => `let a${c} = base${c} + 4u * half + 2u * q + h; var l${c} = slide(B[a${c}], B[a${c} + 1u], off${c}); var u${c} = h${c} >> vec4<u32>(2u * q);`).join('\n        ')}
+        ${tileSums}
+        for (var n = 0u; n < 4u; n = n + 1u) {
+        ${tileStep('f', '8u * q + 4u * h + n', c => `(l${c}.x & 0x0f0f0f0fu) | ((u${c}.x << 4u) & 0x30303030u)`)}
+        ${tileStep('g', '8u * q + 4u * h + n + 16u', c => `((l${c}.x >> 4u) & 0x0f0f0f0fu) | (u${c}.x & 0x30303030u)`)}
+        ${FOUR.map(c => `l${c} = l${c}.yzwx; u${c} = u${c}.yzwx;`).join(' ')} }
+        let up = 24u - 8u * (2u * q + h);
+        ${range(2).map(i => `let s${i} = ${columns(c => `d${c} * f32(bitcast<i32>(sw${c}[2u * half + ${i}u] << up) >> 24u)`)};`).join('\n        ')}
+        ${FOUR.map(r => `{ let at = q * ${TILE.rows}u + team + ${r * TEAMS_OF_ROWS}u; t${r} = t${r} + (s0 * (f${r} - 32.0 * Xs[at][h]) + s1 * (g${r} - 32.0 * Xs[at + ${2 * TILE.rows}u][h])); }`).join('\n        ')}
+      }
+    }`,
+};
+const tile = format => [['A:vec4<f32>', 'B:vec4<u32>'], `${format === 'q4_k' ? UNITS.q4_k.fns : SUMS.q6_k.fns}
+${BYTE}
+// Vec4 k of the slab for row r at [k][r % 4][r / 4], so that rows read together lie next to each other; sums of 16 values likewise, in pairs.
+var<workgroup> As: array<vec4<f32>, ${TILE.rows * PART / 4}>;
+var<workgroup> Xs: array<vec2<f32>, ${TILE.rows * PART / 32}>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let M = P.g.x; let K = P.g.y; let N = P.g.z; let row = wg.x * ${TILE.rows}u; let line = li / 4u; let on = li % 4u;
+  let team = li / 16u; let top = row + team * 4u; let first = wg.y * ${TILE.cols}u + (li % 16u) * 4u;
+  ${FOUR.map(r => `var t${r} = vec4<f32>(0.0);`).join(' ')}
+  for (var part = wg.z; part * ${PART}u < K; part = part + nwg.z) {
     workgroupBarrier();
-    ${range(8).map(k => `{ let a0 = As[${k * TILE}u + i]; let a1 = As[${k * TILE + 16}u + i]; let b0 = Bs[${k * TILE}u + j]; let b1 = Bs[${k * TILE + 16}u + j];
-      ${[0, 1].flatMap(m => [0, 1].flatMap(n => [...'xyzw'].map(x => `s${m}_${n} = s${m}_${n} + a${m}.${x} * b${n}.${x};`))).join(' ')} }`).join('\n    ')}
+    if (row + line < M) {
+      let begin = ((row + line) * K + part * ${PART}u) / 4u + on * 8u; let spot = line / 4u + (line % 4u) * ${TEAMS_OF_ROWS}u;
+      ${range(8).map(n => `let a${n} = A[begin + ${n}u];`).join(' ')}
+      ${range(8).map(n => `As[(on * 8u + ${n}u) * ${TILE.rows}u + spot] = a${n};`).join(' ')}
+      let x = (a0 + a1) + (a2 + a3); let y = (a4 + a5) + (a6 + a7);
+      Xs[on * ${TILE.rows}u + spot] = vec2<f32>(${sum4('x')}, ${sum4('y')});
+    }
     workgroupBarrier();
+    if (top < M && first < N) {
+    ${TILED[format]}
+    }
   }
-  ${[0, 1].flatMap(m => [0, 1].map(n => `if (row + ${m * 16}u + i < M && col + ${n * 16}u + j < N) { O[wg.z * P.sa.x + (row + ${m * 16}u + i) * N + col + ${n * 16}u + j] = s${m}_${n}; }`)).join('\n  ')}
+  if (first < N) {
+    ${FOUR.map(r => `if (top + ${r}u < M) { let o = wg.z * P.sa.x + (top + ${r}u) * N + first; ${FOUR.map(c => `if (first + ${c}u < N) { O[o + ${c}u] = t${r}[${c}]; }`).join(' ')} }`).join('\n    ')}
+  }
 }`];
 /** The parts of a `tile` product (P.len of them, P.n outputs each, whole vec4s), added in order. */
 const TILE_JOIN = [['A'], `@compute @workgroup_size(64)
@@ -787,10 +839,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
   for (var p = 1u; p < P.len; p = p + 1u) { s = s + A[p * each + i]; }
   O[i] = s;
 }`, ['O'], {vec4: true}];
+/** The workgroups a product is dealt out to at least, if it has the length, and the most pieces of K for that. */
+const ENOUGH = 512, MOST_PIECES = 8;
 /** How a product over blocks is dealt out in tiles, or null where its rows do not fill one. */
 export function tilePlan(n, limit) {
-  if (!n.bQuant || n.batch !== 1 || n.m < TILE) return null;
-  const groups = [Math.ceil(n.n / TILE), Math.ceil(n.m / TILE), Math.ceil(n.k / PART)];
+  if (!n.bQuant || n.batch !== 1 || n.m < TILE.rows) return null;
+  const across = [Math.ceil(n.m / TILE.rows), Math.ceil(n.n / TILE.cols)];
+  // As many pieces as make enough workgroups of it, a power of two.
+  const pieces = Math.min(MOST_PIECES, 2 ** Math.ceil(Math.log2(Math.max(1, ENOUGH / (across[0] * across[1])))));
+  const groups = [...across, Math.min(pieces, Math.ceil(n.k / PART))];
   return groups.some(g => g > limit) ? null : {kernels: [`tile_${n.bQuant.dtype}`, 'tile_join'], parts: groups[2], groups};
 }
 export async function runTiles(gpu, n, {kernels, parts, groups}, refs, out) {
