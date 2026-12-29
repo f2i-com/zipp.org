@@ -392,7 +392,8 @@ export class ModelSession {
       // Present only for a checkpoint folder opened without a pin, so a host
       // can keep showing what it approved rather than losing it after loading.
       ...(this.#native ? {unpinned: this.#native} : {}),
-      ...(this.#decodeUnavailable ? {decodeUnavailable: this.#decodeUnavailable} : {})};
+      ...(this.#decodeUnavailable ? {decodeUnavailable: this.#decodeUnavailable} : {}),
+      ...(this.#decode?.chunkUnavailable ? {chunkUnavailable: this.#decode.chunkUnavailable} : {})};
   }
   #live() { check(!this.#closed && !this.#engine.disposed, 'DISPOSED', 'Model session is closed'); }
   #call(name, args) { this.#live(); this.#engine.renewInstructionBudget(); return this.#engine.pythonCall(name, args); }

@@ -114,6 +114,24 @@ no graph cache or multi-GPU training. See the
 [Torch compatibility guide](python/TORCH_COMPATIBILITY.md) for supported operations,
 limits and failure behavior. NCA experiments remain in their separate repository.
 
+## Run a small language model
+
+The local-model lab (`crates/zipp-wasm/model-plugins`, experimental and not in the
+release archives) runs a language model in the browser: a plugin written in Python
+describes the architecture, and gpu-lab runs it with the checkpoint's weights as
+they are in the file. Start the lab below, open
+`/crates/zipp-wasm/model-plugins/demo/`, choose a Qwen3 GGUF file (Q4_K_M) and
+WebGPU. Nothing is uploaded; the file is read where it is.
+
+On an RTX 5090 in Chrome 159, Qwen3 0.6B generates a token in about 5.6 ms on WebGPU
+(0.0.57 took 16 ms) and 25 ms on WebGL2, and WebGPU reads a prompt at about 0.5 ms a
+token once its shaders are compiled. A smaller GPU will be slower.
+
+Weights go to the device once and stay in their quantized blocks, the key and value
+caches never leave it, and a prompt runs 64 tokens at a time. The
+[model plugins' README](../crates/zipp-wasm/model-plugins/README.md) has the host API
+(`CachedDecoder`, `ModelSession`) and which models are supported.
+
 ## Start the local GPU lab
 
 The landing page embeds the complete project playground and exposes it at

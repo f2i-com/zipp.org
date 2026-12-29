@@ -127,7 +127,8 @@ async function runGguf(data){
     const generated=[];
     // Until the model or the count says otherwise, it is the cache that ran out.
     let finishReason='context';
-    let began=performance.now(),{logits}=await decoder.prompt(prompt);
+    // Between chunks the page hears from the run, or a long prompt on a CPU looks hung.
+    let began=performance.now(),{logits}=await decoder.prompt(prompt,{between:()=>progress(`Reading the prompt: ${decoder.position} of ${prompt.length} tokens…`)});
     const promptMs=performance.now()-began;
     for(;;){
       if(generated.length>=data.maxNewTokens){finishReason='length';break;}

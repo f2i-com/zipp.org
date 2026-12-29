@@ -188,14 +188,16 @@ padded inertly. A host runs the prompt in chunks and seeds the one-token session
 from the chunk session's caches: layers 1..26 of Qwen3-0.6B on WASM fall from
 182 ms a prompt token to 65 in chunks of 16, and `tests/qwen3-chunks.test.mjs`
 holds the result bit-for-bit equal to the step-by-step path. That is for Qwen3
-stages; `ModelSession` (`src/session.mjs`) still feeds a prompt through its
-whole-model decode graph one position at a time, and does not use `run`'s up to
-64 steps per submission either. `build_prefill_stage` remains the eager batched
+stages; within one runtime `CachedDecoder` (`src/decoder.mjs`) runs both graphs
+as sessions sharing weights and caches, with nothing seeded or copied, and
+`ModelSession` and the lab's GGUF demo go through it. A plugin whose
+`build_decode_graph` takes `tokens` says so with `"chunks": True` in `describe`,
+as GPT-Neo's does. `build_prefill_stage` remains the eager batched
 forward, producing the residual stream and no caches.
 
 Keep the eager full-context path as a correctness oracle. Remaining: GPU
-embedding/gather as appropriate, chunked prefill in `ModelSession` and for the
-other plugins, and explicit valid-length accounting; prefill and decode need
+embedding/gather as appropriate, choosing a token on the device (so that one
+submission can generate several), and explicit valid-length accounting; prefill and decode need
 separate accounting. Use per-layer rank-three/four cache tensors according to the backend ABI;
 combining layers and an additional batch axis can exceed the supported tensor
 rank. Measure upload/readback and CPU planning separately from kernel time.

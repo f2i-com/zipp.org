@@ -190,7 +190,7 @@ files across a Worker, send a Map of explicit relative paths to File objects as
 | Safetensors F32/F16/BF16 with bounds checks and F32 conversion; GGUF through a pinned `gguf-wasm` release, with Q4_K and Q6_K weights kept resident as blocks | Pickle checkpoints, zero-copy device import, block formats other than Q4_K/Q6_K staying resident (the rest decode) |
 | Custom tiny transformer, single-file bigram, GPT-Neo/TinyStories and Qwen3 plugins, each declaring the one checkpoint family it implements; Qwen3 also builds any inclusive range of its layers, so a model can be run in stages that hand each other a residual stream | Any other family — Llama, GPT-2 proper, SentencePiece tokenizers; loading one is refused, not attempted |
 | Hugging Face folders read as published: own config, own tensor names, own tokenizer files, safetensors shard index | Pickled `pytorch_model.bin` (never unpickled) |
-| Eager full-context planning as the oracle, plus cached decoding with carried KV caches and resident weights, quantized or not; a Qwen3 stage's decode graph over a chunk of positions, for prompts | Fused decode kernels, throughput claims beyond the measurements below |
+| Eager full-context planning as the oracle, plus cached decoding with carried KV caches and resident weights, quantized or not; prompts in chunks (Qwen3 and GPT-Neo); decode kernels on WebGPU | Throughput claims beyond the measurements below |
 | Existing Graph v2 runtime integration code; cross-backend parity verified on all four backends | ZIPP WASM/CLI integration, SoftN, Gate B robustness |
 
 There is no new native `zipp py` model command or built-in `zipp_llm` Python
@@ -275,9 +275,25 @@ the last stage projects only its last real token onto the vocabulary.
 positions, padding the rest inertly: padded rows write nothing and no real row
 can see them.
 
-It writes the same caches, so a host prepares both graphs, runs the prompt in
-chunks, then downloads the chunk session's carried caches and feeds them to the
-one-token session on its first step. Layers 1..26 of Qwen3-0.6B on WASM:
+It writes the same caches, and `CachedDecoder` (`src/decoder.mjs`) is the host's
+side of that: it prepares both graphs as sessions that share their weights and
+caches (gpu-lab's `prepare({share})`), so a weight is on the device once and
+nothing is copied when the prompt ends.
+
+```javascript
+const decoder = await CachedDecoder.open({runtime, weights, limits,
+  graph: tokens => decodeTemplate(tokens)});     // null for a plugin without chunks
+let {logits} = await decoder.prompt(promptTokens);
+({logits} = await decoder.next(sampleLogits(logits, {temperature: 0.7, topK: 40})));
+```
+
+It remembers which tokens the caches hold, so the next turn of a conversation is
+run only from where it differs. A chunk is 64 tokens on a GPU and 16 elsewhere;
+a prompt too short to be worth a padded chunk goes a token at a time.
+`ModelSession` and the lab's GGUF demo use it, and the Qwen3 and GPT-Neo plugins
+build the chunk graph. A host that keeps the two graphs in separate runtimes can
+still download one session's carried caches and feed them to the other. Layers
+1..26 of Qwen3-0.6B on WASM:
 
 | | per token |
 | --- | --- |
@@ -289,6 +305,21 @@ one-token session on its first step. Layers 1..26 of Qwen3-0.6B on WASM:
 prompt's last logits, the tokens generated afterwards from the seeded caches,
 head/middle/tail chunks against the whole, and different paddings -- and on the
 fixture and on the real 0.6B every one of them is identical, bit for bit.
+`tests/decoder.test.mjs` holds `CachedDecoder` to the same, and
+`tests/gpt-neo.test.mjs` the GPT-Neo plugin.
+
+The GGUF demo page before and after (0.0.57 and this version; Qwen3 0.6B Q4_K_M,
+a 77-token prompt, the most likely token each time, Chrome 159, RTX 5090). All
+finished runs of a backend gave the same text:
+
+| Backend | Per generated token | The prompt |
+|---|---|---|
+| WebGPU | 16.0 → 5.6 ms (medians of 5 runs) | a token at a time → 175 ms, of which most is compiling shaders |
+| WebGL2 | 25 → 25 ms (2 runs) | a token at a time → 750 ms |
+| WASM | about 0.45 s now | 12 s now; before, the page's 15 s watchdog stopped the run |
+
+Once its shaders are compiled, WebGPU reads a prompt at about 0.5 ms a token
+(200 tokens in 85 to 111 ms). A smaller GPU will be slower than these figures.
 
 ## Two ways to define a model
 
