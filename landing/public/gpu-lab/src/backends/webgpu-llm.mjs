@@ -254,33 +254,33 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
  *
  * Params: d = (d0, d1, d2) the query rows' logical grid and w the rows a head
  * has; sa, sb, g = the grid's strides in Q (vec4s), Mask and the output
- * (vec4s); sa.w = the head width in vec4s, sb.w the open columns; n, mode the
+ * (vec4s); sa.w the pieces a row is in, sb.w the open columns; n, mode the
  * strides of a head and a column in K, op, len in V (vec4s); f.x the scale.
  */
-function attention(columns, masked, dim) {
+function attention(columns, masked, dim, piece = false) {
   // Neighbouring invocations read neighbouring values: `parts` of them share a
   // column of keys, each every parts-th vec4 of it, and their sums meet in U, a
   // batch of columns at a time. (A column each would be 14 us of 23 on an RTX
   // 5090 with 300 columns open, against 4 for the values, read this way.)
-  const parts = [8, 4, 2].find(n => dim % n === 0) ?? 1, batch = Math.min(256, 1024 / parts), each = range(dim / parts), ahead = range(8);
+  const parts = [8, 4, 2].find(n => dim % n === 0) ?? 1, batch = Math.min(256, 1024 / parts), each = range(dim / parts), mine = range(batch * parts / 256), ahead = range(8);
+  const weight = c => piece ? `S[${c}]` : `(S[${c}] / total)`;
   return [['Q:vec4<f32>', 'K:vec4<f32>', 'V:vec4<f32>', ...(masked ? ['Mask:f32'] : [])], `var<workgroup> S: array<f32, ${columns}>;
 var<workgroup> T: array<f32, 256>;
 var<workgroup> U: array<f32, 1024>;
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-  let row = wg.x + wg.y * nwg.x;
+  ${piece ? `let at = wg.x + wg.y * nwg.x; let row = at / P.sa.w; let first = (at % P.sa.w) * ${columns}u;` : 'let row = wg.x + wg.y * nwg.x;'}
   if (row >= P.d.x * P.d.y * P.d.z) { return; }
   let grid = vec3<u32>(row / (P.d.y * P.d.z), (row / P.d.z) % P.d.y, row % P.d.z);
-  let q = dot(grid, P.sa.xyz); let mask = dot(grid, P.sb.xyz); let out = dot(grid, P.g.xyz); let head = row / P.d.w;
-  let dim = ${dim}u; let open = P.sb.w; let k0 = head * P.n; let v0 = head * P.op;
+  let q = dot(grid, P.sa.xyz); let mask = dot(grid, P.sb.xyz)${piece ? ' + first' : ''}; let out = ${piece ? `at * ${dim + 1}u + 1u` : 'dot(grid, P.g.xyz)'}; let head = row / P.d.w;
+  let dim = ${dim}u; let open = ${piece ? `min(P.sb.w - first, ${columns}u)` : 'P.sb.w'}; let k0 = head * P.n${piece ? ' + first * P.mode' : ''}; let v0 = head * P.op${piece ? ' + first * P.len' : ''};
   var top = -3.4028234e38;
   let part = li % ${parts}u; ${each.map(n => `let q${n} = Q[q + part + ${n * parts}u];`).join(' ')}
   for (var b = 0u; b < open; b = b + ${batch}u) {
-    for (var c = li / ${parts}u; c < ${batch}u && b + c < open; c = c + ${256 / parts}u) {
-      let k = k0 + (b + c) * P.mode + part; ${each.map(n => `let y${n} = q${n} * K[k + ${n * parts}u];`).join(' ')}
-      var a = y0; ${each.slice(1).map(n => `a = a + y${n};`).join(' ')}
-      U[c * ${parts}u + part] = ${sum4('a')};
-    }
+    // Every column of its own at once; one past the last is read at its place and not used.
+    ${mine.map(m => `let c${m} = li / ${parts}u + ${m * 256 / parts}u; let at${m} = k0 + min(b + c${m}, open - 1u) * P.mode + part;`).join(' ')}
+    ${mine.map(m => each.map(n => `let y${m}_${n} = q${n} * K[at${m} + ${n * parts}u];`).join(' ')).join('\n    ')}
+    ${mine.map(m => `{ var a = y${m}_0; ${each.slice(1).map(n => `a = a + y${m}_${n};`).join(' ')} U[c${m} * ${parts}u + part] = ${sum4('a')}; }`).join('\n    ')}
     workgroupBarrier();
     if (li < ${batch}u && b + li < open) {
       var s = U[li * ${parts}u]; ${range(parts).slice(1).map(n => `s = s + U[li * ${parts}u + ${n}u];`).join(' ')}
@@ -299,10 +299,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
   if (way < ways) {
     var c = way;
     for (; c + 7u * ways < open; c = c + 8u * ways) {
-      ${ahead.map(n => `let c${n} = c${n ? ` + ${n}u * ways` : ''}; let y${n} = (S[c${n}] / total) * V[v0 + c${n} * P.len + j];`).join(' ')}
+      ${ahead.map(n => `let c${n} = c${n ? ` + ${n}u * ways` : ''}; let y${n} = ${weight(`c${n}`)} * V[v0 + c${n} * P.len + j];`).join(' ')}
       ${ahead.map(n => `a = a + y${n};`).join(' ')}
     }
-    for (; c < open; c = c + ways) { a = a + (S[c] / total) * V[v0 + c * P.len + j]; }
+    for (; c < open; c = c + ways) { a = a + ${weight('c')} * V[v0 + c * P.len + j]; }
   }
   U[li * 4u] = a.x; U[li * 4u + 1u] = a.y; U[li * 4u + 2u] = a.z; U[li * 4u + 3u] = a.w;
   workgroupBarrier();
@@ -310,8 +310,50 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
     var s = vec4<f32>(U[li * 4u], U[li * 4u + 1u], U[li * 4u + 2u], U[li * 4u + 3u]);
     for (var w = 1u; w < ways; w = w + 1u) { let u = (li + w * dim) * 4u; s = s + vec4<f32>(U[u], U[u + 1u], U[u + 2u], U[u + 3u]); }
     O[out + li] = s;
+  }${piece ? '\n  if (li == 0u) { O[out - 1u] = vec4<f32>(most, total, 0.0, 0.0); }' : ''}
+}`, ['O'], {vec4: true}];
+}
+/**
+ * A few rows over many columns keep only as many workgroups busy as there are
+ * rows. So past `WHOLE` open columns each row is done in pieces of `PIECE`,
+ * every one an attention of its own that leaves its highest score, the sum of
+ * its weights against that and the weighted sum; joining them scales each by
+ * what its highest score weighs against the row's. Sixteen rows over 230 columns
+ * take 12 us either way on an RTX 5090, over 1,800 columns 56 whole and 20 in
+ * pieces. More than `MOST_SPLIT` rows (a prompt's chunk) fill the device whole.
+ */
+const PIECE = 128, WHOLE = 256, MOST_SPLIT = 64;
+const attentionJoin = dim => [['A'], `@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let row = wg.x + wg.y * nwg.x; let pieces = P.sa.w; let base = row * pieces * ${dim + 1}u;
+  if (row >= P.d.x * P.d.y * P.d.z) { return; }
+  let out = dot(vec3<u32>(row / (P.d.y * P.d.z), (row / P.d.z) % P.d.y, row % P.d.z), P.g.xyz);
+  var top = A[base].x;
+  for (var p = 1u; p < pieces; p = p + 1u) { let y = A[base + p * ${dim + 1}u].x; top = ${larger('top', 'y')}; }
+  var total = 0.0;
+  for (var p = 0u; p < pieces; p = p + 1u) { let y = A[base + p * ${dim + 1}u]; total = total + exp(y.x - top) * y.y; }
+  for (var j = li; j < ${dim}u; j = j + 64u) {
+    var s = vec4<f32>(0.0);
+    for (var p = 0u; p < pieces; p = p + 1u) { let at = base + p * ${dim + 1}u; s = s + exp(A[at].x - top) * A[at + 1u + j]; }
+    O[out + j] = s / total;
   }
 }`, ['O'], {vec4: true}];
+/** An `attention` group: its query rows, over the columns this step's mask leaves open. */
+export async function runAttention(gpu, g, hs, out, fed) {
+  const quarter = v => v / 4, rows = g.grid[0] * g.grid[1] * g.grid[2], dim = g.dim / 4;
+  const open = g.mask === null ? g.columns : gpu.once(fed(g.mask), `open ${g.columns}`, data => openColumns(data, g.columns));
+  const pieces = g.pieces && open > WHOLE ? Math.ceil(open / PIECE) : 1;
+  const fill = (u, f) => {
+    u[0] = quarter(g.kStrides[0]); u[1] = quarter(g.kStrides[1]); u[2] = quarter(g.vStrides[0]); u[3] = quarter(g.vStrides[1]);
+    u.set([...g.grid, g.rowsPerHead], 4); u.set([...g.qStrides.map(quarter), pieces], 8);
+    u.set([...g.maskStrides, open], 12); u.set(g.oStrides.map(quarter), 16); f[20] = g.scale;
+  };
+  if (pieces === 1) { await gpu.dispatch(g.kernel, fill, hs, out, 0, gpu.spread(rows)); return; }
+  const made = gpu.alloc(rows * pieces * (dim + 1) * 4);
+  try {
+    await gpu.dispatch(g.pieces[0], fill, hs, made, 0, gpu.spread(rows * pieces));
+    await gpu.dispatch(g.pieces[1], fill, [made], out, 0, gpu.spread(rows));
+  } finally { gpu.free(made); }
 }
 
 /**
@@ -517,6 +559,9 @@ export const kernelsOf = (kind, item) => kind === 'rms' ? [rmsFor(item.width)] :
 export function llmKernel(name) {
   const row = /^row_(f32|plain|q4_k|q6_k)_(\d+)_(\d+)$/.exec(name);
   if (row) return rowKernel({formats: [row[1]], rows: Number(row[2]), share: Number(row[3])});
+  const piece = /^attention_piece_(\d+)(_open)?$/.exec(name), join = /^attention_join_(\d+)$/.exec(name);
+  if (piece) return attention(PIECE, !piece[2], Number(piece[1]), true);
+  if (join) return attentionJoin(Number(join[1]));
   const attend = /^attention_(\d+)_(\d+)(_open)?$/.exec(name);
   if (attend) return attention(Number(attend[1]), !attend[3], Number(attend[2]));
   if (name.startsWith('take_')) return take(name.slice(5));
@@ -755,7 +800,8 @@ export function llmGroups(plan, {live, session, consumers, outputs, groups, elid
     if (laid) inside.push(laid.id);
     if (put) inside.push(n.id);
     const id = put ? put.id : n.id;
-    push({kind: 'attention', id, kernel: `attention_${size}_${dim / 4}${mask ? '' : '_open'}`, grid, rowsPerHead: rows, dim, columns, scale,
+    const pieces = total <= MOST_SPLIT && columns > WHOLE ? [`attention_piece_${dim / 4}${mask ? '' : '_open'}`, `attention_join_${dim / 4}`] : null;
+    push({kind: 'attention', id, kernel: `attention_${size}_${dim / 4}${mask ? '' : '_open'}`, pieces, grid, rowsPerHead: rows, dim, columns, scale,
       size: n.size, kStrides, vStrides, qStrides, oStrides, maskStrides: mask ? mask.strides.slice(0, 3) : [0, 0, 0], mask: mask?.ref ?? null,
       refs: [laid ? laid.refs[0] : score.a, key.refs[0], value ? value.refs[0] : n.b, ...(mask ? [mask.ref] : [])], exposed: [id]}, inside);
     return true;

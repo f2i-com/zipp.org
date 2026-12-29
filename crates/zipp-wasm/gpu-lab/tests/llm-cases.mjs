@@ -64,12 +64,13 @@ export function llmCases() {
     const out = g.op('matmul', g.op('softmax', s, undefined, {axis: -1}), g.op('permute', v, undefined, {dims: [1, 0, 2]}));
     return wrap ? g.op('permute', out, undefined, {dims: [1, 0, 2]}) : out;
   };
-  for (const [rows, heads, dim, columns, first, window] of [[1, 16, 128, 256, 7], [1, 4, 8, 300, 300], [5, 3, 16, 64, 20], [1, 1, 4, 1, 1], [8, 2, 64, 600, 550], [1, 6, 12, 90, 80, 16]])
+  for (const [rows, heads, dim, columns, first, window] of [[1, 16, 128, 256, 7], [1, 4, 8, 300, 300], [5, 3, 16, 64, 20], [1, 1, 4, 1, 1], [8, 2, 64, 600, 550], [1, 6, 12, 90, 80, 16],
+    [2, 4, 32, 900, 899, 100], [1, 8, 20, 700, 513], [3, 2, 128, 385, 257], [20, 4, 32, 400, 300]])
     one(`attention: ${rows} rows of ${heads} heads x ${dim} over ${columns} columns${window ? `, the last ${window} of them open` : ''}`, g => ({
       result: attention(g, {rows, heads, dim, columns, scale: 1 / Math.sqrt(dim), mask: {shape: [rows, columns], data: causal(rows, columns, first, window)}})}));
   one('attention without a mask, a scale or a permute after it', g => ({result: attention(g, {rows: 3, heads: 2, dim: 16, columns: 40, wrap: false})}));
-  one('attention whose mask closes every column of one row', g => ({
-    result: attention(g, {rows: 2, heads: 2, dim: 8, columns: 32, mask: {shape: [2, 32], data: causal(2, 32, 0)}})}));
+  for (const columns of [32, 420]) one(`attention whose mask closes every one of ${columns} columns of one row`, g => ({
+    result: attention(g, {rows: 2, heads: 2, dim: 8, columns, mask: {shape: [2, columns], data: causal(2, columns, 0)}})}));
   one('attention whose scores are read elsewhere', g => {
     const q = g.random([2, 3, 8], rnd), k = g.random([2, 8, 20], rnd), v = g.random([2, 20, 8], rnd), scores = g.op('matmul', q, k);
     return {scores, result: g.op('matmul', g.op('softmax', scores, undefined, {axis: -1}), v)};

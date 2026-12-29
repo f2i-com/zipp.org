@@ -205,16 +205,16 @@ async function productsTogether(runtime,reference){
 /** A whole layer of a decode step, over steps that write one row, several, none and mixtures of them. */
 async function layer(runtime,reference){
   let worst=0;
-  for(const options of [{},{dtype:'q6_k',dim:128,heads:4,shared:4},{dtype:'f32',dim:16,shared:1},{expose:true},{tokens:3},{tokens:3,dim:64,expose:true},{dim:8,heads:32,context:300}]){
+  for(const options of [{},{dtype:'q6_k',dim:128,heads:4,shared:4},{dtype:'f32',dim:16,shared:1},{expose:true},{tokens:3},{tokens:3,dim:64,expose:true},{dim:8,heads:32,context:300},{context:700,at:600}]){
     const out=[];
     for(const rt of [runtime,reference]){
-      const spec=layerSession(options),session=await rt.prepare(spec.program),got=[],{tokens,context}=spec,size=tokens*context;
+      const spec=layerSession(options),session=await rt.prepare(spec.program),got=[],{tokens,context}=spec,size=tokens*context,at=options.at??0;
       const mixed=Float32Array.from({length:size},(_,i)=>i%7===3?0.5:i%11===2?1:0);
       // Rows in place, but beginning with the chunk's second token, or none past its first.
       const late=Float32Array.from({length:size},(_,i)=>+(i%tokens>0&&Math.floor(i/tokens)===20+i%tokens)),early=Float32Array.from({length:size},(_,i)=>+(i===20*tokens));
       try{
-        got.push((await session.run(spec.feeds(0))).outputs,...(await session.run([1,2,3].map(i=>spec.feeds(i*tokens)))).steps.map(s=>s.outputs));
-        for(const write of [new Float32Array(size),mixed,late,early,undefined])got.push((await session.run(spec.feeds(4*tokens,write))).outputs);
+        got.push((await session.run(spec.feeds(at))).outputs,...(await session.run([1,2,3].map(i=>spec.feeds(at+i*tokens)))).steps.map(s=>s.outputs));
+        for(const write of [new Float32Array(size),mixed,late,early,undefined])got.push((await session.run(spec.feeds(at+4*tokens,write))).outputs);
       }finally{session.dispose();}
       out.push(got);
     }

@@ -1,5 +1,5 @@
 import {check, ComputeError, DEFAULT_LIMITS} from '../graph.mjs';
-import {llmGroups, llmKernel, rowPlan, openColumns, writtenRows, decodeFour, chooseToken, rowsTogether, runRows, runHeads, runRms, rowChain, formatOf, kernelsOf} from './webgpu-llm.mjs';
+import {llmGroups, llmKernel, rowPlan, writtenRows, decodeFour, chooseToken, rowsTogether, runRows, runHeads, runRms, runAttention, rowChain, formatOf, kernelsOf} from './webgpu-llm.mjs';
 const UNSUPPORTED=new Set(['matmul_fixed']);
 
 // Every kernel reads its shape and scalars from this uniform block, so one
@@ -999,7 +999,7 @@ export class WebGPUBackend {
   warm(items) {
     for (const item of items) {
       const node = item.kind === 'node' ? item.node : null, row = node?.op === 'matmul' ? this.rowsFor(node, !!node.transposed) : null;
-      for (const name of item.kernel ? [item.kernel] : row ? [row.kernel] : kernelsOf(node?.op ?? item.kind, item)) this.compile(name);
+      for (const name of item.kernel ? [item.kernel, ...(item.pieces ?? [])] : row ? [row.kernel] : kernelsOf(node?.op ?? item.kind, item)) this.compile(name);
     }
   }
   async pipeline(name) { const entry = this.compile(name); await entry.ready; return entry; }
@@ -1396,7 +1396,7 @@ export class WebGPUBackend {
       const out = this.alloc(item.kind === 'rms' ? item.rows * item.width : item.size);
       try {
         if (item.kind === 'rms') await runRms(this, item, hs, out);
-        else await this.attention(item, hs, out, fed);
+        else await runAttention(this, item, hs, out, fed);
       } catch (error) { this.free(out); throw error; }
       return [out];
     }
@@ -1467,16 +1467,6 @@ export class WebGPUBackend {
     if (!seen) this.known.set(data, seen = new Map());
     if (!seen.has(key)) seen.set(key, read(data));
     return seen.get(key);
-  }
-  /** An `attention` group: its query rows, over the columns this step's mask leaves open. */
-  async attention(g, hs, out, fed) {
-    const quarter = v => v / 4, rows = g.grid[0] * g.grid[1] * g.grid[2];
-    const open = g.mask === null ? g.columns : this.once(fed(g.mask), `open ${g.columns}`, data => openColumns(data, g.columns));
-    await this.dispatch(g.kernel, (u, f) => {
-      u[0] = quarter(g.kStrides[0]); u[1] = quarter(g.kStrides[1]); u[2] = quarter(g.vStrides[0]); u[3] = quarter(g.vStrides[1]);
-      u.set([...g.grid, g.rowsPerHead], 4); u.set([...g.qStrides.map(quarter), g.dim / 4], 8);
-      u.set([...g.maskStrides, open], 12); u.set(g.oStrides.map(quarter), 16); f[20] = g.scale;
-    }, hs, out, 0, this.spread(rows));
   }
   /** The rows a step writes of a `cache` group (`writtenRows`); all of them where only the device knows. */
   written(g, fed) {
