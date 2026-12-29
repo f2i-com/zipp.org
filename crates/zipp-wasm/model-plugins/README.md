@@ -301,6 +301,12 @@ where the device cannot (WebGL2 and WASM, a `topK` of 0 or above 256, a vocabula
 no larger than `topK`), a token at a time as before. A stop token inside a run ends
 it there; what the device ran past it is dropped.
 
+A prompt's chunks run the same way there: as many in one submission as take about
+40 ms, up to eight, with the inputs of the next ones put together while the device
+works. `between` is called before each submission. Opening a decoder also starts
+compiling the kernels a prompt and self-feeding steps need, while the weights are
+still being uploaded (`AHEAD` in `src/decoder.mjs`, `runtime.warm`).
+
 It remembers which tokens the caches hold, so the next turn of a conversation is
 run only from where it differs. A chunk is 64 tokens on a GPU and 16 elsewhere;
 a prompt too short to be worth a padded chunk goes a token at a time.
@@ -328,17 +334,19 @@ finished runs of a backend gave the same text:
 
 | Backend | Per generated token | The prompt |
 |---|---|---|
-| WebGPU | 17.2 → 1.7 ms (medians of 5 runs of 100 tokens) | a token at a time → 155 ms, of which most is compiling shaders |
+| WebGPU | 17.2 → about 2 ms (medians of 5 runs of 100 tokens: 1.7 one day, 2.0 another) | a token at a time → 92 ms (median of 5 runs) |
 | WebGL2 | 25 → 25 ms (2 runs) | a token at a time → 750 ms |
 | WASM | about 0.45 s now | 12 s now; before, the page's 15 s watchdog stopped the run |
 
 The step from one token to the next on WebGPU: 5.2 ms with the host choosing each
 token, 2.9 ms with the device choosing them, 1.7 ms with a layer's 19 dispatches
 put together into 8 and their reads laid out side by side. It grows with the
-conversation, as attention reads every earlier token.
+conversation, as attention reads every earlier token: after a prompt of 861 tokens
+it is 2.2 ms.
 
-Once its shaders are compiled, WebGPU reads a prompt at about 0.5 ms a token
-(200 tokens in 85 to 111 ms). A smaller GPU will be slower than these figures.
+That prompt of 861 tokens is read in 188 ms on the page, where every run starts
+with a new worker. With a decoder that has run before, 200 tokens take about 45 ms
+and 1,800 about 270 ms. A smaller GPU will be slower than all of these figures.
 
 ## Two ways to define a model
 

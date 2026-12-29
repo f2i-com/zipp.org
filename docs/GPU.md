@@ -123,13 +123,14 @@ they are in the file. Start the lab below, open
 `/crates/zipp-wasm/model-plugins/demo/`, choose a Qwen3 GGUF file (Q4_K_M) and
 WebGPU. Nothing is uploaded; the file is read where it is.
 
-On an RTX 5090 in Chrome 159, Qwen3 0.6B generates a token in about 1.7 ms on WebGPU
-(0.0.57 took 17 ms) and 25 ms on WebGL2, and WebGPU reads a prompt at about 0.5 ms a
-token once its shaders are compiled. A smaller GPU will be slower.
+On an RTX 5090 in Chrome 159, Qwen3 0.6B generates a token in about 2 ms on WebGPU
+(0.0.57 took 17 ms) and 25 ms on WebGL2. WebGPU reads a prompt of 77 tokens in about
+90 ms and one of 861 in about 190 ms. A smaller GPU will be slower.
 
 Weights go to the device once and stay in their quantized blocks, the key and value
 caches never leave it, a prompt runs 64 tokens at a time, and on WebGPU the device
-chooses the tokens itself, so that one submission generates several. The
+chooses the tokens itself, so that one submission generates several, and reads several
+chunks of a prompt. The
 [model plugins' README](../crates/zipp-wasm/model-plugins/README.md) has the host API
 (`CachedDecoder`, `ModelSession`) and which models are supported.
 

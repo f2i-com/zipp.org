@@ -235,6 +235,12 @@ sessions that share its carried tensors unusable, and a tensor is freed when the
 last session holding it is disposed. `owned: true` hands the program's arrays
 over instead of having them copied; nothing may write to them afterwards.
 
+Two calls let a host use the time it would spend waiting. `session.run(steps,
+{meanwhile})` calls `meanwhile` once, when every step is submitted: the moment to
+put the next run's inputs together. `runtime.warm(program)` starts compiling the
+kernels a session of that program will run and returns at once, without uploading
+or running anything; `runtime.compiles` says whether the backend has any to compile.
+
 ## A step that feeds itself
 
 Version 5 has the two operations a language model needs to go from one token to
@@ -260,9 +266,19 @@ the elementwise chain that reads them, and the queries' and keys' norms, rotatio
 and cache write. A layer of Qwen3 is 8 dispatches instead of 19;
 `runtime.impl.beside = false` gives each its own again (a product has the same bits
 either way). A session starts compiling its kernels before it uploads its weights.
-Their sums are taken in another order than
+
+A prompt's chunk of 32 rows or more has kernels of its own. Its products over
+quantized weights go in tiles of 32 rows by 32 outputs, with K in parts of 128 that
+a second kernel adds up; its attention takes eight rows of a head at a time, which
+share their reads of the keys and values. Attention of a few rows over more than 256
+open columns is split into pieces of 128 columns. A fed input of 65,536 values or
+more that is nearly all zeros (a rotation matrix a token) is uploaded as its other
+values.
+
+The kernels' sums are taken in another order than
 the nodes they replace, so they agree with the other backends within this
-package's tolerance and not in bits; `runtime.impl.llm = false` turns them off.
+package's tolerance and not in bits. A quantized weight gives the same bits as its
+decoded values with up to 31 rows, and agrees within the tolerance from 32 on; `runtime.impl.llm = false` turns them off.
 
 This remains an experimental graph engine: no general kernel fusion, persistent
 cross-request tensors, float16, convolutions or general shader compiler. Apart
