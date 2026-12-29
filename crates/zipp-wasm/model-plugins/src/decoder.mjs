@@ -212,7 +212,7 @@ export class CachedDecoder {
         const {steps: most, ms, first} = this.#ahead, position = this.#tokens.length;
         const steps = Math.min(count, most, this.context - position, this.#stepMs ? Math.max(1, Math.round(ms / this.#stepMs)) : first), feeds = [];
         for (let i = 0; i < steps; i++) feeds.push(await selfFeedingInputs(device.plan, this.#weights, {position: position + i,
-          settings: [temperature, topK, topP, repetitionPenalty, temperature === 0 ? 0 : draw(random)], start: i === 0 ? {token, recent: recent()} : undefined}));
+          settings: [temperature, topK, topP, repetitionPenalty, temperature === 0 ? 0 : draw(random)], window: penaltyWindow, start: i === 0 ? {token, recent: recent()} : undefined}));
         const began = now(), result = await device.session.run(feeds, {readback: ['next_token'], owned: true});
         // The first run also compiles its kernels, which says nothing about the next.
         this.#stepMs = this.#stepMs === 0 ? ms / first : (now() - began) / steps;

@@ -417,15 +417,16 @@ export async function prepareSelfFeeding(plan, weights, limits, {recent = 64} = 
  * recent}` for the first step of a run, `recent` the last tokens up to and
  * including `token`.
  */
-export async function selfFeedingInputs(plan, weights, {position, settings, start}) {
+export async function selfFeedingInputs(plan, weights, {position, settings, window = plan.recent, start}) {
   const {inputs} = await stepInputs(plan, weights, {position}), {at, recent} = plan, mark = new Float32Array(recent);
+  check(window >= 1 && window <= recent, 'LIMIT', `This graph remembers ${recent} tokens, not ${window}`);
   inputs[at.settings] = Float32Array.from(settings);
   if (start) {
-    // A token stays where its position puts it, which is where a later one replaces it.
-    const last = start.recent.slice(-recent), list = new Float32Array(recent).fill(-1);
-    last.forEach((id, i) => { list[(position - (last.length - 1 - i) + recent) % recent] = id; });
+    // A token stays where its position puts it, which is where the one `window` later replaces it.
+    const last = start.recent.slice(-window), list = new Float32Array(recent).fill(-1);
+    last.forEach((id, i) => { list[(position - (last.length - 1 - i) + window) % window] = id; });
     inputs[at.token] = Float32Array.of(start.token); inputs[at.recent] = list;
-  } else mark[position % recent] = 1;
+  } else mark[position % window] = 1;
   inputs[at.mark] = mark;
   return {inputs};
 }

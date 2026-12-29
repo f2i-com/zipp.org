@@ -245,6 +245,14 @@ test('a cached decoder runs a prompt in chunks and carries on from it', {skip: !
     await assert.rejects(decoder.more(1, {topP: 0}), {code: 'SAMPLING'}); await assert.rejects(decoder.more(1, {count: 0}), {code: 'LIMIT'});
     decoder.dispose();
   });
+  await t.test('a repetition window forgets the token that leaves it, in the middle of a run too', async () => {
+    const ahead = await open_({ahead: {steps: 16, ms: 1e9, first: 16}}), host = await open_({ahead: null});
+    for (const penaltyWindow of [1, 2, 3, 5]) for (const seed of [1, 2, 3]) {
+      const run = decoder => all(decoder, words.slice(0, 6), {maxNewTokens: 24, ...lively, repetitionPenalty: 4, penaltyWindow, random: seededRandom(seed)}), a = await run(ahead), h = await run(host);
+      assert.deepEqual(a.tokens, h.tokens, `window ${penaltyWindow}, seed ${seed}`); assert.ok(Math.max(...a.sizes) >= 8, `${a.sizes}`);
+    }
+    ahead.dispose(); host.dispose();
+  });
   await t.test('a token the device cannot choose is the host\'s, and so is every one where it refuses the graph', async () => {
     // A runtime whose self-feeding sessions give `code` for their `nth` token, or refuse to be prepared.
     const spoilt = (nth, code) => new Proxy(runtime, {get(target, name) {
