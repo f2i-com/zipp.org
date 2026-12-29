@@ -1,5 +1,5 @@
 import {check, ComputeError, DEFAULT_LIMITS} from '../graph.mjs';
-import {llmGroups, llmKernel, rowPlan, writtenRows, decodeFour, chooseToken, rowsTogether, runRows, runHeads, runRms, runAttention, rowChain, formatOf, kernelsOf} from './webgpu-llm.mjs';
+import {llmGroups, llmKernel, rowPlan, tilePlan, runTiles, writtenRows, decodeFour, chooseToken, rowsTogether, runRows, runHeads, runRms, runAttention, rowChain, formatOf, kernelsOf} from './webgpu-llm.mjs';
 const UNSUPPORTED=new Set(['matmul_fixed']);
 
 // Every kernel reads its shape and scalars from this uniform block, so one
@@ -999,7 +999,8 @@ export class WebGPUBackend {
   warm(items) {
     for (const item of items) {
       const node = item.kind === 'node' ? item.node : null, row = node?.op === 'matmul' ? this.rowsFor(node, !!node.transposed) : null;
-      for (const name of item.kernel ? [item.kernel, ...(item.pieces ?? [])] : row ? [row.kernel] : kernelsOf(node?.op ?? item.kind, item)) this.compile(name);
+      const tiles = node?.op === 'matmul' && !row ? this.tilesFor(node) : null;
+      for (const name of item.kernel ? [item.kernel, ...(item.pieces ?? [])] : row ? [row.kernel] : tiles ? tiles.kernels : kernelsOf(node?.op ?? item.kind, item)) this.compile(name);
     }
   }
   async pipeline(name) { const entry = this.compile(name); await entry.ready; return entry; }
@@ -1160,6 +1161,8 @@ export class WebGPUBackend {
       await this.dispatch(row.kernel, u => {u[16] = n.m; u[17] = n.k; u[18] = n.n;}, refs, out, n.size, row.groups);
       return;
     }
+    const tiles = this.tilesFor(n);
+    if (tiles) { await runTiles(this, n, tiles, refs, out); return; }
     const kernel = n.bQuant ? `matmul_${n.bQuant.dtype}` : matmulName(transB, transA, transOut, false);
     const split = transOut ? null : this.splitParts(n);
     const tile = n.bQuant ? 1 : this.tileFor(n.m, n.n, n.batch * (split ? split.parts : 1)), side = 16 * tile;
@@ -1191,6 +1194,8 @@ export class WebGPUBackend {
   rowsFor(n, transB = true) {
     return this.llm === false || this.matmulTile ? null : rowPlan(n, transB, this.device.limits.maxComputeWorkgroupsPerDimension);
   }
+  /** The tiles a matmul over a weight in its blocks is dealt out in (webgpu-llm.mjs), or null. */
+  tilesFor(n) { return this.llm === false || this.matmulTile ? null : tilePlan(n, this.device.limits.maxComputeWorkgroupsPerDimension); }
   /** What the fusion plan depends on besides the plan (fusion.mjs caches by it). */
   fusionKey() { return `${this.fuse !== false}|${this.fuseAdam !== false}|${this.matmulTile}|${this.deep !== false}|${this.bigTiles}|${this.llm !== false}|${this.beside !== false}`; }
   /**

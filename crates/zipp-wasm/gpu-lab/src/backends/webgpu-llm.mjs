@@ -18,6 +18,7 @@
  *   attention in one dispatch, over only the columns the mask leaves open;
  * - `cache`: a carried cache's written rows, in place;
  * - `softmaxWide`: a long row's softmax spread over a workgroup;
+ * - `tile`: a prompt's chunk of rows times a weight in its blocks;
  * - `take`: rows of a table still in its blocks (`take_rows`);
  * - `chooseToken`: the next token, chosen where the logits are (`next_token`).
  *
@@ -29,9 +30,11 @@
  * summed in a fixed partition (which invocation adds which values never
  * depends on the device or on how many rows are computed together), so
  * results agree with the other backends within float32 tolerance rather than
- * bit for bit. A quantized weight still gives exactly what the same product
- * over its decoded values gives here: both run `rowKernel`, and only the
- * loading of a value differs.
+ * bit for bit. Up to 31 rows, a quantized weight still gives exactly what the
+ * same product over its decoded values gives here (one or two rows both run
+ * `rowKernel`, more the general kernels, and only the loading of a value
+ * differs). From 32 rows on only the quantized one runs in `tile`s, whose sums
+ * are taken in parts, and the two agree within the same tolerance.
  */
 
 /** Outputs an invocation works on side by side, and teams of invocations in a workgroup, each with outputs of its own. */
@@ -564,12 +567,13 @@ export function llmKernel(name) {
   if (join) return attentionJoin(Number(join[1]));
   const attend = /^attention_(\d+)_(\d+)(_open)?$/.exec(name);
   if (attend) return attention(Number(attend[1]), !attend[3], Number(attend[2]));
+  if (name.startsWith('tile_q')) return tile(name.slice(5));
   if (name.startsWith('take_')) return take(name.slice(5));
   const beside = /^rows_(\d+):(.+)$/.exec(name);
   if (beside) { const parts = beside[2].split(' '); return rowKernel({formats: parts.map(f => f.replace('>', '')), stored: parts.map(f => f.endsWith('>')), beside: true, share: Number(beside[1])}); }
   if (Object.hasOwn(CHOOSE, name)) return CHOOSE[name];
   if (name === 'rms_64' || name === 'rms_256') return rmsNorm(Number(name.slice(4)));
-  return {softmax_wide: SOFTMAX_WIDE, cache_rows: CACHE_ROWS, cache_mix: CACHE_MIX, heads: HEADS}[name];
+  return {tile_join: TILE_JOIN, softmax_wide: SOFTMAX_WIDE, cache_rows: CACHE_ROWS, cache_mix: CACHE_MIX, heads: HEADS}[name];
 }
 
 /**
@@ -577,6 +581,63 @@ export function llmKernel(name) {
  * matmul: one row 5 us (the 16x16 tile 28), two 9, eight 31 -- where the
  * tile, staging each value once for sixteen rows, is ahead from four on.
  */
+/**
+ * [M, K] times a weight still in its blocks, for the many rows of a prompt's
+ * chunk: 32 rows by 32 outputs a workgroup, two of each an invocation. Slabs of
+ * 32 values of K are staged in workgroup memory, a vec4 of them at a time, so
+ * a weight is decoded once for 32 rows and one read feeds eight products.
+ *
+ * What limits this is waiting, not arithmetic: a workgroup goes through its
+ * slabs one after the other, and a chunk of 64 rows has too few tiles to keep a
+ * large device busy. So K is dealt out in parts of `PART` too, whatever its
+ * length, and `tile_join` adds the parts up in order. The products of a chunk
+ * of 64 tokens of Qwen3 0.6B on an RTX 5090: 11.0 ms on `deepMatmul`, 6.2 ms
+ * on tiles alone, 4.0 ms like this.
+ */
+const TILE = 32, PART = 128;
+const tile = format => [['A:vec4<f32>', 'B:u32'], `${decodeFour(format)}
+var<workgroup> As: array<vec4<f32>, ${TILE * 8}>;
+var<workgroup> Bs: array<vec4<f32>, ${TILE * 8}>;
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let M = P.g.x; let K = P.g.y; let N = P.g.z; let start = wg.z * ${PART}u;
+  let row = wg.y * ${TILE}u; let col = wg.x * ${TILE}u;
+  // This invocation's outputs, and the row, column and vec4 of a slab it stages.
+  let i = lid.y; let j = lid.x; let line = li / 8u; let k = li % 8u;
+  var s0_0 = 0.0; var s0_1 = 0.0; var s1_0 = 0.0; var s1_1 = 0.0;
+  for (var t = start; t < min(K, start + ${PART}u); t = t + 32u) {
+    var a = vec4<f32>(0.0); if (row + line < M) { a = A[((row + line) * K + t) / 4u + k]; }
+    var b = vec4<f32>(0.0); if (col + line < N) { b = four(col + line, K, t + k * 4u); }
+    As[k * ${TILE}u + line] = a; Bs[k * ${TILE}u + line] = b;
+    workgroupBarrier();
+    ${range(8).map(k => `{ let a0 = As[${k * TILE}u + i]; let a1 = As[${k * TILE + 16}u + i]; let b0 = Bs[${k * TILE}u + j]; let b1 = Bs[${k * TILE + 16}u + j];
+      ${[0, 1].flatMap(m => [0, 1].flatMap(n => [...'xyzw'].map(x => `s${m}_${n} = s${m}_${n} + a${m}.${x} * b${n}.${x};`))).join(' ')} }`).join('\n    ')}
+    workgroupBarrier();
+  }
+  ${[0, 1].flatMap(m => [0, 1].map(n => `if (row + ${m * 16}u + i < M && col + ${n * 16}u + j < N) { O[wg.z * P.sa.x + (row + ${m * 16}u + i) * N + col + ${n * 16}u + j] = s${m}_${n}; }`)).join('\n  ')}
+}`];
+/** The parts of a `tile` product (P.len of them, P.n outputs each, whole vec4s), added in order. */
+const TILE_JOIN = [['A'], `@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let i = (wg.x + wg.y * nwg.x) * 64u + li; let each = P.n / 4u;
+  if (i >= each) { return; }
+  var s = A[i];
+  for (var p = 1u; p < P.len; p = p + 1u) { s = s + A[p * each + i]; }
+  O[i] = s;
+}`, ['O'], {vec4: true}];
+/** How a product over blocks is dealt out in tiles, or null where its rows do not fill one. */
+export function tilePlan(n, limit) {
+  if (!n.bQuant || n.batch !== 1 || n.m < TILE) return null;
+  const groups = [Math.ceil(n.n / TILE), Math.ceil(n.m / TILE), Math.ceil(n.k / PART)];
+  return groups.some(g => g > limit) ? null : {kernels: [`tile_${n.bQuant.dtype}`, 'tile_join'], parts: groups[2], groups};
+}
+export async function runTiles(gpu, n, {kernels, parts, groups}, refs, out) {
+  const each = Math.ceil(n.size / 4) * 4, made = gpu.alloc(each * parts);
+  try {
+    await gpu.dispatch(kernels[0], u => {u[16] = n.m; u[17] = n.k; u[18] = n.n; u[8] = each;}, refs, made, 0, groups);
+    await gpu.dispatch(kernels[1], u => {u[0] = each; u[3] = parts;}, [made], out, 0, gpu.spread(Math.ceil(each / 256)));
+  } finally { gpu.free(made); }
+}
 const MOST_ROWS = 2;
 /**
  * How `rowKernel` runs a matmul whose weight is stored [N, K] (`transB`) or

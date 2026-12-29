@@ -186,6 +186,8 @@ test('WebGPU language-model mock: norms, attention and long softmaxes each run a
     used.length=0;await rt.execute(program);
     const own=used.filter(k=>k!=='fill4'),want=expected(name);
     // A few rows over more than 256 open columns: in pieces, and those joined.
+    const many=/^(q\d_k) matmul of many rows/.exec(name);
+    if(many){assert.deepEqual(own,[`tile_${many[1]}`,'tile_join'],`${name}: ${own}`);continue;}
     const long=/over (300|385|600|700|900) columns|of 420 columns/.test(name);
     if(long){assert.deepEqual(own.map(k=>k.replace(/_\d+$/,'')),['attention_piece','attention_join'],`${name}: ${own}`);continue;}
     if(want)assert.ok(own.length===1&&own[0].startsWith(want),`${name}: ${own}`);else assert.ok(own.length>1,`${name}: ${own}`);

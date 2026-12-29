@@ -83,6 +83,13 @@ export function llmCases() {
     const s = g.op('add', g.op('matmul', q, g.op('permute', k, undefined, {dims: [0, 2, 1]})), g.input(causal(1, columns, 33), [1, columns]));
     return {result: g.op('permute', g.op('matmul', g.op('softmax', s, undefined, {axis: -1}), v), undefined, {dims: [1, 0, 2]})};
   });
+  // A prompt's chunk of rows times a weight in its blocks: tiles filled and
+  // partly filled, K in few parts and in many.
+  for (const dtype of ['q4_k', 'q6_k']) for (const [m, k, n] of [[64, 256, 64], [33, 512, 37], [70, 1280, 129], [32, 3072, 5]])
+    cases.push([`${dtype} matmul of many rows ${m}x${k}x${n}`, {version: 2, outputs: [{name: 'result', id: 2}], nodes: [
+      {id: 0, op: 'input', shape: [m, k], data: Float32Array.from({length: m * k}, () => rnd(-0.1, 0.1))},
+      {id: 1, op: 'input', shape: [n, k], dtype, data: quantized(dtype, n * k, m + k + n).blocks},
+      {id: 2, op: 'matmul', a: 0, b: 1, transposed: true}]}]);
   return cases;
 }
 
@@ -143,9 +150,11 @@ export function selfFedSession({vocab = 300, width = 256, dtype = 'q4_k', recent
 }
 
 /**
- * Matmuls that must agree in every bit on one backend: a weight as blocks, as
- * the float32 values they hold, stored the other way round, and read through a
- * transpose. `[name, {output: program}]`.
+ * Matmuls that must agree in every bit on one backend: a weight as the float32
+ * values its blocks hold, stored the other way round, and read through a
+ * transpose; and, up to 31 rows, as those blocks. (With more WebGPU sums a
+ * product over blocks in parts: `llmCases` compares those with the reference.)
+ * `[name, {output: program}]`.
  */
 export function exactMatmuls() {
   const out = [], rnd = seeded(77);
@@ -156,7 +165,7 @@ export function exactMatmuls() {
       const turned = transposed(floats, n, k);
       const program = (...rest) => ({version: 2, nodes: [x, ...rest], outputs: [{name: 'result', id: rest.length}]});
       out.push([`${dtype} ${m}x${k}x${n}`, {
-        blocks: program({id: 1, op: 'input', shape: [n, k], dtype, data: blocks}, {id: 2, op: 'matmul', a: 0, b: 1, transposed: true}),
+        ...(m < 32 ? {blocks: program({id: 1, op: 'input', shape: [n, k], dtype, data: blocks}, {id: 2, op: 'matmul', a: 0, b: 1, transposed: true})} : {}),
         decoded: program({id: 1, op: 'input', shape: [n, k], data: floats}, {id: 2, op: 'matmul', a: 0, b: 1, transposed: true}),
         plain: program({id: 1, op: 'input', shape: [k, n], data: turned}, {id: 2, op: 'matmul', a: 0, b: 1}),
         through: program({id: 1, op: 'input', shape: [n, k], data: floats}, {id: 2, op: 'transpose', a: 1}, {id: 3, op: 'matmul', a: 0, b: 2}),
