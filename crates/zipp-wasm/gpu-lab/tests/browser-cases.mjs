@@ -1,6 +1,6 @@
 import {createRuntime} from '../src/runtime.mjs';
 import {opCases, mlpTrainingStep, mlpSessionProgram, dropoutSessionProgram, embeddingSessionProgram, seeded} from './ml-cases.mjs';
-import {llmCases, exactMatmuls, decodeSession, generationCases, selfFedSession} from './llm-cases.mjs';
+import {llmCases, exactMatmuls, rowProducts, layerSession, decodeSession, generationCases, selfFedSession} from './llm-cases.mjs';
 import {decodeQ4K, Q4_K_BLOCK, Q4_K_BYTES} from '../src/quant.mjs';
 const input=(id,data,shape=[data.length])=>({id,op:'input',shape,data});
 const program=nodes=>({version:1,nodes,outputs:[{name:'result',id:nodes.length-1}]});
@@ -179,6 +179,54 @@ async function steady(runtime){
   }
   return 0;
 }
+/** The largest error in any output, against that output's largest value: random blocks give sums in the thousands. */
+function relative(actual,expected,limit){
+  let worst=0;
+  for(const [name,{data}] of Object.entries(expected)){
+    const a=actual[name]?.data;if(a?.length!==data.length)throw Error(`Wrong result length for ${name}`);
+    let most=1e-6,off=0,at=0;data.forEach((v,i)=>{most=Math.max(most,Math.abs(v));const d=Math.abs(a[i]-v);if(!(d<=off)){off=d;at=i;}});
+    if(!(off/most<=limit))throw Error(`Mismatch in ${name} at ${at}: ${a[at]} versus ${data[at]} (the largest is ${most})`);
+    worst=Math.max(worst,off/most);
+  }
+  return worst;
+}
+/** Products of one row, computed together where the backend does that and each on its own: the same bits, and the reference's values. */
+async function productsTogether(runtime,reference){
+  let worst=0;const impl=runtime.impl,settable='beside' in impl;
+  try{for(const [name,p] of rowProducts())try{
+    if(settable)impl.beside=true;
+    const got=await runtime.execute(p,{typedOutputs:true});
+    if(settable){impl.beside=false;compare(await runtime.execute(p,{typedOutputs:true}),got,0,true);}
+    worst=Math.max(worst,relative(got.outputs,(await reference.execute(p,{typedOutputs:true})).outputs,1e-5));
+  }catch(error){throw Error(`${name}: ${error.message}`);}}finally{if(settable)impl.beside=true;}
+  if(settable&&impl.llm!==false)for(const kind of ['rows_','rowchain_'])if(![...impl.pipelines.keys()].some(k=>k.startsWith(kind)))throw Error(`no ${kind} kernel ran`);
+  return worst;
+}
+/** A whole layer of a decode step, over steps that write one row, several, none and mixtures of them. */
+async function layer(runtime,reference){
+  let worst=0;
+  for(const options of [{},{dtype:'q6_k',dim:128,heads:4,shared:4},{dtype:'f32',dim:16,shared:1},{expose:true},{tokens:3},{tokens:3,dim:64,expose:true},{dim:8,heads:32,context:300}]){
+    const out=[];
+    for(const rt of [runtime,reference]){
+      const spec=layerSession(options),session=await rt.prepare(spec.program),got=[],{tokens,context}=spec,size=tokens*context;
+      const mixed=Float32Array.from({length:size},(_,i)=>i%7===3?0.5:i%11===2?1:0);
+      // Rows in place, but beginning with the chunk's second token, or none past its first.
+      const late=Float32Array.from({length:size},(_,i)=>+(i%tokens>0&&Math.floor(i/tokens)===20+i%tokens)),early=Float32Array.from({length:size},(_,i)=>+(i===20*tokens));
+      try{
+        got.push((await session.run(spec.feeds(0))).outputs,...(await session.run([1,2,3].map(i=>spec.feeds(i*tokens)))).steps.map(s=>s.outputs));
+        for(const write of [new Float32Array(size),mixed,late,early,undefined])got.push((await session.run(spec.feeds(4*tokens,write))).outputs);
+      }finally{session.dispose();}
+      out.push(got);
+    }
+    out[0].forEach((outputs,i)=>{
+      try{worst=Math.max(worst,relative(outputs,out[1][i],1e-4));}
+      catch(error){throw Error(`${JSON.stringify(options)} step ${i}: ${error.message}`);}
+    });
+  }
+  const impl=runtime.impl;
+  if('beside' in impl&&impl.llm!==false)for(const kind of [/^heads$/,/^rows_.*>/])if(![...impl.pipelines.keys()].some(k=>kind.test(k)))throw Error(`no ${kind} kernel ran`);
+  return worst;
+}
 /** Eight steps in one run choose what eight runs of one step do, and what the reference does. */
 async function selfFed(runtime,reference){
   for(const dtype of ['q4_k','q6_k','f32'])for(const settings of [[0,0,1,1,0],[0,0,1,1.5,0],[0.9,20,0.9,1.2,0.4]]){
@@ -212,6 +260,8 @@ export async function checkBackend(backend,options={}){
       ['prepared cached decode: caches written a step at a time, in chunks and fed again',decode],
       ['prepared prompt chunks and decode steps sharing weights and caches',sharedDecode],
       ['matmuls agree in every bit whatever form their weight has',matmulForms],
+      ['products of one row agree in every bit together and apart',productsTogether],
+      ['a whole layer of a decode step, whatever rows its caches are written at',layer],
       // Only where invocations run side by side: a single thread has nothing to race.
       ...(generates?[['a session that feeds itself its own tokens, in one run and in many',selfFed]]:[]),
       ...(['webgpu','webgl2'].includes(backend)?[['a prompt chunk and long softmaxes give the same bits every time',steady]]:[])]){

@@ -19,7 +19,7 @@ export const PROMPT_CHUNK = Object.freeze({
  * long a caller waits to see tokens or to stop. On a backend that is not here
  * every token is chosen from logits read back.
  */
-export const AHEAD = Object.freeze({webgpu: Object.freeze({steps: 16, ms: 40, first: 4})});
+export const AHEAD = Object.freeze({webgpu: Object.freeze({steps: 32, ms: 40, first: 4})});
 /** The most top-k a device chooses among (gpu-lab's MOST_CANDIDATES). */
 const DEVICE_TOP_K = 256;
 /** A chunk graph is prepared for a prompt this many times what is worth a chunk. */

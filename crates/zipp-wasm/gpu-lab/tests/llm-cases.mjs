@@ -166,6 +166,91 @@ export function exactMatmuls() {
 }
 
 /**
+ * Products of one row that a backend may compute together: side by side, or
+ * with the elementwise chain that reads them. `[name, program]`; together or
+ * apart, each has the same bits.
+ */
+export function rowProducts() {
+  const out = [], rnd = seeded(4711);
+  const weight = (nodes, dtype, n, k) => {
+    const id = nodes.length, turned = dtype === 'plain';
+    if (dtype === 'f32' || turned) nodes.push({id, op: 'input', shape: turned ? [k, n] : [n, k], data: Float32Array.from({length: n * k}, () => rnd(-0.5, 0.5))});
+    else nodes.push({id, op: 'input', shape: [n, k], dtype, data: quantized(dtype, n * k, id * 7 + k + n).blocks});
+    return {b: id, ...(turned ? {} : {transposed: true})};
+  };
+  const row = (nodes, k) => nodes.push({id: nodes.length, op: 'input', shape: [1, k], data: Float32Array.from({length: k}, () => rnd(-1, 1))}) - 1;
+  const add = (nodes, op, attrs) => nodes.push({id: nodes.length, op, ...attrs}) - 1;
+  for (const k of [256, 1280, 3072, 4352]) for (const pair of [['q4_k', 'q4_k'], ['q6_k', 'q4_k'], ['f32', 'q6_k'], ['plain', 'f32']]) {
+    const nodes = [], x = row(nodes, k), sizes = [37, 8, 64, 5];
+    const ids = sizes.map((n, i) => add(nodes, 'matmul', {a: x, ...weight(nodes, pair[i % 2], n, k)}));
+    out.push([`four products beside each other, ${pair} of ${k}`, {version: 2, nodes, outputs: ids.map((id, i) => ({name: `r${i}`, id}))}]);
+  }
+  for (const k of [256, 3072]) for (const pair of [['q4_k', 'q4_k'], ['q6_k', 'f32'], ['plain', 'q6_k']]) for (const read of [false, true]) {
+    const nodes = [], x = row(nodes, k), rest = row(nodes, 39), half = add(nodes, 'full', {shape: [], value: 0.5});
+    const [gate, up, down] = [0, 1, 0].map(i => add(nodes, 'matmul', {a: x, ...weight(nodes, pair[i], 39, k)}));
+    const gated = add(nodes, 'mul', {a: add(nodes, 'mul', {a: gate, b: add(nodes, 'sigmoid', {a: gate})}), b: up});
+    const plus = add(nodes, 'add', {a: rest, b: add(nodes, 'mul', {a: down, b: half})});
+    out.push([`products in a chain, ${pair} of ${k}${read ? ', one read elsewhere' : ''}`, {version: 2, nodes,
+      outputs: [{name: 'gated', id: gated}, {name: 'plus', id: plus}, ...(read ? [{name: 'gate', id: gate}, {name: 'down', id: down}] : [])]}]);
+  }
+  return out;
+}
+
+/**
+ * One layer of a decode step as the Qwen3 plugin writes it: a norm on each
+ * head's queries and keys, a rotation matrix a token, caches, queries that
+ * share key heads, and a gated MLP, all over `dtype` weights. `expose` has
+ * the values in between read as outputs too. `feeds(position, write)` are a
+ * step's inputs, `write` other than one-hot rows if given.
+ */
+export function layerSession({tokens = 1, heads = 8, shared = 2, dim = 32, dtype = 'q4_k', context = 40, hidden = 256, inner = 512, expose = false, seed = 9} = {}) {
+  const rnd = seeded(seed), nodes = [], outputs = [], wide = heads * dim, narrow = wide / shared, groups = heads / shared;
+  const op = (name, attrs) => nodes.push({id: nodes.length, op: name, ...attrs}) - 1, values = (n, lo, hi) => Float32Array.from({length: n}, () => rnd(lo, hi));
+  const x = op('input', {shape: [tokens, hidden]}), mask = op('input', {shape: tokens === 1 ? [1, context] : [tokens, 1, context]}), write = op('input', {shape: [context, tokens]});
+  const turn = op('input', {shape: tokens === 1 ? [dim, dim] : [tokens, dim, dim]}), one = op('full', {shape: [], value: 1}), eps = op('full', {shape: [], value: 1e-6});
+  const keep = op('sub', {a: one, b: tokens === 1 ? write : op('matmul', {a: write, b: op('full', {shape: [tokens, 1], value: 1})})});
+  const linear = (a, ins, outs) => op('matmul', {a, b: op('input', dtype === 'f32' ? {shape: [outs, ins], data: values(outs * ins, -0.3, 0.3)}
+    : {shape: [outs, ins], dtype, data: quantized(dtype, outs * ins, seed + nodes.length).blocks}), transposed: true});
+  const norm = (a, width) => { const w = op('input', {shape: [width], data: values(width, 0.5, 1.5)}), mean = op('mean', {a: op('mul', {a, b: a}), axis: -1, keepdim: true});
+    return op('mul', {a: op('div', {a, b: op('sqrt', {a: op('add', {a: mean, b: eps})})}), b: w}); };
+  const view = (a, shape) => op('reshape', {a, shape}), order = (a, dims) => op('permute', {a, dims});
+  const n = norm(x, hidden), products = [wide, narrow, narrow].map(w => linear(n, hidden, w));
+  const turned = [[products[0], heads], [products[1], groups]].map(([a, h]) => {
+    const normed = norm(view(a, [tokens, h, dim]), dim);
+    return tokens === 1 ? view(op('matmul', {a: view(normed, [h, dim]), b: turn}), [1, h, dim]) : op('matmul', {a: normed, b: turn});
+  });
+  const [keys, vals] = [['k', turned[1]], ['v', products[2]]].map(([name, value]) => {
+    const cache = op('input', {shape: [context, narrow], carry: name, data: new Float32Array(context * narrow)});
+    const id = op('add', {a: op('mul', {a: cache, b: keep}), b: op('matmul', {a: write, b: view(value, [tokens, narrow])})});
+    outputs.push({name, id});
+    return view(id, [context, groups, dim]);
+  });
+  const kh = order(keys, [1, 2, 0]), vh = order(vals, [1, 0, 2]), scale = op('full', {shape: [], value: 1 / Math.sqrt(dim)});
+  const q = tokens === 1 ? view(turned[0], [groups, shared, dim]) : view(order(view(turned[0], [tokens, groups, shared, dim]), [1, 0, 2, 3]), [groups, tokens * shared, dim]);
+  let scores = op('mul', {a: op('matmul', {a: q, b: kh}), b: scale});
+  if (tokens > 1) scores = view(scores, [groups, tokens, shared, context]);
+  scores = op('softmax', {a: op('add', {a: scores, b: mask}), axis: -1});
+  let mixed = op('matmul', {a: tokens > 1 ? view(scores, [groups, tokens * shared, context]) : scores, b: vh});
+  if (tokens > 1) mixed = order(view(mixed, [groups, tokens, shared, dim]), [1, 0, 2, 3]);
+  const after = op('add', {a: x, b: linear(view(mixed, [tokens, wide]), wide, hidden)}), m = norm(after, hidden);
+  const gate = linear(m, hidden, inner), up = linear(m, hidden, inner);
+  outputs.unshift({name: 'out', id: op('add', {a: after, b: linear(op('mul', {a: op('mul', {a: gate, b: op('sigmoid', {a: gate})}), b: up}), inner, hidden)})});
+  if (expose) outputs.push({name: 'q', id: products[0]}, {name: 'turned', id: turned[1]}, {name: 'value', id: products[2]}, {name: 'gate', id: gate});
+  const rotation = position => { // Pairs i and i + dim / 2, as the plugin's host builds it.
+    const r = new Float32Array(dim * dim), half = dim / 2;
+    for (let i = 0; i < half; i++) { const at = position / 1e4 ** (i / half), c = Math.cos(at), s = Math.sin(at); r[i * dim + i] = r[(i + half) * dim + i + half] = c; r[(i + half) * dim + i] = -s; r[i * dim + i + half] = s; }
+    return r;
+  };
+  const feeds = (position, chosen) => {
+    const turns = new Float32Array(tokens * dim * dim);
+    for (let t = 0; t < tokens; t++) turns.set(rotation(position + t), t * dim * dim);
+    return {inputs: {[x]: values(tokens * hidden, -1, 1), [mask]: causal(tokens, context, position + 1), [turn]: turns,
+      [write]: chosen ?? Float32Array.from({length: context * tokens}, (_, i) => +(Math.floor(i / tokens) === position + i % tokens))}};
+  };
+  return {program: {version: 2, nodes, outputs}, feeds, context, tokens};
+}
+
+/**
  * A two-layer decode step over carried caches, as a prepared session: `tokens`
  * rows a step, attention over what the caches hold, and a projection through
  * a Q4_K weight. `feeds(step)` are a step's inputs (`write` overrides its

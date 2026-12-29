@@ -1,5 +1,5 @@
 import {check, ComputeError, DEFAULT_LIMITS} from '../graph.mjs';
-import {llmGroups, llmKernel, rowPlan, openColumns, writtenRows, decodeFour, chooseToken} from './webgpu-llm.mjs';
+import {llmGroups, llmKernel, rowPlan, openColumns, writtenRows, decodeFour, chooseToken, rowsTogether, runRows, runHeads, runRms, rowChain, formatOf, kernelsOf} from './webgpu-llm.mjs';
 const UNSUPPORTED=new Set(['matmul_fixed']);
 
 // Every kernel reads its shape and scalars from this uniform block, so one
@@ -890,6 +890,9 @@ export class WebGPUBackend {
     // The language-model kernels and groups (webgpu-llm.mjs), whose sums are
     // partitioned: false keeps the general kernels for everything.
     this.llm = true;
+    // Products of a single row computed side by side, and with the chain that
+    // reads them; false gives each its own dispatch (tests compare the bits).
+    this.beside = true;
     // Dispatches of one step recorded before they are submitted, so that the device works
     // while a long step is still being recorded: a 535-dispatch decode step on
     // an RTX 5090 takes 5.0 ms so, 6.3 ms submitted whole. A run of shorter
@@ -972,15 +975,32 @@ export class WebGPUBackend {
         {binding: 0, visibility: COMPUTE(), buffer: {type: 'uniform', hasDynamicOffset: true}},
         ...inputs.map((_, i) => ({binding: i + 1, visibility: COMPUTE(), buffer: {type: 'read-only-storage'}})),
         ...outputs.map((_, i) => ({binding: inputs.length + 1 + i, visibility: COMPUTE(), buffer: {type: 'storage'}}))]});
-      const module = this.device.createShaderModule({code: `${PRELUDE}\n${io(inputs, outputs, options.vec4)}\n${body}`});
+      const code = `${PRELUDE}\n${io(inputs, outputs, options.vec4)}\n${body}`, module = this.device.createShaderModule({code});
       const made = entry = {pipeline: null, ready: null, layout, vec4: !!options.vec4, threads: options.threads ?? 256};
       this.pipelines.set(name, entry);
       entry.ready = this.device.createComputePipelineAsync({label: name, layout: this.device.createPipelineLayout({bindGroupLayouts: [layout]}),
         compute: {module, entryPoint: 'main'}}).then(pipeline => { made.pipeline = pipeline; },
-        error => { if (this.pipelines.get(name) === made) this.pipelines.delete(name); throw error; });
+        async error => {
+          if (this.pipelines.get(name) === made) this.pipelines.delete(name);
+          // What the shader compiler said, and of which line: the error itself names neither.
+          const said = (await module.getCompilationInfo?.().catch(() => null))?.messages.find(m => m.type === 'error');
+          if (said) error = new Error(`Kernel ${name}: ${said.message} (${code.split('\n')[said.lineNum - 1]?.trim().slice(0, 200)})`, {cause: error});
+          throw error;
+        });
       entry.ready.catch(() => {}); // reported by whoever awaits it, `settle` at the latest
     }
     return entry;
+  }
+  /**
+   * Starts compiling what a session's steps will run, as far as its items name
+   * their kernels, before its weights are uploaded: the large ones take longer
+   * than a whole prompt does, and are ready by its first step like this.
+   */
+  warm(items) {
+    for (const item of items) {
+      const node = item.kind === 'node' ? item.node : null, row = node?.op === 'matmul' ? this.rowsFor(node, !!node.transposed) : null;
+      for (const name of item.kernel ? [item.kernel] : row ? [row.kernel] : kernelsOf(node?.op ?? item.kind, item)) this.compile(name);
+    }
   }
   async pipeline(name) { const entry = this.compile(name); await entry.ready; return entry; }
   /**
@@ -1172,7 +1192,7 @@ export class WebGPUBackend {
     return this.llm === false || this.matmulTile ? null : rowPlan(n, transB, this.device.limits.maxComputeWorkgroupsPerDimension);
   }
   /** What the fusion plan depends on besides the plan (fusion.mjs caches by it). */
-  fusionKey() { return `${this.fuse !== false}|${this.fuseAdam !== false}|${this.matmulTile}|${this.deep !== false}|${this.bigTiles}|${this.llm !== false}`; }
+  fusionKey() { return `${this.fuse !== false}|${this.fuseAdam !== false}|${this.matmulTile}|${this.deep !== false}|${this.bigTiles}|${this.llm !== false}|${this.beside !== false}`; }
   /**
    * The groups this backend computes together (fusion.mjs): Adam's three
    * updates of a parameter (one pass), and a 2-D matmul reading an operand
@@ -1203,7 +1223,7 @@ export class WebGPUBackend {
       elided.add(A.id);
     }
     // Without `deep` (a compiler that takes seconds over a large kernel) attention stays its own nodes.
-    if (this.llm !== false) llmGroups(plan, {live, session, consumers, outputs, groups, elided},
+    if (this.llm !== false) llmGroups(plan, {live, session, consumers, outputs, groups, elided, beside: this.beside !== false},
       this.deep === false ? 0 : this.device.limits?.maxComputeWorkgroupStorageSize ?? 16384);
     const grouped = new Set(groups.map(g => g.id));
     const eligible = m => !elided.has(m.id) && !grouped.has(m.id) && m.op === 'matmul' && !m.bQuant && m.batch === 1 && nodes[m.a].shape.length === 2 && nodes[m.b].shape.length === 2;
@@ -1236,6 +1256,7 @@ export class WebGPUBackend {
     for (const id of memo.keys()) if (memo.get(id)) elided.add(id);
     this.crossEntropy(plan, live, consumers, outputs, groups, elided);
     this.chains(plan, live, consumers, outputs, groups, elided);
+    if (this.llm !== false && this.beside !== false) rowsTogether(plan, {live, session, consumers, outputs, groups, elided}, n => this.rowsFor(n, !!n.transposed), this.device.limits?.maxStorageBuffersPerShaderStage ?? 8);
     return {groups, elided};
   }
   /**
@@ -1270,7 +1291,7 @@ export class WebGPUBackend {
       // the kernel's inputs and outputs must fit the storage buffers one
       // shader may bind.
       let set, anchor, inputs, exposed, spec;
-      for (; members.length >= 2; members.pop()) {
+      for (; members.length >= 1; members.pop()) {
         set = new Set(members); anchor = members[members.length - 1];
         if (!members.slice(0, -1).every(id => consumers[id].every(([c]) => set.has(c) || c > anchor))) continue;
         inputs = []; exposed = [];
@@ -1285,8 +1306,29 @@ export class WebGPUBackend {
         });
         if (inputs.length + exposed.length <= buffers) break;
       }
-      if (members.length < 2) continue;
+      // One or two products of a single row (webgpu-llm.mjs) that nothing but
+      // the chain reads, element for element: computed in the chain's kernel.
+      const products = [];
+      if (this.llm !== false && this.beside !== false && inputs.length + exposed.length + 1 <= buffers) for (const [k, r] of inputs.entries()) {
+        const m = nodes[root[r]], first = products[0]?.m;
+        if (products.length === 2 || m.op !== 'matmul' || !live[m.id] || taken.has(m.id) || elided.has(m.id) || m.m !== 1 || m.size !== n.size ||
+          outputs.has(m.id) || !consumers[m.id].every(([c]) => set.has(c)) || spec.some(s => s.kind === 'k1' || s.args.some(a => a.input === k && a.scalar)) ||
+          !this.rowsFor(m, !!m.transposed) || (first && (root[first.a] !== root[m.a] || first.k !== m.k))) continue;
+        products.push({m, k});
+      }
+      if (members.length < 2 && !products.length) continue;
       const sig = JSON.stringify(spec.map(m => [m.kind, m.op, m.args.map(a => a.member ?? `${a.scalar ? 's' : 'e'}${a.input}`), m.out]));
+      if (products.length) {
+        const others = inputs.map((_, k) => k).filter(k => !products.some(p => p.k === k)), formats = products.map(p => formatOf(p.m));
+        const operand = a => { const p = products.findIndex(x => x.k === a.input); return a.member !== undefined ? `w${a.member}` : p >= 0 ? `mmv${p}` : a.scalar ? `E${a.input}[0]` : `E${a.input}[i]`; };
+        const {share} = this.rowsFor(products[0].m, !!products[0].m.transposed), name = `rowchain_${share}:${formats} ${products.map(p => p.k)}:${sig}`;
+        KERNELS[name] ??= rowChain(formats, share, {fns: CHAIN_FNS, epilogue: chainLines(spec, operand, 'N'), extras: others.map(k => `E${k}`), outputs: exposed.map((_, k) => `O${k}`)});
+        groups.push({kind: 'rowchain', id: anchor, kernel: name, size: n.size, parts: products.map(p => p.m),
+          refs: [products[0].m.a, ...products.map(p => p.m.b), ...others.map(k => inputs[k])], exposed});
+        for (const {m} of products) { taken.add(m.id); elided.add(m.id); }
+        for (const id of members) { taken.add(id); if (id !== anchor) elided.add(id); }
+        continue;
+      }
       const k1 = members.map(id => nodes[id]).find(m => m.op === 'matmul');
       // A 2-D matmul only this chain reads, element for element, which runs
       // on the 16x16 deep-slice kernel whole: computed in the chain's kernel.
@@ -1353,12 +1395,14 @@ export class WebGPUBackend {
     if (item.kind === 'rms' || item.kind === 'attention') {
       const out = this.alloc(item.kind === 'rms' ? item.rows * item.width : item.size);
       try {
-        if (item.kind === 'rms') await this.dispatch('rms', (u, f) => {u[0] = item.rows; u[3] = item.width; f[20] = item.eps;}, hs, out, 0, this.spread(item.rows));
+        if (item.kind === 'rms') await runRms(this, item, hs, out);
         else await this.attention(item, hs, out, fed);
       } catch (error) { this.free(out); throw error; }
       return [out];
     }
-    if (item.kind === 'cache') { await this.cacheRows(item, hs, inPlace, fed); return [inPlace]; }
+    if (item.kind === 'cache') { await this.cacheRows(item, hs, inPlace[0], fed); return inPlace; }
+    if (item.kind === 'rows') return runRows(this, item, hs, inPlace, fed);
+    if (item.kind === 'heads') return runHeads(this, item, hs, inPlace, fed);
     if (item.kind === 'adam2') {
       const [A, B] = item.parts, n = A.refs.length, [ipA, ipB] = inPlace ?? [null, null];
       // Each group's refs: m's (mIn, g), v's (vIn, g), then p.
@@ -1375,6 +1419,13 @@ export class WebGPUBackend {
         await this.dispatch(item.scalar ? 'ce_both_s' : 'ce_both', (u, f) => {
           u[0] = item.rows; u[1] = item.scalar; u[2] = 0; u[3] = item.cols; f[20] = item.rows;
         }, hs, outs, 1, [1, 1, 1]);
+      } catch (error) { for (const h of outs) this.free(h); throw error; }
+      return outs;
+    }
+    if (item.kind === 'rowchain') {
+      const outs = item.exposed.map(() => this.alloc(item.size)), m = item.parts[0];
+      try {
+        await this.dispatch(item.kernel, u => {u[17] = m.k; u[18] = m.n;}, hs, outs, 0, this.rowsFor(m, !!m.transposed).groups);
       } catch (error) { for (const h of outs) this.free(h); throw error; }
       return outs;
     }
@@ -1427,9 +1478,13 @@ export class WebGPUBackend {
       u.set([...g.maskStrides, open], 12); u.set(g.oStrides.map(quarter), 16); f[20] = g.scale;
     }, hs, out, 0, this.spread(rows));
   }
+  /** The rows a step writes of a `cache` group (`writtenRows`); all of them where only the device knows. */
+  written(g, fed) {
+    return this.once(fed(g.write), `rows ${g.rows}`, data => data ? writtenRows(data, g.rows, g.writes) : {first: 0, last: g.rows, plain: false});
+  }
   /** A `cache` group: the rows this step writes, into the held cache itself. */
   async cacheRows(g, [, write, value], cache, fed) {
-    const rows = this.once(fed(g.write), `rows ${g.rows}`, data => data ? writtenRows(data, g.rows, g.writes) : {first: 0, last: g.rows, plain: false});
+    const rows = this.written(g, fed);
     if (!rows) return;
     const count = rows.last - rows.first, size = g.batch * count * g.width;
     if (rows.plain && g.width % 4 === 0) {

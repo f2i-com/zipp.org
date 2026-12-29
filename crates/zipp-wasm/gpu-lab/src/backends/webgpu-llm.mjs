@@ -8,8 +8,11 @@
  * and copies the whole cache to change one row of it. These are the same
  * operations laid out for that shape:
  *
- * - `rowMatmul`: a few rows times a weight stored [N, K], as float32 or as the
- *   checkpoint's Q4_K or Q6_K blocks, decoded 64 values at a time;
+ * - `rowKernel`: a few rows times a weight stored [N, K], as float32 or as the
+ *   checkpoint's Q4_K or Q6_K blocks, decoded 64 values at a time; several
+ *   products of one row side by side, or with the chain that reads them;
+ * - `heads`: the norm, rotation and cache write of an attention's queries and
+ *   keys in one dispatch;
  * - `rms`: RMSNorm (x / sqrt(mean(x^2) + eps) * weight) in one dispatch;
  * - `attention`: scores, scale, mask, softmax and the weighted sum of one
  *   attention in one dispatch, over only the columns the mask leaves open;
@@ -27,12 +30,14 @@
  * depends on the device or on how many rows are computed together), so
  * results agree with the other backends within float32 tolerance rather than
  * bit for bit. A quantized weight still gives exactly what the same product
- * over its decoded values gives here: both run `rowMatmul`, and only the
+ * over its decoded values gives here: both run `rowKernel`, and only the
  * loading of a value differs.
  */
 
-/** Invocations that share one output's sum, and outputs per workgroup. */
-const SHARE = 16, OUTPUTS = 4;
+/** Outputs an invocation works on side by side, and teams of invocations in a workgroup, each with outputs of its own. */
+const COLS = 2, TEAMS = 2, OUTPUTS = COLS * TEAMS;
+/** The invocations that share an output's sum over K values: one a unit of 64, from 16 to 64 of them. */
+const shareFor = k => Math.min(64, Math.max(16, Math.ceil(k / 1024) * 16));
 const range = n => [...Array(n).keys()];
 const sum4 = v => `((${v}.x + ${v}.y) + (${v}.z + ${v}.w))`;
 
@@ -111,43 +116,82 @@ fn four(col: u32, K: u32, k: u32) -> vec4<f32> {
 `;
 }
 
+/** A format's names, ending in `_<p>` for product `p` and `_<p>_<c>` for what differs by column, so that several live in one kernel. */
+const own = (text, p, c) => text.replace(/(?<![.\w])(B|BYTES|word|six|four|scale_min)\b/g, `$1_${p}`)
+  .replace(/(?<![.\w])(base|p|d|a|b|c|m|s0|n0|s1|n1|at|first|odd|half|sw|sc|hi|w|l0|l1|h)\b/g, c === undefined ? '$1' : `$1_${p}_${c}`)
+  .replace(/(?<![.\w])col\b/g, c === undefined ? 'col' : `(col + ${c}u)`);
 /**
- * [rows, K] times a weight stored [N, K] (or `plain`, [K, N]), four of its N
- * outputs a row in each workgroup. Sixteen invocations share each output: the row's
- * units of 64 values are dealt to them in turn, each adds up its units'
- * products four lanes at a time, and the sixteen parts are added in order.
- * That partition is the same for every `rows` and every format.
+ * [rows, K] times one or more weights stored [N, K] (or `plain`, [K, N]).
+ * `share` invocations share an output: the row's units of 64 values are dealt
+ * to them in turn, each adds up its units' products four lanes at a time, and
+ * the parts are added in order. That partition depends on K alone, not on how
+ * the products are put together below, so all of it agrees in bits. An invocation
+ * does so for `COLS` outputs side by side: reading the row is most of the
+ * work (256 bytes of it for 36 of a Q4_K weight), and they share the reads.
+ *
+ * - `rows`: rows of A, each with outputs of its own.
+ * - `beside`: the products one next to the other in one dispatch, each with
+ *   its own N: the first `d.x` workgroups compute the first, up to `d.y` the
+ *   second, the rest the third (sa: their N; sb: where each starts in its
+ *   output). One that is `stored` goes into a held cache, where a -0 is
+ *   stored as +0 (see CACHE_ROWS).
+ * - `chain`: the elementwise chain that is all that reads the products,
+ *   computed where each output is: `epilogue`, its statements at element `i`,
+ *   read product `p` as `mmv<p>`; `extras` and `outputs` name its bindings,
+ *   and `fns` is what it calls, `opaque` among it.
+ *
+ * A unit's loads are written out rather than looped over, so that they are
+ * under way together. Per decode step of Qwen3 0.6B on an RTX 5090, all row
+ * products: 1.24 ms an output at a time in a loop, 0.94 ms like this.
  */
-function rowMatmul(format, rows) {
-  const f = UNITS[format], R = range(rows);
-  const step = (value, offset) => `{ let v = ${value}; ${R.map(m => `c${m} = c${m} + A[x${m} + ${offset} + i] * v;`).join(' ')} }`;
-  return [['A:vec4<f32>', `B:${f.type}`], `${f.fns}
-var<workgroup> part: array<f32, ${SHARE * OUTPUTS * rows}>;
-@compute @workgroup_size(${SHARE * OUTPUTS})
+function rowKernel({formats, share, stored = [], rows = 1, beside = false, chain = null}) {
+  const all = range(formats.length), R = range(rows), C = range(COLS), size = share * TEAMS, slots = beside ? [0] : all;
+  const type = {1: 'f32', 2: 'vec2<f32>', 4: 'vec4<f32>'}[COLS], lane = (v, c) => COLS === 1 ? v : `${v}.${'xyzw'[c]}`;
+  const unit = (p, slot) => {
+    const f = UNITS[formats[p]], put = (value, a) => C.map(c => `{ let v = ${own(value, p, c)}; ${R.map(m => `t${slot}_${m}_${c} = t${slot}_${m}_${c} + ${a}_${m} * v;`).join(' ')} }`).join(' ');
+    return `${C.map(c => own(f.head, p, c)).join('\n      ')}
+      ${range(8).map(n => { const i = `${n}u`; return `{
+        ${R.map(m => `let x_${m} = (${m}u * K + u * 64u) / 4u + ${i}; ${['0', '1'].map(h => {
+          const at = h === '0' ? `x_${m}` : `x_${m} + 8u`;
+          return `let a${h}_${m} = A[${at}];`;
+        }).join(' ')}`).join(' ')}
+        ${C.map(c => own(f.word?.(i) ?? '', p, c)).join(' ')}
+        ${put(f.first(i), 'a0')}
+        ${put(f.second(i), 'a1')}
+      }`; }).join(' ')}`;
+  };
+  const units = body => `for (var u = li % ${share}u; u < units; u = u + ${share}u) {
+      ${body}
+    }`;
+  const start = (slot, m) => `${(slot * rows) * size}u + ${m} * ${size}u + li - ${m}`;
+  const write = chain ? C.map(c => `if (col + ${c}u < N) { let i = col + ${c}u; ${all.map(p => `let mmv${p} = opaque(${lane(`s${p}`, c)});`).join(' ')}
+      ${chain.epilogue.join('\n      ')}
+    }`) : beside ? all.map(p => `if (which == ${p}u) { ${C.map(c => `if (col + ${c}u < N) { let v = ${lane('s0', c)}; O${p}[P.sb[${p}] + col + ${c}u] = ${stored[p] ? 'select(v, 0.0, v == 0.0)' : 'v'}; }`).join(' ')} }`)
+    : C.map(c => `if (col + ${c}u < N) { O0[m * N + col + ${c}u] = ${lane('s0', c)}; }`);
+  return [['A:vec4<f32>', ...all.map(p => `B_${p}:${UNITS[formats[p]].type}`), ...(chain?.extras ?? [])], `${chain?.fns ?? ''}
+${all.map(p => own(UNITS[formats[p]].fns, p)).join('\n')}
+var<workgroup> part: array<${type}, ${size * slots.length * rows}>;
+@compute @workgroup_size(${size})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-  let K = P.g.y; let N = P.g.z; let col = (wg.x + wg.y * nwg.x) * ${OUTPUTS}u + li / ${SHARE}u; let units = K / 64u;
-  ${R.map(m => `var c${m} = vec4<f32>(0.0);`).join(' ')}
+  let K = P.g.y; let units = K / 64u; var g = wg.x + wg.y * nwg.x;
+  ${beside ? `var which = 0u; ${all.slice(1).map(p => `if (g >= P.d[${p - 1}]) { which = ${p}u; }`).join(' ')}
+  if (which > 0u) { g = g - P.d[which - 1u]; } let N = P.sa[which];` : 'let N = P.g.z;'}
+  let col = g * ${OUTPUTS}u + (li / ${share}u) * ${COLS}u;
+  ${slots.map(s => R.map(m => C.map(c => `var t${s}_${m}_${c} = vec4<f32>(0.0);`).join(' ')).join(' ')).join(' ')}
   if (col < N) {
-    for (var u = li % ${SHARE}u; u < units; u = u + ${SHARE}u) {
-      ${f.head}
-      ${R.map(m => `let x${m} = (${m}u * K + u * 64u) / 4u;`).join(' ')}
-      for (var i = 0u; i < 8u; i = i + 1u) {
-        ${f.word?.('i') ?? ''}
-        ${step(f.first('i'), '0u')}
-        ${step(f.second('i'), '8u')}
-      }
-    }
+    ${beside ? all.map(p => `if (which == ${p}u) { ${units(unit(p, 0))} }`).join(' else ') : units(all.map(p => `{ ${unit(p, p)} }`).join('\n      '))}
   }
-  ${R.map(m => `part[li + ${m * SHARE * OUTPUTS}u] = ${sum4(`c${m}`)};`).join(' ')}
+  ${slots.map(s => R.map(m => `part[li + ${(s * rows + m) * size}u] = ${type}(${C.map(c => sum4(`t${s}_${m}_${c}`)).join(', ')});`).join(' ')).join(' ')}
   workgroupBarrier();
-  if (li % ${SHARE}u < ${rows}u && col < N) {
-    let m = li % ${SHARE}u; let start = m * ${SHARE * OUTPUTS}u + li - m;
-    var s = part[start];
-    for (var j = 1u; j < ${SHARE}u; j = j + 1u) { s = s + part[start + j]; }
-    O[m * N + col] = s;
+  let m = li % ${share}u;
+  if (m < ${rows}u && col < N) {
+    ${slots.map(s => `var s${s} = part[${start(s, 'm')}]; for (var j = 1u; j < ${share}u; j = j + 1u) { s${s} = s${s} + part[${start(s, 'm')} + j]; }`).join('\n    ')}
+    ${write.join('\n    ')}
   }
-}`];
+}`, chain?.outputs ?? (beside ? all : [0]).map(p => `O${p}`)];
 }
+/** The kernel of a chain over one or two products of one row (see `rowKernel`). */
+export const rowChain = (formats, share, chain) => rowKernel({formats, share, chain});
 
 /**
  * `v`, reduced over a workgroup's `size` invocations into `into` for all of them.
@@ -167,18 +211,25 @@ const add = (a, b) => `${a} + ${b}`;
 /** The larger, a NaN winning (as the softmax kernel's own maximum does). */
 const larger = (a, b) => `select(${a}, ${b}, ${b} > ${a} || is_nan(${b}))`;
 
-/** RMSNorm of rows of `P.len` values (whole vec4s), a workgroup a row; f.x is eps. */
-const RMS = [['A', 'W'], `var<workgroup> T: array<f32, 64>;
-@compute @workgroup_size(64)
+/**
+ * RMSNorm of rows of `P.len` values (whole vec4s), a workgroup a row; f.x is
+ * eps. `threads` depends on the row's length alone (`runRms`): one invocation
+ * a vec4 where there are enough of them.
+ */
+const rmsNorm = threads => [['A', 'W'], `var<workgroup> T: array<f32, ${threads}>;
+@compute @workgroup_size(${threads})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let width = P.len / 4u; let row = wg.x + wg.y * nwg.x; let base = row * width;
   if (row >= P.n) { return; }
   var c = vec4<f32>(0.0);
-  for (var i = li; i < width; i = i + 64u) { let v = A[base + i]; c = c + v * v; }
-  ${share('T', 64, sum4('c'), add, 'total')}
+  for (var i = li; i < width; i = i + ${threads}u) { let v = A[base + i]; c = c + v * v; }
+  ${share('T', threads, sum4('c'), add, 'total')}
   let by = sqrt(total / f32(P.len) + P.f.x);
-  for (var i = li; i < width; i = i + 64u) { O[base + i] = (A[base + i] / by) * W[i]; }
+  for (var i = li; i < width; i = i + ${threads}u) { O[base + i] = (A[base + i] / by) * W[i]; }
 }`, ['O'], {vec4: true}];
+const rmsFor = width => `rms_${width > 512 ? 256 : 64}`;
+/** An `rms` group: `rows` norms of `width` values. */
+export const runRms = (gpu, {rows, width, eps}, hs, out) => gpu.dispatch(rmsFor(width), (u, f) => { u[0] = rows; u[3] = width; f[20] = eps; }, hs, out, 0, gpu.spread(rows));
 
 /** softmax/log_softmax over rows of `P.len`, a workgroup a row. */
 const SOFTMAX_WIDE = [['A'], `var<workgroup> T: array<f32, 64>;
@@ -206,37 +257,58 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
  * (vec4s); sa.w = the head width in vec4s, sb.w the open columns; n, mode the
  * strides of a head and a column in K, op, len in V (vec4s); f.x the scale.
  */
-function attention(columns, masked) {
+function attention(columns, masked, dim) {
+  // Neighbouring invocations read neighbouring values: `parts` of them share a
+  // column of keys, each every parts-th vec4 of it, and their sums meet in U, a
+  // batch of columns at a time. (A column each would be 14 us of 23 on an RTX
+  // 5090 with 300 columns open, against 4 for the values, read this way.)
+  const parts = [8, 4, 2].find(n => dim % n === 0) ?? 1, batch = Math.min(256, 1024 / parts), each = range(dim / parts), ahead = range(8);
   return [['Q:vec4<f32>', 'K:vec4<f32>', 'V:vec4<f32>', ...(masked ? ['Mask:f32'] : [])], `var<workgroup> S: array<f32, ${columns}>;
 var<workgroup> T: array<f32, 256>;
-var<workgroup> U: array<vec4<f32>, 256>;
+var<workgroup> U: array<f32, 1024>;
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let row = wg.x + wg.y * nwg.x;
   if (row >= P.d.x * P.d.y * P.d.z) { return; }
   let grid = vec3<u32>(row / (P.d.y * P.d.z), (row / P.d.z) % P.d.y, row % P.d.z);
   let q = dot(grid, P.sa.xyz); let mask = dot(grid, P.sb.xyz); let out = dot(grid, P.g.xyz); let head = row / P.d.w;
-  let dim = P.sa.w; let open = P.sb.w; let k0 = head * P.n; let v0 = head * P.op;
+  let dim = ${dim}u; let open = P.sb.w; let k0 = head * P.n; let v0 = head * P.op;
   var top = -3.4028234e38;
-  for (var c = li; c < open; c = c + 256u) {
-    let k = k0 + c * P.mode; var a = vec4<f32>(0.0);
-    for (var j = 0u; j < dim; j = j + 1u) { a = a + Q[q + j] * K[k + j]; }
-    let y = ${sum4('a')} * P.f.x${masked ? ' + Mask[mask + c]' : ''};
-    S[c] = y; top = ${larger('top', 'y')};
+  let part = li % ${parts}u; ${each.map(n => `let q${n} = Q[q + part + ${n * parts}u];`).join(' ')}
+  for (var b = 0u; b < open; b = b + ${batch}u) {
+    for (var c = li / ${parts}u; c < ${batch}u && b + c < open; c = c + ${256 / parts}u) {
+      let k = k0 + (b + c) * P.mode + part; ${each.map(n => `let y${n} = q${n} * K[k + ${n * parts}u];`).join(' ')}
+      var a = y0; ${each.slice(1).map(n => `a = a + y${n};`).join(' ')}
+      U[c * ${parts}u + part] = ${sum4('a')};
+    }
+    workgroupBarrier();
+    if (li < ${batch}u && b + li < open) {
+      var s = U[li * ${parts}u]; ${range(parts).slice(1).map(n => `s = s + U[li * ${parts}u + ${n}u];`).join(' ')}
+      let y = s * P.f.x${masked ? ' + Mask[mask + b + li]' : ''};
+      S[b + li] = y; top = ${larger('top', 'y')};
+    }
+    workgroupBarrier();
   }
   ${share('T', 256, 'top', larger, 'most')}
-  var part = 0.0;
-  for (var c = li; c < open; c = c + 256u) { let e = exp(S[c] - most); S[c] = e; part = part + e; }
-  ${share('T', 256, 'part', add, 'total')}
+  var mine = 0.0;
+  for (var c = li; c < open; c = c + 256u) { let e = exp(S[c] - most); S[c] = e; mine = mine + e; }
+  ${share('T', 256, 'mine', add, 'total')}
   // Each output vec4 is summed by \`ways\` invocations, every ways-th column each.
   let ways = max(1u, 256u / dim); let way = li / dim; let j = li % dim;
   var a = vec4<f32>(0.0);
-  if (way < ways) { for (var c = way; c < open; c = c + ways) { a = a + (S[c] / total) * V[v0 + c * P.len + j]; } }
-  U[li] = a;
+  if (way < ways) {
+    var c = way;
+    for (; c + 7u * ways < open; c = c + 8u * ways) {
+      ${ahead.map(n => `let c${n} = c${n ? ` + ${n}u * ways` : ''}; let y${n} = (S[c${n}] / total) * V[v0 + c${n} * P.len + j];`).join(' ')}
+      ${ahead.map(n => `a = a + y${n};`).join(' ')}
+    }
+    for (; c < open; c = c + ways) { a = a + (S[c] / total) * V[v0 + c * P.len + j]; }
+  }
+  U[li * 4u] = a.x; U[li * 4u + 1u] = a.y; U[li * 4u + 2u] = a.z; U[li * 4u + 3u] = a.w;
   workgroupBarrier();
   if (li < dim) {
-    var s = U[li];
-    for (var w = 1u; w < ways; w = w + 1u) { s = s + U[li + w * dim]; }
+    var s = vec4<f32>(U[li * 4u], U[li * 4u + 1u], U[li * 4u + 2u], U[li * 4u + 3u]);
+    for (var w = 1u; w < ways; w = w + 1u) { let u = (li + w * dim) * 4u; s = s + vec4<f32>(U[u], U[u + 1u], U[u + 2u], U[u + 3u]); }
     O[out + li] = s;
   }
 }`, ['O'], {vec4: true}];
@@ -256,6 +328,47 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
   let v = V[P.g.y * (i / P.len) + P.g.z + i % P.len];
   O[P.g.x + (i / P.len) * P.sa.x + i % P.len] = select(v, vec4<f32>(0.0), v == vec4<f32>(0.0));
 }`, ['O'], {vec4: true, threads: 64}];
+/**
+ * The queries and keys of one attention: RMSNorm of each head's row, turned by
+ * its rotation (a [width, width] matrix; one a token), the keys straight into
+ * the rows of their cache. The first `n` workgroups are the queries' rows, the
+ * rest the keys', of which d.x to d.y are written. len: a row's vec4s; g.x,
+ * g.y: query and key rows a token; g.z: from one token's rotation to the next;
+ * g.w: where key row 0 would go in O1 (which may be before its start: u32
+ * arithmetic wraps); f.x, f.y: each norm's eps.
+ */
+const HEADS = [['Q', 'K', 'W0', 'W1', 'R'], `var<workgroup> T: array<f32, 128>;
+var<workgroup> N: array<vec4<f32>, 128>;
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let width = P.len; let at = wg.x + wg.y * nwg.x; let key = at >= P.n; let row = select(at, at - P.n, key);
+  if (key && (row < P.d.x || row >= P.d.y)) { return; }
+  let base = row * width; var v = vec4<f32>(0.0);
+  if (li < width) { if (key) { v = K[base + li]; } else { v = Q[base + li]; } }
+  let c = v * v;
+  ${share('T', 128, sum4('c'), add, 'total')}
+  let by = sqrt(total / f32(width * 4u) + select(P.f.x, P.f.y, key));
+  if (li < width) { if (key) { v = (v / by) * W1[li]; } else { v = (v / by) * W0[li]; } }
+  N[li] = v;
+  workgroupBarrier();
+  let ways = 128u / width; let way = li / width; let j = li % width;
+  let turn = (row / select(P.g.x, P.g.y, key)) * P.g.z + j;
+  var a = vec4<f32>(0.0);
+  if (way < ways) {
+    for (var i = way; i < width; i = i + ways) {
+      let x = N[i]; let r = turn + i * 4u * width;
+      a = a + x.x * R[r] + x.y * R[r + width] + x.z * R[r + 2u * width] + x.w * R[r + 3u * width];
+    }
+  }
+  workgroupBarrier();
+  N[li] = a;
+  workgroupBarrier();
+  if (li < width) {
+    var s = N[li];
+    for (var w = 1u; w < ways; w = w + 1u) { s = s + N[li + w * width]; }
+    if (key) { O1[P.g.w + base + li] = select(s, vec4<f32>(0.0), s == vec4<f32>(0.0)); } else { O0[base + li] = s; }
+  }
+}`, ['O0', 'O1'], {vec4: true}];
 const CACHE_MIX = [['W', 'V'], `@compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let i = gid.x + gid.y * nwg.x * 64u;
@@ -321,18 +434,24 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   ${share('T', 64, 'm', (a, b) => `select(${a}, ${b}, ${b} > ${a})`, 'top')}
   if (li == 0u) { W[wg.x] = top; }
 }`, ['W']],
-  choose_cut: [['W', 'X'], `const HIGHEST = 3.4028234e38;
+  choose_cut: [['W', 'X:f32'], `const HIGHEST = 3.4028234e38;
 ${WANTED}
+// How many of the groups 4q to 4q + 3 rank before group i, whose highest is w.
+fn before(q: u32, w: f32, i: u32) -> u32 {
+  let y = W[q]; let j = vec4<u32>(4u * q) + vec4<u32>(0u, 1u, 2u, 3u);
+  let ahead = (y > vec4<f32>(w)) | ((y == vec4<f32>(w)) & (j < vec4<u32>(i)));
+  return dot(select(vec4<u32>(0u), vec4<u32>(1u), ahead & (j < vec4<u32>(P.g.x))), vec4<u32>(1u));
+}
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i == 0u) { atomicStore(&C[0], 0u); }
   if (i >= P.g.x) { return; }
-  let w = W[i]; var rank = 0u;
-  for (var j = 0u; j < P.g.x; j = j + 1u) { let y = W[j]; rank = rank + select(0u, 1u, y > w || (y == w && j < i)); }
+  let w = W[i / 4u][i % 4u]; var rank = 0u;
+  for (var q = 0u; 4u * q < P.g.x; q = q + 4u) { rank = rank + before(q, w, i) + before(q + 1u, w, i) + before(q + 2u, w, i) + before(q + 3u, w, i); }
   if (rank == wanted() - 1u) { O[0] = w; }
   if (rank == 0u) { O[1] = select(0.0, 1.0, w == HIGHEST); }
-}`, ['O', 'C:atomic<u32>']],
+}`, ['O:f32', 'C:atomic<u32>'], {vec4: true}],
   choose_list: [['A', 'R', 'X', 'T'], `${SCORE}
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
@@ -380,7 +499,7 @@ export async function chooseToken(gpu, n, [logits, recent, settings], out) {
   const fill = u => { u[0] = n.values; u[3] = n.recent; u[16] = groups; };
   try {
     await gpu.dispatch('choose_max', fill, [logits, recent, settings], W, 0, [groups, 1, 1]);
-    await gpu.dispatch('choose_cut', fill, [W, settings], [T, C], groups);
+    await gpu.dispatch('choose_cut', fill, [W, settings], [T, C], 0, [Math.ceil(groups / 256), 1, 1]);
     await gpu.dispatch('choose_list', fill, [logits, recent, settings, T], C, n.values);
     await gpu.dispatch('choose_pick', fill, [logits, recent, settings, T, C], out, 0, [1, 1, 1]);
   } finally { for (const h of scratch) gpu.free(h); }
@@ -391,25 +510,31 @@ const columnsFor = context => { let c = 256; while (c < context) c *= 2; return 
 /** Workgroup memory of `attention(columns)`: its scores, and T and U. */
 const attentionBytes = columns => columns * 4 + 256 * 4 + 256 * 16;
 
+/** The kernels of a group or operation of this file that its plan does not name (`warm`). */
+export const kernelsOf = (kind, item) => kind === 'rms' ? [rmsFor(item.width)] : kind === 'heads' ? ['heads'] : kind === 'cache' ? ['cache_rows'] :
+  kind === 'next_token' ? Object.keys(CHOOSE) : [];
 /** The kernel called `name`, compiled into source when first asked for, or undefined. */
 export function llmKernel(name) {
-  const row = /^row_(f32|plain|q4_k|q6_k)_(\d+)$/.exec(name);
-  if (row) return rowMatmul(row[1], Number(row[2]));
-  const attend = /^attention_(\d+)(_open)?$/.exec(name);
-  if (attend) return attention(Number(attend[1]), !attend[2]);
+  const row = /^row_(f32|plain|q4_k|q6_k)_(\d+)_(\d+)$/.exec(name);
+  if (row) return rowKernel({formats: [row[1]], rows: Number(row[2]), share: Number(row[3])});
+  const attend = /^attention_(\d+)_(\d+)(_open)?$/.exec(name);
+  if (attend) return attention(Number(attend[1]), !attend[3], Number(attend[2]));
   if (name.startsWith('take_')) return take(name.slice(5));
+  const beside = /^rows_(\d+):(.+)$/.exec(name);
+  if (beside) { const parts = beside[2].split(' '); return rowKernel({formats: parts.map(f => f.replace('>', '')), stored: parts.map(f => f.endsWith('>')), beside: true, share: Number(beside[1])}); }
   if (Object.hasOwn(CHOOSE, name)) return CHOOSE[name];
-  return {rms: RMS, softmax_wide: SOFTMAX_WIDE, cache_rows: CACHE_ROWS, cache_mix: CACHE_MIX}[name];
+  if (name === 'rms_64' || name === 'rms_256') return rmsNorm(Number(name.slice(4)));
+  return {softmax_wide: SOFTMAX_WIDE, cache_rows: CACHE_ROWS, cache_mix: CACHE_MIX, heads: HEADS}[name];
 }
 
 /**
- * The most rows `rowMatmul` takes. Per token on an RTX 5090, a 1024x3072 Q4_K
+ * The most rows `rowKernel` takes. Per token on an RTX 5090, a 1024x3072 Q4_K
  * matmul: one row 5 us (the 16x16 tile 28), two 9, eight 31 -- where the
  * tile, staging each value once for sixteen rows, is ahead from four on.
  */
 const MOST_ROWS = 2;
 /**
- * How `rowMatmul` runs a matmul whose weight is stored [N, K] (`transB`) or
+ * How `rowKernel` runs a matmul whose weight is stored [N, K] (`transB`) or
  * [K, N], or null where the square tiles do: a row or two, K in whole units
  * of 64. Which of the two depends on the product's size alone, never on how
  * the weight is stored or what is fused, so all of those agree in bits.
@@ -417,7 +542,80 @@ const MOST_ROWS = 2;
 export function rowPlan(n, transB, limit) {
   if (n.batch !== 1 || n.k % 64 !== 0 || n.m > MOST_ROWS) return null;
   const across = Math.ceil(n.n / OUTPUTS), x = Math.min(across, limit), y = Math.ceil(across / x);
-  return y > limit ? null : {kernel: `row_${n.bQuant ? n.bQuant.dtype : transB ? 'f32' : 'plain'}_${n.m}`, groups: [x, y, 1]};
+  return y > limit ? null : {kernel: `row_${n.bQuant ? n.bQuant.dtype : transB ? 'f32' : 'plain'}_${n.m}_${shareFor(n.k)}`, share: shareFor(n.k), groups: [x, y, 1]};
+}
+
+/**
+ * Products of one row that the row kernels run anyway, together where the first
+ * of them stands -- a session has its weights from the start -- or, where a
+ * weight only comes later, the last, if what reads the others comes after that. A product only a `cache` group reads
+ * goes straight into the cache (`stores`), which nothing reads before then.
+ */
+export function rowsTogether(plan, {live, session, consumers, outputs, groups, elided}, rowsFor, buffers) {
+  const nodes = plan.nodes, root = plan.root, taken = new Set(groups.flatMap(g => [g.id, ...g.exposed])), byRow = new Map();
+  for (const n of nodes) {
+    if (n.op !== 'matmul' || !live[n.id] || taken.has(n.id) || elided.has(n.id) || n.m !== 1 || nodes[root[n.b]].op !== 'input' || !rowsFor(n)) continue;
+    const key = `${root[n.a]} ${n.k}`;
+    if (!byRow.has(key)) byRow.set(key, []);
+    byRow.get(key).push(n);
+  }
+  for (const all of byRow.values()) for (let at = 0; at + 1 < all.length; at += 3) {
+    const set = all.slice(at, at + 3).slice(0, (buffers - 1) >> 1);
+    if (set.length < 2) continue;
+    const last = set[set.length - 1].id, at0 = session || set.every(n => root[n.b] < set[0].id);
+    if (!at0 && !set.every(n => consumers[n.id].every(([c]) => c > last))) continue;
+    const anchor = at0 ? set[0].id : last;
+    const stores = set.map(n => outputs.has(n.id) ? null : groups.find(g => g.kind === 'cache' && root[g.refs[2]] === n.id && g.batch === 1 && g.writes === 1 &&
+      g.width === n.n && consumers[n.id].every(([c]) => c === g.value)) ?? null);
+    for (const g of stores) if (g) { groups.splice(groups.indexOf(g), 1); elided.add(g.id); }
+    groups.push({kind: 'rows', id: anchor, parts: set, stores, kernel: `rows_${shareFor(set[0].k)}:${set.map((n, p) => formatOf(n) + (stores[p] ? '>' : '')).join(' ')}`,
+      held: stores.map(g => g && g.input), refs: [set[0].a, ...set.map(n => n.b), ...stores.flatMap(g => g ? g.refs.slice(0, 2) : [])], exposed: set.map((n, p) => stores[p]?.id ?? n.id)});
+    for (const n of set) if (n.id !== anchor) elided.add(n.id);
+  }
+}
+/** The row kernels' name for how a matmul's weight is held. */
+export const formatOf = n => n.bQuant ? n.bQuant.dtype : n.transposed ? 'f32' : 'plain';
+/**
+ * What a step writes of the `cache` group `g`, if that is whole new rows its
+ * value can be computed straight into; otherwise its value is computed on its
+ * own and `gpu.cacheRows` does the rest.
+ */
+const straight = (gpu, g, fed) => { const w = gpu.written(g, fed); return w?.plain ? w : null; };
+/** A `rows` group: workgroups for the outputs of each of `parts`. `held`: the caches some go into. */
+export async function runRows(gpu, item, hs, held, fed) {
+  const {parts, stores} = item, ends = [], at = [0, 0, 0], sizes = parts.map(n => n.n), outs = []; let groups = 0;
+  for (const n of sizes) ends.push(groups += Math.ceil(n / OUTPUTS));
+  const own = [], later = [];
+  try {
+    parts.forEach((n, p) => {
+      const rows = stores[p] && straight(gpu, stores[p], fed);
+      if (rows) { at[p] = rows.first * n.n; outs.push(held[p]); return; }
+      const h = gpu.alloc(n.size); own.push(h); outs.push(h);
+      if (stores[p]) later.push([p, h]);
+    });
+    await gpu.dispatch(item.kernel, u => { u.set(ends, 4); u.set(sizes, 8); u.set(at, 12); u[17] = parts[0].k; }, hs.slice(0, 1 + parts.length), outs, 0, gpu.spread(groups));
+    for (const [p, h] of later) {
+      const write = hs[1 + parts.length + 2 * stores.slice(0, p).filter(Boolean).length + 1];
+      await gpu.cacheRows(stores[p], [null, write, h], held[p], fed);
+      outs[p] = held[p]; own.splice(own.indexOf(h), 1); gpu.free(h);
+    }
+  } catch (error) { for (const h of own) gpu.free(h); throw error; }
+  return outs;
+}
+/** A `heads` group (HEADS): the turned queries, and the cache the turned keys go into. */
+export async function runHeads(gpu, item, hs, [cache], fed) {
+  const {query, keys, store, width} = item, rows = straight(gpu, store, fed), out = gpu.alloc(query.size), value = rows ? null : gpu.alloc(keys.size);
+  try {
+    await gpu.dispatch('heads', (u, f) => {
+      const a = keys.m, step = width / 4;
+      u[0] = query.size / width; u[3] = step;
+      u[4] = rows ? rows.from * a : 0; u[5] = rows ? (rows.from + rows.last - rows.first) * a : keys.size / width;
+      u[16] = query.m; u[17] = a; u[18] = query.bBatchStride / 4; u[19] = rows ? (rows.first - rows.from) * a * step : 0;
+      f[20] = item.eps[0]; f[21] = item.eps[1];
+    }, hs.slice(0, 5), [out, value ?? cache], 0, gpu.spread((query.size + keys.size) / width));
+    if (value) await gpu.cacheRows(store, [null, hs[6], value], cache, fed);
+  } catch (error) { gpu.free(out); throw error; } finally { if (value) gpu.free(value); }
+  return [out, cache];
 }
 
 /**
@@ -425,7 +623,7 @@ export function rowPlan(n, transB, limit) {
  * `at(id)` is the node that computes `id`'s storage, `only(id, by)` that
  * nothing but node `by` reads it.
  */
-export function llmGroups(plan, {live, session, consumers, outputs, groups, elided}, storage) {
+export function llmGroups(plan, {live, session, consumers, outputs, groups, elided, beside = true}, storage) {
   const nodes = plan.nodes, root = plan.root, at = id => nodes[root[id]];
   const taken = new Set(groups.flatMap(g => [g.id, ...g.exposed]));
   const only = (id, by) => !outputs.has(root[id]) && consumers[root[id]].every(([c]) => c === by);
@@ -489,7 +687,7 @@ export function llmGroups(plan, {live, session, consumers, outputs, groups, elid
         const readers = nodes.filter(c => c.op === 'input' && c.carry !== undefined && into.includes(c.carry));
         if (readers.length !== 1 || readers[0].id !== input.id) continue;
         push({kind: 'cache', id: n.id, input: input.id, write: write.id, rows: put.m, writes: put.k, width: put.n, batch: put.batch,
-          refs: [held, put.a, put.b], exposed: [n.id]}, [mul.id, put.id]);
+          value: put.id, held: [input.id], refs: [held, put.a, put.b], exposed: [n.id]}, [mul.id, put.id]);
         return true;
       }
     }
@@ -557,12 +755,37 @@ export function llmGroups(plan, {live, session, consumers, outputs, groups, elid
     if (laid) inside.push(laid.id);
     if (put) inside.push(n.id);
     const id = put ? put.id : n.id;
-    push({kind: 'attention', id, kernel: `attention_${size}${mask ? '' : '_open'}`, grid, rowsPerHead: rows, dim, columns, scale,
+    push({kind: 'attention', id, kernel: `attention_${size}_${dim / 4}${mask ? '' : '_open'}`, grid, rowsPerHead: rows, dim, columns, scale,
       size: n.size, kStrides, vStrides, qStrides, oStrides, maskStrides: mask ? mask.strides.slice(0, 3) : [0, 0, 0], mask: mask?.ref ?? null,
       refs: [laid ? laid.refs[0] : score.a, key.refs[0], value ? value.refs[0] : n.b, ...(mask ? [mask.ref] : [])], exposed: [id]}, inside);
     return true;
   };
   for (const n of nodes) if (usable(n)) rms(n) || cache(n) || attend(n);
+  if (!beside) return;
+
+  // ---- Queries and keys: each normalised and turned by the same rotation, the
+  // keys then written into their cache (HEADS). One group where that write
+  // stands, if what reads the queries comes after it.
+  const turned = [];
+  for (const n of nodes) {
+    if (!usable(n) || n.op !== 'matmul' || n.transposed || n.bQuant || n.k !== n.n || n.k > 512 || outputs.has(n.id)) continue;
+    const norm = groups.find(g => g.kind === 'rms' && g.id === root[n.a]);
+    if (!norm || norm.width !== n.k || n.size !== norm.rows * norm.width || !only(n.a, n.id) || (n.batch > 1 && n.aBatchStride !== n.m * n.k) || n.bBatchStride % 4 !== 0) continue;
+    const [reader] = consumers[n.id], store = groups.find(g => g.kind === 'cache' && root[g.refs[2]] === n.id);
+    const stored = store && consumers[n.id].every(([c]) => c === store.value) && store.batch === 1 && store.width === n.m * n.n && store.writes === n.batch;
+    if (reader) turned.push({n, norm, store: stored ? store : null});
+  }
+  for (const k of turned) {
+    if (!k.store) continue;
+    const q = turned.find(t => !t.store && !t.used && root[t.n.b] === root[k.n.b] && t.n.k === k.n.k && t.n.batch === k.n.batch && t.n.bBatchStride === k.n.bBatchStride &&
+      t.n.id < k.store.id && consumers[t.n.id].every(([c]) => c > k.store.id));
+    if (!q) continue;
+    q.used = true;
+    for (const g of [q.norm, k.norm, k.store]) groups.splice(groups.indexOf(g), 1);
+    push({kind: 'heads', id: k.store.id, query: q.n, keys: k.n, store: k.store, width: k.n.k, eps: [q.norm.eps, k.norm.eps], held: [k.store.input],
+      refs: [q.norm.refs[0], k.norm.refs[0], q.norm.refs[1], k.norm.refs[1], q.n.b, ...k.store.refs.slice(0, 2)], exposed: [q.n.id, k.store.id]},
+      [q.norm.id, k.norm.id, q.n.id, k.n.id]);
+  }
 }
 
 /**

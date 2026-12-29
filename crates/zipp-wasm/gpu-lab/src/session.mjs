@@ -100,6 +100,7 @@ export class Session {
     let began=false;
     try{
       await this.impl.begin(this.plan);began=true;
+      this.impl.warm?.(execution(this.plan,this.impl,{session:true}).items);
       for(const n of this.inputs){
         const cell=this.cells.get(n.id);
         if(n.data&&cell.h===undefined)cell.h=this.retain(this.persist(await this.impl.run(n,[]),true));
@@ -203,10 +204,11 @@ export class Session {
             if(item.static)this.statics.set(item.id,this.retain(this.persist(h,true)));
           } else {
             // An Adam group whose outputs are carried straight back into the
-            // held buffers it reads updates them in place (each of a pair's).
+            // held buffers it reads updates them in place (each of a pair's);
+            // `held` names the caches any other group writes into.
             const held=a=>{const g=a.group;return this.impl.adamInPlace!==false&&this.inPlace.has(a.id)&&
               [g.mIn,g.vIn,g.p].every(id=>this.cells.get(id)?.h!==undefined)?[g.mIn,g.vIn,g.p].map(id=>handles.get(id)):null;};
-            const inPlace=item.kind==='adam'?held(item):item.kind==='adam2'?item.parts.map(held):item.kind==='cache'?handles.get(item.input):null;
+            const inPlace=item.kind==='adam'?held(item):item.kind==='adam2'?item.parts.map(held):item.held?item.held.map(id=>id===null?null:handles.get(id)):null;
             (await this.impl.runGroup(item,hs,{stepped,inPlace,fed:known})).forEach((h,i)=>handles.set(item.exposed[i],h));
           }
           for(const r of item.refs){uses[root[r]]--;if(uses[root[r]]===0)freeLocal(root[r]);}

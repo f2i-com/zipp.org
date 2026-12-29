@@ -176,19 +176,19 @@ test('WebGPU session mock: download is a round trip of its own and a failed map 
 });
 
 // ---- a language model's step (src/backends/webgpu-llm.mjs) ------------------
-import {llmCases, decodeSession} from './llm-cases.mjs';
+import {llmCases, decodeSession,layerSession} from './llm-cases.mjs';
 import {openColumns, writtenRows, rowPlan} from '../src/backends/webgpu-llm.mjs';
 const kernels=b=>{const used=[],run=b.dispatch;b.dispatch=function(name,...rest){used.push(name);return run.call(this,name,...rest);};return used;};
 test('WebGPU language-model mock: norms, attention and long softmaxes each run as one dispatch, and only where nothing reads inside them',async()=>{
   const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b),used=kernels(b);
-  const expected=name=>name.startsWith('rms norm of [')?/\[2,7\]|1030/.test(name)?null:'rms':/over 1 columns|elsewhere/.test(name)?null:name.startsWith('attention')?'attention_':'softmax_wide';
+  const expected=name=>name.startsWith('rms norm of [')?/\[2,7\]|1030/.test(name)?null:'rms_':/over 1 columns|elsewhere/.test(name)?null:name.startsWith('attention')?'attention_':'softmax_wide';
   for(const [name,program] of llmCases()){
     used.length=0;await rt.execute(program);
     const own=used.filter(k=>k!=='fill4'),want=expected(name);
     if(want)assert.ok(own.length===1&&own[0].startsWith(want),`${name}: ${own}`);else assert.ok(own.length>1,`${name}: ${own}`);
   }
   b.deep=false;used.length=0;for(const [,program] of llmCases())await rt.execute(program);
-  assert.ok(!used.some(k=>k.startsWith('attention'))&&used.includes('softmax_wide')&&used.includes('rms'),'no attention kernel where a large one compiles slowly');
+  assert.ok(!used.some(k=>k.startsWith('attention'))&&used.includes('softmax_wide')&&used.includes('rms_64')&&used.includes('rms_256'),'no attention kernel where a large one compiles slowly');
   b.llm=false;used.length=0;for(const [,program] of llmCases())await rt.execute(program);
   assert.ok(!used.some(k=>/^(rms|attention|softmax_wide|row_)/.test(k)),'and none of them with `llm` off');
   rt.dispose();
@@ -207,6 +207,25 @@ test('WebGPU language-model mock: a cached step writes its caches in place, what
     assert.equal(d.copies.length,3,'the first step\'s cache is copied aside before the second writes it');
     rt.dispose();
   }
+});
+test('WebGPU language-model mock: a layer of a decode step is eight dispatches, and what is read elsewhere keeps its own',async()=>{
+  const run=async(options,set={},write)=>{
+    const b=Object.assign(new WebGPUBackend(fakeDevice()),set),rt=new ComputeRuntime(b),used=kernels(b),spec=layerSession(options),session=await rt.prepare(spec.program);
+    await session.run(spec.feeds(0),{readback:['out']});used.length=0;b.readFed=false;
+    await session.run(spec.feeds(1,write),{readback:['out']});assert.equal(b.readFed,true);rt.dispose();
+    return used.map(k=>k.replace(/ \d.*$/,''));
+  };
+  const rest=['attention_256_8','rowchain_16:q4_k','rms_64','rowchain_16:q4_k,q4_k','rowchain_16:q4_k'];
+  assert.deepEqual(await run({}),['rms_64','rows_16:q4_k q4_k q4_k>','heads',...rest]);
+  assert.deepEqual(await run({dtype:'f32'}),['rms_64','rows_16:f32 f32 f32>','heads',...rest.map(k=>k.replaceAll('q4_k','f32'))]);
+  // Rows the host cannot say are whole and new: the values on their own, then the graph's arithmetic.
+  assert.deepEqual(await run({},{},new Float32Array(40).fill(0.5)),['rms_64','rows_16:q4_k q4_k q4_k>','cache_mix','heads','cache_mix',...rest]);
+  assert.deepEqual(await run({},{},new Float32Array(40)),['rms_64','rows_16:q4_k q4_k q4_k>','heads',...rest],'nothing written, everything else computed');
+  // The query product, the turned keys, the values and the gate are outputs: none may vanish into a group.
+  const exposed=await run({expose:true});
+  assert.ok(!exposed.includes('heads')&&exposed.includes('rows_16:q4_k q4_k q4_k')&&!exposed.some(k=>k.endsWith('>'))&&!exposed.includes('rowchain_16:q4_k,q4_k'),`${exposed}`);
+  const apart=await run({},{beside:false});
+  assert.ok(apart.length===19&&!apart.some(k=>/^(heads|rows_|rowchain_)/.test(k)),`${apart.length}: ${apart}`);
 });
 test('WebGPU contract mock: a long step is submitted in parts, each with its own uniforms, and still read back once',async()=>{
   const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b),written=[];
@@ -235,7 +254,7 @@ test('WebGPU language-model helpers: open columns, written rows, and which produ
   assert.equal(rows(1,0, 0,0, 0,1, 0,0).plain,false,'a row between them is not written');
   assert.equal(rows(1,1, 0,0, 0,0, 0,0).plain,false,'two columns into one row');
   const n={batch:1,m:1,k:1024,n:151936};
-  for(const [form,kernel] of [[{},'row_f32_1'],[{bQuant:{dtype:'q4_k'}},'row_q4_k_1'],[{m:2},'row_f32_2']])assert.equal(rowPlan({...n,...form},true,65535).kernel,kernel);
-  assert.equal(rowPlan(n,false,65535).kernel,'row_plain_1');
+  for(const [form,kernel] of [[{},'row_f32_1_16'],[{bQuant:{dtype:'q4_k'}},'row_q4_k_1_16'],[{m:2},'row_f32_2_16'],[{k:1088},'row_f32_1_32'],[{k:3072},'row_f32_1_48'],[{k:8192},'row_f32_1_64']])assert.equal(rowPlan({...n,...form},true,65535).kernel,kernel);
+  assert.equal(rowPlan(n,false,65535).kernel,'row_plain_1_16');
   for(const other of [{m:3},{k:1000},{batch:2}])for(const bQuant of [undefined,{dtype:'q4_k'}])assert.equal(rowPlan({...n,...other,bQuant},true,65535),null);
 });
