@@ -171,6 +171,19 @@ test('WebGPU session mock: an eight-step run is one submit, one map, carries as 
   assert.equal(d.submits,1);assert.equal(d.copies.length,8*12+8);
   rt.dispose();
 });
+test('WebGPU mock: warm knows the kernel of every matmul, by itself or read through a transpose',async()=>{
+  const full=shape=>({op:'input',shape,data:new Float32Array(shape[0]*shape[1]).fill(1)}),T=a=>({op:'transpose',a}),by=(a,b)=>({op:'matmul',a,b});
+  // One row of a chunk of 16 picked out, a square, a long K split in parts, and transposes of A, of B and of the result.
+  for(const [name,...nodes] of [['row',full([1,16]),full([16,1024]),by(0,1)],['square',full([48,48]),full([48,48]),by(0,1)],['deep',full([2,4099]),full([4099,2]),by(0,1)],
+    ['a',full([48,40]),T(0),full([48,40]),by(1,2)],['b',full([40,48]),full([30,48]),T(1),by(0,2)],['out',full([40,48]),full([48,30]),by(0,1),T(2)]]){
+    const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b),used=kernels(b),program={version:2,nodes:nodes.map((n,id)=>({id,...n})),outputs:[{name:'y',id:nodes.length-1}]};
+    rt.warm(program);const started=[...b.pipelines.keys()];
+    await rt.execute(program);
+    assert.ok(used.some(k=>k.startsWith('matmul')),`${name}: ${used}`);
+    assert.deepEqual([...new Set(used)].filter(k=>k.startsWith('matmul')&&!started.includes(k)),[],`${name}: compiled only when first run`);
+    rt.dispose();
+  }
+});
 test('WebGPU mock: warm starts every kernel a session of the program goes on to run, and touches nothing else',async()=>{
   for(const options of [{},{tokens:64}]){
     const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b,{maxNodes:2048}),used=kernels(b),spec=layerSession(options);

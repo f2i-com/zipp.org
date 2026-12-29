@@ -1042,18 +1042,23 @@ export class WebGPUBackend {
    * than a whole prompt does, and are ready by its first step like this.
    */
   warm(items) {
-    for (const item of items) for (const name of item.kernel ? [item.kernel, ...(item.pieces ?? [])] : item.kind === 'node' ? this.kernelsOfNode(item.node) : kernelsOf(item.kind, item)) this.compile(name);
+    for (const item of items) for (const name of item.kernel ? [item.kernel, ...(item.pieces ?? [])] : item.kind === 'node' ? this.kernelsOfNode(item.node) :
+      item.kind === 'matmul' ? this.kernelsOfMatmul(item.node, item.transB, item.transA, item.transOut) : kernelsOf(item.kind, item)) this.compile(name);
   }
   /** The kernels an operation on its own will run on, where that is known before it runs (`warm`). */
   kernelsOfNode(n) {
-    if (n.op === 'matmul') {
-      const row = this.rowsFor(n, !!n.transposed);
-      return row ? [row.kernel] : this.tilesFor(n)?.kernels ?? [];
-    }
+    if (n.op === 'matmul') return this.kernelsOfMatmul(n, !!n.transposed, false, false);
     if (n.op === 'input') return this.sparseFeeds && n.fed && !n.quant && n.size >= SPARSE_FROM ? [this.vectorize ? 'fill4' : 'fill', 'scatter'] : [];
     if (n.op === 'take_rows') return [n.aQuant ? `take_${n.aQuant.dtype}` : 'index_select'];
     if (Object.hasOwn(BINARY, n.op)) return [this.vectorize && n.mode !== 'general' ? 'binary4' : 'binary'];
     return kernelsOf(n.op, n);
+  }
+  /** What `matmul` will dispatch for the same arguments. */
+  kernelsOfMatmul(n, transB, transA, transOut) {
+    const row = this.rowsFor(n, transB), tiles = row ? null : this.tilesFor(n);
+    if (row || tiles) return row ? [row.kernel] : tiles.kernels;
+    const {name, split} = this.squaresFor(n, transB, transA, transOut);
+    return split ? [name, 'reduce'] : [name];
   }
   async pipeline(name) { const entry = this.compile(name); await entry.ready; return entry; }
   /**
@@ -1215,20 +1220,15 @@ export class WebGPUBackend {
     }
     const tiles = this.tilesFor(n);
     if (tiles) { await runTiles(this, n, tiles, refs, out); return; }
-    const kernel = n.bQuant ? `matmul_${n.bQuant.dtype}` : matmulName(transB, transA, transOut, false);
-    const split = transOut ? null : this.splitParts(n);
-    const tile = n.bQuant ? 1 : this.tileFor(n.m, n.n, n.batch * (split ? split.parts : 1)), side = 16 * tile;
-    // The 16x16 kernel's deep-slice variant (`deepMatmul`) unless pinned off.
-    const suffix = tile !== 1 ? `_r${tile}` : this.deep !== false ? '_d' : '';
+    const {name, split, side} = this.squaresFor(n, transB, transA, transOut);
     if (!split) {
-      await this.dispatch(kernel + suffix, u => {u.set([n.m, n.k, n.n, n.batch], 16); u[8] = n.aBatchStride; u[9] = n.bBatchStride;},
+      await this.dispatch(name, u => {u.set([n.m, n.k, n.n, n.batch], 16); u[8] = n.aBatchStride; u[9] = n.bBatchStride;},
         refs, out, n.size, [Math.ceil(n.n / side), Math.ceil(n.m / side), n.batch]);
       return;
     }
     const {parts, chunk} = split, partials = this.alloc(n.size * parts);
-    const name = n.bQuant ? `${kernel}_split` : matmulName(transB, transA, false, true);
     try {
-      await this.dispatch(`${name}${suffix}`, u => {
+      await this.dispatch(name, u => {
         u.set([n.m, n.k, n.n, n.batch], 16);
         u[8] = n.aBatchStride; u[9] = n.bBatchStride; u[10] = chunk;
       }, refs, partials, n.size * parts, [Math.ceil(n.n / side), Math.ceil(n.m / side), n.batch * parts]);
@@ -1245,6 +1245,14 @@ export class WebGPUBackend {
    */
   rowsFor(n, transB = true) {
     return this.llm === false || this.matmulTile ? null : rowPlan(n, transB, this.device.limits.maxComputeWorkgroupsPerDimension);
+  }
+  /** The general kernel of a matmul: its name, the side of the square of outputs a workgroup computes, and how K is split. */
+  squaresFor(n, transB, transA, transOut) {
+    const split = transOut ? null : this.splitParts(n);
+    const tile = n.bQuant ? 1 : this.tileFor(n.m, n.n, n.batch * (split ? split.parts : 1));
+    const name = n.bQuant ? `matmul_${n.bQuant.dtype}${split ? '_split' : ''}` : matmulName(transB, transA, transOut, !!split);
+    // The 16x16 kernel's deep-slice variant (`deepMatmul`) unless pinned off.
+    return {name: name + (tile !== 1 ? `_r${tile}` : this.deep !== false ? '_d' : ''), split, side: 16 * tile};
   }
   /** The tiles a matmul over a weight in its blocks is dealt out in (webgpu-llm.mjs), or null. */
   tilesFor(n) { return this.llm === false || this.matmulTile ? null : tilePlan(n, this.device.limits.maxComputeWorkgroupsPerDimension); }
