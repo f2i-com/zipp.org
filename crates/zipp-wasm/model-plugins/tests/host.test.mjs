@@ -9,7 +9,8 @@ import {FileMapSource, sourceFromBundle, sourceFromFiles} from '../src/sources.m
 import {PluginRegistry} from '../src/plugins.mjs';
 import {openSafetensors, WeightStore} from '../src/safetensors.mjs';
 import {bindGraph} from '../src/bindings.mjs';
-import {ModelSession, sampleLogits, seededRandom} from '../src/session.mjs';
+import {ModelSession} from '../src/session.mjs';
+import {sampleLogits, seededRandom} from '../src/sampling.mjs';
 import {stepInputs} from '../src/decode.mjs';
 
 const encoder = new TextEncoder(), limits = resolveLimits();

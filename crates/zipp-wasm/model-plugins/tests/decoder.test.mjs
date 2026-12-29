@@ -10,6 +10,7 @@ import {fileURLToPath} from 'node:url';
 import {PluginRegistry, openGGUF, WeightStore, CachedDecoder, prepareDecode, stepInputs,
         resolveLimits, sampleLogits, seededRandom} from '../src/index.mjs';
 import {sourceDirectory} from './helpers.mjs';
+import {nextToken} from '../../gpu-lab/src/kernel-math.mjs';
 
 const modelPath = process.env.ZIPP_QWEN3_MODEL
   ?? fileURLToPath(new URL('fixtures/tiny-qwen3.gguf', import.meta.url));
@@ -169,6 +170,69 @@ test('a cached decoder runs a prompt in chunks and carries on from it', {skip: !
     assert.match(failing.chunkUnavailable, /no chunk today/);
     failing.dispose();
   });
+
+  const AHEAD = {steps: 6, ms: 1e9, first: 3};
+  const all = async (decoder, prompt, options) => {
+    const tokens = [], sizes = []; let step;
+    for (const run = decoder.generate(prompt, options); !(step = await run.next()).done;) { tokens.push(...step.value.tokens); sizes.push(step.value.tokens.length); }
+    return {tokens, sizes, why: step.value};
+  };
+  const lively = {temperature: 1.5, topK: 50, topP: 0.98, repetitionPenalty: 1.3};
+  await t.test('several tokens a submission are the tokens the host would have chosen', async () => {
+    const ahead = await open_({chunk: 4, worth: 2, ahead: AHEAD}), host = await open_({chunk: 4, worth: 2, ahead: null}), said = new Set();
+    for (const [i, options] of [{}, {repetitionPenalty: 1.4}, lively, {...lively, penaltyWindow: 3}, {temperature: 0.8, topK: 1}, {...lively, penaltyWindow: 100},
+      {temperature: 1, topK: 0, topP: 0.9}].entries()) {
+      const prompt = words.slice(i, i + 9), run = decoder => all(decoder, prompt, {maxNewTokens: 14, ...options, random: seededRandom(i + 3)});
+      const a = await run(ahead), h = await run(host);
+      assert.deepEqual(a.tokens, h.tokens, JSON.stringify(options)); assert.equal(a.why, 'length'); assert.equal(a.tokens.length, 14);
+      assert.ok(h.sizes.every(n => n === 1)); assert.deepEqual(ahead.tokens, host.tokens); assert.deepEqual(ahead.tokens, [...prompt, ...a.tokens.slice(0, -1)]);
+      // Top-k 0 is every token there is, which only the host chooses from.
+      assert.deepEqual(a.sizes, i === 6 ? Array(14).fill(1) : a.sizes); if (i !== 6) assert.ok(Math.max(...a.sizes) > 1, `${a.sizes}`);
+      said.add(a.tokens.join(' '));
+    }
+    assert.ok(said.size > 4); assert.equal(ahead.selfFeedingUnavailable, null);
+    // What it ran is really in the caches.
+    assert.deepEqual((await ahead.next(5)).logits, await reference([...ahead.tokens]));
+    ahead.dispose(); host.dispose();
+  });
+  await t.test('a stop inside a run, and the end of the context', async () => {
+    const decoder = await open_({chunk: 4, worth: 2, ahead: AHEAD}), prompt = words.slice(0, 7), options = {...lively, maxNewTokens: 12};
+    const whole = (await all(decoder, prompt, {...options, random: seededRandom(4)})).tokens, at = whole.findIndex((id, i) => i > 4 && whole.indexOf(id) === i);
+    const cut = await all(decoder, prompt, {...options, stop: [whole[at]], random: seededRandom(4)});
+    assert.equal(cut.why, 'stop'); assert.deepEqual(cut.tokens, whole.slice(0, at)); assert.deepEqual(decoder.tokens, [...prompt, ...cut.tokens]);
+    // The device ran on past the stop. Nothing after it counts for the next prompt.
+    const again = [...prompt, ...cut.tokens, 3, 1, 4];
+    assert.deepEqual((await decoder.prompt(again)).logits, await reference(again));
+    const full = await all(decoder, prompt, {...options, maxNewTokens: 1000});
+    assert.equal(full.why, 'context'); assert.equal(decoder.position, CONTEXT); assert.equal(full.tokens.length, CONTEXT - prompt.length + 1);
+    await assert.rejects(decoder.more(1), {code: 'CONTEXT'});
+    assert.deepEqual(await all(decoder, prompt, {maxNewTokens: 0}), {tokens: [], sizes: [], why: 'length'});
+    await decoder.prompt(prompt);
+    await assert.rejects(decoder.more(1, {topP: 0}), {code: 'SAMPLING'}); await assert.rejects(decoder.more(1, {count: 0}), {code: 'LIMIT'});
+    decoder.dispose();
+  });
+  await t.test('a token the device cannot choose is the host\'s, and so is every one where it refuses the graph', async () => {
+    // A runtime whose self-feeding sessions give `code` for their `nth` token, or refuse to be prepared.
+    const spoilt = (nth, code) => new Proxy(runtime, {get(target, name) {
+      if (name !== 'prepare') return typeof target[name] === 'function' ? target[name].bind(target) : target[name];
+      return async (program, options) => {
+        if (program.version === 5 && nth === null) throw Object.assign(Error('no such kernel'), {code: 'UNSUPPORTED'});
+        const session = await target.prepare(program, options), run = session.run.bind(session);
+        if (program.version === 5) session.run = async (steps, more) => { const out = await run(steps, more); if (nth-- === 0) out.steps[1].outputs.next_token.data[0] = code; return out; };
+        return session;
+      };
+    }});
+    const prompt = words.slice(0, 7), options = () => ({...lively, maxNewTokens: 12, random: () => 0.3}), host = await open_({ahead: null}), expected = await all(host, prompt, options());
+    for (const nth of [0, 1, null]) {
+      const decoder = await open_({runtime: spoilt(nth, -2), ahead: AHEAD}), got = await all(decoder, prompt, options());
+      assert.deepEqual(got.tokens, expected.tokens, `${nth}`);
+      if (nth === null) { assert.match(decoder.selfFeedingUnavailable, /UNSUPPORTED: no such kernel/); assert.ok(got.sizes.every(n => n === 1)); }
+      decoder.dispose();
+    }
+    const broken = await open_({runtime: spoilt(0, -1), ahead: AHEAD});
+    await assert.rejects(all(broken, prompt, options()), /Non-finite logits/);
+    broken.dispose(); host.dispose();
+  });
 });
 
 // The sampler as it was: it sorted the vocabulary for either cut.
@@ -217,6 +281,9 @@ test('sampling without sorting the vocabulary draws what sorting it did', () => 
       for (const repetitionPenalty of [1, 1.3]) {
         assert.equal(sampleLogits(logits, {...options, recent, repetitionPenalty}), sorting(logits, {...options, recent, repetitionPenalty}),
           JSON.stringify({n, topK, topP, temperature, repetitionPenalty, r}));
+        // gpu-lab's `next_token` is the same choice, among at most 256 tokens and by rank.
+        if (temperature === 0 || (topK >= 1 && topK <= 256 && topK < n)) assert.equal(nextToken(Float32Array.from(logits), recent, [temperature, topK, topP, repetitionPenalty, r]),
+          sampleLogits(Float32Array.from(logits), {...options, recent, repetitionPenalty}), JSON.stringify({n, topK, topP, temperature, repetitionPenalty, r}));
         drawn++;
       }
     }

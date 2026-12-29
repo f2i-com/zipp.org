@@ -197,6 +197,6 @@ test('graphs without version-4 operations are unchanged and still run labelled 4
   const g = builder(), x = g.input([1, -2, 3]);
   const program = {...g.program({r: g.op('relu', x)}), version: 4};
   for (const rt of [cpu, wasm]) assert.deepEqual((await rt.execute(program)).outputs.r.data, [1, 0, 3]);
-  assert.throws(() => validateProgram({...program, version: 5}), protoErr);
+  assert.throws(() => validateProgram({...program, version: 6}), protoErr);
 });
 test.after(() => { cpu.dispose(); wasm.dispose(); });

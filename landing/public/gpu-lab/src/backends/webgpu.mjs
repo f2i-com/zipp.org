@@ -1,5 +1,5 @@
 import {check, ComputeError, DEFAULT_LIMITS} from '../graph.mjs';
-import {llmGroups, llmKernel, rowPlan, openColumns, writtenRows, decodeFour} from './webgpu-llm.mjs';
+import {llmGroups, llmKernel, rowPlan, openColumns, writtenRows, decodeFour, chooseToken} from './webgpu-llm.mjs';
 const UNSUPPORTED=new Set(['matmul_fixed']);
 
 // Every kernel reads its shape and scalars from this uniform block, so one
@@ -75,7 +75,10 @@ fn tanh_s(x: f32) -> f32 {
 const io = (inputs, outputs = ['O'], vec4 = false) => inputs.map((name, i) => {
   const [id, type = vec4 ? 'vec4<f32>' : 'f32'] = name.split(':');
   return `@group(0) @binding(${i + 1}) var<storage, read> ${id}: array<${type}>;`;
-}).join('\n') + outputs.map((name, i) => `\n@group(0) @binding(${inputs.length + 1 + i}) var<storage, read_write> ${name}: array<${vec4 ? 'vec4<f32>' : 'f32'}>;`).join('');
+}).join('\n') + outputs.map((name, i) => {
+  const [id, type = vec4 ? 'vec4<f32>' : 'f32'] = name.split(':');
+  return `\n@group(0) @binding(${inputs.length + 1 + i}) var<storage, read_write> ${id}: array<${type}>;`;
+}).join('');
 const each = body => `@compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let i = flat(gid, nwg);
@@ -1499,6 +1502,9 @@ export class WebGPUBackend {
           await this.dispatch(n.op, u => {u[0] = n.size; u[3] = n.count; u[16] = n.len; u[17] = n.inner;}, refs, out, n.size,
             n.op === 'index_add' ? [Math.min(rows, limit), Math.ceil(rows / limit), 1] : null); break;
         }
+        case 'take_rows':
+          await this.dispatch(n.aQuant ? `take_${n.aQuant.dtype}` : 'index_select', u => {u[0] = n.size; u[3] = n.count; u[16] = n.len; u[17] = n.inner;}, refs, out, n.size); break;
+        case 'next_token': await chooseToken(this, n, refs, out); break;
         case 'gather':
           await this.dispatch('gather_axis', u => {u[0] = n.size; u.set(n.dims, 4); u.set(n.srcStrides, 8); u[16] = n.axisStride; u[17] = n.len;}, refs, out, n.size); break;
         case 'scatter_add':

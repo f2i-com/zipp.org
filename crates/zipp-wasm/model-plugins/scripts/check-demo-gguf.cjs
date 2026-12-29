@@ -34,7 +34,7 @@ const MODEL = process.env.MODEL || 'E:/models/qwen3-0.6b-q4_k_m.gguf';
   const started = Date.now();
   try {
     await page.waitForFunction(
-      () => /Finished|Stopped|^[A-Z]+:/.test(document.getElementById('status').textContent.trim()),
+      () => /Finished|Stopped|^[A-Z]+:|^(Use|Choose) /.test(document.getElementById('status').textContent.trim()),
       null, {timeout: 300000});
   } catch { /* fall through to report whatever the page shows */ }
   const status = (await page.textContent('#status')).trim();

@@ -43,7 +43,9 @@ $('cancel').addEventListener('click',()=>stop('Stopped. Model engine and Worker 
 $('run').addEventListener('click',()=>{
   try{
     const selection=$('source').value,maxNewTokens=Number($('count').value);
-    if(!Number.isInteger(maxNewTokens)||maxNewTokens<0||maxNewTokens>128)throw Error('Use 0–128 new tokens.');
+    // A GGUF model's own cache ends a run that is longer than it holds.
+    const most=selection==='gguf'?1000:128;
+    if(!Number.isInteger(maxNewTokens)||maxNewTokens<0||maxNewTokens>most)throw Error(`Use 0–${most} new tokens.`);
     const payload={type:'run',selection,backend:$('backend').value,prompt:$('prompt').value,maxNewTokens};
     if(selection==='gguf'){
       const file=$('gguf').files[0];

@@ -364,6 +364,72 @@ export async function prepareDecode(template, weights, limits, {quantize = null,
   };
 }
 
+/**
+ * `plan` (a decode step of a whole model) made to feed itself: each step's
+ * token is the one the step before it chose, so a host can submit several and
+ * read back only the tokens. Nothing of the plugin's is needed for it: the row
+ * it asked the host to gather is read on the device (`take_rows`), and its
+ * logits go into a `next_token` in place of a readback.
+ *
+ * The first step of a run is fed the token and the tokens to penalise
+ * (`start`); the rest carry them. Weights and caches are `plan`'s own arrays
+ * and names, for a session prepared with gpu-lab's `share`.
+ */
+export async function prepareSelfFeeding(plan, weights, limits, {recent = 64} = {}) {
+  check(plan.tokens === 1, 'SHAPE', 'Only a decode step of one token can feed itself');
+  integer(recent, 1, 1024, 'Recent tokens');
+  const rows = plan.steps.filter(step => step.slot === 'rows' && step.index === 'token'), logits = plan.program.outputs.find(o => o.name === 'logits');
+  check(rows.length === 1 && logits, 'FORMAT', 'A graph that takes no token, or gives no logits, cannot feed itself');
+  const [{node: gathered, tensor}] = rows, [vocab, width] = weights.info(tensor).shape, scores = plan.program.nodes[logits.id];
+  // The table as the model's own head has it, when they are one tensor.
+  let table = plan.bound.get(`matrix false ${tensor}`) ?? plan.bound.get(`tensor false ${tensor}`);
+  if (!table) {
+    if (residentDtype(weights, tensor) === null) table = {data: await weights.tensor(tensor)};
+    else { const {dtype, bytes} = await weights.blocks(tensor); table = {data: bytes, dtype}; }
+  }
+  const nodes = [], add = node => nodes.push({id: nodes.length, ...node}) - 1, input = (shape, more) => add({op: 'input', shape, ...more});
+  const at = {table: input([vocab, width], table.dtype ? {dtype: table.dtype, data: table.data} : {data: table.data}),
+    token: input([1], {carry: 'next_token'}), recent: input([recent], {carry: 'recent_tokens'}), mark: input([recent]), settings: input([5])};
+  // The plan's nodes in their order, a few places on.
+  const shift = nodes.length;
+  for (const node of plan.program.nodes) {
+    if (node.id === gathered) { add({op: 'take_rows', a: at.table, b: at.token}); continue; }
+    const moved = {...node}; delete moved.id;
+    for (const ref of ['a', 'b', 'c']) if (Number.isInteger(moved[ref])) moved[ref] += shift;
+    add(moved);
+  }
+  check(plan.program.nodes[gathered].shape[0] === 1 && scores !== undefined, 'SHAPE', 'A decode step takes one row');
+  // The token this step was given takes its place among the recent ones: `mark` names the place, or none.
+  const kept = add({op: 'mul', a: at.recent, b: add({op: 'sub', a: add({op: 'full', shape: [], value: 1}), b: at.mark})});
+  const listed = add({op: 'add', a: kept, b: add({op: 'mul', a: at.mark, b: at.token})});
+  const next = add({op: 'next_token', a: logits.id + shift, b: listed, c: at.settings});
+  return {
+    program: {version: 5, nodes, outputs: [...plan.program.outputs.filter(o => o !== logits).map(o => ({name: o.name, id: o.id + shift})),
+      {name: 'next_token', id: next}, {name: 'recent_tokens', id: listed}]},
+    steps: plan.steps.filter(step => step !== rows[0]).map(step => ({...step, node: step.node + shift})),
+    context: plan.context, tokens: 1, blocks: plan.blocks, resident: [...plan.resident, 'recent_tokens'], recent, vocab, at,
+  };
+}
+
+/**
+ * The inputs of one step of a self-feeding plan at `position`. `settings`:
+ * temperature, top-k, top-p, repetition penalty and a draw. `start`: `{token,
+ * recent}` for the first step of a run, `recent` the last tokens up to and
+ * including `token`.
+ */
+export async function selfFeedingInputs(plan, weights, {position, settings, start}) {
+  const {inputs} = await stepInputs(plan, weights, {position}), {at, recent} = plan, mark = new Float32Array(recent);
+  inputs[at.settings] = Float32Array.from(settings);
+  if (start) {
+    // A token stays where its position puts it, which is where a later one replaces it.
+    const last = start.recent.slice(-recent), list = new Float32Array(recent).fill(-1);
+    last.forEach((id, i) => { list[(position - (last.length - 1 - i) + recent) % recent] = id; });
+    inputs[at.token] = Float32Array.of(start.token); inputs[at.recent] = list;
+  } else mark[position % recent] = 1;
+  inputs[at.mark] = mark;
+  return {inputs};
+}
+
 /** What a stage says it is, so a peer can refuse one it should not accept.
  *
  * Checked on the way in rather than trusted, because a manifest travels with a

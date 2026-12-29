@@ -5,6 +5,7 @@ import {readJSON, readAll} from './sources.mjs';
 import {openSafetensors, WeightStore} from './safetensors.mjs';
 import {bindGraph} from './bindings.mjs';
 import {CachedDecoder} from './decoder.mjs';
+import {sampleLogits, seededRandom} from './sampling.mjs';
 
 function validateModel(manifest, plugin, limits) {
   fields(manifest, ['format', 'version', 'architecture', 'checkpoint_format', 'config', 'tokenizer', 'weights', 'license'],
@@ -131,120 +132,6 @@ async function discoverShards(source, limits) {
 function parseReply(reply, limit) {
   check(typeof reply === 'string', 'PLUGIN', 'Plugin hook must return a JSON string');
   return parseJSON(reply, {maxChars: limit});
-}
-export function seededRandom(seed = 1) {
-  integer(seed, 0, 0xffffffff, 'Sampling seed'); let state = seed >>> 0;
-  return () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state / 4294967296; };
-}
-/**
- * One token from a row of logits.
- *
- * Four controls, applied in the order llama.cpp applies them, because the order
- * changes the answer: a repetition penalty, then top-k, then top-p, then
- * temperature. Every default is inert -- no penalty, no truncation, greedy --
- * so a caller that asks for nothing gets the most likely token, which is what
- * an oracle comparison wants.
- *
- * `recent` is the token ids to penalise, usually the tail of what has been
- * produced so far. The penalty is the CTRL form: divide a positive logit,
- * multiply a negative one, so a token already used has to be *more* likely
- * than before to be chosen again. It applies to greedy decoding too, which is
- * the case that needs it most -- taking the most likely token every time is
- * exactly how a small model ends up saying "yes, again, again, again".
- */
-export function sampleLogits(logits, {temperature = 0, topK = 0, topP = 1,
-    repetitionPenalty = 1, recent = null, random = Math.random} = {}) {
-  check(logits.length > 0, 'SHAPE', 'Empty logits');
-  check(Number.isFinite(temperature) && temperature >= 0 && temperature <= 100, 'SAMPLING', 'Invalid temperature');
-  check(Number.isFinite(topP) && topP > 0 && topP <= 1, 'SAMPLING', 'top-p is above zero and at most one');
-  check(Number.isFinite(repetitionPenalty) && repetitionPenalty >= 1 && repetitionPenalty <= 4,
-    'SAMPLING', 'A repetition penalty is between one and four');
-  integer(topK, 0, logits.length, 'topK');
-  let best = 0;
-  for (let i = 0; i < logits.length; i++) {
-    const value = logits[i];
-    if (!Number.isFinite(value)) check(false, 'NUMBER', 'Non-finite logits');
-    if (value > logits[best]) best = i;
-  }
-
-  // Penalise what has already been said. The caller's array is never touched.
-  let scores = logits;
-  if (repetitionPenalty !== 1 && recent && recent.length) {
-    scores = Float32Array.from(logits);
-    const seen = new Set();
-    for (const id of recent) {
-      integer(id, 0, logits.length - 1, 'Recent token id');
-      if (seen.has(id)) continue;
-      seen.add(id);
-      scores[id] = scores[id] > 0 ? scores[id] / repetitionPenalty : scores[id] * repetitionPenalty;
-    }
-    best = 0;
-    for (let i = 1; i < scores.length; i++) if (scores[i] > scores[best]) best = i;
-  }
-  if (temperature === 0) return best;
-
-  // Neither cut sorts the vocabulary: that is 152 thousand entries for the
-  // few dozen that are kept.
-  let indices = topK > 0 && topK < scores.length ? highest(scores, topK) : Int32Array.from(scores, (_, i) => i);
-
-  if (topP < 1) {
-    // The smallest set of most likely tokens whose probability reaches topP.
-    // Sorted here even when top-k did not, because a prefix of an unsorted
-    // list is not a nucleus. Measured before temperature, which comes last:
-    // a nucleus taken from the tempered distribution would shrink as the
-    // temperature fell, and that is a different sampler.
-    const plain = Float64Array.from(indices, i => Math.exp(scores[i] - scores[best]));
-    const total = plain.reduce((a, b) => a + b, 0);
-    // In order, but only among those above a cut that falls until enough are.
-    let kept, cumulative, cut = 2 ** -10;
-    do {
-      const order = [];
-      for (let at = 0; at < plain.length; at++) if (plain[at] >= cut) order.push(at);
-      order.sort((a, b) => plain[b] - plain[a] || indices[a] - indices[b]);
-      kept = []; cumulative = 0;
-      for (const at of order) {
-        kept.push(indices[at]);
-        cumulative += plain[at] / total;
-        if (cumulative >= topP) break;
-      }
-      cut = cut > 2 ** -40 ? cut / 1024 : 0;
-    } while (cumulative < topP && kept.length < plain.length);
-    indices = kept;
-  }
-
-  // Subtract before dividing: even a tiny positive temperature cannot overflow
-  // the maximum logit to +Infinity. Negative differences may underflow to -Inf.
-  const probs = Float64Array.from(indices, i => Math.exp((scores[i] - scores[best]) / temperature));
-
-  const sum = probs.reduce((a, b) => a + b, 0), r = random();
-  check(Number.isFinite(r) && r >= 0 && r < 1, 'SAMPLING', 'Random source must return [0,1)');
-  let pick = r * sum;
-  for (let i = 0; i < indices.length; i++) { pick -= probs[i]; if (pick < 0) return indices[i]; }
-  return indices[indices.length - 1];
-}
-
-/** The `count` highest of `scores`, highest first and the lower id first among
- * equals: a heap with the last of them at its root, which most ids never enter. */
-function highest(scores, count) {
-  const heap = new Int32Array(count), after = (a, b) => scores[a] < scores[b] || (scores[a] === scores[b] && a > b);
-  const sink = id => {
-    let at = 0;
-    for (;;) {
-      let child = 2 * at + 1;
-      if (child >= count) break;
-      if (child + 1 < count && after(heap[child + 1], heap[child])) child++;
-      if (!after(heap[child], id)) break;
-      heap[at] = heap[child]; at = child;
-    }
-    heap[at] = id;
-  };
-  for (let id = 0; id < count; id++) {
-    let at = id;
-    for (let up; at > 0 && after(id, heap[up = (at - 1) >> 1]); at = up) heap[at] = heap[up];
-    heap[at] = id;
-  }
-  for (let id = count; id < scores.length; id++) if (after(heap[0], id)) sink(id);
-  return heap.sort((a, b) => scores[b] - scores[a] || a - b);
 }
 
 /** One approved Python plugin and one local model per engine/session.
@@ -393,7 +280,8 @@ export class ModelSession {
       // can keep showing what it approved rather than losing it after loading.
       ...(this.#native ? {unpinned: this.#native} : {}),
       ...(this.#decodeUnavailable ? {decodeUnavailable: this.#decodeUnavailable} : {}),
-      ...(this.#decode?.chunkUnavailable ? {chunkUnavailable: this.#decode.chunkUnavailable} : {})};
+      ...(this.#decode?.chunkUnavailable ? {chunkUnavailable: this.#decode.chunkUnavailable} : {}),
+      ...(this.#decode?.selfFeedingUnavailable ? {selfFeedingUnavailable: this.#decode.selfFeedingUnavailable} : {})};
   }
   #live() { check(!this.#closed && !this.#engine.disposed, 'DISPOSED', 'Model session is closed'); }
   #call(name, args) { this.#live(); this.#engine.renewInstructionBudget(); return this.#engine.pythonCall(name, args); }
@@ -453,22 +341,19 @@ export class ModelSession {
    * is written before it is ever unmasked, so nothing stale is read -- and what
    * they already hold of a prompt is not run again. */
   async #generateCached(decode, tokens, {maxNewTokens, temperature, topK, random, signal, onToken}) {
-    const next = async run => {
-      const out = await run;
-      check(out.logits.length === this.#description.vocab_size, 'SHAPE', 'A decode graph must return logits shaped [1, vocab_size]');
-      return out;
-    };
-    let out = await next(decode.prompt(tokens, {between: () => { abortCheck(signal); this.#live(); }}));
-    const generated = []; let finishReason = 'length';
-    for (let i = 0; i < maxNewTokens; i++) {
-      const token = sampleLogits(out.logits, {temperature, topK, random});
-      if (token === this.#model.tokenizer.eos_token_id) { finishReason = 'eos'; break; }
-      generated.push(token);
-      // The whole text again for every token, in Python: only where it is shown.
-      if (onToken) await onToken({token, text: this.#text(generated), count: generated.length, backend: out.backend});
+    const run = decode.generate(tokens, {maxNewTokens, temperature, topK, random, stop: [this.#model.tokenizer.eos_token_id], vocabulary: this.#description.vocab_size,
+      between: () => { abortCheck(signal); this.#live(); }});
+    const generated = []; let finishReason, out;
+    for (;;) {
+      const {value, done} = await run.next();
+      if (done) { finishReason = value === 'stop' ? 'eos' : value; break; }
+      out = value;
+      for (const token of value.tokens) {
+        generated.push(token);
+        // The whole text again for every token, in Python: only where it is shown.
+        if (onToken) await onToken({token, text: this.#text(generated), count: generated.length, backend: out.backend});
+      }
       abortCheck(signal); this.#live();
-      if (decode.position >= decode.context) { finishReason = 'context'; break; }
-      out = await next(decode.next(token));
     }
     return {text: generated.length ? this.#text(generated) : '', tokens: generated, finishReason, backend: out?.backend ?? this.info.backend,
       stats: out?.stats ?? null, cached: true};

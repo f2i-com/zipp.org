@@ -1,6 +1,6 @@
 import {createRuntime} from '../src/runtime.mjs';
 import {opCases, mlpTrainingStep, mlpSessionProgram, dropoutSessionProgram, embeddingSessionProgram, seeded} from './ml-cases.mjs';
-import {llmCases, exactMatmuls, decodeSession} from './llm-cases.mjs';
+import {llmCases, exactMatmuls, decodeSession, generationCases, selfFedSession} from './llm-cases.mjs';
 import {decodeQ4K, Q4_K_BLOCK, Q4_K_BYTES} from '../src/quant.mjs';
 const input=(id,data,shape=[data.length])=>({id,op:'input',shape,data});
 const program=nodes=>({version:1,nodes,outputs:[{name:'result',id:nodes.length-1}]});
@@ -179,6 +179,20 @@ async function steady(runtime){
   }
   return 0;
 }
+/** Eight steps in one run choose what eight runs of one step do, and what the reference does. */
+async function selfFed(runtime,reference){
+  for(const dtype of ['q4_k','q6_k','f32'])for(const settings of [[0,0,1,1,0],[0,0,1,1.5,0],[0.9,20,0.9,1.2,0.4]]){
+    const spec=selfFedSession({dtype}),start={token:7,recent:[7,-1,-1,-1]},feeds=Array.from({length:8},(_,i)=>spec.step(i,settings,i===0?start:undefined)),said=[];
+    for(const [rt,together] of [[reference,true],[runtime,true],[runtime,false]]){
+      const session=await rt.prepare(spec.program),tokens=[];
+      try{for(const steps of together?[feeds]:feeds.map(f=>[f]))for(const step of (await session.run(steps,{readback:['token']})).steps)tokens.push(step.outputs.token.data[0]);}
+      finally{session.dispose();}
+      said.push(tokens.join(' '));
+    }
+    if(new Set(said).size!==1||new Set(said[0].split(' ')).size<3)throw Error(`${dtype} ${settings}: ${said.join(' | ')}`);
+  }
+  return 0;
+}
 export async function checkBackend(backend,options={}){
   let runtime,reference;
   try{runtime=await createRuntime({backend,...options});}
@@ -186,7 +200,8 @@ export async function checkBackend(backend,options={}){
   const report={backend,status:'passed',passed:0,info:runtime.info(),checks:[]};
   try{
     reference=await createRuntime({backend:'cpu-js'});
-    for(const [name,p] of cases()) {
+    const generates=!runtime.impl.unsupported?.().has('next_token');
+    for(const [name,p] of [...cases(),...(generates?generationCases():[])]) {
       try {
         const actual=await runtime.execute(p),expected=await reference.execute(p),maxAbsError=compare(actual,expected,2e-4,name.startsWith('exact '));
         report.checks.push({name,status:'passed',maxAbsError,totalWallMs:actual.stats.totalWallMs});report.passed++;
@@ -198,6 +213,7 @@ export async function checkBackend(backend,options={}){
       ['prepared prompt chunks and decode steps sharing weights and caches',sharedDecode],
       ['matmuls agree in every bit whatever form their weight has',matmulForms],
       // Only where invocations run side by side: a single thread has nothing to race.
+      ...(generates?[['a session that feeds itself its own tokens, in one run and in many',selfFed]]:[]),
       ...(['webgpu','webgl2'].includes(backend)?[['a prompt chunk and long softmaxes give the same bits every time',steady]]:[])]){
       try{const maxAbsError=await run(runtime,reference);report.checks.push({name,status:'passed',maxAbsError});report.passed++;}
       catch(error){report.status='failed';report.checks.push({name,status:'failed',error:String(error.message)});}

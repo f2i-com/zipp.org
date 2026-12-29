@@ -86,6 +86,62 @@ export function llmCases() {
 }
 
 /**
+ * `take_rows` and `next_token` (version 5), for a backend that has them. The
+ * expected token is the reference's own, so a draw is kept clear of a border
+ * between two tokens by drawing from few, unlike logits.
+ */
+export function generationCases() {
+  const cases = [], rnd = seeded(77), draw = () => rnd(0, 1);
+  const input = (id, data, shape = [data.length]) => ({id, op: 'input', shape, data: Float32Array.from(data)});
+  const choose = (name, logits, recent, settings) => cases.push([`next_token: ${name}`, {version: 5, nodes: [
+    input(0, logits, [1, logits.length]), input(1, recent), input(2, settings), {id: 3, op: 'next_token', a: 0, b: 1, c: 2}], outputs: [{name: 'token', id: 3}]}]);
+  const logits = size => Float32Array.from({length: size}, () => rnd(-12, 12)), empty = [-1, -1];
+  for (const size of [1, 7, 300, 1024, 1025, 5000, 60000]) {
+    const row = logits(size), some = [...row.keys()].sort((a, b) => row[b] - row[a]).slice(0, 6).concat(-1, -1);
+    choose(`the highest of ${size}`, row, empty, [0, 0, 1, 1, 0]);
+    choose(`the highest of ${size}, six penalised`, row, some, [0, 0, 1, 1.3, 0]);
+    for (const [t, k, p] of [[0.8, 40, 0.95], [1, 1, 1], [1.5, 256, 1], [0.7, 200, 0.6], [2, 3, 0.01]])
+      choose(`${size} logits, temperature ${t}, top-k ${k}, top-p ${p}`, row, some, [t, k, p, 1.1, draw()]);
+  }
+  choose('the first among equals', [1, 5, 2, 5, 5, 0], empty, [0, 0, 1, 1, 0]);
+  choose('top-k among equals keeps the lowest ids', Array(600).fill(2), empty, [1, 3, 1, 1, 0.9]);
+  choose('a draw of zero, and one just below one', [3, 2, 1], empty, [1, 3, 1, 1, 0]);
+  choose('a draw just below one', [3, 2, 1], empty, [1, 3, 1, 1, 1 - 2 ** -24]);
+  choose('a negative logit is penalised downwards', [-1, -1.05, -9], [0, -1], [0, 0, 1, 1.2, 0]);
+  choose('a temperature near zero', [3, 2.9, 1], empty, [1e-6, 3, 1, 1, 0.5]);
+  // Rows of a table in each of its forms, one row twice and the last one.
+  const index = [3, 0, 8, 3];
+  const rows = (name, table) => cases.push([`take_rows: ${name}`, {version: 5, nodes: [{id: 0, op: 'input', shape: [9, 512], ...table}, input(1, index), {id: 2, op: 'take_rows', a: 0, b: 1}], outputs: [{name: 'rows', id: 2}]}]);
+  rows('float32', {data: Float32Array.from({length: 9 * 512}, () => rnd(-2, 2))});
+  for (const dtype of ['q4_k', 'q6_k']) rows(dtype, {dtype, data: quantized(dtype, 9 * 512, 6).blocks});
+  return cases;
+}
+/**
+ * A session that feeds itself: token -> its row of a table -> a matmul -> the
+ * next token, `recent` carried beside it. Run in one submission or many it
+ * says the same.
+ */
+export function selfFedSession({vocab = 300, width = 256, dtype = 'q4_k', recent = 4} = {}) {
+  const table = {shape: [vocab, width], ...(dtype === 'f32' ? {data: quantized('q4_k', vocab * width, 9).floats} : {dtype, data: quantized(dtype, vocab * width, 9).blocks})};
+  const nodes = [], add = n => nodes.push({id: nodes.length, ...n}) - 1;
+  const weight = add({op: 'input', ...table}), token = add({op: 'input', shape: [1], carry: 'token'}), past = add({op: 'input', shape: [recent], carry: 'recent'});
+  const mark = add({op: 'input', shape: [recent]}), settings = add({op: 'input', shape: [5]}), nudge = add({op: 'input', shape: [1, width]});
+  // Unlike logits for unlike rows: with the table itself as the head, its longest row wins every time.
+  const signs = seeded(8), head = add({op: 'input', shape: [vocab, width], data: Float32Array.from({length: vocab * width}, () => signs(-1, 1))});
+  const row = add({op: 'add', a: add({op: 'take_rows', a: weight, b: token}), b: nudge}), one = add({op: 'full', shape: [], value: 1});
+  const list = add({op: 'add', a: add({op: 'mul', a: past, b: add({op: 'sub', a: one, b: mark})}), b: add({op: 'mul', a: mark, b: token})});
+  const next = add({op: 'next_token', a: add({op: 'matmul', a: row, b: head, transposed: true}), b: list, c: settings});
+  const rnd = seeded(31);
+  return {program: {version: 5, nodes, outputs: [{name: 'token', id: next}, {name: 'recent', id: list}]},
+    /** Step `i`'s inputs; the first of a run is also given the token and the recent ones. */
+    step(i, settingsOf, start) {
+      const at = Float32Array.from({length: recent}, (_, j) => +(start === undefined && j === i % recent));
+      return {inputs: {[mark]: at, [settings]: Float32Array.from(settingsOf), [nudge]: Float32Array.from({length: width}, () => rnd(-0.5, 0.5)),
+        ...(start ? {[token]: Float32Array.of(start.token), [past]: Float32Array.from(start.recent)} : {})}};
+    }};
+}
+
+/**
  * Matmuls that must agree in every bit on one backend: a weight as blocks, as
  * the float32 values they hold, stored the other way round, and read through a
  * transpose. `[name, {output: program}]`.

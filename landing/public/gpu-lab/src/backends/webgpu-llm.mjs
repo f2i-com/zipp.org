@@ -14,7 +14,9 @@
  * - `attention`: scores, scale, mask, softmax and the weighted sum of one
  *   attention in one dispatch, over only the columns the mask leaves open;
  * - `cache`: a carried cache's written rows, in place;
- * - `softmaxWide`: a long row's softmax spread over a workgroup.
+ * - `softmaxWide`: a long row's softmax spread over a workgroup;
+ * - `take`: rows of a table still in its blocks (`take_rows`);
+ * - `chooseToken`: the next token, chosen where the logits are (`next_token`).
  *
  * The graph is unchanged: `llmGroups` recognises these where a plan spells
  * them out in the protocol's own operations, and only where nothing else reads
@@ -268,6 +270,122 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
   O[at] = O[at] * (1.0 - written) + fresh;
 }`, ['O'], {threads: 64}];
 
+/** Whole rows of a [N = g.x, K = g.y] table in its blocks, by the index I. */
+const take = format => [['B:u32', 'I'], `${decodeFour(format)}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let i = gid.x + gid.y * nwg.x * 64u;
+  if (i >= P.n / 4u) { return; }
+  let k = (i * 4u) % P.g.y; let row = u32(clamp(i32(I[(i * 4u) / P.g.y]), 0, i32(P.g.x) - 1));
+  let v = four(row, P.g.y, k);
+  for (var j = 0u; j < 4u; j = j + 1u) { O[i * 4u + j] = v[j]; }
+}`, ['O'], {threads: 256}];
+
+/**
+ * `next_token` in four dispatches, none of which sorts the vocabulary. The
+ * logits (n of them) are dealt to g.x groups, at least as many as are wanted:
+ *
+ * 1. `choose_max`: each group's highest, W;
+ * 2. `choose_cut`: the K-th highest of those, T. K groups have a logit as high,
+ *    so nothing below T is among the K highest logits;
+ * 3. `choose_list`: the logits at or above T, C -- about K of them, as the
+ *    groups interleave;
+ * 4. `choose_pick`: those in order, then the nucleus, the softmax and the draw.
+ *
+ * A device adds and exponentiates in float32 where kernel-math.mjs's
+ * `nextToken` does in double, so a draw within a rounding of the border between
+ * two tokens may fall on the other one.
+ */
+const LISTED = 1024, KEPT = 256, GROUPS = 1024;
+/** What every step reads: a logit (A) after the penalty on recent tokens (R), under the settings X. */
+const SCORE = `
+const HIGHEST = 3.4028234e38;
+fn score(i: u32) -> f32 {
+  let a = A[i];
+  if (X[3] == 1.0) { return a; }
+  for (var r = 0u; r < P.len; r = r + 1u) { if (R[r] == f32(i)) { return select(a * X[3], a / X[3], a > 0.0); } }
+  return a;
+}`;
+const WANTED = 'fn wanted() -> u32 { if (X[0] == 0.0) { return 1u; } return clamp(u32(max(X[1], 0.0)), 1u, min(P.n, 256u)); }';
+const CHOOSE = {
+  choose_max: [['A', 'R', 'X'], `${SCORE}
+var<workgroup> T: array<f32, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  var m = -HIGHEST;
+  for (var i = wg.x + li * P.g.x; i < P.n; i = i + 64u * P.g.x) {
+    // A logit that is not finite is marked by the highest value there is.
+    let y = select(score(i), HIGHEST, (bitcast<u32>(A[i]) & 0x7fffffffu) >= 0x7f7fffffu);
+    m = select(m, y, y > m);
+  }
+  ${share('T', 64, 'm', (a, b) => `select(${a}, ${b}, ${b} > ${a})`, 'top')}
+  if (li == 0u) { W[wg.x] = top; }
+}`, ['W']],
+  choose_cut: [['W', 'X'], `const HIGHEST = 3.4028234e38;
+${WANTED}
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i == 0u) { atomicStore(&C[0], 0u); }
+  if (i >= P.g.x) { return; }
+  let w = W[i]; var rank = 0u;
+  for (var j = 0u; j < P.g.x; j = j + 1u) { let y = W[j]; rank = rank + select(0u, 1u, y > w || (y == w && j < i)); }
+  if (rank == wanted() - 1u) { O[0] = w; }
+  if (rank == 0u) { O[1] = select(0.0, 1.0, w == HIGHEST); }
+}`, ['O', 'C:atomic<u32>']],
+  choose_list: [['A', 'R', 'X', 'T'], `${SCORE}
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let i = flat(gid, nwg);
+  if (i >= P.n || T[1] != 0.0) { return; }
+  if (score(i) >= T[0]) { let at = atomicAdd(&C[0], 1u); if (at < ${LISTED}u) { atomicStore(&C[at + 1u], i); } }
+}`, ['C:atomic<u32>']],
+  choose_pick: [['A', 'R', 'X', 'T', 'C:u32'], `${SCORE}
+${WANTED}
+var<workgroup> S: array<f32, ${LISTED}>;
+var<workgroup> best: array<u32, ${KEPT}>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) li: u32) {
+  let listed = C[0]; let n = min(listed, ${LISTED}u); let want = wanted();
+  for (var a = li; a < n; a = a + 256u) { S[a] = score(C[a + 1u]); }
+  workgroupBarrier();
+  for (var a = li; a < n; a = a + 256u) {
+    var rank = 0u;
+    for (var b = 0u; b < n; b = b + 1u) { rank = rank + select(0u, 1u, S[b] > S[a] || (S[b] == S[a] && C[b + 1u] < C[a + 1u])); }
+    if (rank < want) { best[rank] = a; }
+  }
+  workgroupBarrier();
+  if (li != 0u) { return; }
+  if (T[1] != 0.0) { O[0] = -1.0; return; }
+  if (listed > ${LISTED}u || n < want) { O[0] = -2.0; return; }
+  let top = S[best[0]]; var kept = want;
+  if (X[2] < 1.0) {
+    var total = 0.0; for (var i = 0u; i < want; i = i + 1u) { total = total + exp(S[best[i]] - top); }
+    var sum = 0.0; kept = 0u;
+    while (kept < want && (kept == 0u || sum < X[2] * total)) { sum = sum + exp(S[best[kept]] - top); kept = kept + 1u; }
+  }
+  var at = 0u;
+  if (kept > 1u) {
+    var total = 0.0; for (var i = 0u; i < kept; i = i + 1u) { total = total + exp((S[best[i]] - top) / X[0]); }
+    var pick = X[4] * total;
+    for (at = 0u; at < kept - 1u; at = at + 1u) { pick = pick - exp((S[best[at]] - top) / X[0]); if (pick < 0.0) { break; } }
+  }
+  O[0] = f32(C[best[at] + 1u]);
+}`],
+};
+
+/** Runs a `next_token` node on `gpu`, the WebGPU backend. */
+export async function chooseToken(gpu, n, [logits, recent, settings], out) {
+  const groups = Math.min(GROUPS, n.values), scratch = [groups, 2, LISTED + 1].map(size => gpu.alloc(size)), [W, T, C] = scratch;
+  const fill = u => { u[0] = n.values; u[3] = n.recent; u[16] = groups; };
+  try {
+    await gpu.dispatch('choose_max', fill, [logits, recent, settings], W, 0, [groups, 1, 1]);
+    await gpu.dispatch('choose_cut', fill, [W, settings], [T, C], groups);
+    await gpu.dispatch('choose_list', fill, [logits, recent, settings, T], C, n.values);
+    await gpu.dispatch('choose_pick', fill, [logits, recent, settings, T, C], out, 0, [1, 1, 1]);
+  } finally { for (const h of scratch) gpu.free(h); }
+}
+
 /** Open columns an attention kernel is compiled for: a power of two, 256 up. */
 const columnsFor = context => { let c = 256; while (c < context) c *= 2; return c; };
 /** Workgroup memory of `attention(columns)`: its scores, and T and U. */
@@ -279,6 +397,8 @@ export function llmKernel(name) {
   if (row) return rowMatmul(row[1], Number(row[2]));
   const attend = /^attention_(\d+)(_open)?$/.exec(name);
   if (attend) return attention(Number(attend[1]), !attend[2]);
+  if (name.startsWith('take_')) return take(name.slice(5));
+  if (Object.hasOwn(CHOOSE, name)) return CHOOSE[name];
   return {rms: RMS, softmax_wide: SOFTMAX_WIDE, cache_rows: CACHE_ROWS, cache_mix: CACHE_MIX}[name];
 }
 

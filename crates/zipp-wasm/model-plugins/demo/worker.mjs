@@ -2,8 +2,7 @@
 import init,{Engine} from '../../dist/all/zipp_wasm.js';
 import {createRuntime} from '../../gpu-lab/src/runtime.mjs';
 import {PluginRegistry,ModelSession,FileMapSource,downloadPluginSource,fetchBytes,readJSON,
-        ggufSupport,openGGUF,WeightStore,CachedDecoder,resolveLimits,
-        sampleLogits} from '../src/index.mjs';
+        ggufSupport,openGGUF,WeightStore,CachedDecoder,resolveLimits} from '../src/index.mjs';
 const root=new URL('../',import.meta.url);let running=false,pendingApproval=null;
 const progress=message=>self.postMessage({type:'progress',message});
 async function builtInSource(selection,localModelEntries=null){
@@ -125,31 +124,28 @@ async function runGguf(data){
     if(!prompt.length)throw Error('The prompt is empty once tokenized.');
     if(prompt.length>=context)throw Error(`The prompt is ${prompt.length} tokens and this cache holds ${context}.`);
     const generated=[];
-    // Until the model or the count says otherwise, it is the cache that ran out.
-    let finishReason='context';
-    // Between chunks the page hears from the run, or a long prompt on a CPU looks hung.
-    let began=performance.now(),{logits}=await decoder.prompt(prompt,{between:()=>progress(`Reading the prompt: ${decoder.position} of ${prompt.length} tokens…`)});
-    const promptMs=performance.now()-began;
+    // Greedy decoding on a 0.6B model repeats a phrase forever; the tail cut
+    // off and a penalty on what has just been said is what stops that, and
+    // it is the model's quality being sampled rather than anything about the
+    // backend. The window is the last 64 tokens, as llama.cpp defaults to.
+    const run=decoder.generate(prompt,{maxNewTokens:data.maxNewTokens,stop:[tokenizer.eos],
+      temperature:data.temperature??0,topK:data.topK??0,topP:data.topP??1,
+      repetitionPenalty:data.repetitionPenalty??1,penaltyWindow:REPETITION_WINDOW,
+      // Between chunks the page hears from the run, or a long prompt on a CPU looks hung.
+      between:()=>{if(decoder.position<prompt.length)progress(`Reading the prompt: ${decoder.position} of ${prompt.length} tokens…`);}});
+    let began=performance.now(),promptMs=null,finishReason;
     for(;;){
-      if(generated.length>=data.maxNewTokens){finishReason='length';break;}
-      // Greedy decoding on a 0.6B model repeats a phrase forever; the tail cut
-      // off and a penalty on what has just been said is what stops that, and
-      // it is the model's quality being sampled rather than anything about the
-      // backend. The window is the last 64 tokens, as llama.cpp defaults to.
-      const next=sampleLogits(logits,{
-        temperature:data.temperature??0,topK:data.topK??0,topP:data.topP??1,
-        repetitionPenalty:data.repetitionPenalty??1,
-        recent:[...prompt,...generated].slice(-REPETITION_WINDOW)});
-      if(next===tokenizer.eos){finishReason='stop';break;}
-      generated.push(next);
+      const {value,done}=await run.next();
+      if(done){finishReason=value;break;}
+      // A GPU gives several tokens at a time, each counted as its share.
+      const ms=performance.now()-began;
+      if(promptMs===null)promptMs=ms;else for(const _ of value.tokens)timings.push(ms/value.tokens.length);
+      generated.push(...value.tokens);
       self.postMessage({type:'token',text:tokenizer.decode(Uint32Array.from(generated)),
         count:generated.length,backend:runtime.info().backend});
-      if(generated.length>=data.maxNewTokens){finishReason='length';break;}
-      if(decoder.position>=decoder.context)break;
       began=performance.now();
-      ({logits}=await decoder.next(next));
-      timings.push(performance.now()-began);
     }
+    promptMs??=performance.now()-began;
     const text=tokenizer.decode(Uint32Array.from(generated));
     decoder.dispose();runtime.dispose();runtime=null;
     // The prompt is timed apart: it runs in chunks, and its first one waits
