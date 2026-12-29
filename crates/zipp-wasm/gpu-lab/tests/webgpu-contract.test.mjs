@@ -216,7 +216,7 @@ test('WebGPU session mock: download is a round trip of its own and a failed map 
 
 // ---- a language model's step (src/backends/webgpu-llm.mjs) ------------------
 import {llmCases, decodeSession,layerSession} from './llm-cases.mjs';
-import {openColumns, writtenRows, rowPlan} from '../src/backends/webgpu-llm.mjs';
+import {openColumns, writtenRows, rowPlan, llmKernel} from '../src/backends/webgpu-llm.mjs';
 const kernels=b=>{const used=[],run=b.dispatch;b.dispatch=function(name,...rest){used.push(name);return run.call(this,name,...rest);};return used;};
 test('WebGPU language-model mock: norms, attention and long softmaxes each run as one dispatch, and only where nothing reads inside them',async()=>{
   const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b),used=kernels(b);
@@ -299,7 +299,13 @@ test('WebGPU language-model helpers: open columns, written rows, and which produ
   assert.equal(rows(1,0, 0,0, 0,1, 0,0).plain,false,'a row between them is not written');
   assert.equal(rows(1,1, 0,0, 0,0, 0,0).plain,false,'two columns into one row');
   const n={batch:1,m:1,k:1024,n:151936};
-  for(const [form,kernel] of [[{},'row_f32_1_16'],[{bQuant:{dtype:'q4_k'}},'row_q4_k_1_16'],[{m:2},'row_f32_2_16'],[{k:1088},'row_f32_1_32'],[{k:3072},'row_f32_1_48'],[{k:8192},'row_f32_1_64']])assert.equal(rowPlan({...n,...form},true,65535).kernel,kernel);
+  for(const [form,kernel] of [[{},'row_f32_1_16'],[{bQuant:{dtype:'q4_k'}},'row_q4_k_1_16'],[{m:2},'row_f32_2_16'],
+    // Up to one invocation an output for each unit of 64 of K, and no more than keep a device busy.
+    [{k:3072},'row_f32_1_16'],[{k:1088,n:1024},'row_f32_1_32'],[{k:3072,n:1024},'row_f32_1_48'],[{k:8192,n:640},'row_f32_1_64'],[{k:8192,n:2560},'row_f32_1_16'],[{k:1024,n:16},'row_f32_1_16']])assert.equal(rowPlan({...n,...form},true,65535).kernel,kernel);
   assert.equal(rowPlan(n,false,65535).kernel,'row_plain_1_16');
+  // Outputs a workgroup: two teams with four of Q4_K each, two of anything else and of two rows.
+  for(const [form,outputs] of [[{},4],[{bQuant:{dtype:'q4_k'}},8],[{bQuant:{dtype:'q6_k'}},4],[{bQuant:{dtype:'q4_k'},m:2},4]]){
+    const {groups,kernel}=rowPlan({...n,...form},true,65535);assert.equal(groups[0],Math.ceil(n.n/outputs));assert.ok(llmKernel(kernel)[1].includes(`g * ${outputs}u`));
+  }
   for(const other of [{m:3},{k:1000},{batch:2}])for(const bQuant of [undefined,{dtype:'q4_k'}])assert.equal(rowPlan({...n,...other,bQuant},true,65535),null);
 });

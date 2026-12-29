@@ -37,10 +37,30 @@
  * are taken in parts, and the two agree within the same tolerance.
  */
 
-/** Outputs an invocation works on side by side, and teams of invocations in a workgroup, each with outputs of its own. */
-const COLS = 2, TEAMS = 2, OUTPUTS = COLS * TEAMS;
-/** The invocations that share an output's sum over K values: one a unit of 64, from 16 to 64 of them. */
-const shareFor = k => Math.min(64, Math.max(16, Math.ceil(k / 1024) * 16));
+/** Teams of invocations in a row kernel's workgroup, each with outputs of its own. */
+const TEAMS = 2;
+/**
+ * Outputs an invocation works on side by side: four of a single product over
+ * Q4_K. Of two products at once, or of a format that takes more to decode, four
+ * are too much to hold (Qwen3 0.6B's gate and up, a step's 28: 229 us against 162).
+ */
+const colsFor = (formats, rows = 1) => rows === 1 && formats.length === 1 && formats[0] === 'q4_k' ? 4 : 2;
+/**
+ * The invocations that share an output's sum over K values: from 16 to 64, no
+ * more than there are units of 64 to deal out, and as many as give a product
+ * of N outputs about `BUSY` of them. More than fill the device only add up more
+ * parts: 9728 outputs over 2560 values of Q4_K took 31 us on an RTX 5090 with
+ * 48 of them to an output, and take 12 with 16.
+ */
+const BUSY = 40960;
+const shareFor = (k, n) => Math.min(64, Math.max(16, Math.ceil(k / 1024) * 16), 16 * Math.max(1, Math.round(BUSY / n / 16)));
+/** Workgroups for `n` outputs of a row kernel over `formats`. */
+const groupsFor = (n, formats, rows) => Math.ceil(n / (TEAMS * colsFor(formats, rows)));
+/** The same laid out within a device's limit, or null. */
+export function rowGroups(n, formats, rows, limit) {
+  const across = groupsFor(n, formats, rows), x = Math.min(across, limit), y = Math.ceil(across / x);
+  return y > limit ? null : [x, y, 1];
+}
 const range = n => [...Array(n).keys()];
 const sum4 = v => `((${v}.x + ${v}.y) + (${v}.z + ${v}.w))`;
 
@@ -127,9 +147,9 @@ const own = (text, p, c) => text.replace(/(?<![.\w])(B|BYTES|word|six|four|scale
  * [rows, K] times one or more weights stored [N, K] (or `plain`, [K, N]).
  * `share` invocations share an output: the row's units of 64 values are dealt
  * to them in turn, each adds up its units' products four lanes at a time, and
- * the parts are added in order. That partition depends on K alone, not on how
- * the products are put together below, so all of it agrees in bits. An invocation
- * does so for `COLS` outputs side by side: reading the row is most of the
+ * the parts are added in order. That partition depends on K and N alone, not on
+ * how the products are put together below, so all of it agrees in bits. An invocation
+ * does so for `colsFor` outputs side by side: reading the row is most of the
  * work (256 bytes of it for 36 of a Q4_K weight), and they share the reads.
  *
  * - `rows`: rows of A, each with outputs of its own.
@@ -148,6 +168,7 @@ const own = (text, p, c) => text.replace(/(?<![.\w])(B|BYTES|word|six|four|scale
  * products: 1.24 ms an output at a time in a loop, 0.94 ms like this.
  */
 function rowKernel({formats, share, stored = [], rows = 1, beside = false, chain = null}) {
+  const COLS = colsFor(formats, rows), OUTPUTS = COLS * TEAMS;
   const all = range(formats.length), R = range(rows), C = range(COLS), size = share * TEAMS, slots = beside ? [0] : all;
   const type = {1: 'f32', 2: 'vec2<f32>', 4: 'vec4<f32>'}[COLS], lane = (v, c) => COLS === 1 ? v : `${v}.${'xyzw'[c]}`;
   const unit = (p, slot) => {
@@ -728,8 +749,8 @@ const MOST_ROWS = 2;
  */
 export function rowPlan(n, transB, limit) {
   if (n.batch !== 1 || n.k % 64 !== 0 || n.m > MOST_ROWS) return null;
-  const across = Math.ceil(n.n / OUTPUTS), x = Math.min(across, limit), y = Math.ceil(across / x);
-  return y > limit ? null : {kernel: `row_${n.bQuant ? n.bQuant.dtype : transB ? 'f32' : 'plain'}_${n.m}_${shareFor(n.k)}`, share: shareFor(n.k), groups: [x, y, 1]};
+  const format = n.bQuant ? n.bQuant.dtype : transB ? 'f32' : 'plain', share = shareFor(n.k, n.n), groups = rowGroups(n.n, [format], n.m, limit);
+  return groups && {kernel: `row_${format}_${n.m}_${share}`, share, groups};
 }
 
 /**
@@ -742,7 +763,8 @@ export function rowsTogether(plan, {live, session, consumers, outputs, groups, e
   const nodes = plan.nodes, root = plan.root, taken = new Set(groups.flatMap(g => [g.id, ...g.exposed])), byRow = new Map();
   for (const n of nodes) {
     if (n.op !== 'matmul' || !live[n.id] || taken.has(n.id) || elided.has(n.id) || n.m !== 1 || nodes[root[n.b]].op !== 'input' || !rowsFor(n)) continue;
-    const key = `${root[n.a]} ${n.k}`;
+    // (Only what is shared out alike on its own: together or not, the same bits.)
+    const key = `${root[n.a]} ${n.k} ${shareFor(n.k, n.n)}`;
     if (!byRow.has(key)) byRow.set(key, []);
     byRow.get(key).push(n);
   }
@@ -755,7 +777,7 @@ export function rowsTogether(plan, {live, session, consumers, outputs, groups, e
     const stores = set.map(n => outputs.has(n.id) ? null : groups.find(g => g.kind === 'cache' && root[g.refs[2]] === n.id && g.batch === 1 && g.writes === 1 &&
       g.width === n.n && consumers[n.id].every(([c]) => c === g.value)) ?? null);
     for (const g of stores) if (g) { groups.splice(groups.indexOf(g), 1); elided.add(g.id); }
-    groups.push({kind: 'rows', id: anchor, parts: set, stores, kernel: `rows_${shareFor(set[0].k)}:${set.map((n, p) => formatOf(n) + (stores[p] ? '>' : '')).join(' ')}`,
+    groups.push({kind: 'rows', id: anchor, parts: set, stores, kernel: `rows_${shareFor(set[0].k, set[0].n)}:${set.map((n, p) => formatOf(n) + (stores[p] ? '>' : '')).join(' ')}`,
       held: stores.map(g => g && g.input), refs: [set[0].a, ...set.map(n => n.b), ...stores.flatMap(g => g ? g.refs.slice(0, 2) : [])], exposed: set.map((n, p) => stores[p]?.id ?? n.id)});
     for (const n of set) if (n.id !== anchor) elided.add(n.id);
   }
@@ -771,7 +793,8 @@ const straight = (gpu, g, fed) => { const w = gpu.written(g, fed); return w?.pla
 /** A `rows` group: workgroups for the outputs of each of `parts`. `held`: the caches some go into. */
 export async function runRows(gpu, item, hs, held, fed) {
   const {parts, stores} = item, ends = [], at = [0, 0, 0], sizes = parts.map(n => n.n), outs = []; let groups = 0;
-  for (const n of sizes) ends.push(groups += Math.ceil(n / OUTPUTS));
+  const formats = parts.map(formatOf);
+  for (const n of sizes) ends.push(groups += groupsFor(n, formats, 1));
   const own = [], later = [];
   try {
     parts.forEach((n, p) => {

@@ -199,6 +199,12 @@ export function rowProducts() {
     const ids = sizes.map((n, i) => add(nodes, 'matmul', {a: x, ...weight(nodes, pair[i % 2], n, k)}));
     out.push([`four products beside each other, ${pair} of ${k}`, {version: 2, nodes, outputs: ids.map((id, i) => ({name: `r${i}`, id}))}]);
   }
+  // As a larger model has them: a wide one, whose outputs are shared out among fewer, and two that may go together.
+  for (const [wide, ...others] of [['q4_k', 'q4_k', 'q4_k'], ['q6_k', 'q4_k', 'f32']]) {
+    const nodes = [], x = row(nodes, 1280), rest = row(nodes, 2600);
+    const [q, k, v] = [[wide, 2600], [others[0], 700], [others[1], 520]].map(([dtype, n]) => add(nodes, 'matmul', {a: x, ...weight(nodes, dtype, n, 1280)}));
+    out.push([`a wide product and two narrow ones, ${wide} ${others}`, {version: 2, nodes, outputs: [{name: 'sum', id: add(nodes, 'add', {a: rest, b: q})}, {name: 'k', id: k}, {name: 'v', id: v}]}]);
+  }
   for (const k of [256, 3072]) for (const pair of [['q4_k', 'q4_k'], ['q6_k', 'f32'], ['plain', 'q6_k']]) for (const read of [false, true]) {
     const nodes = [], x = row(nodes, k), rest = row(nodes, 39), half = add(nodes, 'full', {shape: [], value: 0.5});
     const [gate, up, down] = [0, 1, 0].map(i => add(nodes, 'matmul', {a: x, ...weight(nodes, pair[i], 39, k)}));

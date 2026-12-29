@@ -1,5 +1,5 @@
 import {check, ComputeError, DEFAULT_LIMITS} from '../graph.mjs';
-import {llmGroups, llmKernel, rowPlan, tilePlan, runTiles, writtenRows, decodeFour, chooseToken, rowsTogether, runRows, runHeads, runRms, runAttention, rowChain, formatOf, kernelsOf} from './webgpu-llm.mjs';
+import {llmGroups, llmKernel, rowPlan, tilePlan, runTiles, writtenRows, decodeFour, chooseToken, rowsTogether, runRows, rowGroups, runHeads, runRms, runAttention, rowChain, formatOf, kernelsOf} from './webgpu-llm.mjs';
 const UNSUPPORTED=new Set(['matmul_fixed']);
 
 // Every kernel reads its shape and scalars from this uniform block, so one
@@ -1365,12 +1365,12 @@ export class WebGPUBackend {
       }
       // One or two products of a single row (webgpu-llm.mjs) that nothing but
       // the chain reads, element for element: computed in the chain's kernel.
-      const products = [];
+      const products = [], limit = this.device.limits.maxComputeWorkgroupsPerDimension;
       if (this.llm !== false && this.beside !== false && inputs.length + exposed.length + 1 <= buffers) for (const [k, r] of inputs.entries()) {
         const m = nodes[root[r]], first = products[0]?.m;
         if (products.length === 2 || m.op !== 'matmul' || !live[m.id] || taken.has(m.id) || elided.has(m.id) || m.m !== 1 || m.size !== n.size ||
           outputs.has(m.id) || !consumers[m.id].every(([c]) => set.has(c)) || spec.some(s => s.kind === 'k1' || s.args.some(a => a.input === k && a.scalar)) ||
-          !this.rowsFor(m, !!m.transposed) || (first && (root[first.a] !== root[m.a] || first.k !== m.k))) continue;
+          !this.rowsFor(m, !!m.transposed) || (first && (root[first.a] !== root[m.a] || first.k !== m.k || !rowGroups(m.n, [formatOf(first), formatOf(m)], 1, limit)))) continue;
         products.push({m, k});
       }
       if (members.length < 2 && !products.length) continue;
@@ -1380,7 +1380,7 @@ export class WebGPUBackend {
         const operand = a => { const p = products.findIndex(x => x.k === a.input); return a.member !== undefined ? `w${a.member}` : p >= 0 ? `mmv${p}` : a.scalar ? `E${a.input}[0]` : `E${a.input}[i]`; };
         const {share} = this.rowsFor(products[0].m, !!products[0].m.transposed), name = `rowchain_${share}:${formats} ${products.map(p => p.k)}:${sig}`;
         KERNELS[name] ??= rowChain(formats, share, {fns: CHAIN_FNS, epilogue: chainLines(spec, operand, 'N'), extras: others.map(k => `E${k}`), outputs: exposed.map((_, k) => `O${k}`)});
-        groups.push({kind: 'rowchain', id: anchor, kernel: name, size: n.size, parts: products.map(p => p.m),
+        groups.push({kind: 'rowchain', id: anchor, kernel: name, size: n.size, parts: products.map(p => p.m), across: rowGroups(n.size, formats, 1, limit),
           refs: [products[0].m.a, ...products.map(p => p.m.b), ...others.map(k => inputs[k])], exposed});
         for (const {m} of products) { taken.add(m.id); elided.add(m.id); }
         for (const id of members) { taken.add(id); if (id !== anchor) elided.add(id); }
@@ -1482,7 +1482,7 @@ export class WebGPUBackend {
     if (item.kind === 'rowchain') {
       const outs = item.exposed.map(() => this.alloc(item.size)), m = item.parts[0];
       try {
-        await this.dispatch(item.kernel, u => {u[17] = m.k; u[18] = m.n;}, hs, outs, 0, this.rowsFor(m, !!m.transposed).groups);
+        await this.dispatch(item.kernel, u => {u[17] = m.k; u[18] = m.n;}, hs, outs, 0, item.across);
       } catch (error) { for (const h of outs) this.free(h); throw error; }
       return outs;
     }
