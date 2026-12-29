@@ -16,10 +16,12 @@ export const PROMPT_CHUNK = Object.freeze({
 /**
  * How far a device may run ahead of the host, by backend: `steps` in one
  * submission at most, and no more of them than take about `ms`, which is how
- * long a caller waits to see tokens or to stop. On a backend that is not here
- * every token is chosen from logits read back.
+ * long a caller waits to see tokens or to stop; `chunks` is the same for the
+ * chunks of a prompt. `first` steps, or one chunk, tell how long they take. On
+ * a backend that is not here every token is chosen from logits read back, and
+ * a prompt goes a chunk at a time.
  */
-export const AHEAD = Object.freeze({webgpu: Object.freeze({steps: 32, ms: 40, first: 4})});
+export const AHEAD = Object.freeze({webgpu: Object.freeze({steps: 32, chunks: 8, ms: 40, first: 4})});
 /** The most top-k a device chooses among (gpu-lab's MOST_CANDIDATES). */
 const DEVICE_TOP_K = 256;
 /** A chunk graph is prepared for a prompt this many times what is worth a chunk. */
@@ -47,7 +49,7 @@ const PREPARE_FOR = 2;
  * the next turn of a conversation -- is only run from where it differs.
  */
 export class CachedDecoder {
-  #runtime; #weights; #limits; #graph; #chunk; #worth; #one; #many; #self; #ahead; #stepMs = 0; #tokens = []; #busy = false;
+  #runtime; #weights; #limits; #graph; #chunk; #worth; #one; #many; #self; #ahead; #stepMs = 0; #chunkMs = 0; #tokens = []; #busy = false;
   constructor(token, fields) {
     check(token === OPEN, 'HOST', 'Use CachedDecoder.open()');
     ({runtime: this.#runtime, weights: this.#weights, limits: this.#limits, graph: this.#graph,
@@ -103,21 +105,36 @@ export class CachedDecoder {
   }
   /** Runs `tokens` from the current position; `{logits, stats, backend}` after the last. */
   async #run(tokens, between) {
-    let out = null;
-    const many = await this.#prompts(tokens.length);
-    for (let at = 0; at < tokens.length;) {
+    const many = await this.#prompts(tokens.length), start = this.#tokens.length;
+    /** What to run from token `at` on: chunks, as many as `ahead` has the device do at once, or a token. */
+    const piece = async at => {
+      const chunks = many && tokens.length - at >= this.#worth, {plan, session} = chunks ? many : this.#one, steps = [], first = at;
+      let most = chunks && this.#ahead?.chunks && this.#chunkMs ? Math.max(1, Math.min(this.#ahead.chunks, Math.round(this.#ahead.ms / this.#chunkMs))) : 1;
+      do {
+        const count = chunks ? Math.min(tokens.length - at, plan.tokens) : 1, position = start + at;
+        steps.push(await stepInputs(plan, this.#weights, chunks ? {position, tokens: tokens.slice(at, at + count), count} : {position, token: tokens[at]}));
+        at += count;
+        if (steps.length === 1 && most > 1) most = Math.min(most, stepsAllowed(session, steps[0]));
+      } while (steps.length < most && tokens.length - at >= this.#worth);
+      return {session, steps, chunks, ids: tokens.slice(first, at), end: at};
+    };
+    for (let at = 0, next = null;;) {
       await between?.();
-      const left = tokens.length - at, count = many && left >= this.#worth ? Math.min(left, many.plan.tokens) : 1;
-      const {plan, session} = count > 1 ? many : this.#one, position = this.#tokens.length, ids = tokens.slice(at, at + count);
-      const step = await stepInputs(plan, this.#weights, count > 1 ? {position, tokens: ids, count} : {position, token: ids[0]});
-      // Only the last token's logits are read: they are a vocabulary wide.
-      const result = await session.run([step], {readback: left === count ? ['logits'] : [], owned: true});
-      this.#tokens.push(...ids); at += count;
-      if (left === count) out = {logits: result.outputs.logits, stats: result.stats, backend: result.backend};
+      const {session, steps, chunks, ids, end} = await (next ?? piece(at)), last = end === tokens.length, began = now();
+      next = null;
+      // Only the last token's logits are read: they are a vocabulary wide. The
+      // next piece is put together while the device is at work on this one.
+      const result = await session.run(steps, {readback: last ? ['logits'] : [], owned: true,
+        ...(last ? {} : {meanwhile: () => { next = piece(end); next.catch(() => {}); }})});
+      // (The first run also compiles its kernels, which says nothing about the next.)
+      if (chunks) this.#chunkMs = this.#chunkMs === 0 ? (this.#ahead?.ms ?? 0) / 2 : (now() - began) / steps.length;
+      this.#tokens.push(...ids); at = end;
+      if (!last) continue;
+      const {logits} = (result.steps?.[steps.length - 1] ?? result).outputs;
+      check(logits?.data instanceof Float32Array && logits.shape.length === 2 && logits.shape[0] === 1, 'SHAPE',
+        'A decode graph must return logits shaped [1, vocab_size]');
+      return {logits: logits.data, stats: result.stats, backend: result.backend};
     }
-    check(out.logits?.data instanceof Float32Array && out.logits.shape.length === 2 && out.logits.shape[0] === 1, 'SHAPE',
-      'A decode graph must return logits shaped [1, vocab_size]');
-    return {...out, logits: out.logits.data};
   }
   async #alone(work) {
     check(!this.#busy, 'BUSY', 'Await the previous step');
@@ -217,6 +234,11 @@ export class CachedDecoder {
   dispose() { this.#self?.session.dispose(); this.#many?.session.dispose(); this.#one.session.dispose(); }
 }
 const OPEN = Symbol('open');
+/** How many steps fed as this one is a session takes in one run. */
+function stepsAllowed(session, {inputs}) {
+  const {maxInputElements = Infinity, maxStepsPerRun = Infinity} = session.plan?.limits ?? {};
+  return Math.min(maxStepsPerRun, Math.floor(maxInputElements / Object.values(inputs).reduce((n, data) => n + data.length, 1)));
+}
 const now = () => globalThis.performance?.now() ?? Date.now();
 function draw(random) {
   const r = random();

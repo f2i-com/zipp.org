@@ -153,8 +153,21 @@ function finiteF32(v) {
     'NUMBER', 'Values must be finite float32 numbers');
   return Math.fround(v);
 }
+/**
+ * Whether every value of a Float32Array is finite, told from its bits: only a
+ * NaN's or an infinity's exponent is all ones, and leaves no negative number
+ * here. A step feeds a million values, and one test a value was most of it.
+ */
+export function allFinite(data) {
+  const bits = new Int32Array(data.buffer, data.byteOffset, data.length), E = 0x7f800000, whole = bits.length & ~3;
+  let every = -1, i = 0;
+  for (; i < whole; i += 4) every &= ((bits[i] & E) - E) & ((bits[i + 1] & E) - E) & ((bits[i + 2] & E) - E) & ((bits[i + 3] & E) - E);
+  for (; i < bits.length; i++) every &= (bits[i] & E) - E;
+  return every < 0;
+}
 /** An owned float32 copy of a flat number array, holes and non-finite values rejected. */
 export function float32Data(data) {
+  if (data instanceof Float32Array && allFinite(data)) return new Float32Array(data);
   const out = new Float32Array(data.length);
   for (let i = 0; i < data.length; i++) {
     const v = data[i];
@@ -170,12 +183,11 @@ export function float32Data(data) {
  * else, or a non-finite value, goes through float32Data (its copy, its error).
  */
 export function ownedFloat32(data) {
-  if (!(data instanceof Float32Array)) return float32Data(data);
-  for (let i = 0; i < data.length; i++) if (!Number.isFinite(data[i])) return float32Data(data);
-  return data;
+  return data instanceof Float32Array && allFinite(data) ? data : float32Data(data);
 }
 /** Readback's rule: every value of an output finite (a host may serve this natively). */
 export function checkFiniteOutput(values) {
+  if (values instanceof Float32Array && allFinite(values)) return;
   for (let i = 0; i < values.length; i++) if (!Number.isFinite(values[i])) throw new ComputeError('NUMBER', 'Output contains non-finite values; graph readback requires finite float32');
 }
 /** Cross-entropy targets are indices: every value an integer in [0, classes). */

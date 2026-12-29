@@ -144,12 +144,15 @@ export class Session {
    * continues from the previous run); an `adam_update` node's bias correction
    * follows it, so one prepared step trains a whole run, and a `uniform`
    * node draws with its recorded step plus this one minus 1, a new draw per step.
+   * `meanwhile`: called once, when every step is submitted and the host has
+   * nothing to do but wait: the time to put the next run's inputs together.
    */
-  async run(steps,{readback,step,owned=false}={}){
+  async run(steps,{readback,step,owned=false,meanwhile}={}){
     check(!this.disposed,'DISPOSED','Session has been disposed');
     check(!this.runtime.disposed,'DISPOSED','Runtime has been disposed');
     check(!this.poisoned,'STATE','Session state is undefined after a failed run; dispose it');
     check(!this.busy&&!this.runtime.busy,'BUSY','Runtime supports one graph at a time; await the previous execution');
+    check(meanwhile===undefined||typeof meanwhile==='function','PROTOCOL','meanwhile must be a function');
     const list=Array.isArray(steps)?steps:[steps],plan=this.plan,limits=plan.limits,root=plan.root,nodes=plan.nodes;
     check(list.length>=1&&list.length<=limits.maxStepsPerRun,'LIMIT',`A run submits between 1 and ${limits.maxStepsPerRun} steps`);
     const first=step===undefined?this.stepNumber:step;
@@ -241,7 +244,10 @@ export class Session {
       }
       submitted=clock();
       // One readback for the whole run (one GPU round trip), then release what it held.
-      const values=pending.length===0?(await this.impl.flush?.(),[]):this.impl.complete?await this.impl.complete(pending.map(p=>p.h)):
+      const early=pending.length>0&&this.impl.complete;
+      if(pending.length===0)await this.impl.flush?.();
+      if(meanwhile&&!early)Promise.resolve().then(meanwhile);
+      const values=pending.length===0?[]:early?await this.impl.complete(pending.map(p=>p.h),meanwhile):
         this.impl.readAll?await this.impl.readAll(pending.map(p=>p.h)):await (async()=>{const all=[];for(const p of pending)all.push(await this.impl.read(p.h));return all;})();
       pending.forEach((p,i)=>{
         const v=values[i];

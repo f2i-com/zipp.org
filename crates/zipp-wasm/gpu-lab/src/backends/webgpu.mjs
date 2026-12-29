@@ -772,6 +772,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 // bindings as vec4 arrays sized to whole vec4s.
 const VEC4 = {vec4: true};
 Object.assign(KERNELS, {
+  // Pairs of an index and a value's bits.
+  scatter: [['S:u32'], each('O[S[2u * i]] = bitcast<f32>(S[2u * i + 1u]);')],
   fill4: [[], each4('O[i] = vec4<f32>(P.f.x);'), ['O'], VEC4],
   unary4: [['A'], `${UNARY_LANE}\n${each4(`let x = A[i]; O[i] = ${lanes(c => `un(x.${c})`)};`)}`, ['O'], VEC4],
   // Modes 0 (same shape), 1 (a is a scalar), 2 (b is a scalar).
@@ -846,6 +848,8 @@ const WIDE_ENOUGH = 65536, MIN_SPLIT_K = 512, MIN_SPLIT_CHUNK = 128, MAX_SPLIT =
 // Workgroups a register-blocked matmul tile must produce to be chosen, and
 // the workgroup memory of the 128x128 one.
 const TILE_GROUPS = 256, BIG_TILE_BYTES = 32768;
+/** Fed inputs of this many values are looked at for zeros (`sparse`). */
+const SPARSE_FROM = 65536;
 const SLOT = 256, UNIFORM_SLOTS = 16384, POOL_BYTES = 256 * 1024 * 1024, GROUP_CACHE = 8192;
 const COMPUTE = () => globalThis.GPUShaderStage?.COMPUTE ?? 4;
 /** Blocks as whole four-byte words. A Q6_K block is 210 bytes, so a buffer of
@@ -960,6 +964,36 @@ export class WebGPUBackend {
       this.liveBufferBytes += bytes; this.peakBufferBytes = Math.max(this.peakBufferBytes, this.liveBufferBytes);
     }
     return {buffer, size, bytes, freed: false};
+  }
+  /**
+   * A large fed input that is nearly all zeros, uploaded as the values that are
+   * not and where they go; null if it is not such a one. (A prompt's chunk
+   * feeds a rotation matrix a token: 4 MB, of which 2 values in 128 are used.)
+   */
+  async sparse(data) {
+    const bits = new Int32Array(data.buffer, data.byteOffset, data.length), most = data.length >> 5, whole = bits.length & ~7;
+    if (!(this.pairs?.length >= 2 * most)) this.pairs = new Uint32Array(2 * most);
+    const pairs = this.pairs; let count = 0;
+    for (let i = 0; i < bits.length; i += 8) {
+      if (i < whole && (bits[i] | bits[i + 1] | bits[i + 2] | bits[i + 3] | bits[i + 4] | bits[i + 5] | bits[i + 6] | bits[i + 7]) === 0) continue;
+      for (let j = i; j < Math.min(i + 8, bits.length); j++) if (bits[j] !== 0) {
+        if (count === most) return null;
+        pairs[2 * count] = j; pairs[2 * count + 1] = bits[j]; count++;
+      }
+    }
+    // What is dispatched depends on the values: see `readFed`.
+    this.readFed = true;
+    const out = this.alloc(data.length); let given = null;
+    try {
+      await this.dispatch(this.vectorize ? 'fill4' : 'fill', u => {u[0] = data.length;}, [], out, data.length);
+      if (count > 0) {
+        // (Whole kilobytes, so that the pool finds the last step's buffer again.)
+        const size = Math.min(2 * most, Math.ceil(count / 512) * 1024);
+        given = this.alloc(size, pairs.subarray(0, size));
+        await this.dispatch('scatter', u => {u[0] = count;}, [given], out, count);
+      }
+      return out;
+    } catch (error) { this.free(out); throw error; } finally { if (given) this.free(given); }
   }
   /** One pipeline per kernel with an explicit layout: a dynamic-offset uniform, read-only inputs, one output. */
   /**
@@ -1517,7 +1551,8 @@ export class WebGPUBackend {
     // A quantized input's buffer is its blocks: size counts four-byte words,
     // so binding, pooling and accounting are unchanged, and nothing expands it.
     if (n.op === 'input') {
-      return n.quant ? this.alloc(words(n.data).length, words(n.data)) : this.alloc(n.size, n.data);
+      if (n.quant) return this.alloc(words(n.data).length, words(n.data));
+      return (n.fed && n.size >= SPARSE_FROM ? await this.sparse(n.data) : null) ?? this.alloc(n.size, n.data);
     }
     const out = this.alloc(n.size), [a] = refs;
     // Debug mode attributes validation errors to the node that caused them.
@@ -1645,14 +1680,16 @@ export class WebGPUBackend {
   /**
    * A session run's end: submit, then await the readback map, both error
    * scopes and the queue in ONE round trip to the GPU process (readAll then
-   * finish take two). Leaves nothing for finish to do.
+   * finish take two). Leaves nothing for finish to do. `meanwhile` is called
+   * once all is submitted.
    */
-  async complete(handles) {
+  async complete(handles, meanwhile) {
     this.live();
     const offsets = []; let total = 0;
     for (const h of handles) {offsets.push(total); total += h.size * 4;}
     const staging = total ? this.stagingFor(total) : null;
     await this.flush(encoder => handles.forEach((h, i) => encoder.copyBufferToBuffer(h.buffer, 0, staging, offsets[i], h.size * 4)));
+    if (meanwhile) Promise.resolve().then(meanwhile);
     const pops = [this.device.popErrorScope(), this.device.popErrorScope()]; this.scopeOpen = false;
     try {
       const [validation, memory] = await Promise.all([...pops, staging ? staging.mapAsync(GPUMapMode.READ, 0, total) : null]);

@@ -160,6 +160,24 @@ async function matmulForms(runtime){
   }
   return 0;
 }
+/**
+ * Fed inputs a backend may upload by their nonzero values alone: from all
+ * zeros to too dense for it, sizes that change from step to step in both
+ * directions, a -0, and one filled to its very last value. Bit for bit.
+ */
+async function sparseFeeds(runtime){
+  const rows=300,cols=257,size=rows*cols,most=size>>5;
+  const session=await runtime.prepare({version:2,nodes:[{id:0,op:'input',shape:[rows,cols]},{id:1,op:'transpose',a:0}],outputs:[{name:'result',id:1}]},{typedOutputs:true});
+  try{
+    const feeds=[0,1,700,most-1,most,most+1,5,size,600,0].map((count,f)=>{const x=new Float32Array(size);
+      for(let i=0;i<count;i++)x[count===size?i:size-1-Math.floor(i*(size-1)/Math.max(count-1,1))]=((i*7+f)%23)/8-1.375||-0;return x;});
+    const check=(outputs,x)=>{const y=outputs.result.data;for(let r=0;r<rows;r++)for(let c=0;c<cols;c++)if(!Object.is(y[c*rows+r],x[r*cols+c]))throw Error(`[${r}, ${c}]: ${y[c*rows+r]} versus ${x[r*cols+c]}`);};
+    for(const x of feeds)check((await session.run({inputs:{0:x}})).outputs,x);
+    (await session.run(feeds.map(x=>({inputs:{0:x}})))).steps.forEach((s,i)=>check(s.outputs,feeds[i]));
+    if(runtime.impl.sparse&&![...runtime.impl.pipelines.keys()].includes('scatter'))throw Error('no scatter kernel ran');
+  }finally{session.dispose();}
+  return 0;
+}
 /** Explicit backend selection: unsupported is a skip; a numerical/shader failure is a failure. */
 /**
  * The same bits every time. A kernel whose invocations race for workgroup
@@ -261,6 +279,7 @@ export async function checkBackend(backend,options={}){
       ['prepared prompt chunks and decode steps sharing weights and caches',sharedDecode],
       ['matmuls agree in every bit whatever form their weight has',matmulForms],
       ['products of one row agree in every bit together and apart',productsTogether],
+      ['a fed input arrives as it is, however few of its values are not zero',sparseFeeds],
       ['a whole layer of a decode step, whatever rows its caches are written at',layer],
       // Only where invocations run side by side: a single thread has nothing to race.
       ...(generates?[['a session that feeds itself its own tokens, in one run and in many',selfFed]]:[]),

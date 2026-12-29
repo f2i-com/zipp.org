@@ -505,13 +505,18 @@ function checkSeam(plan, from) {
 
 /** The rotation of one position as a [dim, dim] matrix, written into `out`. */
 function rotationAt(out, offset, position, dim, base) {
-  const half = dim / 2;
-  for (let j = 0; j < dim; j++) {
-    const a = position / base ** ((2 * (j % half)) / dim);
-    out[offset + j * dim + j] = Math.cos(a);
-    const partner = j < half ? j + half : j - half;
-    out[offset + partner * dim + j] = j < half ? -Math.sin(a) : Math.sin(a);
+  const half = dim / 2, by = periods(dim, base);
+  for (let j = 0; j < half; j++) {
+    const a = position / by[j], c = Math.cos(a), s = Math.sin(a), k = j + half;
+    out[offset + j * dim + j] = c; out[offset + k * dim + k] = c;
+    out[offset + k * dim + j] = -s; out[offset + j * dim + k] = s;
   }
+}
+/** What a position is divided by, for each of a rotation's angles; kept, as every token of a model asks for the same. */
+let asked = null;
+function periods(dim, base) {
+  if (asked?.dim !== dim || asked.base !== base) asked = {dim, base, by: Float64Array.from({length: dim / 2}, (_, i) => base ** ((2 * i) / dim))};
+  return asked.by;
 }
 
 /**
@@ -581,9 +586,8 @@ async function chunkInputs(plan, weights, {position, tokens, hidden, from, count
       const out = new Float32Array(size * plan.context);
       for (let t = 0; t < size; t++) {
         const at = position + t;
-        for (let column = 0; column < plan.context; column++) {
-          if (column > at || (step.window !== undefined && column <= at - step.window)) out[t * plan.context + column] = MASKED;
-        }
+        out.fill(MASKED, Math.min(at + 1, plan.context) + t * plan.context, (t + 1) * plan.context);
+        if (step.window !== undefined && at >= step.window) out.fill(MASKED, t * plan.context, Math.min(at - step.window + 1, plan.context) + t * plan.context);
       }
       inputs[step.node] = out;
     } else if (step.slot === 'select') {

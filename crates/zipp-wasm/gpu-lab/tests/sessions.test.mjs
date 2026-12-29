@@ -331,6 +331,15 @@ test('sessions that share: a refused session leaves nothing held, and two inputs
   const rt=new ComputeRuntime(new CPUBackend()),two={version:2,nodes:[{id:0,op:'input',shape:[1],data:[1],carry:'s'},{id:1,op:'input',shape:[1],data:[5],carry:'s'},{id:2,op:'add',a:0,b:1}],outputs:[{name:'s',id:2}]};
   const s=await rt.prepare(two);assert.deepEqual((await s.run([{},{}])).steps.map(x=>x.outputs.s.data[0]),[6,12]);rt.dispose();
 });
+test('a run says when all is submitted, once, and goes on whatever is done meanwhile',async()=>{
+  const rt=await createRuntime({backend:'cpu-js'}),session=await rt.prepare({version:2,nodes:[{id:0,op:'input',shape:[2]},{id:1,op:'neg',a:0}],outputs:[{name:'r',id:1}]});
+  let calls=0;const steps=[{inputs:{0:[1,2]}},{inputs:{0:[3,4]}}],meanwhile=()=>{calls++;};
+  assert.deepEqual((await session.run(steps,{meanwhile})).steps.map(s=>[...s.outputs.r.data]),[[-1,-2],[-3,-4]]);assert.equal(calls,1);
+  await session.run(steps,{readback:[],meanwhile});assert.equal(calls,2);
+  await assert.rejects(()=>session.run(steps,{meanwhile:1}),e=>e.code==='PROTOCOL');
+  await assert.rejects(()=>session.run([{inputs:{0:[1]}}],{meanwhile}),e=>e.code==='SHAPE');assert.equal(calls,2,'nothing was submitted');
+  session.dispose();rt.dispose();
+});
 test('owned programs hand their arrays over: the plan holds them, not copies',async()=>{
   const rt=new ComputeRuntime(new CPUBackend()),weight=Float32Array.of(1,10),blocks=new Uint8Array(144);
   const program=()=>({version:2,nodes:[{id:0,op:'input',shape:[1,256],dtype:'q4_k',data:blocks},{id:1,op:'input',shape:[1,256],data:new Float32Array(256)},{id:2,op:'matmul',a:1,b:0,transposed:true},{id:3,op:'input',shape:[2],data:weight},{id:4,op:'neg',a:3}],

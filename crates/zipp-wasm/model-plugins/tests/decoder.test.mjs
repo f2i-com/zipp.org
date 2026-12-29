@@ -125,6 +125,24 @@ test('a cached decoder runs a prompt in chunks and carries on from it', {skip: !
     decoder.dispose();
   });
 
+  await t.test('chunks run several at a time end as chunks run one at a time', async () => {
+    // Never slow enough to hold back: one chunk a run until one has been timed
+    // (the second is put together before that), then two, then three.
+    const decoder = await open_({chunk: 2, worth: 2, ahead: {steps: 1, chunks: 3, ms: 1e9, first: 1}}), long = [...words, ...words].slice(0, 23);
+    const read = async (tokens, stop = Infinity) => {
+      const at = [];
+      const out = await decoder.prompt(tokens, {between: () => { at.push(decoder.position); if (at.length > stop) throw Error('stop here'); }});
+      assert.deepEqual(out.logits, await reference(tokens));
+      return at;
+    };
+    assert.deepEqual(await read(long), [0, 2, 4, 8, 14, 20, 22]);
+    // Stopped while the next pieces are ready, then read on from there.
+    await assert.rejects(read([words[5], ...long.slice(1)], 2), /stop here/);
+    assert.deepEqual(decoder.tokens, [words[5], ...long.slice(1, 12)]);
+    assert.deepEqual(await read([words[5], ...long.slice(1)]), [12, 18, 22]);
+    decoder.dispose();
+  });
+
   await t.test('weights are read and held once for both graphs', async () => {
     reads.length = 0;
     const decoder = await open_({chunk: 4, worth: 2});
