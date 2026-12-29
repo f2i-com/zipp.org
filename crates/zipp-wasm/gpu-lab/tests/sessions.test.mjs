@@ -280,3 +280,63 @@ test('owned feeds (a host\'s private copy) are checked, not copied: same results
   assert.deepEqual(results[1], results[0]);
   assert.equal(results[0].error, 'NUMBER: Values must be finite float32 numbers');
 });
+
+// ---- sessions that share tensors ----------------------------------------------------------
+// Two graphs over one model: `weight` is the same array in both, `total` is carried by both.
+const sharing=(weight,by,start=[1,1])=>({version:2,nodes:[{id:0,op:'input',shape:[2],data:weight},{id:1,op:'input',shape:[2],data:start,carry:'total'},
+  {id:2,op:'full',shape:[],value:by},{id:3,op:'mul',a:0,b:2},{id:4,op:'add',a:1,b:3}],outputs:[{name:'total',id:4}]});
+const counted=runtime=>{const count={uploads:0},run=runtime.impl.run;runtime.impl.run=function(n,refs){if(n.op==='input')count.uploads++;return run.call(this,n,refs);};return count;};
+for(const backend of ['cpu-js','wasm'])test(`sessions that share: one weight, one carried tensor, whichever runs (${backend})`,async()=>{
+  const rt=await createRuntime({backend,wasmBytes}),count=counted(rt),weight=Float32Array.of(1,10),total=r=>Array.from(r.outputs.total.data);
+  const ones=await rt.prepare(sharing(weight,1),{resident:['total']});assert.equal(count.uploads,2);
+  const tens=await rt.prepare(sharing(weight,10,[99,99]),{resident:['total'],share:ones});
+  assert.equal(count.uploads,2,'nothing new to upload: the weight and the total are there');
+  assert.equal(rt.residentBytes(),ones.residentBytes+8,'a shared tensor is counted once, a resident output for each');
+  const read={readback:['total']};
+  assert.deepEqual(total(await ones.run({},read)),[2,11]);
+  assert.deepEqual(total(await tens.run([{},{}],read)),[22,211]);
+  assert.deepEqual(total(await ones.run({},read)),[23,221]);
+  assert.deepEqual(total(await tens.download(['total'])),[23,221],'a download is of the tensor, whoever wrote it last');
+  // Another array, or another shape, is another tensor.
+  const other=await rt.prepare(sharing(Float32Array.of(1,10),1),{share:tens});assert.equal(count.uploads,3);
+  assert.deepEqual(total(await other.run({})),[24,231]);
+  ones.dispose();assert.deepEqual(total(await tens.run({},read)),[34,331],'what tens still uses outlives ones');
+  tens.dispose();assert.deepEqual(total(await other.run({})),[35,341]);other.dispose();
+  // Without `share` the same array is nobody's but the session's own.
+  const alone=await rt.prepare(sharing(weight,1)),apart=await rt.prepare(sharing(weight,1));
+  await alone.run({});assert.deepEqual(total(await apart.run({})),[2,11]);
+  await assert.rejects(()=>rt.prepare(sharing(weight,1),{share:ones}),code('STATE'));
+  await assert.rejects(()=>rt.prepare(sharing(weight,1),{share:{}}),code('STATE'));
+  rt.dispose();
+});
+test('sessions that share: a failed run spoils what both carry, and only that',async()=>{
+  const rt=new ComputeRuntime(new CPUBackend()),weight=Float32Array.of(1,10);
+  const first=await rt.prepare(sharing(weight,1)),second=await rt.prepare(sharing(weight,1),{share:first});
+  const apart=await rt.prepare({version:2,nodes:[{id:0,op:'input',shape:[2],data:weight},{id:1,op:'neg',a:0}],outputs:[{name:'r',id:1}]},{share:first});
+  const run=rt.impl.run;rt.impl.run=function(n,refs){if(n.op==='add')throw new ComputeError('BACKEND','boom');return run.call(this,n,refs);};
+  await assert.rejects(()=>first.run({}),code('BACKEND'));rt.impl.run=run;
+  assert.equal(first.poisoned,true);assert.equal(second.poisoned,true);assert.equal(apart.poisoned,false);
+  await assert.rejects(()=>second.run({}),code('STATE'));await assert.rejects(()=>rt.prepare(sharing(weight,1),{share:second}),code('STATE'));
+  assert.deepEqual(Array.from((await apart.run({})).outputs.r.data),[-1,-10]);
+  first.dispose();second.dispose();
+  // With both gone the tensor starts afresh.
+  const fresh=await rt.prepare(sharing(weight,1),{share:apart});assert.deepEqual(Array.from((await fresh.run({})).outputs.total.data),[2,11]);
+  rt.dispose();
+});
+test('sessions that share: a refused session leaves nothing held, and two inputs carrying one output keep their own starts',async()=>{
+  const weight=Float32Array.of(1,10),tight=new ComputeRuntime(new CPUBackend(),{maxLogicalBytes:80}),first=await tight.prepare(sharing(weight,1));
+  const big={version:2,nodes:[{id:0,op:'input',shape:[2],data:weight},{id:1,op:'input',shape:[8],data:Array(8).fill(1)},{id:2,op:'neg',a:1}],outputs:[{name:'r',id:2}]};
+  await assert.rejects(()=>tight.prepare(big,{share:first}),code('LIMIT'));
+  assert.deepEqual([...first.cells.values()].map(c=>c.users),[1,1]);tight.dispose();
+  const rt=new ComputeRuntime(new CPUBackend()),two={version:2,nodes:[{id:0,op:'input',shape:[1],data:[1],carry:'s'},{id:1,op:'input',shape:[1],data:[5],carry:'s'},{id:2,op:'add',a:0,b:1}],outputs:[{name:'s',id:2}]};
+  const s=await rt.prepare(two);assert.deepEqual((await s.run([{},{}])).steps.map(x=>x.outputs.s.data[0]),[6,12]);rt.dispose();
+});
+test('owned programs hand their arrays over: the plan holds them, not copies',async()=>{
+  const rt=new ComputeRuntime(new CPUBackend()),weight=Float32Array.of(1,10),blocks=new Uint8Array(144);
+  const program=()=>({version:2,nodes:[{id:0,op:'input',shape:[1,256],dtype:'q4_k',data:blocks},{id:1,op:'input',shape:[1,256],data:new Float32Array(256)},{id:2,op:'matmul',a:1,b:0,transposed:true},{id:3,op:'input',shape:[2],data:weight},{id:4,op:'neg',a:3}],
+    outputs:[{name:'r',id:2},{name:'w',id:4}]});
+  const copied=await rt.prepare(program()),owned=await rt.prepare(program(),{owned:true});
+  assert.notEqual(copied.plan.nodes[0].data,blocks);assert.equal(owned.plan.nodes[0].data,blocks);assert.equal(owned.plan.nodes[3].data,weight);
+  await assert.rejects(()=>rt.prepare({version:2,nodes:[{id:0,op:'input',shape:[1],data:Float32Array.of(NaN)},{id:1,op:'neg',a:0}],outputs:[{name:'r',id:1}]},{owned:true}),code('NUMBER'));
+  rt.dispose();
+});

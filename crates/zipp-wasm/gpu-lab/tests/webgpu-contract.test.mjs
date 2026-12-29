@@ -188,6 +188,14 @@ test('WebGPU language-model mock: a cached step writes its caches in place, what
     rt.dispose();
   }
 });
+test('WebGPU contract mock: a long step is submitted in parts, each with its own uniforms, and still read back once',async()=>{
+  const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b),written=[];
+  const write=d.queue.writeBuffer;d.queue.writeBuffer=function(buffer,offset,data,from,size){if(buffer===b.uniformBuffer)written.push([offset/256,size/256]);return write.call(this,buffer,offset,data);};
+  const nodes=[{id:0,op:'input',shape:[8],data:Array(8).fill(1)}];for(let id=1;id<=10;id++)nodes.push({id,op:'relu',a:id-1});
+  b.fuse=false;b.submitEvery=4;await rt.execute({version:2,nodes,outputs:[{name:'r',id:10}]});
+  assert.deepEqual(written,[[0,4],[4,4],[8,2]]);assert.equal(d.submits,3);assert.equal(d.scopes,0);assert.equal(d.copies.length,1);
+  rt.dispose();
+});
 test('WebGPU language-model helpers: open columns, written rows, and which products run by rows',()=>{
   const o=-1e9;
   assert.equal(openColumns(undefined,8),8);

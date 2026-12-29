@@ -229,8 +229,12 @@ const OPTIMIZER_FIELDS = {sgd_update: ['lr'], momentum_update: ['momentum', 'dam
  * `session` (a prepared plan): an `input` node may omit `data` (it is fed at
  * each `session.run`) and may name a program output as `carry`, whose value
  * becomes the input's for the next step. Plain `execute()` accepts neither.
+ *
+ * A plan owns its inputs' data: a copy, unless the caller hands its arrays
+ * over (`owned`). `copies` maps an array to the copy a plan already made of
+ * it, for plans that share their weights.
  */
-export function validateProgram(program, overrides = {}, {session = false} = {}) {
+export function validateProgram(program, overrides = {}, {session = false, owned = false, copies = new WeakMap()} = {}) {
   keys(overrides, Object.keys(DEFAULT_LIMITS));
   for (const v of Object.values(overrides)) check(Number.isSafeInteger(v) && v > 0,
     'LIMIT', 'Limits must be positive safe integers');
@@ -244,6 +248,11 @@ export function validateProgram(program, overrides = {}, {session = false} = {})
     'LIMIT', 'Invalid graph node count');
   check(Array.isArray(program.outputs) && program.outputs.length > 0 && program.outputs.length <= limits.maxOutputs,
     'LIMIT', 'Invalid output count');
+  const keep = (data, copy, hand) => {
+    let mine = copies.get(data);
+    if (mine === undefined) copies.set(data, mine = owned ? hand(data) : copy(data));
+    return mine;
+  };
   const nodes = [], root = []; let logicalBytes = 0, work = 0, inputElements = 0;
   for (let id = 0; id < program.nodes.length; id++) {
     check(Object.hasOwn(program.nodes, id), 'PROTOCOL', 'Expected a plain data object');
@@ -331,8 +340,7 @@ export function validateProgram(program, overrides = {}, {session = false} = {})
           inputElements += Math.ceil(blocks * bytes / 4);
           check(inputElements <= limits.maxInputElements, 'LIMIT', 'Total input exceeds limit');
           n.quant = {dtype: raw.dtype, block, bytes, blocks};
-          // Owned, like every other input's data.
-          n.data = raw.data.slice();
+          n.data = keep(raw.data, blocks => blocks.slice(), blocks => blocks);
           n.size = size;
           root.push(id);
           // Charged as the bytes it is, not as the values it stands for: that
@@ -355,7 +363,7 @@ export function validateProgram(program, overrides = {}, {session = false} = {})
             'SHAPE', 'Flat input length does not match shape');
           inputElements += raw.data.length;
           check(inputElements <= limits.maxInputElements, 'LIMIT', 'Total input exceeds limit');
-          n.data = float32Data(raw.data);
+          n.data = keep(raw.data, float32Data, ownedFloat32);
         } else n.fed = true; // no initial value: every session run supplies one
         break;
       }

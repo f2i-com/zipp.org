@@ -128,6 +128,27 @@ async function decode(runtime,reference){
   }
   return worst;
 }
+/**
+ * A prompt three tokens at a time and then a decode of one, two sessions
+ * sharing weights and caches: what each writes the other reads.
+ */
+async function sharedDecode(runtime,reference){
+  let worst=0;
+  for(const byHead of [false,true]){
+    const out=[];
+    for(const rt of [runtime,reference]){
+      const chunk=decodeSession({tokens:3,byHead}),one=decodeSession({byHead,like:chunk}),got=[];
+      const prompt=await rt.prepare(chunk.program),decode=await rt.prepare(one.program,{share:prompt});
+      got.push((await prompt.run(chunk.feeds(0))).outputs,(await prompt.run(chunk.feeds(1))).outputs);
+      got.push((await decode.run(one.feeds(6))).outputs,(await prompt.run(chunk.feeds(0,{position:7}))).outputs);
+      prompt.dispose();
+      got.push((await decode.run(one.feeds(10))).outputs);decode.dispose();
+      out.push(got);
+    }
+    out[0].forEach((outputs,i)=>{worst=Math.max(worst,compare({outputs},{outputs:out[1][i]}));});
+  }
+  return worst;
+}
 /** The same product with its weight as blocks, as floats, stored the other way round and through transposes: the same bits. */
 async function matmulForms(runtime){
   for(const [name,forms] of exactMatmuls()){
@@ -156,6 +177,7 @@ export async function checkBackend(backend,options={}){
     for(const [name,run] of [['prepared dropout MLP: fresh device masks per step, bit-identical to cpu-js',dropoutSession],
       ['prepared embedding/slice step (version 4): fed index, exact lookups, trains like cpu-js',embeddingSession],
       ['prepared cached decode: caches written a step at a time, in chunks and fed again',decode],
+      ['prepared prompt chunks and decode steps sharing weights and caches',sharedDecode],
       ['matmuls agree in every bit whatever form their weight has',matmulForms]]){
       try{const maxAbsError=await run(runtime,reference);report.checks.push({name,status:'passed',maxAbsError});report.passed++;}
       catch(error){report.status='failed';report.checks.push({name,status:'failed',error:String(error.message)});}

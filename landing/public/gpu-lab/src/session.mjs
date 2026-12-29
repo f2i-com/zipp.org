@@ -11,6 +11,11 @@ const derived=(n,fields)=>{
   return node;
 };
 
+/** What sessions prepared with `share` have in common: the ledger of held
+ * handles, the plans' copies of the arrays they were given, and the cells of
+ * their weights (by copy) and carried tensors (by name). */
+export const newFamily=()=>({retained:new Map(),copies:new WeakMap(),weights:new WeakMap(),carried:new Map()});
+
 /**
  * A prepared plan with device-resident tensors: `runtime.prepare(program)`
  * validated the program ONCE; every `run` uploads only the inputs it is given,
@@ -24,9 +29,14 @@ const derived=(n,fields)=>{
  * is reset per step) and are reference counted: a static input, a carried
  * input, a resident output and a pending readback each hold one reference,
  * and nothing held is ever returned to a backend pool.
+ *
+ * Sessions prepared with `share` are a family: one ledger of what is held, and
+ * a held input is a cell both may point at -- a weight given as the same
+ * array, or a carried tensor of the same name and shape. A cell lives as long
+ * as any session uses it.
  */
 export class Session {
-  constructor(runtime,plan,{resident,typedOutputs}) {
+  constructor(runtime,plan,{resident,typedOutputs,family=newFamily()}) {
     this.runtime=runtime;this.impl=runtime.impl;this.plan=plan;this.resident=resident;this.typedOutputs=typedOutputs;
     this.inputs=plan.nodes.filter(n=>n.op==='input');
     this.carries=this.inputs.filter(n=>n.carry!==undefined);
@@ -36,26 +46,44 @@ export class Session {
     for(const c of this.carries)check(plan.nodes[plan.root[this.byName.get(c.carry).id]].op!=='input','REFERENCE',`carry ${c.carry} must name a computed output`);
     // Nodes whose values are held between steps: carried or resident outputs.
     this.kept=new Set(plan.outputs.filter(o=>resident.has(o.name)||this.carries.some(c=>c.carry===o.name)).map(o=>plan.root[o.id]));
-    this.held=new Map();       // node id -> persisted handle of a static or carried input
+    this.family=family;
+    this.retained=family.retained; // persisted handle -> holders, in any session of the family
+    this.cells=new Map();      // node id -> the cell {h, users, bad} of a static or carried input
     this.residents=new Map();  // output name -> persisted handle
     this.statics=new Map();    // node id -> persisted handle of a node computed once (fusion.mjs `static`)
-    this.retained=new Map();   // persisted handle -> holders
+    for(const n of this.inputs)if(n.data||n.carry!==undefined){
+      // Two inputs of one plan may carry one output, each from its own start: the first is the first's.
+      const nth=this.carries.filter(c=>c.id<n.id&&c.carry===n.carry).length,form=`${n.quant?.dtype} ${n.shape}`;
+      const [cells,key]=n.carry===undefined?[family.weights,n.data]:[family.carried,`${n.carry} ${nth} ${form}`];
+      let cell=cells.get(key);
+      if(cell===undefined||cell.form!==form){
+        const made=cell={h:undefined,users:0,bad:false,form,forget:()=>{if(cells.get(key)===made)cells.delete(key);}};
+        cells.set(key,made);
+      }
+      cell.users++;this.cells.set(n.id,cell);
+    }
     this.stepNumber=1;this.busy=false;this.disposed=false;this.disposeRequested=false;this.runs=0;
     // Adam groups (graph.mjs adamGroups) whose p, m and v outputs are carried
     // straight back into the inputs they read: those may update in place.
     this.inPlace=new Set();
     const carriedInto=id=>{const into=new Set();for(const o of plan.outputs)if(plan.root[o.id]===id)for(const c of this.carries)if(c.carry===o.name)into.add(c.id);return into;};
     for(const [first,g] of plan.adam??[])if(g.inPlace&&[[g.m,g.mIn],[g.v,g.vIn],[g.u,g.p]].every(([out,input])=>{const into=carriedInto(out);return into.size===1&&into.has(input);}))this.inPlace.add(first);
-    // Set when a run failed after `begin`: carries and residents may hold any step's values
-    // while stepNumber did not advance, so nothing but dispose() may touch them again.
-    this.poisoned=false;
-    const bytes=new Map();
+    this.failed=false;
+    // What this session keeps on the device, a cell once however many hold it.
+    this.tensors=new Map();
     // A quantized input is resident as its blocks, which is the whole reason it
     // is admitted: counting it as values would report seven times what it holds.
-    for(const n of this.inputs)if(!n.fed||n.carry!==undefined)bytes.set(`in${n.id}`,n.quant?n.quant.blocks*n.quant.bytes:n.size*4);
-    for(const name of resident)bytes.set(`out${name}`,plan.nodes[this.byName.get(name).id].size*4);
-    this.residentBytes=[...bytes.values()].reduce((a,b)=>a+b,0);
+    for(const n of this.inputs)if(!n.fed||n.carry!==undefined)this.tensors.set(this.cells.get(n.id),n.quant?n.quant.blocks*n.quant.bytes:n.size*4);
+    for(const name of resident)this.tensors.set({name},plan.nodes[this.byName.get(name).id].size*4);
+    this.residentBytes=[...this.tensors.values()].reduce((a,b)=>a+b,0);
   }
+  /**
+   * Set when a run failed after `begin`: carries and residents may hold any step's values
+   * while stepNumber did not advance, so nothing but dispose() may touch them again. The
+   * same goes for every session that carries one of those tensors.
+   */
+  get poisoned(){return this.failed||this.carries.some(c=>this.cells.get(c.id)?.bad);}
+  set poisoned(on){this.failed=on;for(const c of this.carries)if(this.cells.has(c.id))this.cells.get(c.id).bad=on;}
   get backend(){return this.impl.name;}
   /** What the plan expects and keeps: for a host relaying the session to a guest. */
   describe(){
@@ -72,14 +100,17 @@ export class Session {
     let began=false;
     try{
       await this.impl.begin(this.plan);began=true;
-      for(const n of this.inputs)if(n.data)this.held.set(n.id,this.retain(this.persist(await this.impl.run(n,[]),true)));
+      for(const n of this.inputs){
+        const cell=this.cells.get(n.id);
+        if(n.data&&cell.h===undefined)cell.h=this.retain(this.persist(await this.impl.run(n,[]),true));
+      }
     }catch(e){this.free();throw e;}
     finally{if(began)await this.impl.finish();}
   }
   /** Validates one run's step inputs before any device work; returns owned float32 copies by node id. */
   uploads(steps,handedOver=false){
     // `covered`: inputs that have a value when a step starts (held now, or carried by an earlier step).
-    const limits=this.plan.limits,nodes=this.plan.nodes,covered=new Set(this.held.keys());let elements=0;
+    const limits=this.plan.limits,nodes=this.plan.nodes,covered=new Set([...this.cells].filter(([,cell])=>cell.h!==undefined).map(([id])=>id));let elements=0;
     return steps.map((step,index)=>{
       check(step!==null&&typeof step==='object'&&!Array.isArray(step),'PROTOCOL',`Step ${index} must be an object`);
       for(const k of Object.keys(step))check(['inputs'].includes(k),'PROTOCOL',`Unknown step field: ${k}`);
@@ -144,15 +175,15 @@ export class Session {
         const stepNo=first+s,uses=[...exec.uses];handles.clear();
         for(const n of this.inputs){
           const data=fed[s].get(n.id);
-          if(!data){handles.set(n.id,this.materialize(this.held.get(n.id)));continue;}
+          const cell=this.cells.get(n.id);
+          if(!data){handles.set(n.id,this.materialize(cell.h));continue;}
           const h=await this.impl.run(derived(n,{data}),[]);
           // A carried input fed again lives where it is carried: a group that
           // updates it in place must find it in the held buffer.
           if(n.carry===undefined||!this.impl.carry){handles.set(n.id,h);continue;}
-          let own=this.held.get(n.id);
-          if(own===undefined){own=this.retain(this.persist(h));this.held.set(n.id,own);}
-          else{this.impl.carry(h,own);this.impl.free(h);}
-          handles.set(n.id,own);
+          if(cell.h===undefined)cell.h=this.retain(this.persist(h));
+          else{this.impl.carry(h,cell.h);this.impl.free(h);}
+          handles.set(n.id,cell.h);
         }
         for(const n of this.inputs)if(uses[n.id]===0)freeLocal(n.id); // nothing reads it
         // Step-dependent nodes follow the session's step: Adam's bias
@@ -174,7 +205,7 @@ export class Session {
             // An Adam group whose outputs are carried straight back into the
             // held buffers it reads updates them in place (each of a pair's).
             const held=a=>{const g=a.group;return this.impl.adamInPlace!==false&&this.inPlace.has(a.id)&&
-              [g.mIn,g.vIn,g.p].every(id=>this.held.has(id))?[g.mIn,g.vIn,g.p].map(id=>handles.get(id)):null;};
+              [g.mIn,g.vIn,g.p].every(id=>this.cells.get(id)?.h!==undefined)?[g.mIn,g.vIn,g.p].map(id=>handles.get(id)):null;};
             const inPlace=item.kind==='adam'?held(item):item.kind==='adam2'?item.parts.map(held):item.kind==='cache'?handles.get(item.input):null;
             (await this.impl.runGroup(item,hs,{stepped,inPlace,fed:known})).forEach((h,i)=>handles.set(item.exposed[i],h));
           }
@@ -192,9 +223,9 @@ export class Session {
         for(const o of plan.outputs){
           const h=handles.get(root[o.id]);let kept=null;
           for(const c of this.carries)if(c.carry===o.name){
-            const old=this.held.get(c.id);
+            const cell=this.cells.get(c.id),old=cell.h;
             if(old!==undefined&&this.impl.carry){if(old!==h)this.impl.carry(h,old);kept=old;}
-            else{const p=this.retain(this.persist(h));this.held.set(c.id,p);if(old!==undefined)this.release(old);kept=p;}
+            else{const p=this.retain(this.persist(h));cell.h=p;if(old!==undefined)this.release(old);kept=p;}
           }
           if(this.resident.has(o.name)){
             const old=this.residents.get(o.name);
@@ -242,7 +273,9 @@ export class Session {
     check(!this.busy&&!this.runtime.busy,'BUSY','Runtime supports one graph at a time; await the previous execution');
     check(Array.isArray(names)&&names.length>0,'PROTOCOL','download lists resident output names');
     const picks=names.map(name=>{
-      const o=this.byName.get(name),h=this.residents.get(name);
+      // A carried tensor another session shares is wherever the last run of either left it.
+      const o=this.byName.get(name),cell=this.carries.filter(c=>c.carry===name).map(c=>this.cells.get(c.id)).find(c=>c.users>1);
+      const h=cell?cell.h:this.residents.get(name);
       check(o!==undefined&&this.resident.has(name),'REFERENCE',`${String(name)} is not a resident output`);
       check(h!==undefined,'REFERENCE',`${name} has not been computed yet`);
       return {name,shape:[...this.plan.nodes[o.id].shape],h};
@@ -260,7 +293,12 @@ export class Session {
     picks.forEach((p,i)=>{const v=values[i];outputs[p.name]={shape:p.shape,dtype:'float32',data:this.typedOutputs?(v instanceof Float32Array?v:Float32Array.from(v)):Array.from(v)};});
     return {version:1,backend:this.backend,outputs};
   }
-  free(){for(const h of this.retained.keys())this.impl.free(h);this.retained.clear();this.held.clear();this.residents.clear();this.statics.clear();}
+  /** Lets go of everything this session holds; what a session it shares with still uses stays. */
+  free(){
+    for(const cell of this.cells.values())if(--cell.users===0){cell.forget();if(cell.h!==undefined)this.release(cell.h);}
+    for(const h of [...this.residents.values(),...this.statics.values()])this.release(h);
+    this.cells.clear();this.residents.clear();this.statics.clear();
+  }
   /** Releases every resident tensor; a run in flight finishes first. */
   dispose(){
     if(this.disposed)return;

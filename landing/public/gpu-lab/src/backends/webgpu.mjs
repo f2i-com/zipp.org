@@ -887,6 +887,11 @@ export class WebGPUBackend {
     // The language-model kernels and groups (webgpu-llm.mjs), whose sums are
     // partitioned: false keeps the general kernels for everything.
     this.llm = true;
+    // Dispatches of one step recorded before they are submitted, so that the device works
+    // while a long step is still being recorded: a 535-dispatch decode step on
+    // an RTX 5090 takes 5.0 ms so, 6.3 ms submitted whole. A run of shorter
+    // steps is one submission.
+    this.submitEvery = 160;
     // What `once` read from fed data this run, by array; and whether a run's
     // commands depended on such data (a session sets it), so that its next
     // step's may differ.
@@ -897,7 +902,7 @@ export class WebGPUBackend {
     // current one and may still be read by commands recorded before the free.
     this.idle = new Map(); this.recycled = []; this.idleBytes = 0;
     this.groups = new Map(); this.bufferIds = new WeakMap(); this.nextBufferId = 1;
-    this.uniformBuffer = null; this.uniformData = new ArrayBuffer(UNIFORM_SLOTS * SLOT); this.slot = 0;
+    this.uniformBuffer = null; this.uniformData = new ArrayBuffer(UNIFORM_SLOTS * SLOT); this.slot = this.sent = this.stepSlot = 0;
     this.uniformWords = new Uint32Array(this.uniformData);
     this.scratchU = new Uint32Array(24); this.scratchF = new Float32Array(this.scratchU.buffer);
     this.staging = null; this.encoder = null; this.pass = null;
@@ -917,9 +922,11 @@ export class WebGPUBackend {
   unsupported(){return UNSUPPORTED;}
   async begin() {
     this.live(); this.device.pushErrorScope('out-of-memory'); this.device.pushErrorScope('validation');
-    this.scopeOpen = true; this.slot = 0; this.known = new WeakMap();
+    this.scopeOpen = true; this.slot = this.sent = this.stepSlot = 0; this.known = new WeakMap();
     if (!this.uniformBuffer) this.uniformBuffer = this.device.createBuffer({size: UNIFORM_SLOTS * SLOT, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
   }
+  /** A session's next step begins (`submitEvery`). */
+  nextStep() { this.stepSlot = this.slot; }
   idOf(buffer) { let id = this.bufferIds.get(buffer); if (!id) { id = this.nextBufferId++; this.bufferIds.set(buffer, id); } return id; }
   bytesFor(size) { return Math.max(SLOT, Math.ceil(size * 4 / SLOT) * SLOT); }
   alloc(size, data) {
@@ -1027,6 +1034,7 @@ export class WebGPUBackend {
     if (!this.encoder) this.encoder = this.device.createCommandEncoder();
     if (!this.pass) this.pass = this.encoder.beginComputePass();
     this.pass.setPipeline(pipeline); this.pass.setBindGroup(0, group, [offset]); this.pass.dispatchWorkgroups(x, y, z);
+    if (this.slot - Math.max(this.sent, this.stepSlot) >= this.submitEvery) this.flush();
   }
   /**
    * One parameter's Adam group (graph.mjs adamGroups) in one dispatch: new
@@ -1530,7 +1538,8 @@ export class WebGPUBackend {
     if (this.pass) {this.pass.end(); this.pass = null;}
     if (!this.encoder) this.encoder = this.device.createCommandEncoder();
     extra(this.encoder);
-    if (this.slot > 0) this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData, 0, this.slot * SLOT);
+    if (this.slot > this.sent) this.device.queue.writeBuffer(this.uniformBuffer, this.sent * SLOT, this.uniformData, this.sent * SLOT, (this.slot - this.sent) * SLOT);
+    this.sent = this.slot;
     const commands = this.encoder.finish(); this.encoder = null;
     this.device.queue.submit([commands]);
   }

@@ -150,9 +150,12 @@ function __zgpuCaptureStart(session) {
   };
   impl.uniform = function (fill) { const offset = uniform.call(this, fill); cap.slots.push([offset, cap.node]); return offset; };
   impl.complete = function (handles) { cap.complete = handles.slice(); return complete.call(this, handles); };
-  impl.readFed = false;
+  // A replay is built from one command script.
+  const every = impl.submitEvery;
+  impl.readFed = false; impl.submitEvery = Infinity;
   __zippHostCall('gpu.capture', impl.device._id, '1');
   cap.restore = () => {
+    impl.submitEvery = every;
     delete impl.run; delete impl.uniform; delete impl.complete; delete impl.adam; delete impl.adamPair;
     __zippHostCall('gpu.capture', impl.device._id, '0');
   };

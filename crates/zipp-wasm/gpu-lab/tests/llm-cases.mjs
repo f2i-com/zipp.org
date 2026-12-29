@@ -113,12 +113,15 @@ export function exactMatmuls() {
  * A two-layer decode step over carried caches, as a prepared session: `tokens`
  * rows a step, attention over what the caches hold, and a projection through
  * a Q4_K weight. `feeds(step)` are a step's inputs (`write` overrides its
- * write columns); outputs 'logits' and the caches.
+ * write columns); outputs 'logits' and the caches. `like`: another of these,
+ * whose weights it uses.
  */
-export function decodeSession({tokens = 1, context = 24, heads = 2, dim = 16, layers = 2, byHead = false, seed = 5} = {}) {
+export function decodeSession({tokens = 1, context = 24, heads = 2, dim = 16, layers = 2, byHead = false, seed = 5, like} = {}) {
   const rnd = seeded(seed), nodes = [], hidden = heads * dim, wide = 256;
+  // The model's weights in the order they are bound: `like`'s own arrays for another graph over it.
+  const weights = [], bound = make => { weights.push(like ? like.weights[weights.length] : make()); return weights[weights.length - 1]; };
   const op = (name, attrs) => nodes.push({id: nodes.length, op: name, ...attrs}) - 1;
-  const random = (shape, scale = 1) => op('input', {shape, data: Float32Array.from({length: shape.reduce((x, y) => x * y, 1)}, () => rnd(-scale, scale))});
+  const random = (shape, scale = 1) => op('input', {shape, data: bound(() => Float32Array.from({length: shape.reduce((x, y) => x * y, 1)}, () => rnd(-scale, scale)))});
   const x0 = op('input', {shape: [tokens, hidden]}), mask = op('input', {shape: [tokens, 1, context]}), write = op('input', {shape: [context, tokens]});
   const ones = op('full', {shape: [], value: 1}), eps = op('full', {shape: [], value: 1e-6}), outputs = [];
   const written = tokens === 1 ? write : op('matmul', {a: write, b: op('full', {shape: [tokens, 1], value: 1})});
@@ -146,10 +149,10 @@ export function decodeSession({tokens = 1, context = 24, heads = 2, dim = 16, la
     x = op('add', {a: x, b: op('reshape', {a: op('permute', {a: mixed, dims: [1, 0, 2]}), shape: [tokens, hidden]})});
   }
   const up = op('matmul', {a: norm(x, hidden), b: random([wide, hidden], 0.3), transposed: true});
-  const weight = quantized('q4_k', 40 * wide, seed + 1);
-  outputs.unshift({name: 'logits', id: op('matmul', {a: up, b: op('input', {shape: [40, wide], dtype: 'q4_k', data: weight.blocks}), transposed: true})});
+  const weight = bound(() => quantized('q4_k', 40 * wide, seed + 1).blocks);
+  outputs.unshift({name: 'logits', id: op('matmul', {a: up, b: op('input', {shape: [40, wide], dtype: 'q4_k', data: weight}), transposed: true})});
   const feeds = (step, {write: chosen, position = step * tokens} = {}) => ({inputs: {
     [x0]: Float32Array.from({length: tokens * hidden}, () => rnd(-1, 1)), [mask]: causal(tokens, context, position + 1),
     [write]: chosen ?? Float32Array.from({length: context * tokens}, (_, i) => +(Math.floor(i / tokens) === position + i % tokens))}});
-  return {program: {version: 2, nodes, outputs}, feeds, caches: outputs.slice(1).map(o => o.name), cacheInputs: nodes.filter(n => n.carry).map(n => n.id), context, hidden, tokens};
+  return {program: {version: 2, nodes, outputs}, weights, feeds, caches: outputs.slice(1).map(o => o.name), cacheInputs: nodes.filter(n => n.carry).map(n => n.id), context, hidden, tokens};
 }
