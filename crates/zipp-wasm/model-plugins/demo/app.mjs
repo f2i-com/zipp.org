@@ -5,6 +5,17 @@ let worker=null, deadline=null, generation=0;
 // hold the memory for the next one.
 let open=null, idle=null;
 const KEEP_MS=5*60*1000;
+// A Worker made when a GGUF file is chosen, with the engine loaded by the time
+// Run is pressed: that is a quarter of what opening a model takes. It is as new
+// as any other to the run that gets it.
+let spare=null,unused=null;
+const makeWorker=()=>new Worker(new URL('./worker.mjs',import.meta.url),{type:'module'});
+function dropSpare(){clearTimeout(unused);spare?.terminate();spare=null;}
+function makeReady(){
+  if($('source').value!=='gguf'||!$('gguf').files[0]||spare||worker)return;
+  spare=makeWorker();spare.onerror=dropSpare;spare.postMessage({type:'warm'});unused=setTimeout(dropSpare,KEEP_MS);
+}
+$('gguf').addEventListener('change',makeReady);
 function busy(value){$('run').disabled=value;$('cancel').disabled=!value;}
 function stop(message){generation++;clearTimeout(deadline);clearTimeout(idle);open=null;worker?.terminate();worker=null;busy(false);if(message)$('status').textContent=message;}
 // A main-thread deadline is essential: a Promise timeout inside a Worker cannot
@@ -47,6 +58,7 @@ $('source').addEventListener('change',()=>{
   $('hf-hint').hidden=source!=='hf-checkpoint';
   if(source==='hf-checkpoint')$('catalogue-plugin').value='gpt-neo';
   if($('source').value==='bigram')$('prompt').value='';
+  makeReady();
 });
 $('cancel').addEventListener('click',()=>stop('Stopped. Model engine and Worker discarded.'));
 $('run').addEventListener('click',()=>{
@@ -81,7 +93,8 @@ $('run').addEventListener('click',()=>{
     const warning=selection==='gguf'?'Download the architecture support this checkpoint names from this website, then read your GGUF file as it is? Nothing is uploaded, and the file is read by range rather than loaded.':selection==='hf-checkpoint'?'Download the selected Python architecture support from this website, then read your checkpoint folder as it is? You will be shown the digest of every file before it runs. Nothing is uploaded.':selection==='catalogue-local'?'Download the selected Python architecture support from this website, then run your local model? Model weights will not be downloaded or uploaded.':selection==='local'?'Run Python from the selected plugin folder inside ZIPP? Only approve code whose origin you trust. No local file will be uploaded.':'Download the selected tiny example and Python plugin from this website, then run it locally inside ZIPP?';
     if(!window.confirm(warning))return;
     stop();const gen=++generation;busy(true);$('output').textContent='';$('details').textContent='';$('status').textContent='Starting isolated model Worker…';
-    worker=new Worker(new URL('./worker.mjs',import.meta.url),{type:'module'});arm();
+    if(selection==='gguf'&&spare){worker=spare;spare=null;clearTimeout(unused);}else worker=makeWorker();
+    arm();
     worker.onmessage=({data})=>{
       if(gen!==generation)return;
       arm();
@@ -106,4 +119,4 @@ $('run').addEventListener('click',()=>{
     worker.postMessage(payload);
   }catch(error){stop(String(error.message||error));}
 });
-window.addEventListener('pagehide',()=>stop());
+window.addEventListener('pagehide',()=>{dropSpare();stop();});

@@ -1,10 +1,15 @@
 // HOST code. Python plugins never get to supply these import URLs or this worker.
-import init,{Engine} from '../../dist/all/zipp_wasm.js';
+import init,* as zipp from '../../dist/all/zipp_wasm.js';
 import {createRuntime} from '../../gpu-lab/src/runtime.mjs';
 import {PluginRegistry,ModelSession,FileMapSource,downloadPluginSource,fetchBytes,readJSON,
         ggufSupport,openGGUF,WeightStore,CachedDecoder,resolveLimits} from '../src/index.mjs';
 const root=new URL('../',import.meta.url);let running=false,pendingApproval=null;
 const progress=message=>self.postMessage({type:'progress',message});
+// The module of the regular Python build, once however many ask for it.
+let engineModule=null;
+const loadEngine=()=>engineModule??=init();
+/** What any GGUF model needs and takes a while: the engine and its Python runtime. No plugin and no file is read. */
+async function warmUp(){try{await Promise.all([ggufSupport(),loadEngine()]);zipp.prewarmPython?.();}catch{/* the run says what is missing */}}
 async function builtInSource(selection,localModelEntries=null){
   const id=selection==='bigram'?'org.zipp.bigram':selection==='gpt-neo'?'org.zipp.gpt-neo':'org.zipp.tiny-causal';
   const catalogueSource=new FileMapSource(new Map([['catalog.v1.json',await fetchBytes(new URL('catalog.v1.json',root),{maxBytes:65536})]]));
@@ -117,8 +122,8 @@ async function readGguf(model,data,starting){
     {approve:()=>true,expectedHash:choice.sha256});
 
   progress('Starting the Python engine…');
-  await init();
-  const engine=model.engine=new Engine();
+  await loadEngine();
+  const engine=model.engine=new zipp.Engine();
   const store=model.store=new WeightStore([index],limits);
   engine.setSyncHostCapabilities([]);
   engine.setInstructionBudget(limits.instructionBudget);
@@ -196,6 +201,7 @@ function askApproval(identity){
 }
 self.onmessage=async({data})=>{
   if(data.type==='approved'){const resolve=pendingApproval;pendingApproval=null;resolve?.(data.ok===true);return;}
+  if(data.type==='warm'){if(!running)await warmUp();return;}
   if(running||data.type!=='run')return;running=true;
   let session=null,runtime=null;
   try{
@@ -210,12 +216,12 @@ self.onmessage=async({data})=>{
     const plugin=await registry.install(inputs.pluginSource,{approve:()=>true,expectedHash:inputs.expectedHash});
     progress('Initializing the Python-enabled ZIPP engine and compute backend…');
     // dist/all is the regular Python build, NOT the trusted-code interop build.
-    await init();
+    await loadEngine();
     // A real checkpoint is deeper and heavier than the bundled fixtures, and the
     // compute runtime keeps its own budget: both have to admit the graph.
     runtime=await createRuntime({backend:data.backend,wasmUrl:new URL('../../gpu-lab/wasm/kernels.wasm',import.meta.url),
       limits:{maxNodes:4096,maxWork:2_000_000_000}});
-    const open={source:inputs.modelSource,plugin,engineFactory:()=>new Engine(),runtime};
+    const open={source:inputs.modelSource,plugin,engineFactory:()=>new zipp.Engine(),runtime};
     if(data.selection==='hf-checkpoint'){
       progress('Reading the checkpoint folder and hashing what it contains…');
       session=await ModelSession.openNative({...open,approve:askApproval});

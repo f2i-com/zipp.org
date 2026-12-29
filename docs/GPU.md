@@ -128,7 +128,8 @@ WebGPU (0.0.57 took 17 ms) and 25 ms on WebGL2. WebGPU reads a prompt of 78 toke
 about 70 ms and one of 838 in about 160 ms. A smaller GPU is slower: the Radeon built
 into a desktop Ryzen (two cores, shared memory) takes 24 ms a token when nothing else
 is running, and reads 64 tokens in about 0.4 s and a prompt of 13 in 0.2 s. Opening the
-model takes about 1.3 s, once: the lab keeps it open for the next run.
+model takes about 1.3 s, or 1.0 where the file was chosen a moment before (the engine is
+loaded by then), once: the lab keeps it open for the next run.
 
 Weights go to the device once and stay in their quantized blocks, the key and value
 caches never leave it, a prompt runs 64 tokens at a time, and on WebGPU the device
