@@ -23,6 +23,10 @@ again, did not help the applications and was dropped. The measurements below are
 older. Time a build against a copy of itself first: on a busy computer two identical
 builds differed by up to 7%.
 
+v0.0.58 (30 December 2026) changes no engine code but PHP's database errors
+(`lang/php/runtime/db.js`; `php_with_sql` in `tests/php_backend.rs` attaches a stand-in
+database). The rest of it is the GPU lab and the model plugins.
+
 ## Where things stand
 
 Windows x86-64, lower quartile in milliseconds over 64 (LinkeDOM) or 32 processes
