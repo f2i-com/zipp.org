@@ -273,6 +273,11 @@ test('a cached decoder runs a prompt in chunks and carries on from it', {skip: !
     const last = got.at(-1), other = ahead.tokens.map(id => (id + 1) % 7);
     for (const decoder of [ahead, host]) await decoder.prompt(other);
     await both(last, {...lively, penaltyWindow: 2}, 3);
+    // A draw that cannot be used, for a token that comes later: these are given, and the next call says what is wrong.
+    await ahead.prompt(prompt);
+    let left = 6; const random = () => left-- > 0 ? 0.5 : 2, first = await ahead.more(1, {...lively, count: 20, random}), position = ahead.position;
+    assert.equal(first.tokens.length, 4); await assert.rejects(ahead.more(first.tokens.at(-1), {...lively, count: 16, random}), {code: 'SAMPLING'});
+    assert.equal(ahead.position, position); assert.equal((await ahead.more(first.tokens.at(-1), {...lively, count: 1, random: () => 0.5})).tokens.length, 1);
     ahead.dispose(); host.dispose();
   });
   for (const ahead of [AHEAD, {...AHEAD, overlap: true}]) await t.test(`a token the device cannot choose is the host's, and so is every one where it refuses the graph${ahead.overlap ? ', the next submission under way' : ''}`, async () => {

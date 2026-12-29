@@ -235,6 +235,7 @@ export class CachedDecoder {
    * AHEAD.ms. They end with the first of `stop`. The last of them is not in the
    * caches yet: like a token from `next`'s logits, it is what to give next.
    * `penaltyWindow`: how many of the last tokens the repetition penalty is on.
+   * `random` may be drawn from ahead of the tokens returned (AHEAD.overlap).
    *
    * On a device the arithmetic of the choice is float32 (gpu-lab's
    * `next_token`), so a draw on the very border between two tokens may go the
@@ -260,7 +261,9 @@ export class CachedDecoder {
         // (Twice as many at most: putting them together must not take longer
         // than the device takes over these.)
         if (overlap && count > these.steps && at + these.steps < this.context)
-          this.#queued = await this.#submit(device, {position: at + these.steps, count: Math.min(count - these.steps, 2 * these.steps), asked});
+          this.#queued = await this.#submit(device, {position: at + these.steps, count: Math.min(count - these.steps, 2 * these.steps), asked})
+            // What is wrong with them is the next call's to tell; these are fine, unless the session is not.
+            .catch(error => { if (device.session.poisoned) throw error; return null; });
         const result = await these.sent.result, took = this.#took(these.began);
         this.#step.add(took, these.steps, ms / first);
         const tokens = [];
