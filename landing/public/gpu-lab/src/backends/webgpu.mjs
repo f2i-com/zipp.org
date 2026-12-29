@@ -1,4 +1,5 @@
 import {check, ComputeError, DEFAULT_LIMITS} from '../graph.mjs';
+import {llmGroups, llmKernel, rowPlan, openColumns, writtenRows, decodeFour} from './webgpu-llm.mjs';
 const UNSUPPORTED=new Set(['matmul_fixed']);
 
 // Every kernel reads its shape and scalars from this uniform block, so one
@@ -542,149 +543,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
   }
   if (row < M && col < N) { O[wg.z * M * N + row * N + col] = acc; }
 }`],
-  // And over a weight that is still Q4_K blocks: q4k decodes the one value
-  // the tile is about to load, so the device holds 144 bytes per 256 weights
-  // and never the 1024 they expand to.
-  matmul_q4k: [['A', 'B:u32'], `// Block-quantized weights, decoded where they are used.
-//
-// Ports of dequantize_row_q4_K and dequantize_row_q6_K; src/quant.mjs is the
-// same thing in JavaScript and the gguf-quants crate is it in Rust. Addressing is by
-// absolute byte, not by word: a Q6_K block is 210 bytes, so blocks after the
-// first are not word-aligned and a word-relative accessor would be wrong.
-fn qbyte(off: u32) -> u32 { return (B[off >> 2u] >> ((off & 3u) * 8u)) & 0xffu; }
-// One f16 from two bytes that may straddle a word.
-fn qhalf(off: u32) -> f32 { return unpack2x16float(qbyte(off) | (qbyte(off + 1u) << 8u)).x; }
-// Where element e of row col begins, for a format of bytes per 256 values.
-fn qbase(block0: u32, col: u32, K: u32, e: u32, bytes: u32) -> u32 {
-  return (block0 + col * (K / 256u) + e / 256u) * bytes;
-}
-// Q4_K: f16 scale and minimum, eight 6-bit sub-block scales and minimums packed
-// into 12 bytes, then 256 nibbles. Sub-blocks 0..3 are a plain six bits; 4..7
-// borrow their high two bits from the bytes of the first four.
-fn q4k_scale_min(base: u32, j: u32) -> vec2<f32> {
-  if (j < 4u) { return vec2<f32>(f32(qbyte(base + 4u + j) & 63u), f32(qbyte(base + 8u + j) & 63u)); }
-  let hi = qbyte(base + j + 8u);
-  let lo = qbyte(base + j);
-  let me = qbyte(base + j + 4u);
-  return vec2<f32>(f32((hi & 15u) | ((lo >> 6u) << 4u)), f32((hi >> 4u) | ((me >> 6u) << 4u)));
-}
-fn q4k(block0: u32, col: u32, K: u32, e: u32) -> f32 {
-  let base = qbase(block0, col, K, e, 144u);
-  let within = e % 256u;
-  let pair = within / 64u;
-  let rem = within % 64u;
-  let byte = qbyte(base + 16u + pair * 32u + rem % 32u);
-  let nibble = select(byte >> 4u, byte & 15u, rem < 32u);
-  let j = pair * 2u + select(1u, 0u, rem < 32u);
-  let sm = q4k_scale_min(base, j);
-  return (qhalf(base) * sm.x) * f32(nibble) - qhalf(base + 2u) * sm.y;
-}
-// Q6_K: 128 low nibbles, 64 bytes of high pairs, sixteen signed group scales,
-// then the f16 super-block scale. Each value is (low4 | high2 << 4) - 32.
-fn q6k(block0: u32, col: u32, K: u32, e: u32) -> f32 {
-  let base = qbase(block0, col, K, e, 210u);
-  let within = e % 256u;
-  let half = within / 128u;
-  let rem = within % 128u;
-  let sub = rem / 32u;
-  let l = rem % 32u;
-  let ql = qbyte(base + 64u * half + l + 32u * (sub & 1u));
-  let low = select(ql >> 4u, ql & 15u, sub < 2u);
-  let high = (qbyte(base + 128u + 32u * half + l) >> (2u * sub)) & 3u;
-  let scale = f32(bitcast<i32>(qbyte(base + 192u + 8u * half + l / 16u + 2u * sub) << 24u) >> 24u);
-  return (qhalf(base + 208u) * scale) * f32(bitcast<i32>(low | (high << 4u)) - 32);
-}
-var<workgroup> As: array<array<f32, 16>, 16>;
-var<workgroup> Bs: array<array<f32, 16>, 16>;
-@compute @workgroup_size(16, 16)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-  let M = P.g.x; let K = P.g.y; let N = P.g.z;
-  let row = wg.y * 16u + lid.y; let col = wg.x * 16u + lid.x;
-  let aBase = wg.z * P.sa.x; let bBase = wg.z * P.sa.y;
-  var acc = 0.0;
-  for (var t = 0u; t < K; t = t + 16u) {
-    let ka = t + lid.x; let kb = t + lid.y;
-    var av = 0.0; var bv = 0.0;
-    if (row < M && ka < K) { av = A[aBase + row * K + ka]; }
-    if (kb < K && col < N) { bv = q4k(bBase / 256u, col, K, kb); }
-    As[lid.y][lid.x] = av; Bs[lid.y][lid.x] = bv;
-    workgroupBarrier();
-    let span = min(16u, K - t);
-    for (var k = 0u; k < span; k = k + 1u) { acc = acc + As[lid.y][k] * Bs[k][lid.x]; }
-    workgroupBarrier();
-  }
-  if (row < M && col < N) { O[wg.z * M * N + row * N + col] = acc; }
-}`],
-  matmul_q6k: [['A', 'B:u32'], `// Block-quantized weights, decoded where they are used.
-//
-// Ports of dequantize_row_q4_K and dequantize_row_q6_K; src/quant.mjs is the
-// same thing in JavaScript and the gguf-quants crate is it in Rust. Addressing is by
-// absolute byte, not by word: a Q6_K block is 210 bytes, so blocks after the
-// first are not word-aligned and a word-relative accessor would be wrong.
-fn qbyte(off: u32) -> u32 { return (B[off >> 2u] >> ((off & 3u) * 8u)) & 0xffu; }
-// One f16 from two bytes that may straddle a word.
-fn qhalf(off: u32) -> f32 { return unpack2x16float(qbyte(off) | (qbyte(off + 1u) << 8u)).x; }
-// Where element e of row col begins, for a format of bytes per 256 values.
-fn qbase(block0: u32, col: u32, K: u32, e: u32, bytes: u32) -> u32 {
-  return (block0 + col * (K / 256u) + e / 256u) * bytes;
-}
-// Q4_K: f16 scale and minimum, eight 6-bit sub-block scales and minimums packed
-// into 12 bytes, then 256 nibbles. Sub-blocks 0..3 are a plain six bits; 4..7
-// borrow their high two bits from the bytes of the first four.
-fn q4k_scale_min(base: u32, j: u32) -> vec2<f32> {
-  if (j < 4u) { return vec2<f32>(f32(qbyte(base + 4u + j) & 63u), f32(qbyte(base + 8u + j) & 63u)); }
-  let hi = qbyte(base + j + 8u);
-  let lo = qbyte(base + j);
-  let me = qbyte(base + j + 4u);
-  return vec2<f32>(f32((hi & 15u) | ((lo >> 6u) << 4u)), f32((hi >> 4u) | ((me >> 6u) << 4u)));
-}
-fn q4k(block0: u32, col: u32, K: u32, e: u32) -> f32 {
-  let base = qbase(block0, col, K, e, 144u);
-  let within = e % 256u;
-  let pair = within / 64u;
-  let rem = within % 64u;
-  let byte = qbyte(base + 16u + pair * 32u + rem % 32u);
-  let nibble = select(byte >> 4u, byte & 15u, rem < 32u);
-  let j = pair * 2u + select(1u, 0u, rem < 32u);
-  let sm = q4k_scale_min(base, j);
-  return (qhalf(base) * sm.x) * f32(nibble) - qhalf(base + 2u) * sm.y;
-}
-// Q6_K: 128 low nibbles, 64 bytes of high pairs, sixteen signed group scales,
-// then the f16 super-block scale. Each value is (low4 | high2 << 4) - 32.
-fn q6k(block0: u32, col: u32, K: u32, e: u32) -> f32 {
-  let base = qbase(block0, col, K, e, 210u);
-  let within = e % 256u;
-  let half = within / 128u;
-  let rem = within % 128u;
-  let sub = rem / 32u;
-  let l = rem % 32u;
-  let ql = qbyte(base + 64u * half + l + 32u * (sub & 1u));
-  let low = select(ql >> 4u, ql & 15u, sub < 2u);
-  let high = (qbyte(base + 128u + 32u * half + l) >> (2u * sub)) & 3u;
-  let scale = f32(bitcast<i32>(qbyte(base + 192u + 8u * half + l / 16u + 2u * sub) << 24u) >> 24u);
-  return (qhalf(base + 208u) * scale) * f32(bitcast<i32>(low | (high << 4u)) - 32);
-}
-var<workgroup> As: array<array<f32, 16>, 16>;
-var<workgroup> Bs: array<array<f32, 16>, 16>;
-@compute @workgroup_size(16, 16)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-  let M = P.g.x; let K = P.g.y; let N = P.g.z;
-  let row = wg.y * 16u + lid.y; let col = wg.x * 16u + lid.x;
-  let aBase = wg.z * P.sa.x; let bBase = wg.z * P.sa.y;
-  var acc = 0.0;
-  for (var t = 0u; t < K; t = t + 16u) {
-    let ka = t + lid.x; let kb = t + lid.y;
-    var av = 0.0; var bv = 0.0;
-    if (row < M && ka < K) { av = A[aBase + row * K + ka]; }
-    if (kb < K && col < N) { bv = q6k(bBase / 256u, col, K, kb); }
-    As[lid.y][lid.x] = av; Bs[lid.y][lid.x] = bv;
-    workgroupBarrier();
-    let span = min(16u, K - t);
-    for (var k = 0u; k < span; k = k + 1u) { acc = acc + As[lid.y][k] * Bs[k][lid.x]; }
-    workgroupBarrier();
-  }
-  if (row < M && col < N) { O[wg.z * M * N + row * N + col] = acc; }
-}`],
+  // And over a weight that is still Q4_K or Q6_K blocks (`matmul_q4_k` and
+  // `matmul_q6_k`, generated below): decoded as the tile loads it, so the
+  // device holds 144 bytes per 256 weights and never the 1024 they expand to.
   // Split along the reduced axis, then sum the parts.
   //
   // A decode step multiplies [1, 1024] by [2048, 1024]. The tile above is
@@ -734,152 +595,6 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     var av = 0.0; var bv = 0.0;
     if (row < M && ka < k1) { av = A[aBase + row * K + ka]; }
     if (kb < k1 && col < N) { bv = B[bBase + col * K + kb]; }
-    As[lid.y][lid.x] = av; Bs[lid.y][lid.x] = bv;
-    workgroupBarrier();
-    let span = min(16u, k1 - t);
-    for (var k = 0u; k < span; k = k + 1u) { acc = acc + As[lid.y][k] * Bs[k][lid.x]; }
-    workgroupBarrier();
-  }
-  if (row < M && col < N) { O[(part * batches + b) * M * N + row * N + col] = acc; }
-}`],
-  matmul_q4k_split: [['A', 'B:u32'], `// Block-quantized weights, decoded where they are used.
-//
-// Ports of dequantize_row_q4_K and dequantize_row_q6_K; src/quant.mjs is the
-// same thing in JavaScript and the gguf-quants crate is it in Rust. Addressing is by
-// absolute byte, not by word: a Q6_K block is 210 bytes, so blocks after the
-// first are not word-aligned and a word-relative accessor would be wrong.
-fn qbyte(off: u32) -> u32 { return (B[off >> 2u] >> ((off & 3u) * 8u)) & 0xffu; }
-// One f16 from two bytes that may straddle a word.
-fn qhalf(off: u32) -> f32 { return unpack2x16float(qbyte(off) | (qbyte(off + 1u) << 8u)).x; }
-// Where element e of row col begins, for a format of bytes per 256 values.
-fn qbase(block0: u32, col: u32, K: u32, e: u32, bytes: u32) -> u32 {
-  return (block0 + col * (K / 256u) + e / 256u) * bytes;
-}
-// Q4_K: f16 scale and minimum, eight 6-bit sub-block scales and minimums packed
-// into 12 bytes, then 256 nibbles. Sub-blocks 0..3 are a plain six bits; 4..7
-// borrow their high two bits from the bytes of the first four.
-fn q4k_scale_min(base: u32, j: u32) -> vec2<f32> {
-  if (j < 4u) { return vec2<f32>(f32(qbyte(base + 4u + j) & 63u), f32(qbyte(base + 8u + j) & 63u)); }
-  let hi = qbyte(base + j + 8u);
-  let lo = qbyte(base + j);
-  let me = qbyte(base + j + 4u);
-  return vec2<f32>(f32((hi & 15u) | ((lo >> 6u) << 4u)), f32((hi >> 4u) | ((me >> 6u) << 4u)));
-}
-fn q4k(block0: u32, col: u32, K: u32, e: u32) -> f32 {
-  let base = qbase(block0, col, K, e, 144u);
-  let within = e % 256u;
-  let pair = within / 64u;
-  let rem = within % 64u;
-  let byte = qbyte(base + 16u + pair * 32u + rem % 32u);
-  let nibble = select(byte >> 4u, byte & 15u, rem < 32u);
-  let j = pair * 2u + select(1u, 0u, rem < 32u);
-  let sm = q4k_scale_min(base, j);
-  return (qhalf(base) * sm.x) * f32(nibble) - qhalf(base + 2u) * sm.y;
-}
-// Q6_K: 128 low nibbles, 64 bytes of high pairs, sixteen signed group scales,
-// then the f16 super-block scale. Each value is (low4 | high2 << 4) - 32.
-fn q6k(block0: u32, col: u32, K: u32, e: u32) -> f32 {
-  let base = qbase(block0, col, K, e, 210u);
-  let within = e % 256u;
-  let half = within / 128u;
-  let rem = within % 128u;
-  let sub = rem / 32u;
-  let l = rem % 32u;
-  let ql = qbyte(base + 64u * half + l + 32u * (sub & 1u));
-  let low = select(ql >> 4u, ql & 15u, sub < 2u);
-  let high = (qbyte(base + 128u + 32u * half + l) >> (2u * sub)) & 3u;
-  let scale = f32(bitcast<i32>(qbyte(base + 192u + 8u * half + l / 16u + 2u * sub) << 24u) >> 24u);
-  return (qhalf(base + 208u) * scale) * f32(bitcast<i32>(low | (high << 4u)) - 32);
-}
-var<workgroup> As: array<array<f32, 16>, 16>;
-var<workgroup> Bs: array<array<f32, 16>, 16>;
-@compute @workgroup_size(16, 16)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-  let M = P.g.x; let K = P.g.y; let N = P.g.z;
-  let batches = max(P.g.w, 1u);
-  let part = wg.z / batches; let b = wg.z % batches;
-  let row = wg.y * 16u + lid.y; let col = wg.x * 16u + lid.x;
-  let aBase = b * P.sa.x; let bBase = b * P.sa.y;
-  let k0 = part * P.sa.z; let k1 = min(K, k0 + P.sa.z);
-  var acc = 0.0;
-  for (var t = k0; t < k1; t = t + 16u) {
-    let ka = t + lid.x; let kb = t + lid.y;
-    var av = 0.0; var bv = 0.0;
-    if (row < M && ka < k1) { av = A[aBase + row * K + ka]; }
-    if (kb < k1 && col < N) { bv = q4k(bBase / 256u, col, K, kb); }
-    As[lid.y][lid.x] = av; Bs[lid.y][lid.x] = bv;
-    workgroupBarrier();
-    let span = min(16u, k1 - t);
-    for (var k = 0u; k < span; k = k + 1u) { acc = acc + As[lid.y][k] * Bs[k][lid.x]; }
-    workgroupBarrier();
-  }
-  if (row < M && col < N) { O[(part * batches + b) * M * N + row * N + col] = acc; }
-}`],
-  matmul_q6k_split: [['A', 'B:u32'], `// Block-quantized weights, decoded where they are used.
-//
-// Ports of dequantize_row_q4_K and dequantize_row_q6_K; src/quant.mjs is the
-// same thing in JavaScript and the gguf-quants crate is it in Rust. Addressing is by
-// absolute byte, not by word: a Q6_K block is 210 bytes, so blocks after the
-// first are not word-aligned and a word-relative accessor would be wrong.
-fn qbyte(off: u32) -> u32 { return (B[off >> 2u] >> ((off & 3u) * 8u)) & 0xffu; }
-// One f16 from two bytes that may straddle a word.
-fn qhalf(off: u32) -> f32 { return unpack2x16float(qbyte(off) | (qbyte(off + 1u) << 8u)).x; }
-// Where element e of row col begins, for a format of bytes per 256 values.
-fn qbase(block0: u32, col: u32, K: u32, e: u32, bytes: u32) -> u32 {
-  return (block0 + col * (K / 256u) + e / 256u) * bytes;
-}
-// Q4_K: f16 scale and minimum, eight 6-bit sub-block scales and minimums packed
-// into 12 bytes, then 256 nibbles. Sub-blocks 0..3 are a plain six bits; 4..7
-// borrow their high two bits from the bytes of the first four.
-fn q4k_scale_min(base: u32, j: u32) -> vec2<f32> {
-  if (j < 4u) { return vec2<f32>(f32(qbyte(base + 4u + j) & 63u), f32(qbyte(base + 8u + j) & 63u)); }
-  let hi = qbyte(base + j + 8u);
-  let lo = qbyte(base + j);
-  let me = qbyte(base + j + 4u);
-  return vec2<f32>(f32((hi & 15u) | ((lo >> 6u) << 4u)), f32((hi >> 4u) | ((me >> 6u) << 4u)));
-}
-fn q4k(block0: u32, col: u32, K: u32, e: u32) -> f32 {
-  let base = qbase(block0, col, K, e, 144u);
-  let within = e % 256u;
-  let pair = within / 64u;
-  let rem = within % 64u;
-  let byte = qbyte(base + 16u + pair * 32u + rem % 32u);
-  let nibble = select(byte >> 4u, byte & 15u, rem < 32u);
-  let j = pair * 2u + select(1u, 0u, rem < 32u);
-  let sm = q4k_scale_min(base, j);
-  return (qhalf(base) * sm.x) * f32(nibble) - qhalf(base + 2u) * sm.y;
-}
-// Q6_K: 128 low nibbles, 64 bytes of high pairs, sixteen signed group scales,
-// then the f16 super-block scale. Each value is (low4 | high2 << 4) - 32.
-fn q6k(block0: u32, col: u32, K: u32, e: u32) -> f32 {
-  let base = qbase(block0, col, K, e, 210u);
-  let within = e % 256u;
-  let half = within / 128u;
-  let rem = within % 128u;
-  let sub = rem / 32u;
-  let l = rem % 32u;
-  let ql = qbyte(base + 64u * half + l + 32u * (sub & 1u));
-  let low = select(ql >> 4u, ql & 15u, sub < 2u);
-  let high = (qbyte(base + 128u + 32u * half + l) >> (2u * sub)) & 3u;
-  let scale = f32(bitcast<i32>(qbyte(base + 192u + 8u * half + l / 16u + 2u * sub) << 24u) >> 24u);
-  return (qhalf(base + 208u) * scale) * f32(bitcast<i32>(low | (high << 4u)) - 32);
-}
-var<workgroup> As: array<array<f32, 16>, 16>;
-var<workgroup> Bs: array<array<f32, 16>, 16>;
-@compute @workgroup_size(16, 16)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-  let M = P.g.x; let K = P.g.y; let N = P.g.z;
-  let batches = max(P.g.w, 1u);
-  let part = wg.z / batches; let b = wg.z % batches;
-  let row = wg.y * 16u + lid.y; let col = wg.x * 16u + lid.x;
-  let aBase = b * P.sa.x; let bBase = b * P.sa.y;
-  let k0 = part * P.sa.z; let k1 = min(K, k0 + P.sa.z);
-  var acc = 0.0;
-  for (var t = k0; t < k1; t = t + 16u) {
-    let ka = t + lid.x; let kb = t + lid.y;
-    var av = 0.0; var bv = 0.0;
-    if (row < M && ka < k1) { av = A[aBase + row * K + ka]; }
-    if (kb < k1 && col < N) { bv = q6k(bBase / 256u, col, K, kb); }
     As[lid.y][lid.x] = av; Bs[lid.y][lid.x] = bv;
     workgroupBarrier();
     let span = min(16u, k1 - t);
@@ -968,9 +683,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
  * products summed in the same order, only addressed differently. A's tile
  * is loaded along the transpose's rows and stored where the plain kernel
  * stores it. The four plain combinations are the hand-written kernels above.
+ * `quant`: B is that format's blocks, of rows [N, K].
  */
-function baseMatmul(transB, split, transA, transOut) {
-  return [['A', 'B'], `var<workgroup> As: array<array<f32, 16>, 16>;
+function baseMatmul(transB, split, transA, transOut, quant = null) {
+  return [['A', quant ? 'B:u32' : 'B'], `${quant ? decodeFour(quant) : ''}var<workgroup> As: array<array<f32, 16>, 16>;
 var<workgroup> Bs: array<array<f32, 16>, 16>;
 @compute @workgroup_size(16, 16)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -989,7 +705,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     if (arow < M && kb < k1) { av = A[aBase + kb * M + arow]; }
     As[lid.x][lid.y] = av;` : `if (row < M && ka < k1) { av = A[aBase + row * K + ka]; }
     As[lid.y][lid.x] = av;`}
-    if (kb < k1 && col < N) { bv = B[bBase + ${transB ? 'col * K + kb' : 'kb * N + col'}]; }
+    if (kb < k1 && col < N) { bv = ${quant ? 'four(bBase / K + col, K, kb & ~3u)[kb & 3u]' : `B[bBase + ${transB ? 'col * K + kb' : 'kb * N + col'}]`}; }
     Bs[lid.y][lid.x] = bv;
     workgroupBarrier();
     let span = min(16u, k1 - t);
@@ -1005,18 +721,21 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
  * layer of a small model, a split-K slice -- waits on global memory once per
  * slice, so it waits `bk / 16` times less often. Each output still adds its
  * products one at a time in ascending k from zero, and none past the end of
- * the range. Operands are loaded along their rows (transposes included).
+ * the range. Operands are loaded along their rows (transposes included), a
+ * quantized one (`quant`) four values of a row at a time: one word of a block.
  */
 const DEEP_K = 64;
-function deepMatmul(transB, split, transA, transOut, bk, epilogue = null) {
+function deepMatmul(transB, split, transA, transOut, bk, epilogue = null, quant = null) {
   const reps = [...Array(bk / 16).keys()];
   const loadA = transA
     ? reps.map(q => `{ let kb = t + lid.y + ${16 * q}u; var av = 0.0; if (arow < M && kb < k1) { av = A[aBase + kb * M + arow]; } As[lid.x][lid.y + ${16 * q}u] = av; }`)
     : reps.map(q => `{ let ka = t + lid.x + ${16 * q}u; var av = 0.0; if (row < M && ka < k1) { av = A[aBase + row * K + ka]; } As[lid.y][lid.x + ${16 * q}u] = av; }`);
-  const loadB = transB
+  const loadB = quant
+    ? [`{ let kb = t + lid.x * ${bk / 16}u; var bv = vec4<f32>(0.0); if (kb < k1 && bcol < N) { bv = four(bBase / K + bcol, K, kb); } ${reps.map(q => `Bs[lid.x * ${bk / 16}u + ${q}u][lid.y] = bv[${q}];`).join(' ')} }`]
+    : transB
     ? reps.map(q => `{ let kb = t + lid.x + ${16 * q}u; var bv = 0.0; if (kb < k1 && bcol < N) { bv = B[bBase + bcol * K + kb]; } Bs[lid.x + ${16 * q}u][lid.y] = bv; }`)
     : reps.map(q => `{ let kb = t + lid.y + ${16 * q}u; var bv = 0.0; if (kb < k1 && col < N) { bv = B[bBase + kb * N + col]; } Bs[lid.y + ${16 * q}u][lid.x] = bv; }`);
-  return [['A', 'B'], `${epilogue ? CHAIN_FNS : ''}
+  return [['A', quant ? 'B:u32' : 'B'], `${epilogue ? CHAIN_FNS : ''}${quant ? decodeFour(quant) : ''}
 var<workgroup> As: array<array<f32, ${bk}>, 16>;
 var<workgroup> Bs: array<array<f32, 16>, ${bk}>;
 @compute @workgroup_size(16, 16)
@@ -1100,6 +819,11 @@ for (const transposed of [false, true])
         if (transA || transOut) KERNELS[name] = baseMatmul(transposed, split, transA, transOut);
         KERNELS[`${name}_d`] = deepMatmul(transposed, split, transA, transOut, DEEP_K);
       }
+for (const quant of ['q4_k', 'q6_k'])
+  for (const split of [false, true]) {
+    KERNELS[`matmul_${quant}${split ? '_split' : ''}`] = baseMatmul(true, split, false, false, quant);
+    KERNELS[`matmul_${quant}${split ? '_split' : ''}_d`] = deepMatmul(true, split, false, false, DEEP_K, null, quant);
+  }
 /** A float matmul kernel's name: `_t` B stored [N, K], `_ta` A read through
  * its transpose, `_to` the output written transposed, `_split` a K slice. */
 function matmulName(transB, transA, transOut, split) {
@@ -1160,6 +884,13 @@ export class WebGPUBackend {
     // Elementwise kernels four elements an invocation (`each4`); false keeps
     // the one-element kernels (tests compare the bits).
     this.vectorize = true;
+    // The language-model kernels and groups (webgpu-llm.mjs), whose sums are
+    // partitioned: false keeps the general kernels for everything.
+    this.llm = true;
+    // What `once` read from fed data this run, by array; and whether a run's
+    // commands depended on such data (a session sets it), so that its next
+    // step's may differ.
+    this.known = new WeakMap(); this.readFed = false;
     // Idle bytes kept for reuse; a host with device memory to spare raises it.
     this.poolBytes = POOL_BYTES;
     // Idle buffers are free across executions; recycled ones were freed during the
@@ -1186,7 +917,7 @@ export class WebGPUBackend {
   unsupported(){return UNSUPPORTED;}
   async begin() {
     this.live(); this.device.pushErrorScope('out-of-memory'); this.device.pushErrorScope('validation');
-    this.scopeOpen = true; this.slot = 0;
+    this.scopeOpen = true; this.slot = 0; this.known = new WeakMap();
     if (!this.uniformBuffer) this.uniformBuffer = this.device.createBuffer({size: UNIFORM_SLOTS * SLOT, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
   }
   idOf(buffer) { let id = this.bufferIds.get(buffer); if (!id) { id = this.nextBufferId++; this.bufferIds.set(buffer, id); } return id; }
@@ -1221,7 +952,7 @@ export class WebGPUBackend {
   async pipeline(name) {
     let entry = this.pipelines.get(name);
     if (!entry) {
-      const [inputs, body, outputs = ['O'], options = {}] = KERNELS[name];
+      const [inputs, body, outputs = ['O'], options = {}] = KERNELS[name] ??= llmKernel(name);
       const layout = this.device.createBindGroupLayout({entries: [
         {binding: 0, visibility: COMPUTE(), buffer: {type: 'uniform', hasDynamicOffset: true}},
         ...inputs.map((_, i) => ({binding: i + 1, visibility: COMPUTE(), buffer: {type: 'read-only-storage'}})),
@@ -1360,11 +1091,16 @@ export class WebGPUBackend {
    * and where its operands come from, never the sum each output is.
    */
   async matmul(n, refs, out, transB, transA, transOut) {
-    const kernel = n.bQuant ? `matmul_${n.bQuant.dtype.replace('_', '')}` : matmulName(transB, transA, transOut, false);
+    const row = this.rowsFor(n, transB);
+    if (row) {
+      await this.dispatch(row.kernel, u => {u[16] = n.m; u[17] = n.k; u[18] = n.n;}, refs, out, n.size, row.groups);
+      return;
+    }
+    const kernel = n.bQuant ? `matmul_${n.bQuant.dtype}` : matmulName(transB, transA, transOut, false);
     const split = transOut ? null : this.splitParts(n);
     const tile = n.bQuant ? 1 : this.tileFor(n.m, n.n, n.batch * (split ? split.parts : 1)), side = 16 * tile;
     // The 16x16 kernel's deep-slice variant (`deepMatmul`) unless pinned off.
-    const suffix = tile !== 1 ? `_r${tile}` : this.deep !== false && !n.bQuant ? '_d' : '';
+    const suffix = tile !== 1 ? `_r${tile}` : this.deep !== false ? '_d' : '';
     if (!split) {
       await this.dispatch(kernel + suffix, u => {u.set([n.m, n.k, n.n, n.batch], 16); u[8] = n.aBatchStride; u[9] = n.bBatchStride;},
         refs, out, n.size, [Math.ceil(n.n / side), Math.ceil(n.m / side), n.batch]);
@@ -1382,8 +1118,17 @@ export class WebGPUBackend {
         [partials], out, n.size);
     } finally { this.free(partials); }
   }
+  /**
+   * The row kernel (webgpu-llm.mjs) a matmul runs on, or null for a tile's;
+   * pinning a tile rules it out. It reads B in either layout but A and its
+   * output only as they are, so a matmul it runs is not fused with a
+   * transpose of those, nor into a chain (`fusion`).
+   */
+  rowsFor(n, transB = true) {
+    return this.llm === false || this.matmulTile ? null : rowPlan(n, transB, this.device.limits.maxComputeWorkgroupsPerDimension);
+  }
   /** What the fusion plan depends on besides the plan (fusion.mjs caches by it). */
-  fusionKey() { return `${this.fuse !== false}|${this.fuseAdam !== false}|${this.matmulTile}|${this.deep !== false}|${this.bigTiles}`; }
+  fusionKey() { return `${this.fuse !== false}|${this.fuseAdam !== false}|${this.matmulTile}|${this.deep !== false}|${this.bigTiles}|${this.llm !== false}`; }
   /**
    * The groups this backend computes together (fusion.mjs): Adam's three
    * updates of a parameter (one pass), and a 2-D matmul reading an operand
@@ -1391,7 +1136,7 @@ export class WebGPUBackend {
    * through the transpose's addressing instead of a transpose pass. A
    * transpose is elided only when every consumer reads through it this way.
    */
-  fusion(plan, {live}) {
+  fusion(plan, {live, session = false}) {
     const nodes = plan.nodes, root = plan.root, groups = [], elided = new Set();
     if (this.fuseAdam !== false) for (const [at, g] of plan.adam) {
       if (!live[g.u]) continue;
@@ -1413,7 +1158,9 @@ export class WebGPUBackend {
       groups.splice(groups.indexOf(B), 1, {kind: 'adam2', id: B.id, parts: [A, B], refs: [...A.refs, ...B.refs], exposed: [...A.exposed, ...B.exposed]});
       elided.add(A.id);
     }
-    const eligible = m => m.op === 'matmul' && !m.bQuant && m.batch === 1 && nodes[m.a].shape.length === 2 && nodes[m.b].shape.length === 2;
+    if (this.llm !== false) llmGroups(plan, {live, session, consumers, outputs, groups, elided}, this.device.limits?.maxComputeWorkgroupStorageSize ?? 16384);
+    const grouped = new Set(groups.map(g => g.id));
+    const eligible = m => !elided.has(m.id) && !grouped.has(m.id) && m.op === 'matmul' && !m.bQuant && m.batch === 1 && nodes[m.a].shape.length === 2 && nodes[m.b].shape.length === 2;
     const isT = id => nodes[id].op === 'transpose';
     const memo = new Map();
     // A transpose no one needs as a tensor: every consumer is a 2-D matmul
@@ -1422,7 +1169,7 @@ export class WebGPUBackend {
       if (memo.has(id)) return memo.get(id);
       memo.set(id, false);
       const ok = isT(id) && !outputs.has(id) && consumers[id].length > 0 && consumers[id].every(([c, r]) => r === id &&
-        ((eligible(nodes[c]) && (nodes[c].a === id || nodes[c].b === id)) || foldable(c)));
+        ((eligible(nodes[c]) && (nodes[c].a === id ? !this.rowsFor(nodes[c]) : nodes[c].b === id)) || foldable(c)));
       memo.set(id, ok);
       return ok;
     };
@@ -1433,7 +1180,7 @@ export class WebGPUBackend {
       // The result written transposed where a transpose (itself needed as a
       // tensor) is its one reader and K is not split.
       const outT = consumers[n.id].length === 1 && only[1] === n.id && isT(only[0]) && !foldable(only[0]) &&
-        !outputs.has(n.id) && !this.splitParts(n) ? only[0] : null;
+        !outputs.has(n.id) && !this.splitParts(n) && !this.rowsFor(n) ? only[0] : null;
       // Unchanged unless an operand is read through (an even number of) transposes or the result is.
       if (a.id === n.a && b.id === n.b && outT === null) continue;
       groups.push({kind: 'matmul', id: outT ?? n.id, node: n, transA: a.flip, transB: n.transposed !== b.flip, transOut: outT !== null,
@@ -1508,7 +1255,7 @@ export class WebGPUBackend {
         if (!m || m.bQuant || m.batch !== 1 || m.size !== n.size || nodes[m.a].shape.length !== 2 || nodes[m.b].shape.length !== 2 ||
           (k1 && k1.n !== m.n)) continue;
         const split = this.splitParts(m);
-        if (this.tileFor(m.m, m.n, split ? split.parts : 1) !== 1) continue;
+        if (this.tileFor(m.m, m.n, split ? split.parts : 1) !== 1 || this.rowsFor(m)) continue;
         mm = {...src, input: k, split};
       }
       const name = !mm ? `chain:${sig}` : mm.split ? `reducechain:${mm.input}:${sig}`
@@ -1556,7 +1303,16 @@ export class WebGPUBackend {
     }
   }
   /** Runs one fusion group; returns the handles of its `exposed` nodes. */
-  async runGroup(item, hs, {stepped, inPlace = null}) {
+  async runGroup(item, hs, {stepped, inPlace = null, fed = () => undefined}) {
+    if (item.kind === 'rms' || item.kind === 'attention') {
+      const out = this.alloc(item.kind === 'rms' ? item.rows * item.width : item.size);
+      try {
+        if (item.kind === 'rms') await this.dispatch('rms', (u, f) => {u[0] = item.rows; u[3] = item.width; f[20] = item.eps;}, hs, out, 0, this.spread(item.rows));
+        else await this.attention(item, hs, out, fed);
+      } catch (error) { this.free(out); throw error; }
+      return [out];
+    }
+    if (item.kind === 'cache') { await this.cacheRows(item, hs, inPlace, fed); return [inPlace]; }
     if (item.kind === 'adam2') {
       const [A, B] = item.parts, n = A.refs.length, [ipA, ipB] = inPlace ?? [null, null];
       // Each group's refs: m's (mIn, g), v's (vIn, g), then p.
@@ -1602,6 +1358,45 @@ export class WebGPUBackend {
     } catch (error) { this.free(out); throw error; }
     return [out];
   }
+  /** `count` workgroups, over two dimensions when one cannot hold them. */
+  spread(count) {
+    const limit = this.device.limits.maxComputeWorkgroupsPerDimension;
+    return count <= limit ? [count, 1, 1] : [limit, Math.ceil(count / limit), 1];
+  }
+  /** `read(data)`, remembered under `key` for this run: every layer asks the same of the same fed array. */
+  once(data, key, read) {
+    if (data === undefined) return read(data);
+    let seen = this.known.get(data);
+    if (!seen) this.known.set(data, seen = new Map());
+    if (!seen.has(key)) seen.set(key, read(data));
+    return seen.get(key);
+  }
+  /** An `attention` group: its query rows, over the columns this step's mask leaves open. */
+  async attention(g, hs, out, fed) {
+    const quarter = v => v / 4, rows = g.grid[0] * g.grid[1] * g.grid[2];
+    const open = g.mask === null ? g.columns : this.once(fed(g.mask), `open ${g.columns}`, data => openColumns(data, g.columns));
+    await this.dispatch(g.kernel, (u, f) => {
+      u[0] = quarter(g.kStrides[0]); u[1] = quarter(g.kStrides[1]); u[2] = quarter(g.vStrides[0]); u[3] = quarter(g.vStrides[1]);
+      u.set([...g.grid, g.rowsPerHead], 4); u.set([...g.qStrides.map(quarter), g.dim / 4], 8);
+      u.set([...g.maskStrides, open], 12); u.set(g.oStrides.map(quarter), 16); f[20] = g.scale;
+    }, hs, out, 0, this.spread(rows));
+  }
+  /** A `cache` group: the rows this step writes, into the held cache itself. */
+  async cacheRows(g, [, write, value], cache, fed) {
+    const rows = this.once(fed(g.write), `rows ${g.rows}`, data => data ? writtenRows(data, g.rows, g.writes) : {first: 0, last: g.rows, plain: false});
+    if (!rows) return;
+    const count = rows.last - rows.first, size = g.batch * count * g.width;
+    if (rows.plain && g.width % 4 === 0) {
+      await this.dispatch('cache_rows', u => {
+        u[0] = size / 4; u[3] = count * g.width / 4; u[8] = g.rows * g.width / 4;
+        u[16] = rows.first * g.width / 4; u[17] = g.writes * g.width / 4; u[18] = rows.from * g.width / 4;
+      }, [value], cache, size);
+      return;
+    }
+    await this.dispatch('cache_mix', u => {
+      u[0] = size; u[3] = g.width; u[8] = g.rows * g.width; u[16] = count; u[17] = rows.first; u[18] = g.writes;
+    }, [write, value], cache, size);
+  }
   /** A session carry: the step's output is copied into the input's fixed buffer, in stream order. */
   carry(src, dst) {
     this.live();
@@ -1609,6 +1404,8 @@ export class WebGPUBackend {
     if (!this.encoder) this.encoder = this.device.createCommandEncoder();
     this.encoder.copyBufferToBuffer(src.buffer, 0, dst.buffer, 0, src.size * 4);
   }
+  /** A copy of `h` as it stands here in the stream. */
+  snapshot(h) { const copy = this.alloc(h.size); this.carry(h, copy); return copy; }
   async pairwise(input, out) {
     const scratch = [];
     try {
@@ -1679,6 +1476,9 @@ export class WebGPUBackend {
           } else await this.dispatch('reduce', u => {u[0] = n.outer * n.inner; u[1] = +(n.op === 'mean'); u[3] = n.len; u[16] = n.inner;}, refs, out, n.outer * n.inner);
           break;
         case 'softmax': case 'log_softmax':
+          if (this.llm !== false && n.cols >= 128) {
+            await this.dispatch('softmax_wide', u => {u[0] = n.rows; u[1] = +(n.op === 'log_softmax'); u[3] = n.cols;}, refs, out, n.rows, this.spread(n.rows)); break;
+          }
           await this.dispatch('softmax', u => {u[0] = n.rows; u[1] = +(n.op === 'log_softmax'); u[3] = n.cols;}, refs, out, n.rows); break;
         case 'cross_entropy': {
           if (this.fuse !== false && n.rows <= 1024) {

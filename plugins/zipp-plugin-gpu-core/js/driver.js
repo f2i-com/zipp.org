@@ -87,6 +87,7 @@ function __zgpuMarkOwned(value, depth) {
 var __zgpuReplayOn = true;
 var __zgpuSessions = new Map();   // token -> Session
 var __zgpuReplays = new Map();    // token -> replay record
+var __zgpuUnreplayed = new WeakSet(); // sessions whose steps are not the same commands every time
 var __zgpuWord = new Float32Array(1), __zgpuBits = new Uint32Array(__zgpuWord.buffer);
 
 // Each step-dependent uniform word, as session.run's derived node fills it
@@ -149,6 +150,7 @@ function __zgpuCaptureStart(session) {
   };
   impl.uniform = function (fill) { const offset = uniform.call(this, fill); cap.slots.push([offset, cap.node]); return offset; };
   impl.complete = function (handles) { cap.complete = handles.slice(); return complete.call(this, handles); };
+  impl.readFed = false;
   __zippHostCall('gpu.capture', impl.device._id, '1');
   cap.restore = () => {
     delete impl.run; delete impl.uniform; delete impl.complete; delete impl.adam; delete impl.adamPair;
@@ -159,6 +161,10 @@ function __zgpuCaptureStart(session) {
 
 function __zgpuReplayRecord(token, session, cap, payload) {
   const impl = session.impl, plan = session.plan, nodes = plan.nodes;
+  // This step's commands depended on what it was fed (which rows of a cache
+  // it writes, how many columns its mask leaves open): the next step's are
+  // other commands, and gpu-lab records each.
+  if (impl.readFed) { __zgpuUnreplayed.add(session); return; }
   const names = payload.readback ?? plan.outputs.map((o) => o.name).filter((n) => !session.resident.has(n));
   const wanted = new Set(names), outs = plan.outputs.filter((o) => wanted.has(o.name));
   if (!cap.complete || cap.complete.length !== outs.length || wanted.size !== names.length) return;
@@ -242,7 +248,7 @@ function __zgpuHandle(id, kind, payload, finite) {
   else if (kind === 'gpu.session.run' && token !== null && __zgpuReplayOn && !__zgpuReplays.has(token)) {
     session = __zgpuSessions.get(token);
     // A session that has run holds fixed buffers; one step, WebGPU only.
-    if (session && session.runs >= 1 && !session.poisoned && Array.isArray(payload.steps) && payload.steps.length === 1 &&
+    if (session && session.runs >= 1 && !session.poisoned && !__zgpuUnreplayed.has(session) && Array.isArray(payload.steps) && payload.steps.length === 1 &&
         session.impl.name === 'webgpu' && typeof session.impl.carry === 'function')
       try { capture = __zgpuCaptureStart(session); } catch (e) { capture = null; }
   }

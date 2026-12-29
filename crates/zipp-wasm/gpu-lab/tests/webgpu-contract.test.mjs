@@ -156,3 +156,55 @@ test('WebGPU session mock: download is a round trip of its own and a failed map 
   assert.equal((await fresh.run({inputs:{0:x,1:y}},{readback:['loss']})).steps.length,1);
   rt.dispose();
 });
+
+// ---- a language model's step (src/backends/webgpu-llm.mjs) ------------------
+import {llmCases, decodeSession} from './llm-cases.mjs';
+import {openColumns, writtenRows, rowPlan} from '../src/backends/webgpu-llm.mjs';
+const kernels=b=>{const used=[],run=b.dispatch;b.dispatch=function(name,...rest){used.push(name);return run.call(this,name,...rest);};return used;};
+test('WebGPU language-model mock: norms, attention and long softmaxes each run as one dispatch, and only where nothing reads inside them',async()=>{
+  const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b),used=kernels(b);
+  const expected=name=>name.startsWith('rms norm of [')?/\[2,7\]|1030/.test(name)?null:'rms':/over 1 columns|elsewhere/.test(name)?null:name.startsWith('attention')?'attention_':'softmax_wide';
+  for(const [name,program] of llmCases()){
+    used.length=0;await rt.execute(program);
+    const own=used.filter(k=>k!=='fill4'),want=expected(name);
+    if(want)assert.ok(own.length===1&&own[0].startsWith(want),`${name}: ${own}`);else assert.ok(own.length>1,`${name}: ${own}`);
+  }
+  b.llm=false;used.length=0;for(const [,program] of llmCases())await rt.execute(program);
+  assert.ok(!used.some(k=>/^(rms|attention|softmax_wide|row_)/.test(k)),'and none of them with `llm` off');
+  rt.dispose();
+});
+test('WebGPU language-model mock: a cached step writes its caches in place, whatever the context',async()=>{
+  for(const options of [{},{byHead:true},{tokens:3},{context:600}]){
+    const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b),used=kernels(b),spec=decodeSession(options);
+    const session=await rt.prepare(spec.program);
+    await session.run(spec.feeds(0),{readback:['logits']});
+    d.copies=[];used.length=0;b.readFed=false;await session.run(spec.feeds(1),{readback:['logits']});
+    assert.equal(d.copies.length,1,'only the logits are copied, to be read');
+    assert.equal(used.filter(k=>k==='cache_rows').length,4);assert.equal(used.filter(k=>k.startsWith('attention_')).length,2);
+    assert.equal(b.readFed,true,'a host replaying recorded steps is told this one depended on its feeds');
+    // Two steps' caches read back from one run: each as its own step left it.
+    d.copies=[];await session.run([spec.feeds(2),spec.feeds(3)],{readback:['k0']});
+    assert.equal(d.copies.length,3,'the first step\'s cache is copied aside before the second writes it');
+    rt.dispose();
+  }
+});
+test('WebGPU language-model helpers: open columns, written rows, and which products run by rows',()=>{
+  const o=-1e9;
+  assert.equal(openColumns(undefined,8),8);
+  assert.equal(openColumns(Float32Array.of(0,0,o,o),4),2);
+  assert.equal(openColumns(Float32Array.of(o,0,o,o, 0,0,0,o),4),3);
+  assert.equal(openColumns(Float32Array.of(0,o,o,o, o,o,o,o),4),4,'a row with nothing open weighs every column');
+  const rows=(...w)=>writtenRows(Float32Array.from(w),4,w.length/4);
+  assert.deepEqual(rows(0,0,1,0),{first:2,last:3,plain:true,from:0});
+  assert.equal(rows(0,0,0,0),null);
+  assert.equal(rows(0,0.5,0,0).plain,false);
+  assert.deepEqual(rows(0,0, 1,0, 0,1, 0,0),{first:1,last:3,plain:true,from:0});
+  assert.deepEqual(rows(0,0, 0,1, 0,0, 0,0),{first:1,last:2,plain:true,from:1});
+  assert.equal(rows(0,0, 0,1, 1,0, 0,0).plain,false,'columns out of order');
+  assert.equal(rows(1,0, 0,0, 0,1, 0,0).plain,false,'a row between them is not written');
+  assert.equal(rows(1,1, 0,0, 0,0, 0,0).plain,false,'two columns into one row');
+  const n={batch:1,m:1,k:1024,n:151936};
+  for(const [form,kernel] of [[{},'row_f32_1'],[{bQuant:{dtype:'q4_k'}},'row_q4_k_1'],[{m:2},'row_f32_2']])assert.equal(rowPlan({...n,...form},true,65535).kernel,kernel);
+  assert.equal(rowPlan(n,false,65535).kernel,'row_plain_1');
+  for(const other of [{m:3},{k:1000},{batch:2}])for(const bQuant of [undefined,{dtype:'q4_k'}])assert.equal(rowPlan({...n,...other,bQuant},true,65535),null);
+});

@@ -33,6 +33,7 @@ pub const RUNTIME: &[Module] = &[
     lab!("src/session.mjs"),
     lab!("src/backends/cpu.mjs"),
     lab!("src/backends/wasm.mjs"),
+    lab!("src/backends/webgpu-llm.mjs"),
     lab!("src/backends/webgpu.mjs"),
     lab!("src/backends/webgl2.mjs"),
     lab!("src/runtime.mjs"),
@@ -40,7 +41,11 @@ pub const RUNTIME: &[Module] = &[
 ];
 
 /// gpu-lab's protocol case list and benchmark, the ones the browser smoke runs.
-pub const CASES: &[Module] = &[lab!("tests/ml-cases.mjs"), lab!("tests/browser-cases.mjs")];
+pub const CASES: &[Module] = &[
+    lab!("tests/ml-cases.mjs"),
+    lab!("tests/llm-cases.mjs"),
+    lab!("tests/browser-cases.mjs"),
+];
 
 fn normalize(base: &str, relative: &str) -> Result<String, String> {
     let mut parts: Vec<&str> = base.split('/').collect();

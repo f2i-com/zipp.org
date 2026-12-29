@@ -1,5 +1,6 @@
 import {createRuntime} from '../src/runtime.mjs';
 import {opCases, mlpTrainingStep, mlpSessionProgram, dropoutSessionProgram, embeddingSessionProgram, seeded} from './ml-cases.mjs';
+import {llmCases, exactMatmuls, decodeSession} from './llm-cases.mjs';
 import {decodeQ4K, Q4_K_BLOCK, Q4_K_BYTES} from '../src/quant.mjs';
 const input=(id,data,shape=[data.length])=>({id,op:'input',shape,data});
 const program=nodes=>({version:1,nodes,outputs:[{name:'result',id:nodes.length-1}]});
@@ -37,7 +38,7 @@ function cases(){
     result.push([`transposed matmul ${m}x${k}x${n}`,v2({id:1,op:'input',shape:[n,k],data:values})]);
     result.push([`Q4_K matmul ${m}x${k}x${n}`,v2({id:1,op:'input',shape:[n,k],dtype:'q4_k',data:w})]);
   }
-  return [...result,...opCases()];
+  return [...result,...opCases(),...llmCases()];
 }
 /** Largest |actual - expected| over every named output; throws past a float32 GPU tolerance.
  * `exact`: the same float32 bits, a zero's sign included (integer-exact and selecting operations). */
@@ -97,6 +98,47 @@ async function embeddingSession(runtime,reference){
   out.expected.steps.forEach((s,i)=>{worst=Math.max(worst,compare({outputs:out.actual.steps[i].outputs},{outputs:s.outputs}));});
   return Math.max(worst,compare({outputs:out.actual.params},{outputs:out.expected.params}));
 }
+/**
+ * A cached decode on `runtime` and on cpu-js: one token a step (one session
+ * run each, then several in one run, whose caches must be read back as each
+ * step left them), a chunk of three, caches stored by head, a cache fed
+ * again half way, and writes that are not one-hot.
+ */
+async function decode(runtime,reference){
+  let worst=0;
+  for(const options of [{},{byHead:true},{tokens:3},{tokens:3,byHead:true,dim:12},{context:600,layers:1}]){
+    const out=[];
+    for(const rt of [runtime,reference]){
+      const spec=decodeSession(options),session=await rt.prepare(spec.program),got=[];
+      const mixed=Float32Array.from({length:spec.context*spec.tokens},(_,i)=>i%7===3?0.5:i%11===2?1:0);
+      const again=Float32Array.from({length:spec.context*spec.hidden},(_,i)=>((i*37)%19)/16-0.5);
+      const refed=spec.feeds(4);refed.inputs[spec.cacheInputs[1]]=again;
+      try{
+        for(let step=0;step<2;step++)got.push((await session.run(spec.feeds(step))).outputs);
+        got.push(...(await session.run([spec.feeds(2),spec.feeds(3),refed])).steps.map(s=>s.outputs));
+        got.push((await session.run(spec.feeds(5,{write:mixed}))).outputs,(await session.run(spec.feeds(6,{write:new Float32Array(mixed.length)}))).outputs);
+        got.push((await session.run(spec.feeds(7),{readback:['logits']})).outputs);
+      }finally{session.dispose();}
+      out.push(got);
+    }
+    out[0].forEach((outputs,i)=>{
+      try{worst=Math.max(worst,compare({outputs},{outputs:out[1][i]}));}
+      catch(error){throw Error(`${JSON.stringify(options)} run ${i}: ${error.message}`);}
+    });
+  }
+  return worst;
+}
+/** The same product with its weight as blocks, as floats, stored the other way round and through transposes: the same bits. */
+async function matmulForms(runtime){
+  for(const [name,forms] of exactMatmuls()){
+    let first=null;
+    for(const [form,p] of Object.entries(forms)){
+      const got=await runtime.execute(p,{typedOutputs:true});
+      if(first===null)first=got;else try{compare(got,first,0,true);}catch(error){throw Error(`${name}, ${form}: ${error.message}`);}
+    }
+  }
+  return 0;
+}
 /** Explicit backend selection: unsupported is a skip; a numerical/shader failure is a failure. */
 export async function checkBackend(backend,options={}){
   let runtime,reference;
@@ -112,7 +154,9 @@ export async function checkBackend(backend,options={}){
       }catch(error){report.status='failed';report.checks.push({name,status:'failed',error:String(error.message)});}
     }
     for(const [name,run] of [['prepared dropout MLP: fresh device masks per step, bit-identical to cpu-js',dropoutSession],
-      ['prepared embedding/slice step (version 4): fed index, exact lookups, trains like cpu-js',embeddingSession]]){
+      ['prepared embedding/slice step (version 4): fed index, exact lookups, trains like cpu-js',embeddingSession],
+      ['prepared cached decode: caches written a step at a time, in chunks and fed again',decode],
+      ['matmuls agree in every bit whatever form their weight has',matmulForms]]){
       try{const maxAbsError=await run(runtime,reference);report.checks.push({name,status:'passed',maxAbsError});report.passed++;}
       catch(error){report.status='failed';report.checks.push({name,status:'failed',error:String(error.message)});}
     }

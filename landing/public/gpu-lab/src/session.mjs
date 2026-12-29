@@ -34,6 +34,8 @@ export class Session {
     // A carried output is a computed node: copying (WebGPU) or swapping two
     // resident inputs into each other in one step has no single order.
     for(const c of this.carries)check(plan.nodes[plan.root[this.byName.get(c.carry).id]].op!=='input','REFERENCE',`carry ${c.carry} must name a computed output`);
+    // Nodes whose values are held between steps: carried or resident outputs.
+    this.kept=new Set(plan.outputs.filter(o=>resident.has(o.name)||this.carries.some(c=>c.carry===o.name)).map(o=>plan.root[o.id]));
     this.held=new Map();       // node id -> persisted handle of a static or carried input
     this.residents=new Map();  // output name -> persisted handle
     this.statics=new Map();    // node id -> persisted handle of a node computed once (fusion.mjs `static`)
@@ -142,12 +144,24 @@ export class Session {
         const stepNo=first+s,uses=[...exec.uses];handles.clear();
         for(const n of this.inputs){
           const data=fed[s].get(n.id);
-          handles.set(n.id,data?await this.impl.run(derived(n,{data}),[]):this.materialize(this.held.get(n.id)));
+          if(!data){handles.set(n.id,this.materialize(this.held.get(n.id)));continue;}
+          const h=await this.impl.run(derived(n,{data}),[]);
+          // A carried input fed again lives where it is carried: a group that
+          // updates it in place must find it in the held buffer.
+          if(n.carry===undefined||!this.impl.carry){handles.set(n.id,h);continue;}
+          let own=this.held.get(n.id);
+          if(own===undefined){own=this.retain(this.persist(h));this.held.set(n.id,own);}
+          else{this.impl.carry(h,own);this.impl.free(h);}
+          handles.set(n.id,own);
         }
         for(const n of this.inputs)if(uses[n.id]===0)freeLocal(n.id); // nothing reads it
         // Step-dependent nodes follow the session's step: Adam's bias
         // correction, and a `uniform` draw, which is fresh every step.
         const stepped=n=>stepNo===1?n:n.op==='adam_update'?derived(n,adamStep(n.raw,n.step+stepNo-1)):n.op==='uniform'?derived(n,{step:n.step+stepNo-1}):n;
+        // An input's values as this step reads them, for a group whose work
+        // depends on them (undefined where only the device has them). A native
+        // host that replays a step's recorded commands must not replay such a one.
+        const known=id=>{const n=nodes[root[id]],d=fed[s].get(n.id);if(d)this.impl.readFed=true;return d??(n.carry===undefined?n.data:undefined);};
         for(const item of exec.items){
           if(item.kind==='node'&&item.node.op==='input')continue; // above
           const hs=item.refs.map(r=>handles.get(root[r]));
@@ -161,13 +175,20 @@ export class Session {
             // held buffers it reads updates them in place (each of a pair's).
             const held=a=>{const g=a.group;return this.impl.adamInPlace!==false&&this.inPlace.has(a.id)&&
               [g.mIn,g.vIn,g.p].every(id=>this.held.has(id))?[g.mIn,g.vIn,g.p].map(id=>handles.get(id)):null;};
-            const inPlace=item.kind==='adam'?held(item):item.kind==='adam2'?item.parts.map(held):null;
-            (await this.impl.runGroup(item,hs,{stepped,inPlace})).forEach((h,i)=>handles.set(item.exposed[i],h));
+            const inPlace=item.kind==='adam'?held(item):item.kind==='adam2'?item.parts.map(held):item.kind==='cache'?handles.get(item.input):null;
+            (await this.impl.runGroup(item,hs,{stepped,inPlace,fed:known})).forEach((h,i)=>handles.set(item.exposed[i],h));
           }
           for(const r of item.refs){uses[root[r]]--;if(uses[root[r]]===0)freeLocal(root[r]);}
           for(const id of item.exposed)if(uses[id]===0)freeLocal(id);
         }
-        // Outputs: carried into their inputs, kept resident, queued for readback.
+        // Outputs: queued for readback, carried into their inputs, kept resident.
+        // The readback comes after every step, and a held buffer is written by
+        // each: what lives in one, or is about to, is copied out as it stands.
+        for(const o of plan.outputs)if(wanted.has(o.name)){
+          const h=handles.get(root[o.id]),held=this.retained.has(h)||(s+1<list.length&&this.kept.has(root[o.id]));
+          const own=held&&(s+1<list.length||nodes[root[o.id]].op==='input')&&this.impl.snapshot;
+          pending.push({s,name:o.name,id:o.id,h:this.retain(this.persist(own?this.impl.snapshot(h):h))});
+        }
         for(const o of plan.outputs){
           const h=handles.get(root[o.id]);let kept=null;
           for(const c of this.carries)if(c.carry===o.name){
@@ -181,7 +202,6 @@ export class Session {
             if(kept===null&&old!==undefined&&this.impl.carry){if(old!==h)this.impl.carry(h,old);}
             else{const p=kept??this.persist(h);this.retain(p);this.residents.set(o.name,p);if(old!==undefined)this.release(old);}
           }
-          if(wanted.has(o.name))pending.push({s,name:o.name,id:o.id,h:this.retain(this.persist(h))});
         }
         for(const o of plan.outputs){const r=root[o.id];uses[r]--;if(uses[r]===0)freeLocal(r);}
         result.steps.push({step:stepNo,outputs:Object.create(null)});

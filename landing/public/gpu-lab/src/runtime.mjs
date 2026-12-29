@@ -70,7 +70,7 @@ export class ComputeRuntime {
       for(const item of exec.items){
         const hs=item.refs.map(r=>handles.get(root[r]));
         if(item.kind==='node')handles.set(item.id,await this.impl.run(item.node,hs));
-        else(await this.impl.runGroup(item,hs,{stepped:n=>n})).forEach((h,i)=>handles.set(item.exposed[i],h));
+        else(await this.impl.runGroup(item,hs,{stepped:n=>n,fed:id=>plan.nodes[root[id]].data})).forEach((h,i)=>handles.set(item.exposed[i],h));
         for(const r of item.refs){uses[root[r]]--;if(uses[root[r]]===0)free(root[r]);}
         for(const id of item.exposed)if(uses[id]===0)free(id);
       }
