@@ -358,3 +358,152 @@ echo json_encode([
     let expected = r#"{"jpgs":["/photos/a.jpg","/photos/b.jpg"],"bracedCount":3,"dirs":["/photos/sub/"],"statSize":6,"statMode":true,"statMissing":false,"log":"log-line-1\nlog-line-2\n","gdOk":true,"isGd":true,"okJpg":true,"pngMime":"image/png","pngSize":"64x32","orientation":6,"srcMeta":[64,32,2,"image/jpeg"],"rotSize":[32,64],"rotColorsOk":true,"flipColorOk":true,"exifStripped":true,"outMeta":[16,32,2,"image/jpeg"]}"#;
     assert_eq!(out, expected);
 }
+
+/// Runs `src` with a stand-in SQL plugin (`app.sql.*`): a statement naming
+/// `missing` or `again` fails as XDB does, one naming `trap` as a plugin that
+/// gave up does, a file `locked.db` does not open, and the rest succeed.
+fn php_with_sql(src: &str) -> Result<String, String> {
+    let mut compiled = compile_php_program(
+        src,
+        PhpProgramConfig {
+            file: "index.php".to_owned(),
+            base_dir: ".".to_owned(),
+            vfs: Some(HashMap::new()),
+            allow_native_fs: false,
+            stream_stdout: false,
+            ..Default::default()
+        },
+    )?;
+    let st = compiled.state_mut();
+    st.set_host_call_ctx(Box::new(|_ctx, kind, args| match kind {
+        "app.sql.open" if args[0].contains("locked") => Ok(r#"{"error":"unable to open database file"}"#.to_owned()),
+        "app.sql.open" => Ok(r#"{"id":3}"#.to_owned()),
+        "app.sql.close" => Ok(r#"{"ok":true}"#.to_owned()),
+        _ if args[1].contains("missing") => Ok(r#"{"error":"no such table: missing"}"#.to_owned()),
+        _ if args[1].contains("again") => Ok(r#"{"error":"UNIQUE constraint failed: users.email"}"#.to_owned()),
+        _ if args[1].contains("trap") => Err("resource limit exceeded".to_owned()),
+        "app.sql.query" => Ok(r#"{"columns":["id"],"rows":[[1]]}"#.to_owned()),
+        _ => Ok(r#"{"rows_affected":1,"last_insert_rowid":1}"#.to_owned()),
+    }));
+    st.run_init()?;
+    Ok(String::from_utf8(st.take_php_output()).unwrap())
+}
+
+#[test]
+fn database_errors_are_caught_as_the_classes_they_extend() {
+    let out = php_with_sql(
+        r#"<?php
+namespace App;
+
+mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+$pdo = new \PDO('sqlite:app.db');
+$my = new \mysqli('localhost', 'user', 'pass', 'app');
+$raise = [
+    'pdo open' => fn() => new \PDO('sqlite:locked.db'),
+    'pdo query' => fn() => $pdo->query('SELECT * FROM missing'),
+    'pdo exec' => fn() => $pdo->exec('DELETE FROM missing'),
+    'pdo execute' => fn() => $pdo->prepare('INSERT INTO again VALUES (?)')->execute(['a']),
+    'pdo plugin' => fn() => $pdo->query('SELECT trap'),
+    'mysqli open' => fn() => new \mysqli('localhost', 'user', 'pass', 'locked'),
+    'mysqli query' => fn() => $my->query('SELECT * FROM missing'),
+    'mysqli execute' => fn() => $my->prepare('INSERT INTO again VALUES (1)')->execute(),
+    'sqlite3 open' => fn() => new \SQLite3('locked.db'),
+];
+foreach ($raise as $name => $f) {
+    $by = '';
+    try { $f(); } catch (\Exception $e) { $by .= 'E'; }
+    try { $f(); } catch (\Throwable $e) { $by .= 'T'; }
+    try { $f(); } catch (\LogicException | \Exception $e) { $by .= 'U'; }
+    if (!str_starts_with($name, 'sqlite3')) {
+        try { $f(); } catch (\Error | \LogicException $e) { $by .= '!'; } catch (\RuntimeException $e) { $by .= 'R'; }
+        try { $f(); } catch (\PDOException | \mysqli_sql_exception $e) { $by .= 'S'; }
+    }
+    echo $name, ' ', $by, ' ', $e::class, ': ', $e->getMessage(), ' (', basename($e->getFile()), ' ', $e->getLine() > 0 ? 'line' : 'none', ")\n";
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        "pdo open ETURS PDOException: unable to open database file (index.php line)\n\
+         pdo query ETURS PDOException: no such table: missing (index.php line)\n\
+         pdo exec ETURS PDOException: no such table: missing (index.php line)\n\
+         pdo execute ETURS PDOException: UNIQUE constraint failed: users.email (index.php line)\n\
+         pdo plugin ETURS PDOException: resource limit exceeded (index.php line)\n\
+         mysqli open ETURS mysqli_sql_exception: unable to open database file (index.php line)\n\
+         mysqli query ETURS mysqli_sql_exception: no such table: missing (index.php line)\n\
+         mysqli execute ETURS mysqli_sql_exception: UNIQUE constraint failed: users.email (index.php line)\n\
+         sqlite3 open ETU Exception: unable to open database file (index.php line)\n"
+    );
+}
+
+#[test]
+fn a_database_error_is_an_exception_like_any_other() {
+    let out = php_with_sql(
+        r#"<?php
+class StoreError extends PDOException {}
+function save(PDO $pdo, string $sql): string {
+    $pdo->beginTransaction();
+    try {
+        $pdo->exec($sql);
+        $pdo->commit();
+        return 'saved';
+    } catch (Exception $e) {
+        $pdo->rollBack();
+        throw new RuntimeException('not saved', 7, $e);
+    } finally {
+        echo $pdo->inTransaction() ? 'open ' : 'closed ';
+    }
+}
+$pdo = new PDO('sqlite::memory:');
+echo save($pdo, 'INSERT INTO users VALUES (1)'), "\n";
+try { save($pdo, 'INSERT INTO again VALUES (1)'); } catch (Exception $e) {
+    $was = $e->getPrevious();
+    echo get_class($was), ' ', $was->getMessage(), ' ', $e->getCode(), ' ', var_export($was->getPrevious(), true), "\n";
+}
+try { throw new StoreError('mine', 3); } catch (Exception $e) { echo get_class($e), ' ', $e->getMessage(), ' ', $e->getCode(), "\n"; }
+$e = new PDOException('made', 5, new LogicException('why'));
+echo $e->getMessage(), ' ', $e->getCode(), ' ', $e->getPrevious()->getMessage(), ' ', var_export($e->errorInfo, true), "\n";
+echo implode(',', class_parents('PDOException')), ' ', implode(',', class_parents('mysqli_sql_exception')), "\n";
+$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
+var_dump($pdo->query('SELECT * FROM missing'));
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        "closed saved\n\
+         closed PDOException UNIQUE constraint failed: users.email 7 NULL\n\
+         StoreError mine 3\n\
+         made 5 why NULL\n\
+         RuntimeException,Exception RuntimeException,Exception\n\
+         bool(false)\n"
+    );
+}
+
+#[test]
+fn a_database_error_nobody_catches_ends_the_program() {
+    let err = php_with_sql(
+        "<?php try { (new PDO('sqlite:app.db'))->query('SELECT * FROM missing'); } catch (LogicException $e) { echo 'no'; }",
+    )
+    .unwrap_err();
+    assert!(err.contains("Uncaught PDOException: no such table: missing"), "{err}");
+}
+
+/// A built-in class whose parent is mistyped is one no `catch` finds.
+#[test]
+fn every_built_in_exception_can_be_thrown() {
+    let out = php_with_sql(
+        r#"<?php
+$n = 0;
+foreach (get_declared_classes() as $c) {
+    if (!preg_match('/(exception|error)$/i', $c)) continue;
+    $n++;
+    if (!is_subclass_of($c, 'Throwable') || !is_a($c, preg_match('/exception$/i', $c) ? 'Exception' : 'Error', true)) echo "$c\n";
+}
+echo $n > 20 ? 'all' : $n;
+"#,
+    )
+    .unwrap();
+    assert_eq!(out, "all");
+}

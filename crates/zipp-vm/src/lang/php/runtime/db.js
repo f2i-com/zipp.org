@@ -257,12 +257,12 @@
 
     // ---- PDOException & mysqli_sql_exception ----
     R.defClass({
-        name: "PDOException", kind: "class", parent: "RuntimeException",
+        name: "PDOException", kind: "class", extends: "RuntimeException",
         props: [{ name: "errorInfo", vis: 0, hasDefault: true, defaultVal: null }],
         methods: []
     });
     R.defClass({
-        name: "mysqli_sql_exception", kind: "class", parent: "RuntimeException",
+        name: "mysqli_sql_exception", kind: "class", extends: "RuntimeException",
         methods: []
     });
 
