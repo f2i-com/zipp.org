@@ -180,12 +180,23 @@ async function sharedDecode(runtime,reference){
   }
   return worst;
 }
-/** The same product with its weight as blocks, as floats, stored the other way round and through transposes: the same bits. */
+/** Every output within half a float32 rounding step of the double-precision product, measured by the size of what was added up. */
+function nearProduct(name,got,{nodes:[a,w]}){
+  const [m,k]=a.shape,n=w.shape[0];
+  for(let r=0;r<m;r++)for(let c=0;c<n;c++){let sum=0,size=0;
+    for(let i=0;i<k;i++){const v=a.data[r*k+i]*w.data[c*k+i];sum+=v;size+=Math.abs(v);}
+    const off=Math.abs(got[r*n+c]-sum)/size;if(!(off<=2**-24))throw Error(`${name} over blocks: [${r}, ${c}] is ${got[r*n+c]}, not ${sum} (${off} of its terms)`);}
+}
+/**
+ * The same product with its weight as blocks, as floats, stored the other way round and through transposes: the same bits,
+ * but for one or two rows over blocks on WebGPU, whose scales are applied to sums: those are as near the product as float32 gets.
+ */
 async function matmulForms(runtime){
   for(const [name,forms] of exactMatmuls()){
     let first=null;
     for(const [form,p] of Object.entries(forms)){
       const got=await runtime.execute(p,{typedOutputs:true});
+      if(form==='blocks'&&p.nodes[0].shape[0]<=2&&runtime.impl.llm){nearProduct(name,got.outputs.result.data,forms.decoded);continue;}
       if(first===null)first=got;else try{compare(got,first,0,true);}catch(error){throw Error(`${name}, ${form}: ${error.message}`);}
     }
   }

@@ -30,11 +30,10 @@
  * summed in a fixed partition (which invocation adds which values never
  * depends on the device or on how many rows are computed together), so
  * results agree with the other backends within float32 tolerance rather than
- * bit for bit. Up to 31 rows, a quantized weight still gives exactly what the
- * same product over its decoded values gives here (one or two rows both run
- * `rowKernel`, more the general kernels, and only the loading of a value
- * differs). From 32 rows on only the quantized one runs in `tile`s, whose sums
- * are taken in parts, and the two agree within the same tolerance.
+ * bit for bit. So do a quantized weight and its decoded values, where these
+ * kernels run: over blocks, one or two rows are summed before a scale is
+ * applied (`SUMS`), and 32 or more run in `tile`s. Between the two, and with
+ * `llm = false`, both give the same bits.
  */
 
 /** Teams of invocations in a row kernel's workgroup, each with outputs of its own. */
@@ -125,6 +124,58 @@ fn six(low: u32, high: u32) -> vec4<f32> {
   },
 };
 
+/**
+ * The same units for a sum of products, where only the sum has to be right: a
+ * scale is of 16 or 32 values and a minimum of 32, so a unit adds up x times
+ * the bare quants, and x, and applies them once:
+ * sum(x * (s * q - m)) = s * sum(x * q) - m * sum(x).
+ *
+ * And the blocks are read 16 bytes at a time. How many reads a GPU can start is
+ * as much of a limit as the bytes: the two cores of an AMD Radeon in a desktop
+ * processor read 13 GB/s a word at a time, which is all the kernel got from it,
+ * and 30 to 45 GB/s like this. Per token of Qwen3 0.6B there, 39 ms before
+ * and 24 ms with both; on an RTX 5090 Q6_K gains and Q4_K is as it was.
+ *
+ * `open` reads what a unit shares (names end in `t`, for the product and the
+ * column); `step`, value vec4 `n` of its first and second 32 as `lo` and `hi`;
+ * `folds`, after which of them the sums `f` and `g` (of `lo`, `hi`) and `x`, `y`
+ * (of the row itself) are complete, and `fold`, what they come to.
+ */
+const BYTE = `fn bytes(v: u32) -> vec4<f32> { return vec4<f32>((vec4<u32>(v) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(255u)); }`;
+const SUMS = {
+  q4_k: {
+    fns: '',
+    // A block is nine vec4s: what its scales are packed in, then two for each 64 values.
+    open: (B, t, col, p) => `let base${t} = (${col} * (K / 256u) + block) * 9u; let e${t} = ${B}[base${t}]; let d${t} = unpack2x16float(e${t}.x);
+      let m${t} = scale_min_${p}(quarter, e${t}.y, e${t}.z, e${t}.w); let q${t}_0 = ${B}[base${t} + 1u + 2u * quarter]; let q${t}_1 = ${B}[base${t} + 2u + 2u * quarter];`,
+    step: (B, t, n) => `let w = q${t}_${n >> 2}.${'xyzw'[n % 4]}; let lo = bytes(w & 0x0f0f0f0fu); let hi = bytes((w >> 4u) & 0x0f0f0f0fu);`,
+    folds: [7],
+    fold: (t, _, f, g, x, y) => `((d${t}.x * m${t}.x) * ${f} - (d${t}.y * m${t}.z) * ${x}) + ((d${t}.x * m${t}.y) * ${g} - (d${t}.y * m${t}.w) * ${y})`,
+  },
+  q6_k: {
+    // A block is 210 bytes: the 16 bytes that start `off` halfwords into a vec4, from it and the next.
+    fns: `fn slide(a: vec4<u32>, b: vec4<u32>, off: u32) -> vec4<u32> {
+  let far = (off & 4u) != 0u; let s = select(a, vec4<u32>(a.zw, b.xy), far); let r = select(b.xy, b.zw, far);
+  let one = (off & 2u) != 0u; let t = select(s, vec4<u32>(s.yzw, r.x), one); let l = select(r.x, r.y, one);
+  return select(t, (t >> vec4<u32>(16u)) | (vec4<u32>(t.yzw, l) << vec4<u32>(16u)), (off & 1u) != 0u);
+}`,
+    open: (B, t, col, p) => `let first${t} = (${col} * (K / 256u) + block) * 105u; let off${t} = first${t} & 7u; let base${t} = first${t} / 8u;
+      let half${t} = quarter / 2u; let low${t} = 4u * (quarter % 2u);
+      ${range(5).map(i => `let v${t}_${i} = ${B}[base${t} + 4u * half${t} + ${i}u];`).join(' ')}
+      ${range(3).map(i => `let c${t}_${i} = ${B}[base${t} + 8u + 2u * half${t} + ${i}u];`).join(' ')}
+      let e${t} = ${B}[base${t} + 13u]; let sw${t} = slide(${B}[base${t} + 12u], e${t}, off${t})[quarter];
+      let ends${t} = unpack2x16float(e${t}[off${t} / 2u]);
+      let sc${t} = select(ends${t}.x, ends${t}.y, (off${t} & 1u) != 0u) * vec4<f32>((vec4<i32>(vec4<u32>(sw${t}) << vec4<u32>(24u, 16u, 8u, 0u))) >> vec4<u32>(24u));
+      ${range(4).map(i => `let q${t}_${i} = (slide(v${t}_${i}, v${t}_${i + 1}, off${t}) >> vec4<u32>(low${t})) & vec4<u32>(0x0f0f0f0fu);`).join(' ')}
+      ${range(2).map(i => `let h${t}_${i} = slide(c${t}_${i}, c${t}_${i + 1}, off${t}) >> vec4<u32>(low${t});`).join(' ')}`,
+    step: (B, t, n) => `let h = h${t}_${n >> 2}.${'xyzw'[n % 4]};
+      let lo = bytes(q${t}_${n >> 2}.${'xyzw'[n % 4]} | ((h << 4u) & 0x30303030u)); let hi = bytes(q${t}_${(n >> 2) + 2}.${'xyzw'[n % 4]} | ((h << 2u) & 0x30303030u));`,
+    folds: [3, 7],
+    fold: (t, k, f, g, x, y) => `sc${t}.${'xy'[k]} * (${f} - 32.0 * ${x}) + sc${t}.${'zw'[k]} * (${g} - 32.0 * ${y})`,
+  },
+};
+const heldAs = format => SUMS[format] ? 'vec4<u32>' : UNITS[format].type;
+
 /** WGSL `four(row, K, k)`: values k to k + 3 (k a multiple of 4) of row `row` of a weight stored as blocks. */
 export function decodeFour(format) {
   const f = UNITS[format];
@@ -171,18 +222,25 @@ function rowKernel({formats, share, stored = [], rows = 1, beside = false, chain
   const COLS = colsFor(formats, rows), OUTPUTS = COLS * TEAMS;
   const all = range(formats.length), R = range(rows), C = range(COLS), size = share * TEAMS, slots = beside ? [0] : all;
   const type = {1: 'f32', 2: 'vec2<f32>', 4: 'vec4<f32>'}[COLS], lane = (v, c) => COLS === 1 ? v : `${v}.${'xyzw'[c]}`;
-  const unit = (p, slot) => {
-    const f = UNITS[formats[p]], put = (value, a) => C.map(c => `{ let v = ${own(value, p, c)}; ${R.map(m => `t${slot}_${m}_${c} = t${slot}_${m}_${c} + ${a}_${m} * v;`).join(' ')} }`).join(' ');
-    return `${C.map(c => own(f.head, p, c)).join('\n      ')}
-      ${range(8).map(n => { const i = `${n}u`; return `{
-        ${R.map(m => `let x_${m} = (${m}u * K + u * 64u) / 4u + ${i}; ${['0', '1'].map(h => {
-          const at = h === '0' ? `x_${m}` : `x_${m} + 8u`;
-          return `let a${h}_${m} = A[${at}];`;
-        }).join(' ')}`).join(' ')}
-        ${C.map(c => own(f.word?.(i) ?? '', p, c)).join(' ')}
-        ${put(f.first(i), 'a0')}
-        ${put(f.second(i), 'a1')}
-      }`; }).join(' ')}`;
+  /** One unit of each of `products` ([product, slot]), from one reading of the row. */
+  const unit = products => {
+    const kinds = [...new Set(products.map(([p]) => formats[p]).filter(f => SUMS[f]))], t = (p, c) => `_${p}_${c}`;
+    return `${kinds.length ? 'let block = u / 4u; let quarter = u % 4u;' : ''}
+      ${kinds.map(f => R.map(m => `var x${f}_${m} = vec4<f32>(0.0); var y${f}_${m} = vec4<f32>(0.0);`).join(' ')).join(' ')}
+      ${products.map(([p]) => C.map(c => SUMS[formats[p]] ? `${SUMS[formats[p]].open(`B_${p}`, t(p, c), `(col + ${c}u)`, p)}
+      ${R.map(m => `var f${t(p, c)}_${m} = vec4<f32>(0.0); var g${t(p, c)}_${m} = vec4<f32>(0.0);`).join(' ')}` : own(UNITS[formats[p]].head, p, c)).join('\n      ')).join('\n      ')}
+      ${range(8).map(n => `{
+        ${R.map(m => `let at_${m} = (${m}u * K + u * 64u) / 4u + ${n}u; let a0_${m} = A[at_${m}]; let a1_${m} = A[at_${m} + 8u];`).join(' ')}
+        ${kinds.map(f => R.map(m => `x${f}_${m} = x${f}_${m} + a0_${m}; y${f}_${m} = y${f}_${m} + a1_${m};`).join(' ')).join(' ')}
+        ${products.map(([p, s]) => C.map(c => {
+          const sums = SUMS[formats[p]], f = UNITS[formats[p]];
+          if (sums) return `{ ${sums.step(`B_${p}`, t(p, c), n)} ${R.map(m => `f${t(p, c)}_${m} = f${t(p, c)}_${m} + a0_${m} * lo; g${t(p, c)}_${m} = g${t(p, c)}_${m} + a1_${m} * hi;`).join(' ')} }`;
+          return ['first', 'second'].map((half, h) => `{ let v = ${own(f[half](`${n}u`), p, c)}; ${R.map(m => `t${s}_${m}_${c} = t${s}_${m}_${c} + a${h}_${m} * v;`).join(' ')} }`).join(' ');
+        }).join('\n        ')).join('\n        ')}
+        ${products.map(([p, s]) => { const sums = SUMS[formats[p]], k = sums?.folds.indexOf(n) ?? -1; return k < 0 ? '' : C.map(c => R.map(m =>
+          `t${s}_${m}_${c} = t${s}_${m}_${c} + (${sums.fold(t(p, c), k, `f${t(p, c)}_${m}`, `g${t(p, c)}_${m}`, `x${formats[p]}_${m}`, `y${formats[p]}_${m}`)});${n < 7 ? ` f${t(p, c)}_${m} = vec4<f32>(0.0); g${t(p, c)}_${m} = vec4<f32>(0.0);` : ''}`).join(' ')).join(' '); }).join('\n        ')}
+        ${kinds.map(f => SUMS[f].folds.includes(n) && n < 7 ? R.map(m => `x${f}_${m} = vec4<f32>(0.0); y${f}_${m} = vec4<f32>(0.0);`).join(' ') : '').join(' ')}
+      }`).join(' ')}`;
   };
   const units = body => `for (var u = li % ${share}u; u < units; u = u + ${share}u) {
       ${body}
@@ -192,8 +250,10 @@ function rowKernel({formats, share, stored = [], rows = 1, beside = false, chain
       ${chain.epilogue.join('\n      ')}
     }`) : beside ? all.map(p => `if (which == ${p}u) { ${C.map(c => `if (col + ${c}u < N) { let v = ${lane('s0', c)}; O${p}[P.sb[${p}] + col + ${c}u] = ${stored[p] ? 'select(v, 0.0, v == 0.0)' : 'v'}; }`).join(' ')} }`)
     : C.map(c => `if (col + ${c}u < N) { O0[m * N + col + ${c}u] = ${lane('s0', c)}; }`);
-  return [['A:vec4<f32>', ...all.map(p => `B_${p}:${UNITS[formats[p]].type}`), ...(chain?.extras ?? [])], `${chain?.fns ?? ''}
-${all.map(p => own(UNITS[formats[p]].fns, p)).join('\n')}
+  return [['A:vec4<f32>', ...all.map(p => `B_${p}:${heldAs(formats[p])}`), ...(chain?.extras ?? [])], `${chain?.fns ?? ''}
+${all.map(p => formats[p] === 'q6_k' ? '' : own(UNITS[formats[p]].fns, p)).join('\n')}
+${formats.some(f => SUMS[f]) ? BYTE : ''}
+${[...new Set(formats)].map(f => SUMS[f]?.fns ?? '').join('\n')}
 var<workgroup> part: array<${type}, ${size * slots.length * rows}>;
 @compute @workgroup_size(${size})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -203,7 +263,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
   let col = g * ${OUTPUTS}u + (li / ${share}u) * ${COLS}u;
   ${slots.map(s => R.map(m => C.map(c => `var t${s}_${m}_${c} = vec4<f32>(0.0);`).join(' ')).join(' ')).join(' ')}
   if (col < N) {
-    ${beside ? all.map(p => `if (which == ${p}u) { ${units(unit(p, 0))} }`).join(' else ') : units(all.map(p => `{ ${unit(p, p)} }`).join('\n      '))}
+    ${beside ? all.map(p => `if (which == ${p}u) { ${units(unit([[p, 0]]))} }`).join(' else ') : units(unit(all.map(p => [p, p])))}
   }
   ${slots.map(s => R.map(m => `part[li + ${(s * rows + m) * size}u] = ${type}(${C.map(c => sum4(`t${s}_${m}_${c}`)).join(', ')});`).join(' ')).join(' ')}
   workgroupBarrier();

@@ -160,7 +160,8 @@ callback that resubmits cannot recurse), and rejects work after tenant invalidat
   `transposed: true` reads them as it goes. The weight stays 144 bytes per 256
   values on the device — 7.1 times smaller — and the result is bit for bit what
   the same matmul over decoded values gives, because decoding is exact. All four
-  backends do this; each has its own decoder, and each is held to that equality.
+  backends do this; each has its own decoder, and each is held to that equality
+  (WebGPU's kernels for language models aside, see below).
   `scripts/check-gpu-matmul.cjs` measures the two GPU ones in a real browser.
 - `docs/FIXED-POINT.md`: `matmul_fixed`, the one operation here that is *not*
   float32. Both sides are quantized to int16 with a per-row scale and the
@@ -289,8 +290,8 @@ RTX 5090 a Q4_K weight of 9728 by 2560 takes 12 µs, about 1,200 GB/s of it.
 
 The kernels' sums are taken in another order than
 the nodes they replace, so they agree with the other backends within this
-package's tolerance and not in bits. A quantized weight gives the same bits as its
-decoded values with up to 31 rows, and agrees within the tolerance from 32 on; `runtime.impl.llm = false` turns them off.
+package's tolerance and not in bits. So do a quantized weight and its decoded values with one or two rows
+and from 32 on; between those the two have the same bits; `runtime.impl.llm = false` turns them off.
 
 This remains an experimental graph engine: no general kernel fusion, persistent
 cross-request tensors, float16, convolutions or general shader compiler. Apart

@@ -1118,15 +1118,15 @@ export class WebGPUBackend {
     return offset;
   }
   /** Bind groups are cached by kernel and storage buffers: fixed buffers (a session's) never rebuild one. */
-  bindGroup(kernel, layout, handles, vec4 = false) {
+  bindGroup(kernel, layout, handles) {
     let key = kernel;
     for (const h of handles) key += h.key ??= `|${this.idOf(h.buffer)}:${h.size}`;
     let group = this.groups.get(key);
     if (!group) {
       if (this.groups.size >= GROUP_CACHE) this.groups.clear();
-      // A vec4 kernel binds whole vec4s (within the buffer's 256-byte blocks).
+      // Whole vec4s, which is how many kernels read them (within the buffer's 256-byte blocks).
       group = this.device.createBindGroup({layout, entries: [{binding: 0, resource: {buffer: this.uniformBuffer, offset: 0, size: 96}},
-        ...handles.map((h, i) => ({binding: i + 1, resource: {buffer: h.buffer, size: vec4 ? Math.ceil(h.size / 4) * 16 : h.size * 4}}))]});
+        ...handles.map((h, i) => ({binding: i + 1, resource: {buffer: h.buffer, size: Math.ceil(h.size / 4) * 16}}))]});
       this.groups.set(key, group);
     }
     return group;
@@ -1137,7 +1137,7 @@ export class WebGPUBackend {
     let [x, y, z] = groups ?? [Math.ceil((vec4 ? Math.ceil(count / 4) : count) / threads), 1, 1];
     if (!groups && x > limit) { y = Math.ceil(x / limit); x = limit; }
     check(x <= limit && y <= limit && z <= limit, 'LIMIT', 'Dispatch exceeds WebGPU workgroup limit');
-    const offset = this.uniform(fill), group = this.bindGroup(kernel, layout, [...inputs, ...(Array.isArray(out) ? out : [out])], vec4);
+    const offset = this.uniform(fill), group = this.bindGroup(kernel, layout, [...inputs, ...(Array.isArray(out) ? out : [out])]);
     const command = {entry, group, offset, x, y, z};
     // In debug mode an error is attributed to its node, so nothing is held back.
     if (this.debug && !entry.pipeline) await entry.ready;
