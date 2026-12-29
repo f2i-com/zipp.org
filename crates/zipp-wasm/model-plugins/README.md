@@ -285,7 +285,21 @@ const decoder = await CachedDecoder.open({runtime, weights, limits,
   graph: tokens => decodeTemplate(tokens)});     // null for a plugin without chunks
 let {logits} = await decoder.prompt(promptTokens);
 ({logits} = await decoder.next(sampleLogits(logits, {temperature: 0.7, topK: 40})));
+
+// Or the whole of it: a prompt and what follows, as many tokens at a time as come.
+for await (const {tokens} of decoder.generate(promptTokens, {maxNewTokens: 200,
+  stop: [tokenizer.eos], temperature: 0.7, topK: 40, topP: 0.95})) show(tokens);
 ```
+
+On WebGPU `generate` has the device choose the tokens: `prepareSelfFeeding`
+(`src/decode.mjs`) rewrites the plugin's own decode graph so that each step chooses
+its token and looks up the next one's row, and one submission then runs several
+steps, up to 32 or about 40 ms of them. The choice is `sampleLogits`' own, with the
+same draws, and the tests hold the two to the same tokens; it is made in float32,
+so a draw on the very border between two tokens could differ. The host chooses
+where the device cannot (WebGL2 and WASM, a `topK` of 0 or above 256, a vocabulary
+no larger than `topK`), a token at a time as before. A stop token inside a run ends
+it there; what the device ran past it is dropped.
 
 It remembers which tokens the caches hold, so the next turn of a conversation is
 run only from where it differs. A chunk is 64 tokens on a GPU and 16 elsewhere;
@@ -314,9 +328,14 @@ finished runs of a backend gave the same text:
 
 | Backend | Per generated token | The prompt |
 |---|---|---|
-| WebGPU | 16.0 → 5.6 ms (medians of 5 runs) | a token at a time → 175 ms, of which most is compiling shaders |
+| WebGPU | 17.2 → 1.7 ms (medians of 5 runs of 100 tokens) | a token at a time → 155 ms, of which most is compiling shaders |
 | WebGL2 | 25 → 25 ms (2 runs) | a token at a time → 750 ms |
 | WASM | about 0.45 s now | 12 s now; before, the page's 15 s watchdog stopped the run |
+
+The step from one token to the next on WebGPU: 5.2 ms with the host choosing each
+token, 2.9 ms with the device choosing them, 1.7 ms with a layer's 19 dispatches
+put together into 8 and their reads laid out side by side. It grows with the
+conversation, as attention reads every earlier token.
 
 Once its shaders are compiled, WebGPU reads a prompt at about 0.5 ms a token
 (200 tokens in 85 to 111 ms). A smaller GPU will be slower than these figures.

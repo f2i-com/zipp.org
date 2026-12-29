@@ -196,8 +196,8 @@ as GPT-Neo's does. `build_prefill_stage` remains the eager batched
 forward, producing the residual stream and no caches.
 
 Keep the eager full-context path as a correctness oracle. Remaining: GPU
-embedding/gather as appropriate, choosing a token on the device (so that one
-submission can generate several), and explicit valid-length accounting; prefill and decode need
+embedding/gather as appropriate (a self-feeding step already looks its token up on the
+device, see `prepareSelfFeeding`), and explicit valid-length accounting; prefill and decode need
 separate accounting. Use per-layer rank-three/four cache tensors according to the backend ABI;
 combining layers and an additional batch axis can exceed the supported tensor
 rank. Measure upload/readback and CPU planning separately from kernel time.

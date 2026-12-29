@@ -111,7 +111,7 @@ Only named outputs are read back. Inputs and outputs are finite float32: NaN
 produced inside a graph (overflow, then `inf - inf`) propagates through ReLU and
 the reductions and fails readback with `NUMBER` on every backend, including the
 GPUs checked here. One graph runs at a time; await it before submitting another.
-Dispose the runtime after outstanding work finishes. Protocol versions 1 to 4
+Dispose the runtime after outstanding work finishes. Protocol versions 1 to 5
 are accepted; each adds operations and every older graph means the same
 thing under a newer version. `zipp_gpu.Graph.program()` labels a graph 2 only
 once it uses something version 1 did not define (a new operation, rank above
@@ -191,7 +191,8 @@ callback that resubmits cannot recurse), and rejects work after tenant invalidat
   covers version 3 (NaN, ties and signed zeros, the generator's known answers and
   statistics, per-step draws) and `tests/ir-v4.test.mjs` version 4 (validation, each
   operation against an independent coordinate-wise statement, the accumulation order,
-  fed and bounds-checked index inputs, cpu-js and wasm bit for bit).
+  fed and bounds-checked index inputs, cpu-js and wasm bit for bit) and
+  `tests/ir-v5.test.mjs` version 5 (choosing a token, rows of a table in its blocks).
 - `docs/INTEGRATION.md`, `docs/ARCHITECTURE.md`, `docs/VALIDATION.md`: contracts and evidence.
 
 ## Check and rebuild
@@ -234,6 +235,18 @@ sessions that share its carried tensors unusable, and a tensor is freed when the
 last session holding it is disposed. `owned: true` hands the program's arrays
 over instead of having them copied; nothing may write to them afterwards.
 
+## A step that feeds itself
+
+Version 5 has the two operations a language model needs to go from one token to
+the next without its host. `take_rows` (a: a table `[N, K]`, float32 or still in
+its Q4_K or Q6_K blocks; b: a 1-D index) gives rows of it. `next_token` (a: the
+logits; b: up to 1,024 recent tokens, -1 for none; c: temperature, top-k from 1 to
+256, top-p, repetition penalty and a draw from [0, 1)) gives the token's index, or
+-1 where a logit is not finite, or -2 where more than 1,024 tokens tie for a place
+and the device leaves the choice to its host. An index a session carries may be
+another step's `next_token`, so one `session.run` of sixteen steps generates
+sixteen tokens. They run on WebGPU, WASM and cpu-js; WebGL2 reports `UNSUPPORTED`.
+
 ## A language model's step on WebGPU
 
 `src/backends/webgpu-llm.mjs` has kernels for what a cached decode step is made
@@ -241,7 +254,13 @@ of, found in the graph by shape rather than by new operations, so the same graph
 runs everywhere: a product of one or two rows with a wide matrix (float32, Q4_K
 or Q6_K blocks), RMSNorm, attention over a carried cache (it reads only the
 columns the fed mask leaves open), a softmax of 128 columns or more, and the
-one-hot cache write, done in place. Their sums are taken in another order than
+one-hot cache write, done in place. What would otherwise wait for each other is
+put together: up to three products of the same row in one dispatch, products with
+the elementwise chain that reads them, and the queries' and keys' norms, rotation
+and cache write. A layer of Qwen3 is 8 dispatches instead of 19;
+`runtime.impl.beside = false` gives each its own again (a product has the same bits
+either way). A session starts compiling its kernels before it uploads its weights.
+Their sums are taken in another order than
 the nodes they replace, so they agree with the other backends within this
 package's tolerance and not in bits; `runtime.impl.llm = false` turns them off.
 
