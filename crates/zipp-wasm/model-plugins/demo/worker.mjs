@@ -134,7 +134,7 @@ async function readGguf(model,data,starting){
   progress('Binding weights — quantized ones stay in their block format…');
   // Every layer of the model, over one position or a chunk of a prompt.
   const graph=tokens=>call('zipp_model_decode_stage',[config,context,null,null,null,tokens].map(value=>JSON.stringify(value)));
-  const decoder=model.decoder=await CachedDecoder.open({runtime,weights:store,limits,graph});
+  const decoder=model.decoder=await CachedDecoder.open({runtime,weights:store,limits,graph,expect:tokenizer.encode(data.prompt).length});
   const plan=decoder.plan;
   let blocks=0,floats=0;
   for(const node of plan.program.nodes){

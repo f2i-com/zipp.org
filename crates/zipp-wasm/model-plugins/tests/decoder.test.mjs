@@ -143,6 +143,61 @@ test('a cached decoder runs a prompt in chunks and carries on from it', {skip: !
     decoder.dispose();
   });
 
+  await t.test('a short prompt runs in small chunks, and the rest of a long one where a chunk is slow', async () => {
+    // Which graphs are run, by the tokens they cover; a chunk of eight takes `ms` at least.
+    let ran = [], made = [], warmed = [];
+    const timed = ms => Object.create(runtime, {compiles: {value: true}, warm: {value: program => { warmed.push(covers(program)); }}, prepare: {value: async (program, options) => {
+      const session = await runtime.prepare(program, options), size = covers(program); made.push(size);
+      const run = session.run.bind(session);
+      session.run = async (...args) => {
+        ran.push(size);
+        if (size === 8 && ms) await new Promise(done => setTimeout(done, ms));
+        return run(...args);
+      };
+      const submit = session.submit.bind(session);
+      session.submit = async (...args) => {
+        ran.push(size);
+        const {result} = await submit(...args);
+        return {result: size === 8 && ms ? new Promise(done => setTimeout(done, ms)).then(() => result) : result};
+      };
+      return session;
+    }}});
+    const covers = program => [8, 3].find(size => program.nodes.some(n => n.op === 'input' && !n.data && n.shape[0] === size)) ?? 1;
+    const read = async (decoder, tokens) => { ran = []; assert.deepEqual((await decoder.prompt(tokens)).logits, await reference(tokens), `${tokens.length} tokens`); return ran; };
+    const from = (first, length) => [words[first], ...words.slice(1, length)], sizes = {chunk: 8, few: 3, worth: 2};
+
+    const fast = await open_({runtime: timed(0), ...sizes});
+    assert.deepEqual(warmed, [8]);
+    assert.deepEqual(await read(fast, from(5, 11)), [8, 8], 'nothing says that a chunk is slow');
+    assert.deepEqual(made, [1, 8]);
+    assert.deepEqual(await read(fast, from(6, 5)), [8]);
+    fast.dispose();
+
+    made = []; warmed = [];
+    const slow = await open_({runtime: timed(130), ...sizes, expect: 5});
+    assert.deepEqual(warmed, [3], 'the first prompt is known to be short');
+    assert.deepEqual(await read(slow, from(5, 5)), [3, 3]);
+    assert.deepEqual(made, [1, 3], 'and has no use for the large graph');
+    assert.deepEqual(await read(slow, from(6, 13)), [8, 3, 3]);
+    assert.deepEqual(await read(slow, from(7, 15)), [8, 8], 'more than two small ones hold');
+    assert.deepEqual(await read(slow, from(8, 10)), [8, 3]);
+    assert.deepEqual(made, [1, 3, 8]);
+    slow.dispose();
+
+    // The next piece submitted while the last one runs, or not.
+    for (const ahead of [null, {steps: 1, chunks: 2, ms: 40, first: 1, overlap: true}]) {
+      for (const [ms, rest] of [[130, 3], [0, 8]]) {
+        made = [];
+        const learns = await open_({runtime: timed(ms), ...sizes, ahead});
+        assert.deepEqual(await read(learns, from(5, 11)), [8, rest], `the first chunk took ${ms} ms or a little more`);
+        assert.deepEqual(made, ms ? [1, 8, 3] : [1, 8]);
+        assert.equal(learns.position, 11);
+        learns.dispose();
+      }
+    }
+    await assert.rejects(open_({chunk: 8, few: 9}), /Small prompt chunk/);
+  });
+
   await t.test('where kernels are compiled, those of a prompt and of steps ahead are started on opening', async () => {
     const warmed = [], compiling = warm => Object.create(runtime, {compiles: {value: true}, warm: {value: warm}});
     const ahead = {steps: 2, ms: 1e9, first: 1}, tokens = words.slice(0, 9);

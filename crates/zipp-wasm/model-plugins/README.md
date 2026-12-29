@@ -315,7 +315,11 @@ still being uploaded (`AHEAD` in `src/decoder.mjs`, `runtime.warm`).
 
 It remembers which tokens the caches hold, so the next turn of a conversation is
 run only from where it differs. A chunk is 64 tokens on a GPU and 16 elsewhere;
-a prompt too short to be worth a padded chunk goes a token at a time.
+a prompt too short to be worth a padded chunk goes a token at a time. On WebGPU
+there is a chunk of 16 too (`few`): a prompt of up to 32 tokens runs in those, and so
+does what is left of a longer one where the first chunk took more than 120 ms.
+`open({expect})` tells how many tokens the first prompt has, so that the right one is
+compiled ahead.
 `ModelSession` and the lab's GGUF demo use it, and the Qwen3 and GPT-Neo plugins
 build the chunk graph. A host that keeps the two graphs in separate runtimes can
 still download one session's carried caches and feed them to the other. Layers

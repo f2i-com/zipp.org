@@ -7,10 +7,12 @@ import {sampleLogits, checkSampling} from './sampling.mjs';
  * a short chunk is padded, and costs what a full one does. Measured on
  * Qwen3-0.6B: a chunk of 64 takes about four single steps on WebGPU and eight
  * on WebGL2, and on WASM, where every row is work, a chunk of 16 takes six.
- * `cpu` is for any other backend.
+ * `cpu` is for any other backend. `few` is a smaller chunk, for a prompt or
+ * what is left of one that two of those hold: 13 tokens take the Radeon built
+ * into a desktop Ryzen 110 ms in a chunk of 16, and 380 ms in one of 64.
  */
 export const PROMPT_CHUNK = Object.freeze({
-  webgpu: Object.freeze({tokens: 64, worth: 6}), webgl2: Object.freeze({tokens: 64, worth: 9}),
+  webgpu: Object.freeze({tokens: 64, worth: 6, few: 16}), webgl2: Object.freeze({tokens: 64, worth: 9}),
   cpu: Object.freeze({tokens: 16, worth: 7}),
 });
 /**
@@ -30,6 +32,8 @@ const RECENT = 64;
 const DEVICE_TOP_K = 256;
 /** A chunk graph is prepared for a prompt this many times what is worth a chunk. */
 const PREPARE_FOR = 2;
+/** What a chunk takes, in ms, on a device where the rest of a prompt is worth a graph of `few` tokens beside it: preparing one takes about 60. */
+const SLOW_CHUNK = 120;
 
 /**
  * A model decoding from caches it keeps on the device: a prompt a chunk at a
@@ -39,7 +43,9 @@ const PREPARE_FOR = 2;
  * the prompt graph covers `chunk` of them and reads every weight once for all.
  * They are sessions that `share`: the weights are on the device once, and the
  * caches one writes are the caches the other reads, so nothing is copied when
- * a prompt ends and generation begins.
+ * a prompt ends and generation begins. A third graph covers `few` tokens: a
+ * short prompt has it in place of the large one, and the rest of a long one
+ * where chunks prove slow (SLOW_CHUNK).
  *
  * `graph(tokens)` is the plugin's decode template covering that many
  * positions: a decode step for 1, and null for more from a plugin that builds
@@ -53,21 +59,26 @@ const PREPARE_FOR = 2;
  * the next turn of a conversation -- is only run from where it differs.
  */
 export class CachedDecoder {
-  #runtime; #weights; #limits; #graph; #chunk; #worth; #one; #many; #self; #ahead; #step = new Pace(); #chunkOf = new Pace(); #landed = 0; #queued = null; #planned = {}; #tokens = []; #busy = false;
+  #runtime; #weights; #limits; #graph; #chunk; #few; #worth; #one; #many; #some; #self; #ahead; #step = new Pace(); #landed = 0; #queued = null; #planned = {}; #tokens = []; #busy = false;
   constructor(token, fields) {
     check(token === OPEN, 'HOST', 'Use CachedDecoder.open()');
     ({runtime: this.#runtime, weights: this.#weights, limits: this.#limits, graph: this.#graph,
-      chunk: this.#chunk, worth: this.#worth, one: this.#one, ahead: this.#ahead} = fields);
+      chunk: this.#chunk, few: this.#few, worth: this.#worth, one: this.#one, ahead: this.#ahead} = fields);
   }
-  static async open({runtime, weights, limits, graph, chunk, worth, ahead = AHEAD[runtime?.info?.().backend] ?? null}) {
+  /** `expect`: how many tokens the first prompt has, if that is known, to compile for it. */
+  static async open({runtime, weights, limits, graph, chunk, few, worth, expect = Infinity, ahead = AHEAD[runtime?.info?.().backend] ?? null}) {
     check(typeof runtime?.prepare === 'function', 'HOST', 'This runtime cannot prepare a plan');
     const usual = PROMPT_CHUNK[runtime.info?.().backend] ?? PROMPT_CHUNK.cpu;
+    few ??= chunk === undefined ? usual.few ?? 0 : 0;
     chunk ??= usual.tokens; worth ??= Math.max(2, Math.ceil(chunk * usual.worth / usual.tokens));
-    integer(chunk, 1, 4096, 'Prompt chunk'); integer(worth, 2, 4096, 'Tokens worth a chunk');
+    integer(chunk, 1, 4096, 'Prompt chunk'); integer(worth, 2, 4096, 'Tokens worth a chunk'); integer(few, 0, chunk, 'Small prompt chunk');
     const plan = await prepareDecode(await graph(1), weights, limits);
     check(plan.tokens === 1, 'SHAPE', 'A decode graph covers one token');
-    const decoder = new CachedDecoder(OPEN, {runtime, weights, limits, graph, chunk: Math.min(chunk, plan.context), worth, ahead, one: {plan, session: null}});
-    if (runtime.compiles) await decoder.#foresee();
+    chunk = Math.min(chunk, plan.context);
+    // (No smaller one where two of them are no less than the large one, or one is not worth running.)
+    if (few * 2 > chunk || few < worth) few = 0;
+    const decoder = new CachedDecoder(OPEN, {runtime, weights, limits, graph, chunk, few, worth, ahead, one: {plan, session: null}});
+    if (runtime.compiles) await decoder.#foresee(expect);
     // The plan's arrays are its own or the weight store's, and neither is written to.
     decoder.#one.session = await runtime.prepare(plan.program, {resident: plan.resident, typedOutputs: true, owned: true});
     return decoder;
@@ -86,16 +97,18 @@ export class CachedDecoder {
    * a graph that feeds itself will want, so those are started before it. What
    * goes wrong here goes wrong again where the graph is wanted, and is told there.
    */
-  async #foresee() {
-    for (const plan of [() => this.#promptPlan(), () => this.#ahead ? this.#selfPlan(RECENT) : null])
+  async #foresee(expect) {
+    for (const plan of [() => this.#promptPlan(this.#isFew(expect) ? this.#few : this.#chunk), () => this.#ahead ? this.#selfPlan(RECENT) : null])
       try { const it = await plan(); if (it) this.#runtime.warm(it.program); } catch { /* see above */ }
   }
-  /** The plan of a prompt's chunk, or null from a plugin that builds none. */
-  async #promptPlan() {
-    if (this.#planned.many) return this.#planned.many;
-    if (this.#chunk < this.#worth) return null;
-    const template = await this.#graph(this.#chunk);
-    return this.#planned.many = template ? await prepareDecode(template, this.#weights, this.#limits, {like: this.#one.plan}) : null;
+  /** Whether so many tokens are better run in small chunks. */
+  #isFew(count) { return count <= 2 * this.#few; }
+  /** The plan of a chunk of `size` tokens, or null from a plugin that builds none. */
+  async #promptPlan(size) {
+    if (this.#planned[size]) return this.#planned[size];
+    if (size < this.#worth) return null;
+    const template = await this.#graph(size);
+    return this.#planned[size] = template ? await prepareDecode(template, this.#weights, this.#limits, {like: this.#one.plan}) : null;
   }
   /** The plan of a step that feeds itself and knows this many recent tokens. */
   async #selfPlan(recent) {
@@ -115,35 +128,47 @@ export class CachedDecoder {
     }
     return this.#self;
   }
-  /** The prompt graph, prepared when a prompt is first long enough to want it. */
-  async #prompts(count) {
-    if (this.#many !== undefined || count < this.#worth * PREPARE_FOR || this.#chunk < this.#worth) return this.#many ?? null;
-    this.#many = null;
+  /** The graph to run `rest` tokens of a prompt with, or null for a token at a time. */
+  async #chunks(rest) {
+    if (rest < this.#worth) return null;
+    if (this.#isFew(rest)) {
+      if (this.#some === undefined && (this.#many ? this.#many.pace.slow : rest >= this.#worth * PREPARE_FOR)) this.#some = await this.#prompt(this.#few);
+      if (this.#some) return this.#some;
+    }
+    if (this.#many === undefined && rest >= this.#worth * PREPARE_FOR) this.#many = await this.#prompt(this.#chunk);
+    return this.#many ?? null;
+  }
+  /** A prompt graph of `size` tokens, or null where there is none. */
+  async #prompt(size) {
+    if (size < this.#worth) return null;
     try {
-      const plan = await this.#promptPlan();
+      const plan = await this.#promptPlan(size);
       if (plan) {
-        check(plan.tokens === this.#chunk && plan.context === this.context, 'SHAPE', 'The prompt graph is not a chunk of the decode graph');
+        check(plan.tokens === size && plan.context === this.context, 'SHAPE', 'The prompt graph is not a chunk of the decode graph');
         const session = await this.#runtime.prepare(plan.program, {resident: plan.resident, typedOutputs: true, owned: true, share: this.#one.session});
-        this.#many = {plan, session};
+        return {plan, session, pace: new Pace()};
       } else this.chunkUnavailable = 'This plugin builds no prompt chunks';
     } catch (error) { this.chunkUnavailable = `${error.code ?? 'ERROR'}: ${error.message ?? error}`; }
-    return this.#many;
+    return null;
   }
   /** Runs `tokens` from the current position; `{logits, stats, backend}` after the last. */
   async #run(tokens, between) {
     // (What was submitted to follow the last token is not what follows now.)
     this.#queued = null;
-    const many = await this.#prompts(tokens.length), start = this.#tokens.length;
+    const start = this.#tokens.length;
+    // How long a chunk takes decides how a short rest is best run, so the first chunk is waited for;
+    // the rest is put together meanwhile as a fast device wants it.
+    const undecided = at => this.#few > 0 && this.#some === undefined && this.#many?.pace.least === Infinity && this.#isFew(tokens.length - at);
     /** What to run from token `at` on: chunks, as many as `ahead` has the device do at once, or a token. */
     const piece = async at => {
-      const chunks = many && tokens.length - at >= this.#worth, {plan, session} = chunks ? many : this.#one, steps = [], first = at;
-      let most = chunks && this.#ahead?.chunks && this.#chunkOf.ms ? Math.max(1, Math.min(this.#ahead.chunks, Math.round(this.#ahead.ms / this.#chunkOf.ms))) : 1;
+      const chunks = await this.#chunks(tokens.length - at), {plan, session} = chunks ?? this.#one, steps = [], first = at;
+      let most = chunks?.pace.ms && this.#ahead?.chunks ? Math.max(1, Math.min(this.#ahead.chunks, Math.round(this.#ahead.ms / chunks.pace.ms))) : 1;
       do {
         const count = chunks ? Math.min(tokens.length - at, plan.tokens) : 1, position = start + at;
         steps.push(await stepInputs(plan, this.#weights, chunks ? {position, tokens: tokens.slice(at, at + count), count} : {position, token: tokens[at]}));
         at += count;
         if (steps.length === 1 && most > 1) most = Math.min(most, stepsAllowed(session, steps[0]));
-      } while (steps.length < most && tokens.length - at >= this.#worth);
+      } while (steps.length < most && tokens.length - at >= this.#worth && !(chunks === this.#many && this.#some && this.#isFew(tokens.length - at)));
       return {session, steps, chunks, ids: tokens.slice(first, at), end: at};
     };
     // Pieces with the device, oldest first: two at most, so that the next is
@@ -153,7 +178,7 @@ export class CachedDecoder {
     const land = async () => {
       const {sent, steps, chunks, ids, began} = flying.shift(), result = await sent.result;
       const ms = this.#took(began);
-      if (chunks) this.#chunkOf.add(ms, steps.length, (this.#ahead?.ms ?? 0) / 2);
+      if (chunks) chunks.pace.add(ms, steps.length, (this.#ahead?.ms ?? 0) / 2);
       this.#tokens.push(...ids);
       return result.steps ? {...result, ...result.steps[steps.length - 1]} : result;
     };
@@ -161,11 +186,16 @@ export class CachedDecoder {
       for (let at = 0, next = null; at < tokens.length;) {
         while (flying.length >= most) await land();
         await between?.();
-        const it = await (next ?? piece(at)), last = it.end === tokens.length, began = now();
+        let it = await (next ?? piece(at));
+        if (flying.length && undecided(at)) {
+          while (flying.length) await land();
+          if (this.#many.pace.slow) it = await piece(at);
+        }
+        const last = it.end === tokens.length, began = now();
         next = null; at = it.end;
         // The next piece is put together while the device is at work on this one.
         const options = {readback: last ? ['logits'] : [], owned: true,
-          ...(last || most > 1 ? {} : {meanwhile: () => { next = piece(it.end); next.catch(() => {}); }})};
+          ...(last || most > 1 ? {} : {meanwhile: () => { if (!undecided(it.end)) { next = piece(it.end); next.catch(() => {}); } }})};
         const sent = most > 1 ? await it.session.submit(it.steps, options) : {result: await it.session.run(it.steps, options)};
         flying.push({...it, sent, began});
       }
@@ -306,7 +336,7 @@ export class CachedDecoder {
       got = await this.more(last, {...options, stop, count: maxNewTokens - made});
     }
   }
-  dispose() { this.#self?.session.dispose(); this.#many?.session.dispose(); this.#one.session.dispose(); }
+  dispose() { this.#self?.session.dispose(); this.#some?.session.dispose(); this.#many?.session.dispose(); this.#one.session.dispose(); }
 }
 const OPEN = Symbol('open');
 /**
@@ -316,8 +346,10 @@ const OPEN = Symbol('open');
  * compiles its kernels, so what it took is not used: `guess` is, until the next.
  */
 class Pace {
-  #ms = 0; #parts = 0; ms = 0;
+  #ms = 0; #parts = 0; ms = 0; least = Infinity;
+  get slow() { return this.least > SLOW_CHUNK && this.least < Infinity; }
   add(ms, parts, guess) {
+    this.least = Math.min(this.least, ms / parts);
     if (this.ms === 0) { this.ms = guess; return; }
     this.#ms = this.#ms / 2 + ms; this.#parts = this.#parts / 2 + parts;
     this.ms = this.#ms / this.#parts;
