@@ -340,6 +340,17 @@ test('a run says when all is submitted, once, and goes on whatever is done meanw
   await assert.rejects(()=>session.run([{inputs:{0:[1]}}],{meanwhile}),e=>e.code==='SHAPE');assert.equal(calls,2,'nothing was submitted');
   session.dispose();rt.dispose();
 });
+test('a submitted run gives its result later, and what follows starts from it',async()=>{
+  const rt=await createRuntime({backend:'cpu-js'}),program={version:2,nodes:[{id:0,op:'input',shape:[1],data:[1],carry:'s'},{id:1,op:'input',shape:[1]},{id:2,op:'add',a:0,b:1}],outputs:[{name:'s',id:2}]};
+  const session=await rt.prepare(program),feed=v=>({inputs:{1:[v]}});let calls=0;
+  const a=await session.submit([feed(1),feed(2)],{meanwhile:()=>{calls++;}}),b=await session.submit(feed(10)),c=await session.run(feed(100));
+  assert.equal(calls,1);assert.equal(typeof a.result.then,'function');
+  assert.deepEqual((await b.result).steps.map(s=>s.outputs.s.data[0]),[14]);assert.deepEqual((await a.result).steps.map(s=>s.outputs.s.data[0]),[2,4]);
+  assert.equal(c.outputs.s.data[0],114);assert.deepEqual([(await a.result).steps[0].step,(await b.result).steps[0].step,c.steps[0].step],[1,3,4]);
+  // Refused before it is submitted: as `run` refuses it, and the session goes on.
+  await assert.rejects(()=>session.submit({inputs:{1:[1,2]}}),code('SHAPE'));assert.equal((await session.run(feed(1))).outputs.s.data[0],115);
+  rt.dispose();
+});
 test('owned programs hand their arrays over: the plan holds them, not copies',async()=>{
   const rt=new ComputeRuntime(new CPUBackend()),weight=Float32Array.of(1,10),blocks=new Uint8Array(144);
   const program=()=>({version:2,nodes:[{id:0,op:'input',shape:[1,256],dtype:'q4_k',data:blocks},{id:1,op:'input',shape:[1,256],data:new Float32Array(256)},{id:2,op:'matmul',a:1,b:0,transposed:true},{id:3,op:'input',shape:[2],data:weight},{id:4,op:'neg',a:3}],

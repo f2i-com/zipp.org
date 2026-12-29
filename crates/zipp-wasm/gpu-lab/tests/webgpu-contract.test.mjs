@@ -61,7 +61,34 @@ test('WebGPU contract mock: a buffer freed during an execution is reused for out
   const c=await b.run(nodes[2],[]);assert.notEqual(c.buffer,a.buffer,'input must not land in a buffer the pending encoder reads');
   const o=await b.run(nodes[3],[r]);assert.equal(o.buffer,a.buffer,'outputs may reuse it in stream order');
   await b.readAll([o]);for(const h of [r,c,o])b.free(h);await b.finish();
-  assert.equal(d.writes.filter(w=>w.usage&GPUBufferUsage.STORAGE).length,0);b.dispose();
+  // A queue write lands before everything recorded and not submitted yet: only
+  // the two inputs' own buffers are written, each once, when it was new.
+  assert.deepEqual(d.writes.filter(w=>w.usage&GPUBufferUsage.STORAGE).map(w=>d.buffers.indexOf(w)),[a,c].map(h=>d.buffers.indexOf(h.buffer)));b.dispose();
+});
+test('WebGPU contract mock: a run is submitted while the values of the one before it are on their way',async()=>{
+  const d=fakeDevice(),b=new WebGPUBackend(d),rt=new ComputeRuntime(b),maps=[];
+  // Every map waits until it is let through; `fails` turns one down.
+  const create=d.createBuffer;d.createBuffer=x=>{const made=create(x);made.mapAsync=()=>new Promise((done,fail)=>maps.push({made,done:()=>{made.mapState='mapped';done();},fail}));return made;};
+  const session=await rt.prepare({version:2,nodes:[{id:0,op:'input',shape:[4],data:[1,2,3,4],carry:'s'},{id:1,op:'relu',a:0},{id:2,op:'neg',a:1}],outputs:[{name:'s',id:1},{name:'r',id:2}]});
+  const order=[],one=await session.submit([{},{}],{readback:['r']});one.result.then(()=>order.push(1));
+  assert.equal(maps.length,1);assert.equal(rt.busy,false);assert.equal(d.submits,1);
+  const two=await session.submit({},{readback:['r']});two.result.then(()=>order.push(2));
+  assert.equal(maps.length,2);assert.notEqual(maps[0].made,maps[1].made,'each has a buffer of its own to arrive in');assert.equal(d.submits,2);assert.equal(d.scopes,0,'error scopes close with what they watch');
+  assert.equal(b.staging,null);maps[0].done();await one.result;assert.deepEqual(order,[1]);assert.equal(b.staging,maps[0].made);
+  // Free again, it serves the next; nothing more is ever made.
+  const three=await session.submit({},{readback:['r']});assert.equal(maps[2].made,maps[0].made);
+  maps[1].done();await two.result;maps[2].done();await three.result;assert.equal((await three.result).steps[0].step,4);
+  // One that reads nothing says when its work is done.
+  const none=await session.submit({},{readback:[]});assert.deepEqual(Object.keys((await none.result).outputs),[]);assert.equal(maps.length,3);
+  // After one fails, so does every later one, and the session with them.
+  const bad=await session.submit({},{readback:['r']}),after=await session.submit({},{readback:['r']});assert.equal(session.poisoned,false);
+  maps[4].done();maps[3].fail(Error('lost on the way'));
+  await assert.rejects(()=>bad.result,/lost on the way/);assert.equal(session.poisoned,true);
+  await assert.rejects(()=>session.submit({}),e=>e.code==='STATE');
+  await after.result.catch(e=>assert.equal(e.code,'STATE'));
+  // Disposed with a run under way whose result nobody asks for: nothing is left unhandled.
+  const other=await rt.prepare({version:2,nodes:[{id:0,op:'input',shape:[4]},{id:1,op:'relu',a:0}],outputs:[{name:'r',id:1}]});
+  await other.submit({inputs:{0:[1,2,3,4]}});rt.dispose();maps.at(-1).fail(Error('the device is gone'));await new Promise(done=>setTimeout(done,5));
 });
 test('WebGPU contract mock: pairwise sum records guarded tails and returns scratch to the pool',async()=>{
   const d=fakeDevice(),b=new WebGPUBackend(d),nodes=plan(65,'sum');await b.begin();

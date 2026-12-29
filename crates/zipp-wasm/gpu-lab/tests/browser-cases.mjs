@@ -129,6 +129,37 @@ async function decode(runtime,reference){
   return worst;
 }
 /**
+ * Runs submitted before the ones before them are read -- of two sessions in
+ * turn, long and short, some reading nothing -- against the same runs each
+ * awaited: every bit the same, and the next plain run goes on from them.
+ */
+async function submitted(runtime){
+  const chunk=decodeSession({tokens:3}),one=decodeSession({like:chunk}),got=[];
+  const runs=[[chunk,[0,1]],[chunk,[2]],[one,[9,10,11]],[one,[12]],[one,[13,14],[]],[chunk,[5]],[one,[18,19]]].map(([spec,steps,readback])=>[spec,steps.map(s=>spec.feeds(s)),readback]);
+  const final=one.feeds(20);
+  for(const ahead of [0,1,3]){
+    const first=await runtime.prepare(chunk.program,{resident:chunk.caches}),second=await runtime.prepare(one.program,{share:first,resident:one.caches});
+    const under=[],results=[],session=spec=>spec===chunk?first:second;
+    try{
+      for(const [spec,feeds,readback] of runs){
+        if(ahead===0){results.push(await session(spec).run(feeds,{readback}));continue;}
+        if(under.length>ahead)results.push(await under.shift().result);
+        under.push(await session(spec).submit(feeds,{readback}));
+      }
+      while(under.length)results.push(await under.shift().result);
+      results.push(await second.run(final),{steps:[await first.download(chunk.caches)]});
+    }finally{second.dispose();first.dispose();}
+    got.push(results.map(r=>r.steps.map(s=>s.outputs)));
+  }
+  const same=(a,b,at)=>{
+    if(a instanceof Float32Array){for(let i=0;i<a.length;i++)if(!Object.is(a[i],b[i]))throw Error(`${at}[${i}]: ${a[i]} awaited, ${b[i]} submitted ahead`);if(a.length!==b.length)throw Error(`${at}: length`);return;}
+    if(a!==null&&typeof a==='object'){if(Object.keys(a).join()!==Object.keys(b).join())throw Error(`${at}: ${Object.keys(a)} against ${Object.keys(b)}`);for(const k of Object.keys(a))same(a[k],b[k],`${at}.${k}`);return;}
+    if(a!==b)throw Error(`${at}: ${a} against ${b}`);
+  };
+  same(got[0],got[1],'one ahead');same(got[0],got[2],'three ahead');
+  return 0;
+}
+/**
  * A prompt three tokens at a time and then a decode of one, two sessions
  * sharing weights and caches: what each writes the other reads.
  */
@@ -277,6 +308,7 @@ export async function checkBackend(backend,options={}){
       ['prepared embedding/slice step (version 4): fed index, exact lookups, trains like cpu-js',embeddingSession],
       ['prepared cached decode: caches written a step at a time, in chunks and fed again',decode],
       ['prepared prompt chunks and decode steps sharing weights and caches',sharedDecode],
+      ['runs submitted before the last ones are read give what they give one by one',submitted],
       ['matmuls agree in every bit whatever form their weight has',matmulForms],
       ['products of one row agree in every bit together and apart',productsTogether],
       ['a fed input arrives as it is, however few of its values are not zero',sparseFeeds],

@@ -906,6 +906,8 @@ export class WebGPUBackend {
     // commands depended on such data (a session sets it), so that its next
     // step's may differ.
     this.known = new WeakMap(); this.readFed = false;
+    // Which large arrays are all zeros (`blank`).
+    this.blanks = new WeakMap();
     // Whether a fed input is looked at for zeros (`sparse`). A host that replays
     // recorded steps turns it off: such a step is not the same commands every time.
     this.sparseFeeds = true;
@@ -918,7 +920,7 @@ export class WebGPUBackend {
     this.uniformBuffer = null; this.uniformData = new ArrayBuffer(UNIFORM_SLOTS * SLOT); this.slot = this.sent = this.stepSlot = 0;
     this.uniformWords = new Uint32Array(this.uniformData);
     this.scratchU = new Uint32Array(24); this.scratchF = new Float32Array(this.scratchU.buffer);
-    this.staging = null; this.encoder = null; this.pass = null; this.waiting = [];
+    this.stagings = []; this.encoder = null; this.pass = null; this.waiting = [];
     this.peakBufferBytes = 0; this.liveBufferBytes = 0;
     device.lost.then(reason => {this.lost = reason.message || reason.reason || 'Device lost';});
   }
@@ -953,20 +955,26 @@ export class WebGPUBackend {
     // take those first, so idle buffers stay for the uploads of later steps.
     if (!data) { const i = this.recycled.findIndex(b => b.bytes === bytes); if (i >= 0) buffer = this.recycled.splice(i, 1)[0].buffer; }
     if (!buffer) { buffer = list?.pop(); if (buffer) this.idleBytes -= bytes; }
-    if (buffer) {
-      if (data) this.device.queue.writeBuffer(buffer, 0, data.buffer, data.byteOffset, size * 4);
-    } else {
-      buffer = this.device.createBuffer({size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-        mappedAtCreation: !!data});
-      if (data) {
-        const view = data instanceof Uint32Array
-          ? new Uint32Array(buffer.getMappedRange(), 0, size)
-          : new Float32Array(buffer.getMappedRange(), 0, size);
-        view.set(data); buffer.unmap();
-      }
+    const fresh = !buffer;
+    if (fresh) {
+      buffer = this.device.createBuffer({size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
       this.liveBufferBytes += bytes; this.peakBufferBytes = Math.max(this.peakBufferBytes, this.liveBufferBytes);
     }
+    // (Not mapped at creation: 390 MB of weights take Chrome 0.9 s so, 0.35 s written.)
+    // And a new buffer is all zeros, which is what a model's empty caches are.
+    if (data && !(fresh && this.blank(data))) this.device.queue.writeBuffer(buffer, 0, data.buffer, data.byteOffset, size * 4);
     return {buffer, size, bytes, freed: false};
+  }
+  /** Whether an array large enough to be worth asking is all zeros, looked at once. */
+  blank(data) {
+    if (data.length < SPARSE_FROM) return false;
+    let is = this.blanks.get(data);
+    if (is === undefined) {
+      const bits = new Int32Array(data.buffer, data.byteOffset, data.length); let i = 0;
+      while (i < bits.length && bits[i] === 0) i++;
+      this.blanks.set(data, is = i === bits.length);
+    }
+    return is;
   }
   /**
    * A large fed input that is nearly all zeros, uploaded as the values that are
@@ -1561,7 +1569,7 @@ export class WebGPUBackend {
     // A quantized input's buffer is its blocks: size counts four-byte words,
     // so binding, pooling and accounting are unchanged, and nothing expands it.
     if (n.op === 'input') {
-      if (n.quant) return this.alloc(words(n.data).length, words(n.data));
+      if (n.quant) { const values = words(n.data); return this.alloc(values.length, values); }
       return (this.sparseFeeds && n.fed && n.size >= SPARSE_FROM ? await this.sparse(n.data) : null) ?? this.alloc(n.size, n.data);
     }
     const out = this.alloc(n.size), [a] = refs;
@@ -1682,10 +1690,19 @@ export class WebGPUBackend {
   }
   /** A MAP_READ buffer kept across session runs (grown when a readback outgrows it). */
   stagingFor(total) {
-    if (this.staging && this.staging.size >= total) return this.staging;
-    if (this.staging) this.staging.destroy();
-    this.staging = this.device.createBuffer({size: Math.max(total, 4096), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
-    return this.staging;
+    const at = this.stagings.findLastIndex(b => b.size >= total);
+    if (at >= 0) return this.stagings.splice(at, 1)[0];
+    this.stagings.pop()?.destroy();
+    return this.device.createBuffer({size: Math.max(total, 4096), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+  }
+  /** Read, and free for the next: one for each execution that may be under way at a time. */
+  keepStaging(buffer) {
+    this.stagings.push(buffer);
+    if (this.stagings.length > 2) this.stagings.shift().destroy();
+  }
+  /** The buffer the last values came through (a native host replays the copies into it). */
+  get staging() {
+    return this.stagings.at(-1) ?? null;
   }
   /**
    * A session run's end: submit, then await the readback map, both error
@@ -1694,27 +1711,44 @@ export class WebGPUBackend {
    * once all is submitted.
    */
   async complete(handles, meanwhile) {
+    const {values} = await this.launch(handles);
+    if (meanwhile) Promise.resolve().then(meanwhile);
+    return values;
+  }
+  /**
+   * Submits what is recorded and starts reading `handles`: `{values}` is a
+   * promise of theirs, or of nothing but the work's end if there are none.
+   * Once this resolves another execution may begin, before the values are here:
+   * a queue does what it is given in order, so what that one writes, uploads
+   * into buffers used here included, comes after everything submitted now.
+   */
+  async launch(handles) {
     this.live();
     const offsets = []; let total = 0;
     for (const h of handles) {offsets.push(total); total += h.size * 4;}
     const staging = total ? this.stagingFor(total) : null;
-    await this.flush(encoder => handles.forEach((h, i) => encoder.copyBufferToBuffer(h.buffer, 0, staging, offsets[i], h.size * 4)));
-    if (meanwhile) Promise.resolve().then(meanwhile);
-    const pops = [this.device.popErrorScope(), this.device.popErrorScope()]; this.scopeOpen = false;
+    let pops;
     try {
-      const [validation, memory] = await Promise.all([...pops, staging ? staging.mapAsync(GPUMapMode.READ, 0, total) : null]);
-      if (validation || memory) throw new ComputeError('GPU', (validation || memory).message);
-      this.live();
-      if (!staging) return [];
-      const all = new Float32Array(staging.getMappedRange(0, total));
-      return handles.map((h, i) => all.slice(offsets[i] / 4, offsets[i] / 4 + h.size));
-    } catch (error) {
-      if (this.staging) { try { this.staging.destroy(); } catch { /* lost */ } this.staging = null; }
-      throw error;
-    } finally {
-      if (this.staging?.mapState === 'mapped') this.staging.unmap();
-      this.reclaim();
-    }
+      await this.flush(encoder => handles.forEach((h, i) => encoder.copyBufferToBuffer(h.buffer, 0, staging, offsets[i], h.size * 4)));
+      pops = [this.device.popErrorScope(), this.device.popErrorScope()]; this.scopeOpen = false;
+    } catch (error) { staging?.destroy(); throw error; }
+    const arrived = Promise.all([...pops, staging ? staging.mapAsync(GPUMapMode.READ, 0, total) : this.device.queue.onSubmittedWorkDone()]);
+    const values = (async () => {
+      try {
+        const [validation, memory] = await arrived;
+        if (validation || memory) throw new ComputeError('GPU', (validation || memory).message);
+        this.live();
+        if (!staging) return [];
+        const all = new Float32Array(staging.getMappedRange(0, total)), out = handles.map((h, i) => all.slice(offsets[i] / 4, offsets[i] / 4 + h.size));
+        staging.unmap(); this.keepStaging(staging);
+        return out;
+      } catch (error) {
+        try { staging?.destroy(); } catch { /* lost */ }
+        throw error;
+      }
+    })();
+    values.catch(() => {}); // told to whoever awaits it
+    return {values};
   }
   /** Every requested output through one staging buffer: one submit, one map. */
   async readAll(handles) {
@@ -1763,7 +1797,7 @@ export class WebGPUBackend {
     for (const list of this.idle.values()) for (const b of list) b.destroy();
     for (const h of this.recycled) h.buffer.destroy();
     if (this.uniformBuffer) this.uniformBuffer.destroy();
-    if (this.staging) this.staging.destroy();
-    this.idle.clear(); this.recycled = []; this.groups.clear(); this.pipelines.clear(); this.uniformBuffer = null; this.staging = null; this.device.destroy();
+    for (const buffer of this.stagings) buffer.destroy();
+    this.idle.clear(); this.recycled = []; this.groups.clear(); this.pipelines.clear(); this.uniformBuffer = null; this.stagings = []; this.device.destroy();
   }
 }

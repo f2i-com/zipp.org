@@ -147,7 +147,17 @@ export class Session {
    * `meanwhile`: called once, when every step is submitted and the host has
    * nothing to do but wait: the time to put the next run's inputs together.
    */
-  async run(steps,{readback,step,owned=false,meanwhile}={}){
+  async run(steps,options={}){return (await this.start(steps,options,false)).result;}
+  /**
+   * `run` for a host that keeps the device busy: resolves as soon as the steps
+   * are submitted, to `{result}`, a promise of what `run` returns. The next run
+   * may be submitted before it settles, of this session or another; it starts
+   * from what this one leaves. Results settle in order, and after one fails
+   * every later one does. A backend that cannot say when it has submitted runs
+   * the steps to their end first.
+   */
+  async submit(steps,options={}){return this.start(steps,options,true);}
+  async start(steps,{readback,step,owned=false,meanwhile}={},overlap=false){
     check(!this.disposed,'DISPOSED','Session has been disposed');
     check(!this.runtime.disposed,'DISPOSED','Runtime has been disposed');
     check(!this.poisoned,'STATE','Session state is undefined after a failed run; dispose it');
@@ -168,7 +178,19 @@ export class Session {
     const fed=this.uploads(list,owned);
     let uploadElements=0;for(const m of fed)for(const d of m.values())uploadElements+=d.length;
     this.busy=this.runtime.busy=true;
-    const start=clock(),pending=[],result={steps:[]};let began=false,error,finishError,submitted;
+    const start=clock(),pending=[],result={steps:[]};let began=false,error,finishError,submitted,reading=null;
+    const take=values=>pending.forEach((p,i)=>{
+      const v=values[i];
+      checkFiniteOutput(v);
+      result.steps[p.s].outputs[p.name]={shape:[...nodes[p.id].shape],dtype:'float32',data:this.typedOutputs?(v instanceof Float32Array?v:Float32Array.from(v)):Array.from(v)};
+    });
+    const report=()=>{
+      const end=clock();
+      return {version:1,backend:this.backend,steps:result.steps,outputs:result.steps[result.steps.length-1].outputs,
+        stats:{steps:list.length,nodes:nodes.length,estimatedWork:plan.work*list.length,logicalAllocationBytes:plan.logicalBytes,
+          residentBytes:this.residentBytes,uploadElements,readbackElements,submitWallMs:submitted-start,readbackWallMs:end-submitted,
+          totalWallMs:end-start,...this.impl.allocationStats?.()}};
+    };
     // Step-local handles: freed when their last consumer ran, unless held.
     const handles=new Map(),freeLocal=id=>{const h=handles.get(id);if(h!==undefined){if(!this.retained.has(h))this.impl.free(h);handles.delete(id);}};
     try{
@@ -244,16 +266,16 @@ export class Session {
       }
       submitted=clock();
       // One readback for the whole run (one GPU round trip), then release what it held.
-      const early=pending.length>0&&this.impl.complete;
-      if(pending.length===0)await this.impl.flush?.();
-      if(meanwhile&&!early)Promise.resolve().then(meanwhile);
-      const values=pending.length===0?[]:early?await this.impl.complete(pending.map(p=>p.h),meanwhile):
-        this.impl.readAll?await this.impl.readAll(pending.map(p=>p.h)):await (async()=>{const all=[];for(const p of pending)all.push(await this.impl.read(p.h));return all;})();
-      pending.forEach((p,i)=>{
-        const v=values[i];
-        checkFiniteOutput(v);
-        result.steps[p.s].outputs[p.name]={shape:[...nodes[p.id].shape],dtype:'float32',data:this.typedOutputs?(v instanceof Float32Array?v:Float32Array.from(v)):Array.from(v)};
-      });
+      if(overlap&&this.impl.launch){
+        ({values:reading}=await this.impl.launch(pending.map(p=>p.h)));
+        if(meanwhile)Promise.resolve().then(meanwhile);
+      }else{
+        const early=pending.length>0&&this.impl.complete;
+        if(pending.length===0)await this.impl.flush?.();
+        if(meanwhile&&!early)Promise.resolve().then(meanwhile);
+        take(pending.length===0?[]:early?await this.impl.complete(pending.map(p=>p.h),meanwhile):
+          this.impl.readAll?await this.impl.readAll(pending.map(p=>p.h)):await (async()=>{const all=[];for(const p of pending)all.push(await this.impl.read(p.h));return all;})());
+      }
     }catch(e){error=e;}
     finally{
       for(const p of pending){try{this.release(p.h);}catch(e){error??=e;}}
@@ -268,11 +290,15 @@ export class Session {
     }
     if(error)throw error;if(finishError)throw finishError;
     this.stepNumber=first+list.length;this.runs++;
-    const end=clock();
-    return {version:1,backend:this.backend,steps:result.steps,outputs:result.steps[result.steps.length-1].outputs,
-      stats:{steps:list.length,nodes:nodes.length,estimatedWork:plan.work*list.length,logicalAllocationBytes:plan.logicalBytes,
-        residentBytes:this.residentBytes,uploadElements,readbackElements,submitWallMs:submitted-start,readbackWallMs:end-submitted,
-        totalWallMs:end-start,...this.impl.allocationStats?.()}};
+    if(!reading)return {result:Promise.resolve(report())};
+    // Whatever goes wrong from here on, this run's values and those of any run
+    // submitted after it are no step's in particular.
+    const gave=reading.then(values=>{
+      check(!this.poisoned,'STATE','Session state is undefined after a failed run; dispose it');
+      take(values);return report();
+    }).catch(e=>{this.poisoned=true;throw e;});
+    gave.catch(()=>{}); // told to whoever awaits it
+    return {result:gave};
   }
   /** Reads resident outputs (and carried inputs, by node id) on demand: `{name: {shape, dtype, data}}`. */
   async download(names){
